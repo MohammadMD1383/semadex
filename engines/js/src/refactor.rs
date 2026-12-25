@@ -9,6 +9,7 @@ mod fixes;
 mod imports;
 mod inline;
 mod lint;
+mod members;
 mod moving;
 mod project;
 mod rewrite;
@@ -212,8 +213,12 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     out.extend(convert::offered(f, &range, name));
     out.extend(exports::offered(f, &range, name));
     out.extend(rewrite::offered(f, &range));
+    out.extend(members::of_name(f, &range, name));
     match Selection::of(f, range.clone()) {
-        Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
+        Ok(Some(s)) => {
+            out.extend(extract::offered(f, &s, name));
+            out.extend(members::of_value(f, &s, name));
+        }
         Ok(None) => {}
         Err(reason) => out.push(Refactoring {
             title: "Extract".into(),
@@ -274,6 +279,9 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
     if id == moving::ID {
         return Some(moving::resolve(e, action));
+    }
+    if id == members::PARAMETER {
+        return Some(members::resolve(e, action));
     }
     if id == exports::ID {
         return Some(exports::resolve(e, action));

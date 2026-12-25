@@ -477,7 +477,11 @@ fn refactor(file: &str, marked: &str, title: &str) -> Result<String, String> {
     if action["data"].get("newName").is_some() {
         action["data"]["newName"] = json!("fresh");
     }
-    let edit = e.ask("codeAction/resolve", action)["edit"]["changes"][e.uri(file)].take();
+    let mut answer = e.answer("codeAction/resolve", action);
+    if let Some(m) = answer["error"]["message"].as_str() {
+        return Err(m.into());
+    }
+    let edit = answer["result"]["edit"]["changes"][e.uri(file)].take();
     let out = applied(&source, &edit);
     let uri = e.uri(file);
     e.send(json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": out}]}}));
@@ -990,6 +994,49 @@ fn parameters_become_one_object_everywhere() {
     assert!(change("is").unwrap_err().contains("return type"));
     let apart = [("a.ts", "interface C { close(code?: number, why?: string): void }\nexport const c: C = { close(code = 1, why) { console.log(code, why); } };\nexport const d = { close(code: number, why: string) { console.log(code, why); } };\nexport const e: C = d as C;\n")];
     assert!(across(&apart, "a.ts", "close(code = 1", "Convert parameters", "").unwrap_err().contains("left out"));
+}
+
+#[test]
+fn a_value_becomes_a_parameter_that_callers_may_leave_out() {
+    let title = "Extract to parameter";
+    let out = refactor("a.ts", "export function f(a: number) {\n  return a * «60»;\n}\nf(1);\n", title).unwrap();
+    assert_eq!(out, "export function f(a: number, fresh = 60) {\n  return a * fresh;\n}\nf(1);\n");
+    // Alone, `fresh` would be a `string`.
+    let out = refactor("a.ts", "function go(way: \"up\" | \"down\") { return way; }\nexport const f = () => go(«\"up\"»);\n", title).unwrap();
+    assert!(out.contains("f = (fresh: \"down\" | \"up\" = \"up\") => go(fresh)"), "{out}");
+    let refused = |code: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("function f(a: number) { return a * «60»; }\nexport const b = [1].map(f);\n").contains("without a call"));
+    assert!(refused("export function f(a: number) { const b = a + 1; return «b * 2»; }\n").contains("does not exist yet"));
+    assert!(refused("export function f(a: number) { a++; return «a * 2»; }\n").contains("is changed"));
+    assert!(refused("export function f(a: { k: \"a\"; x: 1 } | { k: \"b\" }) { return a.k === «\"a\"» ? a.x : 0; }\n").contains("the literal itself"));
+}
+
+#[test]
+fn a_value_becomes_a_field() {
+    let title = "Extract to field";
+    let out = refactor("a.ts", "export class A {\n  b() {\n    return «60 * 60» + 1;\n  }\n}\n", title).unwrap();
+    assert_eq!(out, "export class A {\n  private readonly fresh = 60 * 60;\n\n  b() {\n    return this.fresh + 1;\n  }\n}\n");
+    let out = refactor("a.ts", "export class A {\n  static b() {\n    return «\"x\"»;\n  }\n}\n", title).unwrap();
+    assert!(out.contains("private static readonly fresh = \"x\";") && out.contains("return A.fresh;"), "{out}");
+    assert!(refactor("a.ts", "class B {}\nexport class A extends B {\n  c: number;\n  constructor() {\n    super();\n    this.c = «60»;\n  }\n}\n", title).unwrap_err().contains("super()"));
+}
+
+#[test]
+fn an_object_is_taken_apart_where_only_its_members_are_read() {
+    let out = refactor("a.ts", "export function f(«»o: { a: number; b: string }) {\n  return o.a + o.b.length;\n}\n", "Destructure 'o'").unwrap();
+    assert_eq!(out, "export function f({ a, b }: { a: number; b: string }) {\n  return a + b.length;\n}\n");
+    let refused = |code: &str| refactor("a.ts", code, "Destructure 'o'").unwrap_err();
+    assert!(refused("export function f(«»o: { a: number }) {\n  console.log(o);\n  return o.a;\n}\n").contains("as a whole"));
+    assert!(refused("export function f(«»o: { a: number }) {\n  o.a = 2;\n  return o.a;\n}\n").contains("changes"));
+    let out = refactor("a.ts", "declare const o: { a: { b: number } };\nexport const «»c = o.a.b;\n", "Convert to object destructuring").unwrap();
+    assert!(out.ends_with("export const { b: c } = o.a;\n"), "{out}");
+}
+
+#[test]
+fn an_interface_has_what_the_class_shows() {
+    let code = "export class «»A<T> {\n  readonly a = 1;\n  private b = 2;\n  constructor(public c: T) {}\n  d(e: number, f = \"\"): T { return this.c; }\n  get g() { return this.b; }\n  static h() {}\n}\n";
+    let out = refactor("a.ts", code, "Extract interface").unwrap();
+    assert!(out.starts_with("export interface fresh<T> {\n  readonly a: number;\n  c: T;\n  d(e: number, f?: string): T;\n  readonly g: number;\n}\n\nexport class A<T> implements fresh<T> {\n"), "{out}");
 }
 
 #[test]

@@ -138,8 +138,8 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
-- Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, turn its
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
+  interface (from a class), take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,

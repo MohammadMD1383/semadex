@@ -79,19 +79,19 @@ pub fn function_of(n: P<Node>) -> Option<P<Node>> {
 }
 
 /// Parameters without `this`.
-fn own_parameters(function: P<Node>) -> Vec<P<Node>> {
+pub fn own_parameters(function: P<Node>) -> Vec<P<Node>> {
     let all = function.parameters().iter().copied();
     all.filter(|p| p.name().is_none_or(|n| n.kind() != Kind::Identifier || n.text() != "this")).collect()
 }
 
 // Usages
 
-struct Usages {
+pub struct Usages {
     /// Files and the places in them, declarations included.
-    files: Vec<(String, Vec<Value>)>,
+    pub files: Vec<(String, Vec<Value>)>,
 }
 
-fn usages(e: &Engine, uri: &str, position: &Value) -> Result<Usages, Value> {
+pub fn usages(e: &Engine, uri: &str, position: &Value) -> Result<Usages, Value> {
     let p = json!({"textDocument": {"uri": uri}, "position": position, "context": {"includeDeclaration": true}});
     e.load_projects_around(&p);
     let found = commonjs::references(e, &p)?;
@@ -107,12 +107,12 @@ fn usages(e: &Engine, uri: &str, position: &Value) -> Result<Usages, Value> {
     Ok(Usages { files })
 }
 
-fn place(e: &Engine, f: &File, n: P<Node>) -> String {
+pub fn place(e: &Engine, f: &File, n: P<Node>) -> String {
     let file = std::path::Path::new(f.file.file_name());
     format!("{}:{}", file.strip_prefix(e.root()).unwrap_or(file).display(), f.line(f.start(n)))
 }
 
-fn several(mut places: Vec<String>) -> String {
+pub fn several(mut places: Vec<String>) -> String {
     places.dedup();
     let more = places.len().saturating_sub(5);
     places.truncate(5);
@@ -242,7 +242,7 @@ fn delete(e: &Engine, uri: &str, start: &Value, usages: &Usages) -> Result<Chang
 // Calls
 
 /// The call that a mention of a function belongs to.
-fn call_of(n: P<Node>) -> Option<P<Node>> {
+pub fn call_of(n: P<Node>) -> Option<P<Node>> {
     let mut callee = n;
     while let Some(p) = callee.parent() {
         let through = match p.kind() {
@@ -259,7 +259,7 @@ fn call_of(n: P<Node>) -> Option<P<Node>> {
 }
 
 /// Mentions that say nothing about the parameters.
-fn is_neutral(n: P<Node>) -> bool {
+pub fn is_neutral(n: P<Node>) -> bool {
     let specifier = n.parent().is_some_and(|p| matches!(p.kind(), Kind::ImportSpecifier | Kind::ExportSpecifier | Kind::ImportClause | Kind::ExportAssignment));
     specifier || ast::is_part_of_type_query(n) || ast::is_part_of_type_node(n)
 }
@@ -592,7 +592,7 @@ fn relist(f: &File, all: &[P<Node>], start: usize, list: Vec<String>) -> Edit {
 }
 
 /// Something else than this declaration says what the parameters are.
-fn is_fixed(f: &File, function: P<Node>) -> Result<(), Refusal> {
+pub fn is_fixed(f: &File, function: P<Node>) -> Result<(), Refusal> {
     let line = f.line(f.start(function));
     let overloads = function.symbol().is_some_and(|s| s.declarations().iter().filter(|d| d.parent() == function.parent() && ast::is_function_like(**d)).count() > 1);
     if overloads {
