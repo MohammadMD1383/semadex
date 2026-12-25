@@ -614,10 +614,19 @@ index e12e915..32f58a9 100644
  }
  
 diff --git a/internal/server/server.go b/internal/server/server.go
-index 3109084..4ef39ff 100644
+index 3109084..8d18368 100644
 --- a/internal/server/server.go
 +++ b/internal/server/server.go
-@@ -120,6 +120,9 @@ type server struct {
+@@ -91,6 +91,8 @@ func (s serverState) String() string {
+ type server struct {
+ 	client protocol.ClientCloser
+ 
++	otherBuilds sync.Map // what was last found in builds for other systems (semadex)
++
+ 	stateMu sync.Mutex
+ 	state   serverState
+ 	// notifications generated before serverInitialized
+@@ -120,6 +122,9 @@ type server struct {
  
  	watchedFiles *watchedFileDebouncer
  

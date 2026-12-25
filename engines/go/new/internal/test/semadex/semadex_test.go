@@ -427,6 +427,18 @@ func TestOtherBuilds(t *testing.T) {
 		if got := all["slow.go"]; len(got) != 1 {
 			t.Errorf("slow.go: %q", got)
 		}
+		// Remembered, but not after a change.
+		env.OpenFile("disk/disk.go")
+		env.RegexpReplace("disk/disk.go", "var _ int = system", "")
+		if got := check(t, env); len(got["disk/disk.go"]) != 0 || len(got["slow.go"]) != 1 {
+			t.Errorf("after an edit: %q", got)
+		}
+		env.RegexpReplace("disk/disk.go", "func Unused", "var _ int = system\n\nfunc Unused")
+		if got := check(t, env); len(got["disk/disk.go"]) != 1 {
+			t.Errorf("after another edit: %q", got)
+		}
+		env.SaveBuffer("disk/disk.go")
+		env.CloseBuffer("disk/disk.go")
 		// Checked without anybody naming the tag.
 		env.OpenFile("slow.go")
 		if ds := env.Diagnostics("slow.go"); len(ds) != 1 || !strings.Contains(ds[0].MessageString(), "cannot use") {

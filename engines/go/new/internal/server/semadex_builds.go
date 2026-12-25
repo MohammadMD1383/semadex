@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -208,6 +209,12 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 			}
 			continue
 		}
+		key := string(snapshot.View().Root()) + " " + describe(b)
+		if known, ok := s.otherBuilds.Load(key); ok && known.(*buildReport).current(ctx, snapshot, b) {
+			known.(*buildReport).addTo(all)
+			continue
+		}
+		report := &buildReport{own: make(diagMap), shared: make(diagMap), files: make(map[protocol.DocumentURI]file.Hash), listed: make(map[string]int), of: b.Files}
 		err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
 			// Types from the narrowest package, analyzers on the widest; see fileDiagnosticsOf.
 			packages := make(map[metadata.PackageID]bool)
@@ -223,7 +230,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 					if err != nil {
 						return err
 					}
-					if all[uri], err = outsideBuild(ctx, other, fh, nil, false); err != nil {
+					if report.own[uri], err = outsideBuild(ctx, other, fh, nil, false); err != nil {
 						return err
 					}
 					continue
@@ -247,30 +254,126 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 					ds = onlySyntax(ds)
 				}
 				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, analysis[uri]))
-				all[uri] = slices.DeleteFunc(slices.Clone(ds), onPurpose)
+				report.own[uri] = slices.DeleteFunc(slices.Clone(ds), onPurpose)
 			}
 			for uri, ds := range found {
 				if slices.Contains(b.Files, uri) || strings.HasSuffix(string(uri), "_test.go") {
 					continue
 				}
 				for _, d := range ds {
-					if d.Severity != protocol.SeverityError || onPurpose(d) || slices.ContainsFunc(all[uri], func(have *cache.Diagnostic) bool {
-						return have.Range == d.Range
-					}) {
+					if d.Severity != protocol.SeverityError || onPurpose(d) {
 						continue
 					}
 					here := *d
 					here.Message += " (with " + describe(b) + ")"
-					all[uri] = append(all[uri], &here)
+					report.shared[uri] = append(report.shared[uri], &here)
 				}
 			}
-			return nil
+			return report.remember(ctx, other, slices.Collect(maps.Keys(analyze)))
 		})
 		if err != nil {
 			return err
 		}
+		s.otherBuilds.Store(key, report)
+		report.addTo(all)
 	}
 	return nil
+}
+
+// A buildReport is what was found in another build, and what it depends on. Loading a build takes a
+// second or so, too long to do it again when nothing it uses has changed.
+type buildReport struct {
+	of          []protocol.DocumentURI
+	own, shared diagMap // in the build's own files, and in those that the usual build has too
+	files       map[protocol.DocumentURI]file.Hash
+	listed      map[string]int // how many files each folder has
+}
+
+// remember notes the project's files behind the packages.
+func (r *buildReport) remember(ctx context.Context, snapshot *cache.Snapshot, ids []metadata.PackageID) error {
+	add := func(uri protocol.DocumentURI) error {
+		fh, err := snapshot.ReadFile(ctx, uri)
+		if err == nil {
+			r.files[uri] = fh.Identity().Hash
+		}
+		return err
+	}
+	seen := make(map[metadata.PackageID]bool)
+	for len(ids) > 0 {
+		id := ids[len(ids)-1]
+		ids = ids[:len(ids)-1]
+		mp := snapshot.Metadata(id)
+		if seen[id] || mp == nil {
+			continue
+		}
+		seen[id] = true
+		if !snapshot.IsWorkspacePackage(id) && mp.Module != nil && !mp.Module.Main {
+			continue // libraries change with go.mod
+		}
+		for _, uri := range mp.CompiledGoFiles {
+			if err := add(uri); err != nil {
+				return err
+			}
+			r.listed[uri.DirPath()] = 0
+		}
+		for _, dep := range mp.DepsByPkgPath {
+			ids = append(ids, dep)
+		}
+	}
+	for _, uri := range r.of {
+		if err := add(uri); err != nil {
+			return err
+		}
+	}
+	for _, uri := range snapshot.View().SemadexModFiles() {
+		if err := add(uri); err != nil {
+			return err
+		}
+	}
+	for dir := range r.listed {
+		r.listed[dir] = countGo(dir)
+	}
+	return nil
+}
+
+func countGo(dir string) int {
+	entries, _ := os.ReadDir(dir)
+	n := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".go") {
+			n++
+		}
+	}
+	return n
+}
+
+// current reports whether nothing changed since.
+func (r *buildReport) current(ctx context.Context, snapshot *cache.Snapshot, b *cache.SemadexBuild) bool {
+	if !slices.Equal(r.of, b.Files) {
+		return false
+	}
+	for uri, hash := range r.files {
+		if fh, err := snapshot.ReadFile(ctx, uri); err != nil || fh.Identity().Hash != hash {
+			return false
+		}
+	}
+	for dir, n := range r.listed {
+		if countGo(dir) != n {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *buildReport) addTo(all diagMap) {
+	maps.Copy(all, r.own)
+	for uri, ds := range r.shared {
+		for _, d := range ds {
+			if !slices.ContainsFunc(all[uri], func(have *cache.Diagnostic) bool { return have.Range == d.Range }) {
+				all[uri] = append(all[uri], d)
+			}
+		}
+	}
 }
 
 // onPurpose reports whether the error is likely there to stop a build that isn't supported: a file

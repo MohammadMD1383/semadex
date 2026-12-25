@@ -133,6 +133,7 @@ func (s *Session) SemadexOtherBuilds(ctx context.Context, snapshot *Snapshot, wa
 		}
 	}
 	for _, b := range builds {
+		slices.Sort(b.Files)
 		b.cgo = make(map[string]bool)
 		for path, content := range needC {
 			if _, abroad := b.def.envOverlay["GOOS"]; abroad && b.def.semadexMatches(path, content) {
@@ -141,6 +142,18 @@ func (s *Session) SemadexOtherBuilds(ctx context.Context, snapshot *Snapshot, wa
 		}
 	}
 	return slices.DeleteFunc(builds, func(b *SemadexBuild) bool { return len(b.Files) == 0 }), failed
+}
+
+// SemadexModFiles returns the files that decide about modules and their versions.
+func (d *viewDefinition) SemadexModFiles() []protocol.DocumentURI {
+	var out []protocol.DocumentURI
+	for mod := range d.workspaceModFiles.All() {
+		out = append(out, mod, protocol.URIFromPath(filepath.Join(mod.DirPath(), "go.sum")))
+	}
+	if d.gowork != "" {
+		out = append(out, d.gowork)
+	}
+	return out
 }
 
 var importsC = regexp.MustCompile(`(?m)^(?:import[ \t]+|[ \t]+)"C"`)
