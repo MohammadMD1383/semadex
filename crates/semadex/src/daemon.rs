@@ -105,6 +105,14 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     Err(Error::internal(format!("the background process keeps stopping; see {}", sock.with_extension("log").display())))
 }
 
+/// This program. After an upgrade its file is gone while an MCP server still runs it, and Linux
+/// can start it again all the same.
+fn this_program() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let running = Path::new("/proc/self/exe");
+    Ok(if !exe.exists() && running.exists() { running.to_owned() } else { exe })
+}
+
 fn start(root: &Path, sock: &Path) -> Result<UnixStream> {
     let io = |e: std::io::Error| Error::io(sock.display(), e);
     let open = |p: PathBuf| {
@@ -121,7 +129,7 @@ fn start(root: &Path, sock: &Path) -> Result<UnixStream> {
     let _ = std::fs::remove_file(sock);
     let log = open(sock.with_extension("log")).map_err(io)?;
     log.set_len(0).map_err(io)?;
-    let exe = std::env::current_exe().map_err(io)?;
+    let exe = this_program().map_err(io)?;
     let mut child = Command::new(exe)
         .arg("daemon")
         .arg(root)
@@ -155,7 +163,9 @@ fn idle_secs(default: u64) -> Duration {
 /// The daemon itself. Returns when it has been idle long enough.
 pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
     let listener = UnixListener::bind(sock).map_err(|e| Error::io(sock.display(), e))?;
-    let ws = Arc::new(Workspace::new(root, Some(sock.with_extension("log"))));
+    // Changes when semadex or a plugin is replaced. Nobody calls this daemon any more then.
+    let name = socket(&root)?;
+    let ws = Arc::new(Workspace::new(root.clone(), Some(sock.with_extension("log"))));
     let (busy, last) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Instant::now())));
     {
         let (ws, busy, last, sock) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned());
@@ -166,7 +176,8 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
                 std::thread::sleep((engine / 4).clamp(Duration::from_millis(200), Duration::from_secs(15)));
                 ws.stop_idle(engine);
                 ws.save_memory(limit);
-                if busy.load(Ordering::SeqCst) == 0 && last.lock().unwrap().elapsed() > daemon {
+                let outdated = || socket(&root).is_ok_and(|now| now != name);
+                if busy.load(Ordering::SeqCst) == 0 && (last.lock().unwrap().elapsed() > daemon || outdated()) {
                     leave(&ws, &sock);
                 }
             }
