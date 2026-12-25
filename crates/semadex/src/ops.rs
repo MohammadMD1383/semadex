@@ -3,6 +3,7 @@
 
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
+use crate::memory;
 use crate::plugin::Coverage;
 use crate::session::{self, Session};
 use crate::stubs;
@@ -987,7 +988,7 @@ impl Call<'_> {
             .sessions()
             .iter()
             .map(|s| {
-                let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory_mb(s.client.pid()),
+                let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory::of_tree(s.client.pid()),
                     "check": if s.spec.check == Coverage::Complete { "complete" } else { "certain" }});
                 let notices = s.notices();
                 if !notices.is_empty() {
@@ -1011,7 +1012,7 @@ impl Call<'_> {
             })
             .collect();
         json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
-            "memory_mb": memory_mb(std::process::id()), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
+            "memory_mb": memory::of(std::process::id()), "memory_limit_mb": memory::limit(), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
     }
 }
 
@@ -1022,14 +1023,6 @@ fn step_name(step: &str) -> &'static str {
         "supertypes" => "supertypes",
         _ => "subtypes",
     }
-}
-
-fn memory_mb(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok()))
-        .unwrap_or(0)
-        / 1024
 }
 
 fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {

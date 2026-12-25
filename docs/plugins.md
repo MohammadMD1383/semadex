@@ -17,7 +17,14 @@ First match for an `id` wins:
 2. `$XDG_DATA_HOME/semadex/plugins`, by default `~/.local/share/semadex/plugins`
 3. `plugins` next to the program, or up to three folders above it
 
-`semadex status` lists what was found and what could not be read.
+`semadex plugin list` shows what was found and what could not be read. `semadex plugin install`
+puts plugins into the second of these, from a folder, a `.tar.gz` with the plugin's folder or its
+content, the address of one, or the release of this semadex by id. An archive in a release is called
+`semadex-plugin-<id>-<arch>-<os>.tar.gz`, such as `semadex-plugin-go-x86_64-linux.tar.gz`, and is listed in the
+release's `SHA256SUMS`. `SEMADEX_PLUGINS_URL` names another place with such files, for a mirror or a
+machine without internet (`file:///...`). `scripts/package.sh` makes them.
+
+`semadex status` also shows running engines.
 
 ## plugin.toml
 
