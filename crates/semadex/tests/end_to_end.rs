@@ -224,6 +224,14 @@ fn the_scripts_of_a_project_are_tasks() {
     // A plugin's own `verify` comes before the script of that name.
     assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n");
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
+    std::fs::create_dir_all(p.root.join("packages/a")).unwrap();
+    p.write("packages/a/scripts.json", r#"{"scripts": {"unit": "c"}}"#);
+    let all = p.ok(&["tasks"]);
+    assert!(all.ends_with("\nIn folders, run as `packages/a:unit`:\npackages/a  unit\n"), "{all}");
+    assert!(p.ok(&["run", "packages/a:unit"]).starts_with("running unit\npackages/a:unit ok in "));
+    // Problems are read from where the task ran.
+    assert!(p.run(&["run", "packages/a:verify"]).1.starts_with("packages/a/a.toy:2: error: bad\n"));
+    assert!(p.run(&["run", "packages/a:none"]).2.contains("tasks here: verify, unit"));
 }
 
 #[test]
