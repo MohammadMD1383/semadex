@@ -1,0 +1,42 @@
+[package]
+name = "semadex-php"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "PHP engine of semadex: PHPantom, with error checks limited to what is certain"
+publish = false
+
+[[bin]]
+name = "semadex-php"
+path = "src/main.rs"
+
+[dependencies]
+# fetch.sh puts the pinned commit here, with phpantom.patch applied.
+# Without default features: no framework support, which semadex leaves for later.
+phpantom_lsp = { path = "phpantom", default-features = false, features = ["mimalloc"] }
+
+# The versions PHPantom uses; the types are shared with it.
+tower-lsp-server = { version = "=0.24.0-rc.1", features = ["url-url"] }
+mago-allocator = "=1.69.1"
+mago-database = "=1.69.1"
+mago-names = "=1.69.1"
+mago-php-version = "=1.69.1"
+mago-reporting = "=1.69.1"
+mago-semantics = "=1.69.1"
+mago-span = "=1.69.1"
+mago-syntax = "=1.69.1"
+
+tokio = { version = "1", features = ["io-std", "rt-multi-thread"] }
+tower-service = "0.3"
+
+[dev-dependencies]
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[workspace]
+exclude = ["phpantom"]

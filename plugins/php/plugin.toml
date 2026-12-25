@@ -1,0 +1,131 @@
+schema = 1
+id = "php"
+name = "PHP"
+version = "0.1.0"
+
+[[engine]]
+id = "php"
+command = ["{plugin}/bin/semadex-php"]
+languages = { php = "php" }
+roots = ["composer.json"]
+watch = ["composer.json", "composer.lock", "installed.json", ".phpantom.toml", ".phpstorm.meta.php"]
+exclude = ['/vendor/']
+check = "certain"
+
+# Every task runs the project's own tools, so versions and rules are the project's.
+# Of several with one name, the first whose file exists wins.
+
+# ##teamcity[testFailed name='testA' message='Failed asserting…' details=' /path/ATest.php:12|n' …]
+
+[[task]]
+name = "test"
+when = "vendor/bin/pest"
+command = ["php", "vendor/bin/pest", "--teamcity"]
+problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+
+[[task]]
+name = "test"
+when = "vendor/bin/phpunit"
+command = ["php", "vendor/bin/phpunit", "--teamcity"]
+problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+
+[[task]]
+name = "test"
+when = "vendor/bin/simple-phpunit"
+command = ["php", "vendor/bin/simple-phpunit", "--teamcity"]
+problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+
+# Style: Pint, PHP-CS-Fixer, PHP_CodeSniffer, Mago.
+
+[[task]]
+name = "lint"
+when = "vendor/bin/pint"
+command = ["php", "vendor/bin/pint", "--test"]
+problems = ['^\s+⨯ (?P<file>\S+\.php)\s+(?P<message>.*)$']
+
+[[task]]
+name = "lint"
+when = "vendor/bin/php-cs-fixer"
+command = ["php", "vendor/bin/php-cs-fixer", "fix", "--dry-run", "-v"]
+problems = ['^\s+\d+\) (?P<file>\S+\.php)(?P<message>.*)$']
+
+[[task]]
+name = "lint"
+when = "vendor/bin/phpcs"
+command = ["php", "vendor/bin/phpcs", "--report=emacs", "-q"]
+problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning) - (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "mago.toml"
+command = ["mago", "lint", "--reporting-format", "emacs"]
+problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):\s*(?P<severity>\w+)\s*[-:]\s*(?P<message>.+)$']
+
+[[task]]
+name = "format"
+when = "vendor/bin/pint"
+command = ["php", "vendor/bin/pint"]
+
+[[task]]
+name = "format"
+when = "vendor/bin/php-cs-fixer"
+command = ["php", "vendor/bin/php-cs-fixer", "fix"]
+
+[[task]]
+name = "format"
+when = "vendor/bin/phpcbf"
+command = ["php", "vendor/bin/phpcbf", "-q"]
+
+[[task]]
+name = "format"
+when = "mago.toml"
+command = ["mago", "format"]
+
+# The whole program: the analyser the project is set up for, else PHP's own parser.
+
+[[task]]
+name = "verify"
+when = "phpstan.neon"
+command = ["php", "vendor/bin/phpstan", "analyse", "--error-format=raw", "--no-progress", "--memory-limit=1G"]
+problems = ['^(?P<file>[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "phpstan.neon.dist"
+command = ["php", "vendor/bin/phpstan", "analyse", "--error-format=raw", "--no-progress", "--memory-limit=1G"]
+problems = ['^(?P<file>[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "phpstan.dist.neon"
+command = ["php", "vendor/bin/phpstan", "analyse", "--error-format=raw", "--no-progress", "--memory-limit=1G"]
+problems = ['^(?P<file>[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "psalm.xml"
+command = ["php", "vendor/bin/psalm", "--output-format=emacs", "--no-progress"]
+problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "psalm.xml.dist"
+command = ["php", "vendor/bin/psalm", "--output-format=emacs", "--no-progress"]
+problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "composer.json"
+command = ["sh", "-c", "find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | xargs -0 -n 1 -P 2 php -l"]
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+
+[[task]]
+name = "syntax"
+when = "composer.json"
+command = ["sh", "-c", "find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | xargs -0 -n 1 -P 2 php -l"]
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+
+[[task]]
+name = "install"
+when = "composer.json"
+command = ["composer", "install", "--no-interaction", "--no-progress"]
