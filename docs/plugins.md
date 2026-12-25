@@ -62,7 +62,9 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
-one plugin can serve several build tools. Tasks run in the project root with the caller's
+one plugin can serve several build tools. `semadex run some/folder:test` looks for `when` and
+`scripts` in that folder, for `when` in the root as well, and runs the task there. Other tasks run
+in the project root. All have the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the
 groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
 one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable

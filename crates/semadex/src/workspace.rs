@@ -201,10 +201,14 @@ impl Workspace {
 
     /// The tasks of this project. The first of a plugin's tasks with one name wins.
     pub fn tasks(&self) -> Vec<TaskSpec> {
+        self.tasks_in(&self.root)
+    }
+
+    fn tasks_in(&self, dir: &Path) -> Vec<TaskSpec> {
         let mut out: Vec<TaskSpec> = Vec::new();
         for p in &self.plugins {
             let from = out.len();
-            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root)) {
+            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root, dir)) {
                 if !out[from..].iter().any(|o| o.name == t.name) {
                     out.push(t);
                 }
@@ -213,10 +217,39 @@ impl Workspace {
         out
     }
 
+    /// Folders below the root with scripts of their own, such as the packages of a monorepo, and
+    /// the names of those scripts.
+    pub fn folders_with_scripts(&self) -> Vec<(String, Vec<String>)> {
+        let scripts: Vec<&TaskSpec> = self.plugins.iter().flat_map(|p| &p.tasks).filter(|t| t.scripts.is_some()).collect();
+        if scripts.is_empty() {
+            return Vec::new();
+        }
+        let mut found = session::walk(&self.root, |f| scripts.iter().any(|t| t.scripts.as_deref() == f.file_name().and_then(|n| n.to_str())));
+        found.sort();
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for dir in found.iter().filter_map(|f| f.parent()).filter(|d| *d != self.root) {
+            let mut names: Vec<String> = scripts.iter().flat_map(|t| t.in_project(&self.root, dir)).map(|t| t.name).collect();
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|n| seen.insert(n.clone()));
+            if !names.is_empty() {
+                out.push((self.shown(dir), names));
+            }
+        }
+        out
+    }
+
+    /// `test`, or `packages/a:test` for the one of a folder.
     pub fn task(&self, name: &str) -> Result<TaskSpec> {
         let mut all = self.tasks();
         if let Some(i) = all.iter().position(|t| t.name == name) {
             return Ok(all.swap_remove(i));
+        }
+        let inside = name.split_once(':').map(|(d, n)| (self.root.join(d), n)).filter(|(d, _)| d.is_dir());
+        if let Some((dir, own)) = inside {
+            all = self.tasks_in(&dir).into_iter().filter(|t| t.engine.is_none()).collect();
+            if let Some(t) = all.iter().find(|t| t.name == own) {
+                return Ok(TaskSpec { name: name.to_owned(), dir: Some(dir), ..t.clone() });
+            }
         }
         let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
         let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };

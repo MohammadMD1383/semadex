@@ -142,6 +142,17 @@ pub fn text(op: &str, v: &Value) -> String {
                 let what = if s(i, "about").is_empty() { s(i, "command") } else { s(i, "about") };
                 let _ = writeln!(o, "{}  {what}", s(i, "name"));
             }
+            let folders: Vec<&Value> = v["folders"].as_array().into_iter().flatten().collect();
+            if let Some(first) = folders.first() {
+                let _ = writeln!(o, "\nIn folders, run as `{}:{}`:", s(first, "dir"), first["tasks"][0].as_str().unwrap_or(""));
+                for f in &folders {
+                    let names: Vec<&str> = f["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let _ = writeln!(o, "{}  {}", s(f, "dir"), names.join(", "));
+                }
+                if let Some(more) = v["more_folders"].as_u64().filter(|n| *n > 0) {
+                    let _ = writeln!(o, "({more} more folders; --limit 0 shows all)");
+                }
+            }
         }
         "run" if v.get("text").is_some() => {
             let _ = writeln!(o, "{}", s(v, "text"));

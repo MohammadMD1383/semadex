@@ -101,7 +101,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   annotation; `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
-  Only the root's scripts are; pass the package manager's own option for those of a workspace.
+  Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`. It does not look for
   named ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
@@ -110,7 +110,10 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
-- `verify` needs a `tsconfig.json` in the project root and TypeScript installed.
+- `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
+  `rename` changes all that override the same method, as TypeScript requires.
+- `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,
+  `semadex run packages/a:verify` checks one package.
 - Yarn Plug'n'Play, Vue, Svelte and Astro files are not read.
 
 ## PHP

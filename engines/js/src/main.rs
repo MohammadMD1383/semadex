@@ -9,8 +9,11 @@ mod debug;
 mod docs;
 mod format;
 mod heritage;
+mod libraries;
+mod outline;
 mod projects;
 mod refactor;
+mod siblings;
 mod text;
 
 use docs::Docs;
@@ -181,6 +184,7 @@ impl Engine {
             | "textDocument/diagnostic"
             | "textDocument/codeAction"
             | "codeAction/resolve"
+            | "textDocument/documentSymbol"
             | "textDocument/formatting" => {
                 let e = self.clone();
                 let run = move || {
@@ -214,7 +218,7 @@ impl Engine {
             }
             "callHierarchy/incomingCalls" => {
                 self.load_projects_with(p["item"]["name"].as_str().unwrap_or(""), true);
-                None
+                Some(self.callers(p))
             }
             "textDocument/implementation" => {
                 self.load_projects_around(p);
@@ -222,7 +226,12 @@ impl Engine {
             }
             "textDocument/references" => {
                 self.load_projects_around(p);
-                Some(commonjs::references(self, p))
+                Some(commonjs::references(self, p).map(|mut found| {
+                    if let Some(all) = found.as_array_mut() {
+                        siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
+                    }
+                    found
+                }))
             }
             "textDocument/rename" => {
                 self.load_projects_around(p);
@@ -234,9 +243,33 @@ impl Engine {
             "textDocument/codeAction" => Some(refactor::offer(self, p)),
             "codeAction/resolve" => refactor::resolve(self, p),
             "textDocument/diagnostic" => Some(self.diagnostics(p)),
+            "textDocument/documentSymbol" => Some(outline::symbols(self, p)),
             "textDocument/formatting" => format::with_project_tool(self, p["textDocument"]["uri"].as_str()?),
             _ => None,
         }
+    }
+
+    /// The calls of a function, without those of another class's method of the same name.
+    fn callers(&self, p: &Value) -> Answer {
+        let mut found = self.ask("callHierarchy/incomingCalls", p.clone())?;
+        let calls = found.as_array().into_iter().flatten();
+        let mut all: Vec<(usize, String, Value)> = calls
+            .enumerate()
+            .flat_map(|(i, c)| {
+                let uri = c["from"]["uri"].as_str().unwrap_or("").to_owned();
+                c["fromRanges"].as_array().into_iter().flatten().map(move |r| (i, uri.clone(), r.clone())).collect::<Vec<_>>()
+            })
+            .collect();
+        let asked = json!({"textDocument": {"uri": p["item"]["uri"]}, "position": p["item"]["selectionRange"]["start"]});
+        let before = all.len();
+        siblings::retain(self, &asked, &mut all, |(_, uri, range)| (uri.clone(), range.clone()));
+        if all.len() < before && let Some(calls) = found.as_array_mut() {
+            for (i, c) in calls.iter_mut().enumerate() {
+                c["fromRanges"] = all.iter().filter(|a| a.0 == i).map(|a| a.2.clone()).collect();
+            }
+            calls.retain(|c| c["fromRanges"].as_array().is_some_and(|r| !r.is_empty()));
+        }
+        Ok(found)
     }
 
     pub fn files_mentioning(&self, word: &str) -> Vec<PathBuf> {
@@ -344,7 +377,7 @@ fn main() {
         err: Box::new(std::io::stderr()),
         cwd: std::env::current_dir().map_or("/".into(), |d| d.to_string_lossy().into_owned()),
         fs: Some(projects::file_system()),
-        default_library_path: tsrs_vfs::bundled::default_lib_path(),
+        default_library_path: libraries::folder(),
         typings_location: String::new(),
         parse_cache: None,
         // Installing type packages and running content mappers would run the project's code.

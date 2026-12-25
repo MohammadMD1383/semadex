@@ -111,6 +111,9 @@ pub struct TaskSpec {
     /// The output is what the task is for, so it is shown when nothing failed, too.
     #[serde(default)]
     pub show: bool,
+    /// The folder it runs in, when that is not the project root.
+    #[serde(skip)]
+    pub dir: Option<PathBuf>,
 }
 
 /// A debug adapter.
@@ -155,13 +158,14 @@ impl DebuggerSpec {
 }
 
 impl TaskSpec {
-    /// The tasks this one stands for in a project.
-    pub fn in_project(&self, root: &Path) -> Vec<TaskSpec> {
-        if self.when.as_ref().is_some_and(|w| !root.join(w).exists()) {
+    /// The tasks this one stands for in a folder of a project. What says which build tool the
+    /// project has, such as a lock file, can also be in the root.
+    pub fn in_project(&self, root: &Path, dir: &Path) -> Vec<TaskSpec> {
+        if self.when.as_ref().is_some_and(|w| !dir.join(w).exists() && !root.join(w).exists()) {
             return Vec::new();
         }
         let Some(file) = &self.scripts else { return vec![self.clone()] };
-        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
         let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
         let names = json["scripts"].as_object().into_iter().flatten().map(|(name, _)| name);
         let fill = |s: &String, name: &str| s.replace("{script}", name);
