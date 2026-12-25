@@ -90,12 +90,22 @@ about = "What changed for callers between two versions of a library: OLD NEW (ja
 [[task]]
 name = "since"
 engine = "java"
-about = "The JDK release an API came with: java.lang.String#isBlank"
+about = "The JDK release an API came with: java.lang.String#isBlank; with --history JAR... the version of a library"
 
 [[task]]
 name = "library-uses"
 engine = "java"
 about = "Code inside the libraries that uses a type or member: TYPE[#member] [--in LIBRARY]"
+
+[[task]]
+name = "samples"
+engine = "java"
+about = "Code inside the libraries that shows how to use a type or member: TYPE[#member] [--in LIBRARY]"
+
+[[task]]
+name = "mappings"
+engine = "java"
+about = "A name in every namespace of a mapping file (Tiny, ProGuard, SRG, TSRG): NAME --file FILE [--to NAMESPACE]; or a whole log: --text LOG --file FILE --to NAMESPACE"
 
 [[task]]
 name = "annotated"

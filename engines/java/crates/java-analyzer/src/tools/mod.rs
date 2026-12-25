@@ -4,6 +4,7 @@
 mod annotations;
 mod diff;
 mod jars;
+mod mappings;
 mod names;
 mod since;
 #[cfg(test)]
@@ -62,6 +63,8 @@ pub fn run(snap: Snapshot, params: TaskParams) -> anyhow::Result<Answer> {
         "modules" => jars::modules(&cx, args),
         "annotated" => annotations::run(&cx, args),
         "library-uses" => uses::run(&cx, args),
+        "samples" => uses::samples(&cx, args),
+        "mappings" => mappings::run(&cx, args),
         other => bail!("the Java engine has no task `{other}`"),
     };
     // What goes wrong here is what was asked for, not the engine.
