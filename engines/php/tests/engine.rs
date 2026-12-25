@@ -35,7 +35,7 @@ impl Engine {
         let mut e = Engine { child, to, from, root, next: 0 };
         let uri = e.uri("");
         e.ask("initialize", json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
-            "capabilities": {"window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
+            "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"]}}, "window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
                 "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": []}}, "dataSupport": true, "resolveSupport": {"properties": ["edit"]}}, "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
         e.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
         e
@@ -93,6 +93,21 @@ impl Engine {
         let text = std::fs::read_to_string(self.root.join(path)).unwrap();
         let uri = self.uri(path);
         self.send(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "php", "version": 1, "text": text}}}));
+    }
+
+    /// Changes a file on disk and says so.
+    fn change(&mut self, path: &str, text: &str) {
+        std::fs::write(self.root.join(path), text).unwrap();
+        let uri = self.uri(path);
+        self.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 2}]}}));
+    }
+
+    /// Changes an open file, on disk as well.
+    fn edit(&mut self, path: &str, text: &str) {
+        let uri = self.uri(path);
+        self.next += 1;
+        self.send(json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": self.next}, "contentChanges": [{"text": text}]}}));
+        self.change(path, text);
     }
 
     /// Errors of an opened file as `line: message`.
@@ -609,4 +624,72 @@ fn small_refactorings_keep_what_the_code_does() {
         let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}));
         assert!(!offered.to_string().contains(title), "{offered:#}");
     }
+}
+
+#[test]
+fn a_change_in_one_file_reaches_the_others() {
+    let class = |body: &str| format!("<?php\nnamespace App;\nclass Box {{\n    {body}\n}}\n");
+    let user = "<?php\nnamespace App;\nclass User { function go(Box $b) { $b->make()->open(); } }\nclass Lid { function open() {} }\n";
+    let (none, lid) = (class("function make() { return $this; }"), class("function make() { return new Lid; }"));
+    let mut e = Engine::new("changes", &[COMPOSER, ("src/Box.php", &none), ("src/User.php", user)]);
+    let all = |e: &mut Engine| e.ask("workspace/diagnostic", json!({"previousResultIds": []})).to_string();
+    let one = |e: &mut Engine| {
+        let uri = e.uri("src/User.php");
+        e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}})).to_string()
+    };
+    assert!(all(&mut e).contains("open() not found"));
+    e.change("src/Box.php", &lid);
+    assert!(!all(&mut e).contains("not found"));
+    // The same with both files open.
+    e.open("src/Box.php");
+    e.open("src/User.php");
+    assert!(!one(&mut e).contains("not found"));
+    e.edit("src/Box.php", &none);
+    assert!(one(&mut e).contains("open() not found"));
+    e.edit("src/Box.php", &class(""));
+    assert!(one(&mut e).contains("make() not found"));
+    e.edit("src/Box.php", &lid);
+    assert!(!one(&mut e).contains("not found"));
+}
+
+const MISSING: &str = r#"<?php
+namespace App;
+class Uses {
+    public function go(Uses $other, \DateTime $now, callable $f) {
+        $this->then = $f;
+        $this->first($now, 2, $now->format('c'));
+        if (!$other->second()) { static::third(); }
+        $this->list[] = helper($now);
+        echo self::LIMIT, $this->go(...);
+        throw new Broken('x');
+    }
+}
+"#;
+
+#[test]
+fn what_is_missing_can_be_created() {
+    let mut e = Engine::new("create", &[COMPOSER, ("src/Uses.php", MISSING)]);
+    e.open("src/Uses.php");
+    let mut create = |name: &str| {
+        let at = MISSING.find(name).unwrap();
+        let line = MISSING[..at].matches('\n').count();
+        let place = json!({"line": line, "character": at - MISSING[..at].rfind('\n').unwrap() - 1});
+        let uri = e.uri("src/Uses.php");
+        let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": place, "end": place}, "context": {"diagnostics": []}}));
+        offered.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with("Create ")).map(|a| a["edit"].to_string())
+    };
+    let mut made = |name: &str, what: &str| {
+        let edit = create(name).unwrap_or_else(|| panic!("{name} can't be created"));
+        assert!(edit.contains(&json!(what).to_string().trim_matches('"').to_owned()), "{edit}");
+    };
+    made("first(", "private function first(\\DateTime $now, int $number, string $format): void");
+    made("second(", "private function second(): bool");
+    made("third(", "protected static function third(): void");
+    made("list[", "private array $list = [];");
+    made("then =", "private $then;");
+    made("helper(", "function helper(\\DateTime $now)");
+    made("LIMIT", "private const LIMIT = null;");
+    made("Broken(", "class Broken extends \\RuntimeException");
+    assert_eq!(create("format("), None);
+    assert_eq!(create("go(..."), None);
 }
