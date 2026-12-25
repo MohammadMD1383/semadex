@@ -11,9 +11,14 @@ mkdir -p dist
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# The licences of all crates that a workspace is built from, each text once.
+# The licences of all crates, or Go modules, that a workspace is built from, each text once.
 licences() {
-    (cd "$1" && cargo metadata --format-version 1 --locked) | jq -r '.packages[] | [.name, .version, .license // "", .manifest_path] | @tsv' |
+    if [ -f "$1/go.mod" ]; then
+        (cd "$1" && printf 'Go\t%s\tBSD-3-Clause\t%s\n' "$(go env GOVERSION)" "$(go env GOROOT)/go.mod" &&
+            go list -deps -f '{{with .Module}}{{.Path}}{{"\t"}}{{or .Version "changed"}}{{"\tsee below\t"}}{{.Dir}}/go.mod{{end}}' . | sort -u)
+    else
+        (cd "$1" && cargo metadata --format-version 1 --locked) | jq -r '.packages[] | [.name, .version, .license // "see below", .manifest_path] | @tsv'
+    fi |
     while IFS="$(printf '\t')" read -r name version licence manifest; do
         for text in "$(dirname "$manifest")"/LICEN[CS]E* "$(dirname "$manifest")"/NOTICE*; do
             [ -f "$text" ] && printf '%s\t%s %s (%s)\t%s\n' "$(cksum < "$text")" "$name" "$version" "$licence" "$text"
@@ -45,6 +50,7 @@ for part; do
                 [ ! -f "engines/$e/LICENSE" ] || cp "engines/$e/LICENSE" "$dir/LICENSE-$e"
                 [ ! -f "engines/$e/Cargo.toml" ] || licences "engines/$e" >> "$dir/THIRD-PARTY.txt"
             done
+            [ "$part" != go ] || { licences engines/go/target/gopls; licences engines/go/debug; } > "$dir/THIRD-PARTY.txt"
             name=semadex-plugin-$part-$platform
             ;;
     esac
