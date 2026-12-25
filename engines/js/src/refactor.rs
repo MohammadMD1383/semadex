@@ -217,7 +217,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
 
 /// Warnings beyond the compiler's.
 pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
-    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), lint::warnings).unwrap_or_default()
+    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| lint::warnings(f, e.root())).unwrap_or_default()
 }
 
 /// What tsrs offers, and the refactorings possible in the range.

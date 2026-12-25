@@ -71,6 +71,10 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
   mostly where a type was inferred from its surroundings, the result needs a type annotation;
   `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
+  Only the root's scripts are; pass the package manager's own option for those of a workspace.
+- `check` warns about packages that are used but not named in `package.json`. It does not look for
+  named ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
   count; their configuration files do not. All other rules come from the project's own `lint` task.

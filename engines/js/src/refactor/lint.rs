@@ -7,12 +7,16 @@ use crate::text;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
+use tsrs_ast::Node;
+use tsrs_core::P;
 use tsrs_lint::engine::Options;
 use tsrs_lint::payload::ConfiguredRule;
 use tsrs_lint::protocol::Diagnostic;
 use tsrs_lint::rule::{Listener, RuleContext, visit_lint_nodes};
 
 pub const SOURCE: &str = "lint";
+const UNDECLARED: &str = "undeclared-package";
 
 const RULES: [&str; 9] = [
     "await-thenable",
@@ -54,10 +58,15 @@ fn run(f: &mut File, names: &[&str], fix: bool) -> Vec<Diagnostic> {
 }
 
 /// The warnings of one file, as LSP diagnostics.
-pub fn warnings(f: &mut File) -> Vec<Value> {
-    // Without types there is little to go by, and a generated file is nobody's to mend.
-    if f.js || f.file.is_declaration_file() {
+pub fn warnings(f: &mut File, root: &Path) -> Vec<Value> {
+    // A generated file is nobody's to mend.
+    if f.file.is_declaration_file() {
         return Vec::new();
+    }
+    let mut out = undeclared(f, root);
+    // Without types there is little to go by.
+    if f.js {
+        return out;
     }
     let found = run(f, &RULES, false);
     let diagnostic = |d: Diagnostic| {
@@ -69,7 +78,65 @@ pub fn warnings(f: &mut File) -> Vec<Value> {
             "severity": severity, "source": SOURCE, "code": d.rule?, "message": d.message.description,
         }))
     };
-    found.into_iter().filter_map(diagnostic).collect()
+    out.extend(found.into_iter().filter_map(diagnostic));
+    out
+}
+
+/// The package that `a/b` or `@a/b/c` belongs to.
+fn package(module: &str) -> Option<&str> {
+    if module.starts_with(['.', '/', '#']) || module.contains(':') {
+        return None;
+    }
+    let parts = if module.starts_with('@') { 2 } else { 1 };
+    Some(module.match_indices('/').nth(parts - 1).map_or(module, |(i, _)| &module[..i]))
+}
+
+/// Imports of packages that are there only because another package needs them. They can be gone,
+/// or have another version, after the next install.
+fn undeclared(f: &File, root: &Path) -> Vec<Value> {
+    let mut found: Vec<(P<Node>, &str)> = Vec::new();
+    for &m in f.file.imports() {
+        let Some(name) = package(m.text()) else { continue };
+        let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
+        let at = f.program.get_resolved_module_from_module_specifier(f.file, m).map_or("", |r| r.resolved_file_name);
+        // Packages of the same workspace are not in there.
+        if at.contains(&format!("/node_modules/{name}/")) || at.contains(&format!("/node_modules/{types}/")) {
+            found.push((m, name));
+        }
+    }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let here = Path::new(f.file.file_name());
+    let manifests: Vec<Value> = here
+        .ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(root))
+        .filter_map(|d| std::fs::read_to_string(d.join("package.json")).ok())
+        .map(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).unwrap_or_default())
+        .collect();
+    // One that can't be read may name them.
+    if manifests.is_empty() || manifests.iter().any(Value::is_null) {
+        return Vec::new();
+    }
+    let declares = |name: &str| {
+        let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
+        manifests.iter().any(|m| {
+            let lists = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+            m["name"] == name || lists.iter().any(|l| !m[l][name].is_null() || !m[l][&types].is_null())
+        })
+    };
+    let off = disabled(f.text);
+    let is_off = |line: usize| off.iter().any(|(lines, rule)| lines.contains(&line) && rule.as_deref().is_none_or(|r| r == "no-extraneous-dependencies" || r == UNDECLARED));
+    found.retain(|(m, name)| !declares(name) && !is_off(f.line(f.start(*m))));
+    let diagnostic = |(m, name): (P<Node>, &str)| {
+        json!({
+            "range": text::range(f.text, f.start(m), f.end(m)),
+            "severity": 2, "source": SOURCE, "code": UNDECLARED,
+            "message": format!("`{name}` is installed only because another package needs it; add it to package.json."),
+        })
+    };
+    found.into_iter().map(diagnostic).collect()
 }
 
 /// What the rules themselves suggest for a warning.
@@ -121,6 +188,13 @@ fn disabled(source: &str) -> Vec<(Range<usize>, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_module_belongs_to_a_package() {
+        for (module, name) in [("a", Some("a")), ("a/b/c", Some("a")), ("@a/b", Some("@a/b")), ("@a/b/c", Some("@a/b")), ("./a", None), ("node:fs", None), ("#x", None)] {
+            assert_eq!(package(module), name, "{module}");
+        }
+    }
 
     #[test]
     fn comments_turn_rules_off() {

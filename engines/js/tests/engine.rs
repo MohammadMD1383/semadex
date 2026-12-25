@@ -486,6 +486,22 @@ fn mistakes_that_only_types_show_are_warnings() {
     assert!(js["items"].as_array().unwrap().iter().all(|d| d["source"] != "lint"), "{js}");
 }
 
+#[test]
+fn a_package_that_nobody_declares_is_a_warning() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"name": "me", "dependencies": {"known": "1"}, "devDependencies": {"@types/typed": "1"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}, "include": ["src"]}"#),
+        ("node_modules/known/index.d.ts", "export const a: 1;"),
+        ("node_modules/@types/typed/index.d.ts", "export const b: 1;"),
+        ("node_modules/@deep/hidden/index.d.ts", "export const c: 1;"),
+        ("src/a.ts", "import { a } from \"known\";\nimport { b } from \"typed\";\nimport { c } from \"@deep/hidden\";\n// eslint-disable-next-line import/no-extraneous-dependencies\nexport * from \"@deep/hidden\";\nexport const x = [a, b, c];\n"),
+    ]);
+    e.open("src/a.ts");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("src/a.ts")}}));
+    let found: Vec<_> = r["items"].as_array().unwrap().iter().map(|d| (d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"].as_str())).collect();
+    assert_eq!(found, [(3, Some("undeclared-package"))], "{r}");
+}
+
 type Files = std::collections::BTreeMap<String, String>;
 
 fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<Files, String> {
