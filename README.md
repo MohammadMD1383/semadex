@@ -84,13 +84,15 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
+- `fixes` on the name of a function or method changes its signature with all calls, or deletes it
+  when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
+  and name the place, where a call might be missed: a value of unknown type, a computed name.
 
 Known gaps:
 
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
-- Changing a signature, safe delete and overriding a method are not there yet.
 
 ## Licence
 

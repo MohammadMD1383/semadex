@@ -30,6 +30,1049 @@ index f188934..8df6332 100644
          let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
          for span in call_sites {
              let position = offset_to_position(&content, span.start as usize);
+diff --git a/src/code_actions/dispatch.rs b/src/code_actions/dispatch.rs
+index 9927ce0..4eb5fca 100644
+--- a/src/code_actions/dispatch.rs
++++ b/src/code_actions/dispatch.rs
+@@ -163,6 +163,8 @@ static COLLECTORS: &[Collector] = &[
+         &["quickfix", "refactor.rewrite"],
+         Backend::collect_remove_parameter_actions,
+     ),
++    skip_in_template(REWRITE, Backend::collect_delete_actions),
++    skip_in_template(REFACTOR, Backend::collect_override_actions),
+     offer(REWRITE, Backend::collect_generate_constructor_actions),
+     offer(REFACTOR, Backend::collect_generate_getter_setter_actions),
+     offer(REFACTOR, Backend::collect_generate_property_hook_actions),
+diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
+index a8787d0..5dd5d08 100644
+--- a/src/code_actions/mod.rs
++++ b/src/code_actions/mod.rs
+@@ -154,6 +154,7 @@ mod promote_constructor_param;
+ mod pull_up_method;
+ mod remove_incompatible_method_tag;
+ mod remove_parameter;
++mod semadex;
+ mod remove_unused_import;
+ mod remove_unused_member;
+ mod replace_deprecated;
+diff --git a/src/code_actions/remove_parameter/declaration.rs b/src/code_actions/remove_parameter/declaration.rs
+index abec09f..523433d 100644
+--- a/src/code_actions/remove_parameter/declaration.rs
++++ b/src/code_actions/remove_parameter/declaration.rs
+@@ -75,7 +75,7 @@ impl Declaration {
+     }
+ 
+     /// The text of its body, empty for an abstract method.
+-    fn body_text<'c>(&self, content: &'c str) -> &'c str {
++    pub(super) fn body_text<'c>(&self, content: &'c str) -> &'c str {
+         self.body.map_or("", |(start, end)| &content[start..end])
+     }
+ 
+diff --git a/src/code_actions/remove_parameter/mod.rs b/src/code_actions/remove_parameter/mod.rs
+index e1c5f55..cd8e344 100644
+--- a/src/code_actions/remove_parameter/mod.rs
++++ b/src/code_actions/remove_parameter/mod.rs
+@@ -25,6 +25,7 @@
+ 
+ mod declaration;
+ mod rewrite;
++pub(super) mod signature;
+ mod sites;
+ 
+ use std::collections::HashMap;
+@@ -232,14 +233,15 @@ impl Backend {
+         }
+     }
+ 
+-    fn remove_parameter_edit(&self, data: &CodeActionData) -> Result<WorkspaceEdit, String> {
++    pub(super) fn remove_parameter_edit(&self, data: &CodeActionData) -> Result<WorkspaceEdit, String> {
+         const STALE: &str = "the declaration changed since the action was offered";
+         let decl_uri = data.extra["declUri"].as_str().ok_or(STALE)?;
+         let decl_offset = data.extra["declOffset"].as_u64().ok_or(STALE)? as usize;
++        let signature = data.extra["signature"].as_str();
+         let index = data.extra["index"].as_u64().ok_or(STALE)? as usize;
+         let decl_content = self.get_file_content(decl_uri).ok_or(STALE)?;
+         let base = declaration_at(&decl_content, decl_offset).ok_or(STALE)?;
+-        if index >= base.params.len() {
++        if signature.is_none() && index >= base.params.len() {
+             return Err(STALE.to_string());
+         }
+ 
+@@ -273,12 +275,41 @@ impl Backend {
+             }
+         }
+ 
++        let wanted = signature
++            .map(|list| signature::wanted(list, &base, &decl_content))
++            .transpose()?;
++        let place = |uri: &str, content: &str, offset: usize| {
++            let root = self.workspace_root().read().clone();
++            super::semadex::shown_place(uri, content, offset, root.as_deref())
++        };
++        if wanted.is_some()
++            && base.is_method
++            && let Some(class) = self.class_at_offset(decl_uri, decl_offset as u32)
++        {
++            self.declared_once(decl_uri, decl_offset)?;
++            for missed in self.missed_usages(&class, &base.name, true) {
++                let content = self.get_file_content(&missed.uri).ok_or(STALE)?;
++                let at = offset_to_position(&content, missed.offset);
++                let found = ranges.entry(missed.uri.clone()).or_default();
++                if missed.certain {
++                    found.push(Range::new(at, at));
++                } else if !found.iter().any(|r| r.start == at) {
++                    return Err(format!(
++                        "{} may call it, on a value of unknown type or by a computed name",
++                        place(&missed.uri, &content, missed.offset)
++                    ));
++                }
++            }
++        }
+         let mut skipped = 0usize;
+         let mut files: Vec<(String, FileWork)> = Vec::new();
+         for (uri, ranges) in ranges {
+             // A template, a configuration file, or a file Composer installed
+             // is not rewritten; what it calls stays as it is.
+             if !self.is_editable_uri(&uri) {
++                if wanted.is_some() {
++                    return Err(format!("{uri} uses it and is not code of this project"));
++                }
+                 skipped += ranges.len();
+                 continue;
+             }
+@@ -304,7 +335,14 @@ impl Backend {
+                 declarations: Vec::new(),
+                 calls: Vec::new(),
+             };
+-            for found in classify_all(&content, &offsets) {
++            for (found, &offset) in classify_all(&content, &offsets).into_iter().zip(&offsets) {
++                let bare_new = content[..offset].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '\\').trim_end().ends_with("new");
++                if wanted.is_some() && (matches!(found, Found::Unhandled) || matches!(found, Found::Ignored) && bare_new) {
++                    return Err(format!(
++                        "{} uses it without a list of arguments, where its parameters matter too",
++                        place(&uri, &content, offset)
++                    ));
++                }
+                 match found {
+                     Found::Declaration(decl) => {
+                         if !work
+@@ -328,6 +366,20 @@ impl Backend {
+             files.push((uri, work));
+         }
+         files.sort_by(|a, b| a.0.cmp(&b.0));
++        if let Some(wanted) = wanted {
++            let texts: Vec<String> = signature::texts(&base, &decl_content);
++            let named = self.php_version().major >= 8;
++            let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
++            for (uri, work) in &files {
++                let at = |offset| place(uri, &work.content, offset);
++                let mut edits = signature::edits(work, &base, &texts, &wanted, named, &at)?;
++                super::sort_edits_by_position(&mut edits);
++                if let Some(url) = crate::util::parse_url(uri).filter(|_| !edits.is_empty()) {
++                    changes.insert(url, edits);
++                }
++            }
++            return Ok(super::multi_file_edit(changes));
++        }
+ 
+         for (_, work) in &files {
+             for decl in &work.declarations {
+@@ -416,7 +468,7 @@ impl Backend {
+     /// declared around `decl_offset`, as file and name offset.  A method
+     /// that overrides one outside the project has to keep its signature, so
+     /// that refuses the removal.
+-    fn ancestor_declarations(
++    pub(super) fn ancestor_declarations(
+         &self,
+         decl_uri: &str,
+         decl_offset: usize,
+diff --git a/src/code_actions/remove_parameter/signature.rs b/src/code_actions/remove_parameter/signature.rs
+new file mode 100644
+index 0000000..8937fd0
+--- /dev/null
++++ b/src/code_actions/remove_parameter/signature.rs
+@@ -0,0 +1,354 @@
++//! Change signature: a new parameter list for a function or method, and every call to match.
++//!
++//! Uses the declarations and calls that removing a parameter finds. Unlike that, it changes all of
++//! them or none: a call left as it was would pass the wrong values.
++
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::FileWork;
++use super::declaration::Declaration;
++use super::rewrite::{Arg, ByteEdit, body_reads_arguments, body_uses_variable, param_tag_lines};
++use super::sites::CallSite;
++use crate::text_position::byte_range_to_lsp_range;
++
++/// One parameter of the new list.
++#[derive(Debug, Clone, PartialEq)]
++pub(super) struct Wanted {
++    pub(super) name: String,
++    /// The index it has now; `None` for a new one.
++    old: Option<usize>,
++    text: String,
++    /// What a call passes for a new one when it has to.
++    value: Option<String>,
++}
++
++fn tidy(s: &str) -> String {
++    s.split_whitespace().collect::<Vec<_>>().join(" ")
++}
++
++/// The parameter list as written, on one line.
++pub(crate) fn list_at(content: &str, name_start: usize) -> Option<String> {
++    let decl = super::declaration::declaration_at(content, name_start)?;
++    Some(texts(&decl, content).join(", "))
++}
++
++pub(super) fn texts(decl: &Declaration, content: &str) -> Vec<String> {
++    decl.params.iter().map(|p| tidy(&content[p.span.0..p.span.1])).collect()
++}
++
++/// Splits at `at` outside brackets and strings.
++fn cut(s: &str, at: char) -> Vec<&str> {
++    let (mut depth, mut from, mut quote, mut escaped, mut out) = (0i32, 0, None, false, Vec::new());
++    for (i, c) in s.char_indices() {
++        match (quote, c) {
++            (Some(_), _) if escaped => escaped = false,
++            (Some(_), '\\') => escaped = true,
++            (Some(q), _) => {
++                if c == q {
++                    quote = None;
++                }
++            }
++            (None, '\'' | '"') => quote = Some(c),
++            (None, '(' | '[' | '{') => depth += 1,
++            (None, ')' | ']' | '}') => depth -= 1,
++            (None, _) if c == at && depth == 0 => {
++                out.push(&s[from..i]);
++                from = i + c.len_utf8();
++            }
++            _ => {}
++        }
++    }
++    out.push(&s[from..]);
++    out
++}
++
++/// The text before a default value, and that value.
++fn halves(param: &str) -> (String, Option<String>) {
++    let parts = cut(param, '=');
++    (parts[0].trim().to_string(), (parts.len() > 1).then(|| parts[1..].join("=").trim().to_string()))
++}
++
++/// Reads `$b, int $a, string $c = 'x'`, given the declaration there is now.
++pub(super) fn wanted(list: &str, decl: &Declaration, content: &str) -> Result<Vec<Wanted>, String> {
++    let list = list.trim();
++    let list = list.strip_prefix('(').and_then(|l| l.strip_suffix(')')).unwrap_or(list);
++    let now = texts(decl, content);
++    let mut out: Vec<Wanted> = Vec::new();
++    for part in cut(list, ',').into_iter().map(tidy).filter(|p| !p.is_empty()) {
++        let (head, value) = halves(&part);
++        let Some((_, name)) = head.rsplit_once('$').filter(|(_, n)| {
++            !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_')
++        }) else {
++            return Err(format!("`{part}` is no parameter; write them as in `$a, int $b = 0`"));
++        };
++        if out.iter().any(|o| o.name == name) {
++            return Err(format!("`${name}` is there twice"));
++        }
++        let old = decl.params.iter().position(|p| p.name == name);
++        let text = match old {
++            // The name alone keeps the parameter as it is.
++            Some(i) if part == format!("${name}") => now[i].clone(),
++            _ => part.clone(),
++        };
++        if old.is_none() && value.is_none() && !head.contains("...") {
++            return Err(format!("`${name}` is new; say what calls pass for it, as in `{part} = <value>`"));
++        }
++        out.push(Wanted { name: name.to_string(), old, text, value: old.is_none().then_some(value).flatten() });
++    }
++    if out.iter().map(|w| &w.text).eq(&now) {
++        return Err(format!("give the parameters it should have; now they are `{}`", now.join(", ")));
++    }
++    // A default ahead of a parameter that has none can't be used, so calls pass the value.
++    let mut required = false;
++    for w in out.iter_mut().rev() {
++        if halves(&w.text).1.is_none() && !w.text.contains("...") {
++            required = true;
++        } else if required && w.old.is_none() {
++            w.text = halves(&w.text).0;
++        }
++    }
++    let mut optional: Option<&str> = None;
++    for w in &out {
++        if let Some(last) = optional.filter(|_| w.text.contains("...")).or(optional) {
++            if last.starts_with("...") {
++                return Err(format!("`${last}` takes all that is left, so it has to be the last one"));
++            }
++            if halves(&w.text).1.is_none() && !w.text.contains("...") {
++                return Err(format!("`${}` has no default, so it can't come after `${last}`", w.name));
++            }
++        }
++        if w.text.contains("...") {
++            optional = Some("...");
++        } else if halves(&w.text).1.is_some() {
++            optional = Some(&w.name);
++        }
++    }
++    Ok(out)
++}
++
++/// The edits for one file; `Err` says why it can't be done.
++pub(super) fn edits(
++    work: &FileWork,
++    base: &Declaration,
++    base_texts: &[String],
++    wanted: &[Wanted],
++    named: bool,
++    place: &dyn Fn(usize) -> String,
++) -> Result<Vec<TextEdit>, String> {
++    let content = work.content.as_str();
++    let mut found: Vec<ByteEdit> = Vec::new();
++    let mut out: Vec<TextEdit> = Vec::new();
++    for decl in &work.declarations {
++        let at = || place(decl.name_start);
++        if decl.params.len() != base.params.len() {
++            return Err(format!("{} declares it with other parameters", at()));
++        }
++        let body = decl.body_text(content);
++        if body_reads_arguments(body) {
++            return Err(format!("{} reads its arguments by position", at()));
++        }
++        for (i, p) in decl.params.iter().enumerate() {
++            if wanted.iter().any(|w| w.old == Some(i)) {
++                continue;
++            }
++            if p.promoted {
++                return Err(format!("`${}` declares a property at {}", p.name, at()));
++            }
++            if body_uses_variable(body, &p.name) {
++                return Err(format!("`${}` is still used in the body at {}", p.name, at()));
++            }
++            if let Some(doc) = &decl.docblock {
++                let lines = param_tag_lines(&doc.text, &p.name);
++                if !lines.is_empty() {
++                    out.push(doc.remove_lines_edit(content, &lines));
++                }
++            }
++        }
++        for w in wanted.iter().filter(|w| w.old.is_none()) {
++            if body_uses_variable(body, &w.name) {
++                return Err(format!("the body at {} already has a variable `${}`", at(), w.name));
++            }
++        }
++        let own = texts(decl, content);
++        let list = wanted
++            .iter()
++            .map(|w| match w.old {
++                // An override can say it in its own way.
++                Some(i) if w.text == base_texts[i] || own[i] != base_texts[i] => {
++                    let (from, to) = decl.params[i].span;
++                    content[from..to].to_string()
++                }
++                _ => w.text.clone(),
++            })
++            .collect();
++        let spans: Vec<_> = decl.params.iter().map(|p| p.span).collect();
++        found.extend(relist(content, &spans, decl.interior, list));
++    }
++    for call in &work.calls {
++        let list = arguments(content, call, base, wanted, named)
++            .map_err(|why| format!("{} {why}", place(call.interior.0)))?;
++        let spans: Vec<_> = call.args.iter().map(|a| a.span).collect();
++        found.extend(relist(content, &spans, call.interior, list));
++    }
++    found.sort_by_key(|e| (e.start, e.end));
++    if let Some(w) = found.windows(2).find(|w| w[1].start < w[0].end) {
++        return Err(format!("{} is a call inside the arguments of another one; put its result in a variable first", place(w[1].start)));
++    }
++    out.extend(found.into_iter().map(|e| TextEdit {
++        range: byte_range_to_lsp_range(content, e.start, e.end),
++        new_text: e.text,
++    }));
++    Ok(out)
++}
++
++/// The arguments a call passes to the new list.
++fn arguments(
++    content: &str,
++    call: &CallSite,
++    base: &Declaration,
++    wanted: &[Wanted],
++    named: bool,
++) -> Result<Vec<String>, String> {
++    let args = &call.args;
++    let text = |a: &Arg| content[a.span.0..a.span.1].to_string();
++    if args.iter().any(|a| a.unpack) {
++        return Err("unpacks its arguments".into());
++    }
++    let rest = base.params.last().is_some_and(|p| p.variadic).then(|| base.params.len() - 1);
++    // What each parameter gets now.
++    let mut given: Vec<Vec<&Arg>> = vec![Vec::new(); base.params.len()];
++    for (i, a) in args.iter().enumerate() {
++        let to = match &a.name {
++            None => Some(i).filter(|&i| i < base.params.len()).or(rest),
++            Some(n) => base.params.iter().position(|p| p.name == *n),
++        };
++        match to {
++            Some(to) => given[to].push(a),
++            None => return Err("passes an argument no parameter takes".into()),
++        }
++    }
++    let gone = |i: usize| !wanted.iter().any(|w| w.old == Some(i));
++    if given.iter().enumerate().any(|(i, g)| gone(i) && g.iter().any(|a| a.has_side_effects)) {
++        return Err("passes a value whose computing may do something; take it out of the call first".into());
++    }
++    let passed = |w: &Wanted| w.old.is_some_and(|i| !given[i].is_empty());
++    let mut out = Vec::new();
++    let mut by_name = false;
++    for (n, w) in wanted.iter().enumerate() {
++        let later = wanted[n + 1..].iter().any(|l| l.old.is_some_and(|i| given[i].iter().any(|a| a.name.is_none())));
++        let own: Vec<(String, bool)> = match w.old {
++            Some(i) => given[i].iter().map(|a| (text(a), a.name.is_some())).collect(),
++            None => match &w.value {
++                // Its default does, unless something positional follows.
++                Some(v) if later && !by_name || halves(&w.text).1.is_none() => vec![(v.clone(), false)],
++                _ => Vec::new(),
++            },
++        };
++        if own.is_empty() {
++            by_name |= wanted[n + 1..].iter().any(|l| passed(l) || l.old.is_none() && halves(&l.text).1.is_none());
++            continue;
++        }
++        for (value, has_name) in own {
++            if has_name {
++                by_name = true;
++                out.push(value);
++            } else if by_name {
++                if !named || w.text.contains("...") {
++                    return Err("leaves out a parameter before one it passes".into());
++                }
++                out.push(format!("{}: {value}", w.name));
++            } else {
++                out.push(value);
++            }
++        }
++    }
++    Ok(out)
++}
++
++/// Replaces the items of a list, one per line where they were.
++fn relist(content: &str, spans: &[(usize, usize)], interior: (usize, usize), list: Vec<String>) -> Option<ByteEdit> {
++    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
++        let text = list.join(", ");
++        return (!text.is_empty()).then_some(ByteEdit { start: interior.0, end: interior.0, text });
++    };
++    if list.is_empty() {
++        return Some(ByteEdit { start: interior.0, end: interior.1, text: String::new() });
++    }
++    let head = &content[interior.0..first.0];
++    let lines = head.contains('\n') && spans.windows(2).all(|w| content[w[0].1..w[1].0].contains('\n'));
++    let gap = if lines { format!(",\n{}", &head[head.rfind('\n').map_or(0, |i| i + 1)..]) } else { ", ".to_string() };
++    let text = list.join(&gap);
++    (text != content[first.0..last.1]).then_some(ByteEdit { start: first.0, end: last.1, text })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::declaration::declaration_at;
++    use super::super::sites::{Found, classify_all};
++    use super::*;
++
++    fn change(php: &str, name: &str, list: &str) -> Result<String, String> {
++        let base = declaration_at(php, php.find(name).unwrap()).unwrap();
++        let wanted = wanted(list, &base, php)?;
++        let offsets: Vec<usize> = php.match_indices(name).map(|(i, _)| i).collect();
++        let mut work = FileWork { content: php.into(), declarations: vec![], calls: vec![] };
++        for f in classify_all(php, &offsets) {
++            match f {
++                Found::Declaration(d) => work.declarations.push(d),
++                Found::Call(c) => work.calls.push(c),
++                _ => {}
++            }
++        }
++        let mut edits = edits(&work, &base, &texts(&base, php), &wanted, true, &|_| "here".into())?;
++        edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
++        let mut out = php.to_string();
++        for e in edits {
++            let at = |p| crate::text_position::position_to_byte_offset(php, p);
++            out.replace_range(at(e.range.start)..at(e.range.end), &e.new_text);
++        }
++        Ok(out)
++    }
++
++    fn calls(php: &str, list: &str) -> String {
++        let source = format!("<?php\nfunction go(int $a, int $b = 2, int $c = 3) {{}}\n{php}");
++        change(&source, "go", list).unwrap_or_else(|e| panic!("{e}")).lines().skip(2).collect::<Vec<_>>().join("\n")
++    }
++
++    #[test]
++    fn arguments_follow_their_parameters() {
++        assert_eq!(calls("go(1, 4, 5);", "$a, $c, $b"), "go(1, 5, 4);");
++        assert_eq!(calls("go(1);", "$a, $c, $b"), "go(1);");
++        assert_eq!(calls("go(1, 4);", "$a, $c, $b"), "go(1, b: 4);");
++        assert_eq!(calls("go(1, c: 5);", "$a, $c"), "go(1, c: 5);");
++        assert_eq!(calls("go(1, 4, 5);", "$a, $c"), "go(1, 5);");
++        assert_eq!(calls("go(\n    1,\n    4,\n);", "$a"), "go(\n    1,\n);");
++    }
++
++    #[test]
++    fn a_new_parameter_is_passed_only_where_it_has_to_be() {
++        assert_eq!(calls("go(1);", "$a, $b, $c, bool $d = true"), "go(1);");
++        assert_eq!(calls("go(1, 4);", "$a, bool $d = true, $b, $c"), "go(1, true, 4);");
++        assert_eq!(calls("go(1);", "bool $d = true, $a, $b, $c"), "go(true, 1);");
++        let php = "<?php\nfunction go() {}\ngo();";
++        assert_eq!(change(php, "go", "array $x = [1, 2]").unwrap(), "<?php\nfunction go(array $x = [1, 2]) {}\ngo();");
++    }
++
++    #[test]
++    fn what_would_break_is_refused() {
++        let php = "<?php\nfunction go(int $a, int $b) { return $b; }\ngo(1, 2);";
++        let why = |php, list| change(php, "go", list).unwrap_err();
++        assert!(why(php, "$a").contains("still used"));
++        assert!(why(php, "$a, $b, $c").contains("is new"));
++        assert!(why(php, "$a, $b").contains("now they are `int $a, int $b`"));
++        assert!(why(php, "int $a = 1, $b").contains("can't come after"));
++        assert!(why("<?php\nfunction go($a, $b) {}\ngo(...$x);", "$b, $a").contains("unpacks"));
++        assert!(why("<?php\nfunction go($a, $b) {}\ngo(1, g());", "$a").contains("may do something"));
++        assert!(why("<?php\nfunction go($a, $b) {}\ngo(go(1, 2), 3);", "$b, $a").contains("inside the arguments"));
++    }
++
++    #[test]
++    fn a_variadic_parameter_keeps_its_arguments() {
++        let php = "<?php\nfunction go($a, $b, ...$r) {}\ngo(1, 2, 3, 4);";
++        assert_eq!(change(php, "go", "$b, $a, ...$r").unwrap(), "<?php\nfunction go($b, $a, ...$r) {}\ngo(2, 1, 3, 4);");
++    }
++}
+diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
+new file mode 100644
+index 0000000..4415753
+--- /dev/null
++++ b/src/code_actions/semadex.rs
+@@ -0,0 +1,521 @@
++//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
++//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
++//!
++//! They are offered for a cursor, not a selection: a whole line would list every method a class
++//! inherits.
++
++use std::collections::{HashMap, HashSet};
++use std::path::Path;
++
++use mago_span::{HasSpan, Span};
++use mago_syntax::cst::class_like::member::ClassLikeMember;
++use mago_syntax::cst::class_like::property::Property;
++use mago_syntax::cst::{ClassLikeMemberSelector, Node, Program, Sequence, Statement};
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::cursor_context::innermost_at;
++use super::remove_parameter::signature;
++use super::{CodeActionData, make_code_action_data};
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::diagnostics::unused_private_members::{item_removal, line_removal};
++use crate::class_lookup::Fqn;
++use crate::inheritance::{ancestors, supertypes, used_traits_deep};
++use crate::signature_render::{detect_class_indent, format_params, format_return_type};
++use crate::symbol_map::SymbolKind;
++use crate::symbol_map::docblock::get_docblock_text_with_offset;
++use crate::text_position::{byte_range_to_lsp_range, offset_to_position, position_to_byte_offset};
++use crate::types::{ClassInfo, ClassLikeKind, MethodInfo, Visibility};
++
++const DELETE: &str = "semadex.delete";
++const SIGNATURE: &str = "semadex.signature";
++const STALE: &str = "the declaration changed since this was offered";
++/// Longest list of usages in a refusal.
++const SHOWN: usize = 5;
++
++#[derive(Clone, Copy, PartialEq)]
++enum What {
++    Class,
++    Function,
++    Method,
++    Property,
++    Constant,
++}
++
++/// A declaration whose name is at the cursor.
++struct Target {
++    what: What,
++    name: String,
++    name_start: usize,
++    removal: (usize, usize),
++    /// Nothing else is declared in the file.
++    alone: bool,
++}
++
++impl Backend {
++    /// Refuses a member of a class that is declared twice, for one PHP version each: which of them a
++    /// usage means can't be told.
++    pub(super) fn declared_once(&self, uri: &str, offset: usize) -> Result<(), String> {
++        let ctx = self.file_context(uri);
++        let Some(class) = ctx.classes.iter().find(|c| (c.start_offset..c.end_offset).contains(&(offset as u32))) else {
++            return Ok(());
++        };
++        let Some(content) = self.get_file_content(uri) else { return Ok(()) };
++        let mut count = 0;
++        crate::parser::with_parsed_program(&content, "declared_once", |program, _| {
++            walk(Node::Program(program), &mut |node| {
++                count += usize::from(match node {
++                    Node::Class(c) => c.name.value == class.name.as_bytes(),
++                    Node::Trait(c) => c.name.value == class.name.as_bytes(),
++                    _ => false,
++                });
++            });
++        });
++        if count > 1 {
++            return Err(format!("`{}` is declared more than once in the file", class.name));
++        }
++        Ok(())
++    }
++
++    /// The edit of a refactoring that can say why it is refused; `None` for every other action.
++    pub fn resolve_refactoring(&self, action: &CodeAction) -> Option<Result<WorkspaceEdit, String>> {
++        let raw = action.data.clone()?;
++        let mut data: CodeActionData = serde_json::from_value(raw.clone()).ok()?;
++        let content = self.get_file_content(&data.uri)?;
++        let _scope = self.enter_request_scope_borrowed(&data.uri, &content);
++        match data.action_kind.as_str() {
++            DELETE => Some(self.delete_unused(&data, &content)),
++            SIGNATURE => {
++                data.extra["signature"] = raw["newName"].clone();
++                Some(self.remove_parameter_edit(&data).map_err(|e| format!("the signature was not changed: {e}")))
++            }
++            super::remove_parameter::ACTION_KIND => Some(self.remove_parameter_edit(&data)),
++            _ => None,
++        }
++    }
++
++    pub(crate) fn collect_override_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start != params.range.end {
++            return;
++        }
++        let offset = position_to_byte_offset(content, params.range.start);
++        let on_name = crate::parser::with_parsed_program(content, "override", |program, content| {
++            target_at(program, content, offset).is_some_and(|t| t.what == What::Class)
++        });
++        let ctx = self.file_context_at(uri, offset as u32);
++        let Some(class) = crate::class_lookup::find_class_at_offset(&ctx.classes, offset as u32) else {
++            return;
++        };
++        if !on_name || class.kind != ClassLikeKind::Class {
++            return;
++        }
++        let Ok(doc) = uri.parse::<Uri>() else { return };
++        let loader = self.resolved_class_loader(&ctx);
++        let mut seen: HashSet<String> = class.methods.iter().map(|m| m.name.to_lowercase()).collect();
++        let at = offset_to_position(content, class.end_offset as usize - 1);
++        for (_, parent) in ancestors(class, &loader) {
++            let traits = used_traits_deep(&parent.used_traits, &loader);
++            for owner in std::iter::once(&parent).chain(traits.iter().map(|(_, t)| t)) {
++                for m in &owner.methods {
++                    if !seen.insert(m.name.to_lowercase())
++                        || m.is_final
++                        || m.is_virtual
++                        || m.is_abstract
++                        || m.visibility == Visibility::Private
++                    {
++                        continue;
++                    }
++                    let text = override_of(m, class, content, &ctx.use_map, &ctx.namespace);
++                    let edit = TextEdit { range: Range::new(at, at), new_text: text };
++                    out.push(CodeActionResponse::CodeAction(CodeAction {
++                        title: format!("Override '{}' of {}", m.name, parent.name),
++                        kind: Some(CodeActionKind::Refactor),
++                        edit: Some(super::single_file_edit(doc.clone(), vec![edit])),
++                        ..CodeAction::default()
++                    }));
++                }
++            }
++        }
++    }
++
++    pub(crate) fn collect_delete_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start != params.range.end || !self.is_editable_uri(uri) {
++            return;
++        }
++        let offset = position_to_byte_offset(content, params.range.start);
++        let Some(t) = crate::parser::with_parsed_program(content, "delete", |program, content| {
++            target_at(program, content, offset)
++        }) else {
++            return;
++        };
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title: format!("Safe delete '{}'", t.name),
++            kind: Some(CodeActionKind::RefactorRewrite),
++            data: Some(make_code_action_data(DELETE, uri, &params.range, serde_json::json!({"name": t.name}))),
++            ..CodeAction::default()
++        }));
++        let fixed = t.name.starts_with("__") && !t.name.eq_ignore_ascii_case("__construct");
++        if !matches!(t.what, What::Function | What::Method) || fixed {
++            return;
++        }
++        let Some(list) = signature::list_at(content, t.name_start) else { return };
++        let extra = serde_json::json!({"declUri": uri, "declOffset": t.name_start, "index": 0});
++        let mut data = make_code_action_data(SIGNATURE, uri, &params.range, extra);
++        data["newName"] = list.into();
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title: format!("Change signature of '{}'", t.name),
++            kind: Some(CodeActionKind::RefactorRewrite),
++            data: Some(data),
++            ..CodeAction::default()
++        }));
++    }
++
++    fn delete_unused(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
++        let offset = position_to_byte_offset(content, data.range.start);
++        let t = crate::parser::with_parsed_program(content, "delete", |program, content| {
++            target_at(program, content, offset)
++        })
++        .filter(|t| data.extra["name"].as_str() == Some(t.name.as_str()))
++        .ok_or(STALE)?;
++        let doc = data.uri.parse::<Uri>().map_err(|_| STALE)?;
++        let refuse = |why: String| Err(format!("`{}` was not deleted: {why}", t.name));
++        if let Err(why) = self.declared_once(&data.uri, t.name_start) {
++            return refuse(why);
++        }
++        if t.what == What::Method {
++            if t.name.starts_with("__") {
++                return refuse("PHP calls it by itself".into());
++            }
++            match self.ancestor_declarations(&data.uri, t.name_start, &t.name) {
++                Ok(above) if above.is_empty() => {}
++                _ => return refuse("it overrides or implements a method of a parent, an interface or a trait".into()),
++            }
++        }
++
++        let at = offset_to_position(content, t.name_start);
++        let inside = |l: &Location| {
++            l.uri.as_str() == data.uri && {
++                let start = position_to_byte_offset(content, l.range.start);
++                t.removal.0 <= start && start < t.removal.1
++            }
++        };
++        // With the declarations, so that overrides below count as usages.
++        let mut used: Vec<(String, u32)> = self
++            .find_references(&data.uri, content, at, true)
++            .unwrap_or_default()
++            .iter()
++            .filter(|l| !inside(l))
++            .map(|l| (l.uri.to_string(), l.range.start.line + 1))
++            .collect();
++        let known: HashSet<(String, u32)> = used.iter().cloned().collect();
++        if t.what == What::Method || t.what == What::Property || t.what == What::Constant {
++            let class = self.class_at_offset(&data.uri, t.name_start as u32);
++            for m in class.iter().flat_map(|c| self.missed_usages(c, t.name.trim_start_matches('$'), t.what == What::Method)) {
++                let removed = m.uri == data.uri && (t.removal.0..t.removal.1).contains(&m.offset);
++                if !removed && !known.contains(&(m.uri.clone(), m.line)) {
++                    used.push((m.uri, m.line));
++                }
++            }
++        }
++        // A callable or a class name in a string is a usage no index has.
++        let name = t.name.trim_start_matches('$');
++        for uri in self.uris_with_symbol_maps() {
++            if !self.is_editable_uri(&uri) {
++                continue;
++            }
++            let Some(text) = self.get_file_content(&uri) else { continue };
++            for (i, _) in text.match_indices(name) {
++                let removed = uri == data.uri && (t.removal.0..t.removal.1).contains(&i);
++                if !removed && is_whole_string(&text, i, i + name.len()) {
++                    used.push((uri.clone(), text[..i].matches('\n').count() as u32 + 1));
++                }
++            }
++        }
++        used.sort();
++        used.dedup();
++        if !used.is_empty() {
++            let root = self.workspace_root().read().clone();
++            let places: Vec<String> = used
++                .iter()
++                .take(SHOWN)
++                .map(|(uri, line)| format!("{}:{line}", shown(uri, root.as_deref())))
++                .collect();
++            let more = used.len().saturating_sub(SHOWN);
++            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
++            return refuse(format!("it is used, or may be, at {}{more}", places.join(", ")));
++        }
++        if t.alone && self.workspace_root().read().is_some() {
++            let delete = DocumentChange::DeleteFile(DeleteFile { uri: doc, options: None, annotation_id: None });
++            return Ok(super::document_changes_edit([delete], []));
++        }
++        let range = byte_range_to_lsp_range(content, t.removal.0, t.removal.1);
++        Ok(super::single_file_edit(doc, vec![TextEdit { range, new_text: String::new() }]))
++    }
++}
++
++/// A place that a search for usages leaves out because it can't tell what the place means.
++pub(super) struct Missed {
++    pub(super) uri: String,
++    pub(super) offset: usize,
++    pub(super) line: u32,
++    /// It does mean the one searched for: a call in other letter case, or an anonymous class that
++    /// overrides it.
++    pub(super) certain: bool,
++}
++
++impl Backend {
++    /// Where a member of `class` may be used beyond what [`Self::find_references`] says: on a value
++    /// without a known type, by a name put together at run time, or in an anonymous class.
++    pub(super) fn missed_usages(&self, class: &ClassInfo, name: &str, method: bool) -> Vec<Missed> {
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let own = class.fqn().to_string();
++        let above = |c: &ClassInfo| -> HashSet<String> {
++            let up = supertypes(c, &loader).into_iter().map(|(_, s)| s.fqn().to_ascii_lowercase());
++            up.chain([c.fqn().to_ascii_lowercase()]).collect()
++        };
++        let mine = above(class);
++        let related = |fqn: &str| {
++            mine.contains(&fqn.to_ascii_lowercase())
++                || loader(Fqn::new(fqn)).is_some_and(|c| above(&c).contains(&own.to_ascii_lowercase()))
++        };
++        // The classes above that have it too: overriding theirs is overriding this one.
++        let declaring: HashSet<String> = supertypes(class, &loader)
++            .into_iter()
++            .map(|(_, s)| s)
++            .filter(|s| s.methods.iter().any(|m| m.name.eq_ignore_ascii_case(name)))
++            .map(|s| s.fqn().to_ascii_lowercase())
++            .chain([own.to_ascii_lowercase()])
++            .collect();
++        let mut out = Vec::new();
++        for (uri, map) in self.user_file_symbol_maps() {
++            let accesses = map.member_access_indices(name);
++            let Some(text) = self.get_file_content(&uri) else { continue };
++            let dynamic = method && ["->$", "->{", "::$", "::{"].iter().any(|s| text.contains(s));
++            let anonymous = method && text.contains("new class");
++            // PHP takes method names in any case.
++            let other_case = |n: &str| method && n != name && n.eq_ignore_ascii_case(name);
++            let recased = map.spans.iter().any(|s| matches!(&s.kind, SymbolKind::MemberAccess { member_name, .. } if other_case(member_name)));
++            if accesses.is_empty() && !dynamic && !anonymous && !recased {
++                continue;
++            }
++            let ctx = self.file_context(&uri);
++            let _scope = self.enter_request_scope_borrowed(&uri, &text);
++            let mut add = |offset: usize, certain| {
++                let line = text[..offset].matches('\n').count() as u32 + 1;
++                out.push(Missed { uri: uri.clone(), offset, line, certain });
++            };
++            if let Some(source) = map.source(&text) {
++                for &i in accesses {
++                    let span = &map.spans[i];
++                    let SymbolKind::MemberAccess { subject_text, is_static, is_method_call, is_array_callable: false, .. } = &span.kind else {
++                        continue;
++                    };
++                    let subject = subject_text.as_str(source);
++                    if *is_method_call == method
++                        && self.resolve_subject_to_fqns(subject, *is_static, &ctx, span.start, &text).is_empty()
++                    {
++                        add(span.start as usize, false);
++                    }
++                }
++                for span in map.spans.iter().filter(|_| recased) {
++                    let SymbolKind::MemberAccess { subject_text, member_name, is_static, is_method_call: true, .. } = &span.kind else {
++                        continue;
++                    };
++                    if other_case(member_name) {
++                        let on = self.resolve_subject_to_fqns(subject_text.as_str(source), *is_static, &ctx, span.start, &text);
++                        if on.is_empty() || on.iter().any(|f| related(f)) {
++                            add(span.start as usize, !on.is_empty());
++                        }
++                    }
++                }
++            }
++            if anonymous {
++                for (i, word) in text.match_indices(name) {
++                    let declares = text[..i].trim_end().trim_end_matches('&').trim_end().ends_with("function")
++                        && text[i + word.len()..].trim_start().starts_with('(');
++                    if declares
++                        && self.class_at_offset(&uri, i as u32).is_some_and(|c| {
++                            c.name.starts_with("__anonymous") && above(&c).iter().any(|a| declaring.contains(a))
++                        })
++                    {
++                        add(i, true);
++                    }
++                }
++            }
++            if dynamic {
++                for (at, object, is_static) in dynamic_calls(&text, name) {
++                    let subject = &text[object.0..object.1];
++                    if self.resolve_subject_to_fqns(subject, is_static, &ctx, at as u32, &text).iter().any(|f| related(f)) {
++                        add(at, false);
++                    }
++                }
++            }
++        }
++        out
++    }
++}
++
++/// The calls whose name is computed and can come out as `name`: where, on what, and whether static.
++fn dynamic_calls(content: &str, name: &str) -> Vec<(usize, (usize, usize), bool)> {
++    let mut out = Vec::new();
++    crate::parser::with_parsed_program(content, "dynamic_calls", |program, content| {
++        walk(Node::Program(program), &mut |node| {
++            let (object, selector, is_static) = match node {
++                Node::MethodCall(c) => (c.object.span(), &c.method, false),
++                Node::NullSafeMethodCall(c) => (c.object.span(), &c.method, false),
++                Node::StaticMethodCall(c) => (c.class.span(), &c.method, true),
++                _ => return,
++            };
++            if matches!(selector, ClassLikeMemberSelector::Identifier(_)) {
++                return;
++            }
++            let at = selector.span();
++            let computed = &content[at.start.offset as usize..at.end.offset as usize];
++            // `{'get' . $x}` can't be `setName`.
++            let start = computed.trim_start_matches(['{', ' ']);
++            let fits = match start.strip_prefix(['\'', '"']) {
++                Some(rest) => {
++                    let fixed = rest.split(['\'', '"', '$', '{', '\\']).next().unwrap_or("");
++                    name.len() >= fixed.len() && name.is_char_boundary(fixed.len()) && name[..fixed.len()].eq_ignore_ascii_case(fixed)
++                }
++                None => true,
++            };
++            if fits {
++                out.push((at.start.offset as usize, (object.start.offset as usize, object.end.offset as usize), is_static));
++            }
++        });
++    });
++    out
++}
++
++fn walk<'ast, 'arena>(node: Node<'ast, 'arena>, f: &mut impl FnMut(Node<'ast, 'arena>)) {
++    f(node);
++    node.visit_children(|child| walk(child, f));
++}
++
++/// A file as the user knows it.
++fn shown(uri: &str, root: Option<&Path>) -> String {
++    let Some(path) = crate::util::uri_to_path(uri) else { return uri.to_string() };
++    root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(&path).display().to_string()
++}
++
++pub(super) fn shown_place(uri: &str, content: &str, offset: usize, root: Option<&Path>) -> String {
++    format!("{}:{}", shown(uri, root), content[..offset].matches('\n').count() + 1)
++}
++
++/// `'name'`, `'A::name'` or `'A\name'`: the end of a quoted string.
++fn is_whole_string(text: &str, start: usize, end: usize) -> bool {
++    let Some(quote @ (b'\'' | b'"')) = text.as_bytes().get(end) else { return false };
++    let before = &text.as_bytes()[..start];
++    before.last() == Some(quote) || before.ends_with(b"::") || before.ends_with(b"\\")
++}
++
++fn override_of(
++    m: &MethodInfo,
++    class: &ClassInfo,
++    content: &str,
++    use_map: &HashMap<String, String>,
++    namespace: &Option<String>,
++) -> String {
++    let indent = detect_class_indent(content, class);
++    let visibility = if m.visibility == Visibility::Protected { "protected" } else { "public" };
++    let is_static = if m.is_static { "static " } else { "" };
++    let returns = format_return_type(m, use_map, namespace);
++    let silent = ["void", "never"].iter().any(|t| returns.trim_start_matches([':', ' ']) == *t)
++        || ["__construct", "__destruct", "__clone"].iter().any(|n| m.name.eq_ignore_ascii_case(n));
++    let given: Vec<String> = m
++        .parameters
++        .iter()
++        .map(|p| format!("{}${}", if p.is_variadic { "..." } else { "" }, p.name.trim_start_matches('$')))
++        .collect();
++    format!(
++        "\n{indent}{visibility} {is_static}function {}({}){returns}\n{indent}{{\n{indent}{indent}{}parent::{}({});\n{indent}}}\n",
++        m.name,
++        format_params(m, use_map, namespace),
++        if silent { "" } else { "return " },
++        m.name,
++        given.join(", "),
++    )
++}
++
++/// The declaration whose name holds `offset`.
++fn target_at(program: &Program<'_>, content: &str, offset: usize) -> Option<Target> {
++    let trivia = program.trivia.as_slice();
++    let on = |s: Span| s.start.offset as usize <= offset && offset <= s.end.offset as usize;
++    let whole = |node: &dyn Fn() -> Span, doc: Option<u32>| {
++        let s = node();
++        (doc.unwrap_or(s.start.offset), s.end.offset)
++    };
++    let target = |what, name: &[u8], at: Span, removal: (u32, u32)| Target {
++        what,
++        name: bytes_to_str(name).to_string(),
++        name_start: at.start.offset as usize,
++        removal: (removal.0 as usize, removal.1 as usize),
++        alone: false,
++    };
++    macro_rules! full {
++        ($n:expr) => {
++            whole(&|| $n.span(), get_docblock_text_with_offset(trivia, content, $n).map(|(_, o)| o))
++        };
++    }
++    macro_rules! named {
++        ($what:expr, $n:expr) => {{
++            let (from, to) = full!($n);
++            on($n.name.span).then(|| target($what, $n.name.value, $n.name.span, line_removal(content, from, to)))
++        }};
++    }
++    let member = |members: &Sequence<'_, ClassLikeMember<'_>>| {
++        members.iter().find_map(|m| match m {
++            ClassLikeMember::Method(m) => named!(What::Method, m),
++            ClassLikeMember::Constant(c) => {
++                let items: Vec<_> = c.items.iter().map(|i| (i.span().start.offset, i.span().end.offset)).collect();
++                let i = c.items.iter().position(|i| on(i.name.span))?;
++                let name = &c.items.iter().nth(i)?.name;
++                Some(target(What::Constant, name.value, name.span, item_removal(content, full!(c), &items, i)))
++            }
++            ClassLikeMember::Property(p @ Property::Plain(plain)) => {
++                let items: Vec<_> = plain.items.iter().map(|i| (i.span().start.offset, i.span().end.offset)).collect();
++                let i = plain.items.iter().position(|i| on(i.variable().span))?;
++                let v = plain.items.iter().nth(i)?.variable();
++                Some(target(What::Property, v.name, v.span, item_removal(content, full!(p), &items, i)))
++            }
++            _ => None,
++        })
++    };
++    let mut found = innermost_at(program, offset as u32, |node| match node {
++        Node::Function(f) => named!(What::Function, f),
++        Node::Class(c) => named!(What::Class, c).or_else(|| member(&c.members)),
++        Node::Interface(c) => named!(What::Class, c).or_else(|| member(&c.members)),
++        Node::Trait(c) => named!(What::Class, c).or_else(|| member(&c.members)),
++        Node::Enum(c) => named!(What::Class, c).or_else(|| member(&c.members)),
++        _ => None,
++    })?;
++    found.alone = found.what == What::Class && only_statement(program.statements.iter());
++    Some(found)
++}
++
++/// Whether a file holds one declaration and nothing that runs.
++fn only_statement<'a, 'b: 'a>(statements: impl Iterator<Item = &'a Statement<'b>>) -> bool {
++    let mut count = 0;
++    for s in statements {
++        match s {
++            Statement::OpeningTag(_) | Statement::ClosingTag(_) | Statement::Declare(_) | Statement::Use(_) | Statement::Noop(_) => {}
++            Statement::Inline(i) if i.value.trim_ascii().is_empty() => {}
++            Statement::Namespace(n) => count += if only_statement(n.statements().iter()) { 1 } else { 2 },
++            _ => count += 1,
++        }
++    }
++    count == 1
++}
 diff --git a/src/diagnostics/type_errors/arguments.rs b/src/diagnostics/type_errors/arguments.rs
 index 466d203..6535a48 100644
 --- a/src/diagnostics/type_errors/arguments.rs
