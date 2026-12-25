@@ -892,6 +892,7 @@ mod tests {
     #[test]
     fn extract_assist_kinds_carry_a_stable_suffix() {
         let assist = |id: &'static str, kind| ide::Assist {
+            new_name: None,
             id,
             label: "提取为局部变量".to_owned(),
             kind,

@@ -77,7 +77,15 @@ pub(super) fn surround_with(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(stmts) = selected_statements(ctx) else {
         return;
     };
-    if declarations_escape(&stmts) {
+    if declarations_escape(&stmts)
+        || stmts
+            .iter()
+            .any(|s| s.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+        || stmts.iter().any(|s| {
+            s.children()
+                .any(|c| c.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+        })
+    {
         return;
     }
     let (Some(first), Some(last)) = (stmts.first(), stmts.last()) else {
@@ -101,6 +109,13 @@ pub(super) fn surround_with(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     } else {
         "this".to_owned()
     };
+    // semadex: `e` may be the exception of a `catch` around it.
+    let words = super::refactor::local_names_around(ctx, first);
+    let caught = ["e", "e2", "e3", "exception"];
+    let caught = caught
+        .iter()
+        .find(|name| !words.iter().any(|w| w == **name));
+    let caught = caught.unwrap_or(&"caught");
     let wrappers: Vec<(&'static str, String, String)> = vec![
         (
             "surround_if",
@@ -121,7 +136,7 @@ pub(super) fn surround_with(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             "surround_try_catch",
             base_db::trs!("用 try / catch 包裹", "Surround with try / catch").to_owned(),
             format!(
-                "try {{\n{indent}    {inner}\n{indent}}} catch (Exception e) {{\n{indent}    throw new RuntimeException(e);\n{indent}}}"
+                "try {{\n{indent}    {inner}\n{indent}}} catch (Exception {caught}) {{\n{indent}    throw new RuntimeException({caught});\n{indent}}}"
             ),
         ),
         (

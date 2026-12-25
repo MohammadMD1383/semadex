@@ -65,6 +65,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   test stops there.
 - `kotlin/crates/ide/src/java_stubs.rs`, `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs`, `kotlin/crates/hir/src/lib.rs`: the request
   `semadex/javaStubs`, which writes Kotlin files down as Java declarations.
+- `java/crates/ide/src/assists*`, `hierarchy_refactor.rs`: refactorings that broke the code are fixed or no longer
+  offered, among them extracting from a `case`, a `super(…)` call or an anonymous class, fields for values that
+  change, generic constructors and methods, and enums whose constants implement a method. What is extracted can
+  get another name (`newName` in the data of the action; `assist_with_name` in `lib.rs`, `handlers.rs`).
+  `ide-diagnostics/src/typeck.rs` tells which methods a class has to implement.
 - `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
   across the modules of a multiplatform project.
 - `kotlin/crates/hir-ty/src/infer/{expressions,flow,property_paths}.rs`: `this.x = value` smart-casts `x`.

@@ -3860,7 +3860,7 @@ fn assist_extract_field_replace_all_occurrences() {
     let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
     assert_eq!(
         text,
-        "class Main {\n    private final int size = size();\n\n    int f() {\n        return size + size;\n    }\n    int size() { return 1; }\n}\n"
+        "class Main {\n    private int size;\n\n    int f() {\n        this.size = size();\n        return size + size;\n    }\n    int size() { return 1; }\n}\n"
     );
 }
 
@@ -7045,4 +7045,93 @@ fn assist_extract_variable_replace_all_not_before_constructor_call() {
         variants[1].1,
         "class Main {\n    static int sg() { return 1; }\n    static void use(int x) {}\n    Main(int a) {}\n    Main() {\n        this(sg());\n        int sg = sg();\n        int a = sg;\n        use(sg);\n    }\n}\n"
     );
+}
+
+/// semadex: what random tries on real projects found.
+fn offered_on(source: &str, selected: &str, id: &str) -> Vec<String> {
+    let fx = fixture(source);
+    let file_id = fx.files[0].file_id;
+    let text = base_db::source_file(&fx.db, file_id)
+        .unwrap()
+        .text(&fx.db)
+        .to_string();
+    let start = syntax::TextSize::from(text.find(selected).unwrap() as u32);
+    let range = TextRange::at(start, syntax::TextSize::of(selected));
+    let range = crate::FileRange { file_id, range };
+    let found = crate::assists::assists(&fx.db, range);
+    let found = found.iter().filter(|a| a.id == id);
+    found
+        .map(|a| apply_change(&fx, &a.change).remove(0).1)
+        .collect()
+}
+
+#[test]
+fn only_constants_are_extracted_from_a_case_label() {
+    let source = "class A {\n    int f(int a) {\n        switch (a) {\n            case 41 + 1: return 1;\n        }\n        return 0;\n    }\n}\n";
+    for id in ["extract_method", "extract_field", "extract_variable"] {
+        assert!(offered_on(source, "41 + 1", id).is_empty(), "{id}");
+    }
+    assert_eq!(offered_on(source, "41 + 1", "extract_constant").len(), 1);
+}
+
+#[test]
+fn a_constant_goes_above_the_field_that_uses_it() {
+    let source = "class A {\n    static final int B = 41;\n}\n";
+    assert_eq!(
+        offered_on(source, "41", "extract_constant"),
+        ["class A {\n    private static final int EXTRACTED = 41;\n    static final int B = EXTRACTED;\n}\n"]
+    );
+}
+
+#[test]
+fn a_method_declares_the_variable_it_gives_a_first_value() {
+    let source = "class A {\n    int f(int a) {\n        int b;\n        b = a + 1;\n        return b;\n    }\n}\n";
+    let text = offered_on(source, "b = a + 1;", "extract_method").remove(0);
+    assert!(text.contains("b = extracted(a);"), "{text}");
+    assert!(
+        text.contains(
+            "private int extracted(int a) {\n        int b;\n        b = a + 1;\n        return b;"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn constants_of_an_enum_implement_its_methods() {
+    let source = "enum A implements Runnable {\n    B { public void run() {} };\n}\n";
+    assert!(offered_on(source, "A ", "implement_methods").is_empty());
+}
+
+#[test]
+fn a_field_is_final_only_if_every_constructor_sets_it() {
+    let source = "class A {\n    A(int one) {}\n    A() {}\n}\n";
+    let text = offered_on(source, "one", "field_from_parameter").remove(0);
+    assert!(text.contains("private int one;"), "{text}");
+    let source = "class A {\n    A(int one) {}\n    A() { this(1); }\n}\n";
+    let text = offered_on(source, "one", "field_from_parameter").remove(0);
+    assert!(text.contains("private final int one;"), "{text}");
+}
+
+#[test]
+fn what_is_extracted_gets_the_chosen_name() {
+    let source = "class A {\n    int f(String a) {\n        int b = 1;\n        return a.length() + b;\n    }\n}\n";
+    let fx = fixture(source);
+    let file_id = fx.files[0].file_id;
+    let start = syntax::TextSize::from(source.find("a.length()").unwrap() as u32);
+    let range = TextRange::at(start, syntax::TextSize::of("a.length()"));
+    let range = crate::FileRange { file_id, range };
+    let found = crate::assists::assists(&fx.db, range);
+    let assist = found.iter().find(|a| a.id == "extract_variable").unwrap();
+    let named = |name| crate::assists::with_name(&fx.db, range, assist, name);
+    let change = named("size").unwrap();
+    let text = apply_change(&fx, &change).remove(0).1;
+    assert!(
+        text.contains("int size = a.length();\n        return size + b;"),
+        "{text}"
+    );
+    assert_eq!(
+        named("b").unwrap_err(),
+        "`b` is something else there already"
+    );
+    assert_eq!(named("class").unwrap_err(), "`class` is no name for it");
 }

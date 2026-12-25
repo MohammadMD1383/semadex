@@ -1011,6 +1011,16 @@ impl Analysis {
         self.with_db(|db| assists::assists(db, range))
     }
 
+    /// semadex: the change of an assist, with a chosen name for what it makes.
+    pub fn assist_with_name(
+        &self,
+        range: FileRange,
+        assist: &Assist,
+        name: &str,
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| assists::with_name(db, range, assist, name))
+    }
+
     /// 提取接口对话框的数据：候选接口名、包和可以提取的方法。
     pub fn extract_interface_info(
         &self,
