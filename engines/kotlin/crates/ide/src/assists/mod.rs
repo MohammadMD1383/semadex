@@ -5,6 +5,7 @@
 
 mod convert;
 mod extract;
+mod hierarchy;
 mod inline;
 mod members;
 mod quickfix;
@@ -96,9 +97,13 @@ struct Context<'db> {
 type Make = fn(&Context<'_>) -> Vec<Offer>;
 
 /// What makes offers, with how their ids start.
-const ASSISTS: [(&[&str], Make); 9] = [
+const ASSISTS: [(&[&str], Make); 10] = [
     (&["fix.", "create."], quickfix::offers),
     (&["implement", "override"], members::offers),
+    (
+        &["extract.interface", "pull.up", "push.down"],
+        hierarchy::offers,
+    ),
     (&["extract.variable"], |c| {
         extract::variable(c).into_iter().collect()
     }),
@@ -593,6 +598,8 @@ struct Changes<'a, 'db> {
     created: Vec<(std::path::PathBuf, String)>,
     /// The code that a file has the imports for, by where it starts.
     imported: Vec<(FileId, usize)>,
+    /// What goes along, so it can be private.
+    moving: Vec<ItemLocation>,
 }
 
 impl<'a, 'db> Changes<'a, 'db> {
@@ -604,6 +611,7 @@ impl<'a, 'db> Changes<'a, 'db> {
             imports: Vec::new(),
             created: Vec::new(),
             imported: Vec::new(),
+            moving: Vec::new(),
         }
     }
 
@@ -669,7 +677,7 @@ impl<'a, 'db> Changes<'a, 'db> {
             .to_string();
         let known = imports_in(&there);
         let carried = carried_imports(owner, code);
-        for declaration in names_of_others(owner, code)? {
+        for declaration in names_beside(owner, code, &self.moving)? {
             let name = hir::item_tree(owner.db, declaration.container)
                 .item(declaration.item)
                 .name;
@@ -796,6 +804,14 @@ fn is_directly_in(import: &str, package: &str) -> bool {
 
 /// The top-level declarations that `code` names and that are not in it.
 fn names_of_others(owner: &Context<'_>, code: SyntaxNode<'_>) -> Result<Vec<ItemLocation>, String> {
+    names_beside(owner, code, &[])
+}
+
+fn names_beside(
+    owner: &Context<'_>,
+    code: SyntaxNode<'_>,
+    moving: &[ItemLocation],
+) -> Result<Vec<ItemLocation>, String> {
     let map = hir::file_item_source_map(owner.db, owner.source);
     let mut out: Vec<ItemLocation> = Vec::new();
     for name in syntax::descendants(code) {
@@ -824,6 +840,9 @@ fn names_of_others(owner: &Context<'_>, code: SyntaxNode<'_>) -> Result<Vec<Item
         }
         let item = tree.item(declaration.item);
         let own = declaration.file() == Some(owner.source);
+        if moving.contains(&declaration) {
+            continue;
+        }
         if own && TextRange::of(code).contains_range(map.ranges(declaration.item).range) {
             continue;
         }

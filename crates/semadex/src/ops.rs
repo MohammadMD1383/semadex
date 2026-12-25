@@ -10,13 +10,18 @@ use crate::stubs;
 use crate::text;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_LIMIT: usize = 50;
 /// From this many files on, an engine that can is asked about the whole project at once.
 const WHOLE_PROJECT: usize = 20;
+/// `check` names the quick fixes of this many problems, if this is time enough for it.
+const FIXES_NAMED: usize = 20;
+const FIXES_EACH: usize = 3;
+const FIXES_TIME: Duration = Duration::from_millis(1500);
 
 /// A symbol as one engine knows it: where to ask that engine about it, and its name there.
 struct View {
@@ -24,6 +29,9 @@ struct View {
     params: Value,
     name: Option<String>,
 }
+
+/// The place and message of a problem, and its quick fixes.
+type Fixable = (Value, Vec<Value>);
 
 pub struct Call<'a> {
     pub ws: &'a Workspace,
@@ -81,6 +89,20 @@ impl Call<'_> {
             _ => Err(Error::usage(format!("unknown operation `{op}`"))),
         }
     }
+}
+
+/// The problems that touch a line from `first` to `last`, both counted from 1.
+fn on_lines(found: &[Value], first: u64, last: u64) -> impl Iterator<Item = &Value> {
+    found.iter().filter(move |d| line_of(&d["range"]["start"]) <= last && line_of(&d["range"]["end"]) >= first)
+}
+
+fn actions_for(s: &Session, path: &Path, range: &Value, context: Value) -> Result<Vec<Value>> {
+    let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(path)}, "range": range, "context": context}))?;
+    Ok(if let Value::Array(a) = r { a } else { Vec::new() })
+}
+
+fn is_quick(action: &Value) -> bool {
+    action["kind"].as_str().unwrap_or("").starts_with("quickfix")
 }
 
 /// 1-based line of an LSP position.
@@ -728,6 +750,7 @@ impl Call<'_> {
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
         let mut whole = Vec::new();
+        let mut reports = HashMap::new();
         let (mut checked, mut ignored) = (0, 0);
         let mut complete = true;
         for f in &files {
@@ -756,12 +779,16 @@ impl Call<'_> {
                 None => s.diagnostics(f)?,
             };
             items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+            if !found.is_empty() {
+                reports.insert(self.ws.shown(f), (s, found));
+            }
         }
         items.sort_by_key(|p| severity_rank(p["severity"].as_str().unwrap_or("")).unwrap_or(9));
         let errors = items.iter().filter(|p| p["severity"] == "error").count();
         // Sorted by severity, so the first is the worst. 0 is an error.
         let worst = items.first().and_then(|p| severity_rank(p["severity"].as_str()?).ok());
         let mut v = self.page(items)?;
+        self.add_fixes(&mut v["items"], &reports);
         v["worst"] = json!(worst);
         v["errors"] = json!(errors);
         v["files"] = json!(checked);
@@ -820,6 +847,59 @@ impl Call<'_> {
         out
     }
 
+    /// Names the quick fixes of the first problems, under the numbers `fixes` gives them at the
+    /// problem's place. Extra help, so it takes little time and never fails.
+    fn add_fixes(&self, problems: &mut Value, reports: &HashMap<String, (Arc<Session>, Vec<Value>)>) {
+        let began = Instant::now();
+        let mut lines: HashMap<(String, u64), Vec<Fixable>> = HashMap::new();
+        for p in problems.as_array_mut().into_iter().flatten().take(FIXES_NAMED) {
+            let (Some(shown), Some(line)) = (p["path"].as_str(), p["line"].as_u64()) else { continue };
+            let Some((s, found)) = reports.get(shown) else { continue };
+            let key = (shown.to_owned(), line);
+            if !lines.contains_key(&key) {
+                if began.elapsed() > FIXES_TIME {
+                    return;
+                }
+                lines.insert(key.clone(), self.numbered_fixes(s, &self.ws.root.join(shown), found, line).unwrap_or_default());
+            }
+            let own = lines[&key].iter().find(|(d, _)| ["line", "col", "message"].iter().all(|k| d[k] == p[k]));
+            if let Some((_, fixes)) = own.filter(|(_, f)| !f.is_empty()) {
+                p["fixes"] = json!(fixes[..fixes.len().min(FIXES_EACH)]);
+                if fixes.len() > FIXES_EACH {
+                    p["more_fixes"] = json!(fixes.len() - FIXES_EACH);
+                }
+            }
+        }
+    }
+
+    /// The problems of a line, each with its quick fixes and their numbers in the list of `fixes`.
+    fn numbered_fixes(&self, s: &Session, path: &Path, found: &[Value], line: u64) -> Result<Vec<Fixable>> {
+        if s.client.capabilities.get("codeActionProvider").is_none_or(|c| *c == json!(false)) {
+            return Ok(Vec::new());
+        }
+        s.open(path)?;
+        let uri = json!(text::uri(path));
+        let mut titles: Vec<Value> = Vec::new();
+        let mut out = Vec::new();
+        for d in on_lines(found, line, line) {
+            let mut own: Vec<Value> = Vec::new();
+            for a in actions_for(s, path, &d["range"], json!({"diagnostics": [d], "only": ["quickfix"]}))? {
+                if a.get("disabled").is_some() || !is_quick(&a) {
+                    continue;
+                }
+                // What is offered again is about the line, or the problem before.
+                if !titles.contains(&a["title"]) {
+                    titles.push(a["title"].clone());
+                    own.push(json!({"n": titles.len(), "title": a["title"]}));
+                }
+            }
+            let mut place = self.location(&uri, &d["range"], &mut Lines::default());
+            place["message"] = d["message"].clone();
+            out.push((place, own));
+        }
+        Ok(out)
+    }
+
     /// Code actions offered for a line, or one of them applied.
     fn fixes(&self) -> Result<Value> {
         let given = self.need("at")?;
@@ -833,11 +913,8 @@ impl Call<'_> {
         let s = self.ws.session_for(&path)?;
         self.require(&s, "codeActionProvider")?;
         s.open(&path)?;
-        let near: Vec<Value> = s
-            .diagnostics(&path)?
-            .into_iter()
-            .filter(|d| line_of(&d["range"]["start"]) <= end.0 as u64 + 1 && line_of(&d["range"]["end"]) > start.0 as u64)
-            .collect();
+        let found = s.diagnostics(&path)?;
+        let near: Vec<&Value> = on_lines(&found, start.0 as u64 + 1, end.0 as u64 + 1).collect();
         // Asked per problem at its own range, for fixes only, plus once for the place itself.
         let mut asks: Vec<(Value, Value)> =
             near.iter().map(|d| (d["range"].clone(), json!({"diagnostics": [d], "only": ["quickfix"]}))).collect();
@@ -845,16 +922,14 @@ impl Call<'_> {
         asks.push((range, json!({"diagnostics": near})));
         let (mut actions, mut refused): (Vec<Value>, Vec<Value>) = Default::default();
         for (range, context) in asks {
-            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&path)}, "range": range, "context": context}))?;
-            for a in r.as_array().into_iter().flatten() {
+            for a in actions_for(&s, &path, &range, context)? {
                 let list = if a.get("disabled").is_none() { &mut actions } else { &mut refused };
                 if !list.iter().any(|b| b["title"] == a["title"]) {
-                    list.push(a.clone());
+                    list.push(a);
                 }
             }
         }
-        let quick = |a: &Value| !a["kind"].as_str().unwrap_or("").starts_with("quickfix");
-        actions.sort_by_key(quick);
+        actions.sort_by_key(|a| !is_quick(a));
         let actions = some(actions, || {
             let reasons = refused.iter().map(|a| format!("\n{}: {}", a["title"].as_str().unwrap_or(""), a["disabled"]["reason"].as_str().unwrap_or("")));
             format!("no fixes offered here{}", reasons.collect::<String>())
@@ -868,7 +943,11 @@ impl Call<'_> {
             if start != end {
                 items.extend(refused.iter().map(|a| tidy(json!({"title": a["title"], "kind": a["kind"], "refused": a["disabled"]["reason"]}))));
             }
-            return self.page(items);
+            let mut v = self.page(items)?;
+            if start == end && !refused.is_empty() {
+                v["refused"] = json!(refused.len());
+            }
+            return Ok(v);
         };
         let mut a = actions
             .get((n as usize).wrapping_sub(1))

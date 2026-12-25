@@ -365,6 +365,7 @@ fn client_capabilities() -> Value {
             "codeAction": {
                 "codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix", "refactor", "source", "source.organizeImports", "source.fixAll"]}},
                 "resolveSupport": {"properties": ["edit"]},
+                "disabledSupport": true,
                 "dataSupport": true
             },
             "rename": {"prepareSupport": true},

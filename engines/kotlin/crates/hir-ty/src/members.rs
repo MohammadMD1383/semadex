@@ -310,6 +310,7 @@ impl<'db> Types<'db> {
     /// supertypes all resolve, and no annotation processor adds members to
     /// it (Lombok) — only then are its members all known.
     pub fn hierarchy_complete(&self, class: ItemLocation) -> bool {
+        let class = self.unaliased(class);
         if let Some(known) = self.complete_hierarchies.borrow().get(&class) {
             return *known;
         }
@@ -417,6 +418,41 @@ impl<'db> Types<'db> {
         let found = self.visible_members(receiver, Wanted::Named(name));
         self.members_by_name.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    /// semadex: the class a type alias stands for, or the class itself.
+    pub fn unaliased(&self, class: ItemLocation) -> ItemLocation {
+        let tree = item_tree(self.db, class.container);
+        let Signature::TypeAlias { target } = &tree.item(class.item).signature else {
+            return class;
+        };
+        let scope = TypeScope::of_declaration(self.db, self.from, class);
+        match lower_type(self.db, scope, target) {
+            Ty::Class(target) => target.class,
+            _ => class,
+        }
+    }
+
+    /// semadex: `receiver` as the Java classes behind the Kotlin ones it is.
+    pub fn java_views(&self, receiver: &Ty) -> Vec<Ty> {
+        let mut views = Vec::new();
+        for holder in self.member_holders(receiver) {
+            for class_type in self.all_supertypes(&holder) {
+                if let Some(class) = crate::lower::java_view(self.db, self.from, class_type.class)
+                    && item_tree(self.db, class.container)
+                        .item(class.item)
+                        .type_parameters
+                        .len()
+                        == class_type.arguments.len()
+                {
+                    views.push(Ty::Class(ClassType {
+                        class,
+                        ..class_type
+                    }));
+                }
+            }
+        }
+        views
     }
 
     /// The non-static members of `receiver`'s hierarchy whose name `wanted`
@@ -714,6 +750,7 @@ impl<'db> Types<'db> {
     /// What a class's name means where a value is expected: an object's
     /// own instance, or a class's companion object (`Money.ZERO`).
     pub fn object_instance(&self, class: ItemLocation) -> Option<ClassType> {
+        let class = self.unaliased(class);
         let tree = item_tree(self.db, class.container);
         let item = tree.item(class.item);
         match item.kind {
@@ -743,6 +780,7 @@ impl<'db> Types<'db> {
     /// What `Class.name` can mean besides the companion's members: a
     /// nested classifier, an enum entry, or a Java static member.
     pub fn static_members_named(&self, class: ItemLocation, name: Name) -> Vec<ItemLocation> {
+        let class = self.unaliased(class);
         let tree = item_tree(self.db, class.container);
         let mut found: Vec<ItemLocation> = tree
             .named(Some(class.item), name)

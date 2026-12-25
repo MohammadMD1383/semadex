@@ -505,6 +505,40 @@ fn kotlin_view(db: &dyn SourceDatabase, from: SourceFile, class: ItemLocation) -
     }
 }
 
+/// semadex: the Java class behind a Kotlin one (`kotlin.collections.Map` →
+/// `java.util.Map`), which has members the Kotlin one doesn't list.
+pub(crate) fn java_view(
+    db: &dyn SourceDatabase,
+    from: SourceFile,
+    class: ItemLocation,
+) -> Option<ItemLocation> {
+    let tree = item_tree(db, class.container);
+    let is_kotlin_package = tree
+        .package
+        .segments()
+        .first()
+        .is_some_and(|first| first.as_str() == "kotlin");
+    if !is_kotlin_package {
+        return None;
+    }
+    let read_only = |name: &Name| name.as_str().trim_start_matches("Mutable").to_owned();
+    let mapped = mapped_types().iter().find(|mapped| {
+        let names: Vec<Name> = mapped
+            .kotlin
+            .classes
+            .iter()
+            .map(|name| Name::new(&read_only(name)))
+            .collect();
+        mapped.kotlin.package == tree.package
+            && (is_named(&tree, class.item, &mapped.kotlin.classes)
+                || is_named(&tree, class.item, &names))
+    })?;
+    match resolve_qualified(db, from, &mapped.java.package, &mapped.java.classes) {
+        Resolution::Declaration(java) => Some(java),
+        _ => None,
+    }
+}
+
 /// A class's qualified name: its package, and its class and the classes
 /// around it, outermost first.
 #[derive(Debug, PartialEq, Eq)]

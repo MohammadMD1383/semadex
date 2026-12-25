@@ -148,6 +148,9 @@ enum Level {
     Statics(ItemLocation),
     /// Functions and classes a qualified package name gives.
     Declarations(Vec<ItemLocation>),
+    /// semadex: what only the Java class behind a Kotlin one has:
+    /// `MutableMap.putIfAbsent`.
+    JavaMembers(Ty),
 }
 
 /// The number of top-level levels `top_level_levels` gives.
@@ -579,6 +582,9 @@ impl<'db> Inferrer<'db> {
         for level in 0..TOP_LEVEL_LEVELS {
             levels.push(Level::TopLevelFunctions(level));
         }
+        for index in (0..self.receivers.len()).rev() {
+            levels.push(Level::JavaMembers(self.receiver_type(index)));
+        }
         levels
     }
 
@@ -594,6 +600,7 @@ impl<'db> Inferrer<'db> {
                 level,
             });
         }
+        levels.push(Level::JavaMembers(receiver.clone()));
         levels
     }
 
@@ -685,6 +692,16 @@ impl<'db> Inferrer<'db> {
             Level::Declarations(declarations) => {
                 let declarations = declarations.clone();
                 self.plain_candidates(&declarations)
+            }
+            Level::JavaMembers(receiver) => {
+                let views = self.types.java_views(receiver);
+                for view in views {
+                    let found = self.member_candidates(&view, name);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+                Vec::new()
             }
         }
     }
@@ -823,7 +840,7 @@ impl<'db> Inferrer<'db> {
                     });
                 }
                 kind if kind.is_classifier() => {
-                    candidates.extend(self.constructor_candidates(*location))
+                    candidates.extend(self.constructor_level_candidates(*location))
                 }
                 _ => {}
             }
@@ -911,20 +928,7 @@ impl<'db> Inferrer<'db> {
     /// The constructors of `class` (a type alias's class's, through the
     /// alias).
     fn constructor_candidates(&self, class: ItemLocation) -> Vec<Candidate> {
-        let class = match self.item_kind(class) {
-            ItemKind::TypeAlias => {
-                let scope = TypeScope::of_declaration(self.db, self.file, class);
-                let tree = hir_def::item_tree(self.db, class.container);
-                let Signature::TypeAlias { target } = &tree.item(class.item).signature else {
-                    return Vec::new();
-                };
-                match lower_type(self.db, scope, target) {
-                    Ty::Class(target) => target.class,
-                    _ => return Vec::new(),
-                }
-            }
-            _ => class,
-        };
+        let class = self.types.unaliased(class);
         self.types
             .constructors(class)
             .into_iter()
@@ -1915,6 +1919,7 @@ impl<'db> Inferrer<'db> {
             "type_identifier" | "user_type" | "nullable_type" => self.written_type(receiver),
             _ => self.expression(receiver, None),
         });
+        let mut is_static = false;
         let declarations: Vec<ItemLocation> = match &receiver_type {
             Some(receiver_type) => {
                 let mut found: Vec<ItemLocation> = self
@@ -1932,6 +1937,27 @@ impl<'db> Inferrer<'db> {
                 if found.is_empty() {
                     let levels = self.receiver_levels(receiver_type);
                     found.extend(self.first_level_locations(&levels, name));
+                }
+                // semadex: `System::getenv`, `Result::Success`, and what a
+                // companion object has.
+                if found.is_empty()
+                    && receiver.is_some_and(|node| self.names_type(node))
+                    && let Some(class) = receiver_type.class().map(|class| class.class)
+                {
+                    let levels = self.static_levels(class);
+                    found.extend(self.types.static_members_named(class, name));
+                    if found.is_empty() {
+                        found.extend(self.first_level_locations(&levels, name));
+                    }
+                    if found.is_empty()
+                        && let Some(instance) = self.types.object_instance(class)
+                    {
+                        found.extend(
+                            self.property_of(&Ty::Class(instance), name)
+                                .map(|(location, _)| location),
+                        );
+                    }
+                    is_static = !found.is_empty();
                 }
                 found
             }
@@ -1960,7 +1986,8 @@ impl<'db> Inferrer<'db> {
                 self.record_unresolved(name_node, site)
             }
             [only] => {
-                let ty = self.reference_type(*only, receiver_type.as_ref());
+                let receiver_type = receiver_type.as_ref().filter(|_| !is_static);
+                let ty = self.reference_type(*only, receiver_type);
                 self.record(name_node, Reference::Declaration(*only), ty.clone());
                 ty
             }
@@ -1973,6 +2000,14 @@ impl<'db> Inferrer<'db> {
                 Ty::Unknown
             }
         }
+    }
+
+    /// Whether what is before `::` is a type: `V::open`, not `v::open`.
+    fn names_type(&self, node: SyntaxNode<'_>) -> bool {
+        matches!(
+            node.kind(),
+            "type_identifier" | "user_type" | "nullable_type"
+        )
     }
 
     /// `Type::class` (and `value::class`): a `KClass` of the type.

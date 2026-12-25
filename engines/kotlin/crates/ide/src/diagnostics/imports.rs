@@ -9,7 +9,7 @@ use hir::{
 use rustc_hash::FxHashSet;
 use syntax::{Parse, SyntaxNode, TextRange, has_token, named_children};
 
-use super::{Check, Diagnostic, DiagnosticsConfig, Fix, TextEdit};
+use super::{Check, Diagnostic, DiagnosticsConfig, Fix, Severity, TextEdit};
 
 /// Functions called through operators and conventions (`a + b`, `by
 /// lazy`, `for (x in xs)`, `val (a, b) = …`, and `property = value` with
@@ -81,6 +81,8 @@ enum Wanted {
     Value,
     /// After `receiver.`: an extension the receiver can use.
     Extension(Ty),
+    /// semadex: after a type or package: no import helps.
+    Inside,
 }
 
 pub(super) fn diagnostics(
@@ -98,6 +100,9 @@ pub(super) fn diagnostics(
                 db, file, &imports, range, name, wanted, config,
             ));
         }
+    }
+    if config.runs(Check::UnresolvedReference) {
+        found.extend(broken_imports(db, file, parse));
     }
     if config.runs(Check::UnusedImport) {
         found.extend(unused_imports(parse));
@@ -132,7 +137,7 @@ fn missing_names(
         let wanted = match &unresolved.site {
             NameSite::Scope => Wanted::Value,
             NameSite::Member(receiver) => Wanted::Extension(receiver.clone()),
-            NameSite::Static(_) | NameSite::Package => continue,
+            NameSite::Static(_) | NameSite::Package => Wanted::Inside,
         };
         missing.push((unresolved.range, unresolved.name, wanted));
     }
@@ -141,8 +146,33 @@ fn missing_names(
         let segments: Vec<SyntaxNode<'_>> = named_children(user_type)
             .filter(|child| child.kind() == "type_identifier")
             .collect();
-        let [only] = segments[..] else {
-            continue;
+        let only = match segments[..] {
+            [only] => only,
+            // semadex: `Map.Entri`, where `Map` is known.
+            [first, ..] => {
+                let known = |count: usize| {
+                    let names = segments[..count]
+                        .iter()
+                        .map(|segment| Name::new(parse.text_of(*segment)));
+                    let path = Path::new(names);
+                    hir::resolve_type_path(db, file, &path, first.start_byte())
+                        != Resolution::Unresolved
+                        || count < segments.len() && hir::package_prefix_exists(db, file, &path)
+                };
+                if known(segments.len()) {
+                    continue;
+                }
+                match (1..=segments.len()).find(|count| !known(*count)) {
+                    None => continue,
+                    Some(1) => first,
+                    Some(n) => {
+                        let name = Name::new(parse.text_of(segments[n - 1]));
+                        missing.push((TextRange::of(segments[n - 1]), name, Wanted::Inside));
+                        continue;
+                    }
+                }
+            }
+            [] => continue,
         };
         let name = Name::new(parse.text_of(only));
         if local_type_names.contains(&name) {
@@ -160,6 +190,58 @@ fn missing_names(
         missing.retain(|(_, name, _)| !ANDROID_GENERATED_CLASSES.contains(&name.as_str()));
     }
     missing
+}
+
+/// semadex: imports of what doesn't exist. Where nothing at all is known of
+/// the package, a build step may write it: only a warning.
+fn broken_imports(db: &RootDatabase, file: SourceFile, parse: &Parse) -> Vec<Diagnostic> {
+    if !hir::classpath_complete(db, file) || !hir::default_imports_visible(db, file) {
+        return Vec::new();
+    }
+    let tree = hir::file_item_tree(db, file);
+    let headers: Vec<SyntaxNode<'_>> = syntax::descendants(parse.root())
+        .filter(|node| node.kind() == "import_header")
+        .collect();
+    if headers.len() != tree.imports.len() {
+        return Vec::new();
+    }
+    let broken = headers.iter().zip(tree.imports.iter()).filter(|(_, import)| {
+        hir::resolve_import_path(db, file, &import.path) == Resolution::Unresolved
+    });
+    broken
+        .filter_map(|(header, import)| {
+            let path = named_children(*header).find(|child| child.kind() == "identifier")?;
+            let segments = import.path.segments();
+            let known = (1..segments.len()).rev().find(|count| {
+                let start = Path::new(segments[..*count].iter().copied());
+                hir::resolve_import_path(db, file, &start) != Resolution::Unresolved
+            });
+            let (severity, message) = match known {
+                Some(count) => {
+                    let start = Path::new(segments[..count].iter().copied());
+                    let name = &segments[count];
+                    (
+                        Severity::Error,
+                        format!("Unresolved import: `{start}` has no `{name}`"),
+                    )
+                }
+                None => (
+                    Severity::Warning,
+                    format!(
+                        "Unresolved import: `{}` is in no source or dependency (generated by a build that hasn't run?)",
+                        import.path
+                    ),
+                ),
+            };
+            Some(Diagnostic {
+                check: Check::UnresolvedReference,
+                severity,
+                range: TextRange::of(path),
+                message,
+                fixes: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 /// Names of classes, type aliases and type parameters declared anywhere
@@ -186,7 +268,10 @@ fn missing_name(
     wanted: Wanted,
     config: &DiagnosticsConfig,
 ) -> Option<Diagnostic> {
-    let candidates = importable(db, file, name, &wanted);
+    let candidates = match wanted {
+        Wanted::Inside => Vec::new(),
+        _ => importable(db, file, name, &wanted),
+    };
     if candidates.is_empty() {
         if !config.runs(Check::UnresolvedReference) {
             return None;
@@ -265,6 +350,7 @@ fn matches(
         }
     );
     match wanted {
+        Wanted::Inside => false,
         Wanted::Classifier => item.kind.is_classifier(),
         Wanted::Value => {
             let is_value = matches!(item.kind, ItemKind::Function | ItemKind::Property { .. })

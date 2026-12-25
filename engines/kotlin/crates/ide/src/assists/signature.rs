@@ -50,6 +50,9 @@ pub(super) fn change(context: &Context<'_>) -> Option<Offer> {
     let change = match &context.name {
         // Shown with what is there; made when a new list was chosen.
         None => Ok(crate::references::SourceChange::default()),
+        Some(wanted) if *wanted == example => Err(format!(
+            "give the new parameters as the name, such as `{example}`"
+        )),
         Some(wanted) => rewrite(context, name, list, &old, wanted),
     };
     Some(Offer::new("signature", title, "refactor.rewrite", change).named(&example))

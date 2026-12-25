@@ -723,12 +723,28 @@ impl Inferrer<'_> {
                         self.expression(inner, None);
                     }
                 }
-                "interpolated_identifier" if self.text(child) != "this" => {
+                "interpolated_identifier"
+                    if self.text(child) != "this" && !self.is_escaped(child) =>
+                {
                     self.identifier(child);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// semadex: whether the `$` before `name` is a character of the text: the
+    /// grammar takes the second `$` of `"\$\$name"` for the start of a name.
+    fn is_escaped(&self, name: SyntaxNode<'_>) -> bool {
+        let before = &self.parse.text()[..name.start_byte()];
+        let Some(before) = before.strip_suffix('$') else {
+            return false;
+        };
+        let slashes = before.len() - before.trim_end_matches('\\').len();
+        let raw = name.parent().is_some_and(|string| {
+            self.parse.text()[string.start_byte()..].starts_with("\"\"\"")
+        });
+        slashes % 2 == 1 && !raw
     }
 
     fn this(&mut self, node: SyntaxNode<'_>) -> Ty {
@@ -871,7 +887,13 @@ impl Inferrer<'_> {
         };
         let operand_type = self.expression(operand, None);
         self.examine_cast(node, operand, &operand_type, target);
-        let target_type = self.written_type(target);
+        let target_type = match self.written_type(target) {
+            Ty::Class(class) => {
+                let holders = self.types.member_holders(&operand_type);
+                Ty::Class(self.with_inferred_arguments(&holders, class))
+            }
+            other => other,
+        };
         if has_token(node, "as?") {
             return target_type.nullable();
         }
@@ -1090,10 +1112,18 @@ impl Inferrer<'_> {
     /// `receiver[index]`.
     fn assignable(&mut self, node: SyntaxNode<'_>) -> Ty {
         let children: Vec<SyntaxNode<'_>> = named_children(node).collect();
-        match children[..] {
-            [only] => self.expression(only, None),
-            [receiver, suffix] if suffix.kind() == "navigation_suffix" => {
-                let receiver_type = self.typed(receiver, None);
+        let Some((suffix, before)) = children.split_last() else {
+            return Ty::Unknown;
+        };
+        let suffix = *suffix;
+        match before {
+            [] => self.expression(suffix, None),
+            // semadex: more than one suffix, as in `a.b[0].c = 1`.
+            [first, steps @ ..] if suffix.kind() == "navigation_suffix" => {
+                let mut receiver_type = self.typed(*first, None);
+                for step in steps {
+                    receiver_type = self.assignable_step(receiver_type, *step);
+                }
                 let Some(name_node) =
                     named_children(suffix).find(|child| child.kind() == "simple_identifier")
                 else {
@@ -1116,8 +1146,11 @@ impl Inferrer<'_> {
                     Typed::Package(_) => Ty::Unknown,
                 }
             }
-            [receiver, suffix] if suffix.kind() == "indexing_suffix" => {
-                self.expression(receiver, None);
+            [first, steps @ ..] if suffix.kind() == "indexing_suffix" => {
+                let mut receiver_type = self.typed(*first, None);
+                for step in steps {
+                    receiver_type = self.assignable_step(receiver_type, *step);
+                }
                 for index in named_children(suffix) {
                     self.expression(index, None);
                 }
@@ -1129,6 +1162,40 @@ impl Inferrer<'_> {
                 }
                 Ty::Unknown
             }
+        }
+    }
+
+    /// semadex: what a suffix inside an assignment's target gives: the grammar
+    /// lists them, it doesn't nest them. `!!` and `?.` leave no node, so what is
+    /// known of null isn't checked.
+    fn assignable_step(&mut self, receiver: Typed, suffix: SyntaxNode<'_>) -> Typed {
+        if suffix.kind() == "indexing_suffix" {
+            let receiver = self.value_of(receiver);
+            let indices: Vec<Ty> = named_children(suffix)
+                .map(|index| self.expression(index, None))
+                .collect();
+            let element = self.operator_result(&receiver.non_null(), "get", indices);
+            return Typed::Value(element.unwrap_or(Ty::Unknown));
+        }
+        let name = named_children(suffix).find(|child| child.kind() == "simple_identifier");
+        let Some(name_node) = name.filter(|_| suffix.kind() == "navigation_suffix") else {
+            return Typed::Value(Ty::Unknown);
+        };
+        let name = self.name(name_node);
+        match receiver {
+            Typed::Value(ty) => {
+                let ty = ty.non_null();
+                Typed::Value(match self.property_of(&ty, name) {
+                    Some((location, found)) => {
+                        self.record(name_node, Reference::Declaration(location), found.clone());
+                        found
+                    }
+                    None if ty.is_unknown() || matches!(ty, Ty::Function(_)) => Ty::Unknown,
+                    None => self.record_unresolved(name_node, NameSite::Member(ty)),
+                })
+            }
+            Typed::Class(class) => self.static_member(class, name_node, name),
+            Typed::Package(package) => self.package_member(package, name_node, name),
         }
     }
 

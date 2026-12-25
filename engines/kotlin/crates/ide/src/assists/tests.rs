@@ -568,3 +568,121 @@ fn the_start_of_a_program_is_used() {
         "refused: the program starts there"
     );
 }
+#[test]
+fn an_interface_has_what_a_class_shows() {
+    let code = "\
+class Store<T>(val name: String, private val code: Int) {
+    fun load(key: String, tries: Int = 3): T? = null
+    fun size() = code
+    private fun hidden() {}
+}
+";
+    assert_eq!(
+        one(code, "Store", "extract.interface"),
+        "\
+interface StoreApi<T> {
+    val name: String
+    fun load(key: String, tries: Int = 3): T?
+    fun size(): Int
+}
+
+class Store<T>(override val name: String, private val code: Int) : StoreApi<T> {
+    override fun load(key: String, tries: Int): T? = null
+    override fun size() = code
+    private fun hidden() {}
+}
+"
+    );
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "Store", "extract.interface", Some("Sized(size)"));
+    assert!(
+        text.contains("interface Sized {\n    fun size(): Int\n}\n")
+            && text.contains("private val code: Int) : Sized {"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_member_moves_up_with_what_it_needs() {
+    let files = "\
+//- /app/a/Base.kt
+package a
+open class Base
+//- /app/a/Main.kt
+package b
+import a.Base
+class Low : Base() {
+    /** Twice. */
+    fun twice(): Int = two() * factor
+    private fun two(): Int = 2
+    private val factor = 1
+    fun other(): Int = factor
+}
+";
+    assert_eq!(
+        after(files, "twice", "pull.up", None),
+        "\
+package a
+open class Base {
+    /** Twice. */
+    fun twice(): Int = two() * factor
+
+    private fun two(): Int = 2
+
+    protected val factor = 1
+}
+package b
+import a.Base
+class Low : Base() {
+    fun other(): Int = factor
+}
+"
+    );
+}
+
+#[test]
+fn an_interface_gets_only_the_declaration() {
+    let code = "interface Base\nclass Low : Base {\n    fun one(): Int = 1\n}\n";
+    assert_eq!(
+        one(code, "one", "pull.up"),
+        "interface Base {\n    fun one(): Int\n}\nclass Low : Base {\n    override fun one(): Int = 1\n}\n"
+    );
+    let code = "interface Base\nclass B : Base\nclass Low : Base {\n    fun one(): Int = 1\n}\n";
+    assert_eq!(
+        one(code, "one", "pull.up"),
+        "refused: `B` would have to implement it too"
+    );
+}
+
+#[test]
+fn a_member_moves_down_to_every_class_below() {
+    let code = "\
+open class Base {
+    fun one(): Int = 1
+}
+class A : Base() {
+    fun two(): Int = one() + 1
+}
+class B : Base()
+";
+    assert_eq!(
+        one(code, "one", "push.down"),
+        "\
+open class Base {
+}
+class A : Base() {
+    fun two(): Int = one() + 1
+
+    fun one(): Int = 1
+}
+class B : Base() {
+    fun one(): Int = 1
+}
+"
+    );
+    let code = format!("{code}fun f(base: Base): Int = base.one()\n");
+    assert_eq!(
+        one(&code, "one", "push.down"),
+        "refused: line 9 uses it on the class above, not on one below"
+    );
+}
