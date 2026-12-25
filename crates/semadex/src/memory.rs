@@ -84,9 +84,11 @@ mod tests {
     #[test]
     fn a_process_counts_with_what_it_started() {
         let me = std::process::id();
+        let mine = std::hint::black_box(vec![1u8; 8 << 20]);
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
-        assert!(of(me) > 0);
+        assert!(of(me) >= 8);
         assert!(of_tree(me) >= of(me));
+        drop(mine);
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(limit() >= 1024);
