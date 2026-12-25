@@ -25,6 +25,14 @@ exclude = ['/src/[^/]+/resources/']
 # Says "ready" once and stays open; it is not work in progress.
 ignore-progress = ["kotlin-analyzer/ready"]
 
+# Tests and programs that Gradle and Maven start are debugged, not Gradle and Maven themselves.
+[[debugger]]
+id = "jvm"
+command = ["{plugin}/bin/java-analyzer", "dap"]
+programs = ["java", "kotlin", "gradle", "gradlew", "mvn", "mvnw"]
+files = ["java", "kt", "kts"]
+launch = { command = "{command}", cwd = "{cwd}", env = "{env}", stepFilters = ["kotlin.*", "kotlinx.*", "org.junit.*", "junit.*", "org.testng.*", "org.gradle.*", "worker.org.gradle.*", "org.apache.maven.*"], skipSynthetics = true }
+
 # javac:  /path/File.java:12: error: message
 # kotlinc: e: file:///path/File.kt:12:5 message
 # Maven:  [ERROR] /path/File.java:[12,5] message

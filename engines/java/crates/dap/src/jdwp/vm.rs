@@ -4,6 +4,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use base_db::tr;
 
+use crate::smap::Smap;
+
 use super::{
     error_code, event_kind, signature_to_type_name, Connection, IdSizes, Location, PendingReply,
     Reader, Value, Writer,
@@ -31,6 +33,7 @@ mod cmd {
     pub const RT_METHODS: (u8, u8) = (2, 5);
     pub const RT_GET_VALUES: (u8, u8) = (2, 6);
     pub const RT_SOURCE_FILE: (u8, u8) = (2, 7);
+    pub const RT_SOURCE_DEBUG_EXTENSION: (u8, u8) = (2, 12);
     pub const RT_STATUS: (u8, u8) = (2, 9);
     pub const RT_INTERFACES: (u8, u8) = (2, 10);
     pub const RT_CLASS_OBJECT: (u8, u8) = (2, 11);
@@ -42,6 +45,7 @@ mod cmd {
     pub const IT_INVOKE_METHOD: (u8, u8) = (5, 1);
     pub const M_LINE_TABLE: (u8, u8) = (6, 1);
     pub const M_VARIABLE_TABLE: (u8, u8) = (6, 2);
+    pub const M_BYTECODES: (u8, u8) = (6, 3);
     pub const OR_REFERENCE_TYPE: (u8, u8) = (9, 1);
     pub const OR_GET_VALUES: (u8, u8) = (9, 2);
     pub const OR_SET_VALUES: (u8, u8) = (9, 3);
@@ -208,6 +212,7 @@ impl Variable {
 pub struct ClassInfo {
     pub signature: Option<String>,
     pub source_file: Option<Option<String>>,
+    pub smap: Option<Option<Rc<Smap>>>,
     pub methods: Option<Rc<Vec<MethodInfo>>>,
     pub fields: Option<Rc<Vec<FieldInfo>>>,
     pub superclass: Option<Option<u64>>,
@@ -230,6 +235,8 @@ pub enum Modifier {
     ClassMatch(String),
     ClassExclude(String),
     LocationOnly(Location),
+    /// semadex: classes with code from a source file, inlined code included
+    SourceNameMatch(String),
     ExceptionOnly {
         class: u64,
         caught: bool,
@@ -503,6 +510,9 @@ impl Vm {
                 }
                 Modifier::LocationOnly(loc) => {
                     w.u8(7).location(loc);
+                }
+                Modifier::SourceNameMatch(name) => {
+                    w.u8(12).string(name);
                 }
                 Modifier::ExceptionOnly {
                     class,
@@ -785,6 +795,43 @@ impl Vm {
             .or_default()
             .source_file = Some(file.clone());
         Ok(file)
+    }
+
+    /// semadex: a method that only returns a field, as Kotlin writes for each property.
+    pub fn is_accessor(&self, class: u64, method: u64) -> bool {
+        let known = self.method(class, method).ok().flatten();
+        if known.is_none_or(|m| !m.signature.starts_with("()")) {
+            return false;
+        }
+        let mut w = self.writer();
+        w.ref_type(class).method(method);
+        let Ok(data) = self.send(cmd::M_BYTECODES, w.finish()) else {
+            return false;
+        };
+        // aload_0, getfield, one of the returns
+        matches!(data[..], [0, 0, 0, 5, 0x2a, 0xb4, _, _, 0xac..=0xb0])
+    }
+
+    /// semadex: where the lines of a Kotlin class come from.
+    pub fn smap(&self, class: u64) -> Option<Rc<Smap>> {
+        if let Some(smap) = self
+            .classes
+            .borrow()
+            .get(&class)
+            .and_then(|c| c.smap.clone())
+        {
+            return smap;
+        }
+        let file = self.source_file(class).ok().flatten();
+        let mut w = self.writer();
+        w.ref_type(class);
+        let smap = (file.filter(|f| f.ends_with(".kt")))
+            .and_then(|_| self.send(cmd::RT_SOURCE_DEBUG_EXTENSION, w.finish()).ok())
+            .and_then(|data| Reader::new(&data, self.sizes).string().ok())
+            .and_then(|text| Smap::parse(&text))
+            .map(Rc::new);
+        self.classes.borrow_mut().entry(class).or_default().smap = Some(smap.clone());
+        smap
     }
 
     pub fn methods(&self, class: u64) -> anyhow::Result<Rc<Vec<MethodInfo>>> {

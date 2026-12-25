@@ -623,6 +623,9 @@ impl Session {
     pub(crate) fn eval_source(&mut self, cx: &mut Cx, text: &str) -> anyhow::Result<Val> {
         // 适配器求值时不处理别的请求，整个片段（连同检查）最多占用它和一次方法调用一样久
         let deadline = Instant::now() + INVOKE_TIMEOUT;
+        if cx.kotlin {
+            return self.eval_text(cx, text);
+        }
         let error = match eval::parse(text) {
             // `{}`、`{{}}` 这样的空块也能当作数组初始化器解析
             Ok(ast::Expr::ArrayInitializer(empty))
