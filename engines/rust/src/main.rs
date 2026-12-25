@@ -9,10 +9,12 @@
 mod analyzer;
 mod cargo;
 mod child;
+mod coverage;
 mod debug;
 
 mod moving;
 mod nested;
+mod shape;
 mod signature;
 mod text;
 
@@ -72,6 +74,7 @@ struct Engine {
 }
 
 fn main() {
+    coverage::stand_in();
     if std::env::args().nth(1).as_deref() == Some("debug") {
         return debug::main();
     }
@@ -294,18 +297,7 @@ impl Engine {
                     self.docs.lock().unwrap().remove(&f);
                 }
             }
-            "workspace/didChangeWatchedFiles" => {
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                let changed = p["changes"].as_array().into_iter().flatten().filter_map(|c| text::path_of(c["uri"].as_str()?));
-                let changed: Vec<PathBuf> = changed.collect();
-                if changed.iter().any(|f| f.file_name().is_some_and(|n| n == "Cargo.toml")) {
-                    self.owners.lock().unwrap().clear();
-                }
-                self.note_changes(&changed);
-                if let Ok(a) = self.analyzer.lock() {
-                    a.files_changed(p);
-                }
-            }
+            "workspace/didChangeWatchedFiles" => self.files_changed(p),
             _ => {}
         }
         ridx.notify(method, p.clone());
@@ -363,6 +355,8 @@ impl Engine {
             "codeAction/resolve" => return self.resolve(p),
             "semadex/expandMacro" => return self.expand(&p),
             "semadex/newErrors" => return self.new_errors(&p),
+            "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
+            "semadex/task" => return shape::run(self, &p),
             _ => {}
         }
         let ridx = self.ridx()?;
@@ -489,6 +483,40 @@ impl Engine {
         };
         let items: Vec<Value> = new.iter().map(|(f, found)| json!({"uri": text::uri(f), "items": found})).collect();
         Ok(json!({"items": items}))
+    }
+
+    /// Forgets what is known about files that changed.
+    fn files_changed(&self, p: &Value) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let changed = p["changes"].as_array().into_iter().flatten().filter_map(|c| text::path_of(c["uri"].as_str()?));
+        let changed: Vec<PathBuf> = changed.collect();
+        if changed.iter().any(|f| f.file_name().is_some_and(|n| n == "Cargo.toml")) {
+            self.owners.lock().unwrap().clear();
+        }
+        self.note_changes(&changed);
+        if let Ok(a) = self.analyzer.lock() {
+            a.files_changed(p);
+        }
+    }
+
+    /// Errors that files written by the engine itself brought.
+    fn after_writing(&self, w: &Workspace, files: &[&PathBuf]) -> Result<Option<Vec<String>>, Value> {
+        let changes: Vec<Value> = files.iter().map(|f| json!({"uri": text::uri(f), "type": 2})).collect();
+        let changes = json!({"changes": changes});
+        self.files_changed(&changes);
+        self.ridx()?.notify("workspace/didChangeWatchedFiles", changes);
+        let Some(new) = w.new_errors(self.generation())? else { return Ok(None) };
+        let line = |f: &Path, d: &Value| {
+            let at = &d["range"]["start"];
+            let f = f.strip_prefix(self.root()).unwrap_or(f).display();
+            format!(
+                "{f}:{}:{}: {}",
+                at["line"].as_u64().unwrap_or(0) + 1,
+                at["character"].as_u64().unwrap_or(0) + 1,
+                d["message"].as_str().unwrap_or("")
+            )
+        };
+        Ok(Some(new.iter().flat_map(|(f, all)| all.iter().map(move |d| line(f, d))).collect()))
     }
 
     fn all_diagnostics(&self) -> Answer {
