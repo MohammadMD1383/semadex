@@ -58,6 +58,174 @@ index c84630c..f03c97a 100644
          let query = &*crate::raw_names::shown(query);
          if !query.is_empty() && !query.contains("::") {
              return self.search_workspace_symbols_like_ra(query, limit);
+diff --git a/crates/ridx/src/indexer/direct/mod.rs b/crates/ridx/src/indexer/direct/mod.rs
+index 83f7258..9b7a49d 100644
+--- a/crates/ridx/src/indexer/direct/mod.rs
++++ b/crates/ridx/src/indexer/direct/mod.rs
+@@ -21,6 +21,7 @@ pub mod graph;
+ pub(crate) mod interface;
+ pub(crate) mod libraries;
+ mod messages;
++pub(crate) mod settled;
+ pub(crate) mod states;
+ mod text_marks;
+ pub(crate) mod unit_interface;
+@@ -83,8 +84,9 @@ pub fn try_direct_crate_indexing(
+     // out of the index for good (review of 3690a98d). Only Cargo builds it. A check is complete when it left every
+     // target with its index, built or not (see [`coverage`]).
+     let (active_variant, complete) = published_variant(base_out_dir)?;
+-    if !complete {
+-        eprintln!("[ridx-direct] fallback to Cargo: the last check left a target without an index");
++    let partial = || eprintln!("[ridx-direct] fallback to Cargo: the last check left a target without an index");
++    if !complete && !settled::is_same(base_out_dir, work_dir) {
++        partial();
+         return None;
+     }
+     let left = Unfinished::of(variant_out_dir).unwrap_or_default();
+@@ -179,6 +181,11 @@ pub fn try_direct_crate_indexing(
+         return Some(PublishedVariant { base_out_dir: base_out_dir.to_path_buf(), variant_out_dir: variant_out_dir.to_path_buf(), variant_id: variant_id.to_string() });
+     }
+ 
++    if !complete {
++        partial();
++        return None;
++    }
++
+     // Build dependency and reverse-dependency graphs among workspace targets
+     let (dependencies_of, rdeps_of) = build_workspace_dependency_graphs(&workspace_crates);
+ 
+diff --git a/crates/ridx/src/indexer/direct/settled.rs b/crates/ridx/src/indexer/direct/settled.rs
+new file mode 100644
+index 0000000..d730b1b
+--- /dev/null
++++ b/crates/ridx/src/indexer/direct/settled.rs
+@@ -0,0 +1,78 @@
++/*
++ * rust-intelligence — Ultra-fast, zero-memory code intelligence for Rust
++ * Project: https://github.com/alex09x/rust-intelligence
++ * SPDX-License-Identifier: MIT OR Apache-2.0
++ */
++
++//! What a check that left a target without an index was made from. The same files give the same result, so it is not run
++//! again before one of them changes: a system library missing on this computer, or one example that does not compile, cost
++//! a full `cargo check` at every start (Bevy: 4 minutes).
++
++use std::fs;
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::path::{Path, PathBuf};
++use std::time::UNIX_EPOCH;
++
++const FILE: &str = "settled.txt";
++
++/// Where `pkg-config` looks: a library installed since may let the target compile.
++fn library_dirs() -> Vec<PathBuf> {
++    let mut dirs: Vec<PathBuf> = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"].iter().filter_map(std::env::var_os).flat_map(|v| std::env::split_paths(&v).collect::<Vec<_>>()).collect();
++    dirs.extend(["/usr/local/lib/pkgconfig", "/usr/lib/pkgconfig", "/usr/lib64/pkgconfig", "/usr/share/pkgconfig", "/opt/homebrew/lib/pkgconfig"].map(PathBuf::from));
++    let multiarch = fs::read_dir("/usr/lib").into_iter().flatten().flatten().map(|e| e.path().join("pkgconfig")).filter(|p| p.is_dir());
++    dirs.extend(multiarch);
++    dirs.sort();
++    dirs
++}
++
++/// Says whether any source, build configuration or system library changed.
++pub(crate) fn state(work_dir: &Path) -> String {
++    let mut h = DefaultHasher::new();
++    let stamp = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())));
++    let mut files = super::untracked::sources(work_dir);
++    files.sort();
++    for f in files.iter().chain(&library_dirs()) {
++        (f, stamp(f)).hash(&mut h);
++    }
++    let mut config: Vec<String> = super::config::compute_workspace_config_hashes(work_dir).iter().map(|(k, v)| format!("{k} {v:?}")).collect();
++    config.sort();
++    config.hash(&mut h);
++    format!("{:016x}", h.finish())
++}
++
++/// Notes what an incomplete check was made from; `None` after any other.
++pub(crate) fn note(base_out_dir: &Path, state: Option<&str>) {
++    let file = base_out_dir.join(FILE);
++    match state {
++        Some(s) => drop(fs::write(file, s)),
++        None => drop(fs::remove_file(file)),
++    }
++}
++
++/// Whether the last check was incomplete and would be again.
++pub(super) fn is_same(base_out_dir: &Path, work_dir: &Path) -> bool {
++    fs::read_to_string(base_out_dir.join(FILE)).is_ok_and(|s| s == state(work_dir))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_change_of_a_source_asks_for_another_check() {
++        let dir = std::env::temp_dir().join(format!("ridx-settled-{}", std::process::id()));
++        fs::create_dir_all(dir.join("src")).unwrap();
++        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
++        fs::write(dir.join("src/lib.rs"), "").unwrap();
++        assert!(!is_same(&dir, &dir));
++        note(&dir, Some(&state(&dir)));
++        assert!(is_same(&dir, &dir));
++        fs::write(dir.join("src/new.rs"), "fn a() {}").unwrap();
++        assert!(!is_same(&dir, &dir));
++        note(&dir, Some(&state(&dir)));
++        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
++        assert!(!is_same(&dir, &dir));
++        note(&dir, None);
++        fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/crates/ridx/src/indexer/direct/untracked.rs b/crates/ridx/src/indexer/direct/untracked.rs
+index 895c212..4d53526 100644
+--- a/crates/ridx/src/indexer/direct/untracked.rs
++++ b/crates/ridx/src/indexer/direct/untracked.rs
+@@ -174,15 +174,20 @@ pub(crate) fn record_after_cargo(variant_out_dir: &Path, base_out_dir: &Path, wo
+     write_known(variant_out_dir, &known);
+ }
+ 
++/// The `.rs` files of the workspace.
++pub(super) fn sources(work_dir: &Path) -> Vec<PathBuf> {
++    // A package's or the workspace's build output (`target` beside a `Cargo.toml`), not a `src/target` module.
++    let output = |dir: &Path| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file());
++    super::config::rs_files_under(workspace_root(work_dir), |dir| !output(dir) && dir.file_name().is_none_or(|n| n != ".git"))
++}
++
+ /// The `.rs` files under `work_dir`, each by [`place`]: through hidden directories and directory symlinks, as the
+ /// walk of the fast path goes, but not into `target` or `.git` (review of PR #31). A file reached through a symlink is
+ /// kept by the path walked, so a link made later to the same directory is a new place.
+ pub(crate) fn snapshot(work_dir: &Path) -> Snapshot {
+     let at = SystemTime::now();
+     let root = workspace_root(work_dir);
+-    // A package's or the workspace's build output (`target` beside a `Cargo.toml`), not a `src/target` module.
+-    let output = |dir: &Path| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file());
+-    let places = super::config::rs_files_under(root, |dir| !output(dir) && dir.file_name().is_none_or(|n| n != ".git")).iter().map(|p| place(root, p)).collect();
++    let places = sources(work_dir).iter().map(|p| place(root, p)).collect();
+     Snapshot { places, at }
+ }
+ 
+diff --git a/crates/ridx/src/indexer/orchestrate.rs b/crates/ridx/src/indexer/orchestrate.rs
+index be649d2..7b135e6 100644
+--- a/crates/ridx/src/indexer/orchestrate.rs
++++ b/crates/ridx/src/indexer/orchestrate.rs
+@@ -169,6 +169,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
+     // untracked when the check ends, may be a target the check did not see. Taken only here, so a save the fast path
+     // indexes does not walk the workspace (review of PR #31).
+     let sources_before = super::direct::untracked::snapshot(&work_dir);
++    let made_from = super::direct::settled::state(&work_dir);
+ 
+     // Mitts may serve a unit from its cache without the driver: a macro built with its code run.
+     let builder = if super::no_build::enabled() { IndexBuilder::Cargo } else { IndexBuilder::resolve(opts.builder) };
+@@ -345,6 +346,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
+         complete,
+         not_indexed: not_indexed.as_deref(),
+     })?;
++    super::direct::settled::note(&base_out_dir, (!complete).then_some(made_from.as_str()));
+     // The sources no unit compiled: an edit of one later is no change for the fast path.
+     if complete {
+         super::direct::untracked::record_after_cargo(&variant_out_dir, &base_out_dir, &work_dir, &sources_before);
 diff --git a/crates/ridx/src/lsp/reindex.rs b/crates/ridx/src/lsp/reindex.rs
 index a46af4b..d02584c 100644
 --- a/crates/ridx/src/lsp/reindex.rs

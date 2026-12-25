@@ -120,6 +120,17 @@ fn queries_answer_in_text_json_and_yaml() {
 }
 
 #[test]
+fn an_answer_says_what_it_leaves_out() {
+    let p = Project::new();
+    p.write("c.toy", "def far\nuse far\ndef farther\n");
+    for _ in 0..2 {
+        assert_eq!(p.ok(&["refs", "far"]), "c.toy\n  2:5  use far\nnote: the moon was not searched\n");
+    }
+    assert!(p.run(&["refs", "farther"]).2.contains("is not used\nnote: the moon was not searched"));
+    assert!(!p.ok(&["refs", "one"]).contains("note"));
+}
+
+#[test]
 fn libraries_are_found_by_name() {
     let p = Project::new();
     let lib = p.root.with_file_name("lib");

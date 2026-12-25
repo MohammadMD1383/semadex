@@ -248,8 +248,16 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
   which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+- `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
+  all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
+  result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a
+  value, or a macro reads the call in its own way.
+- `fixes` on the name of an item where it is declared also moves it, with its `impl` blocks, to another module:
+  `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
+  parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
+  new one is private. It refuses when a name would mean something else there.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
-  callers and implementations include them.
+  callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer.
 - To index other features or another target, put this into `Cargo.toml`:
@@ -269,7 +277,6 @@ Known gaps:
   not import what it used, and extracting code can run into the borrow checker.
 - The debugger follows one program, doesn't step into closures that the standard library calls, and has
   nothing for macOS, where GDB can't be used.
-- No change of a signature and no moving of items to another module yet.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 

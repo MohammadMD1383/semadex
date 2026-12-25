@@ -11,7 +11,9 @@ mod cargo;
 mod child;
 mod debug;
 
+mod moving;
 mod nested;
+mod signature;
 mod text;
 
 use analyzer::Analyzer;
@@ -137,6 +139,11 @@ impl Engine {
 
     fn warn(&self, message: &str) {
         self.say(&json!({"jsonrpc": "2.0", "method": "window/showMessage", "params": {"type": 2, "message": message}}));
+    }
+
+    /// Says what the answer that follows doesn't cover.
+    fn left_out(&self, message: &str) {
+        self.say(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
 
     fn ridx(&self) -> Result<&Server, Value> {
@@ -533,6 +540,15 @@ impl Engine {
         if only.is_empty() {
             out.extend(self.safe_delete(ridx, p));
         }
+        if only.is_empty() || only.iter().any(|o| SIGNATURE.starts_with(o)) {
+            out.extend(change_signature(&self.content(&file)?, p));
+        }
+        if only.is_empty() || only.iter().any(|o| MOVE.starts_with(o)) {
+            out.extend(move_item(&self.content(&file)?, &file, self.root(), p));
+        }
+        if only == [SIGNATURE] || only == [MOVE] {
+            return Ok(json!(out));
+        }
         // An error with a known fix is mended first; that needs no second analysis of the project.
         if !fixing {
             let content = self.content(&file)?;
@@ -620,7 +636,80 @@ impl Engine {
         Some(a)
     }
 
+    /// The edits that give a function, all its other declarations and all its calls the parameters in `newName`.
+    fn change_signature(&self, mut action: Value) -> Answer {
+        let data = action["data"]["signature"].clone();
+        let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
+        let content = self.content(&file)?;
+        let gone = || failure("the code has changed since this was offered");
+        let list = action["data"]["newName"].as_str().unwrap_or("");
+        let plan = {
+            let source = signature::Source::read(&content).map_err(failure)?;
+            let d = source.declaration(text::offset(&content, &data["position"])).ok_or_else(gone)?;
+            signature::Change::read(list).and_then(|c| d.plan(&content, &c)).map_err(failure)?
+        };
+        // A rename has to find the same places: the trait, every `impl`, every call.
+        let ask = json!({"textDocument": data["textDocument"], "position": data["position"], "newName": "semadex_changes_this"});
+        let renamed = self.asked("textDocument/rename", ask).map_err(|e| {
+            failure(format!(
+                "nothing was changed: {}",
+                e["message"].as_str().unwrap_or("its calls can't be found").replace("Cannot rename", "cannot change")
+            ))
+        })?;
+        let mut changes = serde_json::Map::new();
+        for doc in nested::document_changes(&renamed) {
+            let uri = doc["textDocument"]["uri"].as_str().unwrap_or("");
+            let Some(f) = text::path_of(uri) else { continue };
+            let content = self.content(&f)?;
+            let places: Vec<usize> =
+                doc["edits"].as_array().into_iter().flatten().map(|e| text::offset(&content, &e["range"]["start"])).collect();
+            let short = f.strip_prefix(self.root()).unwrap_or(&f).display();
+            let shown = |at: usize| format!("{short}:{}", content[..at].matches('\n').count() + 1);
+            let edits = signature::edits(&content, &places, &plan, shown).map_err(|e| failure(format!("nothing was changed: {e}")))?;
+            let edits: Vec<Value> = edits
+                .into_iter()
+                .map(|e| json!({"range": {"start": text::position(&content, e.at.start), "end": text::position(&content, e.at.end)}, "newText": e.text}))
+                .collect();
+            if !edits.is_empty() {
+                changes.insert(uri.to_owned(), json!(edits));
+            }
+        }
+        action["edit"] = json!({"changes": changes});
+        Ok(action)
+    }
+
+    /// The edits that move an item to the module in `newName`.
+    fn move_item(&self, mut action: Value) -> Answer {
+        let data = action["data"]["move"].clone();
+        let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
+        let at = text::offset(&self.content(&file)?, &data["position"]);
+        let to = action["data"]["newName"].as_str().unwrap_or("");
+        let moved = moving::plan(&View { engine: self, targets: Default::default() }, &file, at, self.root(), to);
+        let moved = moved.map_err(|e| failure(format!("nothing was moved: {e}")))?;
+        let mut changes = Vec::new();
+        let mut write =
+            |f: &Path, edits: Vec<Value>| changes.push(json!({"textDocument": {"uri": text::uri(f), "version": null}, "edits": edits}));
+        for (f, edits) in &moved.edits {
+            let content = self.content(f)?;
+            let range = |e: &moving::Edit| json!({"start": text::position(&content, e.at.0), "end": text::position(&content, e.at.1)});
+            write(f, edits.iter().map(|e| json!({"range": range(e), "newText": e.text})).collect());
+        }
+        if let Some((f, content)) = &moved.created {
+            let start = json!({"line": 0, "character": 0});
+            write(f, vec![json!({"range": {"start": start, "end": start}, "newText": content})]);
+            changes.insert(0, json!({"kind": "create", "uri": text::uri(f)}));
+        }
+        action["edit"] = json!({"documentChanges": changes});
+        Ok(action)
+    }
+
     fn resolve(&self, action: Value) -> Answer {
+        if action["data"]["signature"].is_object() {
+            return self.change_signature(action);
+        }
+        if action["data"]["move"].is_object() {
+            return self.move_item(action);
+        }
         if !action["data"]["analyzer"].is_object() {
             return self.ridx()?.request("codeAction/resolve", action, LIMIT);
         }
@@ -644,6 +733,97 @@ impl Engine {
         let mut a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner());
         a.ask(&w.root, || w.settings(), &file, &content, "rust-analyzer/expandMacro", p.clone())
     }
+}
+
+/// The project as moving code asks about it.
+struct View<'a> {
+    engine: &'a Engine,
+    targets: Mutex<HashMap<PathBuf, Vec<cargo::Target>>>,
+}
+
+impl View<'_> {
+    fn ask(&self, method: &str, file: &Path, at: usize, more: Value) -> Answer {
+        let content = self.engine.content(file)?;
+        let mut p = json!({"textDocument": {"uri": text::uri(file)}, "position": text::position(&content, at)});
+        if let (Some(p), Some(more)) = (p.as_object_mut(), more.as_object()) {
+            p.extend(more.clone());
+        }
+        self.engine.asked(method, p)
+    }
+
+    fn place(&self, l: &Value) -> Option<(PathBuf, usize)> {
+        let f = l["uri"].as_str().or(l["targetUri"].as_str()).and_then(text::path_of)?;
+        let start = if l["range"].is_object() { &l["range"]["start"] } else { &l["targetSelectionRange"]["start"] };
+        let at = text::offset(&self.engine.content(&f).ok()?, start);
+        Some((f, at))
+    }
+}
+
+impl moving::Project for View<'_> {
+    fn text(&self, file: &Path) -> Result<String, String> {
+        self.engine.content(file).map_err(|e| e["message"].as_str().unwrap_or("").to_owned())
+    }
+
+    fn definition(&self, file: &Path, at: usize) -> Option<(PathBuf, usize)> {
+        let d = self.ask("textDocument/definition", file, at, json!({})).ok()?;
+        self.place(if d.is_array() { &d[0] } else { &d })
+    }
+
+    fn references(&self, file: &Path, at: usize) -> Result<Vec<(PathBuf, usize)>, String> {
+        let r = self.ask("textDocument/references", file, at, json!({"context": {"includeDeclaration": false}}));
+        let r = r.map_err(|e| e["message"].as_str().unwrap_or("its usages can't be found").to_owned())?;
+        Ok(r.as_array().into_iter().flatten().filter_map(|l| self.place(l)).collect())
+    }
+
+    fn targets(&self, file: &Path) -> Vec<(PathBuf, String)> {
+        let Some(w) = self.engine.workspace(file) else { return Vec::new() };
+        let mut known = self.targets.lock().unwrap();
+        let all = known.entry(w.root.clone()).or_insert_with(|| cargo::targets(&w.root));
+        let package = all.iter().map(|t| &t.package).filter(|p| file.starts_with(p)).max_by_key(|p| p.as_os_str().len()).cloned();
+        all.iter().filter(|t| Some(&t.package) == package.as_ref()).map(|t| (t.root.clone(), t.name.clone())).collect()
+    }
+
+    fn shown(&self, file: &Path) -> String {
+        file.strip_prefix(self.engine.root()).unwrap_or(file).display().to_string()
+    }
+}
+
+const MOVE: &str = "refactor.move";
+
+/// "Move to another module" where an item is declared.
+fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value> {
+    let start = name_start(content, &p["range"]["start"]);
+    let name = moving::movable(content, start)?;
+    let to = file.with_file_name(format!("{}.rs", moving::snake(&name)));
+    let to = to.strip_prefix(root).unwrap_or(&to).display().to_string();
+    let data = json!({"move": {"textDocument": p["textDocument"], "position": text::position(content, start)}, "newName": to});
+    Some(json!({"title": format!("Move `{name}` to another module, a file or a path like `crate::a::b`"), "kind": MOVE, "data": data}))
+}
+
+/// Where the name at a place begins.
+fn name_start(content: &str, at: &Value) -> usize {
+    let at = text::offset(content, at);
+    content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + content[i..].chars().next().map_or(1, char::len_utf8))
+}
+
+const SIGNATURE: &str = "refactor.rewrite.signature";
+
+/// "Change signature" where a function is declared.
+fn change_signature(content: &str, p: &Value) -> Option<Value> {
+    let at = text::offset(content, &p["range"]["start"]);
+    let start =
+        content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + content[i..].chars().next().map_or(1, char::len_utf8));
+    if content[..start].split_whitespace().next_back() != Some("fn") {
+        return None;
+    }
+    let d = signature::Source::read(content).ok()?.declaration(start)?;
+    let title = format!("Change the signature of `{}`, here and in all calls", text::word_at(content, start));
+    if let Some(reason) = d.fixed {
+        return Some(json!({"title": title, "kind": SIGNATURE, "disabled": {"reason": reason}}));
+    }
+    let data =
+        json!({"signature": {"textDocument": p["textDocument"], "position": text::position(content, start)}, "newName": d.list(content)});
+    Some(json!({"title": title, "kind": SIGNATURE, "data": data}))
 }
 
 /// Says of each `impl` block whose members it holds.
