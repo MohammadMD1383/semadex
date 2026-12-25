@@ -963,7 +963,7 @@ impl Call<'_> {
     fn run_task(&self) -> Result<Value> {
         let name = self.need("task")?;
         let all = self.ws.tasks();
-        let found: Vec<&&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
+        let found: Vec<&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
         let t = match found.as_slice() {
             [] => {
                 let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();

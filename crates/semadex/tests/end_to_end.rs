@@ -33,6 +33,12 @@ roots = ["toy.root"]
 name = "verify"
 command = ["sh", "-c", "echo a.toy:2: bad; exit 3"]
 problems = ['^(?P<file>\S+):(?P<line>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "{{script}}"
+scripts = "scripts.json"
+command = ["echo", "running", "{{script}}"]
+show = true
 "#,
             engine.display()
         );
@@ -197,6 +203,15 @@ fn a_task_reports_its_problems() {
     let (code, out, _) = p.run(&["verify"]);
     assert_eq!(code, 1);
     assert!(out.starts_with("a.toy:2: error: bad\nverify failed with exit code 3"), "{out}");
+}
+
+#[test]
+fn the_scripts_of_a_project_are_tasks() {
+    let p = Project::new();
+    p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
+    // A plugin's own `verify` comes before the script of that name.
+    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\n");
+    assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
 }
 
 #[test]

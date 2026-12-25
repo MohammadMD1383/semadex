@@ -212,12 +212,20 @@ fn line(f: &File, keyword: &str, specifiers: &[String], module: &str) -> String 
 
 // Imports
 
-fn resolves_to(f: &File, module: P<Node>, file: &Path) -> bool {
-    f.program.get_resolved_module_from_module_specifier(f.file, module).is_some_and(|r| Path::new(r.resolved_file_name) == file)
+pub fn resolves_to(f: &File, module: P<Node>, file: &Path) -> bool {
+    let found = f.program.get_resolved_module_from_module_specifier(f.file, module).map_or("", |r| r.resolved_file_name);
+    if !found.is_empty() || !module.text().starts_with('.') {
+        return Path::new(found) == file;
+    }
+    // A file of two projects can be open in the one with other rules for paths.
+    let here = Path::new(f.file.file_name());
+    let wanted = normal(&here.parent().unwrap_or(here).join(module.text()));
+    let bare = |p: &Path| p.with_extension("");
+    wanted == bare(file) || wanted.extension().is_some_and(|e| e.to_str().is_some_and(|e| matches!(e, "js" | "mjs" | "cjs" | "jsx" | "ts"))) && bare(&wanted) == bare(file) || file.file_stem().is_some_and(|s| s == "index") && Some(wanted.as_path()) == file.parent()
 }
 
 /// The names in braces of an import or export.
-fn specifiers(s: P<Node>) -> &'static [P<Node>] {
+pub fn specifiers(s: P<Node>) -> &'static [P<Node>] {
     let list = match s.kind() {
         Kind::ImportDeclaration => clause_of(s).and_then(|c| c.as_import_clause().named_bindings).filter(|b| b.kind() == Kind::NamedImports),
         Kind::ExportDeclaration => s.as_export_declaration().export_clause.filter(|c| c.kind() == Kind::NamedExports),
@@ -227,16 +235,16 @@ fn specifiers(s: P<Node>) -> &'static [P<Node>] {
 }
 
 /// What an import statement brings in. Other statements have no clause.
-fn clause_of(s: P<Node>) -> Option<P<Node>> {
+pub fn clause_of(s: P<Node>) -> Option<P<Node>> {
     if s.kind() == Kind::ImportDeclaration { s.import_clause() } else { None }
 }
 
-fn imported_name(s: P<Node>) -> &'static str {
+pub fn imported_name(s: P<Node>) -> &'static str {
     s.property_name().or(s.name()).map_or("", |n| n.text())
 }
 
 /// All of an import statement but some names, or `None` when nothing is left.
-fn without(f: &File, s: P<Node>, gone: &[P<Node>]) -> Option<String> {
+pub fn without(f: &File, s: P<Node>, gone: &[P<Node>]) -> Option<String> {
     let kept: Vec<P<Node>> = specifiers(s).iter().copied().filter(|e| !gone.contains(e)).collect();
     let clause = clause_of(s);
     let default = clause.and_then(|c| c.name()).filter(|_| !clause.is_some_and(|c| gone.contains(&c)));
@@ -263,7 +271,7 @@ fn without(f: &File, s: P<Node>, gone: &[P<Node>]) -> Option<String> {
     Some(format!("{keyword}{type_} {} from {}", parts.join(", "), &f.text[f.start(module)..f.end(s)]))
 }
 
-fn module_of(s: P<Node>) -> Option<P<Node>> {
+pub fn module_of(s: P<Node>) -> Option<P<Node>> {
     match s.kind() {
         Kind::ImportDeclaration => Some(s.as_import_declaration().module_specifier),
         Kind::ExportDeclaration => s.as_export_declaration().module_specifier,

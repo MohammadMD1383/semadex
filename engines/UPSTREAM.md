@@ -63,6 +63,8 @@ Our own program around libraries from crates.io, pinned to exact versions in its
   (Copyright Microsoft Corporation, Apache-2.0). TypeScript's `lib.*.d.ts` files are inside the
   program; tsrs's `NOTICE` lists their authors.
 - [oxc](https://github.com/oxc-project/oxc) 0.164.0, MIT.
+- `tsrs_lint` 7.1.0, from the tsrs repository, Apache-2.0: typescript-eslint's rules in Rust. Its
+  rules run on the open program's own checker (`refactor/lint.rs`), without its engine.
 
 tsrs keeps no stable Rust interface. The engine starts its language server
 (`main.rs`), reads tsconfig files with it (`projects.rs`), and reads its syntax trees and types

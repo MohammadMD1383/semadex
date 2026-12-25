@@ -2,9 +2,12 @@
 //! running tsrs session, and build their edits from the source text, so that comments and layout
 //! stay as they were.
 
+mod convert;
+mod exports;
 mod extract;
 mod fixes;
 mod inline;
+mod lint;
 mod moving;
 mod project;
 mod scope;
@@ -165,7 +168,8 @@ fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
     let (mut with, mut without) = (0, 0);
     scope::walk(file.as_node(), &mut |n| {
         if matches!(n.kind(), Kind::VariableStatement | Kind::ExpressionStatement | Kind::ReturnStatement | Kind::ImportDeclaration) {
-            if source[..offset(n.end())].ends_with(';') { with += 1 } else { without += 1 }
+            // The `;` of `;(a)` on the next line says the opposite.
+            if source[..offset(n.end())].strip_suffix(';').is_some_and(|s| !s.ends_with('\n')) { with += 1 } else { without += 1 }
         }
         with + without < 200
     });
@@ -195,6 +199,8 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     let mut out = inline::offered(f, &range);
     out.extend(moving::offered(f, &range));
     out.extend(project::offered(f, &range));
+    out.extend(convert::offered(f, &range, name));
+    out.extend(exports::offered(f, &range, name));
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
         Ok(None) => {}
@@ -207,6 +213,11 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
         }),
     }
     out
+}
+
+/// Warnings beyond the compiler's.
+pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
+    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| lint::warnings(f, e.root())).unwrap_or_default()
 }
 
 /// What tsrs offers, and the refactorings possible in the range.
@@ -250,6 +261,9 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
     if id == moving::ID {
         return Some(moving::resolve(e, action));
+    }
+    if id == exports::ID {
+        return Some(exports::resolve(e, action));
     }
     if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE) {
         return Some(project::resolve(e, action));

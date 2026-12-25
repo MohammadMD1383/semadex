@@ -199,14 +199,13 @@ impl Workspace {
         self.failures.lock().unwrap().clone()
     }
 
-    pub fn tasks(&self) -> Vec<&TaskSpec> {
-        let mut out: Vec<&TaskSpec> = Vec::new();
+    /// The tasks of this project. The first of a plugin's tasks with one name wins.
+    pub fn tasks(&self) -> Vec<TaskSpec> {
+        let mut out: Vec<TaskSpec> = Vec::new();
         for p in &self.plugins {
-            let mut taken: Vec<&str> = Vec::new();
-            for t in &p.tasks {
-                let applies = t.when.as_ref().is_none_or(|w| self.root.join(w).exists());
-                if applies && !taken.contains(&t.name.as_str()) {
-                    taken.push(&t.name);
+            let from = out.len();
+            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root)) {
+                if !out[from..].iter().any(|o| o.name == t.name) {
                     out.push(t);
                 }
             }

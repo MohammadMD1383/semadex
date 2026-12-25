@@ -20,6 +20,10 @@ pub struct Fix {
 pub fn offered(f: &mut File, problems: &Value) -> Vec<Fix> {
     let mut out = Vec::new();
     for d in problems.as_array().into_iter().flatten() {
+        if d["source"] == super::lint::SOURCE {
+            out.extend(super::lint::fixes(f, d));
+            continue;
+        }
         let range = bytes(f.text, &d["range"]);
         let Some(n) = at(f, &range) else { continue };
         let message = d["message"].as_str().unwrap_or("");

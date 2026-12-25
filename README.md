@@ -64,11 +64,20 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 ## Known gaps in JavaScript and TypeScript
 
 - Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, and delete what
-  nothing uses. They refuse what would change the program. In rare cases,
+  or function, move declarations to another file, change a signature with all calls, delete what
+  nothing uses, write out a return type, and convert between default and named exports (with every
+  import), namespace and named imports, sums of strings and template strings, and arrow functions
+  with and without braces. They refuse what would change the program. In rare cases,
   mostly where a type was inferred from its surroundings, the result needs a type annotation;
   `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
+  Only the root's scripts are; pass the package manager's own option for those of a workspace.
+- `check` warns about packages that are used but not named in `package.json`. It does not look for
+  named ones that nothing uses.
+- `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
+  awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
+  count; their configuration files do not. All other rules come from the project's own `lint` task.
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.

@@ -48,6 +48,12 @@ name = "test"                             # build, test, lint, format, verify, o
 when = "go.mod"                           # only if this file is in the project root
 command = ["go", "test", "./..."]
 problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
+show = true                               # optional: print the output when nothing failed, too
+
+[[task]]                # one task for each key of the object `scripts` in a JSON file
+name = "{script}"
+scripts = "package.json"
+command = ["npm", "run", "{script}"]
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
