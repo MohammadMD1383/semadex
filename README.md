@@ -64,8 +64,10 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 ## Known gaps in JavaScript and TypeScript
 
 - Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, and delete what
-  nothing uses. They refuse what would change the program. In rare cases,
+  or function, move declarations to another file, change a signature with all calls, delete what
+  nothing uses, write out a return type, and convert between default and named exports (with every
+  import), namespace and named imports, sums of strings and template strings, and arrow functions
+  with and without braces. They refuse what would change the program. In rare cases,
   mostly where a type was inferred from its surroundings, the result needs a type annotation;
   `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.

@@ -361,6 +361,55 @@ fn a_type_is_extracted_with_the_type_parameters_it_needs() {
 }
 
 #[test]
+fn code_is_converted_to_its_other_forms() {
+    let ok = |code: &str, title: &str, expected: &str| assert_eq!(refactor("a.tsx", code, title).unwrap(), expected, "{title}: {code}");
+    ok("export const «»f = async (a: number) => [a];\n", "Write out the return type", "export const f = async (a: number): Promise<number[]> => [a];\n");
+    ok("export function «»f(a = (1) /* ) */) { return { a }; }\n", "Write out the return type", "export function f(a = (1) /* ) */): { a: number; } { return { a }; }\n");
+    ok("[1].map(a «»=> () => a);\n", "Write out the return type", "[1].map((a): (() => number) => () => a);\n");
+    ok("export const «»f = (a: unknown) => typeof a === \"string\";\n", "Write out the return type", "export const f = (a: unknown): a is string => typeof a === \"string\";\n");
+    ok("import { run } from \"./lib\";\nexport const «»f = () => run({ kind: \"a\" });\n", "Write out the return type", "import { run } from \"./lib\";\nimport type { Options } from \"./lib\";\nexport const f = (): Options => run({ kind: \"a\" });\n");
+    ok("export const f = () «»=> ({ a: 1 });\n", "Add braces", "export const f = () => {\n    return { a: 1 };\n};\n");
+    ok("export const f = () «»=> {\n  return { a: 1 }.a;\n};\n", "Remove braces", "export const f = () => ({ a: 1 }.a);\n");
+    ok("declare const a: number;\nexport const s = 1 + a + \" it's `\" + «»(a + 1) + '${\"';\n", "Convert to template", "declare const a: number;\nexport const s = `${1 + a} it's \\`${a + 1}\\${\"`;\n");
+    ok("import * as «»lib from \"./lib\";\nexport const run = (o: lib.Options) => lib.run(o);\n", "Convert namespace import", "import { type Options, run as libRun } from \"./lib\";\nexport const run = (o: Options) => libRun(o);\n");
+    ok("import { run, type Options as «»O } from \"./lib\";\nexport const a = (o: O) => ({ run, b: run(o) });\n", "Convert named imports", "import * as fresh from \"./lib\";\nexport const a = (o: fresh.Options) => ({ run: fresh.run, b: fresh.run(o) });\n");
+    let refused = |code: &str, title: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("export function «»f() { class A { private a = 1 } return new A(); }\n", "Write out").contains("can't be used there"));
+    assert!(refused("export const f = () «»=> { return /* why */ 1; };\n", "Remove braces").contains("comments"));
+    assert!(refused("import * as «»lib from \"./lib\";\nexport const a = { lib };\n", "Convert namespace").contains("line 2 uses `lib` as a whole"));
+    assert!(refused("import { «»run } from \"./lib\";\nexport { run };\n", "Convert named imports").contains("line 2 exports"));
+}
+
+#[test]
+fn an_export_changes_its_form_everywhere() {
+    let convert = |files: &[(&str, &str)], name: &str| across(files, "a.ts", name, "Convert", "made");
+    let files = [
+        ("a.ts", "export default function go() { return 1; }\nexport const other = 2;\n"),
+        ("b.ts", "import go, { other } from \"./a\";\nexport { default } from \"./a\";\nexport const b = go() + other;\n"),
+        ("c.ts", "import run, * as all from \"./a\";\nexport { default as x } from \"./a\";\nexport const c = [run(), all.default(), all.other];\n"),
+    ];
+    let named = convert(&files, "go").unwrap();
+    assert_eq!(named["a.ts"], "export function go() { return 1; }\nexport const other = 2;\n");
+    assert_eq!(named["b.ts"], "import { go, other } from \"./a\";\nexport { go as default } from \"./a\";\nexport const b = go() + other;\n");
+    assert_eq!(named["c.ts"], "import * as all from \"./a\";\nimport { go as run } from \"./a\";\nexport { go as x } from \"./a\";\nexport const c = [run(), all.go(), all.other];\n");
+    let files: Vec<(&str, &str)> = named.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let back = convert(&files, "go").unwrap();
+    assert_eq!(back["a.ts"], "export default function go() { return 1; }\nexport const other = 2;\n");
+    assert_eq!(back["b.ts"], "import go, { other } from \"./a\";\nexport { default } from \"./a\";\nexport const b = go() + other;\n");
+    let unnamed = convert(&[("a.ts", "export default async () => 1;\n"), ("b.ts", "import type x from \"./a\";\nexport type T = typeof x;\n")], "default").unwrap();
+    assert_eq!(unnamed["a.ts"], "export const made = async () => 1;\n");
+    assert_eq!(unnamed["b.ts"], "import type { made as x } from \"./a\";\nexport type T = typeof x;\n");
+    let constant = convert(&[("a.ts", "export const n = 1;\n"), ("b.ts", "import { type n } from \"./a\";\nexport type T = typeof n;\n")], "n = ").unwrap();
+    assert_eq!(constant["a.ts"], "const n = 1;\nexport default n;\n");
+    assert_eq!(constant["b.ts"], "import type n from \"./a\";\nexport type T = typeof n;\n");
+    let bare = convert(&[("a.ts", "export const n = { a: 1 }\n;(n as any).a = 2\n"), ("b.ts", "import { n } from \"./a\"\nn.a\n")], "n = ").unwrap();
+    assert_eq!(bare["a.ts"], "const n = { a: 1 }\nexport default n\n;(n as any).a = 2\n");
+    let lazy = convert(&[("a.ts", "export default 1;\n"), ("b.ts", "export const b = import(\"./a\");\n")], "default");
+    assert!(lazy.unwrap_err().contains("line 1 uses the module as a whole"));
+    assert!(convert(&[("a.ts", "export default 1;\n")], "default").unwrap_err().contains("no file here imports it"));
+}
+
+#[test]
 fn quick_fixes_repair_the_error_they_belong_to() {
     let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
     let mut e = Engine::on(&[("tsconfig.json", config), ("lib.ts", "export interface Options { kind: string; size: number; tags: string[]; run(a: string): void }\nexport class Total { x = 1 }\nexport const go = () => 1;\n")]);
@@ -441,6 +490,20 @@ type Files = std::collections::BTreeMap<String, String>;
 
 fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<Files, String> {
     across(files, file, name, "Move to another file", to)
+}
+
+#[test]
+fn an_import_is_changed_in_a_file_of_two_projects() {
+    // `a` comes first and wants file extensions, so `./x` leads nowhere there.
+    let strict = r#"{"compilerOptions": {"module": "nodenext"}, "files": ["../lib/index.ts"]}"#;
+    let mut e = Engine::on(&[("a/tsconfig.json", strict), ("a/package.json", r#"{"type": "module"}"#), ("package.json", r#"{"type": "module"}"#), ("lib/index.ts", "export { x } from \"./x\";\n"), ("lib/x.ts", "export const x = 1;\n"), ("tsconfig.json", r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler"}, "include": ["lib"]}"#)]);
+    e.open("lib/x.ts");
+    let place = json!({"line": 0, "character": 13});
+    let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("lib/x.ts")}, "range": {"start": place, "end": place}, "context": {"diagnostics": []}}));
+    let action = r.as_array().unwrap().iter().find(|a| a["title"] == "Convert named export to default export").unwrap().clone();
+    let r = e.ask("codeAction/resolve", action);
+    let index = e.uri("lib/index.ts");
+    assert_eq!(r["edit"]["changes"][&index][0]["newText"], "default as x", "{r}");
 }
 
 /// Runs a refactoring at the first `name` in `file` and gives all files as they are then, after
