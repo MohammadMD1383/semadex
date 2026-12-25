@@ -1,0 +1,295 @@
+//! Projects written for an older TypeScript than the engine's. TypeScript 7 no longer reads
+//! `baseUrl`, and 6 changed what holds for options a project leaves out. A tsconfig.json is handed
+//! to tsrs as the project's own TypeScript understands it, with every old position unchanged.
+
+use crate::uncovered::Added;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
+use tsrs_core::arena::Region;
+use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, ScriptTarget};
+use tsrs_tsoptions::ParseConfigHost;
+use tsrs_vfs::{Entries, FS, FileInfo};
+
+/// Everything but the two methods that differ.
+macro_rules! forward {
+    () => {
+        fn use_case_sensitive_file_names(&self) -> bool {
+            self.0.use_case_sensitive_file_names()
+        }
+        fn file_exists(&self, path: &str) -> bool {
+            self.0.file_exists(path)
+        }
+        fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
+            self.0.write_file(path, data)
+        }
+        fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
+            self.0.append_file(path, data)
+        }
+        fn remove(&self, path: &str) -> Result<(), String> {
+            self.0.remove(path)
+        }
+        fn chtimes(&self, path: &str, accessed: SystemTime, modified: SystemTime) -> Result<(), String> {
+            self.0.chtimes(path, accessed, modified)
+        }
+        fn directory_exists(&self, path: &str) -> bool {
+            self.0.directory_exists(path)
+        }
+        fn stat(&self, path: &str) -> Option<FileInfo> {
+            self.0.stat(path)
+        }
+        fn realpath(&self, path: &str) -> String {
+            self.0.realpath(path)
+        }
+    };
+}
+
+pub struct Configs(pub Arc<dyn FS>);
+
+impl FS for Configs {
+    forward!();
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        let text = self.0.read_file(path)?;
+        Some(if is_config(path) { translated(&self.0, path, &text).unwrap_or(text) } else { text })
+    }
+
+    fn get_accessible_entries(&self, path: &str) -> Entries {
+        self.0.get_accessible_entries(path)
+    }
+}
+
+/// For reading options alone, which needs no list of the project's files.
+struct WithoutFolders(Arc<dyn FS>);
+
+impl FS for WithoutFolders {
+    forward!();
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        self.0.read_file(path)
+    }
+
+    fn get_accessible_entries(&self, _: &str) -> Entries {
+        Entries::default()
+    }
+}
+
+struct Host {
+    fs: WithoutFolders,
+    dir: String,
+}
+
+impl ParseConfigHost for Host {
+    fn fs(&self) -> &dyn FS {
+        &self.fs
+    }
+
+    fn get_current_directory(&self) -> &str {
+        &self.dir
+    }
+}
+
+static ADDED: RwLock<Added> = RwLock::new(Added { texts: BTreeMap::new(), references: BTreeMap::new() });
+
+/// Changes the configs that are on no disk, and gives those of before.
+pub fn replace(added: Added) -> Added {
+    std::mem::replace(&mut *ADDED.write().unwrap(), added)
+}
+
+/// With the configs that are on no disk.
+pub struct WithAdded(pub Arc<dyn FS>);
+
+impl FS for WithAdded {
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.0.use_case_sensitive_file_names()
+    }
+    fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.0.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
+        self.0.append_file(path, data)
+    }
+    fn remove(&self, path: &str) -> Result<(), String> {
+        self.0.remove(path)
+    }
+    fn chtimes(&self, path: &str, accessed: SystemTime, modified: SystemTime) -> Result<(), String> {
+        self.0.chtimes(path, accessed, modified)
+    }
+    fn directory_exists(&self, path: &str) -> bool {
+        self.0.directory_exists(path)
+    }
+    fn stat(&self, path: &str) -> Option<FileInfo> {
+        self.0.stat(path)
+    }
+    fn realpath(&self, path: &str) -> String {
+        self.0.realpath(path)
+    }
+    fn get_accessible_entries(&self, path: &str) -> Entries {
+        self.0.get_accessible_entries(path)
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        self.0.file_exists(path) || is_config(path) && ADDED.read().unwrap().texts.contains_key(path)
+    }
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        if !is_config(path) {
+            return self.0.read_file(path);
+        }
+        let added = ADDED.read().unwrap();
+        if let Some(t) = added.texts.get(path) {
+            return Some(t.clone());
+        }
+        let text = self.0.read_file(path)?;
+        Some(added.references.get(path).and_then(|r| with_references(&text, r)).unwrap_or(text))
+    }
+}
+
+fn is_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && !path.contains("/node_modules/")
+}
+
+fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
+    let dir = Path::new(path).parent()?;
+    // Everything the parser allocates is freed with the region.
+    let region = Region::new(64 << 10);
+    let _scope = region.enter();
+    let host = Host { fs: WithoutFolders(fs.clone()), dir: dir.to_string_lossy().into_owned() };
+    let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(path, None, None, &host, None);
+    let set = settings(parsed?.parsed_config.compiler_options.as_ref()?, version(dir));
+    if set.is_empty() { None } else { with_settings(text, &set) }
+}
+
+/// The options to write into a config whose own and inherited ones are `options`.
+fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
+    let mut set = Map::new();
+    if !options.base_url.is_empty() {
+        let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", options.base_url.trim_end_matches('/')) };
+        let own = options.paths.iter().flat_map(|p| p.iter());
+        let mut paths: Map<String, Value> = own.map(|(k, to)| (k.clone(), to.iter().flatten().map(absolute).collect())).collect();
+        paths.entry("*").or_insert_with(|| json!([absolute(&"*".to_owned())]));
+        set.insert("baseUrl".into(), Value::Null);
+        set.insert("paths".into(), paths.into());
+    }
+    let old = typescript.is_some_and(|v| v < 6);
+    let commonjs = options.module == ModuleKind::COMMON_JS
+        || old && options.module == ModuleKind::NONE && matches!(options.target, ScriptTarget::NONE | ScriptTarget::ES5);
+    // What `"moduleResolution": "node"` meant: package.json's `exports` is not read.
+    let node10 = options.module_resolution == ModuleResolutionKind::NODE10
+        || old && commonjs && options.module_resolution == ModuleResolutionKind::UNKNOWN;
+    if node10 && options.resolve_package_json_exports.is_unknown() {
+        set.insert("resolvePackageJsonExports".into(), false.into());
+    }
+    if old {
+        // Also what is already so: a config that extends two others gets it from the right one.
+        set.insert("strict".into(), options.strict.is_true().into());
+        set.insert("noUncheckedSideEffectImports".into(), options.no_unchecked_side_effect_imports.is_true().into());
+        set.insert("types".into(), options.types.as_ref().map_or_else(|| json!(["*"]), |t| json!(t)));
+        if options.root_dir.is_empty() && !options.composite.is_true() {
+            // It was the folder that all files have in common.
+            set.insert("rootDir".into(), "/".into());
+        }
+        if commonjs {
+            set.insert("module".into(), "commonjs".into());
+        }
+        if options.target == ScriptTarget::NONE && options.use_define_for_class_fields.is_unknown() {
+            set.insert("useDefineForClassFields".into(), false.into());
+        }
+    }
+    set
+}
+
+/// The major version of the TypeScript that a project in `dir` uses.
+fn version(dir: &Path) -> Option<u32> {
+    let read = |p: &Path| serde_json::from_str::<Value>(&std::fs::read_to_string(p).ok()?).ok();
+    let major = |v: &Value| v.as_str()?.trim_start_matches(|c: char| !c.is_ascii_digit()).split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+    dir.ancestors().find_map(|d| {
+        let installed = read(&d.join("node_modules/typescript/package.json")).and_then(|p| major(&p["version"]));
+        installed.or_else(|| {
+            let package = read(&d.join("package.json"))?;
+            ["devDependencies", "dependencies", "peerDependencies"].iter().find_map(|k| major(&package[k]["typescript"]))
+        })
+    })
+}
+
+/// `text` with `set` at the end of its `compilerOptions`, where it wins over what is before it.
+fn with_settings(text: &str, set: &Map<String, Value>) -> Option<String> {
+    let set = Value::Object(set.clone()).to_string();
+    edited(text, |config, _| match property(config, "compilerOptions") {
+        Some(Expression::ObjectExpression(o)) => (o, set[1..set.len() - 1].to_owned()),
+        _ => (config, format!("\"compilerOptions\":{set}")),
+    })
+}
+
+/// `text` that references more configs.
+fn with_references(text: &str, more: &[String]) -> Option<String> {
+    let more: Vec<String> = more.iter().map(|path| json!({"path": path}).to_string()).collect();
+    edited(text, |config, source| {
+        let own = match property(config, "references") {
+            Some(Expression::ArrayExpression(a)) if !a.elements.is_empty() => &source[a.span.start as usize + 1..a.span.end as usize - 1],
+            _ => "",
+        };
+        (config, format!("\"references\":[{},{own}\n]", more.join(",")))
+    })
+}
+
+fn property<'a, 'b>(object: &'b ObjectExpression<'a>, name: &str) -> Option<&'b Expression<'a>> {
+    object.properties.iter().find_map(|p| match p {
+        ObjectPropertyKind::ObjectProperty(p) if p.key.is_specific_static_name(name) => Some(&p.value),
+        _ => None,
+    })
+}
+
+/// `text` with new properties at the end of one of its objects, which `edit` chooses.
+fn edited(text: &str, edit: impl for<'a, 'b> Fn(&'b ObjectExpression<'a>, &str) -> (&'b ObjectExpression<'a>, String)) -> Option<String> {
+    let allocator = Allocator::default();
+    let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let source = &text[bom..];
+    let config = Parser::new(&allocator, source, SourceType::mjs()).parse_expression().ok()?;
+    let Expression::ObjectExpression(config) = &config else { return None };
+    let (object, new) = edit(config, source);
+    let end = bom + object.span.end as usize - 1;
+    // On a line of its own, since the last one can be a comment.
+    let comma = if needs_comma(source, object) { "," } else { "" };
+    Some(format!("{}\n{comma}{new}{}", &text[..end], &text[end..]))
+}
+
+fn needs_comma(source: &str, object: &ObjectExpression) -> bool {
+    let Some(last) = object.properties.last() else { return false };
+    let mut rest = &source[last.span().end as usize..object.span.end as usize - 1];
+    loop {
+        rest = rest.trim_start();
+        let after = |mark: &str| rest.find(mark).map_or("", |i| &rest[i + mark.len()..]);
+        rest = match rest {
+            r if r.starts_with("//") => after("\n"),
+            r if r.starts_with("/*") => after("*/"),
+            r => return !r.starts_with(','),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_go_to_the_end_of_the_options() {
+        let set = Map::from_iter([("strict".to_owned(), json!(false))]);
+        let with = |t: &str| with_settings(t, &set).unwrap();
+        assert_eq!(with(r#"{"compilerOptions": {}, "a": 1}"#), "{\"compilerOptions\": {\n\"strict\":false}, \"a\": 1}");
+        assert_eq!(with(r#"{"compilerOptions": {"b": 1}}"#), "{\"compilerOptions\": {\"b\": 1\n,\"strict\":false}}");
+        assert_eq!(with("{\"compilerOptions\": {\"b\": 1, // c,\n}}"), "{\"compilerOptions\": {\"b\": 1, // c,\n\n\"strict\":false}}");
+        assert_eq!(with("{\"compilerOptions\": {\"b\": 1 // c,\n}}"), "{\"compilerOptions\": {\"b\": 1 // c,\n\n,\"strict\":false}}");
+        assert_eq!(with("// a\n{\"include\": [\"b\"]}"), "// a\n{\"include\": [\"b\"]\n,\"compilerOptions\":{\"strict\":false}}");
+        assert!(with_settings("{", &set).is_none());
+        let more = ["/a.json".to_owned()];
+        assert_eq!(with_references(r#"{"references": [{"path": "b"},]}"#, &more).unwrap(), "{\"references\": [{\"path\": \"b\"},]\n,\"references\":[{\"path\":\"/a.json\"},{\"path\": \"b\"},\n]}");
+    }
+}

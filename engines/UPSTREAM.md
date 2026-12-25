@@ -13,6 +13,11 @@ The Java and Kotlin engines are forks. Their own licences and notices stay in th
 for what PHP refuses come partly from Mago
 (https://github.com/carthage-software/mago, MIT or Apache-2.0), 1.69.1 from crates.io.
 
+`go/` holds no copy either: gopls (https://go.dev/gopls, BSD-3-Clause, Copyright The Go Authors)
+v0.25.0, which `build.sh` downloads and patches. See [go/README.md](go/README.md).
+`go/debug` uses Delve (https://github.com/go-delve/delve, MIT) v1.28.0 as an unchanged library,
+`go/nil` NilAway (https://github.com/uber-go/nilaway, Apache-2.0).
+
 Left out of the copies: editor extensions, websites, CI files and the Java fuzzing project.
 Kept: everything needed to build and test, plus the Kotlin engine's Gradle export script.
 
@@ -31,6 +36,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   native types from those with docblocks, a cache for the calls of a long method, and a project's
   own function winning over one of an extension that is not part of PHP (`defer` of Swoole),
   and three refactorings: change signature, safe delete, override a method.
+  What is extracted can be named, and "extract function" keeps what the code does: native types only
+  where the source proves them (`extract_function/facts.rs`), a refusal where a value would get lost.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
@@ -45,8 +52,9 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/java-analyzer/src/{handlers,proto,config,main,global_state}.rs`: `workspaceSymbol/resolve`, so that a
   search doesn't write the source of every library class it lists.
 - `java/crates/java-analyzer/src/tools/`, `main.rs`, `global_state.rs`: the request `semadex/task`, questions about
-  libraries ported from jdx (API diff, `since`, uses, text, resources and more). For it:
-  `pool_uses` in `java/crates/decompiler/src/lib.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
+  libraries ported from jdx (API diff, `since`, uses, samples, text, resources, name mappings, metadata of mods, data flow
+  and more). For it: `pool_uses` and `flow.rs` in `java/crates/decompiler/src/`, line numbers in
+  `java/crates/classfile/src/code.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
 - `java/crates/classfile/src/zip_file.rs`: archives are read in pieces of 64 KB.
 - `java/crates/dap`, the debug adapter: runs a command (`command.rs`) and debugs each program that it
   starts, one after the other; Kotlin's inline functions lead to their files (`smap.rs`); whole values,

@@ -143,7 +143,7 @@ impl Engine {
 
     /// Says what the answer that follows doesn't cover.
     fn left_out(&self, message: &str) {
-        self.say(&json!({"jsonrpc": "2.0", "method": "semadex/partial", "params": {"message": message}}));
+        self.say(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
 
     fn ridx(&self) -> Result<&Server, Value> {

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use tsrs_ast::Node;
+use tsrs_ast::{self as ast, ModifierFlags, Node};
 use tsrs_core::P;
 use tsrs_lint::engine::Options;
 use tsrs_lint::payload::ConfiguredRule;
@@ -150,6 +150,11 @@ pub fn fixes(f: &mut File, problem: &Value) -> Vec<Fix> {
         }
         let own = (!d.fixes.is_empty()).then(|| (format!("Fix {rule}"), d.fixes));
         for (title, fixes) in own.into_iter().chain(d.suggestions.into_iter().map(|s| (s.message.description, s.fixes))) {
+            // Making the function `async` as well would change what its callers get.
+            let around = d.range.and_then(|_| super::node_at(f, &at)).and_then(ast::get_containing_function);
+            if title.contains("await") && around.is_some_and(|a| !a.modifier_flags().intersects(ModifierFlags::Async)) {
+                continue;
+            }
             let edits = fixes.into_iter().map(|x| Edit { at: x.range.pos as usize..x.range.end as usize, text: x.text }).collect();
             out.push(Fix { title: title.trim_end_matches('.').to_owned(), edits, problem: json!([problem]) });
         }

@@ -26,8 +26,8 @@ struct Incoming {
     pushed: HashMap<String, (u64, Value)>,
     /// What the engine wanted to tell its user, such as a build file it could not read.
     notices: Vec<String>,
-    /// What an answer leaves out, in the order it was said.
-    partial: Vec<String>,
+    /// What to know about the answer that comes next.
+    notes: Vec<String>,
 }
 
 struct Shared {
@@ -130,7 +130,12 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
                     inc.notices.push(m);
                 }
             }
-            "semadex/partial" => inc.partial.extend(p["message"].as_str().map(str::to_owned)),
+            "semadex/note" => {
+                let m = p["message"].as_str().unwrap_or("").trim().to_owned();
+                if !m.is_empty() && !inc.notes.contains(&m) && inc.notes.len() < MAX_NOTICES {
+                    inc.notes.push(m);
+                }
+            }
             "textDocument/publishDiagnostics" => {
                 let e = inc.pushed.entry(token(&p["uri"])).or_default();
                 *e = (e.0 + 1, p["diagnostics"].clone());
@@ -284,9 +289,8 @@ impl Client {
         self.shared.incoming.lock().unwrap().notices.clone()
     }
 
-    /// What answers left out, from the `since`th time on.
-    pub fn partial(&self, since: usize) -> Vec<String> {
-        self.shared.incoming.lock().unwrap().partial.iter().skip(since).cloned().collect()
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.incoming.lock().unwrap().notes)
     }
 
     pub fn push_count(&self, uri: &str) -> u64 {

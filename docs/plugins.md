@@ -200,8 +200,6 @@ title. These help an agent:
 - `data.newName` can hold more than a name when the title says so: the JavaScript engine takes a path
   for "Move to another file", and for "Change signature" the new parameters, as in
   `b, a, c: string = "x"`, where the value of a new parameter is what callers pass.
-- When an answer leaves something out, such as a part of the project that has no index yet, the engine sends a
-  `semadex/partial` notification with a `message` before it answers. The core shows it with that answer.
 - With `experimental.newErrors` announced, the core sends `semadex/newErrors` with a `textDocument` after it
   wrote a fix, and shows what comes back in `{items: [{uri, items: [diagnostic]}]}`: the errors that were not
   there before. Return null when that is not known. It is for refactorings that can break code.
@@ -222,7 +220,9 @@ never reports an unchecked file as clean.
 several projects should be checked in each, with duplicates merged by the engine.
 
 `window/showMessage` with type error or warning reaches the user as a note on `check` and
-`status`. Use it when the project could not be read completely.
+`status`, from then on. Use it when the project could not be read completely. What concerns one answer
+only, such as that usages were matched by name, goes in a `semadex/note` notification (`{"message": text}`)
+before that answer.
 
 ## Stubs
 

@@ -3,8 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP and Rust work, with the gaps listed below.
-> Go is next.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -44,6 +43,10 @@ scripts/build-engines.sh     # all engines, several minutes each; or one: build-
 
 ## MCP
 
+`semadex setup claude-code` connects this project to the agent, `--user` all of your projects. Also codex,
+cursor, copilot, opencode, kilo, cline, antigravity, windsurf and aider-desk; without a name it says which
+have it. By hand:
+
 ```json
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```
@@ -62,7 +65,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP**, see below.
+- **PHP** and **Go**, see below.
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, such as those of test runners. Not in worker
   threads, Deno, Bun or browsers.
@@ -97,11 +100,15 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 | task | answers |
 |---|---|
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`) |
-| `since` | the first Java version that has a class or method of the JDK, and when it went |
+| `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |
+| `samples` | code of the libraries that uses something, with the lines around it |
+| `flow` | how a compiled method ends: each `throw` and `return` with where the value comes from, and what it catches |
 | `annotated` | classes and members of libraries with an annotation |
 | `literals` | where a text comes from: strings in code, and property files |
 | `resources`, `services`, `modules`, `manifest` | what else is in the jars |
+| `mappings` | names of obfuscated code, one or all in a stack trace, from Tiny, ProGuard, SRG and TSRG files |
+| `check-mods` | errors in the metadata of Minecraft mods: Fabric, Quilt, Forge, NeoForge and mixins |
 
 ## Known gaps in Java and Kotlin
 
@@ -150,6 +157,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
+  type only where the source proves it, and refuses code it can't move without changing what it does.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.
@@ -159,6 +168,35 @@ Known gaps:
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
+
+## Go
+
+Needs Go 1.26 or newer on the path. The project itself may be for any version of Go.
+
+- `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
+  it found every one of 1,755 planted compile errors.
+- The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
+  remembered; later ones take a second or two.
+- `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
+  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+- `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
+  each took. It doesn't see every guard, so take the list as places to look at. The first run in a
+  project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+- `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
+  interface or type, constructor, inline everywhere, move to another package, handle an ignored
+  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  shown; a refactoring that would break the project is refused with the error.
+
+Known gaps:
+
+- Files left out of the build by a tag get syntax errors only. Start semadex with
+  `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
+- Changing a signature refuses where it can't be sure, for example when the result is used inside a
+  larger expression. The message names the place.
+- The debugger runs `go test` of one package, `go run`, and programs that are built already.
+  `eval` can call only functions that the program uses itself, and not on values that live on the
+  stack. It has been tried on Linux only.
+- cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
 
 ## Rust
 

@@ -36,50 +36,50 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
-    let said: Vec<(Arc<Session>, usize)> = ws.sessions().into_iter().map(|s| (s.clone(), s.client.partial(0).len())).collect();
-    let mut answer = answer(&c, op);
-    let since = |s: &Arc<Session>| said.iter().find(|(o, _)| Arc::ptr_eq(o, s)).map_or(0, |o| o.1);
-    let mut left_out: Vec<String> = ws.sessions().iter().flat_map(|s| s.client.partial(since(s))).collect();
-    left_out.dedup();
+    let mut answer = c.answer(op);
+    let notes: Vec<String> = ws.sessions().iter().flat_map(|s| s.client.take_notes()).collect();
     match &mut answer {
-        _ if left_out.is_empty() => {}
-        Ok(v) if v.is_object() => {
-            let mut all = v["notices"].as_array().cloned().unwrap_or_default();
-            all.extend(left_out.into_iter().map(Value::from));
-            v["notices"] = Value::Array(all);
+        _ if notes.is_empty() => {}
+        Ok(Value::Object(o)) => {
+            if let Value::Array(all) = o.entry("notices").or_insert_with(|| json!([])) {
+                all.extend(notes.into_iter().map(Value::String));
+            }
         }
-        Err(e) => left_out.iter().for_each(|n| e.message += &format!("\nnote: {n}")),
+        // `nothing uses it` is only true for what was searched.
+        Err(e) => notes.iter().for_each(|n| e.message += &format!("\nnote: {n}")),
         _ => {}
     }
     answer
 }
 
-fn answer(c: &Call, op: &str) -> Result<Value> {
-    match op {
-        "outline" => c.outline(),
-        "search" => c.search(),
-        "def" => c.locations("textDocument/definition", "definitionProvider"),
-        "typedef" => c.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
-        "impl" => c.implementations(),
-        "refs" => c.refs(),
-        "doc" => c.doc(),
-        "body" => c.body(),
-        "complete" => c.complete(),
-        "signature" => c.signature(),
-        "expand" => c.expand(),
-        "callers" => c.hierarchy("callHierarchy", "incomingCalls", "from"),
-        "callees" => c.hierarchy("callHierarchy", "outgoingCalls", "to"),
-        "supers" => c.hierarchy("typeHierarchy", "supertypes", ""),
-        "subs" => c.hierarchy("typeHierarchy", "subtypes", ""),
-        "check" => c.check(),
-        "fixes" => c.fixes(),
-        "rename" => c.rename(),
-        "format" => c.format(),
-        "imports" => c.imports(),
-        "tasks" => Ok(c.tasks()),
-        "run" => c.run_task(),
-        "status" => Ok(c.status()),
-        _ => Err(Error::usage(format!("unknown operation `{op}`"))),
+impl Call<'_> {
+    fn answer(&self, op: &str) -> Result<Value> {
+        match op {
+            "outline" => self.outline(),
+            "search" => self.search(),
+            "def" => self.locations("textDocument/definition", "definitionProvider"),
+            "typedef" => self.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
+            "impl" => self.implementations(),
+            "refs" => self.refs(),
+            "doc" => self.doc(),
+            "body" => self.body(),
+            "complete" => self.complete(),
+            "signature" => self.signature(),
+            "expand" => self.expand(),
+            "callers" => self.hierarchy("callHierarchy", "incomingCalls", "from"),
+            "callees" => self.hierarchy("callHierarchy", "outgoingCalls", "to"),
+            "supers" => self.hierarchy("typeHierarchy", "supertypes", ""),
+            "subs" => self.hierarchy("typeHierarchy", "subtypes", ""),
+            "check" => self.check(),
+            "fixes" => self.fixes(),
+            "rename" => self.rename(),
+            "format" => self.format(),
+            "imports" => self.imports(),
+            "tasks" => Ok(self.tasks()),
+            "run" => self.run_task(),
+            "status" => Ok(self.status()),
+            _ => Err(Error::usage(format!("unknown operation `{op}`"))),
+        }
     }
 }
 

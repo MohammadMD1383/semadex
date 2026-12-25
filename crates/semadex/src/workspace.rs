@@ -870,7 +870,9 @@ fn full_path(name: &str, container: &str) -> Vec<String> {
         let s = s.replace("::", ".");
         bare(&s).split(['.', '\\', '#', '/']).filter(|p| !p.is_empty()).map(str::to_owned).collect()
     };
-    let name = if name.contains(['\\']) || name.contains("::") { parts(name) } else { vec![bare(name).to_owned()] };
+    // Go's engine names a method `Type.Method`, as it can be in another file than the type.
+    let dotted = || bare(name).split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    let name = if name.contains(['\\']) || name.contains("::") || dotted() { parts(name) } else { vec![bare(name).to_owned()] };
     // Containers may hold type arguments anywhere, so they are cut part by part.
     let mut path: Vec<String> = container
         .replace("::", ".")

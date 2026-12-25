@@ -937,3 +937,67 @@ fn nested_class_as_the_top_of_a_file_uses_its_declared_name() {
     assert_eq!(names.class_name("q/Inner", &env), "q.Inner");
     assert_eq!(names.imports().count(), 0);
 }
+
+#[test]
+fn exits_say_where_their_values_come_from() {
+    use crate::flow::{flow, Origin};
+    let src = "class F {
+    long n;
+    Object pick(boolean b, long skip, Object o) throws Exception {
+        Object x = b ? null : o;
+        for (int i = 0; i < 3; i++) if (i == skip) x = \"text\";
+        return x;
+    }
+    int parse(String s) {
+        try { return Integer.parseInt(s); }
+        catch (NumberFormatException | NullPointerException e) { throw e; }
+        finally { n = n++ + 1; }
+    }
+    String cast(Object o) { String s = (String) o; return s; }
+    long set(long v) { return n = v; }
+}
+";
+    let Some(classes) = compile("F.java", src, true) else {
+        return;
+    };
+    let class = classfile::code::parse_class_code(&classes["F"]).unwrap();
+    let of = |name: &str| {
+        let m = class.methods.iter().find(|m| m.name == name).unwrap();
+        flow(&class, m).unwrap()
+    };
+    let origins = |name: &str| -> Vec<(bool, Option<u16>, Vec<Origin>)> {
+        let exits = of(name).exits.into_iter();
+        exits
+            .map(|e| {
+                (
+                    e.throws,
+                    e.line,
+                    e.values.into_iter().map(|v| v.origin).collect(),
+                )
+            })
+            .collect()
+    };
+    let picked = origins("pick");
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].1, Some(6));
+    assert!(matches!(
+        picked[0].2[..],
+        [Origin::Parameter(2), Origin::Null, Origin::Constant(_)]
+    ));
+    let parsed = origins("parse");
+    assert!(matches!(parsed[0].2[..], [Origin::Call(_)]));
+    let caught = |class: &str| Origin::Caught(Some(format!("java/lang/{class}")));
+    let mut both = parsed[1].2.clone();
+    both.sort_by_key(|o| format!("{o:?}"));
+    assert_eq!(
+        both,
+        [
+            caught("NullPointerException"),
+            caught("NumberFormatException")
+        ]
+    );
+    assert_eq!(parsed[2].2, [Origin::Caught(None)]);
+    assert_eq!(of("parse").handlers[0].at, Some(10));
+    assert!(of("cast").exits[0].values[0].cast.is_some());
+    assert_eq!(origins("set")[0].2, [Origin::Parameter(0)]);
+}

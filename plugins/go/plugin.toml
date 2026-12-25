@@ -1,0 +1,258 @@
+schema = 1
+id = "go"
+name = "Go"
+version = "0.1.0"
+
+[[engine]]
+id = "go"
+command = ["{plugin}/bin/semadex-go"]
+languages = { go = "go", mod = "go.mod", work = "go.work", s = "go.s" }
+roots = ["go.work", "go.mod"]
+watch = ["go.sum", "go.work.sum", "modules.txt"]
+exclude = ['/vendor/', '/testdata/', '/node_modules/']
+check = "complete"
+# The core says itself when files changed, so there is nothing to wait for or to push.
+initialization-options = { pullDiagnostics = true, watchedFileDelay = "0s" }
+
+# Delve with a small front that builds what `go test` and `go run` would run.
+[[debugger]]
+id = "go"
+command = ["{plugin}/bin/semadex-go-debug"]
+programs = ["go"]
+files = ["go"]
+launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+
+# Tasks run the project's own Go. With a go.work file, `work` stands for the packages of all its
+# modules. Arguments go at the end: `semadex run test -- -run TestName -count=1`.
+#
+# go build:   ./store/store.go:12:5: message
+# go vet:     vet: ./store/store.go:12:5: message
+# go test:        /path/store/store_test.go:12: message
+# golangci-lint, staticcheck: store/store.go:12:5: message (rule)
+
+[[task]]
+name = "build"
+when = "go.work"
+command = ["go", "build", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "build"
+when = "go.mod"
+command = ["go", "build", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "test"
+when = "go.work"
+command = ["go", "test", "-fullpath", "work"]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "test"
+when = "go.mod"
+command = ["go", "test", "-fullpath", "./..."]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+# The rules the project chose, else those of the Go team. `check` runs these and more.
+
+[[task]]
+name = "lint"
+when = ".golangci.yml"
+command = ["golangci-lint", "run"]
+problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = ".golangci.yaml"
+command = ["golangci-lint", "run"]
+problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = ".golangci.toml"
+command = ["golangci-lint", "run"]
+problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = ".golangci.json"
+command = ["golangci-lint", "run"]
+problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "staticcheck.conf"
+command = ["staticcheck", "./..."]
+problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "go.work"
+command = ["go", "vet", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "go.mod"
+command = ["go", "vet", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "format"
+when = "go.work"
+command = ["go", "fmt", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "format"
+when = "go.mod"
+command = ["go", "fmt", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+# The compiler for everything, tests included.
+
+[[task]]
+name = "verify"
+when = "go.work"
+command = ["sh", "-c", "go build work && go vet work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "verify"
+when = "go.mod"
+command = ["sh", "-c", "go build ./... && go vet ./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+# More of what a Go project needs often.
+
+[[task]]
+name = "race"
+when = "go.work"
+command = ["go", "test", "-race", "-fullpath", "work"]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+
+[[task]]
+name = "race"
+when = "go.mod"
+command = ["go", "test", "-race", "-fullpath", "./..."]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+
+[[task]]
+name = "cover"
+when = "go.work"
+command = ["go", "test", "-cover", "-fullpath", "work"]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+
+[[task]]
+name = "cover"
+when = "go.mod"
+command = ["go", "test", "-cover", "-fullpath", "./..."]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+
+[[task]]
+name = "bench"
+when = "go.work"
+command = ["go", "test", "-run=^$", "-bench=.", "-benchmem", "-fullpath", "work"]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+
+[[task]]
+name = "bench"
+when = "go.mod"
+command = ["go", "test", "-run=^$", "-bench=.", "-benchmem", "-fullpath", "./..."]
+problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+
+[[task]]
+name = "generate"
+when = "go.work"
+command = ["go", "generate", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "generate"
+when = "go.mod"
+command = ["go", "generate", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "fix"
+when = "go.work"
+command = ["go", "fix", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "fix"
+when = "go.mod"
+command = ["go", "fix", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "tidy"
+when = "go.mod"
+command = ["go", "mod", "tidy"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "tidy"
+when = "go.work"
+command = ["go", "work", "sync"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "install"
+when = "go.work"
+command = ["go", "work", "sync"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "install"
+when = "go.mod"
+command = ["go", "mod", "download"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "update"
+when = "go.mod"
+command = ["go", "get", "-u", "-t", "./..."]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "outdated"
+when = "go.mod"
+command = ["go", "list", "-u", "-m", "-f", "{{if and .Update (not .Indirect)}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}", "all"]
+
+[[task]]
+name = "vendor"
+when = "go.work"
+command = ["go", "work", "vendor"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "vendor"
+when = "go.mod"
+command = ["go", "mod", "vendor"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+# Values that may be nil where they are used, followed through functions and packages. Possible, not
+# certain, so `check` doesn't show them.
+[[task]]
+name = "nil"
+when = "go.work"
+command = ["{plugin}/bin/semadex-go-nil", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
+
+[[task]]
+name = "nil"
+when = "go.mod"
+command = ["{plugin}/bin/semadex-go-nil", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
+
+[[task]]
+name = "vulncheck"
+when = "go.work"
+command = ["govulncheck", "work"]
+
+[[task]]
+name = "vulncheck"
+when = "go.mod"
+command = ["govulncheck", "./..."]
