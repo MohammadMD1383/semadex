@@ -418,13 +418,23 @@ impl Inferrer<'_> {
     /// receiver has a member of its name; a receiver's member, when no
     /// local of its name is in scope (which one wins varies with nesting).
     pub(super) fn examinable(&self, operand: SyntaxNode<'_>) -> bool {
+        self.examinable_as(operand, false)
+    }
+
+    /// semadex: whether at least the class of the compiler's type is the one inferred here: a
+    /// generic function may give a class of its own (`listOf(1)` is a `List`, whatever it holds).
+    pub(super) fn class_examinable(&self, operand: SyntaxNode<'_>) -> bool {
+        self.examinable_as(operand, true)
+    }
+
+    fn examinable_as(&self, operand: SyntaxNode<'_>, class_only: bool) -> bool {
         if self.in_uncertain_scope() {
             return false;
         }
         match operand.kind() {
             "parenthesized_expression" => named_children(operand)
                 .next()
-                .is_some_and(|inner| self.examinable(inner)),
+                .is_some_and(|inner| self.examinable_as(inner, class_only)),
             "this_expression" => true,
             "simple_identifier" => self.is_certain_name(operand),
             "navigation_expression" => {
@@ -443,7 +453,7 @@ impl Inferrer<'_> {
                     "interpolated_identifier" | "interpolated_expression"
                 )
             }),
-            "call_expression" => self.is_plain_call(operand),
+            "call_expression" => self.is_plain_call(operand, class_only),
             _ => false,
         }
     }
@@ -477,7 +487,7 @@ impl Inferrer<'_> {
 
     /// A call of a function (or constructor of a class) without type
     /// parameters, resolved with every argument known to fit.
-    fn is_plain_call(&self, call: SyntaxNode<'_>) -> bool {
+    fn is_plain_call(&self, call: SyntaxNode<'_>, class_only: bool) -> bool {
         let Some(callee) = named_children(call).next() else {
             return false;
         };
@@ -489,7 +499,9 @@ impl Inferrer<'_> {
         let Some(name) = name else {
             return false;
         };
-        if self.uncertain_calls.contains(&(name.start_byte() as u32)) {
+        let start = name.start_byte() as u32;
+        let is_one_class = class_only && self.one_class_calls.contains(&start);
+        if self.uncertain_calls.contains(&start) && !is_one_class {
             return false;
         }
         let Some(Reference::Declaration(location)) =
@@ -503,11 +515,17 @@ impl Inferrer<'_> {
                 .is_some_and(|receiver| self.examinable(receiver)),
             _ => true,
         };
+        let gives_class = || {
+            let signature = self
+                .types
+                .signature(crate::signature::Callable::Function(location));
+            signature.is_some_and(|signature| matches!(signature.result, Ty::Class(_)))
+        };
+        let item = hir_def::item_tree(self.db, location.container);
+        let item = item.item(location.item);
+        let is_function = matches!(item.kind, ItemKind::Function);
         receiver_certain
-            && hir_def::item_tree(self.db, location.container)
-                .item(location.item)
-                .type_parameters
-                .is_empty()
+            && (item.type_parameters.is_empty() || class_only && is_function && gives_class())
     }
 
     fn class_shape(&self, class: ItemLocation) -> ClassShape {

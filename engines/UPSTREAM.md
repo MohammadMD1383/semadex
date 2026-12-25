@@ -37,3 +37,5 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/hir-ty/src/deprecation.rs`: importing a function deprecated as an error is no error.
 - `kotlin/crates/hir-def/src/def_map.rs`: functions of one name from several libraries are all overloads.
 - `kotlin/crates/syntax/src/lib.rs`: a statement may start with `(name) infix`.
+- `kotlin/crates/hir-ty/src/infer/{call,declarations,type_mismatches,type_operations}.rs`: the class a generic
+  call gives is judged, and a call is an error when every overload surely rejects an argument.

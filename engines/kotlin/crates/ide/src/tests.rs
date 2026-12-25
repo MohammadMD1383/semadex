@@ -5487,3 +5487,46 @@ fun assigned(lock: Lock): Boolean {
         expect!["[type-mismatch] 18: Argument type mismatch: expected `String`, actual `String?`"],
     );
 }
+
+#[test]
+fn a_generic_calls_class_and_every_overload_are_judged() {
+    check_diagnostics(
+        r#"
+//- /app/b/Use.kt
+package b
+class Span
+class Box<T>(val value: T)
+fun <T> boxOf(value: T): Box<T> = Box(value)
+fun <T> boxOf(vararg values: T): Box<T> = Box(values[0])
+fun <T> same(value: T): T = value
+class Text {
+    fun part(from: Int): Text = this
+    fun part(range: Span): Text = this
+    fun trim(vararg chars: Char): Text = this
+    fun trim(block: (Char) -> Boolean): Text = this
+}
+val count: Int = boxOf(1)
+val fine: Box<Any> = boxOf(1)
+val any: Any = boxOf(1)
+val inferred: Int = same(1)
+fun use(text: Text, unknown: Missing) {
+    text.part(boxOf(1))
+    text.part(same(1))
+    text.part("a")
+    text.part(1)
+    text.part(unknown)
+    text.trim(1, 2, 3)
+    text.trim('a', 'b')
+    text.trim { it == 'a' }
+}
+"#,
+        crate::DiagnosticsConfig {
+            only: vec![crate::Check::ArgumentMismatch, crate::Check::TypeMismatch],
+            ..crate::DiagnosticsConfig::default()
+        },
+        expect![[r#"
+            [type-mismatch] 13: Initializer type mismatch: expected `Int`, actual `Box<Int>`
+            [argument-mismatch] 18: None of the 2 `part` overloads takes these arguments
+            [argument-mismatch] 20: None of the 2 `part` overloads takes these arguments"#]],
+    );
+}
