@@ -20,6 +20,7 @@ mod refactor;
 mod siblings;
 mod syntax;
 mod tasks;
+mod testing;
 mod text;
 mod uncovered;
 mod untyped;

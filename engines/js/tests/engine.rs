@@ -1215,6 +1215,29 @@ fn tests_are_affected_by_the_functions_that_changed() {
 }
 
 #[test]
+fn failed_tests_are_told_by_name_place_and_message() {
+    let test = "const { describe, it } = require(\"node:test\");\nconst { add } = require(\"../add\");\ndescribe(\"add\", () => {\n  it(\"adds\", () => {\n    if (add(1, 2) !== 3) throw new Error(\"wrong sum\");\n  });\n  it(\"adds text\", () => add(\"a\", 1));\n});\n";
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"scripts": {"test": "node --test test/"}}"#),
+        ("add.js", "exports.add = (a, b) => {\n  if (typeof a !== \"number\") throw new TypeError(\"no number\");\n  return a + b + 1;\n};\n"),
+        ("test/add.test.js", test),
+    ]);
+    let mut failed = |args: &[&str]| {
+        let mut v = e.ask("semadex/task", json!({"task": "tests", "args": args, "cwd": e.root}));
+        assert_eq!(v["ok"], false, "{v}");
+        v["data"].take()
+    };
+    let v = failed(&["test/add.test.js"]);
+    assert_eq!(names(&v["failed"], "at"), ["test/add.test.js:5", "test/add.test.js:7"], "{v}");
+    assert_eq!((v["failed"][0]["name"].clone(), v["failed"][1]["thrown_at"].clone()), (json!("add > adds"), json!("add.js:2")));
+    assert!(v["failed"][0]["message"].as_str().unwrap().contains("wrong sum"), "{v}");
+    let v = failed(&["test/add.test.js:7"]);
+    assert_eq!(names(&v["failed"], "name"), ["add > adds text"]);
+    let r = e.answer("semadex/task", json!({"task": "tests", "args": ["add.js"], "cwd": e.root}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("affected-tests add.js"), "{r}");
+}
+
+#[test]
 fn files_that_need_each_other_are_a_cycle_unless_only_for_types() {
     let mut e = Engine::on(SHOP);
     let v = task(&mut e, "import-cycles", &[]);

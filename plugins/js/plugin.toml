@@ -175,6 +175,11 @@ engine = "js"
 about = "[FILE[:LINE]..] [--since COMMIT]: test files that can notice a change of a function or file, by default what git shows as changed"
 
 [[task]]
+name = "tests"
+engine = "js"
+about = "[FILE[:LINE]..] [--affected] [--since COMMIT] [--name TEXT] [--timeout SECONDS]: runs these tests, or those that a change can break, and tells only what failed"
+
+[[task]]
 name = "import-cycles"
 engine = "js"
 about = "[PATH..]: files that need each other while they are loaded"

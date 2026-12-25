@@ -107,7 +107,7 @@ pub struct Parsed {
     pub jsx: Option<String>,
 }
 
-const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify", "Deno"];
+pub const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify", "Deno"];
 /// Files with other languages around their scripts.
 pub const MIXED: [&str; 4] = ["vue", "svelte", "astro", "mdx"];
 

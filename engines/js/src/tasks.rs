@@ -14,6 +14,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         "unused" => unused(e, cwd, &args),
         "affected-tests" => affected(e, cwd, &args),
         "package-api" => crate::api::run(e, cwd, &args),
+        "tests" => crate::testing::run(e, cwd, &args),
         "import-cycles" => cycles(e, cwd, &args),
         t => Err(failure(format!("no task `{t}`"))),
     }
@@ -23,15 +24,15 @@ pub fn answer(text: String, data: Value) -> Answer {
     Ok(json!({"ok": true, "text": text.trim_end(), "data": data}))
 }
 
-fn count(n: usize, one: &str) -> String {
+pub fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The options with their values, and the rest.
-type Options<'a> = (Vec<(&'a str, &'a str)>, Vec<&'a str>);
+pub type Options<'a> = (Vec<(&'a str, &'a str)>, Vec<&'a str>);
 
 /// Splits `--name VALUE` options that can come more than once from the other arguments.
-fn options<'a>(args: &[&'a str], known: &[&str]) -> Result<Options<'a>, Value> {
+pub fn options<'a>(args: &[&'a str], known: &[&str]) -> Result<Options<'a>, Value> {
     let (mut named, mut rest) = (Vec::new(), Vec::new());
     let mut all = args.iter();
     while let Some(a) = all.next() {
@@ -321,7 +322,7 @@ fn used(g: &Graph, file: usize, wanted: &Wanted) -> Vec<Node> {
 }
 
 /// `src/a.ts:12` or `src/a.ts:12-20`, or a file alone.
-fn place(cwd: &Path, arg: &str) -> Result<(PathBuf, Option<(usize, usize)>), Value> {
+pub fn place(cwd: &Path, arg: &str) -> Result<(PathBuf, Option<(usize, usize)>), Value> {
     let find = |f: &str| cwd.join(f).canonicalize();
     if let Ok(p) = find(arg) {
         return Ok((p, None));
@@ -333,26 +334,41 @@ fn place(cwd: &Path, arg: &str) -> Result<(PathBuf, Option<(usize, usize)>), Val
     lines.ok_or_else(|| failure(format!("{arg}: no such file")))
 }
 
+/// The files that git shows as changed, and the units in them that differ.
+fn since_commit(e: &Engine, since: &str) -> Result<(Vec<PathBuf>, Graph, Vec<Node>), Value> {
+    let git = Git::at(e.root())?;
+    let paths = git.changed(e.root(), since)?;
+    if paths.is_empty() {
+        return Err(failure(format!("git shows no change since {since}; name files, or a commit with --since")));
+    }
+    let g = e.graph();
+    let mut changed = Vec::new();
+    // With very many files the question is not about one function any more.
+    let exact = paths.len() <= 200;
+    for (p, i) in paths.iter().filter_map(|p| Some((p, g.at(p)?))) {
+        let old = if exact { git.before(p, since) } else { None };
+        changed.extend(old.map_or_else(|| every(&g, i), |old| differ(&g, i, &old)));
+    }
+    Ok((paths, g, changed))
+}
+
+/// The test files that can notice what changed since a commit.
+pub fn affected_files(e: &Engine, since: &str) -> Result<BTreeSet<PathBuf>, Value> {
+    let (_, g, changed) = since_commit(e, since)?;
+    let from = reached_by(&g, &changed, false);
+    Ok(from.keys().filter(|n| g.files[n.0].test).map(|n| g.files[n.0].path.clone()).collect())
+}
+
 fn affected(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     let (named, files) = options(args, &["--since"])?;
     let since = named.last().map_or("HEAD", |(_, v)| *v);
-    let mut changed: Vec<Node> = Vec::new();
+    let mut changed: Vec<Node>;
     let paths: Vec<PathBuf>;
     let g;
     if files.is_empty() {
-        let git = Git::at(e.root())?;
-        paths = git.changed(e.root(), since)?;
-        if paths.is_empty() {
-            return Err(failure(format!("git shows no change since {since}; name files, or a commit with --since")));
-        }
-        g = e.graph();
-        // With very many files the question is not about one function any more.
-        let exact = paths.len() <= 200;
-        for (p, i) in paths.iter().filter_map(|p| Some((p, g.at(p)?))) {
-            let old = if exact { git.before(p, since) } else { None };
-            changed.extend(old.map_or_else(|| every(&g, i), |old| differ(&g, i, &old)));
-        }
+        (paths, g, changed) = since_commit(e, since)?;
     } else {
+        changed = Vec::new();
         let places = files.iter().map(|f| place(cwd, f)).collect::<Result<Vec<_>, _>>()?;
         g = e.graph();
         for (p, lines) in &places {

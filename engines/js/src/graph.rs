@@ -4,7 +4,7 @@
 mod parse;
 mod roots;
 
-pub use parse::{Export, Wanted, When};
+pub use parse::{Export, TESTS, Wanted, When};
 use parse::{Import, Parsed, Passed};
 use crate::projects::{file_system, options_of};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -168,7 +168,7 @@ fn read_all(files: &[PathBuf]) -> Vec<Parsed> {
     all.into_iter().map(|(_, p)| p).collect()
 }
 
-fn is_test_name(p: &Path) -> bool {
+pub fn is_test_name(p: &Path) -> bool {
     let name = stem(p).unwrap_or_default();
     name.to_str().is_some_and(|n| [".test", ".spec", "-test", "_test", "-spec"].iter().any(|t| n.ends_with(t)))
 }

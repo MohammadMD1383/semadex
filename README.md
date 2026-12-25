@@ -130,12 +130,13 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 
 ## JavaScript and TypeScript projects
 
-These tasks answer for a whole project or package, in a second or two:
+These tasks answer for a whole project or package, all but `tests` in a second or two:
 
 | task | answers |
 |---|---|
 | `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
 | `affected-tests` | the test files that a change can break, the nearest first: of what git shows as changed, since a commit (`--since`), or of a file, or the function at `FILE:LINE`. It goes by function, so that one changed helper does not bring every test that loads its file |
+| `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
