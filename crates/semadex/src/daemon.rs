@@ -161,9 +161,11 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
         let (ws, busy, last, sock) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned());
         std::thread::spawn(move || {
             let (engine, daemon) = (idle_secs(ENGINE_IDLE), idle_secs(DAEMON_IDLE));
+            let limit = crate::memory::limit();
             loop {
                 std::thread::sleep((engine / 4).clamp(Duration::from_millis(200), Duration::from_secs(15)));
                 ws.stop_idle(engine);
+                ws.save_memory(limit);
                 if busy.load(Ordering::SeqCst) == 0 && last.lock().unwrap().elapsed() > daemon {
                     leave(&ws, &sock);
                 }

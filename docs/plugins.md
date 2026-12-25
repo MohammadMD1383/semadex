@@ -17,7 +17,14 @@ First match for an `id` wins:
 2. `$XDG_DATA_HOME/semadex/plugins`, by default `~/.local/share/semadex/plugins`
 3. `plugins` next to the program, or up to three folders above it
 
-`semadex status` lists what was found and what could not be read.
+`semadex plugin list` shows what was found and what could not be read. `semadex plugin install`
+puts plugins into the second of these, from a folder, a `.tar.gz` with the plugin's folder or its
+content, the address of one, or the release of this semadex by id. An archive in a release is called
+`semadex-plugin-<id>-<arch>-<os>.tar.gz`, such as `semadex-plugin-go-x86_64-linux.tar.gz`, and is listed in the
+release's `SHA256SUMS`. `SEMADEX_PLUGINS_URL` names another place with such files, for a mirror or a
+machine without internet (`file:///...`). `scripts/package.sh` makes them.
+
+`semadex status` also shows running engines.
 
 ## plugin.toml
 
@@ -63,7 +70,9 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
-one plugin can serve several build tools. Tasks run in the project root with the caller's
+one plugin can serve several build tools. `semadex run some/folder:test` looks for `when` and
+`scripts` in that folder, for `when` in the root as well, and runs the task there. Other tasks run
+in the project root. All have the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the
 groups `file`, `line`, `col`, `severity`, `code` and `message`, matched line by line, so give tools a
 one-line output format such as PHPStan's `--error-format=raw`. Where the reason stands in the lines

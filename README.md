@@ -24,6 +24,17 @@ $ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test
 `semadex --help` lists every command. A place is `file:line:name`, `file:line:column`, or a symbol:
 `Type`, `Type#member`, `pkg.Type`, `file#name`.
 
+## Install
+
+```sh
+curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/install.sh | sh -s -- jvm js
+```
+
+This puts the program in `~/.local/bin` and adds the plugins named. Languages come and go with
+`semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
+takes the address or path of an archive or folder. Linux on x86-64 and ARM64. No release has been
+published yet, so for now build it:
+
 ## Build
 
 ```sh
@@ -65,6 +76,9 @@ worker threads, Deno, Bun or browsers.
 
 The first query in a project starts a background process that keeps the language engines warm;
 later ones take milliseconds. Engines stop after 5 idle minutes and the process after 15.
+Together the engines of a project may use half of the machine's memory, or `SEMADEX_MEMORY_MB`.
+Above that, one that has grown since it loaded the project or that was unused for longest stops,
+and starts again when it is needed. `semadex status` shows what each uses.
 Languages are plugins: a manifest and a native engine that speaks LSP. See
 [docs/plugins.md](docs/plugins.md).
 
@@ -91,15 +105,17 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 ## Known gaps in JavaScript and TypeScript
 
 - Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, delete what
-  nothing uses, write out a return type, and convert between default and named exports (with every
-  import), namespace and named imports, sums of strings and template strings, and arrow functions
-  with and without braces. They refuse what would change the program. In rare cases,
-  mostly where a type was inferred from its surroundings, the result needs a type annotation;
-  `check` shows where.
+  or function, move declarations to another file, change a signature with all calls, turn its
+  parameters into one object, delete what nothing uses, write out a return type, turn a property
+  into a getter and setter, and convert between default and named exports (with every import),
+  namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
+  function declarations and arrow functions, and arrow functions with and without braces. They
+  refuse what would change the program. Overloads can't be joined into one signature. In rare
+  cases, mostly where a type was inferred from its surroundings, the result needs a type
+  annotation; `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
-  Only the root's scripts are; pass the package manager's own option for those of a workspace.
+  Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`. It does not look for
   named ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
@@ -108,7 +124,10 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
-- `verify` needs a `tsconfig.json` in the project root and TypeScript installed.
+- `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
+  `rename` changes all that override the same method, as TypeScript requires.
+- `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,
+  `semadex run packages/a:verify` checks one package.
 - Yarn Plug'n'Play, Vue, Svelte and Astro files are not read.
 
 ## PHP
