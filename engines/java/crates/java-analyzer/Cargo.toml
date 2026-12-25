@@ -1,0 +1,49 @@
+[package]
+name = "java-analyzer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Java 语言服务器"
+
+[[bin]]
+name = "java-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+dap.workspace = true
+dirs.workspace = true
+ide.workspace = true
+lsp-server.workspace = true
+lsp-types.workspace = true
+mimalloc.workspace = true
+notify.workspace = true
+project-model.workspace = true
+base-db.workspace = true
+classfile.workspace = true
+decompiler.workspace = true
+rayon.workspace = true
+memchr.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syntax.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vfs.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

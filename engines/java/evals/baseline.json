@@ -1,0 +1,108 @@
+{
+  "scenarios": {
+    "assists": {
+      "passed": 36,
+      "total": 36,
+      "expected_failures": 0
+    },
+    "compact": {
+      "passed": 2,
+      "total": 2,
+      "expected_failures": 0
+    },
+    "completion": {
+      "passed": 30,
+      "total": 30,
+      "expected_failures": 0
+    },
+    "diagnostics": {
+      "passed": 77,
+      "total": 77,
+      "expected_failures": 0
+    },
+    "flow": {
+      "passed": 20,
+      "total": 20,
+      "expected_failures": 0
+    },
+    "format": {
+      "passed": 7,
+      "total": 7,
+      "expected_failures": 0
+    },
+    "frameworks": {
+      "passed": 12,
+      "total": 12,
+      "expected_failures": 0
+    },
+    "hints": {
+      "passed": 3,
+      "total": 3,
+      "expected_failures": 0
+    },
+    "hover": {
+      "passed": 7,
+      "total": 7,
+      "expected_failures": 0
+    },
+    "inference": {
+      "passed": 22,
+      "total": 22,
+      "expected_failures": 0
+    },
+    "language_level": {
+      "passed": 7,
+      "total": 7,
+      "expected_failures": 0
+    },
+    "library": {
+      "passed": 4,
+      "total": 4,
+      "expected_failures": 0
+    },
+    "lombok": {
+      "passed": 11,
+      "total": 11,
+      "expected_failures": 0
+    },
+    "modules": {
+      "passed": 4,
+      "total": 4,
+      "expected_failures": 0
+    },
+    "navigation": {
+      "passed": 18,
+      "total": 18,
+      "expected_failures": 0
+    },
+    "patterns": {
+      "passed": 2,
+      "total": 2,
+      "expected_failures": 0
+    },
+    "project": {
+      "passed": 11,
+      "total": 11,
+      "expected_failures": 0
+    },
+    "references": {
+      "passed": 6,
+      "total": 6,
+      "expected_failures": 0
+    },
+    "rename": {
+      "passed": 8,
+      "total": 8,
+      "expected_failures": 0
+    },
+    "signature": {
+      "passed": 3,
+      "total": 3,
+      "expected_failures": 0
+    }
+  },
+  "javac_detected": 1056,
+  "javac_errors": 1086,
+  "javac_unchecked_detected": 760,
+  "javac_unchecked_warnings": 809
+}

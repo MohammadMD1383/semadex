@@ -1,0 +1,23 @@
+[package]
+name = "ide-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rayon.workspace = true
+base-db.workspace = true
+classfile.workspace = true
+hir.workspace = true
+memchr.workspace = true
+rustc-hash.workspace = true
+salsa.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+syntax.workspace = true
+tracing.workspace = true
+vfs.workspace = true
+
+[dev-dependencies]
+# 只用于测试里对照旧的 FST 实现
+fst.workspace = true

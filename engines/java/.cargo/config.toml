@@ -1,0 +1,8 @@
+[alias]
+xtask = "run --package xtask --"
+
+[env]
+# mimalloc 在 Linux 上默认整块提交 arena，常驻内存因此多出几十到上百 MB；改成按需提交，
+# 速度没有可见的差别（其它平台默认就是按需）。cc 只用来编 mimalloc，这个设置不影响别的依赖。
+# 已经设置了 CFLAGS 的构建环境里这一项不生效，由 main.rs 的 `tune_allocator` 在运行时补上
+CFLAGS = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0"
