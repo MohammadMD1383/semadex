@@ -2,7 +2,7 @@
 //! Imports follow in every file that can be changed safely. For the others, such as those with
 //! `import * as x` or `export *`, the old file goes on exporting what was moved.
 
-use super::extract::{above, begins_line, first_overload};
+use super::extract::{above, begins_line, first_overload, gives_property};
 use super::scope::{self, Facts, Picked, Selection};
 use super::{Edit, File, Refactoring, Refusal, bytes, changes, with_file};
 use crate::{Answer, Engine, failure, text};
@@ -31,6 +31,7 @@ impl Name {
 }
 
 struct Moved {
+    /// In their order, not always side by side: `Menu.Item = Item` comes along with `Menu`.
     statements: Vec<P<Node>>,
     names: Vec<Name>,
 }
@@ -70,7 +71,28 @@ fn selected(f: &mut File, range: &Range<usize>) -> Option<Vec<P<Node>>> {
     while all.get(to + 1).is_some_and(|n| n.kind() == Kind::FunctionDeclaration && first_overload(*n) == first_overload(all[to])) {
         to += 1;
     }
-    Some(all[from..=to].to_vec())
+    let mut out = all[from..=to].to_vec();
+    for &s in all {
+        if !out.contains(&s) && gives_property(f, s).is_some_and(|(_, d, _)| out.iter().any(|o| o.contains(Some(d)))) {
+            out.push(s);
+        }
+    }
+    out.sort_by_key(|s| s.pos());
+    Some(out)
+}
+
+/// The first and last of each group of statements that stand side by side.
+fn groups(f: &File, statements: &[P<Node>]) -> Vec<(P<Node>, P<Node>)> {
+    let all = f.file.statements().nodes();
+    let place = |s: P<Node>| all.iter().position(|o| *o == s);
+    let mut out: Vec<(P<Node>, P<Node>)> = Vec::new();
+    for &s in statements {
+        match out.last_mut() {
+            Some((_, last)) if place(*last).map(|i| i + 1) == place(s) => *last = s,
+            _ => out.push((s, s)),
+        }
+    }
+    out
 }
 
 /// The names a statement declares.
@@ -103,7 +125,7 @@ fn check(f: &mut File, statements: Vec<P<Node>>) -> Result<Moved, Refusal> {
     let mut names: Vec<Name> = Vec::new();
     for &s in &statements {
         let declared = declared_names(s);
-        if declared.is_empty() {
+        if declared.is_empty() && !gives_property(f, s).is_some_and(|(_, d, _)| statements.iter().any(|o| o.contains(Some(d)))) {
             return Err(format!("only declarations can be moved, and line {} is none", f.line(f.start(s))));
         }
         if s.modifier_flags().intersects(ModifierFlags::Default) {
@@ -133,32 +155,59 @@ fn check(f: &mut File, statements: Vec<P<Node>>) -> Result<Moved, Refusal> {
 // Paths
 
 #[derive(Clone, Copy, PartialEq)]
-enum Style {
+pub enum Style {
     Bare,
     /// `./a.js` for `a.ts`.
     Js,
     Ts,
 }
 
-fn style_of(file: P<SourceFile>) -> Option<Style> {
-    file.imports().iter().map(|i| i.text()).filter(|t| t.starts_with('.')).find_map(|t| match Path::new(t).extension()?.to_str()? {
-        "js" | "mjs" | "cjs" | "jsx" => Some(Style::Js),
-        "ts" | "mts" | "cts" | "tsx" => Some(Style::Ts),
-        _ => None,
-    })
+/// The style of most of its imports.
+fn style_of(file: P<SourceFile>) -> Style {
+    let mut counts = [0; 3];
+    for t in file.imports().iter().map(|i| i.text()).filter(|t| t.starts_with('.') && !t.ends_with(".d.ts")) {
+        let style = match Path::new(t).extension().and_then(|e| e.to_str()) {
+            Some("js" | "mjs" | "cjs" | "jsx") => Style::Js,
+            Some("ts" | "mts" | "cts" | "tsx") => Style::Ts,
+            // Says nothing about code.
+            Some("json" | "css" | "scss" | "sass" | "less" | "svg" | "png") => continue,
+            _ => Style::Bare,
+        };
+        counts[style as usize] += 1;
+    }
+    [Style::Js, Style::Ts, Style::Bare].into_iter().max_by_key(|s| counts[*s as usize]).unwrap_or(Style::Bare)
 }
 
 fn has_relative(file: P<SourceFile>) -> bool {
     file.imports().iter().any(|i| i.text().starts_with('.'))
 }
 
-/// How files here write the names of their neighbours.
-fn style(f: &File) -> Style {
-    let all = [f.file].into_iter().chain(f.program.source_files().iter().copied().filter(|s| !s.is_declaration_file()));
-    all.filter(|s| has_relative(*s)).map(|s| style_of(s).unwrap_or(Style::Bare)).next().unwrap_or(Style::Bare)
+/// `react` or `@types/react` of an import that names a package.
+pub fn package(module: &str) -> Option<&str> {
+    if module.starts_with(['.', '/', '#']) {
+        return None;
+    }
+    let end = module.match_indices('/').nth(usize::from(module.starts_with('@'))).map_or(module.len(), |(i, _)| i);
+    Some(&module[..end])
 }
 
-fn specifier(from: &Path, to: &Path, style: Style) -> String {
+/// In a repository of several packages, one may have what another has not.
+pub fn has_package(file: &Path, name: &str) -> bool {
+    file.ancestors().skip(1).any(|d| d.join("node_modules").join(name).exists())
+}
+
+/// How files here write the names of their neighbours.
+pub fn style(f: &File) -> Style {
+    if has_relative(f.file) {
+        return style_of(f.file);
+    }
+    let here = Path::new(f.file.file_name());
+    let near = |s: &P<SourceFile>| here.components().zip(Path::new(s.file_name()).components()).take_while(|(a, b)| a == b).count();
+    let own = f.program.source_files().iter().copied().filter(|s| !s.is_declaration_file() && !s.file_name().contains("/node_modules/") && has_relative(*s));
+    own.max_by_key(near).map_or(Style::Bare, style_of)
+}
+
+pub fn specifier(from: &Path, to: &Path, style: Style) -> String {
     let base: Vec<_> = from.parent().into_iter().flat_map(Path::components).collect();
     let target: Vec<_> = to.components().collect();
     let same = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
@@ -177,6 +226,14 @@ fn specifier(from: &Path, to: &Path, style: Style) -> String {
         Style::Bare if matches!(extension, "mts" | "mjs") => format!("{stem}.mjs"),
         Style::Bare => stem.strip_suffix("/index").filter(|s| !s.is_empty()).unwrap_or(stem).to_owned(),
     }
+}
+
+/// What a relative path means, whichever way it is written.
+pub fn canonical(folder: &Path, module: &str) -> PathBuf {
+    let whole = normal(&folder.join(module));
+    let source = whole.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "js" | "jsx" | "mts" | "mjs" | "cts" | "cjs"));
+    let bare = if source { whole.with_extension("") } else { whole };
+    if bare.ends_with("index") { bare.parent().unwrap_or(&bare).to_owned() } else { bare }
 }
 
 /// `a/b/../c` without the detour.
@@ -338,7 +395,7 @@ fn importer(f: &mut File, names: &[(String, bool)], old: &Path, new: &Path, othe
         }
         let old_text = module.text();
         let style = *style_here.get_or_insert_with(|| {
-            let own = old_text.starts_with('.').then(|| style_of(f.file).unwrap_or(Style::Bare));
+            let own = old_text.starts_with('.').then(|| style_of(f.file));
             own.unwrap_or_else(|| style(f))
         });
         let types = f.slice(s).split_whitespace().nth(1) == Some("type");
@@ -448,6 +505,9 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
         found
     };
     let moves_jsx = jsx(&moved.statements);
+    if moves_jsx && new.extension().is_some_and(|e| matches!(e.to_str(), Some("ts" | "mts" | "cts"))) {
+        return Err("it has JSX in it, which needs a `.tsx` file".into());
+    }
     let elsewhere = old.parent() != new.parent();
     if inside.this.is_some() {
         return Err("`this` means the module here".into());
@@ -520,6 +580,10 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
                     return Err("it uses names of the other file under other names".into());
                 }
             } else {
+                let name = package(module.text());
+                if let Some(name) = name.filter(|n| has_package(&old, n) && !has_package(new, n)) {
+                    return Err(format!("it uses `{name}`, which is not installed for that file's package"));
+                }
                 if elsewhere && module.text().starts_with('.') {
                     text = text.replacen(f.slice(module), &quoted(f, &moved_specifier(&old, new, module.text())), 1);
                 }
@@ -555,7 +619,7 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
     if !public.is_empty() {
         lines.push(line(f, "export", &public, &to));
     }
-    let taken = removal(f, moved.statements[0], moved.statements[moved.statements.len() - 1]);
+    let groups = groups(f, &moved.statements);
     if !lines.is_empty() {
         let text = lines.join("\n");
         match (kept_import, first_import) {
@@ -580,7 +644,7 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
             }
         }
     }
-    edits.push(taken);
+    edits.extend(groups.iter().map(|(first, last)| removal(f, *first, *last)));
 
     // The code, exported as far as it is used from outside.
     let needed: Vec<&str> = to_old.iter().map(|n| n.name).collect();
@@ -591,15 +655,19 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
             inner.push(Edit { at: f.start(module)..f.end(module), text: quoted(f, &moved_specifier(&old, new, module.text())) });
         }
     }
-    let (first, last) = (moved.statements[0], moved.statements[moved.statements.len() - 1]);
-    let from = if begins_line(f, f.start(first)) { above(f, first) } else { f.start(first) };
-    let mut code = f.text[from..f.end(last)].to_owned();
+    inner.sort_by_key(|e| e.at.start);
+    let mut pieces: Vec<String> = Vec::new();
+    for (first, last) in groups {
+        let from = if begins_line(f, f.start(first)) { above(f, first) } else { f.start(first) };
+        let mut piece = f.text[from..f.end(last)].to_owned();
+        for e in inner.iter().rev().filter(|e| from <= e.at.start && e.at.end <= f.end(last)) {
+            piece.replace_range(e.at.start - from..e.at.end - from, &e.text);
+        }
+        pieces.push(piece);
+    }
+    let code = pieces.join("\n\n");
     if elsewhere && ["import.meta", "__dirname", "__filename"].iter().any(|w| code.contains(w)) {
         return Err("it uses the place of its own file".into());
-    }
-    inner.sort_by_key(|e| e.at.start);
-    for e in inner.into_iter().rev() {
-        code.replace_range(e.at.start - from..e.at.end - from, &e.text);
     }
     let mut new_file = String::new();
     if !exists {
@@ -645,6 +713,24 @@ fn receive(f: &mut File, names: &[(String, bool)], old: &Path, parts: &Files) ->
     let mut lines: Vec<String> = Vec::new();
     for l in &parts.imports {
         // What it imports already is not imported again.
+        let mut l = l.clone();
+        let head = l.trim_start_matches("import").trim_start().trim_start_matches("type ");
+        let whole = head.trim_start_matches("* as ").split([',', ' ']).next().filter(|n| !n.is_empty() && !n.starts_with(['{', '"', '\''])).map(str::to_owned);
+        if let Some(name) = whole.filter(|n| !f.name_is_free(n, &[file])) {
+            let module = |t: &str| t.rsplit_once(" from ").map(|(_, m)| m.trim_matches([';', '"', '\'', ' ']).to_owned());
+            let same = own.iter().any(|s| {
+                let clause = clause_of(*s);
+                let names = clause.and_then(|c| c.name()).into_iter().chain(clause.and_then(|c| c.as_import_clause().named_bindings).filter(|b| b.kind() == Kind::NamespaceImport).and_then(|b| b.name()));
+                names.into_iter().any(|n| n.text() == name) && module_of(*s).map(|m| m.text().to_owned()) == module(&l)
+            });
+            if !same {
+                return Err(format!("`{name}` means something else in that file"));
+            }
+            match l.find('{') {
+                Some(open) => l = format!("import {}", &l[open..]),
+                None => continue,
+            }
+        }
         let (Some(open), Some(close)) = (l.find('{'), l.find('}')) else {
             if !f.text.contains(l.as_str()) {
                 lines.push(l.clone());
