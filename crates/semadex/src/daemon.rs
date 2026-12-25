@@ -1,12 +1,12 @@
 //! One background process per project keeps the engines warm, so a query costs milliseconds.
 //! The CLI and the MCP server start it when needed; it leaves by itself when idle.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Kind, Result};
 use crate::ops;
 use crate::workspace::{Workspace, find_root};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -85,6 +85,8 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
         let known = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, json!(v.into_string().ok()?))));
         params["env"] = Value::Object(known.collect());
     }
+    let within = params["within"].as_u64().map(|s| Duration::from_secs(s.max(1)));
+    let begin = Instant::now();
     let sock = socket(root)?;
     let request = json!({"v": 1, "op": op, "params": params}).to_string() + "\n";
     // A second try covers a daemon that was just leaving.
@@ -95,9 +97,18 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
             Err(_) => start(root, &sock)?,
         };
         let mut answer = String::new();
+        // The answer comes in one piece, so this limits the whole wait.
+        let left = within.map(|w| w.saturating_sub(begin.elapsed()).max(Duration::from_millis(1)));
+        stream.set_read_timeout(left).map_err(|e| Error::io(sock.display(), e))?;
         let sent = (&stream).write_all(request.as_bytes());
-        if sent.is_err() || (&stream).read_to_string(&mut answer).is_err() || answer.is_empty() {
-            continue;
+        match sent.and_then(|()| (&stream).read_to_string(&mut answer)) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                let waited = begin.elapsed().as_secs();
+                let changes = if params["apply"] == json!(true) { ", and its changes will be written" } else { "" };
+                return Err(Error::new(Kind::Late, format!("no answer in {waited}s; the work goes on{changes}, so ask again later")));
+            }
+            Ok(_) if !answer.is_empty() => {}
+            _ => continue,
         }
         let v: Value = serde_json::from_str(&answer).map_err(|e| Error::internal(e.to_string()))?;
         return if v["ok"] == json!(true) { Ok(v["result"].clone()) } else { Err(Error::from_json(&v["error"])) };

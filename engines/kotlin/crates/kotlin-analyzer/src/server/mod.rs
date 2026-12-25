@@ -1853,6 +1853,8 @@ impl GlobalState {
             return;
         }
         self.requests_received += 1;
+        // semadex: a client asks again after "cancelled", and has to get an answer then.
+        self.host.recover();
         if request.method == request::ExecuteCommand::METHOD {
             self.execute_command(request);
             return;

@@ -5,6 +5,7 @@
 //! while a snapshot is still computing, that computation is cancelled and
 //! its call returns `Err(Cancelled)` — the editor asks again.
 
+mod assists;
 mod code_lens;
 mod completion;
 mod diagnostics;
@@ -39,6 +40,7 @@ use std::sync::Arc;
 use hir::{FileChange, FileId, ProjectModel, RootDatabase, SourceDatabase};
 use syntax::{SyntaxError, TextRange};
 
+pub use assists::Assist;
 pub use code_lens::{CodeLens, CodeLensKind, TestTarget};
 pub use completion::{CompletionItem, CompletionKind, Completions};
 pub use diagnostics::{Check, Diagnostic, DiagnosticsConfig, Fix, Severity, Stability, TextEdit};
@@ -64,6 +66,9 @@ pub use workspace_symbols::{FoundSymbol, LibraryReading, UnreadSymbol};
 
 /// A result that a newer change may have cancelled.
 pub type Cancellable<T> = Result<T, Cancelled>;
+
+/// semadex: whether a query met one that is marked as failed ([`AnalysisHost::recover`]).
+static ABANDONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Owns the database; applies changes.
 #[derive(Default)]
@@ -103,6 +108,16 @@ impl AnalysisHost {
         self.db.library_stamps()
     }
 
+    /// semadex: lets queries be computed again that Salsa takes for failed. It marks a query
+    /// that was cancelled in the middle of a cycle like one that panicked, and an edit
+    /// elsewhere makes that mark valid for the new revision, so all that need the query are
+    /// "cancelled" for good. A mark only counts until the next cancellation, which this is.
+    pub fn recover(&mut self) {
+        if ABANDONED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.trigger_lru_eviction();
+        }
+    }
+
     /// Drops results beyond each query's limit. Salsa does so only between
     /// revisions on its own; a pass over every file calls this between
     /// batches so it doesn't keep all files' results. Waits for snapshots
@@ -134,7 +149,11 @@ pub struct Analysis {
 
 impl Analysis {
     fn with_db<T>(&self, query: impl FnOnce(&RootDatabase) -> T) -> Cancellable<T> {
-        Cancelled::catch(AssertUnwindSafe(|| query(&self.db)))
+        let result = Cancelled::catch(AssertUnwindSafe(|| query(&self.db)));
+        if let Err(Cancelled::PropagatedPanic) = result {
+            ABANDONED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
     }
 
     /// What other files' analysis reads of `file` (`None`: no such file).
@@ -227,6 +246,39 @@ impl Analysis {
     /// The regions of `file` an editor can fold.
     pub fn folding_ranges(&self, file: FileId) -> Cancellable<Vec<Fold>> {
         self.with_db(|db| folding::folding_ranges(db, file))
+    }
+
+    /// semadex: what can be done with the code in a range.
+    pub fn assists(&self, file: FileId, range: TextRange) -> Cancellable<Vec<Assist>> {
+        self.with_db(|db| assists::assists(db, file, range))
+    }
+
+    /// semadex: a name for the file that the selected declaration could be moved to.
+    pub fn movable(&self, file: FileId, range: TextRange) -> Cancellable<Option<String>> {
+        self.with_db(|db| assists::movable(db, file, range))
+    }
+
+    /// semadex: that declaration moved from the file at `from` to the one at `path`, which is `to` if it is there.
+    pub fn relocated(
+        &self,
+        file: FileId,
+        range: TextRange,
+        from: &std::path::Path,
+        path: &std::path::Path,
+        to: Option<FileId>,
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| assists::relocated(db, file, range, from, path, to))
+    }
+
+    /// semadex: the change of an assist, with the name that was chosen, or why it can't be done.
+    pub fn resolve_assist(
+        &self,
+        file: FileId,
+        range: TextRange,
+        id: &str,
+        name: Option<&str>,
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| assists::resolve(db, file, range, id, name))
     }
 
     /// The edits that organize `file`'s imports; none when they are.

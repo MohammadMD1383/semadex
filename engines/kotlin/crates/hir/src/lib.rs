@@ -52,7 +52,7 @@ pub use hir_ty::overrides::{
     direct_subclasses, implementations, overridden_directly, override_family,
 };
 // semadex: what the Java stubs are written from.
-pub use hir_ty::members::class_substitution;
+pub use hir_ty::members::{class_substitution, is_java};
 pub use hir_ty::signature::{Callable, CallableSignature, ParameterSignature};
 pub use hir_ty::ty::{ClassType, FunctionType, Substitution, TypeParameterId};
 pub use hir_ty::type_references::{TypeReference, type_references};

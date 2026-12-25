@@ -72,6 +72,16 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/syntax/src/lib.rs`: a statement may start with `(name) infix`.
 - `kotlin/crates/hir-ty/src/infer/{call,declarations,type_mismatches,type_operations}.rs`: the class a generic
   call gives is judged, and a call is an error when every overload surely rejects an argument.
+- `kotlin/crates/ide/src/assists/`: refactorings, quick fixes and conversions, with
+  `lib.rs` (`assists`, `resolve_assist`, `movable`, `relocated`), `references.rs` and
+  `file_rename.rs` (a change can create files), `diagnostics/imports.rs` (`path as alias`) and
+  `hir/src/lib.rs` (two more exports). `kotlin-analyzer/src/server/{code_actions,editing}.rs` offer them,
+  and `vfs/src/lib.rs` has `FileId::from_index` for it.
+- `kotlin/crates/ide/src/goto_definition.rs`: a `$name` in a string is a name like others.
+- `kotlin/crates/ide/src/lib.rs` (`AnalysisHost::recover`), `kotlin-analyzer/src/server/mod.rs`: a query that
+  Salsa cancelled in a cycle stayed cancelled for ever, with all that need it. The next request clears that.
+- `kotlin/crates/hir-ty/src/{members,signature}.rs`: a class of a library in the type of a declaration from
+  another source set is the one of the source set that asks, as the two can use different versions.
 
 ## Not a fork: `js/`
 

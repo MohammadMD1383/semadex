@@ -11,7 +11,7 @@ use intern::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::lower::{TypeScope, builtin, lower_supertype, lower_type};
-use crate::ty::{ClassType, Nullability, Substitution, Ty, TypeParameterId};
+use crate::ty::{ClassType, FunctionType, Nullability, Substitution, Ty, TypeParameterId};
 
 mod overrides;
 
@@ -42,6 +42,37 @@ pub(crate) fn source_set_hierarchy(
     match source_set.files(db).first() {
         Some(file) => Types::new(db, *file).compute_hierarchy(class),
         None => Arc::new([]),
+    }
+}
+
+/// semadex: a library's class as the files of `source_set` see it. Tests can use another version
+/// of a library than the code they test, and a class is in each of them.
+#[salsa::tracked(returns(copy), lru = 8192)]
+fn class_seen_from(
+    db: &dyn SourceDatabase,
+    source_set: SourceSet,
+    class: ItemLocation,
+) -> ItemLocation {
+    let (ItemContainer::Library(package), Some(file)) =
+        (class.container, source_set.files(db).first())
+    else {
+        return class;
+    };
+    let tree = item_tree(db, class.container);
+    let mut names = vec![tree.item(class.item).name];
+    let mut item = class.item;
+    while let Some(parent) = tree.item(item).parent {
+        names.push(tree.item(parent).name);
+        item = parent;
+    }
+    names.reverse();
+    match hir_def::resolver::resolve_qualified(db, *file, package.package(db), &names) {
+        hir_def::resolver::Resolution::Declaration(seen)
+            if matches!(seen.container, ItemContainer::Library(_)) =>
+        {
+            seen
+        }
+        _ => class,
     }
 }
 
@@ -105,6 +136,55 @@ impl<'db> Types<'db> {
         found
     }
 
+    /// semadex: a type that `declaration` gives, with the classes of libraries that the asking
+    /// file sees. They are others when the declaration's source set has another version.
+    pub(crate) fn seen(&self, ty: Ty, declaration: ItemLocation) -> Ty {
+        let ItemContainer::File(file) = declaration.container else {
+            return ty;
+        };
+        if file == self.from {
+            return ty;
+        }
+        let here = self.shared_by();
+        match here {
+            Some(here) if hir_def::def_map::source_set_input(self.db, file) != Some(here) => {
+                self.seen_by(ty, here)
+            }
+            _ => ty,
+        }
+    }
+
+    fn seen_by(&self, ty: Ty, here: SourceSet) -> Ty {
+        match ty {
+            Ty::Class(class) => Ty::Class(ClassType {
+                class: match class.class.container {
+                    ItemContainer::Library(_) => class_seen_from(self.db, here, class.class),
+                    ItemContainer::File(_) => class.class,
+                },
+                arguments: class
+                    .arguments
+                    .into_vec()
+                    .into_iter()
+                    .map(|argument| self.seen_by(argument, here))
+                    .collect(),
+                nullability: class.nullability,
+            }),
+            Ty::Function(function) => Ty::Function(Box::new(FunctionType {
+                receiver: function
+                    .receiver
+                    .map(|receiver| self.seen_by(receiver, here)),
+                parameters: function
+                    .parameters
+                    .into_iter()
+                    .map(|parameter| self.seen_by(parameter, here))
+                    .collect(),
+                result: self.seen_by(function.result, here),
+                ..*function
+            })),
+            other => other,
+        }
+    }
+
     /// A class's type with its own type parameters as arguments — the type
     /// of `this` inside it.
     pub fn self_type(&self, class: ItemLocation) -> ClassType {
@@ -140,7 +220,7 @@ impl<'db> Types<'db> {
             .iter()
             .filter_map(|supertype| lower_supertype(self.db, self.from, class, supertype))
             .filter_map(|supertype| {
-                Ty::Class(supertype)
+                self.seen(Ty::Class(supertype), class)
                     .substitute(&substitution)
                     .class()
                     .cloned()
@@ -322,7 +402,7 @@ impl<'db> Types<'db> {
         declared
             .bounds
             .iter()
-            .map(|bound| lower_type(self.db, scope, bound))
+            .map(|bound| self.seen(lower_type(self.db, scope, bound), parameter.owner))
             .collect()
     }
 

@@ -155,7 +155,7 @@ impl Types<'_> {
             return shared;
         }
         Arc::new(CallableSignature {
-            result: self.unwritten_type(location),
+            result: self.seen(self.unwritten_type(location), location),
             ..(*shared).clone()
         })
     }
@@ -165,6 +165,13 @@ impl Types<'_> {
         callable: Callable,
         unwritten: UnwrittenResult,
     ) -> Option<Arc<CallableSignature>> {
+        let (Callable::Function(location)
+        | Callable::Constructor {
+            class: location, ..
+        }
+        | Callable::Generated {
+            class: location, ..
+        }) = callable;
         match callable {
             Callable::Function(location) => self.function_signature(location, unwritten),
             Callable::Constructor { class, declaration } => {
@@ -172,6 +179,19 @@ impl Types<'_> {
             }
             Callable::Generated { class, function } => self.generated_signature(class, function),
         }
+        .map(|signature| CallableSignature {
+            receiver: signature.receiver.map(|ty| self.seen(ty, location)),
+            parameters: signature
+                .parameters
+                .into_iter()
+                .map(|parameter| ParameterSignature {
+                    ty: self.seen(parameter.ty, location),
+                    ..parameter
+                })
+                .collect(),
+            result: self.seen(signature.result, location),
+            ..signature
+        })
         .map(|signature| self.with_expect_defaults(callable, signature))
         .map(Arc::new)
     }
@@ -468,6 +488,10 @@ impl Types<'_> {
 
     /// The type of a property, field or enum entry.
     pub fn property_type(&self, location: ItemLocation) -> Ty {
+        self.seen(self.property_type_there(location), location)
+    }
+
+    fn property_type_there(&self, location: ItemLocation) -> Ty {
         let tree = item_tree(self.db, location.container);
         let item = tree.item(location.item);
         match (&item.kind, &item.signature) {
@@ -504,11 +528,12 @@ impl Types<'_> {
         else {
             return None;
         };
-        Some(lower_type(
+        let receiver = lower_type(
             self.db,
             TypeScope::of_declaration(self.db, self.from, location),
             receiver,
-        ))
+        );
+        Some(self.seen(receiver, location))
     }
 
     /// The type a declaration's body gives it when none is written: a

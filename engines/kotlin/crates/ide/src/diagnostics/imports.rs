@@ -358,7 +358,13 @@ impl ImportPlacement {
     pub(crate) fn edit_all(&self, qualified: &[String]) -> TextEdit {
         let import: String = qualified
             .iter()
-            .map(|qualified| format!("import {}\n", syntax::names::escaped_path(qualified)))
+            .map(|qualified| match qualified.split_once(" as ") {
+                // semadex: an import that a refactoring takes along.
+                Some((path, alias)) => {
+                    format!("import {} as {alias}\n", syntax::names::escaped_path(path))
+                }
+                None => format!("import {}\n", syntax::names::escaped_path(qualified)),
+            })
             .collect();
         let line_break = if self.unterminated { "\n" } else { "" };
         let new_text = match self.anchor {

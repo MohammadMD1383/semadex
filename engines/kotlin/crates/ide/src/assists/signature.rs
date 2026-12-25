@@ -1,0 +1,541 @@
+//! semadex: other parameters for a function or a constructor, and for everything that calls it.
+
+use hir::{FileId, ItemContainer, ItemId, ItemKind, ItemLocation, Modifiers};
+use syntax::{SyntaxNode, TextRange};
+
+use super::{
+    Change, Changes, Context, Offer, ancestors, is_name, names, not_in_java, overrides_unknown,
+    replace,
+};
+use crate::diagnostics::TextEdit;
+use crate::references::references;
+
+/// One of the parameters that the declaration has.
+#[derive(Clone)]
+struct Parameter {
+    name: String,
+    /// With its modifiers, type and default value.
+    text: String,
+    range: TextRange,
+    has_default: bool,
+    vararg: bool,
+}
+
+/// A parameter that it will have.
+struct Wanted {
+    /// Which of the old ones it is.
+    old: Option<usize>,
+    name: String,
+    /// As declared: with a type, for a new one.
+    text: String,
+    /// What callers give for a new one.
+    value: String,
+}
+
+pub(super) fn change(context: &Context<'_>) -> Option<Offer> {
+    let name = context.target_name()?;
+    let list = list_of(name)?;
+    let old = parameters(context, list);
+    let shown: Vec<&str> = old.iter().map(|p| p.name.as_str()).collect();
+    let example = match shown.is_empty() {
+        true => "count: Int = 1".to_owned(),
+        false => shown.join(", "),
+    };
+    let title = "Change the parameters, as in `b, a, new: Type = value for the callers`";
+    let title = if name.kind() == "type_identifier" {
+        "Change the parameters of the constructor"
+    } else {
+        title
+    };
+    let change = match &context.name {
+        // Shown with what is there; made when a new list was chosen.
+        None => Ok(crate::references::SourceChange::default()),
+        Some(wanted) => rewrite(context, name, list, &old, wanted),
+    };
+    Some(Offer::new("signature", title, "refactor.rewrite", change).named(&example))
+}
+
+/// The function of this name with one more parameter, last or before a last lambda.
+pub(super) fn with_parameter(context: &Context<'_>, name: SyntaxNode<'_>, added: &str) -> Change {
+    let list = list_of(name).ok_or("it isn't a function")?;
+    let old = parameters(context, list);
+    let mut all: Vec<&str> = old.iter().map(|p| p.name.as_str()).collect();
+    let ends_with_lambda = old
+        .last()
+        .is_some_and(|p| p.vararg || p.text.contains("->"));
+    all.insert(all.len() - usize::from(ends_with_lambda), added);
+    rewrite(context, name, list, &old, &all.join(", "))
+}
+
+/// The parameter list of the function or class that is declared with this name.
+fn list_of(name: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let declaration = name.parent()?;
+    let kind = match declaration.kind() {
+        "function_declaration" => "function_value_parameters",
+        "class_declaration" => "primary_constructor",
+        _ => return None,
+    };
+    syntax::named_children(declaration).find(|n| n.kind() == kind)
+}
+
+fn parameters(context: &Context<'_>, list: SyntaxNode<'_>) -> Vec<Parameter> {
+    let mut out: Vec<Parameter> = Vec::new();
+    // The modifiers of a parameter come before it, and its default value after it.
+    let mut start = None;
+    for node in syntax::named_children(list) {
+        match node.kind() {
+            "parameter_modifiers" => start = Some(node.start_byte()),
+            "parameter" | "class_parameter" => {
+                let first = start.take().unwrap_or(node.start_byte());
+                let name = syntax::named_children(node).find(|n| is_name(*n));
+                let before = &context.parse.text()[first..node.end_byte()];
+                let is_class = node.kind() == "class_parameter";
+                out.push(Parameter {
+                    name: name.map_or("", |n| context.text(n)).to_owned(),
+                    text: String::new(),
+                    range: TextRange::new(first, node.end_byte()),
+                    has_default: is_class && syntax::has_token(node, "="),
+                    vararg: before.split_whitespace().any(|w| w == "vararg"),
+                });
+            }
+            kind if kind.ends_with("_comment") || kind.ends_with("modifiers") => {}
+            _ => {
+                if let Some(last) = out.last_mut() {
+                    last.range.end = node.end_byte() as u32;
+                    last.has_default = true;
+                }
+            }
+        }
+    }
+    for p in &mut out {
+        p.text = context.parse.text()[p.range.as_range()].to_owned();
+    }
+    out
+}
+
+/// `text` at the commas that are in no brackets or strings.
+fn split(text: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start, mut quoted) = (Vec::new(), 0, 0, false);
+    let mut before = ' ';
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' if before != '\\' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '[' | '{' | '<' => depth += 1,
+            '>' if before == '-' => {}
+            ')' | ']' | '}' | '>' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    out.push(text[start..].trim());
+    out.retain(|part| !part.is_empty());
+    out
+}
+
+fn wanted(old: &[Parameter], text: &str) -> Result<Vec<Wanted>, String> {
+    let mut out: Vec<Wanted> = Vec::new();
+    for part in split(text.trim().trim_start_matches('(').trim_end_matches(')')) {
+        let head = part.split([':', '=']).next().unwrap_or("").trim();
+        let name = head.rsplit(' ').next().unwrap_or("").to_owned();
+        if !syntax::names::is_plain_identifier(name.trim_matches('`')) {
+            return Err(format!("`{part}` has no name that a parameter could have"));
+        }
+        if out.iter().any(|p| p.name == name) {
+            return Err(format!("`{name}` is there twice"));
+        }
+        let index = old.iter().position(|p| p.name == name);
+        let (text, value) = match index {
+            Some(i) if part == name => (old[i].text.clone(), String::new()),
+            Some(_) => (part.to_owned(), String::new()),
+            None => {
+                let (declared, value) = part.split_once('=').ok_or_else(|| {
+                    format!("the callers need a value for the new `{name}`: `{name}: Type = value`")
+                })?;
+                if !declared.contains(':') {
+                    return Err(format!(
+                        "the new `{name}` needs a type: `{name}: Type = value`"
+                    ));
+                }
+                (declared.trim().to_owned(), value.trim().to_owned())
+            }
+        };
+        out.push(Wanted {
+            old: index,
+            name,
+            text,
+            value,
+        });
+    }
+    Ok(out)
+}
+
+fn rewrite(
+    context: &Context<'_>,
+    name: SyntaxNode<'_>,
+    list: SyntaxNode<'_>,
+    old: &[Parameter],
+    text: &str,
+) -> Change {
+    let wanted = wanted(old, text)?;
+    let declaration = list.parent().ok_or("it isn't a function")?;
+    let map = hir::file_item_source_map(context.db, context.source);
+    let item = map.item_at(TextRange::of(declaration));
+    let is_class = declaration.kind() == "class_declaration";
+    if is_class {
+        let body = syntax::named_children(declaration).find(|n| n.kind() == "class_body");
+        if body.is_some_and(|b| {
+            syntax::children_of_kind(b, "secondary_constructor")
+                .next()
+                .is_some()
+        }) {
+            return Err("the class has other constructors, which call this one".to_owned());
+        }
+        let is_data = item.is_some_and(|item| {
+            let tree = hir::file_item_tree(context.db, context.source);
+            tree.item(item).modifiers.contains(Modifiers::DATA)
+        });
+        let kept: Vec<usize> = wanted.iter().filter_map(|w| w.old).collect();
+        let appended = wanted
+            .iter()
+            .take(old.len())
+            .enumerate()
+            .all(|(i, w)| w.old == Some(i));
+        if is_data && (!appended || kept.len() != old.len()) {
+            return Err("code that takes the data class apart depends on the order; only new parameters at the end are safe".to_owned());
+        }
+    }
+    if let Some(item) = item {
+        let tree = hir::file_item_tree(context.db, context.source);
+        let modifiers = tree.item(item).modifiers;
+        if modifiers.contains(Modifiers::EXPECT) || modifiers.contains(Modifiers::ACTUAL) {
+            return Err(
+                "it is `expect` or `actual`, and has to change on each platform".to_owned(),
+            );
+        }
+        not_in_java(context, item)?;
+    }
+
+    // A member is one with all it overrides and all that override it.
+    let mut family: Vec<(FileId, ItemId)> = Vec::new();
+    if let (Some(item), false) = (item, is_class) {
+        overrides_unknown(context, item)?;
+        let own = ItemLocation::in_file(context.source, item);
+        for member in hir::override_family(context.db, own) {
+            match member.container {
+                ItemContainer::File(file) if file.language(context.db) == hir::Language::Kotlin => {
+                    family.push((file.file_id(context.db), member.item));
+                }
+                _ => return Err("it overrides a member of a library or of Java".to_owned()),
+            }
+        }
+    }
+    let mut changes = Changes::new(context);
+    let mut declared = Vec::new();
+    let own = context.file();
+    if family.is_empty() {
+        redeclare(context, declaration, old, &wanted, own, &mut changes)?;
+        declared.push((own, TextRange::of(name)));
+    }
+    for (file, item) in &family {
+        let there = changes.context(*file)?;
+        let ranges = hir::file_item_source_map(there.db, there.source).ranges(*item);
+        let node = there.node_at(ranges.name_range).and_then(|n| n.parent());
+        let node = node.ok_or("a function that overrides it isn't readable")?;
+        redeclare(&there, node, old, &wanted, *file, &mut changes)?;
+        declared.push((*file, ranges.name_range));
+    }
+    let mut calls = Vec::new();
+    for (file, range) in declared {
+        calls.extend(references(context.db, file, range.start as usize, false));
+    }
+    calls.sort();
+    calls.dedup();
+    let mut all: Vec<(FileId, TextRange, TextEdit)> = Vec::new();
+    for used in calls {
+        let there = changes.context(used.file)?;
+        let node = there
+            .node_at(used.range)
+            .ok_or("a use of it wasn't found")?;
+        if ancestors(node).any(|n| n.kind() == "import_header") {
+            continue;
+        }
+        let line = there.parse.text()[..node.start_byte()]
+            .matches('\n')
+            .count()
+            + 1;
+        let is_declaration = node
+            .parent()
+            .is_some_and(|p| p.kind() == "function_declaration");
+        if is_declaration {
+            continue;
+        }
+        match arguments(node) {
+            Some(call) => {
+                let edit = pass(&there, call, old, &wanted)
+                    .map_err(|why| format!("the call in line {line} {why}"))?;
+                all.push((used.file, edit.range, edit));
+            }
+            // A class is also a type, and what its companion is reached by.
+            None if is_class
+                && node
+                    .parent()
+                    .is_none_or(|p| p.kind() != "callable_reference") => {}
+            None => return Err(format!("the use in line {line} is no call")),
+        }
+    }
+    // A call among the arguments of another would be changed twice.
+    for (file, range, _) in &all {
+        let inside = |(f, r, _): &(FileId, TextRange, TextEdit)| {
+            f == file && r != range && r.contains_range(*range)
+        };
+        if all.iter().any(inside) {
+            return Err(
+                "a call of it is among the arguments of another; extract that one first".to_owned(),
+            );
+        }
+    }
+    all.into_iter()
+        .for_each(|(file, _, edit)| changes.edit(file, edit));
+    Ok(changes.finish())
+}
+
+/// The list of one declaration. A function that overrides can have other names for the same.
+fn redeclare(
+    context: &Context<'_>,
+    declaration: SyntaxNode<'_>,
+    old: &[Parameter],
+    wanted: &[Wanted],
+    file: FileId,
+    changes: &mut Changes<'_, '_>,
+) -> Result<(), String> {
+    let kinds = ["function_value_parameters", "primary_constructor"];
+    let list = syntax::named_children(declaration).find(|n| kinds.contains(&n.kind()));
+    let list = list.ok_or("its parameters aren't readable")?;
+    let own = parameters(context, list);
+    if own.len() != old.len() {
+        return Err("a function that overrides it has other parameters".to_owned());
+    }
+    for (i, gone) in own
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| wanted.iter().all(|w| w.old != Some(*i)))
+    {
+        let used = names(declaration).any(|n| {
+            !gone.range.contains_range(TextRange::of(n))
+                && context.text(n) == gone.name
+                && super::is_unqualified(n)
+        });
+        if used {
+            return Err(format!(
+                "`{}` is used in the code of the function",
+                own[i].name
+            ));
+        }
+    }
+    let texts: Vec<String> = wanted
+        .iter()
+        .map(|w| match w.old {
+            Some(i) if w.text == old[i].text => own[i].text.clone(),
+            // Its default value stays where the base function has it.
+            _ => w.text.clone(),
+        })
+        .collect();
+    let open = syntax::token(list, "(").ok_or("its parameters aren't readable")?;
+    let close = syntax::token(list, ")").ok_or("its parameters aren't readable")?;
+    let inside = &context.parse.text()[open.end_byte()..close.start_byte()];
+    let new_text = laid_out(inside, &texts, context.indent(declaration.start_byte()));
+    let range = TextRange::new(open.end_byte(), close.start_byte());
+    changes.edit(file, TextEdit { range, new_text });
+    Ok(())
+}
+
+/// One in each line if that is how it was.
+fn laid_out(before: &str, parts: &[String], indent: &str) -> String {
+    if parts.is_empty() || !before.trim_end_matches([' ', '\t']).ends_with('\n') {
+        return parts.join(", ");
+    }
+    let comma = if before.trim_end().ends_with(',') {
+        ","
+    } else {
+        ""
+    };
+    let inner = format!("\n{indent}    ");
+    format!(
+        "{inner}{}{comma}\n{indent}",
+        parts.join(&format!(",{inner}"))
+    )
+}
+
+/// What holds the arguments of the call that this name is the function of.
+fn arguments(name: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let parent = name.parent()?;
+    if parent.kind() == "user_type" {
+        let call = parent
+            .parent()
+            .filter(|p| p.kind() == "constructor_invocation")?;
+        return Some(call);
+    }
+    let callee = match parent.kind() {
+        "navigation_suffix" => parent.parent()?,
+        _ => name,
+    };
+    let call = callee.parent().filter(|p| p.kind() == "call_expression")?;
+    let is_callee = syntax::named_children(call).next() == Some(callee);
+    is_callee
+        .then(|| syntax::named_children(call).last())
+        .flatten()
+}
+
+fn pass(
+    context: &Context<'_>,
+    call: SyntaxNode<'_>,
+    old: &[Parameter],
+    wanted: &[Wanted],
+) -> Result<TextEdit, String> {
+    let list = syntax::named_children(call).find(|n| n.kind() == "value_arguments");
+    let lambda = syntax::named_children(call).find(|n| n.kind() == "annotated_lambda");
+    let mut given: Vec<Vec<(bool, String)>> = vec![Vec::new(); old.len()];
+    let mut position = 0;
+    let all = list
+        .into_iter()
+        .flat_map(|l| syntax::children_of_kind(l, "value_argument"));
+    for argument in all {
+        let text = context.text(argument).to_owned();
+        let first = syntax::named_children(argument).next();
+        let is_named = syntax::has_token(argument, "=");
+        let index = match (is_named, first) {
+            (true, Some(first)) => {
+                let name = context.text(first);
+                old.iter().position(|p| p.name == name)
+            }
+            _ => {
+                let index = position;
+                if old.get(position).is_some_and(|p| !p.vararg) {
+                    position += 1;
+                }
+                Some(index)
+            }
+        };
+        let slot = index
+            .and_then(|i| given.get_mut(i))
+            .ok_or("has other arguments")?;
+        slot.push((is_named, text));
+    }
+    let last = old.len().checked_sub(1);
+    let stays = lambda.is_some() && wanted.last().is_some_and(|w| w.old == last);
+    if let (Some(lambda), false) = (lambda, stays) {
+        let slot = last
+            .and_then(|i| given.get_mut(i))
+            .ok_or("has other arguments")?;
+        slot.push((false, context.text(lambda).to_owned()));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    // After one that is left out, the others need their names.
+    let mut by_name = false;
+    for w in wanted {
+        let Some(i) = w.old else {
+            parts.push(if by_name {
+                format!("{} = {}", w.name, w.value)
+            } else {
+                w.value.clone()
+            });
+            continue;
+        };
+        if given[i].is_empty() {
+            by_name = true;
+            continue;
+        }
+        for (is_named, text) in &given[i] {
+            by_name |= *is_named && !old[i].vararg;
+            match by_name && !is_named {
+                true if old[i].vararg => {
+                    return Err("has several arguments for one parameter".to_owned());
+                }
+                true => parts.push(format!("{} = {text}", w.name)),
+                false => parts.push(text.clone()),
+            }
+        }
+    }
+    let end = lambda.filter(|_| !stays).map_or(0, |l| l.end_byte());
+    let (range, before) = match list {
+        Some(list) => (
+            TextRange::new(list.start_byte(), list.end_byte().max(end)),
+            context
+                .text(list)
+                .trim_start_matches('(')
+                .trim_end_matches(')'),
+        ),
+        None => (TextRange::new(call.start_byte(), call.start_byte()), ""),
+    };
+    let lambda_only = list.is_none() && lambda.is_some();
+    if lambda_only && !stays {
+        // The braces become an argument.
+        return Ok(replace(call, format!("({})", parts.join(", "))));
+    }
+    let new_text = match parts.is_empty() && lambda_only {
+        true => String::new(),
+        false => format!(
+            "({})",
+            laid_out(before, &parts, context.indent(call.start_byte()))
+        ),
+    };
+    Ok(TextEdit { range, new_text })
+}
+
+/// Deletes what nothing uses.
+pub(super) fn delete(context: &Context<'_>) -> Option<Offer> {
+    let name = context.target_name()?;
+    let mut declaration = name.parent()?;
+    if declaration.kind() == "variable_declaration" {
+        declaration = declaration.parent()?;
+    }
+    if !declaration.kind().ends_with("_declaration") && declaration.kind() != "type_alias" {
+        return None;
+    }
+    let change = || {
+        let own = TextRange::of(declaration);
+        let mut uses = references(context.db, context.file(), name.start_byte(), false);
+        uses.retain(|u| u.file != context.file() || !own.contains_range(u.range));
+        let is_outermost = declaration
+            .parent()
+            .is_some_and(|p| p.kind() == "source_file");
+        if is_outermost
+            && declaration.kind() == "function_declaration"
+            && context.text(name) == "main"
+        {
+            return Err("the program starts there".to_owned());
+        }
+        let map = hir::file_item_source_map(context.db, context.source);
+        if let Some(item) = map.item_at(own) {
+            not_in_java(context, item)?;
+            overrides_unknown(context, item)?;
+            let location = ItemLocation::in_file(context.source, item);
+            let tree = hir::file_item_tree(context.db, context.source);
+            let is_class = matches!(tree.item(item).kind, ItemKind::Class(_));
+            if !is_class && hir::override_family(context.db, location).len() > 1 {
+                return Err("others override it, or it overrides another".to_owned());
+            }
+        }
+        if !uses.is_empty() {
+            let mut files: Vec<FileId> = uses.iter().map(|u| u.file).collect();
+            files.dedup();
+            return Err(format!(
+                "it is used {} times in {} files; `refs` lists them",
+                uses.len(),
+                files.len()
+            ));
+        }
+        Ok(context.change(vec![super::inline::removed(context, declaration)]))
+    };
+    Some(Offer::new(
+        "delete",
+        "Delete, as nothing uses it",
+        "refactor.rewrite",
+        change(),
+    ))
+}
