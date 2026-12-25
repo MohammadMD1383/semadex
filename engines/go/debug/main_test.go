@@ -65,6 +65,16 @@ func main() {
 	}
 }
 `,
+	// Linux may let a process debug only those that it started, or that allow it.
+	"server/allow_linux.go": `package main
+
+import "syscall"
+
+func init() {
+	const setPtracer, any = 0x59616d61, ^uintptr(0)
+	syscall.RawSyscall(syscall.SYS_PRCTL, setPtracer, any, 0)
+}
+`,
 	"broken/main.go": "package main\n\nfunc main() { missing() }\n",
 }
 
@@ -139,6 +149,9 @@ func (c *client) until(name string) map[string]any {
 		}
 		var v map[string]any
 		json.Unmarshal(m, &v)
+		if name == "initialized" && v["success"] == false {
+			c.t.Fatalf("%v: %v", v["command"], v["message"])
+		}
 		if v["event"] == name || v["command"] == name {
 			body, _ := v["body"].(map[string]any)
 			if body == nil {
