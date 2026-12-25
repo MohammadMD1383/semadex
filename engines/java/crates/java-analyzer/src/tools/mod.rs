@@ -6,6 +6,8 @@ mod diff;
 mod jars;
 mod names;
 mod since;
+#[cfg(test)]
+mod tests;
 mod uses;
 
 use std::path::{Path, PathBuf};
@@ -353,28 +355,5 @@ pub fn rows(all: Vec<(String, Value)>, limit: usize, none: String) -> Answer {
         ok: true,
         text,
         data: serde_json::json!({ "items": items, "total": total }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn patterns_match_parts_or_with_stars_the_whole() {
-        assert!(Pattern::of("json").matches("gson-json.jar"));
-        assert!(Pattern::of("*.mixins.json").matches("a/b.mixins.json"));
-        assert!(!Pattern::of("*.json").matches("a.json5"));
-        assert!(Pattern::of("a*b*c?").matches("a-b-b-cd"));
-        assert!(Pattern::of("ABC").ignoring_case(true).matches("xabcx"));
-    }
-
-    #[test]
-    fn arguments_are_taken_out_by_name() {
-        let list = ["a", "--in", "x", "--in=y", "--all", "b"].map(str::to_owned);
-        let mut args = Args::new(list.to_vec(), "");
-        assert_eq!(args.values("--in"), ["x", "y"]);
-        assert!(args.flag("--all"));
-        assert_eq!(args.done(2, 2).unwrap(), ["a", "b"]);
     }
 }

@@ -1,6 +1,5 @@
 //! semadex: what is in the jars of a project besides classes, and the text in the classes.
 
-
 use classfile::code::{CodeClass, Constant};
 use classfile::signature::{parse_field_type, JType};
 use classfile::ConstValue;

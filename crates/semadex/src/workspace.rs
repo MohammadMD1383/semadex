@@ -199,14 +199,13 @@ impl Workspace {
         self.failures.lock().unwrap().clone()
     }
 
-    pub fn tasks(&self) -> Vec<&TaskSpec> {
-        let mut out: Vec<&TaskSpec> = Vec::new();
+    /// The tasks of this project. The first of a plugin's tasks with one name wins.
+    pub fn tasks(&self) -> Vec<TaskSpec> {
+        let mut out: Vec<TaskSpec> = Vec::new();
         for p in &self.plugins {
-            let mut taken: Vec<&str> = Vec::new();
-            for t in &p.tasks {
-                let applies = t.when.as_ref().is_none_or(|w| self.root.join(w).exists());
-                if applies && !taken.contains(&t.name.as_str()) {
-                    taken.push(&t.name);
+            let from = out.len();
+            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root)) {
+                if !out[from..].iter().any(|o| o.name == t.name) {
                     out.push(t);
                 }
             }
@@ -214,13 +213,14 @@ impl Workspace {
         out
     }
 
-    pub fn task(&self, name: &str) -> Result<&TaskSpec> {
-        let all = self.tasks();
-        all.iter().find(|t| t.name == name).copied().ok_or_else(|| {
-            let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
-            let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
-            Error::not_found(format!("no task `{name}`; tasks here: {have}"))
-        })
+    pub fn task(&self, name: &str) -> Result<TaskSpec> {
+        let mut all = self.tasks();
+        if let Some(i) = all.iter().position(|t| t.name == name) {
+            return Ok(all.swap_remove(i));
+        }
+        let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+        let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
+        Err(Error::not_found(format!("no task `{name}`; tasks here: {have}")))
     }
 
     /// Reads `file:line:column`, `file:line:name`, or a symbol such as `Type`, `Type#member` or `pkg.Type`.

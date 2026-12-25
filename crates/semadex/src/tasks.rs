@@ -10,6 +10,9 @@ use std::process::{Command, Stdio};
 /// Lines of output kept when a task fails and none of its problems could be read.
 const TAIL: usize = 40;
 
+/// The same for a task that is run for its output.
+const SHOWN: usize = 400;
+
 pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
     let begin = std::time::Instant::now();
     let program = &t.command[0];
@@ -30,9 +33,10 @@ pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
         "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "problems": problems,
     });
-    if !out.status.success() && !problems.iter().any(|p| p["severity"] == "error") {
+    if t.show || !out.status.success() && !problems.iter().any(|p| p["severity"] == "error") {
         let lines: Vec<&str> = text.lines().collect();
-        v["output"] = json!(lines[lines.len().saturating_sub(TAIL)..].join("\n"));
+        let kept = if t.show { SHOWN } else { TAIL };
+        v["output"] = json!(lines[lines.len().saturating_sub(kept)..].join("\n"));
     }
     Ok(v)
 }

@@ -29,7 +29,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   so that a file that was not checked can be told from one without problems.
 - `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
   native types from those with docblocks, a cache for the calls of a long method, and a project's
-  own function winning over one of an extension that is not part of PHP (`defer` of Swoole).
+  own function winning over one of an extension that is not part of PHP (`defer` of Swoole),
+  and three refactorings: change signature, safe delete, override a method.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
@@ -43,6 +44,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   the two sides disagree about no longer costs the bodies of the whole class.
 - `java/crates/java-analyzer/src/{handlers,proto,config,main,global_state}.rs`: `workspaceSymbol/resolve`, so that a
   search doesn't write the source of every library class it lists.
+- `java/crates/java-analyzer/src/tools/`, `main.rs`, `global_state.rs`: the request `semadex/task`, questions about
+  libraries ported from jdx (API diff, `since`, uses, text, resources and more). For it:
+  `pool_uses` in `java/crates/decompiler/src/lib.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
+- `java/crates/classfile/src/zip_file.rs`: archives are read in pieces of 64 KB.
 - `kotlin/crates/ide/src/java_stubs.rs`, `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs`, `kotlin/crates/hir/src/lib.rs`: the request
   `semadex/javaStubs`, which writes Kotlin files down as Java declarations.
 - `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
@@ -63,6 +68,8 @@ Our own program around libraries from crates.io, pinned to exact versions in its
   (Copyright Microsoft Corporation, Apache-2.0). TypeScript's `lib.*.d.ts` files are inside the
   program; tsrs's `NOTICE` lists their authors.
 - [oxc](https://github.com/oxc-project/oxc) 0.164.0, MIT.
+- `tsrs_lint` 7.1.0, from the tsrs repository, Apache-2.0: typescript-eslint's rules in Rust. Its
+  rules run on the open program's own checker (`refactor/lint.rs`), without its engine.
 
 tsrs keeps no stable Rust interface. The engine starts its language server
 (`main.rs`), reads tsconfig files with it (`projects.rs`), and reads its syntax trees and types

@@ -37,7 +37,7 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
 }
 
 /// The name being declared at a place, or `constructor`.
-fn name_at(f: &mut File, range: &Range<usize>) -> Option<P<Node>> {
+pub fn name_at(f: &mut File, range: &Range<usize>) -> Option<P<Node>> {
     let n = at(f, range)?;
     if n.kind() == Kind::Constructor {
         let start = f.start(n) + f.slice(n).find("constructor")?;
@@ -54,7 +54,7 @@ fn tidy(s: &str) -> String {
 }
 
 /// The function that a declared name stands for.
-fn function_of(n: P<Node>) -> Option<P<Node>> {
+pub fn function_of(n: P<Node>) -> Option<P<Node>> {
     if n.kind() == Kind::Constructor {
         return Some(n);
     }

@@ -956,7 +956,11 @@ impl Call<'_> {
     }
 
     fn tasks(&self) -> Value {
-        let items: Vec<Value> = self.ws.tasks().iter().map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
+        // An engine's own tasks run anywhere, but are only listed where the engine has a project.
+        let here = |engine: &str| self.ws.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.ws.root.join(r).exists()));
+        let all = self.ws.tasks();
+        let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
+        let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
         json!({"total": items.len(), "items": items})
     }
 
@@ -964,7 +968,7 @@ impl Call<'_> {
         let t = self.ws.task(self.need("task")?)?;
         let args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, t, args) };
+        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
         // Works in a folder without a project as well.

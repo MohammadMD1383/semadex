@@ -79,6 +79,12 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
             return ops::run(&ws, op, params);
         }
     }
+    let mut params = params.clone();
+    // The program to debug sees the caller's environment too.
+    if op == "debug" && params["action"] == "start" {
+        let known = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, json!(v.into_string().ok()?))));
+        params["env"] = Value::Object(known.collect());
+    }
     let sock = socket(root)?;
     let request = json!({"v": 1, "op": op, "params": params}).to_string() + "\n";
     // A second try covers a daemon that was just leaving.
@@ -197,7 +203,9 @@ fn answer(ws: &Workspace, stream: &UnixStream) -> bool {
     let result = if op == "stop" {
         Ok(json!({"stopped": true}))
     } else {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ops::run(ws, op, &request["params"])))
+        // Debugging waits for the program, which must not hold up the engines.
+        let run = || if op == "debug" { crate::debug::run(ws, &request["params"]) } else { ops::run(ws, op, &request["params"]) };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
             .unwrap_or_else(|_| Err(Error::internal(format!("`{op}` crashed; the log has the details"))))
     };
     let reply = match result {
