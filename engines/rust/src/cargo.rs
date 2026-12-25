@@ -129,6 +129,13 @@ impl Report {
     }
 }
 
+/// Whether the project is built with a nightly compiler. The index's own compiler is a stable one,
+/// which has to be told to accept unstable features then.
+pub fn is_nightly(root: &Path) -> bool {
+    let o = command("rustc").arg("--version").current_dir(root).stderr(Stdio::null()).output();
+    o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly"))
+}
+
 pub fn command(program: &str) -> Command {
     let mut c = Command::new(program);
     // Set by a cargo or rustup that started us, and wrong for the project.
@@ -160,6 +167,18 @@ pub fn workspace_of(file: &Path) -> Option<PathBuf> {
     let found = Path::new(found.trim());
     // A manifest cargo can't read still is the project; the check says what is wrong with it.
     Some(if found.is_absolute() { found } else { &manifest }.parent()?.to_owned())
+}
+
+/// Folders of the packages in the workspace at `root`.
+pub fn members(root: &Path) -> HashSet<PathBuf> {
+    let o = command("cargo")
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .stderr(Stdio::null())
+        .output();
+    let known: Value = o.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    let packages = known["packages"].as_array().into_iter().flatten();
+    packages.filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent().map(Path::to_owned)).collect()
 }
 
 pub struct Workspace {
@@ -267,7 +286,8 @@ fn settings_in(meta: &Value, root: &Path) -> Settings {
         return Settings::read(own);
     }
     let manifest = root.join("Cargo.toml");
-    let package = meta["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(|m| Path::new(m) == manifest));
+    let package =
+        meta["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(|m| Path::new(m) == manifest));
     package.map(|p| Settings::read(&p["metadata"]["semadex"])).unwrap_or_default()
 }
 
@@ -314,9 +334,13 @@ impl Collector<'_> {
 
     /// `foo-1234.d` next to `libfoo-1234.rmeta` lists the source files.
     fn read_dep_info(&mut self, artifact: &Path) {
-        let Some(stem) = artifact.file_stem().and_then(|s| s.to_str()) else { return };
+        let Some(stem) = artifact.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
         let names = [stem.strip_prefix("lib").unwrap_or(stem), stem];
-        let Some(t) = names.iter().find_map(|n| std::fs::read_to_string(artifact.with_file_name(format!("{n}.d"))).ok()) else { return };
+        let Some(t) = names.iter().find_map(|n| std::fs::read_to_string(artifact.with_file_name(format!("{n}.d"))).ok()) else {
+            return;
+        };
         // Every file has a line of its own too: `path:`.
         for l in t.lines().filter_map(|l| l.strip_suffix(':')) {
             *self.report.compiled.entry(normal(&self.root.join(l.replace("\\ ", " ")))).or_default() += 1;
@@ -366,7 +390,8 @@ impl Collector<'_> {
             let inner: Vec<&Value> = c["spans"].as_array().into_iter().flatten().collect();
             let found = self.fixes(t, &inner);
             if !found.is_empty() || inner.iter().any(|s| s["suggested_replacement"].is_string()) {
-                let all: Vec<&str> = inner.iter().filter_map(|s| s["suggested_replacement"].as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+                let all: Vec<&str> =
+                    inner.iter().filter_map(|s| s["suggested_replacement"].as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
                 let shown = if all.is_empty() || all.len() > 3 { String::new() } else { format!(": `{}`", all.join("`, `")) };
                 message.push_str(&format!("\nhelp: {t}{shown}"));
                 fixes.extend(found);
@@ -390,7 +415,13 @@ impl Collector<'_> {
         // A library and its unit tests are compiled one after the other, with mostly the same problems.
         let of_file = self.report.problems.entry(path).or_default();
         match of_file.iter_mut().find(|p| p.lsp["range"] == lsp["range"] && p.lsp["code"] == lsp["code"] && same(&p.head, head)) {
-            Some(p) => p.times += 1,
+            Some(p) => {
+                p.times += 1;
+                // Cargo runs them at the same time, so the first one is a matter of luck.
+                if (head.len(), head) < (p.head.len(), &p.head) {
+                    (p.lsp, p.head) = (lsp, head.to_owned());
+                }
+            }
             None => of_file.push(Problem { lsp, head: head.to_owned(), times: 1, fixes }),
         }
     }
@@ -408,9 +439,7 @@ impl Collector<'_> {
     }
 
     fn fixes(&self, title: &str, spans: &[&Value]) -> Vec<Fix> {
-        let usable = |s: &&&Value| {
-            s["suggested_replacement"].is_string() && s["suggestion_applicability"] != json!("HasPlaceholders")
-        };
+        let usable = |s: &&&Value| s["suggested_replacement"].is_string() && s["suggestion_applicability"] != json!("HasPlaceholders");
         let spans: Vec<&&Value> = spans.iter().filter(usable).collect();
         let mut starts = HashSet::new();
         // The compiler lists alternatives and parts of one change in the same way. Alternatives

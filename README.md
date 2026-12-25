@@ -142,6 +142,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
   which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+- Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
+  callers and implementations include them.
 - To index other features or another target, put this into `Cargo.toml`:
 
   ```toml
@@ -158,7 +160,8 @@ Known gaps:
 - About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
   not import what it used, and extracting code can run into the borrow checker.
 - No change of a signature and no moving of items to another module yet.
-- Projects that need a compiler newer than 1.100, or its unstable features, can't be indexed.
+- Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
+  1.100 knows the unstable features they use.
 
 ## Licence
 

@@ -28,7 +28,8 @@ impl Engine {
         // The engine looks for the other programs beside itself.
         let program = dirs[1].path().join("rust-engine");
         std::fs::copy(env!("CARGO_BIN_EXE_rust-engine"), &program).unwrap();
-        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/rust/bin").canonicalize().expect("run scripts/build-engines.sh rust");
+        let bin =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/rust/bin").canonicalize().expect("run scripts/build-engines.sh rust");
         for t in ["ridx", "ridx-driver", "rust-analyzer"] {
             std::os::unix::fs::symlink(bin.join(t), dirs[1].path().join(t)).unwrap();
         }
@@ -38,7 +39,10 @@ impl Engine {
         let uri = format!("file://{}", e.root.display());
         let capabilities = json!({"window": {"workDoneProgress": true}, "workspace": {"workspaceEdit": {"documentChanges": true}},
             "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}});
-        e.ask("initialize", json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}], "capabilities": capabilities}));
+        e.ask(
+            "initialize",
+            json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}], "capabilities": capabilities}),
+        );
         e.send(json!({"method": "initialized", "params": {}}));
         let mut busy = HashSet::new();
         loop {
@@ -135,7 +139,9 @@ impl Engine {
         let prefix = self.uri("");
         let mut out: Vec<String> = all
             .iter()
-            .map(|l| format!("{}:{}", l["uri"].as_str().unwrap().trim_start_matches(&prefix), l["range"]["start"]["line"].as_u64().unwrap() + 1))
+            .map(|l| {
+                format!("{}:{}", l["uri"].as_str().unwrap().trim_start_matches(&prefix), l["range"]["start"]["line"].as_u64().unwrap() + 1)
+            })
             .collect();
         out.sort();
         out
@@ -143,7 +149,9 @@ impl Engine {
 
     fn problems(&mut self, file: &str) -> Vec<String> {
         let r = self.ask("textDocument/diagnostic", json!({"textDocument": {"uri": self.uri(file)}}));
-        let line = |d: &Value| format!("{} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["severity"], d["message"].as_str().unwrap());
+        let line = |d: &Value| {
+            format!("{} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["severity"], d["message"].as_str().unwrap())
+        };
         r["items"].as_array().unwrap().iter().map(line).collect()
     }
 
@@ -166,8 +174,10 @@ impl Engine {
             let line = p["line"].as_u64().unwrap() as usize;
             t.split_inclusive('\n').take(line).map(str::len).sum::<usize>() + p["character"].as_u64().unwrap() as usize
         };
-        let mut spans: Vec<(usize, usize, &str)> =
-            edits.iter().map(|e| (offset(&text, &e["range"]["start"]), offset(&text, &e["range"]["end"]), e["newText"].as_str().unwrap())).collect();
+        let mut spans: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| (offset(&text, &e["range"]["start"]), offset(&text, &e["range"]["end"]), e["newText"].as_str().unwrap()))
+            .collect();
         spans.sort_by_key(|s| (s.0, s.1));
         for (from, to, new) in spans.into_iter().rev() {
             text.replace_range(from..to, new);
@@ -333,5 +343,68 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
     assert_eq!(e.ask("semadex/newErrors", near.clone())["items"], json!([]));
     e.write("src/lib.rs", &new.replace("let base", "let other"));
     let r = e.ask("semadex/newErrors", near);
-    assert_eq!(r["items"][0]["items"][0]["message"].as_str().unwrap().lines().next(), Some("cannot find value `base` in this scope: not found in this scope"));
+    assert_eq!(
+        r["items"][0]["items"][0]["message"].as_str().unwrap().lines().next(),
+        Some("cannot find value `base` in this scope: not found in this scope")
+    );
+}
+
+#[test]
+fn a_workspace_beside_the_main_one_is_part_of_the_project() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"lib\"]\nexclude = [\"fuzz\", \"other\"]\nresolver = \"3\"\n"),
+        ("lib/Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("lib/src/lib.rs", "pub trait Run {}\npub fn go() -> u8 {\n    1\n}\npub fn twice() -> u8 {\n    go() + go()\n}\n"),
+        (
+            "fuzz/Cargo.toml",
+            "[package]\nname = \"fuzz\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlib = { path = \"../lib\" }\n[workspace]\n",
+        ),
+        ("fuzz/src/main.rs", "use lib::go;\nstruct Fast;\nimpl lib::Run for Fast {}\nfn main() {\n    println!(\"{}\", go());\n}\n"),
+        ("other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"),
+        ("other/src/lib.rs", "pub fn alone() {}\n"),
+    ]);
+    let refs = |e: &mut Engine, file: &str, mark: &str, skip: usize| {
+        let mut p = e.place(file, mark, skip);
+        p["context"] = json!({"includeDeclaration": false});
+        let r = e.ask("textDocument/references", p);
+        e.lines(&r)
+    };
+    let all = ["fuzz/src/main.rs:1", "fuzz/src/main.rs:5", "lib/src/lib.rs:6", "lib/src/lib.rs:6"];
+    assert_eq!(refs(&mut e, "lib/src/lib.rs", "go()", 0), all);
+    assert_eq!(refs(&mut e, "fuzz/src/main.rs", "go()", 0), all);
+
+    for (file, mark, skip) in [("lib/src/lib.rs", "go()", 0), ("fuzz/src/main.rs", "go()", 0)] {
+        let mut p = e.place(file, mark, skip);
+        p["newName"] = json!("start");
+        let r = e.ask("textDocument/rename", p);
+        assert_eq!(e.edited(&r, "lib/src/lib.rs").matches("start()").count(), 3);
+        assert_eq!(e.edited(&r, "fuzz/src/main.rs").matches("start").count(), 2);
+    }
+
+    let p = e.place("lib/src/lib.rs", "go()", 0);
+    let item = e.ask("textDocument/prepareCallHierarchy", p)[0].clone();
+    let calls = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+    let mut by: Vec<&str> = calls.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap()).collect();
+    by.sort();
+    assert_eq!(by, ["main", "twice"]);
+    let p = e.place("lib/src/lib.rs", "Run", 0);
+    let i = e.ask("textDocument/implementation", p);
+    assert_eq!(e.lines(&i), ["fuzz/src/main.rs:3"]);
+
+    let at = e.at("lib/src/lib.rs", "twice", 0);
+    let a = e.actions("lib/src/lib.rs", at.clone(), at, &[]);
+    assert!(titled(&a, "Delete `twice`")["disabled"].is_null());
+    let at = e.at("lib/src/lib.rs", "go()", 0);
+    let a = e.actions("lib/src/lib.rs", at.clone(), at, &[]);
+    assert!(titled(&a, "Delete `go`")["disabled"]["reason"].as_str().unwrap().contains("fuzz/src/main.rs:5"));
+
+    let s = e.ask("workspace/symbol", json!({"query": "alone"}));
+    assert_eq!(s[0]["name"], "alone", "{s}");
+
+    // Lines move in one workspace, and the other one knows.
+    let moved = format!("// one more line\n{}", e.text("lib/src/lib.rs"));
+    e.write("lib/src/lib.rs", &moved);
+    let all = ["fuzz/src/main.rs:1", "fuzz/src/main.rs:5", "lib/src/lib.rs:7", "lib/src/lib.rs:7"];
+    assert_eq!(refs(&mut e, "lib/src/lib.rs", "go()", 0), all);
+    assert_eq!(refs(&mut e, "fuzz/src/main.rs", "go()", 0), all);
 }

@@ -905,7 +905,10 @@ impl SymbolQuery {
         let mut have = path.iter().rev();
         if self.gaps {
             let mut want = self.path.iter().rev();
-            return have.next().zip(want.next()).is_some_and(|(h, w)| same_name(h, w)) && want.all(|w| have.any(|h| h == w));
+            // Only modules are left out: `shop::Pear` is not `shop::Fruit::Pear`.
+            let is_type = |h: &str| h.starts_with(char::is_uppercase);
+            return have.next().zip(want.next()).is_some_and(|(h, w)| same_name(h, w))
+                && want.all(|w| have.by_ref().take_while(|h| *h == w || !is_type(h)).any(|h| h == w));
         }
         for (i, want) in self.path.iter().rev().enumerate() {
             match have.next() {
@@ -954,6 +957,8 @@ mod tests {
         assert!(matches("crate::sync::Mutex::lock"));
         assert!(!matches("sync::tokio::Mutex#lock"));
         assert!(!matches("tokio::sync::lock::Mutex"));
+        let value = SymbolQuery::parse("nu::Value").unwrap().reexported().unwrap();
+        assert!(value.matches("Value", "nu::value") && !value.matches("Value", "nu::ast::Expr"));
     }
 
     #[test]

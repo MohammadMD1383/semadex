@@ -9,6 +9,8 @@
 mod analyzer;
 mod cargo;
 mod child;
+
+mod nested;
 mod text;
 
 use analyzer::Analyzer;
@@ -63,6 +65,7 @@ struct Engine {
     /// The workspace of a folder.
     owners: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     analyzer: Mutex<Analyzer>,
+    nested: nested::Nested,
 }
 
 fn main() {
@@ -83,6 +86,7 @@ fn main() {
         generation: AtomicU64::new(0),
         workspaces: Default::default(),
         owners: Default::default(),
+        nested: Default::default(),
     });
     let idle = e.clone();
     std::thread::spawn(move || {
@@ -135,6 +139,10 @@ impl Engine {
         self.ridx.get().ok_or_else(|| failure("the engine is not initialized"))
     }
 
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     fn root(&self) -> &Path {
         self.root.get().map_or(Path::new("/"), PathBuf::as_path)
     }
@@ -159,6 +167,9 @@ impl Engine {
         let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
         // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
         c.arg("lsp").current_dir(&root).env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
+        if cargo::is_nightly(&root) {
+            c.env("RUSTC_BOOTSTRAP", "1");
+        }
         let (core, loading) = (self.core.clone(), self.loading.clone());
         let hear = move |method: &str, p: &Value| {
             let params = match method {
@@ -172,12 +183,14 @@ impl Engine {
             let m = json!({"jsonrpc": "2.0", "method": method, "params": params});
             let _ = write(&mut *core.lock().unwrap_or_else(|e| e.into_inner()), &m);
         };
-        let server = Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))?;
+        let server =
+            Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))?;
         params["initializationOptions"] = json!({"checkOnSave": false, "lowMemory": cargo::available_memory() < 2500});
         let mut answer = server.request("initialize", params, LIMIT)?;
         let caps = &mut answer["capabilities"];
         caps["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
-        caps["codeActionProvider"] = json!({"codeActionKinds": ["quickfix", "refactor", "source.organizeImports"], "resolveProvider": true});
+        caps["codeActionProvider"] =
+            json!({"codeActionKinds": ["quickfix", "refactor", "source.organizeImports"], "resolveProvider": true});
         caps["experimental"] = json!({"expandMacro": true, "newErrors": true});
         let _ = self.root.set(root);
         let _ = self.ridx.set(server);
@@ -210,8 +223,17 @@ impl Engine {
 
     fn index(&self, root: &Path, flags: &[String]) -> std::io::Result<std::process::ExitStatus> {
         let mut c: Command = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        if cargo::is_nightly(root) {
+            c.env("RUSTC_BOOTSTRAP", "1");
+        }
         // stdout belongs to the core.
-        c.arg("index").arg(root).args(flags).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
+        c.arg("index")
+            .arg(root)
+            .args(flags)
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
     }
 
     /// Waits until a workspace has an index.
@@ -220,7 +242,8 @@ impl Engine {
         let mut pause = 50;
         loop {
             let s = ridx.request("ridx/status", json!({}), LIMIT).map_err(|e| e["message"].as_str().unwrap_or("").to_owned())?;
-            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == root)) {
+            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == root))
+            {
                 let busy = r["building"] == json!(true) || r["pendingChanges"] == json!(true);
                 if r["indexed"] == json!(true) && !busy {
                     return Ok(());
@@ -262,7 +285,12 @@ impl Engine {
             }
             "workspace/didChangeWatchedFiles" => {
                 self.generation.fetch_add(1, Ordering::SeqCst);
-                self.owners.lock().unwrap().clear();
+                let changed = p["changes"].as_array().into_iter().flatten().filter_map(|c| text::path_of(c["uri"].as_str()?));
+                let changed: Vec<PathBuf> = changed.collect();
+                if changed.iter().any(|f| f.file_name().is_some_and(|n| n == "Cargo.toml")) {
+                    self.owners.lock().unwrap().clear();
+                }
+                self.note_changes(&changed);
                 if let Ok(a) = self.analyzer.lock() {
                     a.files_changed(p);
                 }
@@ -295,13 +323,10 @@ impl Engine {
         let file = uri.and_then(text::path_of);
         let ws = file.as_deref().and_then(|f| self.workspace(f)).map(|w| w.root.clone());
         let main = self.root();
-        if let Some(w) = ws.as_deref().filter(|w| *w != main) {
-            let known = ridx.request("ridx/status", json!({}), LIMIT)?;
-            if !known["roots"].as_array().into_iter().flatten().any(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == w)) {
-                let folder = json!({"uri": text::uri(w), "name": w.file_name().map_or("root".into(), |n| n.to_string_lossy())});
-                ridx.notify("workspace/didChangeWorkspaceFolders", json!({"event": {"added": [folder], "removed": []}}));
-                return self.wait_indexed(ridx, w, LIMIT).map_err(failure);
-            }
+        if let Some(w) = ws.as_deref().filter(|w| *w != main)
+            && self.needs_loading(ridx, w)?
+        {
+            return self.load_workspace(ridx, w).map_err(failure);
         }
         if EXHAUSTIVE.contains(&method) {
             let w = ws.as_deref().unwrap_or(main);
@@ -339,7 +364,15 @@ impl Engine {
             // Functions too, and not only when no type matches.
             p["query"] = json!(format!("{q}#"));
         }
-        let mut a = ridx.request(method, p, LIMIT)?;
+        if method == "workspace/symbol" && !name.is_empty() {
+            self.load_declaring(ridx, |n| n.to_lowercase() == name);
+        }
+        let mut a = ridx.request(method, p.clone(), LIMIT)?;
+        if method == "workspace/symbol" && !name.is_empty() && a.as_array().is_none_or(Vec::is_empty) {
+            self.load_declaring(ridx, |n| n.to_lowercase().contains(&name));
+            a = ridx.request(method, p.clone(), LIMIT)?;
+        }
+        self.complete(ridx, method, &p, &mut a)?;
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
@@ -354,7 +387,9 @@ impl Engine {
         }
         if method == "workspace/symbol" {
             // The whole path, so that `a::Type` and `b::Type` can be told apart.
-            let Value::Array(all) = &mut a else { return Ok(a) };
+            let Value::Array(all) = &mut a else {
+                return Ok(a);
+            };
             // `Mutex` also gives `MaxChunkLengthExceeded`, whose letters come in that order.
             let holds = |s: &Value| s["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&name));
             if all.iter().any(holds) {
@@ -372,7 +407,9 @@ impl Engine {
                 let ask = json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"]});
                 let to = ridx.request("textDocument/definition", ask, LIMIT).unwrap_or_default();
                 let module = u["containerPath"].as_str().unwrap_or("").split("::{use#").next().unwrap_or("").to_owned();
-                let first = |v: &Value| if v.is_array() { v[0].clone() } else { v.clone() };
+                let first = |v: &Value| {
+                    if v.is_array() { v[0].clone() } else { v.clone() }
+                };
                 let (to, line) = (first(&to)["uri"].clone(), first(&to)["range"]["start"]["line"].clone());
                 if let Some(s) = all.iter_mut().find(|s| s["location"]["uri"] == to && s["location"]["range"]["start"]["line"] == line) {
                     match s["data"]["alsoIn"].as_array_mut() {
@@ -408,7 +445,7 @@ impl Engine {
     }
 
     fn report(&self, w: &Workspace) -> Result<Arc<Report>, Value> {
-        w.check(self.generation.load(Ordering::SeqCst))
+        w.check(self.generation())
     }
 
     fn file_of(p: &Value) -> Result<PathBuf, Value> {
@@ -419,7 +456,9 @@ impl Engine {
         let file = Self::file_of(p)?;
         // Libraries compiled when they were published.
         let items = match self.workspace(&file) {
-            None if file.starts_with(self.root()) => vec![uncovered("no Cargo.toml in this folder or above it, so this file was not checked", 2)],
+            None if file.starts_with(self.root()) => {
+                vec![uncovered("no Cargo.toml in this folder or above it, so this file was not checked", 2)]
+            }
             None => Vec::new(),
             Some(w) => {
                 let r = self.report(&w)?;
@@ -431,8 +470,12 @@ impl Engine {
 
     /// What the last change broke. `null` when it is not known how things were before it.
     fn new_errors(&self, p: &Value) -> Answer {
-        let Some(w) = self.workspace(&Self::file_of(p)?) else { return Ok(Value::Null) };
-        let Some(new) = w.new_errors(self.generation.load(Ordering::SeqCst))? else { return Ok(Value::Null) };
+        let Some(w) = self.workspace(&Self::file_of(p)?) else {
+            return Ok(Value::Null);
+        };
+        let Some(new) = w.new_errors(self.generation())? else {
+            return Ok(Value::Null);
+        };
         let items: Vec<Value> = new.iter().map(|(f, found)| json!({"uri": text::uri(f), "items": found})).collect();
         Ok(json!({"items": items}))
     }
@@ -468,12 +511,14 @@ impl Engine {
         let ridx = self.ridx()?;
         let only: Vec<&str> = p["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let file = Self::file_of(p)?;
-        let Some(w) = self.workspace(&file) else { return Ok(json!([])) };
+        let Some(w) = self.workspace(&file) else {
+            return Ok(json!([]));
+        };
         if only.iter().any(|o| o.starts_with("source")) {
             return Ok(json!(unused_imports(&*self.report(&w)?, &file)));
         }
         // Only what is already known: the core asks for the problems first when it wants fixes.
-        let mut out = match w.known(self.generation.load(Ordering::SeqCst)) {
+        let mut out = match w.known(self.generation()) {
             Some(r) => compiler_fixes(r.problems.get(&file).map_or(&[], Vec::as_slice), &p["range"]),
             None => Vec::new(),
         };
@@ -518,7 +563,9 @@ impl Engine {
     /// Whether the name at a place is declared in this project.
     fn is_ours(&self, ridx: &Server, p: &Value) -> bool {
         let ask = json!({"textDocument": p["textDocument"], "position": p["range"]["start"]});
-        let Ok(d) = ridx.request("textDocument/definition", ask, LIMIT) else { return false };
+        let Ok(d) = ridx.request("textDocument/definition", ask, LIMIT) else {
+            return false;
+        };
         let at = if d.is_array() { d[0].clone() } else { d };
         let at = at["uri"].as_str().or(at["targetUri"].as_str()).and_then(text::path_of);
         at.is_some_and(|f| f.starts_with(self.root()))
@@ -533,7 +580,7 @@ impl Engine {
         let line_start = content[..at].rfind('\n').map_or(0, |i| i + 1);
         let declares = |t: &str| {
             let word = t.split_whitespace().last().unwrap_or("");
-            ["fn", "struct", "enum", "union", "trait", "const", "static", "type", "mod", "mut", "macro_rules!"].contains(&word)
+            nested::DECLARES.contains(&word)
         };
         let start = content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + 1).max(line_start);
         if name.is_empty() || !declares(content.get(line_start..start)?) {
@@ -541,7 +588,16 @@ impl Engine {
         }
         let ask = json!({"textDocument": p["textDocument"], "position": text::position(&content, start)});
         self.prepare(ridx, "ridx/safeDelete", &ask).ok()?;
-        let r = ridx.request("ridx/safeDelete", ask, LIMIT).ok()?;
+        let mut r = ridx.request("ridx/safeDelete", ask.clone(), LIMIT).ok()?;
+        match self.uses_elsewhere(ridx, &ask) {
+            Ok(more) if more.is_empty() => {}
+            Ok(more) => {
+                let mut uses = r["remainingUses"].as_array().cloned().unwrap_or_default();
+                uses.extend(more);
+                r = json!({"reason": r["reason"].as_str().unwrap_or("used"), "remainingUses": uses});
+            }
+            Err(e) => r = json!({"reason": e["message"].as_str().unwrap_or("not every workspace could be searched")}),
+        }
         let mut a = json!({"title": format!("Delete `{name}`, which nothing uses"), "kind": "refactor.delete"});
         if r["edit"].is_object() {
             a["edit"] = r["edit"].clone();
@@ -621,7 +677,9 @@ fn implementer(title: &str) -> Option<String> {
 
 /// Whether a symbol stands in a `use` line. `lines` keeps the texts that were read for it.
 fn is_use(s: &Value, texts: &mut HashMap<PathBuf, String>) -> bool {
-    let Some(f) = s["location"]["uri"].as_str().and_then(text::path_of) else { return false };
+    let Some(f) = s["location"]["uri"].as_str().and_then(text::path_of) else {
+        return false;
+    };
     let line = s["location"]["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
     let text = texts.entry(f).or_insert_with_key(|f| std::fs::read_to_string(f).unwrap_or_default());
     let l = text.lines().nth(line).unwrap_or("").trim_start();
@@ -698,7 +756,9 @@ fn compiler_fixes(problems: &[Problem], range: &Value) -> Vec<Value> {
                 files.entry(text::uri(path)).or_default().push(json!({"range": range, "newText": new}));
             }
             let title = if f.sure { f.title.clone() } else { format!("{} (check the result)", f.title) };
-            out.push(json!({"title": title, "kind": "quickfix", "isPreferred": f.sure, "diagnostics": [p.lsp], "edit": {"changes": files}}));
+            out.push(
+                json!({"title": title, "kind": "quickfix", "isPreferred": f.sure, "diagnostics": [p.lsp], "edit": {"changes": files}}),
+            );
         }
     }
     out

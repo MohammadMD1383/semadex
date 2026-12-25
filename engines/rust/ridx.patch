@@ -58,3 +58,17 @@ index c84630c..f03c97a 100644
          let query = &*crate::raw_names::shown(query);
          if !query.is_empty() && !query.contains("::") {
              return self.search_workspace_symbols_like_ra(query, limit);
+diff --git a/crates/ridx/src/lsp/reindex.rs b/crates/ridx/src/lsp/reindex.rs
+index a46af4b..d02584c 100644
+--- a/crates/ridx/src/lsp/reindex.rs
++++ b/crates/ridx/src/lsp/reindex.rs
+@@ -144,7 +144,8 @@ impl Reindexer {
+     /// covers yet, a run for it not started, running, or failed (prod-code, m=20734).
+     pub fn pending_of(&self, root: &Path) -> bool {
+         let roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+-        roots.get(root).is_some_and(|st| st.pending > st.covered)
++        // A batch of reported changes still being read may hold one of this root.
++        self.receiving_changes() || roots.get(root).is_some_and(|st| st.pending > st.covered)
+     }
+ 
+     /// For `ridx/status`: the files changed that no loaded index covers yet (sorted), and how long the current run of
