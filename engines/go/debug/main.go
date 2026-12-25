@@ -90,7 +90,9 @@ func (p *proxy) requests(in *os.File) {
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		if json.Unmarshal(m, &request) == nil && request.Command == "launch" {
+			p.tell(&dap.ProgressStartEvent{Event: event("progressStart"), Body: dap.ProgressStartEventBody{ProgressId: "build", Title: "Building"}})
 			config, err := launch(ctx, p.dir, request.Arguments)
+			p.tell(&dap.ProgressEndEvent{Event: event("progressEnd"), Body: dap.ProgressEndEventBody{ProgressId: "build"}})
 			if err != nil {
 				p.refuse(request.Request, err)
 				continue
@@ -114,6 +116,16 @@ func (p *proxy) requests(in *os.File) {
 		}
 	}
 	p.delve.Close()
+}
+
+func event(name string) dap.Event {
+	return dap.Event{ProtocolMessage: dap.ProtocolMessage{Type: "event"}, Event: name}
+}
+
+func (p *proxy) tell(m dap.Message) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	dap.WriteProtocolMessage(p.out, m)
 }
 
 // refuse answers a launch that failed, and ends the session.

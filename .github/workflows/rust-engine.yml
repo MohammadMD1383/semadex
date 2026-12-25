@@ -22,6 +22,7 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal --component rust-src,rustc-dev
       - if: steps.bin.outputs.cache-hit != 'true'
         run: scripts/build-engines.sh rust
+      - run: sudo apt-get update && sudo apt-get install -y gdb
       - run: cargo test --locked
         working-directory: engines/rust
       - run: cargo clippy --locked --all-targets -- -D warnings
