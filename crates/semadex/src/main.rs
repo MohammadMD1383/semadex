@@ -116,7 +116,7 @@ enum Cmd {
         /// Take this one from the list
         #[arg(long)]
         pick: Option<u64>,
-        /// What to call the constant or function that it makes
+        /// What to call what it makes, or the file to move code to
         #[arg(long, requires = "pick")]
         name: Option<String>,
         /// Write the change instead of showing it

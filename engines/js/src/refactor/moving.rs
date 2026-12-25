@@ -1,0 +1,753 @@
+//! Move declarations to another file, after TypeScript 6 (`services/refactors/moveToFile.ts`).
+//! Imports follow in every file that can be changed safely. For the others, such as those with
+//! `import * as x` or `export *`, the old file goes on exporting what was moved.
+
+use super::extract::{above, begins_line, first_overload};
+use super::scope::{self, Facts, Picked, Selection};
+use super::{Edit, File, Refactoring, Refusal, bytes, changes, with_file};
+use crate::{Answer, Engine, failure, text};
+use serde_json::{Value, json};
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SourceFile, Symbol, SymbolFlags};
+use tsrs_core::P;
+
+pub const ID: &str = "move";
+
+struct Name {
+    name: &'static str,
+    symbol: P<Symbol>,
+    exported: bool,
+}
+
+impl Name {
+    fn is_value(&self) -> bool {
+        self.symbol.flags().intersects(SymbolFlags::Value)
+    }
+
+    fn specifier(&self) -> String {
+        if self.is_value() { self.name.into() } else { format!("type {}", self.name) }
+    }
+}
+
+struct Moved {
+    statements: Vec<P<Node>>,
+    names: Vec<Name>,
+}
+
+/// Offered for declarations at the top of a file: whole ones, or one whose name is at the place.
+pub fn offered(f: &mut File, range: &Range<usize>) -> Option<Refactoring> {
+    let moved = selected(f, range)?;
+    let first = moved.first().and_then(|s| declared_names(*s).first().map(|n| n.text())).unwrap_or("moved");
+    let old = PathBuf::from(f.file.file_name());
+    let extension = old.extension().and_then(|e| e.to_str()).unwrap_or("ts");
+    let taken = |n: &str| old.with_file_name(format!("{n}.{extension}")).exists();
+    let base = (0..).map(|i| if i == 0 { first.to_owned() } else { format!("{first}{i}") }).find(|n| !taken(n))?;
+    Some(Refactoring {
+        title: "Move to another file".into(),
+        kind: "refactor.move",
+        id: ID.into(),
+        new_name: Some(format!("{base}.{extension}")),
+        outcome: check(f, moved).map(|_| Vec::new()),
+    })
+}
+
+fn selected(f: &mut File, range: &Range<usize>) -> Option<Vec<P<Node>>> {
+    let all = f.file.statements().nodes();
+    let picked = match Selection::of(f, range.clone()) {
+        Ok(Some(Selection { picked: Picked::Statements(s), .. })) => s,
+        _ => {
+            let named = |s: &&P<Node>| declared_names(**s).iter().any(|n| f.start(*n) <= range.start && range.end <= f.end(*n));
+            vec![*all.iter().find(named)?]
+        }
+    };
+    if !picked.iter().all(|s| all.contains(s)) || picked.iter().all(|s| declared_names(*s).is_empty()) {
+        return None;
+    }
+    // Overloads stay together.
+    let from = all.iter().position(|s| *s == first_overload(picked[0]))?;
+    let mut to = all.iter().position(|s| Some(s) == picked.last())?;
+    while all.get(to + 1).is_some_and(|n| n.kind() == Kind::FunctionDeclaration && first_overload(*n) == first_overload(all[to])) {
+        to += 1;
+    }
+    Some(all[from..=to].to_vec())
+}
+
+/// The names a statement declares.
+fn declared_names(s: P<Node>) -> Vec<P<Node>> {
+    use Kind::*;
+    let mut out = Vec::new();
+    match s.kind() {
+        FunctionDeclaration | ClassDeclaration | InterfaceDeclaration | TypeAliasDeclaration | EnumDeclaration | ModuleDeclaration => {
+            out.extend(s.name().filter(|n| n.kind() == Identifier));
+        }
+        VariableStatement => scope::walk(s, &mut |n| {
+            if matches!(n.kind(), VariableDeclaration | BindingElement) {
+                out.extend(n.name().filter(|n| n.kind() == Identifier));
+            }
+            matches!(n.kind(), VariableStatement | VariableDeclarationList | VariableDeclaration | BindingElement | ObjectBindingPattern | ArrayBindingPattern)
+        }),
+        _ => {}
+    }
+    out
+}
+
+fn is_module(file: P<SourceFile>) -> bool {
+    file.external_module_indicator().is_some() && file.common_js_module_indicator().is_none()
+}
+
+fn check(f: &mut File, statements: Vec<P<Node>>) -> Result<Moved, Refusal> {
+    if !is_module(f.file) {
+        return Err("the file has no `import` or `export`, so other files see its names in another way".into());
+    }
+    let mut names: Vec<Name> = Vec::new();
+    for &s in &statements {
+        let declared = declared_names(s);
+        if declared.is_empty() {
+            return Err(format!("only declarations can be moved, and line {} is none", f.line(f.start(s))));
+        }
+        if s.modifier_flags().intersects(ModifierFlags::Default) {
+            return Err("a default export can't be moved; give it a name first".into());
+        }
+        let exported = s.modifier_flags().intersects(ModifierFlags::Export);
+        for n in declared {
+            let Some(symbol) = f.checker.get_symbol_at_location_exported(n) else { continue };
+            if symbol.declarations().iter().any(|d| !statements.iter().any(|s| s.contains(Some(*d)))) {
+                return Err(format!("`{}` has other declarations outside the range", n.text()));
+            }
+            if !names.iter().any(|o| o.name == n.text()) {
+                names.push(Name { name: n.text(), symbol, exported });
+            }
+        }
+    }
+    let moved = |n: P<Node>| statements.iter().any(|s| s.contains(Some(n)));
+    for n in &names {
+        let used = f.checker.get_references_to_symbol_in_file(f.file, n.symbol);
+        if let Some(w) = used.into_iter().find(|&u| !moved(u) && ast::is_write_access(u)) {
+            return Err(format!("line {} assigns `{}`, which only works in its own file", f.line(f.start(w)), n.name));
+        }
+    }
+    Ok(Moved { statements, names })
+}
+
+// Paths
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Bare,
+    /// `./a.js` for `a.ts`.
+    Js,
+    Ts,
+}
+
+fn style_of(file: P<SourceFile>) -> Option<Style> {
+    file.imports().iter().map(|i| i.text()).filter(|t| t.starts_with('.')).find_map(|t| match Path::new(t).extension()?.to_str()? {
+        "js" | "mjs" | "cjs" | "jsx" => Some(Style::Js),
+        "ts" | "mts" | "cts" | "tsx" => Some(Style::Ts),
+        _ => None,
+    })
+}
+
+fn has_relative(file: P<SourceFile>) -> bool {
+    file.imports().iter().any(|i| i.text().starts_with('.'))
+}
+
+/// How files here write the names of their neighbours.
+fn style(f: &File) -> Style {
+    let all = [f.file].into_iter().chain(f.program.source_files().iter().copied().filter(|s| !s.is_declaration_file()));
+    all.filter(|s| has_relative(*s)).map(|s| style_of(s).unwrap_or(Style::Bare)).next().unwrap_or(Style::Bare)
+}
+
+fn specifier(from: &Path, to: &Path, style: Style) -> String {
+    let base: Vec<_> = from.parent().into_iter().flat_map(Path::components).collect();
+    let target: Vec<_> = to.components().collect();
+    let same = base.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let up = base.len() - same;
+    let mut parts: Vec<String> = vec![if up == 0 { ".".into() } else { vec![".."; up].join("/") }];
+    parts.extend(target[same..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    let whole = parts.join("/");
+    let (stem, extension) = whole.rsplit_once('.').unwrap_or((&whole, ""));
+    match style {
+        Style::Ts => whole.clone(),
+        Style::Js => format!("{stem}.{}", match extension {
+            "mts" | "mjs" => "mjs",
+            "cts" | "cjs" => "cjs",
+            _ => "js",
+        }),
+        Style::Bare if matches!(extension, "mts" | "mjs") => format!("{stem}.mjs"),
+        Style::Bare => stem.strip_suffix("/index").filter(|s| !s.is_empty()).unwrap_or(stem).to_owned(),
+    }
+}
+
+/// `a/b/../c` without the detour.
+fn normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn quote(f: &File) -> char {
+    if f.text.matches('\'').count() > f.text.matches('"').count() { '\'' } else { '"' }
+}
+
+fn quoted(f: &File, s: &str) -> String {
+    let q = quote(f);
+    format!("{q}{s}{q}")
+}
+
+/// `import { a, type B } from "./c"`, with `type` in front when there are only types.
+fn line(f: &File, keyword: &str, specifiers: &[String], module: &str) -> String {
+    let types = specifiers.iter().all(|s| s.starts_with("type "));
+    let list: Vec<&str> = specifiers.iter().map(|s| if types { &s[5..] } else { s.as_str() }).collect();
+    format!("{keyword}{} {{ {} }} from {}{}", if types { " type" } else { "" }, list.join(", "), quoted(f, module), f.semi)
+}
+
+// Imports
+
+fn resolves_to(f: &File, module: P<Node>, file: &Path) -> bool {
+    f.program.get_resolved_module_from_module_specifier(f.file, module).is_some_and(|r| Path::new(r.resolved_file_name) == file)
+}
+
+/// The names in braces of an import or export.
+fn specifiers(s: P<Node>) -> &'static [P<Node>] {
+    let list = match s.kind() {
+        Kind::ImportDeclaration => clause_of(s).and_then(|c| c.as_import_clause().named_bindings).filter(|b| b.kind() == Kind::NamedImports),
+        Kind::ExportDeclaration => s.as_export_declaration().export_clause.filter(|c| c.kind() == Kind::NamedExports),
+        _ => None,
+    };
+    list.map_or(&[], |l| l.elements())
+}
+
+/// What an import statement brings in. Other statements have no clause.
+fn clause_of(s: P<Node>) -> Option<P<Node>> {
+    if s.kind() == Kind::ImportDeclaration { s.import_clause() } else { None }
+}
+
+fn imported_name(s: P<Node>) -> &'static str {
+    s.property_name().or(s.name()).map_or("", |n| n.text())
+}
+
+/// All of an import statement but some names, or `None` when nothing is left.
+fn without(f: &File, s: P<Node>, gone: &[P<Node>]) -> Option<String> {
+    let kept: Vec<P<Node>> = specifiers(s).iter().copied().filter(|e| !gone.contains(e)).collect();
+    let clause = clause_of(s);
+    let default = clause.and_then(|c| c.name()).filter(|_| !clause.is_some_and(|c| gone.contains(&c)));
+    let bindings = clause.and_then(|c| c.as_import_clause().named_bindings).filter(|b| b.kind() == Kind::NamespaceImport && !gone.contains(b));
+    if kept.is_empty() && default.is_none() && bindings.is_none() {
+        return None;
+    }
+    let mut parts: Vec<String> = default.or(bindings).into_iter().map(|n| f.slice(n).to_owned()).collect();
+    if default.is_some() {
+        parts.extend(bindings.map(|n| f.slice(n).to_owned()));
+    }
+    if let (Some(&first), Some(&last)) = (kept.first(), kept.last()) {
+        let several = f.line(f.start(first)) != f.line(f.start(s)) && f.line(f.start(last)) != f.line(f.start(s));
+        let names: Vec<&str> = kept.iter().map(|e| f.slice(*e)).collect();
+        parts.push(match several {
+            true => format!("{{\n{0}{1},\n}}", f.unit, names.join(&format!(",\n{}", f.unit))),
+            false => format!("{{ {} }}", names.join(", ")),
+        });
+    }
+    let type_ = if f.slice(s).trim_start_matches("import").trim_start_matches("export").trim_start().starts_with("type ") { " type" } else { "" };
+    let keyword = if s.kind() == Kind::ImportDeclaration { "import" } else { "export" };
+    // From the module's name on, with `with { ... }`.
+    let module = module_of(s)?;
+    Some(format!("{keyword}{type_} {} from {}", parts.join(", "), &f.text[f.start(module)..f.end(s)]))
+}
+
+fn module_of(s: P<Node>) -> Option<P<Node>> {
+    match s.kind() {
+        Kind::ImportDeclaration => Some(s.as_import_declaration().module_specifier),
+        Kind::ExportDeclaration => s.as_export_declaration().module_specifier,
+        _ => None,
+    }
+}
+
+/// Takes whole lines out, with one of the empty lines around them.
+fn removal(f: &File, first: P<Node>, last: P<Node>) -> Edit {
+    let (start, end) = (f.start(first), f.end(last));
+    if !begins_line(f, start) || !f.text[end..f.line_end(end)].trim().is_empty() {
+        return Edit { at: start..end, text: String::new() };
+    }
+    let from = above(f, first);
+    let next = f.text[end..].find('\n').map_or(f.text.len(), |i| end + i + 1);
+    let gap = |t: &str| t.starts_with('\n') || t.starts_with("\r\n");
+    let alone = from == 0 || f.text[..from].ends_with("\n\n") || f.text[..from].ends_with("\r\n\r\n");
+    let to = if alone && gap(&f.text[next..]) { next + f.text[next..].find('\n').map_or(0, |i| i + 1) } else { next };
+    Edit { at: from..to, text: String::new() }
+}
+
+// The other files
+
+#[derive(Default)]
+struct Others {
+    edits: Vec<(String, Value)>,
+    /// Some file has to find the names where they were.
+    keep: bool,
+}
+
+/// Changes the imports of one file. The answer says whether it still needs the old file to have
+/// the names, and whether it was changed.
+fn importer(f: &mut File, names: &[(String, bool)], old: &Path, new: &Path, others: &[PathBuf]) -> (bool, Vec<Edit>) {
+    let (mut keep, mut edits) = (false, Vec::new());
+    let mut style_here = None;
+    for &module in f.file.imports() {
+        let Some(s) = ast::find_ancestor(module, |n| n.parent() == Some(f.file.as_node())) else { continue };
+        let plain = module_of(s) == Some(module);
+        if !resolves_to(f, module, old) {
+            // Through another file, which gets them from the old one.
+            let through = plain && specifiers(s).iter().any(|e| names.iter().any(|(n, _)| n == imported_name(*e)));
+            let changed = others.iter().any(|o| resolves_to(f, module, o));
+            keep |= through && !changed;
+            continue;
+        }
+        let gone: Vec<P<Node>> = specifiers(s).iter().copied().filter(|e| names.iter().any(|(n, _)| n == imported_name(*e))).collect();
+        if !plain || specifiers(s).is_empty() {
+            // Not `import "./a"` or a default import, which need none of the names.
+            let clause = clause_of(s).map(|c| c.as_import_clause().named_bindings.is_some());
+            keep |= !plain || s.kind() == Kind::ExportDeclaration || clause == Some(true);
+            continue;
+        }
+        if gone.is_empty() {
+            continue;
+        }
+        if new == Path::new(f.file.file_name()) {
+            // The names arrive here themselves.
+            edits.push(match without(f, s, &gone) {
+                Some(text) => Edit { at: f.start(s)..f.end(s), text },
+                None => removal(f, s, s),
+            });
+            keep |= gone.iter().any(|g| g.property_name().is_some()) || s.kind() == Kind::ExportDeclaration;
+            continue;
+        }
+        let old_text = module.text();
+        let style = *style_here.get_or_insert_with(|| {
+            let own = old_text.starts_with('.').then(|| style_of(f.file).unwrap_or(Style::Bare));
+            own.unwrap_or_else(|| style(f))
+        });
+        let types = f.slice(s).split_whitespace().nth(1) == Some("type");
+        let list: Vec<String> = gone.iter().map(|g| f.slice(*g)).map(|t| if types { format!("type {t}") } else { t.to_owned() }).collect();
+        let to = specifier(Path::new(f.file.file_name()), new, style);
+        let added = line(f, if s.kind() == Kind::ImportDeclaration { "import" } else { "export" }, &list, &to);
+        let text = without(f, s, &gone).map_or(added.clone(), |rest| format!("{rest}\n{added}"));
+        edits.push(Edit { at: f.start(s)..f.end(s), text });
+    }
+    (keep, edits)
+}
+
+fn others(e: &Engine, names: &[(String, bool)], old: &Path, new: &Path) -> Result<Others, Value> {
+    let mut out = Others::default();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for (n, _) in names.iter().filter(|(_, exported)| *exported) {
+        e.load_projects_with(n, true);
+        for file in e.files_mentioning(n) {
+            let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
+            if source && file != old && !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    let exported: Vec<(String, bool)> = names.iter().filter(|(_, exported)| *exported).cloned().collect();
+    // First which files change, because others can get the names through them.
+    let mut changed: Vec<PathBuf> = Vec::new();
+    for file in &files {
+        if !with_file(e, &text::uri(file), |f| importer(f, &exported, old, new, &[]).1)?.is_empty() {
+            changed.push(file.clone());
+        }
+    }
+    for file in &files {
+        let uri = text::uri(file);
+        let (keep, edits) = with_file(e, &uri, |f| {
+            let (keep, edits) = importer(f, &exported, old, new, &changed);
+            (keep, if edits.is_empty() || file == new { Value::Null } else { changes(f, &uri, edits)["changes"][&uri].take() })
+        })?;
+        out.keep |= keep;
+        if !edits.is_null() {
+            out.edits.push((uri, edits));
+        }
+    }
+    // Nobody here imports them, so somebody else may.
+    out.keep |= !exported.is_empty() && changed.is_empty();
+    Ok(out)
+}
+
+// The two files
+
+/// The names in this code, by the symbol or, in an `export { a }`, by their text.
+fn uses(f: &mut File, statements: &[P<Node>]) -> (Facts, Vec<&'static str>) {
+    let mut listed = Vec::new();
+    for &s in statements.iter().filter(|s| s.kind() == Kind::ExportDeclaration && s.as_export_declaration().module_specifier.is_none()) {
+        listed.extend(specifiers(s).iter().map(|e| imported_name(*e)));
+    }
+    (Facts::of(f, statements), listed)
+}
+
+/// Whether the code reads a variable or class while its file is being loaded.
+fn when_loaded(facts: &Facts, statements: &[P<Node>], symbol: P<Symbol>) -> bool {
+    let extended = |n: P<Node>| {
+        let base = |c: P<Node>| ast::is_class_like(c) && statements.contains(&c) && ast::get_class_extends_heritage_element(c).is_some_and(|b| b.contains(Some(n)));
+        ast::find_ancestor(n, base).is_some()
+    };
+    let lazy = symbol.flags().intersects(SymbolFlags::Function) || !symbol.flags().intersects(SymbolFlags::Value);
+    !lazy && facts.of_symbol(symbol).any(|u| (!u.nested || extended(u.node)) && !ast::is_part_of_type_node(u.node))
+}
+
+struct Files {
+    new_file: String,
+    old: Vec<Edit>,
+    /// Imports that the new file needs, and the code.
+    imports: Vec<String>,
+    code: String,
+}
+
+/// Adds `export` to declarations that have none.
+fn exports(f: &File, statements: &[P<Node>], names: &[&str]) -> Vec<Edit> {
+    let mut out = Vec::new();
+    for &s in statements {
+        let wanted = declared_names(s).iter().any(|n| names.contains(&n.text())) && !s.modifier_flags().intersects(ModifierFlags::Export);
+        if wanted {
+            let decorator = s.modifiers().and_then(|m| m.nodes().iter().copied().rfind(|m| m.kind() == Kind::Decorator));
+            let at = decorator.map_or(f.start(s), |d| tsrs_scanner::skip_trivia(f.text, f.end(d) as u32) as usize);
+            out.push(Edit { at: at..at, text: "export ".into() });
+        }
+    }
+    out
+}
+
+fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> Result<Files, Refusal> {
+    let old = PathBuf::from(f.file.file_name());
+    let rest: Vec<P<Node>> = f.file.statements().nodes().iter().copied().filter(|s| !moved.statements.contains(s)).collect();
+    let (inside, _) = uses(f, &moved.statements);
+    let code_rest: Vec<P<Node>> = rest.iter().copied().filter(|s| s.kind() != Kind::ImportDeclaration).collect();
+    let (outside, listed) = uses(f, &code_rest);
+    let style = style(f);
+    let jsx = |statements: &[P<Node>]| {
+        let mut found = false;
+        for &s in statements {
+            scope::walk(s, &mut |n| {
+                found |= matches!(n.kind(), Kind::JsxElement | Kind::JsxSelfClosingElement | Kind::JsxFragment);
+                !found
+            });
+        }
+        found
+    };
+    let moves_jsx = jsx(&moved.statements);
+    let elsewhere = old.parent() != new.parent();
+    if inside.this.is_some() {
+        return Err("`this` means the module here".into());
+    }
+
+    // What the moved code gets from the old file.
+    let mut from_old: Vec<Name> = Vec::new();
+    for &s in &code_rest {
+        for n in declared_names(s) {
+            let Some(symbol) = f.checker.get_symbol_at_location_exported(n) else { continue };
+            let mut used = inside.of_symbol(symbol).peekable();
+            if used.peek().is_none() || from_old.iter().any(|o| o.name == n.text()) {
+                continue;
+            }
+            if used.any(|u| u.write) {
+                return Err(format!("it assigns `{}`, which only works in its own file", n.text()));
+            }
+            if s.modifier_flags().intersects(ModifierFlags::Default) {
+                return Err(format!("it uses `{}`, the default export of this file", n.text()));
+            }
+            from_old.push(Name { name: n.text(), symbol, exported: s.modifier_flags().intersects(ModifierFlags::Export) });
+        }
+    }
+    // And the other way around.
+    let to_old: Vec<&Name> = moved.names.iter().filter(|n| listed.contains(&n.name) || outside.of_symbol(n.symbol).next().is_some()).collect();
+    if from_old.iter().any(Name::is_value) && to_old.iter().any(|n| n.is_value()) {
+        let early = from_old.iter().find(|n| when_loaded(&inside, &moved.statements, n.symbol));
+        let early = early.or_else(|| to_old.iter().copied().find(|n| when_loaded(&outside, &code_rest, n.symbol)));
+        if let Some(n) = early {
+            return Err(format!("the two files would need each other while they load, because of `{}`; move that too", n.name));
+        }
+    }
+
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+    let mut kept_import = None;
+    let mut first_import = None;
+    for &s in rest.iter().filter(|s| matches!(s.kind(), Kind::ImportDeclaration | Kind::ImportEqualsDeclaration)) {
+        first_import = first_import.or(Some(s));
+        if s.kind() == Kind::ImportEqualsDeclaration {
+            if s.name().and_then(|n| f.checker.get_symbol_at_location_exported(n)).is_some_and(|x| inside.of_symbol(x).next().is_some()) {
+                return Err("it uses an `import x = ...`".into());
+            }
+            kept_import = Some(s);
+            continue;
+        }
+        let clause = clause_of(s);
+        let mut all: Vec<P<Node>> = clause.filter(|c| c.name().is_some()).into_iter().collect();
+        all.extend(clause.and_then(|c| c.as_import_clause().named_bindings).filter(|b| b.kind() == Kind::NamespaceImport));
+        all.extend(specifiers(s));
+        let (mut unneeded, mut unused) = (Vec::new(), Vec::new());
+        for &i in &all {
+            let Some(n) = i.name() else { continue };
+            let Some(symbol) = f.checker.get_symbol_at_location_exported(n) else { continue };
+            let react = n.text() == "React";
+            let needed = inside.of_symbol(symbol).next().is_some() || react && moves_jsx;
+            if !needed {
+                unneeded.push(i);
+            } else if !f.js && !react && !listed.contains(&n.text()) && outside.of_symbol(symbol).next().is_none() {
+                unused.push(i);
+            }
+        }
+        let module = s.as_import_declaration().module_specifier;
+        if unneeded.len() < all.len()
+            && let Some(mut text) = without(f, s, &unneeded)
+        {
+            if resolves_to(f, module, new) {
+                // It comes home.
+                if all.iter().any(|i| !unneeded.contains(i) && (i.property_name().is_some() || i.kind() != Kind::ImportSpecifier)) {
+                    return Err("it uses names of the other file under other names".into());
+                }
+            } else {
+                if elsewhere && module.text().starts_with('.') {
+                    text = text.replacen(f.slice(module), &quoted(f, &moved_specifier(&old, new, module.text())), 1);
+                }
+                imports.push(text);
+            }
+        }
+        if unused.is_empty() {
+            kept_import = Some(s);
+            continue;
+        }
+        match without(f, s, &unused) {
+            Some(text) => {
+                kept_import = Some(s);
+                edits.push(Edit { at: f.start(s)..f.end(s), text });
+            }
+            None => edits.push(removal(f, s, s)),
+        }
+    }
+    if !from_old.is_empty() {
+        let list: Vec<String> = from_old.iter().map(Name::specifier).collect();
+        imports.push(line(f, "import", &list, &specifier(new, &old, style)));
+        let private: Vec<&str> = from_old.iter().filter(|n| !n.exported).map(|n| n.name).collect();
+        edits.extend(exports(f, &code_rest, &private));
+    }
+
+    // The old file imports what it still uses, and exports what others look for in it.
+    let to = specifier(&old, new, style);
+    let mut lines: Vec<String> = Vec::new();
+    if !to_old.is_empty() {
+        lines.push(line(f, "import", &to_old.iter().map(|n| n.specifier()).collect::<Vec<_>>(), &to));
+    }
+    let public: Vec<String> = moved.names.iter().filter(|n| keep && n.exported).map(Name::specifier).collect();
+    if !public.is_empty() {
+        lines.push(line(f, "export", &public, &to));
+    }
+    let taken = removal(f, moved.statements[0], moved.statements[moved.statements.len() - 1]);
+    if !lines.is_empty() {
+        let text = lines.join("\n");
+        match (kept_import, first_import) {
+            (Some(i), _) => match edits.iter_mut().find(|e| e.at.end == f.end(i)) {
+                Some(e) => e.text += &format!("\n{text}"),
+                None => edits.push(Edit { at: f.end(i)..f.end(i), text: format!("\n{text}") }),
+            },
+            // All imports go away: the new ones take their place.
+            (None, Some(i)) => {
+                if let Some(e) = edits.iter_mut().find(|e| e.at.contains(&f.start(i))) {
+                    e.text = format!("{text}\n");
+                }
+            }
+            (None, None) => {
+                let first = f.file.statements().nodes().iter().copied().find(|s| !ast::is_prologue_directive(*s));
+                let at = first.map_or(0, |s| above(f, s));
+                // An `export` can go to the same place, after it.
+                match edits.iter_mut().find(|e| e.at == (at..at)) {
+                    Some(e) => e.text.insert_str(0, &format!("{text}\n\n")),
+                    None => edits.push(Edit { at: at..at, text: format!("{text}\n\n") }),
+                }
+            }
+        }
+    }
+    edits.push(taken);
+
+    // The code, exported as far as it is used from outside.
+    let needed: Vec<&str> = to_old.iter().map(|n| n.name).collect();
+    let mut inner = exports(f, &moved.statements, &needed);
+    for &module in f.file.imports() {
+        let inside = moved.statements.iter().any(|s| s.contains(Some(module)));
+        if inside && elsewhere && module.text().starts_with('.') {
+            inner.push(Edit { at: f.start(module)..f.end(module), text: quoted(f, &moved_specifier(&old, new, module.text())) });
+        }
+    }
+    let (first, last) = (moved.statements[0], moved.statements[moved.statements.len() - 1]);
+    let from = if begins_line(f, f.start(first)) { above(f, first) } else { f.start(first) };
+    let mut code = f.text[from..f.end(last)].to_owned();
+    if elsewhere && ["import.meta", "__dirname", "__filename"].iter().any(|w| code.contains(w)) {
+        return Err("it uses the place of its own file".into());
+    }
+    inner.sort_by_key(|e| e.at.start);
+    for e in inner.into_iter().rev() {
+        code.replace_range(e.at.start - from..e.at.end - from, &e.text);
+    }
+    let mut new_file = String::new();
+    if !exists {
+        for d in f.file.statements().nodes().iter().copied().take_while(|s| ast::is_prologue_directive(*s)) {
+            new_file += &format!("{}\n\n", f.slice(d));
+        }
+        if !imports.is_empty() {
+            new_file += &format!("{}\n\n", imports.join("\n"));
+        }
+        new_file += &format!("{}\n", code.trim_end());
+    }
+    Ok(Files { new_file, old: edits, imports, code })
+}
+
+/// `./a` as seen from another folder.
+fn moved_specifier(old: &Path, new: &Path, module: &str) -> String {
+    let target = normal(&old.parent().unwrap_or(old).join(module));
+    let keep = target.to_string_lossy().into_owned();
+    // The text after the last `/` stays as it was written.
+    let full = specifier(new, Path::new(&format!("{keep}.x")), Style::Bare);
+    if module.ends_with('/') { format!("{full}/") } else { full }
+}
+
+/// Puts the code into a file that exists.
+fn receive(f: &mut File, names: &[(String, bool)], old: &Path, parts: &Files) -> Result<Vec<Edit>, Refusal> {
+    if f.file.external_module_indicator().is_none() && !f.text.trim().is_empty() {
+        return Err("that file has no `import` or `export`".into());
+    }
+    let here = PathBuf::from(f.file.file_name());
+    let (_, mut edits) = importer(f, names, old, &here, &[]);
+    let file = f.file.as_node();
+    let own: Vec<P<Node>> = f.file.statements().nodes().to_vec();
+    for (n, _) in names {
+        if own.iter().any(|s| declared_names(*s).iter().any(|d| d.text() == n)) {
+            return Err(format!("that file already has a `{n}`"));
+        }
+        let imported = f.checker.resolve_name_exported(n, file, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Alias, true);
+        let from_old = own.iter().flat_map(|s| specifiers(*s).iter().map(move |e| (s, e))).any(|(s, e)| imported_name(*e) == n && module_of(*s).is_some_and(|m| resolves_to(f, m, old)));
+        if imported.is_some() && !from_old {
+            return Err(format!("`{n}` already means something in that file"));
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for l in &parts.imports {
+        // What it imports already is not imported again.
+        let (Some(open), Some(close)) = (l.find('{'), l.find('}')) else {
+            if !f.text.contains(l.as_str()) {
+                lines.push(l.clone());
+            }
+            continue;
+        };
+        let mut left = Vec::new();
+        for s in l[open + 1..close].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let local = s.rsplit(' ').next().unwrap_or(s);
+            if f.name_is_free(local, &[file]) {
+                left.push(s);
+                continue;
+            }
+            let same = own.iter().filter(|s| s.kind() == Kind::ImportDeclaration).flat_map(|s| specifiers(*s)).any(|e| e.name().is_some_and(|n| n.text() == local) && imported_name(*e) == s.trim_start_matches("type ").split(' ').next().unwrap_or(""));
+            let own_name = own.iter().any(|s| declared_names(*s).iter().any(|d| d.text() == local));
+            if !same && !own_name {
+                return Err(format!("`{local}` means something else in that file"));
+            }
+        }
+        if !left.is_empty() {
+            lines.push(format!("{}{{ {} }}{}", &l[..open], left.join(", "), &l[close + 1..]));
+        }
+    }
+    if !lines.is_empty() {
+        let text = lines.join("\n");
+        let last = own.iter().copied().rfind(|s| s.kind() == Kind::ImportDeclaration);
+        match last {
+            Some(l) => match edits.iter_mut().find(|e| e.at.contains(&f.start(l))) {
+                Some(e) => e.text = if e.text.is_empty() { format!("{text}\n") } else { format!("{}\n{text}", e.text) },
+                None => edits.push(Edit { at: f.end(l)..f.end(l), text: format!("\n{text}") }),
+            },
+            None => {
+                let at = own.first().map_or(0, |s| above(f, *s));
+                edits.push(Edit { at: at..at, text: format!("{text}\n\n") });
+            }
+        }
+    }
+    let end = f.text.trim_end().len();
+    let gap = if end == 0 { "" } else { "\n\n" };
+    edits.push(Edit { at: end..f.text.len(), text: format!("{gap}{}\n", parts.code.trim_end()) });
+    Ok(edits)
+}
+
+pub fn resolve(e: &Engine, action: &Value) -> Answer {
+    let data = &action["data"];
+    let uri = data["uri"].as_str().unwrap_or("");
+    let old = text::path_of(uri).ok_or_else(|| failure("not a file"))?;
+    let given = data["newName"].as_str().unwrap_or("");
+    let mut new = normal(&old.parent().unwrap_or(&old).join(given));
+    let known = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
+    if given.is_empty() || given.ends_with('/') {
+        return Err(failure("give the name of a file"));
+    }
+    if !known(&new) {
+        let extension = old.extension().and_then(|e| e.to_str()).unwrap_or("ts");
+        new = PathBuf::from(format!("{}.{extension}", new.display()));
+    }
+    if new == old {
+        return Err(failure("the code is in that file already"));
+    }
+    let exists = new.exists();
+    let gone = || failure("the code has changed since this was offered");
+    let find = |f: &mut File| selected(f, &bytes(f.text, &data["range"])).ok_or_else(gone).and_then(|s| check(f, s).map_err(failure));
+    let names: Vec<(String, bool)> = with_file(e, uri, |f| find(f).map(|m| m.names.iter().map(|n| (n.name.to_owned(), n.exported)).collect()))??;
+    let mut others = others(e, &names, &old, &new)?;
+    let index = old.file_stem().is_some_and(|s| s == "index");
+    let (parts, old_edits) = with_file(e, uri, |f| {
+        // `export *` files do not mention the names.
+        let star = f.program.source_files().iter().any(|s| {
+            s.imports().iter().any(|m| {
+                let all = m.parent().is_some_and(|p| p.kind() == Kind::ExportDeclaration && p.as_export_declaration().export_clause.is_none());
+                all && f.program.get_resolved_module_from_module_specifier(*s, *m).is_some_and(|r| Path::new(r.resolved_file_name) == old)
+            })
+        });
+        let moved = find(f)?;
+        let mut parts = split(f, &moved, &new, others.keep || star || index, exists).map_err(failure)?;
+        let edits = changes(f, uri, std::mem::take(&mut parts.old));
+        if f.text.contains("\r\n") {
+            parts.new_file = parts.new_file.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        Ok::<_, Value>((parts, edits["changes"][uri].clone()))
+    })??;
+    let target = text::uri(&new);
+    let mut out = Vec::new();
+    if exists {
+        let edits = with_file(e, &target, |f| receive(f, &names, &old, &parts).map(|edits| changes(f, &target, edits)))?.map_err(failure)?;
+        others.edits.push((target.clone(), edits["changes"][&target].clone()));
+    } else {
+        out.push(json!({"kind": "create", "uri": target}));
+        let start = json!({"line": 0, "character": 0});
+        others.edits.push((target, json!([{"range": {"start": start, "end": start}, "newText": parts.new_file}])));
+    }
+    others.edits.push((uri.to_owned(), old_edits));
+    out.extend(others.edits.into_iter().map(|(uri, edits)| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits})));
+    let mut action = action.clone();
+    action["edit"] = json!({"documentChanges": out});
+    Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specifiers_are_written_as_the_project_writes_them() {
+        let s = |to: &str, style| specifier(Path::new("/p/src/a.ts"), Path::new(to), style);
+        assert_eq!(s("/p/src/b.ts", Style::Bare), "./b");
+        assert_eq!(s("/p/src/x/b.tsx", Style::Js), "./x/b.js");
+        assert_eq!(s("/p/lib/b.ts", Style::Ts), "../lib/b.ts");
+        assert_eq!(s("/p/lib/index.ts", Style::Bare), "../lib");
+        assert_eq!(moved_specifier(Path::new("/p/src/a.ts"), Path::new("/p/src/x/b.ts"), "./c.js"), "../c.js");
+        assert_eq!(moved_specifier(Path::new("/p/src/a.ts"), Path::new("/p/b.ts"), "../lib"), "./lib");
+    }
+}

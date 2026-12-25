@@ -48,6 +48,12 @@ impl Engine {
     }
 
     fn ask(&mut self, method: &str, params: Value) -> Value {
+        let mut m = self.answer(method, params);
+        assert!(m.get("error").is_none(), "{method}: {}", m["error"]);
+        m["result"].take()
+    }
+
+    fn answer(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
         self.send(json!({"id": id, "method": method, "params": params}));
@@ -65,15 +71,14 @@ impl Engine {
             }
             let mut body = vec![0; len];
             self.stdout.read_exact(&mut body).unwrap();
-            let mut m: Value = serde_json::from_slice(&body).unwrap();
+            let m: Value = serde_json::from_slice(&body).unwrap();
             if m.get("method").is_some() {
                 if let Some(id) = m.get("id") {
                     self.send(json!({"id": id, "result": null}));
                 }
                 self.messages.push(m);
             } else if m["id"] == id {
-                assert!(m.get("error").is_none(), "{method}: {}", m["error"]);
-                return m["result"].take();
+                return m;
             }
         }
     }
@@ -410,4 +415,83 @@ fn quick_fixes_repair_the_error_they_belong_to() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Moves the declaration of `name` out of `file` and gives the files as they are then, after
+/// checking them all.
+fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut all = vec![("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true}}"#)];
+    all.extend(files);
+    let mut e = Engine::on(&all);
+    e.open(file);
+    let source = files.iter().find(|f| f.0 == file).unwrap().1;
+    let at = source.find(name).unwrap();
+    let place = json!({"line": source[..at].matches('\n').count(), "character": at - source[..at].rfind('\n').map_or(0, |i| i + 1)});
+    let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri(file)}, "range": {"start": place, "end": place}, "context": {"diagnostics": []}}));
+    let mut action = r.as_array().unwrap().iter().find(|a| a["title"] == "Move to another file").unwrap_or_else(|| panic!("not offered: {r}")).clone();
+    if let Some(reason) = action["disabled"]["reason"].as_str() {
+        return Err(reason.into());
+    }
+    action["data"]["newName"] = json!(to);
+    let answer = e.answer("codeAction/resolve", action);
+    if let Some(m) = answer["error"]["message"].as_str() {
+        return Err(m.into());
+    }
+    let mut now: std::collections::BTreeMap<String, String> = files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    for c in answer["result"]["edit"]["documentChanges"].as_array().unwrap() {
+        let uri = c["uri"].as_str().or(c["textDocument"]["uri"].as_str()).unwrap();
+        let n = uri.strip_prefix(&e.uri("")).unwrap().to_owned();
+        let old = now.entry(n).or_default();
+        if c["edits"].is_array() {
+            *old = applied(old, &c["edits"]);
+        }
+    }
+    let mut all: Vec<(&str, &str)> = all[..1].to_vec();
+    all.extend(now.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+    let mut e = Engine::on(&all);
+    for n in now.keys() {
+        e.open(n);
+        let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri(n)}}));
+        let errors: Vec<_> = r["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1).collect();
+        assert!(errors.is_empty(), "{n}: {errors:?}\n{now:#?}");
+    }
+    Ok(now)
+}
+
+#[test]
+fn moved_code_takes_its_imports_along_and_importers_follow() {
+    let files = [
+        ("src/a.ts", "import { x, type T } from \"./x\";\nimport { y } from \"./y\";\n\nconst base = 1;\n\n/** Adds. */\nexport function add(t: T): number {\n  return t + x + base;\n}\n\nexport const twice = () => add(1) * 2 + y;\n"),
+        ("src/x.ts", "export type T = number;\nexport const x = 1;\n"),
+        ("src/y.ts", "export const y = 1;\n"),
+        ("src/use.ts", "import { add, twice } from \"./a\";\nexport const n = add(1) + twice();\n"),
+        ("src/as.ts", "import { add as plus } from \"./a\";\nexport const n = plus(1);\n"),
+    ];
+    let out = move_to(&files, "src/a.ts", "add", "math/add").unwrap();
+    assert_eq!(out["src/math/add.ts"], "import { x, type T } from \"../x\";\nimport { base } from \"../a\";\n\n/** Adds. */\nexport function add(t: T): number {\n  return t + x + base;\n}\n");
+    assert_eq!(out["src/a.ts"], "import { y } from \"./y\";\nimport { add } from \"./math/add\";\n\nexport const base = 1;\n\nexport const twice = () => add(1) * 2 + y;\n");
+    assert_eq!(out["src/use.ts"], "import { twice } from \"./a\";\nimport { add } from \"./math/add\";\nexport const n = add(1) + twice();\n");
+    assert_eq!(out["src/as.ts"], "import { add as plus } from \"./math/add\";\nexport const n = plus(1);\n");
+    // Into a file that is there and imports it.
+    let out = move_to(&files, "src/a.ts", "add", "use.ts").unwrap();
+    assert_eq!(out["src/use.ts"], "import { twice } from \"./a\";\nimport { x, type T } from \"./x\";\nimport { base } from \"./a\";\nexport const n = add(1) + twice();\n\n/** Adds. */\nexport function add(t: T): number {\n  return t + x + base;\n}\n");
+}
+
+#[test]
+fn the_old_file_keeps_exporting_what_cannot_follow() {
+    let files = [
+        ("a.ts", "export const one = 1;\nexport interface I { a: number }\nlet n = 0;\nexport const next = () => ++n;\n"),
+        ("all.ts", "export * from \"./a\";\n"),
+        ("star.ts", "import * as a from \"./a\";\nexport const i: a.I = { a: a.one };\n"),
+        ("through.ts", "import { one } from \"./all\";\nexport const n = one;\n"),
+    ];
+    let out = move_to(&files, "a.ts", "one", "one.ts").unwrap();
+    assert!(out["a.ts"].starts_with("export { one } from \"./one\";\n"), "{out:#?}");
+    let out = move_to(&files, "a.ts", "I", "i.ts").unwrap();
+    assert!(out["a.ts"].starts_with("export type { I } from \"./i\";\n"), "{out:#?}");
+    let refused = |name: &str, to: &str| move_to(&files, "a.ts", name, to).unwrap_err();
+    assert!(refused("next", "n.ts").contains("assigns `n`"));
+    assert!(refused("n = 0", "n.ts").contains("assigns `n`"));
+    let cycle = [("a.ts", "const a = () => 1;\nexport const b = a();\nexport const c = () => b;\n")];
+    assert!(move_to(&cycle, "a.ts", "b =", "b.ts").unwrap_err().contains("while they load"));
 }

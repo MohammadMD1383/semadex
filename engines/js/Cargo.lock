@@ -397,6 +397,7 @@ dependencies = [
  "tsrs_ast",
  "tsrs_astnav",
  "tsrs_checker",
+ "tsrs_compiler",
  "tsrs_core",
  "tsrs_lsp",
  "tsrs_lsproto",

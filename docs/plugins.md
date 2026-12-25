@@ -115,11 +115,11 @@ shows them when a name is ambiguous, and uses them to pick an overload.
 ## Fixes and refactorings
 
 `fixes` sends the range the agent gave, which can be whole lines, and shows every action by its
-title. Three things help an agent:
+title. These help an agent:
 
 - An action that can't be done here should be there with `disabled.reason`. The core shows the reason.
 - An action that makes something new puts its name in `data.newName` and leaves out `edit`. The core
-  replaces the name when the agent chose one, and sends the action to `codeAction/resolve`.
+  replaces the name (or path, for a move) when the agent chose one, and sends the action to `codeAction/resolve`.
 - With `only: ["quickfix"]` the core asks about one problem. Leave refactorings out then.
 
 ## Diagnostics

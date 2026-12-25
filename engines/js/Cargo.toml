@@ -22,6 +22,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tsrs_ast = "=7.1.0"
 tsrs_astnav = "=7.1.0"
 tsrs_checker = "=7.1.0"
+tsrs_compiler = "=7.1.0"
 tsrs_core = "=7.1.0"
 tsrs_lsp = "=7.1.0"
 tsrs_lsproto = "=7.1.0"

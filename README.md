@@ -64,9 +64,10 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 
 ## Known gaps in JavaScript and TypeScript
 
-- Refactorings so far: rename, extract to a constant, function, method or type, and inline a
-  variable. They refuse what would change the program. In rare cases, mostly where a type was inferred from
-  its surroundings, the result needs a type annotation; `check` shows where.
+- Refactorings so far: rename, extract to a constant, function, method or type, inline a variable,
+  and move declarations to another file. They refuse what would change the program. In rare cases,
+  mostly where a type was inferred from its surroundings, the result needs a type annotation;
+  `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.

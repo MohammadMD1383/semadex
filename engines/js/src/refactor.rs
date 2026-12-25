@@ -5,6 +5,7 @@
 mod extract;
 mod fixes;
 mod inline;
+mod moving;
 mod scope;
 mod types;
 
@@ -41,6 +42,7 @@ struct File<'a> {
     file: P<SourceFile>,
     text: &'static str,
     checker: &'a mut Checker,
+    program: &'static tsrs_compiler::Program,
     js: bool,
     /// One level of indentation.
     unit: String,
@@ -181,7 +183,7 @@ fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result
     let file = program.get_source_file(&uri.file_name()).ok_or_else(|| failure("the file is in no project"))?;
     let mut checker = program.get_type_checker_for_file(&context, file);
     let source = file.text();
-    let mut file = File { file, text: source, js: file.is_js(), checker: &mut checker, unit: indentation(source), semi: semicolon(file, source) };
+    let mut file = File { file, text: source, js: file.is_js(), checker: &mut checker, program, unit: indentation(source), semi: semicolon(file, source) };
     Ok(f(&mut file))
 }
 
@@ -190,6 +192,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
         return out;
     }
     let mut out = inline::offered(f, &range);
+    out.extend(moving::offered(f, &range));
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
         Ok(None) => {}
@@ -243,6 +246,9 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
 pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     let data = &action["data"];
     let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
+    if id == moving::ID {
+        return Some(moving::resolve(e, action));
+    }
     Some(with_file(e, uri, |f| {
         let name = data["newName"].as_str();
         if let Some(n) = name.filter(|n| !is_identifier(n)) {
