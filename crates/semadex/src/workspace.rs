@@ -305,11 +305,13 @@ impl Workspace {
 
     fn find_symbol(&self, given: &str) -> Result<Vec<Hit>> {
         let q = SymbolQuery::parse(given)?;
-        let found = self.find_query(&q)?;
-        match q.binary_name() {
-            Some(q) if found.is_empty() => self.find_query(&q),
-            _ => Ok(found),
+        let mut found = self.find_query(&q)?;
+        for other in [q.binary_name(), q.reexported()].into_iter().flatten() {
+            if found.is_empty() {
+                found = self.find_query(&other)?;
+            }
         }
+        Ok(found)
     }
 
     fn find_query(&self, q: &SymbolQuery) -> Result<Vec<Hit>> {
@@ -331,7 +333,7 @@ impl Workspace {
             // Engines may list only types; then look for the member inside its type.
             if hits.is_empty() && let Some(owner) = q.owner() {
                 let mut files: Vec<PathBuf> = Vec::new();
-                let outer = SymbolQuery { path: q.path[..q.path.len() - 1].to_vec(), params: None };
+                let outer = SymbolQuery { path: q.path[..q.path.len() - 1].to_vec(), params: None, gaps: q.gaps };
                 for sym in ask(owner)?.as_array().into_iter().flatten() {
                     if outer.matches(sym["name"].as_str().unwrap_or(""), sym["containerName"].as_str().unwrap_or(""))
                         && let Some(p) = sym["location"]["uri"].as_str().and_then(text::path_of)
@@ -595,6 +597,8 @@ struct SymbolQuery {
     path: Vec<String>,
     /// Parameter types as typed, when given.
     params: Option<Vec<String>>,
+    /// Modules between the segments may be left out.
+    gaps: bool,
 }
 
 impl SymbolQuery {
@@ -614,7 +618,7 @@ impl SymbolQuery {
                 "`{given}` is not a position or a symbol; write file:line:column, file:line:name, Type or Type#member"
             )));
         }
-        Ok(SymbolQuery { path, params })
+        Ok(SymbolQuery { path, params, gaps: false })
     }
 
     fn name(&self) -> &str {
@@ -630,12 +634,23 @@ impl SymbolQuery {
         let split = |p: &String| p.split('$').map(str::to_owned).collect::<Vec<_>>();
         let path: Vec<String> = self.path.iter().flat_map(split).collect();
         let changed = path.len() > self.path.len() && path.iter().all(|p| !p.is_empty());
-        changed.then(|| SymbolQuery { path, params: self.params.clone() })
+        changed.then(|| SymbolQuery { path, params: self.params.clone(), gaps: false })
+    }
+
+    /// The name read as one that a re-export shortened: Rust's `tokio::sync::Mutex` is declared
+    /// as `tokio::sync::mutex::Mutex`.
+    fn reexported(&self) -> Option<SymbolQuery> {
+        let path = self.path.strip_prefix(&["crate".to_owned()]).unwrap_or(&self.path);
+        (self.path.len() > 1 && !path.is_empty()).then(|| SymbolQuery { path: path.to_vec(), params: self.params.clone(), gaps: true })
     }
 
     fn matches(&self, name: &str, container: &str) -> bool {
         let path = full_path(name, container);
         let mut have = path.iter().rev();
+        if self.gaps {
+            let mut want = self.path.iter().rev();
+            return have.next().zip(want.next()).is_some_and(|(h, w)| same_name(h, w)) && want.all(|w| have.any(|h| h == w));
+        }
         for (i, want) in self.path.iter().rev().enumerate() {
             match have.next() {
                 Some(h) if same_name(h, want) => {}
@@ -671,6 +686,19 @@ fn split_types(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reexports_leave_modules_out() {
+        let matches = |given: &str| {
+            let q = SymbolQuery::parse(given).unwrap();
+            assert!(!q.matches("lock", "tokio::sync::mutex::Mutex"), "{given}");
+            q.reexported().is_some_and(|q| q.matches("lock", "tokio::sync::mutex::Mutex"))
+        };
+        assert!(matches("tokio::sync::Mutex#lock"));
+        assert!(matches("crate::sync::Mutex::lock"));
+        assert!(!matches("sync::tokio::Mutex#lock"));
+        assert!(!matches("tokio::sync::lock::Mutex"));
+    }
 
     #[test]
     fn positions_and_symbols_are_told_apart() {

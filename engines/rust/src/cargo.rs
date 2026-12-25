@@ -1,0 +1,519 @@
+//! Errors and warnings from the project's own compiler: `cargo check`, read as JSON.
+//!
+//! Only the compiler knows all errors of a Rust program, borrow checking above all, so nothing
+//! else is asked. Cargo compiles only what changed since the last run.
+
+use crate::child::failure;
+use crate::text;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Cargo is not asked again within this time when no file changed. It covers what we can't see
+/// change, such as a file that only a build script reads.
+const FRESH: Duration = Duration::from_secs(3);
+
+/// `[workspace.metadata.semadex]` in Cargo.toml, or `[package.metadata.semadex]` without a workspace.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Settings {
+    pub all_features: bool,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub target: Option<String>,
+}
+
+impl Settings {
+    fn read(v: &Value) -> Settings {
+        Settings {
+            all_features: v["features"] == json!("all"),
+            features: v["features"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+            no_default_features: v["no-default-features"] == json!(true),
+            target: v["target"].as_str().map(str::to_owned),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Settings::default()
+    }
+
+    /// The flags that cargo and ridx share.
+    pub fn flags(&self) -> Vec<String> {
+        let mut f = Vec::new();
+        if self.all_features {
+            f.push("--all-features".into());
+        }
+        if !self.features.is_empty() {
+            f.extend(["--features".into(), self.features.join(",")]);
+        }
+        if self.no_default_features {
+            f.push("--no-default-features".into());
+        }
+        if let Some(t) = &self.target {
+            f.extend(["--target".into(), t.clone()]);
+        }
+        f
+    }
+}
+
+/// A change the compiler suggests.
+#[derive(Debug, Clone)]
+pub struct Fix {
+    pub title: String,
+    /// The compiler is sure that this is what was meant.
+    pub sure: bool,
+    /// File, LSP range, new text.
+    pub edits: Vec<(PathBuf, Value, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub lsp: Value,
+    /// The compiler's own words, without what is added to them.
+    head: String,
+    /// How many targets have it.
+    pub times: usize,
+    pub fixes: Vec<Fix>,
+}
+
+/// Why a file has no problems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    Checked,
+    /// A crate it needs has errors.
+    Blocked,
+    /// Its target needs a nightly compiler.
+    Nightly,
+    /// No target includes it.
+    Unlinked,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub problems: BTreeMap<PathBuf, Vec<Problem>>,
+    /// How many targets that compiled include a file.
+    compiled: HashMap<PathBuf, usize>,
+    /// Root files of targets with errors.
+    broken: HashSet<PathBuf>,
+    blocked: HashSet<PathBuf>,
+    nightly: HashSet<PathBuf>,
+}
+
+impl Report {
+    pub fn coverage(&self, file: &Path) -> Coverage {
+        if self.compiled.contains_key(file) || self.problems.contains_key(file) {
+            return Coverage::Checked;
+        }
+        // The compiler lists a target's files only when it succeeds. Of the targets that did not,
+        // the one whose folder is nearest decides.
+        let depth = |set: &HashSet<PathBuf>| {
+            set.iter()
+                .filter(|r| *r == file || r.parent().is_some_and(|d| file.starts_with(d)))
+                .map(|r| if r == file { usize::MAX } else { r.components().count() })
+                .max()
+        };
+        let sets = [(&self.broken, Coverage::Checked), (&self.blocked, Coverage::Blocked), (&self.nightly, Coverage::Nightly)];
+        sets.iter().filter_map(|(s, c)| Some((depth(s)?, *c))).max_by_key(|(d, _)| *d).map_or(Coverage::Unlinked, |(_, c)| c)
+    }
+
+    pub fn times_compiled(&self, file: &Path) -> usize {
+        self.compiled.get(file).copied().unwrap_or(usize::MAX)
+    }
+
+    /// Whether a target's root file is one that could not be checked.
+    pub fn is_blocked_root(&self, file: &Path) -> bool {
+        self.blocked.contains(file)
+    }
+}
+
+pub fn command(program: &str) -> Command {
+    let mut c = Command::new(program);
+    // Set by a cargo or rustup that started us, and wrong for the project.
+    for v in ["CARGO", "RUSTUP_TOOLCHAIN", "RUSTC", "CARGO_MANIFEST_DIR"] {
+        c.env_remove(v);
+    }
+    c.stdin(Stdio::null()).env("CARGO_TERM_COLOR", "never");
+    c
+}
+
+/// Memory that programs can still get, in MB.
+pub fn available_memory() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()))
+        .map_or(u64::MAX, |kb| kb / 1024)
+}
+
+/// The folder of the Cargo workspace a file belongs to.
+pub fn workspace_of(file: &Path) -> Option<PathBuf> {
+    let manifest = file.ancestors().skip(1).map(|d| d.join("Cargo.toml")).find(|m| m.is_file())?;
+    let o = command("cargo")
+        .args(["locate-project", "--workspace", "--message-format=plain", "--manifest-path"])
+        .arg(&manifest)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let found = String::from_utf8(o.stdout).ok()?;
+    let found = Path::new(found.trim());
+    // A manifest cargo can't read still is the project; the check says what is wrong with it.
+    Some(if found.is_absolute() { found } else { &manifest }.parent()?.to_owned())
+}
+
+pub struct Workspace {
+    pub root: PathBuf,
+    last: Mutex<Option<(u64, Instant, Arc<Report>)>>,
+}
+
+impl Workspace {
+    pub fn new(root: PathBuf) -> Workspace {
+        Workspace { root, last: Default::default() }
+    }
+
+    /// Problems as of `generation`, a number that goes up when files change.
+    pub fn check(&self, generation: u64) -> Result<Arc<Report>, Value> {
+        // Held throughout: whoever comes second gets the answer of the first.
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((g, at, r)) = &*last
+            && *g == generation
+            && at.elapsed() < FRESH
+        {
+            return Ok(r.clone());
+        }
+        let r = Arc::new(self.run()?);
+        *last = Some((generation, Instant::now(), r.clone()));
+        Ok(r)
+    }
+
+    /// The last report if nothing changed since, without running anything.
+    pub fn known(&self, generation: u64) -> Option<Arc<Report>> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, ..)| *g == generation).map(|(.., r)| r.clone())
+    }
+
+    fn metadata(&self) -> Result<Value, Value> {
+        let o = command("cargo")
+            .args(["metadata", "--no-deps", "--format-version=1"])
+            .current_dir(&self.root)
+            .output()
+            .map_err(|e| failure(format!("could not run cargo: {e}")))?;
+        if !o.status.success() {
+            return Err(failure(complaint(&String::from_utf8_lossy(&o.stderr))));
+        }
+        serde_json::from_slice(&o.stdout).map_err(failure)
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.metadata().map(|m| settings_in(&m, &self.root)).unwrap_or_default()
+    }
+
+    fn run(&self) -> Result<Report, Value> {
+        let meta = self.metadata()?;
+        let mut c = command("cargo");
+        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"])
+            .args(settings_in(&meta, &self.root).flags())
+            .current_dir(&self.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if available_memory() < 2500 {
+            c.arg("--jobs=1");
+        }
+        let mut child = c.spawn().map_err(|e| failure(format!("could not run cargo: {e}")))?;
+        let mut err = child.stderr.take().expect("piped");
+        let stderr = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = err.read_to_end(&mut b);
+            String::from_utf8_lossy(&b).into_owned()
+        });
+        let mut r = Collector { root: &self.root, report: Report::default(), done: HashSet::new() };
+        for l in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
+            if let Ok(m) = serde_json::from_slice::<Value>(&l) {
+                r.take(&m);
+            }
+        }
+        let status = child.wait().map_err(failure)?;
+        let stderr = stderr.join().unwrap_or_default();
+        r.finish(&meta, status.success(), &stderr)
+    }
+}
+
+fn settings_in(meta: &Value, root: &Path) -> Settings {
+    let own = &meta["metadata"]["semadex"];
+    if own.is_object() {
+        return Settings::read(own);
+    }
+    let manifest = root.join("Cargo.toml");
+    let package = meta["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(|m| Path::new(m) == manifest));
+    package.map(|p| Settings::read(&p["metadata"]["semadex"])).unwrap_or_default()
+}
+
+/// What cargo printed about its own failure, without the progress before it.
+fn complaint(stderr: &str) -> String {
+    let at = if stderr.starts_with("error") { Some(0) } else { stderr.find("\nerror").map(|i| i + 1) };
+    let t = stderr[at.unwrap_or(0)..].trim();
+    let mut end = t.len().min(2000);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    if t.is_empty() { "cargo failed without saying why".into() } else { t[..end].to_owned() }
+}
+
+struct Collector<'a> {
+    root: &'a Path,
+    report: Report,
+    /// Root files of targets that compiled.
+    done: HashSet<PathBuf>,
+}
+
+impl Collector<'_> {
+    fn take(&mut self, m: &Value) {
+        let src = PathBuf::from(m["target"]["src_path"].as_str().unwrap_or(""));
+        match m["reason"].as_str() {
+            Some("compiler-artifact") if src.starts_with(self.root) => {
+                self.done.insert(src);
+                for f in m["filenames"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    self.read_dep_info(Path::new(f));
+                }
+            }
+            Some("compiler-message") => {
+                let d = &m["message"];
+                let bench = m["target"]["kind"].as_array().is_some_and(|k| k.contains(&json!("bench")));
+                if bench && d["code"]["code"] == json!("E0554") {
+                    self.report.nightly.insert(src);
+                    return;
+                }
+                self.message(d, &src);
+            }
+            _ => {}
+        }
+    }
+
+    /// `foo-1234.d` next to `libfoo-1234.rmeta` lists the source files.
+    fn read_dep_info(&mut self, artifact: &Path) {
+        let Some(stem) = artifact.file_stem().and_then(|s| s.to_str()) else { return };
+        let names = [stem.strip_prefix("lib").unwrap_or(stem), stem];
+        let Some(t) = names.iter().find_map(|n| std::fs::read_to_string(artifact.with_file_name(format!("{n}.d"))).ok()) else { return };
+        // Every file has a line of its own too: `path:`.
+        for l in t.lines().filter_map(|l| l.strip_suffix(':')) {
+            *self.report.compiled.entry(normal(&self.root.join(l.replace("\\ ", " ")))).or_default() += 1;
+        }
+    }
+
+    fn message(&mut self, d: &Value, src: &Path) {
+        let level = d["level"].as_str().unwrap_or("");
+        let severity = match level {
+            "warning" => 2,
+            l if l.starts_with("error") => 1,
+            _ => return,
+        };
+        let head = d["message"].as_str().unwrap_or("");
+        let spans: Vec<&Value> = d["spans"].as_array().into_iter().flatten().collect();
+        if spans.is_empty() && (head.starts_with("aborting due to") || head.contains(" emitted") || head.contains("warnings generated")) {
+            return;
+        }
+        if severity == 1 {
+            self.report.broken.insert(src.to_owned());
+        }
+        let primary = spans.iter().find(|s| s["is_primary"] == json!(true));
+        let (path, range) = match primary.and_then(|s| self.place(s)) {
+            Some(p) => p,
+            // About the crate as a whole.
+            None => (src.to_owned(), json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})),
+        };
+        let mut message = head.to_owned();
+        if let Some(l) = primary.and_then(|s| s["label"].as_str())
+            && !l.is_empty()
+            && !head.contains(l)
+        {
+            message.push_str(&format!(": {l}"));
+        }
+        let mut related = Vec::new();
+        let mut fixes = Vec::new();
+        for s in spans.iter().filter(|s| s["is_primary"] != json!(true)) {
+            if let (Some(l), Some(p)) = (s["label"].as_str().filter(|l| !l.is_empty()), self.place(s)) {
+                related.push(related_at(&p, l));
+            }
+        }
+        for c in d["children"].as_array().into_iter().flatten() {
+            let t = c["message"].as_str().unwrap_or("");
+            if t.contains("on by default") || t.contains("on the command line") || t.starts_with("this error originates in") {
+                continue;
+            }
+            let inner: Vec<&Value> = c["spans"].as_array().into_iter().flatten().collect();
+            let found = self.fixes(t, &inner);
+            if !found.is_empty() || inner.iter().any(|s| s["suggested_replacement"].is_string()) {
+                let all: Vec<&str> = inner.iter().filter_map(|s| s["suggested_replacement"].as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+                let shown = if all.is_empty() || all.len() > 3 { String::new() } else { format!(": `{}`", all.join("`, `")) };
+                message.push_str(&format!("\nhelp: {t}{shown}"));
+                fixes.extend(found);
+            } else if let Some(p) = inner.iter().find(|s| s["is_primary"] == json!(true)).and_then(|s| self.place(s)) {
+                related.push(related_at(&p, t));
+            } else {
+                message.push_str(&format!("\n{}: {t}", c["level"].as_str().unwrap_or("note")));
+            }
+        }
+        let code = d["code"]["code"].as_str();
+        let mut lsp = json!({
+            "range": range, "severity": severity, "source": if code.is_some_and(|c| c.starts_with("clippy::")) { "clippy" } else { "rustc" },
+            "message": message,
+        });
+        if let Some(c) = code {
+            lsp["code"] = json!(c);
+        }
+        if !related.is_empty() {
+            lsp["relatedInformation"] = json!(related);
+        }
+        // A library and its unit tests are compiled one after the other, with mostly the same problems.
+        let of_file = self.report.problems.entry(path).or_default();
+        match of_file.iter_mut().find(|p| p.lsp["range"] == lsp["range"] && p.lsp["code"] == lsp["code"] && p.head == head) {
+            Some(p) => p.times += 1,
+            None => of_file.push(Problem { lsp, head: head.to_owned(), times: 1, fixes }),
+        }
+    }
+
+    /// File and LSP range of a span. For code a macro of another crate made, the call of the macro.
+    fn place(&self, s: &Value) -> Option<(PathBuf, Value)> {
+        let mut s = s;
+        loop {
+            let p = normal(&self.root.join(s["file_name"].as_str()?));
+            if p.starts_with(self.root) || s["expansion"]["span"].is_null() {
+                return p.is_file().then(|| (p, range(s)));
+            }
+            s = &s["expansion"]["span"];
+        }
+    }
+
+    fn fixes(&self, title: &str, spans: &[&Value]) -> Vec<Fix> {
+        let usable = |s: &&&Value| {
+            s["suggested_replacement"].is_string() && s["suggestion_applicability"] != json!("HasPlaceholders")
+        };
+        let spans: Vec<&&Value> = spans.iter().filter(usable).collect();
+        let mut starts = HashSet::new();
+        // The compiler lists alternatives and parts of one change in the same way. Alternatives
+        // are for the same place.
+        let alternatives = !spans.iter().all(|s| starts.insert((s["file_name"].to_string(), s["byte_start"].as_u64())));
+        let make = |group: &[&&Value]| {
+            let mut edits = Vec::new();
+            for s in group {
+                let p = normal(&self.root.join(s["file_name"].as_str()?));
+                if !p.starts_with(self.root) || !p.is_file() {
+                    return None;
+                }
+                edits.push((p, range(s), s["suggested_replacement"].as_str()?.to_owned()));
+            }
+            let new = edits.iter().map(|e| e.2.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
+            let title = if new.is_empty() || new.len() > 2 { title.to_owned() } else { format!("{title}: `{}`", new.join("`, `")) };
+            let sure = group.iter().all(|s| s["suggestion_applicability"] == json!("MachineApplicable"));
+            (!edits.is_empty()).then_some(Fix { title, sure, edits })
+        };
+        if alternatives { spans.iter().filter_map(|s| make(&[*s])).collect() } else { make(&spans).into_iter().collect() }
+    }
+
+    fn finish(mut self, meta: &Value, success: bool, stderr: &str) -> Result<Report, Value> {
+        let r = &mut self.report;
+        // A benchmark that this compiler can't build has only errors that follow from that.
+        for b in &r.nightly {
+            r.broken.remove(b);
+            r.problems.remove(b);
+        }
+        if !success && r.broken.is_empty() && r.nightly.is_empty() {
+            return Err(failure(complaint(stderr)));
+        }
+        if !success {
+            let targets = meta["packages"].as_array().into_iter().flatten().flat_map(|p| p["targets"].as_array().into_iter().flatten());
+            for t in targets {
+                let src = PathBuf::from(t["src_path"].as_str().unwrap_or(""));
+                // Cargo leaves targets with `required-features` out without a word.
+                let left_out = t["required-features"].as_array().is_some_and(|f| !f.is_empty());
+                if !left_out && !self.done.contains(&src) && !r.broken.contains(&src) && !r.nightly.contains(&src) {
+                    r.blocked.insert(src);
+                }
+            }
+        }
+        let compiled = &r.compiled;
+        for (file, problems) in &mut r.problems {
+            for p in problems.iter_mut().filter(|p| ["unused_imports", "dead_code"].contains(&p.lsp["code"].as_str().unwrap_or(""))) {
+                if compiled.get(file).is_some_and(|n| p.times < *n) {
+                    // The compiler sees one target at a time; its suggestion would break the others.
+                    p.fixes.clear();
+                    let m = p.lsp["message"].as_str().unwrap_or("").split("\nhelp: ").next().unwrap_or("").to_owned();
+                    p.lsp["message"] = json!(format!("{m}\nnote: another target of this crate, such as its tests, does use it"));
+                }
+            }
+        }
+        Ok(self.report)
+    }
+}
+
+fn related_at((path, range): &(PathBuf, Value), message: &str) -> Value {
+    json!({"location": {"uri": text::uri(path), "range": range}, "message": message})
+}
+
+/// The compiler counts lines and characters from 1.
+fn range(s: &Value) -> Value {
+    let lines: Vec<&str> = s["text"].as_array().into_iter().flatten().filter_map(|l| l["text"].as_str()).collect();
+    let units = |line: Option<&&str>, col: &Value| {
+        let n = (col.as_u64().unwrap_or(1) as usize).saturating_sub(1);
+        line.map_or(n, |l| l.chars().take(n).map(char::len_utf16).sum())
+    };
+    json!({
+        "start": {"line": s["line_start"].as_u64().unwrap_or(1).max(1) - 1, "character": units(lines.first(), &s["column_start"])},
+        "end": {"line": s["line_end"].as_u64().unwrap_or(1).max(1) - 1, "character": units(lines.last(), &s["column_end"])},
+    })
+}
+
+/// Without `.` and `..`, which paths in `#[path]` and `include!` bring in.
+fn normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => drop(out.pop()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_become_utf16() {
+        let s = json!({"line_start": 3, "line_end": 4, "column_start": 3, "column_end": 2,
+            "text": [{"text": "𝒳x + y"}, {"text": "𝒳)"}]});
+        assert_eq!(range(&s), json!({"start": {"line": 2, "character": 3}, "end": {"line": 3, "character": 2}}));
+    }
+
+    #[test]
+    fn cargo_is_quoted_from_its_error_on() {
+        assert_eq!(complaint("   Compiling a\nerror: no such feature\n\nCaused by: x\n"), "error: no such feature\n\nCaused by: x");
+        assert_eq!(complaint("error: bad"), "error: bad");
+    }
+
+    #[test]
+    fn the_nearest_unfinished_target_decides() {
+        let mut r = Report::default();
+        r.compiled.insert("/w/a/src/ok.rs".into(), 1);
+        r.broken.insert("/w/a/src/lib.rs".into());
+        r.blocked.insert("/w/a/src/bin/tool/main.rs".into());
+        for (f, c) in [
+            ("/w/a/src/ok.rs", Coverage::Checked),
+            ("/w/a/src/x/y.rs", Coverage::Checked),
+            ("/w/a/src/bin/tool/args.rs", Coverage::Blocked),
+            ("/w/b/src/lib.rs", Coverage::Unlinked),
+        ] {
+            assert_eq!(r.coverage(Path::new(f)), c, "{f}");
+        }
+    }
+
+    #[test]
+    fn settings_come_from_the_manifest() {
+        let s = Settings::read(&json!({"features": ["a", "b"], "no-default-features": true, "target": "wasm32-unknown-unknown"}));
+        assert_eq!(s.flags(), ["--features", "a,b", "--no-default-features", "--target", "wasm32-unknown-unknown"]);
+        assert_eq!(Settings::read(&json!({"features": "all"})).flags(), ["--all-features"]);
+        assert!(Settings::read(&Value::Null).is_default());
+    }
+}

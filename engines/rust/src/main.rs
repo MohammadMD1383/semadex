@@ -1,0 +1,606 @@
+//! The Rust engine. It stands between the semadex core and three programs:
+//!
+//! - `ridx lsp` answers questions about code. The compiler wrote its index to disk, so it needs
+//!   little memory and agrees with the compiler.
+//! - `cargo check` finds errors (`cargo.rs`).
+//! - `rust-analyzer` does refactorings and expands macros, and runs only while they are asked for
+//!   (`analyzer.rs`).
+
+mod analyzer;
+mod cargo;
+mod child;
+mod text;
+
+use analyzer::Analyzer;
+use cargo::{Coverage, Problem, Report, Workspace};
+use child::{Answer, Server, failure, read, write};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The Rust release that ridx is built with and runs inside. Projects keep their own.
+pub const TOOLCHAIN: &str = "1.100.0";
+/// The token of the only progress the core hears about.
+const LOADING: &str = "rust-engine/load";
+/// The core gives up after 60 seconds.
+const LIMIT: Duration = Duration::from_secs(50);
+
+/// Requests whose answer is a list that has to be complete. They wait until the index has caught
+/// up with the files; the others are answered at once from the index and the text.
+const EXHAUSTIVE: [&str; 12] = [
+    "textDocument/references",
+    "textDocument/implementation",
+    "textDocument/rename",
+    "textDocument/prepareCallHierarchy",
+    "callHierarchy/incomingCalls",
+    "callHierarchy/outgoingCalls",
+    "textDocument/prepareTypeHierarchy",
+    "typeHierarchy/supertypes",
+    "typeHierarchy/subtypes",
+    "workspace/symbol",
+    "ridx/safeDelete",
+    "ridx/structuralReplace",
+];
+
+struct Engine {
+    core: Arc<Mutex<std::io::Stdout>>,
+    bin: PathBuf,
+    ridx: OnceLock<Server>,
+    root: OnceLock<PathBuf>,
+    /// Until the first index is there, ridx's progress is ours.
+    loading: Arc<AtomicBool>,
+    /// Text of the documents the core has open.
+    docs: Mutex<HashMap<PathBuf, String>>,
+    /// Goes up when files change.
+    generation: AtomicU64,
+    workspaces: Mutex<BTreeMap<PathBuf, Arc<Workspace>>>,
+    /// The workspace of a folder.
+    owners: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    analyzer: Mutex<Analyzer>,
+}
+
+fn main() {
+    // `rust-engine --version` and the like would otherwise wait for input.
+    if std::env::args().len() > 1 {
+        println!("rust-engine {} for semadex; it speaks LSP on stdin and stdout", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let bin = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned())).unwrap_or_default();
+    let e = Arc::new(Engine {
+        core: Arc::new(Mutex::new(std::io::stdout())),
+        analyzer: Mutex::new(Analyzer::new(bin.join("rust-analyzer"))),
+        bin,
+        ridx: OnceLock::new(),
+        root: OnceLock::new(),
+        loading: Arc::new(AtomicBool::new(false)),
+        docs: Default::default(),
+        generation: AtomicU64::new(0),
+        workspaces: Default::default(),
+        owners: Default::default(),
+    });
+    let idle = e.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            // Taken: it is at work, so not idle.
+            if let Ok(mut a) = idle.analyzer.try_lock() {
+                a.stop_idle();
+            }
+        }
+    });
+    let mut input = std::io::stdin().lock();
+    while let Some(m) = read(&mut input) {
+        let method = m["method"].as_str().unwrap_or("").to_owned();
+        match m.get("id").filter(|i| !i.is_null()).cloned() {
+            None if method == "exit" => break,
+            None => e.notified(&method, &m["params"]),
+            Some(id) => {
+                let e = e.clone();
+                let p = m["params"].clone();
+                std::thread::spawn(move || {
+                    let a = e.asked(&method, p);
+                    let mut r = json!({"jsonrpc": "2.0", "id": id});
+                    match a {
+                        Ok(v) => r["result"] = v,
+                        Err(v) => r["error"] = v,
+                    }
+                    e.say(&r);
+                });
+            }
+        }
+    }
+    e.stop();
+}
+
+impl Engine {
+    fn say(&self, m: &Value) {
+        let _ = write(&mut *self.core.lock().unwrap_or_else(|e| e.into_inner()), m);
+    }
+
+    fn progress(&self, value: Value) {
+        self.say(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": LOADING, "value": value}}));
+    }
+
+    fn warn(&self, message: &str) {
+        self.say(&json!({"jsonrpc": "2.0", "method": "window/showMessage", "params": {"type": 2, "message": message}}));
+    }
+
+    fn ridx(&self) -> Result<&Server, Value> {
+        self.ridx.get().ok_or_else(|| failure("the engine is not initialized"))
+    }
+
+    fn root(&self) -> &Path {
+        self.root.get().map_or(Path::new("/"), PathBuf::as_path)
+    }
+
+    fn stop(&self) {
+        if let Ok(mut a) = self.analyzer.lock() {
+            a.stop();
+        }
+        if let Some(r) = self.ridx.get() {
+            r.stop();
+        }
+    }
+
+    fn initialize(&self, mut params: Value) -> Answer {
+        let root = params["rootUri"].as_str().and_then(text::path_of).ok_or_else(|| failure("rootUri is missing"))?;
+        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
+        c.arg("lsp").current_dir(&root).env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
+        let (core, loading) = (self.core.clone(), self.loading.clone());
+        let hear = move |method: &str, p: &Value| {
+            let params = match method {
+                // Under our own token: one that ends after the loading is over would keep the core waiting.
+                "$/progress" if loading.load(Ordering::SeqCst) && p["value"]["message"].is_string() => {
+                    json!({"token": LOADING, "value": {"kind": "report", "message": p["value"]["message"]}})
+                }
+                "window/showMessage" if p["type"].as_u64().is_some_and(|t| t <= 2) => p.clone(),
+                _ => return,
+            };
+            let m = json!({"jsonrpc": "2.0", "method": method, "params": params});
+            let _ = write(&mut *core.lock().unwrap_or_else(|e| e.into_inner()), &m);
+        };
+        let server = Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))?;
+        params["initializationOptions"] = json!({"checkOnSave": false, "lowMemory": cargo::available_memory() < 2500});
+        let mut answer = server.request("initialize", params, LIMIT)?;
+        let caps = &mut answer["capabilities"];
+        caps["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
+        caps["codeActionProvider"] = json!({"codeActionKinds": ["quickfix", "refactor", "source.organizeImports"], "resolveProvider": true});
+        caps["experimental"] = json!({"expandMacro": true});
+        let _ = self.root.set(root);
+        let _ = self.ridx.set(server);
+        Ok(answer)
+    }
+
+    /// Builds the first index, or brings the one on disk up to date, while the core waits.
+    fn load(self: &Arc<Self>) {
+        self.progress(json!({"kind": "begin", "title": "Indexing"}));
+        self.loading.store(true, Ordering::SeqCst);
+        let e = self.clone();
+        std::thread::spawn(move || {
+            let Ok(ridx) = e.ridx() else { return };
+            let main = e.root().join("Cargo.toml").is_file();
+            if main {
+                // ridx keeps to the features its index was made with, so other ones are chosen here.
+                let settings = Workspace::new(e.root().to_owned()).settings();
+                if !settings.is_default() {
+                    let _ = e.index(e.root(), &settings.flags());
+                }
+            }
+            ridx.notify("initialized", json!({}));
+            if main && let Err(m) = e.wait_indexed(ridx, e.root(), Duration::from_secs(24 * 3600)) {
+                e.warn(&m);
+            }
+            e.loading.store(false, Ordering::SeqCst);
+            e.progress(json!({"kind": "end"}));
+        });
+    }
+
+    fn index(&self, root: &Path, flags: &[String]) -> std::io::Result<std::process::ExitStatus> {
+        let mut c: Command = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        // stdout belongs to the core.
+        c.arg("index").arg(root).args(flags).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
+    }
+
+    /// Waits until a workspace has an index.
+    fn wait_indexed(&self, ridx: &Server, root: &Path, limit: Duration) -> Result<(), String> {
+        let end = Instant::now() + limit;
+        let mut pause = 50;
+        loop {
+            let s = ridx.request("ridx/status", json!({}), LIMIT).map_err(|e| e["message"].as_str().unwrap_or("").to_owned())?;
+            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == root)) {
+                let busy = r["building"] == json!(true) || r["pendingChanges"] == json!(true);
+                if r["indexed"] == json!(true) && !busy {
+                    return Ok(());
+                }
+                if let Some(e) = r["error"].as_str()
+                    && r["building"] != json!(true)
+                {
+                    let old = if r["indexed"] == json!(true) { "; answers come from an older index" } else { "" };
+                    return Err(format!("{} could not be indexed{old}: {e}", root.display()));
+                }
+            }
+            if Instant::now() > end {
+                return Err(format!("{} is still being indexed; ask again in a moment", root.display()));
+            }
+            std::thread::sleep(Duration::from_millis(pause));
+            pause = (pause * 2).min(500);
+        }
+    }
+
+    fn notified(self: &Arc<Self>, method: &str, p: &Value) {
+        let Ok(ridx) = self.ridx() else { return };
+        let path = p["textDocument"]["uri"].as_str().and_then(text::path_of);
+        match method {
+            "initialized" => return self.load(),
+            "textDocument/didOpen" => {
+                if let (Some(f), Some(t)) = (path, p["textDocument"]["text"].as_str()) {
+                    self.docs.lock().unwrap().insert(f, t.to_owned());
+                }
+            }
+            "textDocument/didChange" => {
+                if let (Some(f), Some(t)) = (path, p["contentChanges"][0]["text"].as_str()) {
+                    self.docs.lock().unwrap().insert(f, t.to_owned());
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(f) = path {
+                    self.docs.lock().unwrap().remove(&f);
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.owners.lock().unwrap().clear();
+                if let Ok(a) = self.analyzer.lock() {
+                    a.files_changed(p);
+                }
+            }
+            _ => {}
+        }
+        ridx.notify(method, p.clone());
+    }
+
+    /// The Cargo workspace of a file in the project. One that is not the main one is loaded when
+    /// it is first asked about.
+    fn workspace(&self, file: &Path) -> Option<Arc<Workspace>> {
+        if !file.starts_with(self.root()) {
+            return None;
+        }
+        let dir = file.parent()?.to_owned();
+        let known = self.owners.lock().unwrap().get(&dir).cloned();
+        let owner = known.unwrap_or_else(|| {
+            let o = cargo::workspace_of(file);
+            self.owners.lock().unwrap().insert(dir, o.clone());
+            o
+        })?;
+        let mut all = self.workspaces.lock().unwrap();
+        Some(all.entry(owner.clone()).or_insert_with(|| Arc::new(Workspace::new(owner))).clone())
+    }
+
+    /// Waits for the index a question needs.
+    fn prepare(&self, ridx: &Server, method: &str, p: &Value) -> Result<(), Value> {
+        let uri = p["textDocument"]["uri"].as_str().or(p["item"]["uri"].as_str());
+        let file = uri.and_then(text::path_of);
+        let ws = file.as_deref().and_then(|f| self.workspace(f)).map(|w| w.root.clone());
+        let main = self.root();
+        if let Some(w) = ws.as_deref().filter(|w| *w != main) {
+            let known = ridx.request("ridx/status", json!({}), LIMIT)?;
+            if !known["roots"].as_array().into_iter().flatten().any(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == w)) {
+                let folder = json!({"uri": text::uri(w), "name": w.file_name().map_or("root".into(), |n| n.to_string_lossy())});
+                ridx.notify("workspace/didChangeWorkspaceFolders", json!({"event": {"added": [folder], "removed": []}}));
+                return self.wait_indexed(ridx, w, LIMIT).map_err(failure);
+            }
+        }
+        if EXHAUSTIVE.contains(&method) {
+            let w = ws.as_deref().unwrap_or(main);
+            if w.join("Cargo.toml").is_file()
+                && let Err(m) = self.wait_indexed(ridx, w, LIMIT)
+            {
+                // With an older index there is still an answer, and `check` says what is wrong.
+                if !m.contains("older index") {
+                    return Err(failure(m));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn asked(&self, method: &str, p: Value) -> Answer {
+        match method {
+            "initialize" => return self.initialize(p),
+            "shutdown" => return Ok(Value::Null),
+            "textDocument/diagnostic" => return self.diagnostics(&p),
+            "workspace/diagnostic" => return self.all_diagnostics(),
+            "textDocument/codeAction" => return self.actions(&p),
+            "codeAction/resolve" => return self.resolve(p),
+            "semadex/expandMacro" => return self.expand(&p),
+            _ => {}
+        }
+        let ridx = self.ridx()?;
+        self.prepare(ridx, method, &p)?;
+        let mut a = ridx.request(method, p, LIMIT)?;
+        if method.starts_with("typeHierarchy/") {
+            self.mend_hierarchy(&mut a);
+        }
+        if method == "workspace/symbol" {
+            // The whole path, so that `a::Type` and `b::Type` can be told apart.
+            let Value::Array(all) = &mut a else { return Ok(a) };
+            // A `use` that passes an item on is no declaration when the item itself is there.
+            let import = |s: &Value| s["containerPath"].as_str().is_some_and(|c| c.contains("{use#"));
+            let declared: Vec<Value> = all.iter().filter(|s| !import(s)).map(|s| s["name"].clone()).collect();
+            all.retain(|s| !import(s) || !declared.contains(&s["name"]));
+            for s in all {
+                if s["containerPath"].as_str().is_some_and(|c| !c.is_empty()) {
+                    s["containerName"] = json!(s["containerPath"].as_str().unwrap_or("").split("::{use#").next());
+                }
+            }
+        }
+        Ok(a)
+    }
+
+    /// ridx gives the standard library's traits a path inside the project, and lists a trait a
+    /// second time under its full name when a derive of a library mentions it.
+    fn mend_hierarchy(&self, a: &mut Value) {
+        let Value::Array(all) = a else { return };
+        let names: Vec<String> = all.iter().filter_map(|i| i["name"].as_str()).map(str::to_owned).collect();
+        all.retain(|i| i["name"].as_str().and_then(|n| n.rsplit_once("::")).is_none_or(|(_, last)| !names.iter().any(|n| n == last)));
+        let inside = text::uri(&self.root().join("library"));
+        for i in all {
+            if let Some(rest) = i["uri"].as_str().and_then(|u| u.strip_prefix(&inside)).map(str::to_owned)
+                && !i["uri"].as_str().and_then(text::path_of).is_some_and(|p| p.exists())
+                && let Some(library) = analyzer::library()
+            {
+                i["uri"] = json!(format!("{}{rest}", text::uri(library)));
+            }
+        }
+    }
+
+    fn report(&self, w: &Workspace) -> Result<Arc<Report>, Value> {
+        w.check(self.generation.load(Ordering::SeqCst))
+    }
+
+    fn file_of(p: &Value) -> Result<PathBuf, Value> {
+        p["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("this is not a file"))
+    }
+
+    fn diagnostics(&self, p: &Value) -> Answer {
+        let file = Self::file_of(p)?;
+        // Libraries compiled when they were published.
+        let items = match self.workspace(&file) {
+            None if file.starts_with(self.root()) => vec![uncovered("no Cargo.toml in this folder or above it, so this file was not checked", 2)],
+            None => Vec::new(),
+            Some(w) => {
+                let r = self.report(&w)?;
+                items(&r, &file, 2)
+            }
+        };
+        Ok(json!({"kind": "full", "items": items}))
+    }
+
+    fn all_diagnostics(&self) -> Answer {
+        let mut out = Vec::new();
+        let main = self.root().to_owned();
+        if main.join("Cargo.toml").is_file()
+            && let Some(w) = self.workspace(&main.join("Cargo.toml"))
+        {
+            let r = self.report(&w)?;
+            let files = ignore::WalkBuilder::new(&main).require_git(false).build().flatten().map(ignore::DirEntry::into_path);
+            for f in files.filter(|f| f.extension().is_some_and(|e| e == "rs")) {
+                // Files of other workspaces are left out, so the core asks for them one by one.
+                if self.workspace(&f).is_some_and(|o| o.root == w.root) {
+                    let floor = if r.is_blocked_root(&f) { 2 } else { 3 };
+                    out.push(json!({"uri": text::uri(&f), "version": null, "kind": "full", "items": items(&r, &f, floor)}));
+                }
+            }
+        }
+        Ok(json!({"items": out}))
+    }
+
+    /// Text of a file as the core sees it.
+    fn content(&self, f: &Path) -> Result<String, Value> {
+        if let Some(t) = self.docs.lock().unwrap().get(f) {
+            return Ok(t.clone());
+        }
+        std::fs::read_to_string(f).map_err(|e| failure(format!("{}: {e}", f.display())))
+    }
+
+    fn actions(&self, p: &Value) -> Answer {
+        let ridx = self.ridx()?;
+        let only: Vec<&str> = p["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let file = Self::file_of(p)?;
+        let Some(w) = self.workspace(&file) else { return Ok(json!([])) };
+        if only.iter().any(|o| o.starts_with("source")) {
+            return Ok(json!(unused_imports(&*self.report(&w)?, &file)));
+        }
+        // Only what is already known: the core asks for the problems first when it wants fixes.
+        let mut out = match w.known(self.generation.load(Ordering::SeqCst)) {
+            Some(r) => compiler_fixes(r.problems.get(&file).map_or(&[], Vec::as_slice), &p["range"]),
+            None => Vec::new(),
+        };
+        let fixing = !out.is_empty();
+        if fixing && !only.is_empty() {
+            return Ok(json!(out));
+        }
+        if only.is_empty() {
+            out.extend(self.safe_delete(ridx, p));
+        }
+        // An error with a known fix is mended first; that needs no second analysis of the project.
+        if !fixing {
+            let content = self.content(&file)?;
+            let mut a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner());
+            match a.actions(&w.root, || w.settings(), &file, &content, p) {
+                Ok(mut more) => {
+                    drop(a);
+                    let is = |a: &Value, id: &str| a["data"]["id"].as_str() == Some(id);
+                    if more.iter().any(|a| is(a, "inline_macro") || is(a, "inline_call")) {
+                        // Library code reaches private and unstable parts of its library.
+                        let ours = self.is_ours(ridx, p);
+                        // Anywhere inside a macro call the call itself is offered.
+                        let on_macro = content[text::name_end(&content, text::offset(&content, &p["range"]["start"]))..].starts_with('!');
+                        more.retain(|a| !(is(a, "inline_call") && !ours || is(a, "inline_macro") && !(ours && on_macro)));
+                    }
+                    out.extend(more);
+                }
+                Err(e) => {
+                    drop(a);
+                    // ridx has the most common refactorings too.
+                    let more = ridx.request("textDocument/codeAction", p.clone(), LIMIT)?;
+                    out.extend(more.as_array().into_iter().flatten().filter(|a| a["edit"].is_object() || a["data"].is_object()).cloned());
+                    if out.is_empty() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(json!(out))
+    }
+
+    /// Whether the name at a place is declared in this project.
+    fn is_ours(&self, ridx: &Server, p: &Value) -> bool {
+        let ask = json!({"textDocument": p["textDocument"], "position": p["range"]["start"]});
+        let Ok(d) = ridx.request("textDocument/definition", ask, LIMIT) else { return false };
+        let at = if d.is_array() { d[0].clone() } else { d };
+        let at = at["uri"].as_str().or(at["targetUri"].as_str()).and_then(text::path_of);
+        at.is_some_and(|f| f.starts_with(self.root()))
+    }
+
+    /// Deleting the item whose name is at the place, or why that can't be done.
+    fn safe_delete(&self, ridx: &Server, p: &Value) -> Option<Value> {
+        let file = Self::file_of(p).ok()?;
+        let content = self.content(&file).ok()?;
+        let at = text::offset(&content, &p["range"]["start"]);
+        let name = text::word_at(&content, at);
+        let line_start = content[..at].rfind('\n').map_or(0, |i| i + 1);
+        let declares = |t: &str| {
+            let word = t.split_whitespace().last().unwrap_or("");
+            ["fn", "struct", "enum", "union", "trait", "const", "static", "type", "mod", "mut", "macro_rules!"].contains(&word)
+        };
+        let start = content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + 1).max(line_start);
+        if name.is_empty() || !declares(content.get(line_start..start)?) {
+            return None;
+        }
+        let ask = json!({"textDocument": p["textDocument"], "position": text::position(&content, start)});
+        self.prepare(ridx, "ridx/safeDelete", &ask).ok()?;
+        let r = ridx.request("ridx/safeDelete", ask, LIMIT).ok()?;
+        let mut a = json!({"title": format!("Delete `{name}`, which nothing uses"), "kind": "refactor.delete"});
+        if r["edit"].is_object() {
+            a["edit"] = r["edit"].clone();
+        } else {
+            let uses: Vec<String> = r["remainingUses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| {
+                    let f = l["uri"].as_str().and_then(text::path_of)?;
+                    Some(format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), l["range"]["start"]["line"].as_u64()? + 1))
+                })
+                .collect();
+            a["disabled"] = json!({"reason": refusal(r["reason"].as_str()?, name, &uses)});
+        }
+        Some(a)
+    }
+
+    fn resolve(&self, action: Value) -> Answer {
+        if !action["data"]["analyzer"].is_object() {
+            return self.ridx()?.request("codeAction/resolve", action, LIMIT);
+        }
+        let file = action["data"]["file"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
+        let w = self.workspace(&file).ok_or_else(|| failure("this file is in no Cargo project"))?;
+        let content = self.content(&file)?;
+        self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)
+    }
+
+    fn expand(&self, p: &Value) -> Answer {
+        let ridx = self.ridx()?;
+        self.prepare(ridx, "ridx/expandMacro", p)?;
+        if let Ok(v) = ridx.request("ridx/expandMacro", p.clone(), LIMIT)
+            && v.is_object()
+        {
+            return Ok(v);
+        }
+        let file = Self::file_of(p)?;
+        let w = self.workspace(&file).ok_or_else(|| failure("this file is in no Cargo project"))?;
+        let content = self.content(&file)?;
+        let mut a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner());
+        a.ask(&w.root, || w.settings(), &file, &content, "rust-analyzer/expandMacro", p.clone())
+    }
+}
+
+/// Removes the imports that no target using the file needs. The order is rustfmt's business.
+fn unused_imports(r: &Report, file: &Path) -> Vec<Value> {
+    let everywhere = |p: &&Problem| p.lsp["code"] == json!("unused_imports") && p.times >= r.times_compiled(file);
+    let edits: Vec<Value> = r
+        .problems
+        .get(file)
+        .into_iter()
+        .flatten()
+        .filter(everywhere)
+        .filter_map(|p| p.fixes.first())
+        .flat_map(|f| f.edits.iter().filter(|e| e.0 == file).map(|(_, range, new)| json!({"range": range, "newText": new})))
+        .collect();
+    if edits.is_empty() {
+        return Vec::new();
+    }
+    vec![json!({"title": "Remove unused imports", "kind": "source.organizeImports", "edit": {"changes": {text::uri(file): edits}}})]
+}
+
+fn refusal(reason: &str, name: &str, uses: &[String]) -> String {
+    let shown = uses.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let more = if uses.len() > 5 { format!(" and {} more places", uses.len() - 5) } else { String::new() };
+    match reason {
+        "used" => format!("it is used in {shown}{more}"),
+        "traitItem" => "it belongs to a trait or its implementation".into(),
+        "moduleFile" => "the module's file would stay behind".into(),
+        "entryPoint" => "the program starts here".into(),
+        "externallyUsed" => "code outside Rust can use it".into(),
+        "containsImpl" => "it holds an `impl` that other code may need".into(),
+        "readOnly" => "it belongs to a library".into(),
+        "staleIndex" => format!("a file that is not compiled here, such as code for another platform, mentions `{name}` or could"),
+        "notIndexed" => format!("`{name}` stands in code that does not compile at the moment"),
+        r => r.to_owned(),
+    }
+}
+
+fn uncovered(message: &str, severity: u8) -> Value {
+    json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "severity": severity,
+        "source": "semadex", "code": "not-checked", "message": message})
+}
+
+/// Problems of a file, or the reason why it was not checked.
+fn items(r: &Report, file: &Path, floor: u8) -> Vec<Value> {
+    match r.coverage(file) {
+        Coverage::Checked => r.problems.get(file).into_iter().flatten().map(|p| p.lsp.clone()).collect(),
+        Coverage::Blocked => vec![uncovered("not checked: a crate that this one needs has errors; mend those first", floor)],
+        Coverage::Nightly => vec![uncovered("not checked: this benchmark needs a nightly compiler", 3)],
+        Coverage::Unlinked => vec![uncovered(
+            "not checked: cargo does not compile this file. No `mod` includes it, or its module or target is switched off by `cfg`, features or the platform",
+            floor,
+        )],
+    }
+}
+
+/// Changes the compiler suggests for problems that touch a range.
+fn compiler_fixes(problems: &[Problem], range: &Value) -> Vec<Value> {
+    let at = |v: &Value| (v["line"].as_u64().unwrap_or(0), v["character"].as_u64().unwrap_or(0));
+    let (from, to) = (at(&range["start"]), at(&range["end"]));
+    let mut out = Vec::new();
+    for p in problems {
+        let r = &p.lsp["range"];
+        if at(&r["start"]) > to || at(&r["end"]) < from {
+            continue;
+        }
+        for f in &p.fixes {
+            let mut files: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for (path, range, new) in &f.edits {
+                files.entry(text::uri(path)).or_default().push(json!({"range": range, "newText": new}));
+            }
+            let title = if f.sure { f.title.clone() } else { format!("{} (check the result)", f.title) };
+            out.push(json!({"title": title, "kind": "quickfix", "isPreferred": f.sure, "diagnostics": [p.lsp], "edit": {"changes": files}}));
+        }
+    }
+    out
+}
