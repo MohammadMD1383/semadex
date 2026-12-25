@@ -3,8 +3,8 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript, TypeScript and PHP work, with the gaps listed below. Go and
-> Rust are next.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP and Rust work, with the gaps listed below.
+> Go is next.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -151,6 +151,39 @@ Known gaps:
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
+
+## Rust
+
+Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.100.0
+with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
+
+- `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
+  when a file was not checked, because no target includes it or a crate it needs is broken.
+- `run build`, `test`, `lint` (Clippy), `format`, `doc`, `bench`, `run`, `fix`, `add`, `update`, `tree` and
+  `clean` are Cargo's. `semadex expand` shows the code a macro makes.
+- The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
+  more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
+  which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+- Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
+  callers and implementations include them.
+- To index other features or another target, put this into `Cargo.toml`:
+
+  ```toml
+  [workspace.metadata.semadex]    # or package.metadata.semadex
+  features = "all"                # or a list
+  no-default-features = false
+  target = "wasm32-unknown-unknown"
+  ```
+
+Known gaps:
+
+- One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
+  refuses when the name is mentioned there.
+- About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
+  not import what it used, and extracting code can run into the borrow checker.
+- No change of a signature and no moving of items to another module yet.
+- Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
+  1.100 knows the unstable features they use.
 
 ## Licence
 

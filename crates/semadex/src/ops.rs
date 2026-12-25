@@ -47,6 +47,7 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         "body" => c.body(),
         "complete" => c.complete(),
         "signature" => c.signature(),
+        "expand" => c.expand(),
         "callers" => c.hierarchy("callHierarchy", "incomingCalls", "from"),
         "callees" => c.hierarchy("callHierarchy", "outgoingCalls", "to"),
         "supers" => c.hierarchy("typeHierarchy", "supertypes", ""),
@@ -256,7 +257,9 @@ impl Call<'_> {
         s.open(path)?;
         let mut tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
         if let Some(own) = at.and_then(|p| workspace::declaration_at(&tree, (p.line as u64, p.character as u64))) {
-            tree = json!([own]);
+            // Members can stand outside the type, as in Rust.
+            let more = tree.as_array().into_iter().flatten().filter(|s| s["extends"].is_string() && s["extends"] == own["name"]);
+            tree = std::iter::once(own).chain(more).cloned().collect();
         }
         fn convert(v: &Value) -> Vec<Value> {
             let mut out: Vec<Value> = v
@@ -586,6 +589,16 @@ impl Call<'_> {
         Ok(v)
     }
 
+    fn expand(&self) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        if s.client.capabilities["experimental"]["expandMacro"] != json!(true) {
+            return Err(Error::new(Kind::NoEngine, format!("the {} engine does not expand macros", s.spec.id)));
+        }
+        let r = s.query("semadex/expandMacro", p)?;
+        let code = r["expansion"].as_str().ok_or_else(|| Error::not_found("no macro is used at this place"))?;
+        Ok(json!({"name": r["name"], "expansion": code.trim_end()}))
+    }
+
     fn hierarchy(&self, family: &str, step: &str, side: &str) -> Result<Value> {
         let views = self.views()?;
         let provider = format!("{family}Provider");
@@ -810,7 +823,13 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
-        self.finish(Plan::from_workspace_edit(&a["edit"])?)
+        let mut v = self.finish(Plan::from_workspace_edit(&a["edit"])?)?;
+        if v["applied"] == json!(true)
+            && let Some(new) = s.new_errors(&path)
+        {
+            v["new_errors"] = json!(new.iter().flat_map(|(f, found)| self.problems(f, found)).collect::<Vec<_>>());
+        }
+        Ok(v)
     }
 
     /// Shows a plan as a diff, and writes it when the call says so.

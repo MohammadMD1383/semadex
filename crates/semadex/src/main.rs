@@ -94,6 +94,8 @@ enum Cmd {
     },
     /// Parameters of the call at a place
     Signature(At),
+    /// The code a macro makes at a place
+    Expand(At),
     /// Who calls it
     Callers(At),
     /// What it calls
@@ -297,6 +299,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Body(a) => ("body", at(a)),
         Cmd::Complete { at, expr } => ("complete", json!({"at": at, "expr": expr})),
         Cmd::Signature(a) => ("signature", at(a)),
+        Cmd::Expand(a) => ("expand", at(a)),
         Cmd::Callers(a) => ("callers", at(a)),
         Cmd::Callees(a) => ("callees", at(a)),
         Cmd::Supers(a) => ("supers", at(a)),

@@ -35,6 +35,12 @@ command = ["sh", "-c", "echo a.toy:2: bad; exit 3"]
 problems = ['^(?P<file>\S+):(?P<line>\d+): (?P<message>.+)$']
 
 [[task]]
+name = "test"
+command = ["printf", '%s\n', "a.toy:1:E7: failed", " left: 1", "right: 2", "a.toy:2:E8: failed", "", "the end"]
+problems = ['^(?P<file>\S+):(?P<line>\d+):(?P<code>\w+): (?P<message>.+)$']
+details = 5
+
+[[task]]
 name = "{{script}}"
 scripts = "scripts.json"
 command = ["echo", "running", "{{script}}"]
@@ -196,9 +202,19 @@ fn a_refactoring_takes_a_range_and_a_name() {
     assert_eq!(p.ok(&["fixes", "a.toy:1-2"]), "1  Extract\n-  Inline: nothing is declared here\n");
     let out = p.ok(&["fixes", "a.toy:1:def one", "--pick", "1", "--name", "whole"]);
     assert!(out.contains("-def one\n+def whole\n"), "{out}");
-    p.ok(&["fixes", "a.toy:1:1-2:8", "--pick", "1", "--apply"]);
+    let out = p.ok(&["fixes", "a.toy:1:1-2:8", "--pick", "1", "--apply"]);
+    // The other file used what is gone.
+    assert!(out.starts_with("changed a.toy\n1 new errors:\nb.toy:2:"), "{out}");
     assert_eq!(p.read("a.toy"), "def part\n");
     assert_eq!(p.run(&["fixes", "b.toy:2-1"]).0, 3);
+}
+
+#[test]
+fn a_macro_is_expanded() {
+    let p = Project::new();
+    assert_eq!(p.ok(&["expand", "a.toy:2:two"]), "two two\n");
+    p.write("c.toy", "\n");
+    assert_eq!(p.run(&["expand", "c.toy:1:1"]).0, 1);
 }
 
 #[test]
@@ -215,6 +231,8 @@ fn a_task_reports_its_problems() {
     let (code, out, _) = p.run(&["verify"]);
     assert_eq!(code, 1);
     assert!(out.starts_with("a.toy:2: error: bad\nverify failed with exit code 3"), "{out}");
+    let out = p.ok(&["run", "test"]);
+    assert!(out.starts_with("a.toy:1: error: failed\n left: 1\nright: 2 [E7]\na.toy:2: error: failed [E8]\ntest ok"), "{out}");
 }
 
 #[test]
@@ -222,7 +240,9 @@ fn the_scripts_of_a_project_are_tasks() {
     let p = Project::new();
     p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
     // A plugin's own `verify` comes before the script of that name.
-    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n");
+    let tasks = p.ok(&["tasks"]);
+    assert!(tasks.starts_with("verify  sh -c echo a.toy:2: bad; exit 3\n") && tasks.ends_with("\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n"), "{tasks}");
+    assert_eq!(tasks.matches("verify").count(), 1);
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
     std::fs::create_dir_all(p.root.join("packages/a")).unwrap();
     p.write("packages/a/scripts.json", r#"{"scripts": {"unit": "c"}}"#);
@@ -231,7 +251,7 @@ fn the_scripts_of_a_project_are_tasks() {
     assert!(p.ok(&["run", "packages/a:unit"]).starts_with("running unit\npackages/a:unit ok in "));
     // Problems are read from where the task ran.
     assert!(p.run(&["run", "packages/a:verify"]).1.starts_with("packages/a/a.toy:2: error: bad\n"));
-    assert!(p.run(&["run", "packages/a:none"]).2.contains("tasks here: verify, unit"));
+    assert!(p.run(&["run", "packages/a:none"]).2.contains("tasks here: verify, test, unit"));
 }
 
 #[test]

@@ -46,8 +46,10 @@ fn parse(ws: &Workspace, t: &TaskSpec, output: &str) -> Vec<Value> {
     let dir = t.dir.as_ref().unwrap_or(&ws.root);
     let patterns: Vec<_> = t.problems.iter().filter_map(|p| regex_lite::Regex::new(p).ok()).collect();
     let mut out: Vec<Value> = Vec::new();
-    for l in output.lines() {
-        let Some(c) = patterns.iter().find_map(|p| p.captures(l)) else { continue };
+    let mut lines = output.lines().peekable();
+    while let Some(l) = lines.next() {
+        let find = |l| patterns.iter().find_map(|p| p.captures(l));
+        let Some(c) = find(l) else { continue };
         let get = |n: &str| c.name(n).map(|m| m.as_str());
         let num = |n: &str| get(n).and_then(|v| v.parse::<u64>().ok());
         let severity = match get("severity").unwrap_or("error").to_lowercase() {
@@ -65,7 +67,16 @@ fn parse(ws: &Workspace, t: &TaskSpec, output: &str) -> Vec<Value> {
             }
         }
         o["severity"] = json!(severity);
-        o["message"] = json!(get("message").unwrap_or(l).trim());
+        if let Some(c) = get("code") {
+            o["code"] = json!(c);
+        }
+        let mut message = get("message").unwrap_or(l).trim().to_owned();
+        for _ in 0..if severity == "error" { t.details } else { 0 } {
+            let Some(more) = lines.next_if(|l| !l.trim().is_empty() && find(l).is_none()) else { break };
+            message.push('\n');
+            message.push_str(more.trim_end());
+        }
+        o["message"] = json!(message);
         // Maven prints each error twice.
         if !out.contains(&o) {
             out.push(o);

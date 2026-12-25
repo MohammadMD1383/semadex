@@ -1,0 +1,98 @@
+schema = 1
+id = "rust"
+name = "Rust"
+version = "0.1.0"
+
+[[engine]]
+id = "rust"
+command = ["{plugin}/bin/rust-engine"]
+languages = { rs = "rust" }
+roots = ["Cargo.toml"]
+watch = ["Cargo.lock", "config.toml", "rust-toolchain.toml", "rust-toolchain"]
+# Problems come from `cargo check`, so nothing the compiler finds is missing.
+check = "complete"
+# The first index takes about as long as the first `cargo check` of the project.
+load-timeout = 1800
+
+# Cargo's short format: src/main.rs:3:7: error[E0308]: message
+# A failed test:        thread 'tests::adds' (123) panicked at src/lib.rs:9:5:
+# rustfmt --check:      Diff in /path/src/main.rs:12:
+
+[[task]]
+name = "build"
+when = "Cargo.toml"
+command = ["cargo", "build", "--workspace", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "Cargo.toml"
+command = ["cargo", "test", "--workspace", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+details = 8
+
+[[task]]
+name = "lint"
+when = "Cargo.toml"
+command = ["cargo", "clippy", "--workspace", "--all-targets", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "Cargo.toml"
+command = ["cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+
+[[task]]
+name = "format"
+when = "Cargo.toml"
+command = ["cargo", "fmt", "--all"]
+
+[[task]]
+name = "doc"
+when = "Cargo.toml"
+command = ["cargo", "doc", "--workspace", "--no-deps", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
+
+[[task]]
+name = "bench"
+when = "Cargo.toml"
+command = ["cargo", "bench", "--workspace", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
+
+# Takes cargo's arguments: semadex run run -- --bin server
+[[task]]
+name = "run"
+when = "Cargo.toml"
+command = ["cargo", "run"]
+show = true
+problems = ['^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+details = 8
+
+[[task]]
+name = "fix"
+when = "Cargo.toml"
+command = ["cargo", "fix", "--workspace", "--all-targets", "--allow-dirty"]
+
+[[task]]
+name = "add"
+when = "Cargo.toml"
+command = ["cargo", "add"]
+show = true
+
+[[task]]
+name = "update"
+when = "Cargo.toml"
+command = ["cargo", "update"]
+show = true
+
+[[task]]
+name = "tree"
+when = "Cargo.toml"
+command = ["cargo", "tree"]
+show = true
+
+[[task]]
+name = "clean"
+when = "Cargo.toml"
+command = ["cargo", "clean"]

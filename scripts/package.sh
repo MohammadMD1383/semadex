@@ -45,6 +45,13 @@ for part; do
                 [ ! -f "engines/$e/LICENSE" ] || cp "engines/$e/LICENSE" "$dir/LICENSE-$e"
                 [ ! -f "engines/$e/Cargo.toml" ] || licences "engines/$e" >> "$dir/THIRD-PARTY.txt"
             done
+            if [ "$part" = rust ]; then
+                # Two of its programs are built from the sources of others.
+                for e in ridx rust-analyzer; do
+                    for f in "engines/rust/$e"/LICENSE*; do cp "$f" "$dir/$(basename "$f")-$e"; done
+                    licences "engines/rust/$e" >> "$dir/THIRD-PARTY.txt"
+                done
+            fi
             name=semadex-plugin-$part-$platform
             ;;
     esac
