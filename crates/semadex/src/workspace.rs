@@ -214,6 +214,15 @@ impl Workspace {
         out
     }
 
+    pub fn task(&self, name: &str) -> Result<&TaskSpec> {
+        let all = self.tasks();
+        all.iter().find(|t| t.name == name).copied().ok_or_else(|| {
+            let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+            let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
+            Error::not_found(format!("no task `{name}`; tasks here: {have}"))
+        })
+    }
+
     /// Reads `file:line:column`, `file:line:name`, or a symbol such as `Type`, `Type#member` or `pkg.Type`.
     pub fn locate(&self, given: &str, cwd: &Path) -> Result<Place> {
         // Candidates carry their signature after two spaces; pasted back whole they still work.

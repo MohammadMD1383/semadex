@@ -72,8 +72,12 @@ pub fn root_for(cwd: &Path) -> Result<PathBuf> {
 /// Runs an operation on a project.
 pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     // Tasks run here and not in the daemon, so they see the caller's environment.
+    // What an engine does itself needs the engine.
     if matches!(op, "run" | "tasks") {
-        return ops::run(&Workspace::new(root.to_owned(), None), op, params);
+        let ws = Workspace::new(root.to_owned(), None);
+        if op == "tasks" || ws.task(params["task"].as_str().unwrap_or(""))?.engine.is_none() {
+            return ops::run(&ws, op, params);
+        }
     }
     let sock = socket(root)?;
     let request = json!({"v": 1, "op": op, "params": params}).to_string() + "\n";

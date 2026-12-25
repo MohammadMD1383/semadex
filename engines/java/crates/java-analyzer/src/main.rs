@@ -22,6 +22,7 @@ mod proto;
 mod task_pool;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod transport;
 
 use std::path::PathBuf;

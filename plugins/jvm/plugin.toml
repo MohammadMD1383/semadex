@@ -70,3 +70,51 @@ name = "verify"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "test-compile"]
 problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$']
+
+# Questions about libraries. All take --jar JAR to ask about jars outside of the project,
+# and --limit N.
+
+[[task]]
+name = "api-diff"
+engine = "java"
+about = "What changed for callers between two versions of a library: OLD NEW (jar, folder or group:artifact:version) [--fail-on breaking] [--severity breaking] [--package P] [--used-by JAR]"
+
+[[task]]
+name = "since"
+engine = "java"
+about = "The JDK release an API came with: java.lang.String#isBlank"
+
+[[task]]
+name = "library-uses"
+engine = "java"
+about = "Code inside the libraries that uses a type or member: TYPE[#member] [--in LIBRARY]"
+
+[[task]]
+name = "annotated"
+engine = "java"
+about = "What carries an annotation in the libraries: ANNOTATION [--where key=value]"
+
+[[task]]
+name = "literals"
+engine = "java"
+about = "Text constants in the libraries and their .properties files: TEXT [--ignore-case]"
+
+[[task]]
+name = "resources"
+engine = "java"
+about = "Files in the libraries that aren't classes: [PATTERN] [--cat]"
+
+[[task]]
+name = "services"
+engine = "java"
+about = "Service providers the libraries register: [PATTERN]"
+
+[[task]]
+name = "modules"
+engine = "java"
+about = "Java modules of the libraries, with what they export: [PATTERN]"
+
+[[task]]
+name = "manifest"
+engine = "java"
+about = "Manifest attributes of the libraries: [PATTERN]"

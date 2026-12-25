@@ -29,8 +29,8 @@ pub use crate::{
     maven_settings::{set_client_setup as set_maven_setup, MavenSetup},
     runtime::{runtime_class_path, RuntimeClassPath},
     sources::{
-        coordinates_of, download_sources, local_sources, maven_repository, sources_path,
-        Coordinates,
+        binary_jar, coordinates_of, download_sources, local_sources, maven_repository,
+        sources_path, Coordinates,
     },
 };
 
