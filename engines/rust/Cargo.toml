@@ -9,9 +9,10 @@ publish = false
 
 [dependencies]
 ignore = "0.4"
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+quote = "1.0.47"
 serde_json = { version = "1", features = ["preserve_order"] }
-
-[dev-dependencies]
+syn = { version = "3.0.10", default-features = false, features = ["full", "visit", "parsing", "printing"] }
 tempfile = "3"
 
 [profile.release]

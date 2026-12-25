@@ -353,6 +353,9 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         name = format!("{base}{n}");
         n += 1;
     }
+    if let Some(chosen) = ctx.name {
+        name = chosen.to_owned();
+    }
 
     let expr_range = expr.syntax().text_range();
     let expr_text = expr.syntax().text().to_string();
@@ -431,5 +434,6 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         label: base_db::tr!("引入形参 `{name}`", "Introduce parameter `{name}`"),
         kind: AssistKind::RefactorExtract,
         change: group_edits(edits),
+        new_name: Some(name),
     });
 }

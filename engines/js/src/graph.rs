@@ -40,6 +40,18 @@ pub struct File {
     pub test: bool,
     /// Code, and not data or styles that code imports.
     pub code: bool,
+    /// The first is what runs when the file is loaded.
+    pub units: Vec<Unit>,
+}
+
+pub struct Unit {
+    pub name: String,
+    pub exports: Vec<String>,
+    pub lines: (usize, usize),
+    pub hash: u64,
+    pub here: Vec<(usize, bool)>,
+    /// What it uses of other files, and whether only as a type.
+    pub links: Vec<(usize, Wanted, bool)>,
 }
 
 pub struct Graph {
@@ -161,6 +173,17 @@ fn is_test_name(p: &Path) -> bool {
     name.to_str().is_some_and(|n| [".test", ".spec", "-test", "_test", "-spec"].iter().any(|t| n.ends_with(t)))
 }
 
+impl Unit {
+    fn of(u: parse::Unit, links: Vec<(usize, Wanted, bool)>) -> Unit {
+        Unit { name: u.name, exports: u.exports, lines: u.lines, hash: u.hash, here: u.here, links }
+    }
+}
+
+/// The units of a file as it was, with what each exports and a hash of its code.
+pub fn units_of(path: &Path, text: &str) -> Vec<parse::Unit> {
+    parse::parse(path, text).units
+}
+
 impl Graph {
     /// `projects` has the source files by the config that each belongs to.
     pub fn new(root: &Path, projects: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Graph {
@@ -185,6 +208,7 @@ impl Graph {
             passes: Vec::new(),
             test: p.tests || is_test_name(path),
             code: true,
+            units: Vec::new(),
         };
         let files = paths.iter().zip(&parsed).map(|(f, p)| file(f, p)).collect();
         let mut g = Graph { files, root: root.to_owned(), index, packages };
@@ -203,7 +227,18 @@ impl Graph {
         let options = options_of(config, &host.fs).unwrap_or_else(|| P::new(CompilerOptions::default()));
         let resolver = new_resolver(ResolverOptions::new(&host, options));
         let mut known: HashMap<(PathBuf, String, bool), Option<usize>> = HashMap::new();
-        for (i, parsed) in files {
+        let own_jsx = options.jsx_import_source.clone();
+        for (i, mut parsed) in files {
+            // Compiled JSX calls functions of a package, which may be this one.
+            if let Some(from) = parsed.jsx.take().map(|j| if j.is_empty() { own_jsx.clone() } else { j }).filter(|j| !j.is_empty()) {
+                for m in ["jsx-runtime", "jsx-dev-runtime"] {
+                    let from = format!("{from}/{m}");
+                    if let Some(u) = parsed.units.first_mut() {
+                        u.needs.push(parse::Need { from: from.clone(), wanted: Wanted::All, require: false, types: false });
+                    }
+                    parsed.imports.push(Import { from, wanted: vec![Wanted::All], line: 1, when: When::First, require: false });
+                }
+            }
             let path = self.files[i].path.clone();
             let dir = path.parent().unwrap_or(&self.root).to_owned();
             let mut target = |g: &mut Graph, from: &str, require: bool| {
@@ -234,8 +269,20 @@ impl Graph {
                 let files = self.named(&dir, &s, config);
                 links.extend(files.into_iter().filter(|t| *t != i).map(|target| Link { target, wanted: wanted.clone(), line: 1, when: When::Later }));
             }
+            let mut units = Vec::new();
+            for mut u in parsed.units {
+                let mut links = Vec::new();
+                for n in std::mem::take(&mut u.needs) {
+                    links.extend(target(self, &n.from, n.require).map(|t| (t, n.wanted, n.types)));
+                }
+                for (s, mocked) in std::mem::take(&mut u.strings) {
+                    let wanted = if mocked { Wanted::Nothing } else { Wanted::All };
+                    links.extend(self.named(&dir, &s, config).into_iter().filter(|t| *t != i).map(|t| (t, wanted.clone(), false)));
+                }
+                units.push(Unit::of(u, links));
+            }
             let f = &mut self.files[i];
-            (f.links, f.passes, f.exports) = (links, passes, parsed.exports);
+            (f.links, f.passes, f.exports, f.units) = (links, passes, parsed.exports, units);
         }
     }
 
@@ -262,7 +309,7 @@ impl Graph {
             return Some(i);
         }
         let i = self.files.len();
-        self.files.push(File { path: p.clone(), links: Vec::new(), exports: Vec::new(), passes: Vec::new(), test: false, code: false });
+        self.files.push(File { path: p.clone(), links: Vec::new(), exports: Vec::new(), passes: Vec::new(), test: false, code: false, units: vec![Unit::of(parse::Unit::default(), Vec::new())] });
         self.index.insert(p, i);
         Some(i)
     }
@@ -365,6 +412,12 @@ impl Graph {
             }
         }
         out
+    }
+
+    /// What loading a file loads besides, and whether that is gone at run time. Without what it
+    /// only passes on: a change there rarely matters to those who take something else.
+    pub fn needed(&self, i: usize) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.files[i].links.iter().filter(|l| l.when != When::Later).map(|l| (l.target, l.when == When::Never))
     }
 
     /// The files that a file names to pass on what they export.

@@ -58,6 +58,568 @@ index c84630c..f03c97a 100644
          let query = &*crate::raw_names::shown(query);
          if !query.is_empty() && !query.contains("::") {
              return self.search_workspace_symbols_like_ra(query, limit);
+diff --git a/crates/ridx/src/indexer/direct/mod.rs b/crates/ridx/src/indexer/direct/mod.rs
+index 83f7258..9b7a49d 100644
+--- a/crates/ridx/src/indexer/direct/mod.rs
++++ b/crates/ridx/src/indexer/direct/mod.rs
+@@ -21,6 +21,7 @@ pub mod graph;
+ pub(crate) mod interface;
+ pub(crate) mod libraries;
+ mod messages;
++pub(crate) mod settled;
+ pub(crate) mod states;
+ mod text_marks;
+ pub(crate) mod unit_interface;
+@@ -83,8 +84,9 @@ pub fn try_direct_crate_indexing(
+     // out of the index for good (review of 3690a98d). Only Cargo builds it. A check is complete when it left every
+     // target with its index, built or not (see [`coverage`]).
+     let (active_variant, complete) = published_variant(base_out_dir)?;
+-    if !complete {
+-        eprintln!("[ridx-direct] fallback to Cargo: the last check left a target without an index");
++    let partial = || eprintln!("[ridx-direct] fallback to Cargo: the last check left a target without an index");
++    if !complete && !settled::is_same(base_out_dir, work_dir) {
++        partial();
+         return None;
+     }
+     let left = Unfinished::of(variant_out_dir).unwrap_or_default();
+@@ -179,6 +181,11 @@ pub fn try_direct_crate_indexing(
+         return Some(PublishedVariant { base_out_dir: base_out_dir.to_path_buf(), variant_out_dir: variant_out_dir.to_path_buf(), variant_id: variant_id.to_string() });
+     }
+ 
++    if !complete {
++        partial();
++        return None;
++    }
++
+     // Build dependency and reverse-dependency graphs among workspace targets
+     let (dependencies_of, rdeps_of) = build_workspace_dependency_graphs(&workspace_crates);
+ 
+diff --git a/crates/ridx/src/indexer/direct/settled.rs b/crates/ridx/src/indexer/direct/settled.rs
+new file mode 100644
+index 0000000..d730b1b
+--- /dev/null
++++ b/crates/ridx/src/indexer/direct/settled.rs
+@@ -0,0 +1,78 @@
++/*
++ * rust-intelligence — Ultra-fast, zero-memory code intelligence for Rust
++ * Project: https://github.com/alex09x/rust-intelligence
++ * SPDX-License-Identifier: MIT OR Apache-2.0
++ */
++
++//! What a check that left a target without an index was made from. The same files give the same result, so it is not run
++//! again before one of them changes: a system library missing on this computer, or one example that does not compile, cost
++//! a full `cargo check` at every start (Bevy: 4 minutes).
++
++use std::fs;
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::path::{Path, PathBuf};
++use std::time::UNIX_EPOCH;
++
++const FILE: &str = "settled.txt";
++
++/// Where `pkg-config` looks: a library installed since may let the target compile.
++fn library_dirs() -> Vec<PathBuf> {
++    let mut dirs: Vec<PathBuf> = ["PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"].iter().filter_map(std::env::var_os).flat_map(|v| std::env::split_paths(&v).collect::<Vec<_>>()).collect();
++    dirs.extend(["/usr/local/lib/pkgconfig", "/usr/lib/pkgconfig", "/usr/lib64/pkgconfig", "/usr/share/pkgconfig", "/opt/homebrew/lib/pkgconfig"].map(PathBuf::from));
++    let multiarch = fs::read_dir("/usr/lib").into_iter().flatten().flatten().map(|e| e.path().join("pkgconfig")).filter(|p| p.is_dir());
++    dirs.extend(multiarch);
++    dirs.sort();
++    dirs
++}
++
++/// Says whether any source, build configuration or system library changed.
++pub(crate) fn state(work_dir: &Path) -> String {
++    let mut h = DefaultHasher::new();
++    let stamp = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())));
++    let mut files = super::untracked::sources(work_dir);
++    files.sort();
++    for f in files.iter().chain(&library_dirs()) {
++        (f, stamp(f)).hash(&mut h);
++    }
++    let mut config: Vec<String> = super::config::compute_workspace_config_hashes(work_dir).iter().map(|(k, v)| format!("{k} {v:?}")).collect();
++    config.sort();
++    config.hash(&mut h);
++    format!("{:016x}", h.finish())
++}
++
++/// Notes what an incomplete check was made from; `None` after any other.
++pub(crate) fn note(base_out_dir: &Path, state: Option<&str>) {
++    let file = base_out_dir.join(FILE);
++    match state {
++        Some(s) => drop(fs::write(file, s)),
++        None => drop(fs::remove_file(file)),
++    }
++}
++
++/// Whether the last check was incomplete and would be again.
++pub(super) fn is_same(base_out_dir: &Path, work_dir: &Path) -> bool {
++    fs::read_to_string(base_out_dir.join(FILE)).is_ok_and(|s| s == state(work_dir))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_change_of_a_source_asks_for_another_check() {
++        let dir = std::env::temp_dir().join(format!("ridx-settled-{}", std::process::id()));
++        fs::create_dir_all(dir.join("src")).unwrap();
++        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
++        fs::write(dir.join("src/lib.rs"), "").unwrap();
++        assert!(!is_same(&dir, &dir));
++        note(&dir, Some(&state(&dir)));
++        assert!(is_same(&dir, &dir));
++        fs::write(dir.join("src/new.rs"), "fn a() {}").unwrap();
++        assert!(!is_same(&dir, &dir));
++        note(&dir, Some(&state(&dir)));
++        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
++        assert!(!is_same(&dir, &dir));
++        note(&dir, None);
++        fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/crates/ridx/src/indexer/direct/untracked.rs b/crates/ridx/src/indexer/direct/untracked.rs
+index 895c212..4d53526 100644
+--- a/crates/ridx/src/indexer/direct/untracked.rs
++++ b/crates/ridx/src/indexer/direct/untracked.rs
+@@ -174,15 +174,20 @@ pub(crate) fn record_after_cargo(variant_out_dir: &Path, base_out_dir: &Path, wo
+     write_known(variant_out_dir, &known);
+ }
+ 
++/// The `.rs` files of the workspace.
++pub(super) fn sources(work_dir: &Path) -> Vec<PathBuf> {
++    // A package's or the workspace's build output (`target` beside a `Cargo.toml`), not a `src/target` module.
++    let output = |dir: &Path| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file());
++    super::config::rs_files_under(workspace_root(work_dir), |dir| !output(dir) && dir.file_name().is_none_or(|n| n != ".git"))
++}
++
+ /// The `.rs` files under `work_dir`, each by [`place`]: through hidden directories and directory symlinks, as the
+ /// walk of the fast path goes, but not into `target` or `.git` (review of PR #31). A file reached through a symlink is
+ /// kept by the path walked, so a link made later to the same directory is a new place.
+ pub(crate) fn snapshot(work_dir: &Path) -> Snapshot {
+     let at = SystemTime::now();
+     let root = workspace_root(work_dir);
+-    // A package's or the workspace's build output (`target` beside a `Cargo.toml`), not a `src/target` module.
+-    let output = |dir: &Path| dir.file_name().is_some_and(|n| n == "target") && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file());
+-    let places = super::config::rs_files_under(root, |dir| !output(dir) && dir.file_name().is_none_or(|n| n != ".git")).iter().map(|p| place(root, p)).collect();
++    let places = sources(work_dir).iter().map(|p| place(root, p)).collect();
+     Snapshot { places, at }
+ }
+ 
+diff --git a/crates/ridx/src/indexer/orchestrate.rs b/crates/ridx/src/indexer/orchestrate.rs
+index be649d2..7b135e6 100644
+--- a/crates/ridx/src/indexer/orchestrate.rs
++++ b/crates/ridx/src/indexer/orchestrate.rs
+@@ -169,6 +169,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
+     // untracked when the check ends, may be a target the check did not see. Taken only here, so a save the fast path
+     // indexes does not walk the workspace (review of PR #31).
+     let sources_before = super::direct::untracked::snapshot(&work_dir);
++    let made_from = super::direct::settled::state(&work_dir);
+ 
+     // Mitts may serve a unit from its cache without the driver: a macro built with its code run.
+     let builder = if super::no_build::enabled() { IndexBuilder::Cargo } else { IndexBuilder::resolve(opts.builder) };
+@@ -345,6 +346,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
+         complete,
+         not_indexed: not_indexed.as_deref(),
+     })?;
++    super::direct::settled::note(&base_out_dir, (!complete).then_some(made_from.as_str()));
+     // The sources no unit compiled: an edit of one later is no change for the fast path.
+     if complete {
+         super::direct::untracked::record_after_cargo(&variant_out_dir, &base_out_dir, &work_dir, &sources_before);
+diff --git a/crates/ridx/src/lsp/editing/ssr/macros.rs b/crates/ridx/src/lsp/editing/ssr/macros.rs
+new file mode 100644
+index 0000000..de509db
+--- /dev/null
++++ b/crates/ridx/src/lsp/editing/ssr/macros.rs
+@@ -0,0 +1,58 @@
++//! Macro calls whose arguments are expressions, seen as plain calls: `assert_eq!(a.b(), 1)` is parsed as
++//! `assert_eq (a.b(), 1)` and `vec![a, b]` as `    [a, b]`, with every place where it was.
++
++use ridx_syntax::{lex, parse, TokenKind as T};
++
++/// Macros of the standard library and of widely used crates that take expressions, separated by commas.
++const CALLS: &[&str] = &[
++    "anyhow", "assert", "assert_eq", "assert_ne", "bail", "dbg", "debug", "debug_assert", "debug_assert_eq", "debug_assert_ne", "ensure", "eprint", "eprintln", "error",
++    "format", "format_args", "info", "log", "panic", "print", "println", "todo", "trace", "unimplemented", "unreachable", "warn", "write", "writeln",
++];
++
++/// `text` with those macro calls written as calls, as far as they parse as such.
++pub(crate) fn as_calls(text: &str) -> String {
++    let toks: Vec<_> = lex(text).into_iter().filter(|t| !t.is_trivia()).collect();
++    let mut out = text.to_string();
++    for (i, w) in toks.windows(3).enumerate() {
++        let [name, bang, open] = w else { continue };
++        let what = name.text(text);
++        if name.kind != T::Ident || bang.text(text) != "!" {
++            continue;
++        }
++        let (gone, close) = match open.text(text) {
++            "(" if CALLS.contains(&what) => (bang.start as usize..bang.end as usize, ')'),
++            "[" if what == "vec" => (name.start as usize..bang.end as usize, ']'),
++            _ => continue,
++        };
++        // Where the call ends: the closing token of the same kind and depth.
++        let mut depth = 0usize;
++        let end = toks[i + 2..].iter().find_map(|t| {
++            match t.text(text) {
++                "(" | "[" | "{" => depth += 1,
++                ")" | "]" | "}" => {
++                    depth -= 1;
++                    return (depth == 0).then_some(t.end as usize);
++                }
++                _ => {}
++            }
++            None
++        });
++        let Some(end) = end.filter(|&e| text[..e].ends_with(close)) else { continue };
++        let call = format!("fn f() {{ {}{}; }}", if close == ')' { "f" } else { "" }, &text[open.start as usize..end]);
++        if parse(&call).errors().next().is_none() {
++            out.replace_range(gone.clone(), &" ".repeat(gone.len()));
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::as_calls;
++
++    #[test]
++    fn test_places_stay_where_they_are() {
++        let text = "fn f() { assert_eq!(a.b(), vec![1, 2]); other!(x); info!(target: \"x\", \"y\"); }";
++        assert_eq!(as_calls(text), "fn f() { assert_eq (a.b(),     [1, 2]); other!(x); info!(target: \"x\", \"y\"); }");
++    }
++}
+diff --git a/crates/ridx/src/lsp/editing/ssr/matcher.rs b/crates/ridx/src/lsp/editing/ssr/matcher.rs
+index fff2c89..5b7d361 100644
+--- a/crates/ridx/src/lsp/editing/ssr/matcher.rs
++++ b/crates/ridx/src/lsp/editing/ssr/matcher.rs
+@@ -60,6 +60,13 @@ fn elements(tree: &SyntaxTree, id: NodeId) -> Vec<El> {
+         }
+         i += 1;
+     }
++    // The comma after the last argument of a call over several lines means nothing; the one of `(a,)` does.
++    if !matches!(n.kind, K::TupleExpr | K::TupleType) {
++        let is = |e: Option<&El>, any: &[&str]| matches!(e, Some(El::Tok(t)) if any.contains(&t.text(tree.src)));
++        if out.len() > 2 && is(out.last(), &[")", "]", "}", ">"]) && is(out.get(out.len() - 2), &[","]) {
++            out.remove(out.len() - 2);
++        }
++    }
+     out
+ }
+ 
+diff --git a/crates/ridx/src/lsp/editing/ssr/mod.rs b/crates/ridx/src/lsp/editing/ssr/mod.rs
+index 9a6a550..998baf6 100644
+--- a/crates/ridx/src/lsp/editing/ssr/mod.rs
++++ b/crates/ridx/src/lsp/editing/ssr/mod.rs
+@@ -14,6 +14,7 @@
+ //! a comment does not. A path or method name of the pattern must resolve, in each match, to what it resolves to in
+ //! the file `textDocument` (the context). Matches inside macro calls are not rewritten.
+ 
++mod macros;
+ mod matcher;
+ mod resolve;
+ mod rule;
+@@ -90,6 +91,10 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+     // A source names every identifier of the pattern a match must spell as the pattern does, or it holds no match: a
+     // path's qualifiers may be spelled otherwise (`f` for `longmod::f`: review of f193e5be).
+     let words: Vec<Vec<&str>> = readings.iter().map(|r| required_words(&r.pat, r.pat_root)).collect();
++    // `matches: true`: each match with its place and its new text, instead of whole files.
++    let listed = p["matches"].as_bool() == Some(true);
++    let mut list = Vec::new();
++    let in_macros = readings.iter().all(|r| !r.pat.descendants(r.pat_root).any(|n| r.pat.kind(n) == K::MacroCall));
+     let mut changes = Vec::new();
+     for path in files {
+         let Some(text) = text_of(&path, ov) else { continue };
+@@ -97,9 +102,22 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+             continue;
+         }
+         let file = path.to_string_lossy().into_owned();
+-        let tree = parse(&text);
+-        let mut run = Run { readings: &readings, tree: &tree, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0 };
++        let shown = if in_macros { macros::as_calls(&text) } else { text.clone() };
++        let tree = parse(&shown);
++        let mut run =
++            Run { readings: &readings, tree: &tree, text: &text, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0, depth: 0, found: Vec::new() };
+         let new_text = run.rewrite(tree.root(), true)?;
++        if listed {
++            run.found.sort_by_key(|(r, depth, _)| (r.start, *depth));
++            let lines = Lines::new(&text);
++            list.extend(run.found.iter().map(|(r, depth, new)| {
++                json!({
++                    "uri": path_to_uri(&file), "range": { "start": lines.place(r.start), "end": lines.place(r.end) },
++                    "text": &text[r.clone()], "newText": new, "inside": *depth > 0,
++                })
++            }));
++            continue;
++        }
+         if run.count > 0 && new_text != text {
+             // The document's own end, its last line and that line's UTF-16 length, not a line past it (ocr review of
+             // aae092ef).
+@@ -114,7 +132,15 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+             }));
+         }
+     }
+-    Ok(json!({ "documentChanges": changes }))
++    Ok(if listed { json!({ "matches": list }) } else { json!({ "documentChanges": changes }) })
++}
++
++/// How a match writes what is around the last name of a replacement's path, when a path of the pattern is of the
++/// same type or module, and the last name.
++fn beside<'n>(names: &'n [matcher::Name], spelled: &'n str) -> Option<(&'n str, &'n str)> {
++    let (owner, last) = spelled.rsplit_once("::")?;
++    let like = names.iter().filter(|n| !n.method && n.written != n.pattern).find(|n| n.pattern.rsplit_once("::").is_some_and(|(o, _)| o == owner))?;
++    Some((like.written.rsplit_once("::")?.0, last))
+ }
+ 
+ /// The names of a pattern that must resolve as written: each outermost path that is no placeholder, each method name.
+@@ -170,15 +196,38 @@ fn indexed_hashes(ws: &WorkspaceIndex) -> BTreeMap<PathBuf, u64> {
+     out
+ }
+ 
++/// Places in a text as the protocol counts them.
++struct Lines<'t> {
++    text: &'t str,
++    starts: Vec<usize>,
++}
++
++impl<'t> Lines<'t> {
++    fn new(text: &'t str) -> Lines<'t> {
++        Lines { text, starts: std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect() }
++    }
++
++    fn place(&self, at: usize) -> Value {
++        let line = self.starts.partition_point(|&s| s <= at) - 1;
++        json!({ "line": line, "character": self.text[self.starts[line]..at].encode_utf16().count() })
++    }
++}
++
+ /// One file's rewrite.
+ struct Run<'r, 't, 'a> {
+     readings: &'r [Parsed<'r>],
+     tree: &'t SyntaxTree<'t>,
++    /// The file as it is. The tree's text has the same places, with some macro calls turned into calls.
++    text: &'t str,
+     ws: &'a WorkspaceIndex,
+     file: &'t str,
+     fresh: bool,
+     targets: &'r mut resolve::Targets<'a>,
+     count: usize,
++    /// How many matches are around the one at hand.
++    depth: usize,
++    /// The matches: where, how deep in others, and the new text.
++    found: Vec<(std::ops::Range<usize>, usize, String)>,
+ }
+ 
+ impl Run<'_, '_, '_> {
+@@ -187,15 +236,19 @@ impl Run<'_, '_, '_> {
+         if !root {
+             if let Some((reading, bound)) = self.matched(id)? {
+                 self.count += 1;
++                self.depth += 1;
+                 let text = self.replacement(reading, &bound, self.tree.range(id).start)?;
++                self.depth -= 1;
+                 // The replacement stays one operand where the match was one (`2 * n.wrapping_add(1)` with `$a + $b` is
+                 // `2 * (n + 1)`: review of f193e5be).
+                 let needs = self.tree.parent(id).map_or(0, |p| rule::needed(self.tree, p, id));
+-                return Ok(if rule::precedence_of(&text, self.readings[reading].reading.shape) < needs { format!("({text})") } else { text });
++                let text = if rule::precedence_of(&text, self.readings[reading].reading.shape) < needs { format!("({text})") } else { text };
++                self.found.push((self.tree.range(id), self.depth, text.clone()));
++                return Ok(text);
+             }
+         }
+         let tree = self.tree;
+-        let range = if root { 0..tree.src.len() } else { tree.range(id) };
++        let range = if root { 0..self.text.len() } else { tree.range(id) };
+         let mut out = String::new();
+         let mut at = range.start;
+         for child in tree.children(id).collect::<Vec<_>>() {
+@@ -204,11 +257,11 @@ impl Run<'_, '_, '_> {
+             if r.start < at || r.is_empty() || tree.kind(child) == K::MacroCall {
+                 continue;
+             }
+-            out.push_str(&tree.src[at..r.start]);
++            out.push_str(&self.text[at..r.start]);
+             out.push_str(&self.rewrite(child, false)?);
+             at = r.end;
+         }
+-        out.push_str(&tree.src[at..range.end]);
++        out.push_str(&self.text[at..range.end]);
+         Ok(out)
+     }
+ 
+@@ -230,7 +283,7 @@ impl Run<'_, '_, '_> {
+                         self.file, name.pattern
+                     )));
+                 }
+-                if resolve::definition_at(self.ws, self.file, self.tree.src, name.at).as_ref() != Some(&target) {
++                if resolve::definition_at(self.ws, self.file, self.text, name.at).as_ref() != Some(&target) {
+                     continue 'readings;
+                 }
+             }
+@@ -247,7 +300,7 @@ impl Run<'_, '_, '_> {
+             let text = self.rewrite(*node, false)?;
+             // Grouped as the text it becomes: a capture rewritten may bind less tightly than it did (review of
+             // f193e5be: `0 - $a` of a `saturating_neg` of one).
+-            let prec = if text == self.tree.text(*node) { rule::precedence(self.tree, *node) } else { rule::precedence_of(&text, shape) };
++            let prec = if text == self.text[self.tree.range(*node)] { rule::precedence(self.tree, *node) } else { rule::precedence_of(&text, shape) };
+             values.insert(name.clone(), (text, prec));
+         }
+         let r = &self.readings[reading];
+@@ -267,6 +320,9 @@ impl Run<'_, '_, '_> {
+                     if n.written != n.pattern {
+                         edits.push((rep.range(id), n.written.clone()));
+                     }
++                } else if let Some((written, last)) = beside(&bound.names, &spelled) {
++                    // `Arc::from` where the match writes `sync::Arc::new` for the pattern's `Arc::new`.
++                    edits.push((rep.range(id), format!("{written}::{last}")));
+                 } else if rep.parent(id).is_none_or(|p| rule::placeholder_of(rep, p).is_none()) {
+                     // A path only the replacement writes names here what it names in the context, or it is written from
+                     // the crate root: `new` of `old($x) ==>> new($x)` may name nothing, or another `new`, in this file
+diff --git a/crates/ridx/src/lsp/editing/ssr/resolve.rs b/crates/ridx/src/lsp/editing/ssr/resolve.rs
+index 28b9412..4a464ef 100644
+--- a/crates/ridx/src/lsp/editing/ssr/resolve.rs
++++ b/crates/ridx/src/lsp/editing/ssr/resolve.rs
+@@ -23,6 +23,7 @@ use std::path::Path;
+ pub(crate) struct Target {
+     pub path: String,
+     id: String,
++    file: String,
+     /// The crate declaring it, as a path names it (`my_dep`), and whether it is a dependency, whose paths the index
+     /// keeps with the crate first (`my_dep::a::f`; a workspace crate's are relative to it, `a::f`), when known.
+     krate: Option<(String, bool)>,
+@@ -52,18 +53,37 @@ impl Target {
+         let f = file.to_string_lossy();
+         let idx = ws.reader_index_for_file(&f).or_else(|| ws.candidate_reader_indices_for_file(&f).into_iter().next());
+         let krate = idx.and_then(|i| Some((ws.readers().get(i)?.crate_name().replace('-', "_"), ws.is_reader_dependency(i))));
+-        Target { path: path.to_string(), id, krate }
++        // The standard library's files belong to no crate of the index, which names them after whoever used them.
++        let krate = if of_std(&f).is_some() { Some(("std".to_string(), true)) } else { krate };
++        Target { path: path.to_string(), id, file: f.into_owned(), krate }
+     }
+ 
+     /// The path naming it from anywhere in a file of the crate `from`: `crate::a::f` there, `::dep::a::f` elsewhere.
+     pub(crate) fn absolute(&self, from: Option<&str>) -> Option<String> {
+         let (krate, dep) = self.krate.as_ref()?;
+         let krate = krate.as_str();
+-        let rel = if *dep { self.path.strip_prefix(krate)?.strip_prefix("::")? } else { ridx_format::item_path::to_root(&self.path, krate) };
++        let std_path = of_std(&self.file).and_then(|c| self.path.strip_prefix(c)?.strip_prefix("::"));
++        let rel = if let Some(rel) = std_path {
++            rel
++        } else if *dep { self.path.strip_prefix(krate)?.strip_prefix("::")? } else { ridx_format::item_path::to_root(&self.path, krate) };
+         Some(if from.map(|f| f.replace('-', "_")).as_deref() == Some(krate) { format!("crate::{rel}") } else { format!("::{krate}::{rel}") })
+     }
+ }
+ 
++/// The crate of the standard library that a file is of. What `core` and `alloc` declare is in `std` too.
++fn of_std(file: &str) -> Option<&str> {
++    // `library/core/src/option.rs`, or below the toolchain's folder.
++    let below = file.strip_prefix("library/").or_else(|| Some(file.split_once("/lib/rustlib/src/rust/library/")?.1))?;
++    let krate = below.split('/').next()?;
++    matches!(krate, "std" | "core" | "alloc").then_some(krate)
++}
++
++/// Names that every module has without a `use`.
++const PRELUDE: &[&str] = &[
++    "AsMut", "AsRef", "Box", "Clone", "Default", "DoubleEndedIterator", "Drop", "Eq", "Err", "ExactSizeIterator", "Extend", "Fn", "FnMut", "FnOnce", "From", "Into", "IntoIterator",
++    "Iterator", "None", "Ok", "Option", "Ord", "PartialEq", "PartialOrd", "Result", "Some", "String", "ToOwned", "ToString", "TryFrom", "TryInto", "Vec", "drop",
++];
++
+ /// The definition the index gives for the name at byte `at` of `text`, the text of `file` as indexed; none for a
+ /// local binding.
+ pub(crate) fn definition_at(ws: &WorkspaceIndex, file: &str, text: &str, at: usize) -> Option<Target> {
+@@ -159,6 +179,17 @@ impl<'a> Targets<'a> {
+                 }
+             }
+         }
++        // Only imported, or written inside macro calls such as `cfg_net! { .. }`: its bare word.
++        if found.is_empty() && !method && name == last {
++            let toks: Vec<_> = tree.tokens.iter().filter(|t| !t.is_trivia()).collect();
++            for (i, t) in toks.iter().enumerate() {
++                if t.kind == T::Ident && t.text(text) == name && (i == 0 || toks[i - 1].text(text) != ".") {
++                    if let Some(def) = definition_at(self.ws, file, text, t.start as usize).filter(|d| !found.contains(d)) {
++                        found.push(def);
++                    }
++                }
++            }
++        }
+         match found.len() {
+             0 | 1 => Ok(found.pop()),
+             n => Err(format!(
+@@ -178,11 +209,39 @@ impl<'a> Targets<'a> {
+             .ws
+             .search_symbols(last)
+             .iter()
+-            .filter(|s| s.name == last && (s.path == bare || s.path.ends_with(&tail)))
++            .filter(|s| s.name == last && !s.path.contains("{use#") && (s.path == bare || s.path.ends_with(&tail)))
+             .map(|s| Target::new(self.ws, s.path, &s.resolved_path(), s.span.start_line(), s.span.start_col()))
+             .collect();
+         found.sort();
+         found.dedup();
++        // Of several, the one that the context file declares, or whose type it names.
++        if found.len() > 1 {
++            let plain = |path: &str| {
++                let mut depth = 0i32;
++                let kept: String = path
++                    .chars()
++                    .filter(|c| {
++                        depth += i32::from(*c == '<');
++                        let keep = depth == 0;
++                        depth -= i32::from(*c == '>');
++                        keep
++                    })
++                    .collect();
++                kept.replace("::::", "::")
++            };
++            let here = ridx_format::canonicalize_best_effort(Path::new(&self.context.0));
++            let declared: Vec<Target> = found.iter().filter(|t| Path::new(&t.file) == here).cloned().collect();
++            let of_type = match bare.rsplit_once("::") {
++                Some((owner, last)) if declared.len() != 1 => {
++                    let owner = self.in_context(owner, false).ok().flatten().map(|t| format!("{}::{last}", plain(&t.path)));
++                    found.iter().filter(|t| owner.as_deref() == Some(plain(&t.path).as_str())).cloned().collect()
++                }
++                _ => declared,
++            };
++            if of_type.len() == 1 {
++                found = of_type;
++            }
++        }
+         match found.as_slice() {
+             [one] => Ok(Some(one.clone())),
+             [] => Ok(None),
+@@ -201,6 +260,10 @@ impl<'a> Targets<'a> {
+ pub(crate) fn named_in(ws: &WorkspaceIndex, file: &str, tree: &SyntaxTree, at: usize, name: &str, target: &Target) -> bool {
+     let module = |id: NodeId| tree.ancestors(id).find(|&a| tree.kind(a) == K::Module);
+     let here = module(tree.covering(at));
++    if PRELUDE.contains(&name) && target.krate.as_ref().is_some_and(|(k, _)| k == "std") {
++        let named = tree.tokens.iter().filter(|t| t.kind == T::Ident && t.text(tree.src) == name);
++        return named.filter_map(|t| definition_at(ws, file, tree.src, t.start as usize)).all(|d| d == *target);
++    }
+     tree.descendants(tree.root()).filter(|&id| tree.kind(id) == K::Path && super::rule::segments(tree, id) == name && module(id) == here).any(|id| {
+         let Some(seg) = tree.children(id).filter(|&c| tree.kind(c) == K::PathSegment).last() else { return false };
+         tree.own_tokens(seg)
+diff --git a/crates/ridx/src/lsp/editing/ssr/tests.rs b/crates/ridx/src/lsp/editing/ssr/tests.rs
+index adec702..0923c9d 100644
+--- a/crates/ridx/src/lsp/editing/ssr/tests.rs
++++ b/crates/ridx/src/lsp/editing/ssr/tests.rs
+@@ -41,7 +41,7 @@ fn rewritten(rule: &str, src: &str) -> String {
+     let readings: Vec<Parsed> = rule.readings.iter().filter_map(Parsed::new).collect();
+     let mut targets = resolve::Targets::new(&ws, "/w/src/lib.rs".to_string(), String::new());
+     let tree = parse(src);
+-    let mut run = Run { readings: &readings, tree: &tree, ws: &ws, file: "/w/src/lib.rs", fresh: true, targets: &mut targets, count: 0 };
++    let mut run = Run { readings: &readings, tree: &tree, text: src, ws: &ws, file: "/w/src/lib.rs", fresh: true, targets: &mut targets, count: 0, depth: 0, found: Vec::new() };
+     run.rewrite(tree.root(), true).unwrap()
+ }
+ 
+@@ -73,6 +73,8 @@ fn test_rules_parse_or_say_why_not() {
+ fn test_the_pattern_matches_syntax_not_text() {
+     let src = "fn f() {\n    // name(9, 9)\n    let s = \"name(8, 8)\";\n    name(1,\n        x + 2);\n    name(3, 3);\n}\n";
+     assert_eq!(found("name($a, $b) ==>> name($b, $a)", src), ["name(1,\n        x + 2) [a=1, b=x + 2]", "name(3, 3) [a=3, b=3]"]);
++    assert_eq!(found("name($a, $b) ==>> x", "fn f() { name(\n1,\n2,\n); }\n"), ["name(\n1,\n2,\n) [a=1, b=2]"]);
++    assert!(found("($a) ==>> $a", "fn f() { let x = (1,); }\n").is_empty(), "a tuple");
+     assert_eq!(found("name($a, $a) ==>> twice($a)", src), ["name(3, 3) [a=3]"]);
+     assert_eq!(found("$r.unwrap() ==>> $r.expect(\"x\")", "fn f() { a.b().unwrap(); }\n"), ["a.b().unwrap() [r=a.b()]"]);
+     assert!(found("$r.unwrap() ==>> x", "fn f() { a.unwrap_or(1); }\n").is_empty(), "another method");
 diff --git a/crates/ridx/src/lsp/reindex.rs b/crates/ridx/src/lsp/reindex.rs
 index a46af4b..d02584c 100644
 --- a/crates/ridx/src/lsp/reindex.rs

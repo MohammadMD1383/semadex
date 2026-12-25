@@ -242,7 +242,9 @@ fn libraries_answer_what_is_in_them() {
     assert_eq!(l.ask("literals", &["no such text"])["ok"], false);
     let sample = l.lines("samples", &["lib.Api#gone"]);
     assert!(sample[0].starts_with("user.Caller#area()"), "{sample:?}");
-    assert!(sample.iter().any(|l| l.starts_with('>') && l.contains("gone()")));
+    assert!(sample
+        .iter()
+        .any(|l| l.starts_with('>') && l.contains("gone()")));
     assert_eq!(
         l.lines("flow", &["user.Caller#area"]),
         ["user.Caller#area()", "  3: return computed conversion"]

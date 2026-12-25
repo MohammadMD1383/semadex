@@ -259,6 +259,7 @@ pub(super) fn encapsulate_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         }
     }
     out.push(Assist {
+        new_name: None,
         id: "encapsulate_field",
         label: base_db::tr!(
             "封装字段 `{field_name}`",

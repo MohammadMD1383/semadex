@@ -453,6 +453,7 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             _ => text.push_str(" {\n}\n"),
         }
         out.push(Assist {
+            new_name: None,
             id,
             label,
             kind: AssistKind::QuickFix,
@@ -694,6 +695,7 @@ pub(super) fn change_visibility(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let shown = target.unwrap_or(base_db::trs!("包内可见", "package-private"));
     let change = SourceChange::single_file(file.file_id(db), vec![edit]);
     out.push(Assist {
+        new_name: None,
         id: "change_visibility",
         label: base_db::tr!(
             "把 `{member_name}` 改成 {shown}",
@@ -787,6 +789,7 @@ pub(super) fn remove_final(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         String::new(),
     );
     out.push(Assist {
+        new_name: None,
         id: "remove_final",
         label: base_db::tr!("去掉 `{}` 的 final", "Make `{}` not final", name_ref.text()),
         kind: AssistKind::QuickFix,

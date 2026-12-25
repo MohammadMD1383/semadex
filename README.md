@@ -122,6 +122,10 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   move a declaration to another file, implement and override members, and a dozen conversions, such as
   `if` to `when`. They refuse what would change the program. Extracting an interface and moving members up
   or down a class exist for Java only.
+- `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
+  interface, inlines, moves members up and down, changes signatures and generates members; `--name` names what
+  it makes. A generated constructor can leave calls in other files without the one they need; `fixes --apply`
+  lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
 ## JavaScript and TypeScript projects
@@ -131,7 +135,7 @@ These tasks answer for a whole project or package, in a second or two:
 | task | answers |
 |---|---|
 | `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
-| `affected-tests` | the test files that a change can break, the nearest first: of the files git shows as changed, since a commit (`--since`), or of files you name |
+| `affected-tests` | the test files that a change can break, the nearest first: of what git shows as changed, since a commit (`--since`), or of a file, or the function at `FILE:LINE`. It goes by function, so that one changed helper does not bring every test that loads its file |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -139,8 +143,9 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
-- Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, turn its
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
+  interface (from a class), extract members to a new superclass or pull them up to the one there is,
+  take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
@@ -148,7 +153,7 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`. Nothing looks for
@@ -254,8 +259,24 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
   which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+- `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
+  all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
+  result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a
+  value, or a macro reads the call in its own way.
+- `fixes` on the name of an item where it is declared also moves it, with its `impl` blocks, to another module:
+  `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
+  parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
+  new one is private. It refuses when a name would mean something else there.
+- `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
+  `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
+  new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
+  folder after the pattern limits it, and `--at FILE` settles a name that means several things. Arguments of
+  `assert!`, `println!`, `vec!` and similar macros are searched, other macros are not.
+- `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
+  looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
+  as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
-  callers and implementations include them.
+  callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer.
 - To index other features or another target, put this into `Cargo.toml`:
@@ -275,7 +296,6 @@ Known gaps:
   not import what it used, and extracting code can run into the borrow checker.
 - The debugger follows one program, doesn't step into closures that the standard library calls, and has
   nothing for macOS, where GDB can't be used.
-- No change of a signature and no moving of items to another module yet.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 

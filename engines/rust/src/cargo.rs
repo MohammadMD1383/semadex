@@ -169,16 +169,42 @@ pub fn workspace_of(file: &Path) -> Option<PathBuf> {
     Some(if found.is_absolute() { found } else { &manifest }.parent()?.to_owned())
 }
 
-/// Folders of the packages in the workspace at `root`.
-pub fn members(root: &Path) -> HashSet<PathBuf> {
+fn packages(root: &Path) -> Vec<Value> {
     let o = command("cargo")
         .args(["metadata", "--no-deps", "--offline", "--format-version=1", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .stderr(Stdio::null())
         .output();
     let known: Value = o.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
-    let packages = known["packages"].as_array().into_iter().flatten();
-    packages.filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent().map(Path::to_owned)).collect()
+    known["packages"].as_array().cloned().unwrap_or_default()
+}
+
+/// Folders of the packages in the workspace at `root`.
+pub fn members(root: &Path) -> HashSet<PathBuf> {
+    packages(root).iter().filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent().map(Path::to_owned)).collect()
+}
+
+/// A crate that Cargo builds.
+#[derive(Clone)]
+pub struct Target {
+    /// Folder of its package.
+    pub package: PathBuf,
+    /// Its first file.
+    pub root: PathBuf,
+    /// As paths write it.
+    pub name: String,
+}
+
+pub fn targets(root: &Path) -> Vec<Target> {
+    let mut out = Vec::new();
+    for p in packages(root) {
+        let Some(package) = p["manifest_path"].as_str().and_then(|m| Path::new(m).parent()) else { continue };
+        for t in p["targets"].as_array().into_iter().flatten() {
+            let (Some(root), Some(name)) = (t["src_path"].as_str(), t["name"].as_str()) else { continue };
+            out.push(Target { package: package.to_owned(), root: root.into(), name: name.replace('-', "_") });
+        }
+    }
+    out
 }
 
 pub struct Workspace {
