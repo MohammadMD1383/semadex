@@ -122,6 +122,10 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   move a declaration to another file, implement and override members, and a dozen conversions, such as
   `if` to `when`. They refuse what would change the program. Extracting an interface and moving members up
   or down a class exist for Java only.
+- `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
+  interface, inlines, moves members up and down, changes signatures and generates members; `--name` names what
+  it makes. A generated constructor can leave calls in other files without the one they need; `fixes --apply`
+  lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
 ## JavaScript and TypeScript projects
@@ -178,6 +182,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `fixes` on a name that nothing declares creates the class, method, property, constant or function,
+  with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
   type only where the source proves it, and refuses code it can't move without changing what it does.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
@@ -210,6 +216,12 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
   project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+- `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
+  code. What other modules could use is left out, unless you add `--public`.
+- `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
+  git shows as changed, since a commit (`--since`), or of files you name. It follows calls and
+  not only packages, so it often names a few tests where go would run all.
+- `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
   error, surround with or take out of `if`, `for` and functions. The result is compiled before it is

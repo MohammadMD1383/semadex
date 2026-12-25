@@ -158,6 +158,19 @@ pub(super) fn generate_builder(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
     builder.push("    }".to_owned());
     builder.push("}".to_owned());
+    // semadex: a class above may have a method with this name.
+    let inherits = ctx.enclosing_class().is_some_and(|(class, _)| {
+        let this = hir::this_ty(ctx.db, class);
+        let methods = hir::all_methods(ctx.db, ctx.platform(), &this);
+        methods.iter().any(|m| {
+            let data = hir::class_data(ctx.db, m.id.class);
+            let method = data.and_then(|data| data.methods.get(m.id.idx as usize).cloned());
+            method.is_some_and(|method| method.name == "builder" && method.params.is_empty())
+        })
+    });
+    if inherits {
+        return;
+    }
     let Some(edit) = ctx.insert_members(&decl, &[factory, builder]) else {
         return;
     };

@@ -30,14 +30,801 @@ index f188934..8df6332 100644
          let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
          for span in call_sites {
              let position = offset_to_position(&content, span.start as usize);
+diff --git a/src/code_actions/create_from_use.rs b/src/code_actions/create_from_use.rs
+new file mode 100644
+index 0000000..1748a57
+--- /dev/null
++++ b/src/code_actions/create_from_use.rs
+@@ -0,0 +1,767 @@
++//! Create the class, method, property, constant or function that the code at the cursor uses and
++//! nothing declares.
++//!
++//! The new declaration takes its types from the values it is used with. A method or function
++//! that has to give something back throws until it is written, so a forgotten one can't pass for
++//! a finished one.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
++
++use mago_span::{HasSpan, Span};
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::extract_variable::path_to;
++use super::helpers::create_file_edit;
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
++use crate::names::{resolve_to_fqn, shorten_from_fqn};
++use crate::php_type::PhpType;
++use crate::resolution::FileLoaders;
++use crate::signature_render::detect_class_indent;
++use crate::text_position::{offset_to_position, position_to_byte_offset};
++use crate::type_engine::variable::iterable_elements::resolve_expression_type;
++use crate::types::{BackedEnumType, ClassInfo, ClassLikeKind, PhpVersion};
++
++/// A parameter of the new declaration.
++struct Param {
++    ty: Option<PhpType>,
++    name: String,
++    unpacked: bool,
++}
++
++/// What the result of a call is used for.
++enum Result_ {
++    Unused,
++    Type(PhpType),
++    Unknown,
++}
++
++enum Member {
++    Method { params: Vec<Param>, result: Result_ },
++    /// A type and an initial value.
++    Property { ty: Option<PhpType>, value: Option<&'static str> },
++    Constant,
++}
++
++/// The class a missing member belongs to.
++struct Receiver {
++    class: Arc<ClassInfo>,
++    /// The use is inside of the class itself, and says `$this`, `self` or `static`.
++    inside: bool,
++    /// The use says `parent` or `static`, which a subclass has a part in.
++    shared: bool,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum NewClass {
++    Class,
++    Exception,
++    Interface,
++    Trait,
++    Attribute,
++}
++
++struct Site<'a> {
++    backend: &'a Backend,
++    uri: &'a str,
++    content: &'a str,
++    loaders: &'a FileLoaders<'a>,
++    version: PhpVersion,
++    /// The cursor.
++    at: u32,
++}
++
++fn text_of(content: &str, span: Span) -> &str {
++    &content[span.start.offset as usize..span.end.offset as usize]
++}
++
++/// A type as it is written in a file: a class without a namespace needs its `\` in one.
++fn shorten(ty: &PhpType, use_map: &HashMap<String, String>, namespace: &Option<String>) -> String {
++    ty.resolve_names(&|name| {
++        let short = shorten_from_fqn(name, use_map, namespace);
++        let imported = use_map.values().any(|known| known.eq_ignore_ascii_case(name));
++        if namespace.is_some() && !imported && !name.contains('\\') && short == name {
++            format!("\\{name}")
++        } else {
++            short
++        }
++    })
++    .to_string()
++}
++
++fn holds(span: Span, at: u32) -> bool {
++    span.start.offset <= at && at <= span.end.offset
++}
++
++/// The types PHP can declare for a parameter or a property, in this version.
++fn declarable(ty: &PhpType, version: PhpVersion) -> Option<PhpType> {
++    let ty = ty.to_native_hint_typed()?;
++    let text = ty.to_string().to_ascii_lowercase();
++    let unions = (version.major, version.minor) >= (8, 0);
++    let nothing = ["null", "void", "never", "resource", "mixed", "static", "parent", "true", "false"];
++    if nothing.contains(&text.as_str())
++        || (!unions && (text.contains('|') || text.contains("mixed")))
++        || text.contains('&')
++        || text.contains("resource")
++        || text.split(['|', '?']).any(|part| part == "true" || part == "false" && !unions)
++    {
++        return None;
++    }
++    Some(ty)
++}
++
++/// A variable name for a value, without its `$`.
++fn name_of(value: &Expression<'_>, ty: Option<&PhpType>) -> String {
++    let lower_first = |name: &str| {
++        let mut chars = name.chars();
++        chars.next().map(|c| c.to_ascii_lowercase()).into_iter().chain(chars).collect::<String>()
++    };
++    let member = |selector: &ClassLikeMemberSelector<'_>| match selector {
++        ClassLikeMemberSelector::Identifier(name) => Some(bytes_to_str(name.value).to_string()),
++        _ => None,
++    };
++    let named = match value {
++        Expression::Variable(Variable::Direct(var)) => {
++            Some(bytes_to_str(var.name).trim_start_matches('$').to_string()).filter(|name| name != "this")
++        }
++        Expression::Access(Access::Property(access)) => member(&access.property),
++        Expression::Access(Access::StaticProperty(access)) => match &access.property {
++            Variable::Direct(var) => Some(bytes_to_str(var.name).trim_start_matches('$').to_string()),
++            _ => None,
++        },
++        Expression::Call(Call::Method(call)) => member(&call.method).map(|name| {
++            match name.strip_prefix("get") {
++                Some(rest) if rest.starts_with(|c: char| c.is_ascii_uppercase()) => lower_first(rest),
++                _ => name,
++            }
++        }),
++        _ => None,
++    };
++    named.unwrap_or_else(|| {
++        let text = ty.map(ToString::to_string).unwrap_or_default();
++        let text = text.trim_start_matches('?');
++        let short = text.rsplit('\\').next().unwrap_or_default();
++        match short {
++            _ if text.contains('|') => "value".into(),
++            "int" | "float" => "number".into(),
++            "string" => "text".into(),
++            "bool" => "flag".into(),
++            "array" | "iterable" => "items".into(),
++            "callable" | "Closure" => "callback".into(),
++            "" | "object" | "self" => "value".into(),
++            name => lower_first(name),
++        }
++    })
++}
++
++impl Site<'_> {
++    fn type_of(&self, value: &Expression<'_>) -> Option<PhpType> {
++        let ctx = self.loaders.var_ctx_at(self.content, value.span().start.offset);
++        let loader = self.loaders.resolved_class_loader();
++        let ty = resolve_expression_type(value, &ctx)?;
++        Some(ty.resolve_names(&|name: &str| match loader(Fqn::new(name)) {
++            Some(class) => class.fqn().to_string(),
++            None => name.trim_start_matches('\\').to_string(),
++        }))
++    }
++
++    fn params(&self, list: &ArgumentList<'_>) -> Vec<Param> {
++        let mut seen = HashSet::new();
++        list.arguments
++            .iter()
++            .map(|argument| {
++                let value = argument.value();
++                let found = self.type_of(value);
++                let ty = found.as_ref().and_then(|ty| declarable(ty, self.version));
++                let unpacked = matches!(argument, Argument::Positional(p) if p.ellipsis.is_some());
++                let base = match argument {
++                    Argument::Named(named) => bytes_to_str(named.name.value).to_string(),
++                    _ => name_of(value, ty.as_ref()),
++                };
++                let name = super::naming::deduplicate_name(&base, "", |name| seen.contains(name));
++                seen.insert(name.clone());
++                Param { ty: if unpacked { None } else { ty }, name, unpacked }
++            })
++            .collect()
++    }
++
++    /// What the call `path` ends with is used for.
++    fn result(&self, path: &[Node<'_, '_>]) -> Result_ {
++        let mut at = path.len();
++        while at > 0 {
++            at -= 1;
++            match path[at] {
++                Node::Call(_)
++                | Node::Expression(_)
++                | Node::Parenthesized(_)
++                | Node::MethodCall(_)
++                | Node::NullSafeMethodCall(_)
++                | Node::StaticMethodCall(_)
++                | Node::FunctionCall(_) => {}
++                Node::ExpressionStatement(_) => return Result_::Unused,
++                Node::Return(_) => {
++                    let hint = path[..at].iter().rev().find_map(|node| match node {
++                        Node::Function(f) => Some(f.return_type_hint.as_ref()),
++                        Node::Method(m) => Some(m.return_type_hint.as_ref()),
++                        Node::Closure(c) => Some(c.return_type_hint.as_ref()),
++                        _ => None,
++                    });
++                    let Some(Some(hint)) = hint else { return Result_::Unknown };
++                    let text = text_of(self.content, hint.hint.span());
++                    // `self` and `static` mean another class there.
++                    if ["self", "static", "parent"].iter().any(|t| text.to_ascii_lowercase().contains(t)) {
++                        return Result_::Unknown;
++                    }
++                    let ctx = self.backend.file_context_at(self.uri, hint.span().start.offset);
++                    let ty = PhpType::parse(text)
++                        .resolve_names(&|name| resolve_to_fqn(name, &ctx.use_map, &ctx.namespace));
++                    return Result_::Type(ty);
++                }
++                Node::UnaryPrefix(unary) if matches!(unary.operator, UnaryPrefixOperator::Not(_)) => {
++                    return Result_::Type(PhpType::bool());
++                }
++                Node::Foreach(_) => return Result_::Type(PhpType::parse("iterable")),
++                Node::If(_) | Node::While(_) => return Result_::Type(PhpType::bool()),
++                _ => return Result_::Unknown,
++            }
++        }
++        Result_::Unknown
++    }
++
++    fn class(&self, name: &str) -> Option<Arc<ClassInfo>> {
++        let loader = self.loaders.resolved_class_loader();
++        loader(Fqn::new(name))
++    }
++
++    /// The class an object is of, when it can only be one.
++    fn receiver(&self, object: &Expression<'_>) -> Option<Receiver> {
++        let own = self.backend.class_at_offset(self.uri, object.span().start.offset);
++        if let Expression::Variable(Variable::Direct(var)) = object
++            && var.name == b"$this"
++        {
++            return Some(Receiver { class: own?, inside: true, shared: false });
++        }
++        let ty = self.type_of(object)?;
++        let ty = ty.non_null_type().unwrap_or(ty);
++        let names = ty.top_level_class_names();
++        let [name] = names.as_slice() else { return None };
++        if ty.to_string().contains('|') {
++            return None;
++        }
++        let class = self.class(name)?;
++        let inside = own.is_some_and(|own| own.fqn() == class.fqn());
++        Some(Receiver { class, inside, shared: false })
++    }
++
++    /// The class before a `::`.
++    fn static_receiver(&self, class: &Expression<'_>) -> Option<Receiver> {
++        let own = self.backend.class_at_offset(self.uri, class.span().start.offset);
++        match class {
++            Expression::Self_(_) => Some(Receiver { class: own?, inside: true, shared: false }),
++            Expression::Static(_) => Some(Receiver { class: own?, inside: true, shared: true }),
++            Expression::Parent(_) => {
++                Some(Receiver { class: self.class(own?.parent_class.as_ref()?)?, inside: false, shared: true })
++            }
++            Expression::Identifier(name) => {
++                let class = self.class(&self.fqn(name))?;
++                let inside = own.is_some_and(|own| own.fqn() == class.fqn());
++                Some(Receiver { class, inside, shared: false })
++            }
++            _ => None,
++        }
++    }
++
++    fn fqn(&self, name: &Identifier<'_>) -> String {
++        let ctx = self.backend.file_context_at(self.uri, name.span().start.offset);
++        resolve_to_fqn(bytes_to_str(name.value()), &ctx.use_map, &ctx.namespace)
++    }
++
++    /// Declares `member` in the class, unless it exists, may exist, or can't be there.
++    fn member(&self, to: &Receiver, name: &str, member: Member, is_static: bool) -> Option<(String, WorkspaceEdit)> {
++        let class = &to.class;
++        let loader = self.loaders.resolved_class_loader();
++        let full = crate::virtual_members::resolve_class_fully_cached(class, loader, &self.backend.resolved_class_cache);
++        // A parent that isn't known may declare it.
++        if !crate::inheritance::ancestry::ancestors_load(class, loader) {
++            return None;
++        }
++        let magic = |names: &[&str]| names.iter().any(|name| full.get_method_ci(name).is_some());
++        let taken = match member {
++            Member::Method { .. } => {
++                full.get_method_ci(name).is_some() || magic(if is_static { &["__callStatic", "__call"] } else { &["__call"] })
++            }
++            Member::Property { .. } => full.get_property(name).is_some() || (!is_static && magic(&["__get", "__set"])),
++            Member::Constant => full.get_constant(name).is_some(),
++        };
++        if taken {
++            return None;
++        }
++        let kind = class.kind;
++        let fits = match member {
++            Member::Method { .. } => true,
++            Member::Property { .. } => {
++                matches!(kind, ClassLikeKind::Class | ClassLikeKind::Trait) && !class.is_readonly
++            }
++            Member::Constant => kind != ClassLikeKind::Trait || (self.version.major, self.version.minor) >= (8, 2),
++        };
++        if !fits {
++            return None;
++        }
++        let target_uri = match self.backend.class_at_offset(self.uri, class.keyword_offset) {
++            Some(own) if own.fqn() == class.fqn() => self.uri.to_string(),
++            _ => self.backend.find_class_file_uri(&class.fqn(), self.uri)?,
++        };
++        if !self.backend.is_editable_uri(&target_uri) {
++            return None;
++        }
++        let content = self.backend.get_file_content(&target_uri)?;
++        let ctx = self.backend.file_context_at(&target_uri, class.start_offset);
++        let indent = detect_class_indent(&content, class);
++        let short = |ty: &PhpType| {
++            shorten(ty, &ctx.use_map, &ctx.namespace)
++        };
++        let visibility = match (to.inside, to.shared) {
++            _ if kind == ClassLikeKind::Interface => "public",
++            (_, true) => "protected",
++            (true, _) => "private",
++            _ => "public",
++        };
++        let fixed = if is_static { "static " } else { "" };
++        let is_case = matches!(member, Member::Constant) && kind == ClassLikeKind::Enum;
++        let (title, text) = match &member {
++            Member::Method { params, result } => {
++                let (head, body) = function_text(name, params, result, self.version, &short);
++                let body = match kind {
++                    ClassLikeKind::Interface => ";".to_string(),
++                    _ => format!("\n{indent}{{\n{}{indent}}}", body.map(|b| format!("{indent}{indent}{b}\n")).unwrap_or_default()),
++                };
++                ("method", format!("{indent}{visibility} {fixed}{head}{body}"))
++            }
++            Member::Property { ty, value } => {
++                let ty = ty.as_ref().map(|ty| format!("{} ", short(ty))).unwrap_or_default();
++                let value = value.map(|v| format!(" = {v}")).unwrap_or_default();
++                ("property", format!("{indent}{visibility} {fixed}{ty}${name}{value};"))
++            }
++            Member::Constant if is_case => {
++                let value = match class.backed_type {
++                    None => String::new(),
++                    Some(BackedEnumType::String) => format!(" = '{}'", name.to_lowercase()),
++                    // Which number is free, and what it means, only the author knows.
++                    Some(_) => return None,
++                };
++                ("case", format!("{indent}case {name}{value};"))
++            }
++            Member::Constant => ("constant", format!("{indent}{visibility} const {name} = null;")),
++        };
++        let edit = crate::parser::with_parsed_program(&content, "create_from_use", |program, content| {
++            insertion(program, content, class, &member, is_case, &text)
++        })?;
++        let sigil = if matches!(member, Member::Property { .. }) { "$" } else { "" };
++        let note = if title == "constant" { ", with the value null" } else { "" };
++        Some((
++            format!("Create {title} '{sigil}{name}' in {}{note}", class.name),
++            super::single_file_edit(target_uri.parse().ok()?, vec![edit]),
++        ))
++    }
++
++    /// Declares a class of this name in the file where it is looked for.
++    fn new_class(&self, fqn: &str, kind: NewClass, params: Vec<Param>) -> Option<(String, WorkspaceEdit)> {
++        let fqn = fqn.trim_start_matches('\\');
++        if self.class(fqn).is_some() || !self.backend.caps().file_create {
++            return None;
++        }
++        let here = crate::util::uri_to_path(self.uri)?;
++        let (space, name) = fqn.rsplit_once('\\').map_or((None, fqn), |(space, name)| (Some(space), name));
++        let root = self.backend.workspace_root().read().clone()?;
++        let mapped = {
++            let mappings = self.backend.psr4_mappings().read();
++            crate::composer::psr4_path_for_class(&mappings, &root, fqn)
++        };
++        // Without a PSR-4 place, a class of the same namespace goes beside this file.
++        let own = self.backend.file_context_at(self.uri, self.at).namespace.clone();
++        let path = match mapped {
++            Some(path) => path,
++            None if own.as_deref() == space => here.parent()?.join(format!("{name}.php")),
++            None => return None,
++        };
++        let uri = crate::util::path_to_uri(&path);
++        if path.exists() || !self.backend.is_editable_uri(&uri) {
++            return None;
++        }
++        let strict = super::create_test::has_strict_types(self.content);
++        let space_of = space.map(str::to_string);
++        let short = |ty: &PhpType| {
++            shorten(ty, &Default::default(), &space_of)
++        };
++        let (word, before, after) = match kind {
++            NewClass::Class => ("class", "", ""),
++            NewClass::Exception => ("class", "", " extends \\RuntimeException"),
++            NewClass::Interface => ("interface", "", ""),
++            NewClass::Trait => ("trait", "", ""),
++            NewClass::Attribute => ("class", "#[\\Attribute]\n", ""),
++        };
++        // An exception takes the arguments of its parent.
++        let body = if params.is_empty() || !matches!(kind, NewClass::Class | NewClass::Attribute) {
++            String::new()
++        } else {
++            let (head, _) = function_text("__construct", &params, &Result_::Unknown, self.version, &short);
++            format!("    public {head}\n    {{\n    }}\n")
++        };
++        let text = format!(
++            "<?php\n\n{}{}{before}{word} {name}{after}\n{{\n{body}}}\n",
++            if strict { "declare(strict_types=1);\n\n" } else { "" },
++            space.map(|space| format!("namespace {space};\n\n")).unwrap_or_default(),
++        );
++        Some((format!("Create {word} '{name}'"), create_file_edit(uri.parse().ok()?, text, Vec::new())))
++    }
++
++    /// Declares a function after the statement that calls it.
++    fn new_function(&self, path: &[Node<'_, '_>], call: &FunctionCall<'_>) -> Option<(String, WorkspaceEdit)> {
++        let Expression::Identifier(id) = call.function else { return None };
++        let written = bytes_to_str(id.value());
++        let ctx = self.backend.file_context_at(self.uri, id.span().start.offset);
++        let short_name = written.rsplit('\\').next()?;
++        let own = match &ctx.namespace {
++            Some(space) => format!("{space}\\{short_name}"),
++            None => short_name.to_string(),
++        };
++        // A name of another namespace belongs to another file.
++        if written.contains('\\') && resolve_to_fqn(written, &ctx.use_map, &ctx.namespace) != own
++            || self.backend.find_or_load_function(&[&own, short_name]).is_some()
++            || !self.backend.is_editable_uri(self.uri)
++        {
++            return None;
++        }
++        // Its place is after the outermost statement that isn't the namespace.
++        let list = path.iter().rposition(|n| matches!(n, Node::Namespace(_) | Node::Program(_)))?;
++        let after = path[list + 1..].iter().find(|n| matches!(n, Node::Statement(_)))?.span();
++        let short = |ty: &PhpType| {
++            shorten(ty, &ctx.use_map, &ctx.namespace)
++        };
++        let (head, body) =
++            function_text(short_name, &self.params(&call.argument_list), &self.result(path), self.version, &short);
++        let body = body.map(|b| format!("    {b}\n")).unwrap_or_default();
++        let at = offset_to_position(self.content, after.end.offset as usize);
++        let edit = TextEdit { range: Range::new(at, at), new_text: format!("\n\n{head}\n{{\n{body}}}") };
++        Some((
++            format!("Create function '{short_name}'"),
++            super::single_file_edit(self.uri.parse().ok()?, vec![edit]),
++        ))
++    }
++
++    /// The property an assignment, a counter or an array write needs.
++    fn property(&self, path: &[Node<'_, '_>], access: Span, inside: bool) -> Member {
++        let mut appended = false;
++        let mut plain = Member::Property { ty: None, value: None };
++        for node in path.iter().rev() {
++            match node {
++                Node::Expression(_) | Node::Access(_) | Node::PropertyAccess(_) | Node::StaticPropertyAccess(_) => {}
++                Node::ArrayAppend(append) if holds(append.array.span(), access.start.offset) => appended = true,
++                Node::ArrayAccess(element) if holds(element.array.span(), access.start.offset) => appended = true,
++                Node::Assignment(assignment) if holds(assignment.lhs.span(), access.start.offset) => {
++                    if appended {
++                        return Member::Property { ty: Some(PhpType::array()), value: Some("[]") };
++                    }
++                    let AssignmentOperator::Assign(_) = assignment.operator else {
++                        let (ty, value) = match assignment.operator {
++                            AssignmentOperator::Concat(_) => ("string", "''"),
++                            AssignmentOperator::Addition(_) | AssignmentOperator::Subtraction(_) => match self
++                                .type_of(assignment.rhs)
++                                .and_then(|ty| ty.to_native_hint())
++                                .as_deref()
++                            {
++                                Some("float") => ("float", "0.0"),
++                                Some("int") => ("int", "0"),
++                                _ => return plain,
++                            },
++                            _ => return plain,
++                        };
++                        return Member::Property { ty: Some(PhpType::parse(ty)), value: Some(value) };
++                    };
++                    let Some(ty) = self
++                        .type_of(assignment.rhs)
++                        .and_then(|ty| declarable(&ty, self.version))
++                        // PHP knows it for parameters only.
++                        .filter(|ty| !ty.to_string().contains("callable"))
++                    else {
++                        return plain;
++                    };
++                    let in_constructor = inside
++                        && path.iter().any(|node| {
++                            matches!(node, Node::Method(m) if m.name.value.eq_ignore_ascii_case(b"__construct"))
++                        });
++                    // Read before that assignment, a typed property without a value is an error.
++                    if in_constructor {
++                        return Member::Property { ty: Some(ty), value: None };
++                    }
++                    return Member::Property { ty: Some(ty.or_null()), value: Some("null") };
++                }
++                Node::UnaryPostfix(_) => {
++                    return Member::Property { ty: Some(PhpType::int()), value: Some("0") };
++                }
++                Node::UnaryPrefix(unary)
++                    if matches!(
++                        unary.operator,
++                        UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_)
++                    ) =>
++                {
++                    return Member::Property { ty: Some(PhpType::int()), value: Some("0") };
++                }
++                Node::Foreach(each) if holds(each.expression.span(), access.start.offset) => {
++                    plain = Member::Property { ty: Some(PhpType::array()), value: Some("[]") };
++                    return plain;
++                }
++                _ => return plain,
++            }
++        }
++        plain
++    }
++
++    fn create(&self, program: &Program<'_>) -> Option<(String, WorkspaceEdit)> {
++        let at = self.at;
++        let mut path = path_to(program, (at, at));
++        // A name that ends where the next token starts.
++        if at > 0 && !self.content[at as usize..].starts_with(|c: char| c == '_' || c == '$' || c == '\\' || c.is_alphanumeric()) {
++            path = path_to(program, (at - 1, at));
++        }
++        let on = |selector: &ClassLikeMemberSelector<'_>| match selector {
++            ClassLikeMemberSelector::Identifier(name) if holds(name.span, at) => {
++                Some(bytes_to_str(name.value).to_string())
++            }
++            _ => None,
++        };
++        for i in (0..path.len()).rev() {
++            let up_to = &path[..=i];
++            match path[i] {
++                Node::MethodCall(call) => {
++                    let name = on(&call.method)?;
++                    let member = Member::Method { params: self.params(&call.argument_list), result: self.result(up_to) };
++                    return self.member(&self.receiver(call.object)?, &name, member, false);
++                }
++                Node::NullSafeMethodCall(call) => {
++                    let name = on(&call.method)?;
++                    let member = Member::Method { params: self.params(&call.argument_list), result: self.result(up_to) };
++                    return self.member(&self.receiver(call.object)?, &name, member, false);
++                }
++                Node::StaticMethodCall(call) if holds(call.method.span(), at) => {
++                    let name = on(&call.method)?;
++                    let member = Member::Method { params: self.params(&call.argument_list), result: self.result(up_to) };
++                    let to = self.static_receiver(call.class)?;
++                    let in_static = path.iter().any(|node| {
++                        matches!(node, Node::Method(m) if m.modifiers.iter().any(|m| m.is_static()))
++                    });
++                    return self.member(&to, &name, member, in_static || !matches!(call.class, Expression::Parent(_)));
++                }
++                Node::PropertyAccess(access) => {
++                    let name = on(&access.property)?;
++                    let to = self.receiver(access.object)?;
++                    let member = self.property(up_to, access.span(), to.inside);
++                    return self.member(&to, &name, member, false);
++                }
++                Node::NullSafePropertyAccess(access) => {
++                    let name = on(&access.property)?;
++                    let member = Member::Property { ty: None, value: None };
++                    return self.member(&self.receiver(access.object)?, &name, member, false);
++                }
++                Node::StaticPropertyAccess(access) if holds(access.property.span(), at) => {
++                    let Variable::Direct(var) = &access.property else { return None };
++                    let name = bytes_to_str(var.name).trim_start_matches('$').to_string();
++                    let to = self.static_receiver(access.class)?;
++                    let member = self.property(up_to, access.span(), false);
++                    return self.member(&to, &name, member, true);
++                }
++                Node::ClassConstantAccess(access) if holds(access.constant.span(), at) => {
++                    let ClassLikeConstantSelector::Identifier(name) = &access.constant else { return None };
++                    let name = bytes_to_str(name.value);
++                    if name.eq_ignore_ascii_case("class") {
++                        return None;
++                    }
++                    return self.member(&self.static_receiver(access.class)?, name, Member::Constant, false);
++                }
++                Node::FunctionCall(call) if holds(call.function.span(), at) => {
++                    return self.new_function(up_to, call);
++                }
++                Node::Identifier(id) => {
++                    // The name of a function is one too.
++                    let Some((kind, params)) = self.class_use(&path[..i], id) else { continue };
++                    return self.new_class(&self.fqn(id), kind, params);
++                }
++                Node::Statement(_) | Node::ClassLikeMember(_) | Node::Argument(_) => return None,
++                _ => {}
++            }
++        }
++        None
++    }
++
++    /// What a class name stands for where it is used, and what it is created with.
++    fn class_use(&self, path: &[Node<'_, '_>], id: &Identifier<'_>) -> Option<(NewClass, Vec<Param>)> {
++        let class = |kind| Some((kind, Vec::new()));
++        let is_it = |e: &Expression<'_>| e.span() == id.span();
++        for (i, node) in path.iter().enumerate().rev() {
++            match node {
++                Node::Expression(_) | Node::Hint(_) | Node::NullableHint(_) | Node::UnionHint(_) => {}
++                Node::Instantiation(new) if is_it(new.class) => {
++                    let thrown = path[..i].iter().rev().find(|n| !matches!(n, Node::Expression(_)));
++                    if matches!(thrown, Some(Node::Throw(_))) {
++                        return class(NewClass::Exception);
++                    }
++                    let params = new.argument_list.as_ref().map(|list| self.params(list));
++                    return Some((NewClass::Class, params.unwrap_or_default()));
++                }
++                Node::TryCatchClause(_) => return class(NewClass::Exception),
++                Node::Implements(_) => return class(NewClass::Interface),
++                Node::Extends(_) => {
++                    let interface = path[..i].iter().rev().find_map(|n| match n {
++                        Node::Interface(_) => Some(true),
++                        Node::Class(_) | Node::AnonymousClass(_) => Some(false),
++                        _ => None,
++                    });
++                    return class(if interface? { NewClass::Interface } else { NewClass::Class });
++                }
++                Node::TraitUse(_) => return class(NewClass::Trait),
++                Node::Attribute(_) => return class(NewClass::Attribute),
++                Node::StaticMethodCall(call) if is_it(call.class) => return class(NewClass::Class),
++                Node::StaticPropertyAccess(access) if is_it(access.class) => return class(NewClass::Class),
++                Node::ClassConstantAccess(access) if is_it(access.class) => return class(NewClass::Class),
++                Node::Binary(binary) if binary.operator.is_instanceof() && is_it(binary.rhs) => {
++                    return class(NewClass::Class);
++                }
++                Node::FunctionLikeParameter(_) | Node::FunctionLikeReturnTypeHint(_) | Node::PlainProperty(_) => {
++                    return class(NewClass::Class);
++                }
++                _ => return None,
++            }
++        }
++        None
++    }
++}
++
++/// `function name(…): type`, and the statement its body needs.
++fn function_text(
++    name: &str,
++    params: &[Param],
++    result: &Result_,
++    version: PhpVersion,
++    short: &dyn Fn(&PhpType) -> String,
++) -> (String, Option<&'static str>) {
++    let params: Vec<String> = params
++        .iter()
++        .map(|p| {
++            let ty = p.ty.as_ref().map(|ty| format!("{} ", short(ty))).unwrap_or_default();
++            format!("{ty}{}${}", if p.unpacked { "..." } else { "" }, p.name)
++        })
++        .collect();
++    let (returns, body) = match result {
++        _ if name == "__construct" => (String::new(), None),
++        Result_::Unused => (": void".to_string(), None),
++        Result_::Type(ty) => {
++            let known = declarable(ty, version).map(|ty| format!(": {}", short(&ty)));
++            (known.unwrap_or_default(), Some("throw new \\LogicException('Not implemented yet');"))
++        }
++        Result_::Unknown => (String::new(), Some("throw new \\LogicException('Not implemented yet');")),
++    };
++    (format!("function {name}({}){returns}", params.join(", ")), body)
++}
++
++/// Where the new member goes: a method at the end, the rest after the last of their kind.
++fn insertion(
++    program: &Program<'_>,
++    content: &str,
++    class: &ClassInfo,
++    member: &Member,
++    is_case: bool,
++    text: &str,
++) -> Option<TextEdit> {
++    let path = path_to(program, (class.end_offset - 1, class.end_offset));
++    let (open, members, close) = path.iter().rev().find_map(|node| match node {
++        Node::Class(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::AnonymousClass(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::Interface(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::Trait(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::Enum(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        _ => None,
++    })?;
++    let edit = |from: usize, to: usize, text: String| {
++        let range = Range::new(offset_to_position(content, from), offset_to_position(content, to));
++        Some(TextEdit { range, new_text: text })
++    };
++    let (open, close) = (open.end.offset as usize, close.start.offset as usize);
++    let ends_at = |wanted: &dyn Fn(&ClassLikeMember<'_>) -> bool| {
++        members.iter().filter(|m| wanted(m)).last().map(|m| m.span().end.offset as usize)
++    };
++    let is_property = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::Property(_));
++    let is_constant = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::Constant(_));
++    let is_enum_case = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::EnumCase(_));
++    let is_trait_use = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::TraitUse(_));
++    let (beside, before) = match member {
++        // After the last member and what is written behind it.
++        Member::Method { .. } => (None, ends_at(&|_| true)),
++        Member::Property { .. } => (ends_at(&is_property), ends_at(&is_constant).max(ends_at(&is_trait_use))),
++        Member::Constant if is_case => (ends_at(&is_enum_case), None),
++        Member::Constant => (ends_at(&is_constant), ends_at(&is_enum_case).max(ends_at(&is_trait_use))),
++    };
++    // A comment behind a member stays with it.
++    let line_end = |at: usize| {
++        let line = content[at..close].lines().next().unwrap_or("");
++        let rest = line.trim();
++        if rest.starts_with("//") || rest.starts_with('#') || (rest.starts_with("/*") && rest.ends_with("*/")) {
++            at + line.trim_end().len()
++        } else {
++            at
++        }
++    };
++    let gap = |at: usize| if content[at..close].trim().is_empty() { "" } else { "\n" };
++    // The closing brace goes to a line of its own.
++    let closing = |at: usize| if content[at..close].contains('\n') { "" } else { "\n" };
++    if members.is_empty() && content[open..close].trim().is_empty() {
++        let line = content[..close].rfind('\n').map_or(0, |i| i + 1);
++        let margin: String = content[line..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
++        return edit(open, close, format!("\n{text}\n{margin}"));
++    }
++    if let Some(at) = beside.map(line_end) {
++        return edit(at, at, format!("\n{text}{}", closing(at)));
++    }
++    if let Some(at) = before.map(line_end) {
++        return edit(at, at, format!("\n\n{text}{}", closing(at)));
++    }
++    edit(open, open, format!("\n{text}{}", gap(open)))
++}
++
++impl Backend {
++    pub(crate) fn collect_create_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        let at = position_to_byte_offset(content, params.range.start) as u32;
++        let end = position_to_byte_offset(content, params.range.end);
++        // A selection of more than a name asks for something else.
++        let name = |c: char| c == '_' || c == '$' || c == '\\' || c.is_alphanumeric();
++        if !content[at as usize..end].chars().all(name) {
++            return;
++        }
++        let ctx = self.file_context(uri);
++        let _parse_guard = crate::parser::with_parse_cache(content);
++        let loaders = self.file_loaders(&ctx);
++        let site = Site { backend: self, uri, content, loaders: &loaders, version: self.php_version(), at };
++        let created = crate::parser::with_parsed_program(content, "create_from_use", |program, _| {
++            if !program.errors.is_empty() {
++                return None;
++            }
++            site.create(program)
++        });
++        if let Some((title, edit)) = created {
++            out.push(CodeActionResponse::CodeAction(CodeAction {
++                title,
++                kind: Some(CodeActionKind::QuickFix),
++                edit: Some(edit),
++                ..CodeAction::default()
++            }));
++        }
++    }
++}
+diff --git a/src/code_actions/create_test.rs b/src/code_actions/create_test.rs
+index d2f13b9..3a6325a 100644
+--- a/src/code_actions/create_test.rs
++++ b/src/code_actions/create_test.rs
+@@ -226,7 +226,7 @@ fn base_test_case(backend: &Backend, test_root: &Path, test_path: &Path) -> Opti
+ }
+ 
+ /// Whether `content` declares `strict_types=1`, which the test then does too.
+-fn has_strict_types(content: &str) -> bool {
++pub(super) fn has_strict_types(content: &str) -> bool {
+     content.split("declare").skip(1).take(3).any(|rest| {
+         let compact: String = rest
+             .chars()
 diff --git a/src/code_actions/dispatch.rs b/src/code_actions/dispatch.rs
-index 9927ce0..4eb5fca 100644
+index 9927ce0..8d10fe9 100644
 --- a/src/code_actions/dispatch.rs
 +++ b/src/code_actions/dispatch.rs
-@@ -163,6 +163,8 @@ static COLLECTORS: &[Collector] = &[
+@@ -163,6 +163,9 @@ static COLLECTORS: &[Collector] = &[
          &["quickfix", "refactor.rewrite"],
          Backend::collect_remove_parameter_actions,
      ),
++    skip_in_template(QUICKFIX, Backend::collect_create_actions),
 +    skip_in_template(REWRITE, Backend::collect_delete_actions),
 +    skip_in_template(REFACTOR, Backend::collect_override_actions),
      offer(REWRITE, Backend::collect_generate_constructor_actions),
@@ -2772,10 +3559,18 @@ index fe24d82..79b4f68 100644
          let s = expr.span();
          (s.start.offset, s.end.offset) == span
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..5dd5d08 100644
+index a8787d0..2344393 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
-@@ -154,6 +154,7 @@ mod promote_constructor_param;
+@@ -126,6 +126,7 @@ mod convert_to_closure;
+ mod convert_to_instance_variable;
+ mod convert_to_interpolation;
+ pub(crate) mod create_missing_view;
++mod create_from_use;
+ mod create_test;
+ pub(crate) mod cursor_context;
+ mod data_provider_fixes;
+@@ -154,6 +155,7 @@ mod promote_constructor_param;
  mod pull_up_method;
  mod remove_incompatible_method_tag;
  mod remove_parameter;
@@ -4080,6 +4875,26 @@ index 045bebe..71e0a6f 100644
          let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
          let excludes = self.diagnostic_excludes();
          uris.retain(|uri| {
+diff --git a/src/indexing/watch.rs b/src/indexing/watch.rs
+index ede1336..5065321 100644
+--- a/src/indexing/watch.rs
++++ b/src/indexing/watch.rs
+@@ -155,6 +155,15 @@ impl Backend {
+         }
+         self.note_magento_component_changes(changes.iter().map(|change| change.uri.as_str()));
+         let theme_hooks_changed = self.note_drupal_theme_watched_changes(&changes);
++        // An open file that changes on disk was saved, by a client that has no
++        // other way to say so.
++        for change in changes.iter().filter(|c| c.kind == FileChangeType::Changed) {
++            let uri = change.uri.as_str();
++            if self.open_files.read().contains_key(uri) && !self.is_resource_uri(uri) {
++                self.parse_pending_edit(uri);
++                self.schedule_diagnostics_for_open_files(uri);
++            }
++        }
+         let mut batch = self.classify_watched_changes(&changes, root);
+         if batch.is_empty() {
+             if theme_hooks_changed {
 diff --git a/src/lib.rs b/src/lib.rs
 index 7202006..92718f9 100644
 --- a/src/lib.rs

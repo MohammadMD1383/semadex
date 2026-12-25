@@ -21,6 +21,7 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_edit.go` | Edits across files, with imports added and dropped |
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
+| `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
