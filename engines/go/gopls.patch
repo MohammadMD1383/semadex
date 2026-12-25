@@ -1,0 +1,345 @@
+diff --git a/internal/cache/cache.go b/internal/cache/cache.go
+index 4803576..e8669a8 100644
+--- a/internal/cache/cache.go
++++ b/internal/cache/cache.go
+@@ -58,7 +58,8 @@ import (
+ //
+ // For more details on this technique, see:
+ // https://blog.twitch.tv/en/2019/04/10/go-memory-ballast-how-i-learnt-to-stop-worrying-and-love-the-heap/
+-var ballast = make([]byte, 100*1e6)
++//
++// semadex: no ballast; see server/semadex_diagnostics.go.
+ 
+ // New Creates a new cache for gopls operation results, using the given file
+ // set, shared store, and session options.
+diff --git a/internal/cache/parse_cache.go b/internal/cache/parse_cache.go
+index 51b3c0f..5b26c23 100644
+--- a/internal/cache/parse_cache.go
++++ b/internal/cache/parse_cache.go
+@@ -71,6 +71,10 @@ const (
+ 	// Always keep 100 recent files, independent of their wall-clock age, to
+ 	// optimize the case where the user resumes editing after a delay.
+ 	parseCacheMinFiles = 100
++
++	// semadex: but never keep files with more source text than this. Their syntax trees take 10 to
++	// 20 times as much memory, and a check of the whole workspace parses everything.
++	parseCacheMaxBytes = 12 << 20
+ )
+ 
+ // parsePadding is additional padding allocated to allow for increases in
+@@ -103,6 +107,7 @@ type parseCache struct {
+ 	lru      queue  // min-atime priority queue of *parseCacheEntry
+ 	clock    uint64 // clock time, incremented when the cache is updated
+ 	nextBase int    // base offset for the next parsed file
++	bytes    int    // sum of the entries' sizes
+ }
+ 
+ // newParseCache creates a new parse cache and starts a goroutine to garbage
+@@ -134,6 +139,7 @@ type parseKey struct {
+ type parseCacheEntry struct {
+ 	key      parseKey
+ 	hash     file.Hash
++	size     int
+ 	promise  *memoize.Promise // memoize.Promise[*parsego.File]
+ 	atime    uint64           // clock time of last access, for use in LRU sorting
+ 	walltime time.Time        // actual time of last access, for use in time-based eviction; too coarse for LRU on some systems
+@@ -190,6 +196,7 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
+ 				// A cache hit, for a different version. Delete it.
+ 				delete(c.m, e.key)
+ 				heap.Remove(&c.lru, e.lruIndex)
++				c.bytes -= e.size
+ 			}
+ 		}
+ 
+@@ -237,12 +244,19 @@ func (c *parseCache) startParse(mode parser.Mode, purgeFuncBodies bool, fhs ...f
+ 		e := &parseCacheEntry{
+ 			key:      key,
+ 			hash:     fh.Identity().Hash,
++			size:     len(content),
+ 			promise:  promise,
+ 			atime:    c.clock,
+ 			walltime: walltime,
+ 		}
+ 		c.m[e.key] = e
+ 		heap.Push(&c.lru, e)
++		c.bytes += e.size
++	}
++	for c.bytes > parseCacheMaxBytes && c.lru[0].atime < c.clock {
++		e := heap.Pop(&c.lru).(*parseCacheEntry)
++		delete(c.m, e.key)
++		c.bytes -= e.size
+ 	}
+ 
+ 	if len(c.m) != len(c.lru) {
+@@ -277,6 +291,7 @@ func (c *parseCache) gcOnce() {
+ 		e := heap.Pop(&c.lru).(*parseCacheEntry)
+ 		if now.Sub(e.walltime) >= c.expireAfter {
+ 			delete(c.m, e.key)
++			c.bytes -= e.size
+ 		} else {
+ 			heap.Push(&c.lru, e)
+ 			break
+diff --git a/internal/cache/session.go b/internal/cache/session.go
+index 117190f..8d982b1 100644
+--- a/internal/cache/session.go
++++ b/internal/cache/session.go
+@@ -43,7 +43,7 @@ func NewSession(ctx context.Context, c *Cache) *Session {
+ 		cache:       c,
+ 		gocmdRunner: &gocommand.Runner{},
+ 		overlayFS:   newOverlayFS(c),
+-		parseCache:  newParseCache(1 * time.Minute), // keep recently parsed files for a minute, to optimize typing CPU
++		parseCache:  newParseCache(20 * time.Second), // keep recently parsed files for a while, to optimize typing CPU
+ 		viewMap:     make(map[protocol.DocumentURI]*View),
+ 	}
+ 	event.Log(ctx, "New session", KeyCreateSession.Of(s))
+diff --git a/internal/filecache/filecache.go b/internal/filecache/filecache.go
+index 4fe5565..9eed73e 100644
+--- a/internal/filecache/filecache.go
++++ b/internal/filecache/filecache.go
+@@ -75,7 +75,7 @@ func Start() {
+ // objects (written by [Get]). This avoids both repeated I/O and
+ // repeated deserialization for operations such as references or
+ // implementations that access the same entries many times.
+-var memCache = lru.New[memKey, any](100 * 1e6)
++var memCache = lru.New[memKey, any](32 * 1e6) // semadex: was 100 MB
+ 
+ type memKey struct {
+ 	kind string
+diff --git a/internal/golang/codeaction.go b/internal/golang/codeaction.go
+index 29217d2..131b1b0 100644
+--- a/internal/golang/codeaction.go
++++ b/internal/golang/codeaction.go
+@@ -511,7 +511,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
+ // refactorExtractFunction produces "Extract function" code actions.
+ // See [extractFunction] for command implementation.
+ func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error {
+-	if _, ok, _, _ := canExtractFunction(req.pgf.Cursor(), req.start, req.end); ok {
++	if _, ok, _, _ := canExtractFunction(req.pgf.Cursor(), req.start, req.end); ok && wholeStatements(req.pgf, req.start, req.end) {
+ 		req.addApplyFixAction("Extract function", fixExtractFunction, req.loc)
+ 	}
+ 	return nil
+@@ -520,7 +520,7 @@ func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error
+ // refactorExtractMethod produces "Extract method" code actions.
+ // See [extractMethod] for command implementation.
+ func refactorExtractMethod(ctx context.Context, req *codeActionsRequest) error {
+-	if _, ok, methodOK, _ := canExtractFunction(req.pgf.Cursor(), req.start, req.end); ok && methodOK {
++	if _, ok, methodOK, _ := canExtractFunction(req.pgf.Cursor(), req.start, req.end); ok && methodOK && wholeStatements(req.pgf, req.start, req.end) {
+ 		req.addApplyFixAction("Extract method", fixExtractMethod, req.loc)
+ 	}
+ 	return nil
+diff --git a/internal/golang/symbols.go b/internal/golang/symbols.go
+index b4bc7e2..0c0f39c 100644
+--- a/internal/golang/symbols.go
++++ b/internal/golang/symbols.go
+@@ -44,7 +44,7 @@ func DocumentSymbols(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
+ 			if err == nil {
+ 				// If function is a method, prepend the type of the method.
+ 				if decl.Recv != nil && len(decl.Recv.List) > 0 {
+-					fs.Name = fmt.Sprintf("(%s).%s", types.ExprString(decl.Recv.List[0].Type), fs.Name)
++					fs.Name = receiverName(decl) + "." + fs.Name // semadex: the name that people type
+ 				}
+ 				symbols = append(symbols, fs)
+ 			}
+diff --git a/internal/golang/workspace_symbol.go b/internal/golang/workspace_symbol.go
+index 53216fd..8e1d0fc 100644
+--- a/internal/golang/workspace_symbol.go
++++ b/internal/golang/workspace_symbol.go
+@@ -26,7 +26,7 @@ import (
+ 
+ // maxSymbols defines the maximum number of symbol results that should ever be
+ // sent in response to a client.
+-const maxSymbols = 100
++const maxSymbols = 1000 // semadex: it looks for the one that was asked for among them
+ 
+ // WorkspaceSymbolsOptions defines optional parameters of the [WorkspaceSymbols]
+ // function.
+@@ -419,7 +419,7 @@ func collectSymbols(ctx context.Context, snapshots []*cache.Snapshot, query stri
+ 	for i := range nmatchers {
+ 		go func(i int) {
+ 			matcher := buildMatcher(opts.Matcher, query)
+-			store := new(symbolStore)
++			store := &symbolStore{query: query}
+ 			// Assign files to workers in round-robin fashion.
+ 			for j := i; j < len(work); j += nmatchers {
+ 				matchFile(store, symbolizer, matcher, opts.Filter, work[j])
+@@ -458,7 +458,10 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+ 			continue
+ 		}
+ 
+-		symbolParts, score := symbolizer(space, sym.Name, f.mp, matcher)
++		_, score := symbolizer(space, sym.Name, f.mp, matcher)
++		if sym.Name[strings.LastIndexByte(sym.Name, '.')+1:] == store.query {
++			score *= 2 // semadex: exact names always make it into the results
++		}
+ 
+ 		// Check if the score is too low before applying any downranking.
+ 		if store.tooLow(score) {
+@@ -531,7 +534,7 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+ 		si := &scoredSymbol{
+ 			score: score,
+ 			info: protocol.SymbolInformation{
+-				Name:          strings.Join(symbolParts, ""),
++				Name:          sym.Name, // semadex: ContainerName has the package
+ 				Kind:          sym.Kind,
+ 				Location:      f.uri.Location(sym.Range),
+ 				ContainerName: string(f.mp.PkgPath),
+@@ -542,7 +545,8 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+ }
+ 
+ type symbolStore struct {
+-	res [maxSymbols]*scoredSymbol
++	res   [maxSymbols]*scoredSymbol
++	query string
+ }
+ 
+ // store inserts si into the sorted results, if si has a high enough score.
+diff --git a/internal/lsprpc/lsprpc.go b/internal/lsprpc/lsprpc.go
+index f5e7a27..1a57315 100644
+--- a/internal/lsprpc/lsprpc.go
++++ b/internal/lsprpc/lsprpc.go
+@@ -125,8 +125,9 @@ func (s *StreamServer) ServeStream(ctx context.Context, conn jsonrpc2.Conn) erro
+ 	conn.Go(ctx,
+ 		protocol.Handlers(
+ 			handshaker(session, executable, s.daemon,
+-				protocol.ServerHandler(svr,
+-					jsonrpc2.MethodNotFound))))
++				server.ReleaseWhenIdle( // semadex
++					protocol.ServerHandler(svr,
++						jsonrpc2.MethodNotFound)))))
+ 
+ 	if s.daemon {
+ 		log.Printf("Session %s: connected", session.ID())
+diff --git a/internal/server/code_action.go b/internal/server/code_action.go
+index d9e195f..bbce8e0 100644
+--- a/internal/server/code_action.go
++++ b/internal/server/code_action.go
+@@ -160,7 +160,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
+ 			actions = append(actions, fixes...)
+ 		}
+ 
+-		return actions, nil
++		return s.semadexActions(ctx, snapshot, fh, params.Range, actions, enabled)
+ 
+ 	case file.Go:
+ 		// diagnostic-bundled code actions
+@@ -210,7 +210,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
+ 			})
+ 		}
+ 
+-		return actions, nil
++		return s.semadexActions(ctx, snapshot, fh, params.Range, actions, enabled)
+ 
+ 	default:
+ 		// Unsupported file kind for a code action.
+@@ -238,6 +238,10 @@ func (s *server) ResolveCodeAction(ctx context.Context, ca *protocol.CodeAction)
+ 	ctx, done := event.Start(ctx, "server.ResolveCodeAction")
+ 	defer done()
+ 
++	if handled, err := s.semadexResolve(ctx, ca); handled {
++		return ca, err
++	}
++
+ 	// Only resolve the code action if there is Data provided.
+ 	var cmd protocol.Command
+ 	if ca.Data != nil {
+diff --git a/internal/server/command.go b/internal/server/command.go
+index fe318ab..5cfa1b8 100644
+--- a/internal/server/command.go
++++ b/internal/server/command.go
+@@ -995,7 +995,7 @@ func computeEditChange(ctx context.Context, snapshot *cache.Snapshot, uri protoc
+ 	// Sending a workspace edit to a closed file causes VS Code to open the
+ 	// file and leave it unsaved. We would rather apply the changes directly,
+ 	// especially to go.sum, which should be mostly invisible to the user.
+-	if !snapshot.IsOpen(uri) {
++	if !snapshot.IsOpen(uri) && collecting(ctx) == nil {
+ 		err := os.WriteFile(uri.Path(), newContent, 0666)
+ 		return protocol.DocumentChange{}, err
+ 	}
+@@ -1014,6 +1014,10 @@ func applyChanges(ctx context.Context, cli protocol.Client, changes []protocol.D
+ 	if len(changes) == 0 {
+ 		return nil
+ 	}
++	if c := collecting(ctx); c != nil {
++		*c = append(*c, changes...)
++		return nil
++	}
+ 	response, err := cli.ApplyEdit(ctx, &protocol.ApplyWorkspaceEditParams{
+ 		Edit: *protocol.NewWorkspaceEdit(changes...),
+ 	})
+diff --git a/internal/server/diagnostics.go b/internal/server/diagnostics.go
+index 43217a9..d86b439 100644
+--- a/internal/server/diagnostics.go
++++ b/internal/server/diagnostics.go
+@@ -57,17 +57,9 @@ func (s *server) Diagnostic(ctx context.Context, params *protocol.DocumentDiagno
+ 
+ 	jsonrpc2.Async(ctx) // allow asynchronous collection of diagnostics
+ 
+-	uri := fh.URI()
+-	kind := snapshot.FileKind(fh)
+-	var diagnostics []*cache.Diagnostic
+-	switch kind {
+-	case file.Go:
+-		diagnostics, err = golang.DiagnoseFile(ctx, snapshot, uri)
+-		if err != nil {
+-			return nil, err
+-		}
+-	default:
+-		return nil, fmt.Errorf("pull diagnostics not supported for this file kind")
++	diagnostics, err := s.fileDiagnosticsOf(ctx, snapshot, fh)
++	if err != nil {
++		return nil, err
+ 	}
+ 	return &protocol.DocumentDiagnosticReport{
+ 		Value: protocol.RelatedFullDocumentDiagnosticReport{
+@@ -223,6 +215,9 @@ func diagnosticsDelay(configured time.Duration, cause ModificationSource) time.D
+ // snapshot (or a subsequent snapshot in the same View) is eventually
+ // diagnosed.
+ func (s *server) diagnoseSnapshot(ctx context.Context, snapshot *cache.Snapshot, changedURIs []protocol.DocumentURI, delay time.Duration) {
++	if snapshot.Options().PullDiagnostics {
++		return // semadex: whoever asks for diagnostics pays for them
++	}
+ 	ctx, done := event.Start(ctx, "server.diagnoseSnapshot", snapshot.Labels()...)
+ 	defer done()
+ 
+diff --git a/internal/server/general.go b/internal/server/general.go
+index a50d700..8d707ff 100644
+--- a/internal/server/general.go
++++ b/internal/server/general.go
+@@ -116,7 +116,7 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
+ 		diagnosticProvider = &protocol.Or_ServerCapabilities_diagnosticProvider{
+ 			Value: protocol.DiagnosticOptions{
+ 				InterFileDependencies: true,
+-				WorkspaceDiagnostics:  false, // we don't support workspace/diagnostic
++				WorkspaceDiagnostics:  true,
+ 			},
+ 		}
+ 	}
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 3109084..4ef39ff 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -120,6 +120,9 @@ type server struct {
+ 
+ 	watchedFiles *watchedFileDebouncer
+ 
++	loadErrorMu sync.Mutex
++	loadError   string // semadex: last reported by reportLoadError
++
+ 	diagnosticsMu sync.Mutex // guards map and its values
+ 	diagnostics   map[protocol.DocumentURI]*fileDiagnostics
+ 
+diff --git a/internal/server/unimplemented.go b/internal/server/unimplemented.go
+index 24656ce..40ebd50 100644
+--- a/internal/server/unimplemented.go
++++ b/internal/server/unimplemented.go
+@@ -22,10 +22,6 @@ func (s *server) Declaration(context.Context, *protocol.DeclarationParams) (*pro
+ 	return nil, notImplemented("Declaration")
+ }
+ 
+-func (s *server) DiagnosticWorkspace(context.Context, *protocol.WorkspaceDiagnosticParams) (*protocol.WorkspaceDiagnosticReport, error) {
+-	return nil, notImplemented("DiagnosticWorkspace")
+-}
+-
+ func (s *server) DidChangeNotebookDocument(context.Context, *protocol.DidChangeNotebookDocumentParams) error {
+ 	return notImplemented("DidChangeNotebookDocument")
+ }

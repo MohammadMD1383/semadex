@@ -1,0 +1,931 @@
+// Part of semadex, not of gopls. See engines/go/README.md.
+
+package golang
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"go/types"
+	"slices"
+	"strings"
+
+	"golang.org/x/tools/go/ast/edge"
+	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/internal/astutil"
+)
+
+// This file changes signatures. The new one is given as Go text in which every added parameter or
+// result has a value, which existing calls pass and existing return statements return:
+//
+//	(ctx context.Context = context.TODO(), id int) (string, error = nil)
+//
+// Gopls can only remove and reorder parameters of a single function (change_signature.go). Here
+// the interface methods that a method implements, and their other implementations, change too.
+
+// A slot is one parameter or result of a signature.
+type slot struct {
+	name  string // "" or "_" if it has none
+	typ   ast.Expr
+	text  string // of typ
+	value string // for existing calls or returns, if the slot is new
+	old   int    // index in the old signature, or -1
+}
+
+func (s slot) blank() bool { return s.name == "" || s.name == "_" }
+
+func parseExprText(src string) (ast.Expr, int, error) {
+	fset := token.NewFileSet()
+	e, err := parser.ParseExprFrom(fset, "", src, parser.SkipObjectResolution)
+	if err != nil {
+		var list scanner.ErrorList
+		if errors.As(err, &list) && len(list) > 0 {
+			err = errors.New(list[0].Msg)
+		}
+		return nil, 0, err
+	}
+	return e, fset.File(e.Pos()).Base(), nil
+}
+
+// parseSignature reads "(params) results" with values. It returns the slots and the same text
+// without the values.
+func parseSignature(src string) (params, results []slot, paramText, resultText string, err error) {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("not a signature like `(ctx context.Context = context.TODO(), id int) error`: "+format, args...)
+	}
+	src = strings.TrimPrefix(strings.TrimSpace(src), "func")
+	src = strings.TrimSpace(src)
+	if !strings.HasPrefix(src, "(") {
+		return nil, nil, "", "", fail("it has to start with `(`")
+	}
+	// Take out "= value" of each slot: from a top-level "=" to the "," or ")" that ends the slot.
+	var (
+		fset   = token.NewFileSet()
+		tf     = fset.AddFile("", -1, len(src))
+		sc     scanner.Scanner
+		depth  int
+		clean  strings.Builder
+		values [2][]string // per list, per slot
+		list   = -1
+		at     int
+		eq     = -1
+	)
+	sc.Init(tf, []byte(src), nil, 0)
+	for {
+		pos, tok, lit := sc.Scan()
+		if tok == token.EOF || tok == token.SEMICOLON && lit == "\n" {
+			break
+		}
+		off := tf.Offset(pos)
+		ends := func() {
+			value := ""
+			if eq >= 0 {
+				value = strings.TrimSpace(src[eq+1 : off])
+				at, eq = off, -1
+			}
+			values[list] = append(values[list], value)
+		}
+		switch tok {
+		case token.LPAREN, token.LBRACK, token.LBRACE:
+			if depth == 0 && tok == token.LPAREN && list < 1 {
+				list++
+			}
+			depth++
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			depth--
+			if depth == 0 && list >= 0 && tok == token.RPAREN {
+				ends()
+			}
+		case token.COMMA:
+			if depth == 1 && list >= 0 {
+				ends()
+			}
+		case token.ASSIGN:
+			if depth == 1 && eq < 0 {
+				clean.WriteString(strings.TrimRight(src[at:off], " \t\n"))
+				eq = off
+			}
+		}
+	}
+	if eq >= 0 {
+		return nil, nil, "", "", fail("a value without an end")
+	}
+	clean.WriteString(src[at:])
+	text := clean.String()
+	expr, base, perr := parseExprText("func" + text)
+	if perr != nil {
+		return nil, nil, "", "", fail("%v", perr)
+	}
+	ft, ok := expr.(*ast.FuncType)
+	if !ok {
+		return nil, nil, "", "", fail("there is something after it")
+	}
+	cut := func(start, end token.Pos) string {
+		return ("func" + text)[int(start)-base : int(end)-base]
+	}
+	read := func(fields *ast.FieldList, values []string) []slot {
+		var out []slot
+		for id, f := range astutil.Fields(fields) {
+			s := slot{typ: f.Type, text: cut(f.Type.Pos(), f.Type.End()), old: -1}
+			if id != nil {
+				s.name = id.Name
+			}
+			if len(out) < len(values) {
+				s.value = values[len(out)]
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	params = read(ft.Params, values[0])
+	paramText = cut(ft.Params.Pos(), ft.Params.End())
+	if ft.Results != nil {
+		var v []string
+		if ft.Results.Opening.IsValid() {
+			v = values[1]
+		}
+		results = read(ft.Results, v)
+		resultText = cut(ft.Results.Pos(), ft.Results.End())
+	}
+	return params, results, paramText, resultText, nil
+}
+
+// oldSlots lists the slots of a declared signature.
+func oldSlots(f *changeFile, fields *ast.FieldList) []slot {
+	var out []slot
+	for id, field := range astutil.Fields(fields) {
+		s := slot{typ: field.Type, text: f.source(field.Type.Pos(), field.Type.End()), old: len(out)}
+		if id != nil {
+			s.name = id.Name
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// match finds for each new slot the old one it stands for: by name, and where there are no names
+// by type, in order. What matches nothing is new and needs a value.
+func match(new, old []slot, what string) error {
+	used := make([]bool, len(old))
+	for i := range new {
+		if new[i].blank() {
+			continue
+		}
+		for j := range old {
+			if !used[j] && old[j].name == new[i].name {
+				new[i].old, used[j] = j, true
+				break
+			}
+		}
+	}
+	for i := range new {
+		if new[i].old >= 0 || new[i].value != "" {
+			continue
+		}
+		for j := range old {
+			// A name on one side only is a name added or taken away.
+			if !used[j] && old[j].text == new[i].text && (old[j].blank() || new[i].blank()) {
+				new[i].old, used[j] = j, true
+				break
+			}
+		}
+	}
+	// The same number without names: types changed in place.
+	if len(new) == len(old) {
+		for i := range new {
+			if new[i].old < 0 && new[i].value == "" && !used[i] && new[i].blank() && old[i].blank() {
+				new[i].old, used[i] = i, true
+			}
+		}
+	}
+	for i, s := range new {
+		if s.old >= 0 {
+			if s.value != "" {
+				return fmt.Errorf("the %s `%s` exists already, so it can't be given a value", what, s.name)
+			}
+			continue
+		}
+		if s.value == "" {
+			if _, variadic := s.typ.(*ast.Ellipsis); variadic && i == len(new)-1 {
+				continue // nothing is passed for it
+			}
+			where := "calls pass"
+			if what == "result" {
+				where = "return statements return"
+			}
+			name := strings.TrimSpace(s.name + " " + s.text)
+			return fmt.Errorf("the new %s `%s` needs a value that existing %s, as in `%s = nil`; to change a name, use rename", what, name, where, name)
+		}
+	}
+	return nil
+}
+
+func same(new, old []slot) bool {
+	if len(new) != len(old) {
+		return false
+	}
+	for i, s := range new {
+		if s.old != i {
+			return false
+		}
+	}
+	return true
+}
+
+// A funcDecl is a declaration of a function, a method or an interface method.
+type funcDecl struct {
+	f    *changeFile
+	name *ast.Ident
+	typ  *ast.FuncType
+	body *ast.BlockStmt // nil in an interface
+	obj  *types.Func
+}
+
+func funcDeclAt(f *changeFile, rng protocol.Range) (*funcDecl, bool) {
+	cur, id, ok := f.identAt(rng)
+	if !ok {
+		return nil, false
+	}
+	obj, ok := f.pkg.TypesInfo().Defs[id].(*types.Func)
+	if !ok {
+		return nil, false
+	}
+	switch p := cur.Parent().Node().(type) {
+	case *ast.FuncDecl:
+		if p.Name == id {
+			return &funcDecl{f, id, p.Type, p.Body, obj}, true
+		}
+	case *ast.Field:
+		if t, ok := p.Type.(*ast.FuncType); ok {
+			return &funcDecl{f, id, t, nil, obj}, true
+		}
+	}
+	return nil, false
+}
+
+// scopePos is a place where the declaration's type parameters are in scope.
+func (d *funcDecl) scopePos() token.Pos {
+	if d.body != nil {
+		return d.body.Lbrace
+	}
+	return d.typ.End()
+}
+
+func (d *funcDecl) location() (protocol.Location, error) { return d.f.pgf.NodeLocation(d.name) }
+
+// signatureText is what the user edits.
+func (d *funcDecl) signatureText() string {
+	text := d.f.source(d.typ.Params.Pos(), d.typ.Params.End())
+	if d.typ.Results != nil {
+		text += " " + d.f.source(d.typ.Results.Pos(), d.typ.Results.End())
+	}
+	return text
+}
+
+// family returns the declaration and all others that must keep the same signature: the interface
+// methods it implements, their other implementations, and so on.
+func (c *changeSet) family(d *funcDecl) ([]*funcDecl, error) {
+	out := []*funcDecl{d}
+	if d.obj.Signature().Recv() == nil {
+		return out, nil
+	}
+	mine := make(map[protocol.DocumentURI]bool)
+	mps, err := c.snapshot.WorkspaceMetadata(c.ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, mp := range mps {
+		for _, uri := range mp.CompiledGoFiles {
+			mine[uri] = true
+		}
+	}
+	first, err := d.location()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[protocol.Location]bool{first: true}
+	for todo := []protocol.Location{first}; len(todo) > 0; todo = todo[1:] {
+		fh, err := c.snapshot.ReadFile(c.ctx, todo[0].URI)
+		if err != nil {
+			return nil, err
+		}
+		found, err := Implementation(c.ctx, c.snapshot, fh, todo[0].Range)
+		if err != nil {
+			return nil, err
+		}
+		for _, loc := range found {
+			if seen[loc] {
+				continue
+			}
+			seen[loc] = true
+			if !mine[loc.URI] {
+				return nil, fmt.Errorf("`%s` belongs to an interface outside this project (%s:%d), so its signature can't change", d.name.Name, c.show(loc.URI), loc.Range.Start.Line+1)
+			}
+			f, err := c.file(loc.URI)
+			if err != nil {
+				return nil, err
+			}
+			o, ok := funcDeclAt(f, loc.Range)
+			if !ok {
+				return nil, fmt.Errorf("`%s` is also provided by %s:%d, which is not a plain method", d.name.Name, c.show(loc.URI), loc.Range.Start.Line+1)
+			}
+			out = append(out, o)
+			todo = append(todo, loc)
+		}
+	}
+	return out, nil
+}
+
+// uses returns where the functions are used, declarations left out.
+func (c *changeSet) uses(ds []*funcDecl) ([]protocol.Location, error) {
+	declared := make(map[protocol.Location]bool)
+	for _, d := range ds {
+		loc, err := d.location()
+		if err != nil {
+			return nil, err
+		}
+		declared[loc] = true
+	}
+	seen := make(map[protocol.Location]bool)
+	var out []protocol.Location
+	for loc := range declared {
+		fh, err := c.snapshot.ReadFile(c.ctx, loc.URI)
+		if err != nil {
+			return nil, err
+		}
+		refs, err := References(c.ctx, c.snapshot, fh, loc.Range, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range refs {
+			if !declared[r] && !seen[r] {
+				seen[r] = true
+				out = append(out, r)
+			}
+		}
+	}
+	slices.SortFunc(out, protocol.CompareLocation)
+	return out, nil
+}
+
+// SemadexChangeSignature gives the function at loc the signature in text.
+func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc protocol.Location, text string) ([]protocol.DocumentChange, error) {
+	c := newChangeSet(ctx, snapshot)
+	f, err := c.file(loc.URI)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := funcDeclAt(f, loc.Range)
+	if !ok {
+		return nil, fmt.Errorf("there is no function declared here")
+	}
+	params, results, paramText, resultText, err := parseSignature(text)
+	if err != nil {
+		return nil, err
+	}
+	oldParams, oldResults := oldSlots(f, d.typ.Params), oldSlots(f, d.typ.Results)
+	if err := match(params, oldParams, "parameter"); err != nil {
+		return nil, err
+	}
+	if err := match(results, oldResults, "result"); err != nil {
+		return nil, err
+	}
+	if n := d.obj.Signature(); n.Variadic() {
+		last := len(oldParams) - 1
+		for i, p := range params {
+			if _, still := p.typ.(*ast.Ellipsis); p.old == last && (!still || i != len(params)-1) {
+				return nil, fmt.Errorf("`%s` takes any number of arguments, which has to stay so and stay last", p.name)
+			}
+		}
+	}
+	if d.obj.Signature().Recv() == nil && (d.name.Name == "main" && f.pkg.Metadata().Name == "main" || d.name.Name == "init") {
+		return nil, fmt.Errorf("the signature of `%s` is given by Go", d.name.Name)
+	}
+	ds, err := c.family(d)
+	if err != nil {
+		return nil, err
+	}
+	uses, err := c.uses(ds)
+	if err != nil {
+		return nil, err
+	}
+	var uris []protocol.DocumentURI
+	for _, u := range uses {
+		uris = append(uris, u.URI)
+	}
+	if err := c.load(uris); err != nil {
+		return nil, err
+	}
+	s := &signatureChange{c: c, d: d, params: params, results: results, oldParams: oldParams, oldResults: oldResults,
+		keepParams: same(params, oldParams), keepResults: same(results, oldResults)}
+	for _, u := range uses {
+		if err := s.use(u); err != nil {
+			return nil, err
+		}
+	}
+	for _, o := range ds {
+		if err := s.declaration(o, paramText, resultText); err != nil {
+			return nil, err
+		}
+	}
+	return c.changes()
+}
+
+type signatureChange struct {
+	c                       *changeSet
+	d                       *funcDecl
+	params, results         []slot
+	oldParams, oldResults   []slot
+	keepParams, keepResults bool // same slots in the same order
+}
+
+func (s *signatureChange) written(src string) located {
+	return located{s.c, s.d.f, s.d.scopePos(), src}
+}
+
+func isTypeParam(o types.Object) bool {
+	t, ok := o.(*types.TypeName)
+	return ok && is[*types.TypeParam](t.Type())
+}
+
+func (s *signatureChange) declaration(o *funcDecl, paramText, resultText string) error {
+	info := o.f.pkg.TypesInfo()
+	// Nothing may still use what goes away.
+	gone := func(fields *ast.FieldList, new []slot, what string) error {
+		kept := make(map[int]bool)
+		for _, n := range new {
+			kept[n.old] = true
+		}
+		i := 0
+		for id := range astutil.Fields(fields) {
+			if id != nil && !kept[i] && o.body != nil {
+				obj := info.Defs[id]
+				for use, u := range info.Uses {
+					if u == obj && obj != nil {
+						return fmt.Errorf("the %s `%s` is still used at %s", what, id.Name, s.c.at(o.f, use.Pos()))
+					}
+				}
+			}
+			i++
+		}
+		return nil
+	}
+	if err := gone(o.typ.Params, s.params, "parameter"); err != nil {
+		return err
+	}
+	if err := gone(o.typ.Results, s.results, "result"); err != nil {
+		return err
+	}
+	// Neither may a new name mean something else inside.
+	if o.body != nil {
+		scope := info.Scopes[o.typ]
+		for _, n := range slices.Concat(s.params, s.results) {
+			if n.old >= 0 || n.blank() {
+				continue
+			}
+			if scope != nil && scope.Lookup(n.name) != nil {
+				return fmt.Errorf("`%s` is already a name at %s", n.name, s.c.at(o.f, scope.Lookup(n.name).Pos()))
+			}
+			for use, u := range info.Uses {
+				if use.Name == n.name && use.Pos() > o.body.Pos() && use.End() < o.body.End() && u.Parent() != nil && (u.Parent() == o.f.pkg.Types().Scope() || u.Parent() == types.Universe || is[*types.PkgName](u)) {
+					return fmt.Errorf("the new name `%s` would hide what %s uses", n.name, s.c.at(o.f, use.Pos()))
+				}
+			}
+		}
+	}
+	at := o.typ.Pos()
+	write := func(fields *ast.FieldList, new []slot, given string) (string, error) {
+		if o == s.d {
+			// The user's own text, with imports for new types.
+			for _, n := range new {
+				if _, err := s.written(strings.TrimPrefix(n.text, "...")).in(o.f, at, isLocalType); err != nil {
+					return "", err
+				}
+			}
+			return given, nil
+		}
+		old := oldSlots(o.f, fields)
+		named := len(old) == 0 || old[0].name != ""
+		var list []slot
+		for _, n := range new {
+			w := slot{name: n.name}
+			if n.old >= 0 {
+				w = old[n.old]
+				if n.text == s.oldOf(fields, o)[n.old].text {
+					list = append(list, w)
+					continue
+				}
+			}
+			dots := ""
+			src := n.text
+			if t, ok := strings.CutPrefix(src, "..."); ok {
+				dots, src = "...", t
+			}
+			t, err := s.written(src).in(o.f, at, isTypeParam)
+			if err != nil {
+				return "", err
+			}
+			w.text = dots + t
+			list = append(list, w)
+		}
+		if len(old) == 0 {
+			named = slices.ContainsFunc(list, func(w slot) bool { return w.name != "" })
+		}
+		var out []string
+		for i, w := range list {
+			switch {
+			case !named:
+				out = append(out, w.text)
+			case i+1 < len(list) && list[i+1].text == w.text:
+				out = append(out, orBlank(w.name))
+			default:
+				out = append(out, orBlank(w.name)+" "+w.text)
+			}
+		}
+		return "(" + strings.Join(out, ", ") + ")", nil
+	}
+	params, err := write(o.typ.Params, s.params, paramText)
+	if err != nil {
+		return err
+	}
+	o.f.replace(o.typ.Params.Pos(), o.typ.Params.End(), params)
+	if o.typ.Results != nil || len(s.results) > 0 {
+		results, err := write(o.typ.Results, s.results, resultText)
+		if err != nil {
+			return err
+		}
+		if len(s.results) == 1 && !strings.Contains(results, " ") {
+			results = strings.TrimSuffix(strings.TrimPrefix(results, "("), ")")
+		}
+		if len(s.results) == 0 {
+			results = ""
+		}
+		if o.typ.Results != nil {
+			o.f.replace(o.typ.Results.Pos(), o.typ.Results.End(), results)
+		} else {
+			o.f.replace(o.typ.Params.End(), o.typ.Params.End(), " "+results)
+		}
+	}
+	if o.body != nil && !s.keepResults {
+		return s.returns(o)
+	}
+	return nil
+}
+
+func isLocalType(o types.Object) bool { return is[*types.TypeName](o) }
+
+func (s *signatureChange) oldOf(fields *ast.FieldList, o *funcDecl) []slot {
+	if fields == o.typ.Params {
+		return s.oldParams
+	}
+	return s.oldResults
+}
+
+func orBlank(name string) string {
+	if name == "" {
+		return "_"
+	}
+	return name
+}
+
+// returns changes the return statements of a function whose results changed.
+func (s *signatureChange) returns(o *funcDecl) error {
+	var failed error
+	ast.Inspect(o.body, func(n ast.Node) bool {
+		if failed != nil {
+			return false
+		}
+		if is[*ast.FuncLit](n) {
+			return false
+		}
+		r, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		if len(r.Results) == 0 && len(s.oldResults) > 0 {
+			if slices.ContainsFunc(s.results, func(n slot) bool { return n.old < 0 && n.blank() }) {
+				failed = fmt.Errorf("%s returns without values, so give the new result a name", s.c.at(o.f, r.Pos()))
+			}
+			return true // named results
+		}
+		if len(r.Results) != len(s.oldResults) {
+			failed = fmt.Errorf("%s returns the results of another call directly; assign them to variables first", s.c.at(o.f, r.Pos()))
+			return false
+		}
+		for i, e := range r.Results {
+			if !slices.ContainsFunc(s.results, func(n slot) bool { return n.old == i }) && hasEffects(o.f.pkg.TypesInfo(), e) {
+				failed = fmt.Errorf("%s would lose the call in `%s`; move it to a statement first", s.c.at(o.f, r.Pos()), o.f.source(e.Pos(), e.End()))
+				return false
+			}
+		}
+		values := make([]string, len(s.results))
+		for i, n := range s.results {
+			if n.old < 0 {
+				v, err := s.written(n.value).in(o.f, r.Pos(), nil)
+				if err != nil {
+					failed = err
+					return false
+				}
+				values[i] = v
+			}
+		}
+		o.f.rewrites = append(o.f.rewrites, rewrite{r.Pos(), r.End(), func() string {
+			var out []string
+			for i, n := range s.results {
+				if n.old < 0 {
+					out = append(out, values[i])
+				} else {
+					e := r.Results[n.old]
+					out = append(out, o.f.text(e.Pos(), e.End()))
+				}
+			}
+			return strings.TrimSpace("return " + strings.Join(out, ", "))
+		}})
+		return true
+	})
+	if failed == nil && len(s.oldResults) == 0 && len(s.results) > 0 {
+		// The end of the body needs a return now.
+		if list := o.body.List; len(list) == 0 || !terminates(list[len(list)-1]) {
+			var out []string
+			for _, n := range s.results {
+				v, err := s.written(n.value).in(o.f, o.body.Rbrace, nil)
+				if err != nil {
+					return err
+				}
+				out = append(out, v)
+			}
+			o.f.replace(o.body.Rbrace, o.body.Rbrace, "\nreturn "+strings.Join(out, ", ")+"\n")
+		}
+	}
+	return failed
+}
+
+func terminates(s ast.Stmt) bool {
+	switch s := s.(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.ExprStmt:
+		call, ok := s.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		id, ok := call.Fun.(*ast.Ident)
+		return ok && id.Name == "panic"
+	}
+	return false
+}
+
+// hasEffects reports whether leaving out an expression could change what the program does.
+func hasEffects(info *types.Info, e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			tv := info.Types[n.Fun]
+			if !tv.IsType() && !tv.IsBuiltin() {
+				found = true
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.ARROW {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// use changes one place that mentions the function.
+func (s *signatureChange) use(loc protocol.Location) error {
+	f, err := s.c.file(loc.URI)
+	if err != nil {
+		return err
+	}
+	cur, id, ok := f.identAt(loc.Range)
+	if !ok {
+		return fmt.Errorf("%s:%d uses `%s` in a way that can't be changed", s.c.show(loc.URI), loc.Range.Start.Line+1, s.d.name.Name)
+	}
+	fun := cur
+	info := f.pkg.TypesInfo()
+	shift := 0 // the receiver of T.Method(t, ...)
+climb:
+	for {
+		switch fun.ParentEdgeKind() {
+		case edge.SelectorExpr_Sel:
+			fun = fun.Parent()
+			if sel := info.Selections[fun.Node().(*ast.SelectorExpr)]; sel != nil && sel.Kind() == types.MethodExpr {
+				shift = 1
+			}
+		case edge.ParenExpr_X, edge.IndexExpr_X, edge.IndexListExpr_X:
+			fun = fun.Parent()
+		default:
+			break climb
+		}
+	}
+	if fun.ParentEdgeKind() != edge.CallExpr_Fun {
+		if s.keepParams && s.keepResults && s.sameTypes() {
+			return nil
+		}
+		return fmt.Errorf("%s uses `%s` as a value, not in a call; change that place first", s.c.at(f, id.Pos()), id.Name)
+	}
+	curCall := fun.Parent()
+	call := curCall.Node().(*ast.CallExpr)
+	if !s.keepParams {
+		if err := s.arguments(f, call, shift); err != nil {
+			return err
+		}
+	}
+	if !s.keepResults {
+		return s.received(f, curCall, call)
+	}
+	return nil
+}
+
+func (s *signatureChange) sameTypes() bool {
+	eq := func(new, old []slot) bool {
+		for _, n := range new {
+			if n.old < 0 || n.text != old[n.old].text {
+				return false
+			}
+		}
+		return true
+	}
+	return eq(s.params, s.oldParams) && eq(s.results, s.oldResults)
+}
+
+func (s *signatureChange) arguments(f *changeFile, call *ast.CallExpr, shift int) error {
+	if len(call.Args) < shift {
+		return fmt.Errorf("%s has too few arguments", s.c.at(f, call.Pos()))
+	}
+	args := call.Args[shift:]
+	last := len(s.oldParams) - 1
+	variadic := s.d.obj.Signature().Variadic()
+	if n := len(args); n != len(s.oldParams) && (!variadic || n < last) || n == 1 && last > 0 && is[*types.Tuple](f.pkg.TypesInfo().TypeOf(args[0])) {
+		if n == 1 {
+			return fmt.Errorf("%s passes the results of another call directly; assign them to variables first", s.c.at(f, call.Pos()))
+		}
+		return fmt.Errorf("%s does not fit the current signature; fix it first", s.c.at(f, call.Pos()))
+	}
+	// Which arguments each old parameter gets.
+	given := func(i int) []ast.Expr {
+		if variadic && i == last {
+			return args[i:]
+		}
+		return args[i : i+1]
+	}
+	kept := make(map[int]bool)
+	for _, p := range s.params {
+		kept[p.old] = true
+	}
+	for i := range s.oldParams {
+		if kept[i] {
+			continue
+		}
+		for _, a := range given(i) {
+			if hasEffects(f.pkg.TypesInfo(), a) {
+				return fmt.Errorf("%s would lose the call in `%s`; move it to a statement first", s.c.at(f, a.Pos()), f.source(a.Pos(), a.End()))
+			}
+			if v := onlyUse(f.pkg.TypesInfo(), a); v != nil {
+				return fmt.Errorf("%s passes `%s`, which is used nowhere else; remove that variable first", s.c.at(f, a.Pos()), v.Name())
+			}
+		}
+	}
+	values := make([]string, len(s.params))
+	for i, p := range s.params {
+		if p.old < 0 && p.value != "" {
+			v, err := s.written(p.value).in(f, call.Pos(), nil)
+			if err != nil {
+				return err
+			}
+			values[i] = v
+		}
+	}
+	tall := len(call.Args) > 0 && f.line(call.Args[0].Pos()) > f.line(call.Lparen)
+	f.rewrites = append(f.rewrites, rewrite{call.Lparen, call.Rparen + 1, func() string {
+		var out []string
+		for _, a := range call.Args[:shift] {
+			out = append(out, f.text(a.Pos(), a.End()))
+		}
+		for i, p := range s.params {
+			switch {
+			case p.old >= 0:
+				for _, a := range given(p.old) {
+					t := f.text(a.Pos(), a.End())
+					if call.Ellipsis.IsValid() && a == args[len(args)-1] {
+						t += "..."
+					}
+					out = append(out, t)
+				}
+			case values[i] != "":
+				out = append(out, values[i])
+			}
+		}
+		if tall && len(out) > 0 {
+			return "(\n" + strings.Join(out, ",\n") + ",\n)"
+		}
+		return "(" + strings.Join(out, ", ") + ")"
+	}})
+	return nil
+}
+
+// onlyUse returns the local variable that e names if nothing else uses it: Go would reject the
+// program without this use.
+func onlyUse(info *types.Info, e ast.Expr) *types.Var {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	v, ok := info.Uses[id].(*types.Var)
+	if !ok || v.Kind() != types.LocalVar {
+		return nil
+	}
+	for use, o := range info.Uses {
+		if o == v && use != id {
+			return nil
+		}
+	}
+	return v
+}
+
+// received changes what is done with the results of a call.
+func (s *signatureChange) received(f *changeFile, cur inspector.Cursor, call *ast.CallExpr) error {
+	for cur.ParentEdgeKind() == edge.ParenExpr_X {
+		cur = cur.Parent()
+	}
+	refuse := func() error {
+		return fmt.Errorf("%s uses the result of `%s` inside an expression, which can't change along; assign it to variables first", s.c.at(f, call.Pos()), s.d.name.Name)
+	}
+	// Each expression on the left stands for one old result.
+	var left []ast.Expr
+	var tok *token.Token
+	switch p := cur.Parent().Node().(type) {
+	case *ast.ExprStmt, *ast.GoStmt, *ast.DeferStmt:
+		return nil
+	case *ast.AssignStmt:
+		if len(p.Rhs) != 1 || len(p.Lhs) != len(s.oldResults) || p.Tok != token.ASSIGN && p.Tok != token.DEFINE {
+			return refuse()
+		}
+		left, tok = p.Lhs, &p.Tok
+		defer func() {}()
+		out, declares, err := s.left(f, left)
+		if err != nil {
+			return err
+		}
+		switch {
+		case len(s.results) == 0:
+			f.replace(p.Pos(), call.Pos(), "")
+			return nil
+		case *tok == token.DEFINE && !declares:
+			f.replace(p.Pos(), p.TokPos+token.Pos(len(p.Tok.String())), out+" =")
+		default:
+			f.replace(p.Pos(), p.TokPos, out+" ")
+		}
+		return nil
+	case *ast.ValueSpec:
+		if len(p.Values) != 1 || len(p.Names) != len(s.oldResults) || p.Type != nil || len(s.results) == 0 {
+			return refuse()
+		}
+		for _, n := range p.Names {
+			left = append(left, n)
+		}
+		out, _, err := s.left(f, left)
+		if err != nil {
+			return err
+		}
+		f.replace(p.Names[0].Pos(), p.Names[len(p.Names)-1].End(), out)
+		return nil
+	}
+	return refuse()
+}
+
+func (s *signatureChange) left(f *changeFile, left []ast.Expr) (text string, declares bool, err error) {
+	info := f.pkg.TypesInfo()
+	kept := make(map[int]bool)
+	var out []string
+	for _, r := range s.results {
+		if r.old < 0 {
+			out = append(out, "_")
+			continue
+		}
+		kept[r.old] = true
+		e := left[r.old]
+		out = append(out, f.source(e.Pos(), e.End()))
+		if id, ok := e.(*ast.Ident); ok && id.Name != "_" && info.Defs[id] != nil {
+			declares = true
+		}
+	}
+	for i, e := range left {
+		if id, ok := e.(*ast.Ident); !kept[i] && (!ok || id.Name != "_") {
+			return "", false, fmt.Errorf("%s still takes the result that goes away, in `%s`", s.c.at(f, e.Pos()), f.source(e.Pos(), e.End()))
+		}
+	}
+	return strings.Join(out, ", "), declares, nil
+}

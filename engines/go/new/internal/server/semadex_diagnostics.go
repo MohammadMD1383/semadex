@@ -1,0 +1,267 @@
+// Part of semadex, not of gopls. See engines/go/README.md.
+
+package server
+
+import (
+	"context"
+	"fmt"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/golang"
+	"golang.org/x/tools/gopls/internal/mod"
+	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/work"
+	"golang.org/x/tools/internal/jsonrpc2"
+	"golang.org/x/tools/internal/moremaps"
+)
+
+// checkBatch is how many packages a whole-project check holds in memory at a time.
+const checkBatch = 64
+
+// idleAfter is how long the engine must be unused before it returns memory to the system.
+const idleAfter = 3 * time.Second
+
+// Memory is worth more than speed here: the engine shares a small machine with an agent.
+const gcPercent = 50
+
+func init() { debug.SetGCPercent(gcPercent) }
+
+// ReleaseWhenIdle gives free memory back to the system once no message came for a while.
+func ReleaseWhenIdle(next jsonrpc2.Handler) jsonrpc2.Handler {
+	idle := time.AfterFunc(idleAfter, debug.FreeOSMemory)
+	return func(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
+		idle.Reset(idleAfter)
+		return next(ctx, func(ctx context.Context, result any, err error) error {
+			idle.Reset(idleAfter)
+			return reply(ctx, result, err)
+		}, req)
+	}
+}
+
+// fileDiagnosticsOf reports the problems of one file.
+//
+// Type errors come from the narrowest package with the file. Analyzers run on the widest, which
+// has its tests too: they would otherwise call a function unused that only a test uses.
+func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle) ([]*cache.Diagnostic, error) {
+	uri := fh.URI()
+	switch snapshot.FileKind(fh) {
+	case file.Go:
+	case file.Mod, file.Work:
+		all, err := moduleDiagnostics(ctx, snapshot)
+		return all[uri], err
+	default:
+		return nil, nil
+	}
+	mps, err := snapshot.MetadataForFile(ctx, uri, true)
+	if err != nil {
+		return nil, err
+	}
+	s.reportLoadError(ctx, snapshot)
+	if len(mps) == 0 {
+		orphans, err := s.session.OrphanedFileDiagnostics(ctx)
+		return orphans[uri], err
+	}
+	types, err := snapshot.PackageDiagnostics(ctx, mps[0].ID)
+	if err != nil {
+		return nil, err
+	}
+	widest := mps[len(mps)-1]
+	analysis, err := golang.Analyze(ctx, snapshot, map[metadata.PackageID]*metadata.Package{widest.ID: widest}, nil)
+	if err != nil {
+		return nil, err
+	}
+	ds := advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
+	if metadata.IsCommandLineArguments(mps[0].ID) {
+		return outsideBuild(ctx, snapshot, fh, ds)
+	}
+	return ds, nil
+}
+
+// advice leaves out advice on generated files: nobody can follow it there.
+func advice(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	isError := func(d *cache.Diagnostic) bool { return d.Severity == protocol.SeverityError }
+	if len(ds) == 0 || !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return !isError(d) }) || !golang.IsGenerated(ctx, snapshot, uri) {
+		return ds
+	}
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return !isError(d) })
+}
+
+// outsideBuild says that a file belongs to no package of the build, mostly because of a build tag.
+// It was checked on its own then, so names from its neighbours are unknown. As errors that follow
+// from that are false, none are reported if a name is unknown.
+func outsideBuild(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, ds []*cache.Diagnostic) ([]*cache.Diagnostic, error) {
+	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Header)
+	if err != nil {
+		return nil, err
+	}
+	alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
+	if !alone {
+		ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return d.Source != cache.ParseError })
+	}
+	why := "a build constraint"
+	for _, g := range pgf.File.Comments {
+		for _, c := range g.List {
+			if strings.HasPrefix(c.Text, "//go:build ") && c.Pos() < pgf.File.Package {
+				why = "`" + c.Text + "`"
+			}
+		}
+	}
+	msg := "not in the build because of " + why
+	if !alone {
+		msg += ", so only its syntax was checked; to check it, start semadex with GOFLAGS=-tags=... set"
+	}
+	rng, err := pgf.NodeRange(pgf.File.Name)
+	if err != nil {
+		return nil, err
+	}
+	return append(ds, &cache.Diagnostic{URI: fh.URI(), Range: rng, Severity: protocol.SeverityInformation, Source: cache.ListError, Message: msg}), nil
+}
+
+// moduleDiagnostics reports the problems of go.mod and go.work files.
+func moduleDiagnostics(ctx context.Context, snapshot *cache.Snapshot) (diagMap, error) {
+	all := make(diagMap)
+	for _, f := range []func(context.Context, *cache.Snapshot) (map[protocol.DocumentURI][]*cache.Diagnostic, error){
+		work.Diagnostics, mod.ParseDiagnostics,
+	} {
+		found, err := f(ctx, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		for uri, ds := range found {
+			all[uri] = append(all[uri], ds...)
+		}
+	}
+	snapshot.AwaitInitialized(ctx)
+	if e := snapshot.InitializationError(); e != nil {
+		for uri, ds := range e.Diagnostics {
+			for _, d := range ds {
+				same := func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }
+				if !slices.ContainsFunc(all[uri], same) {
+					all[uri] = append(all[uri], d)
+				}
+			}
+		}
+	}
+	return all, nil
+}
+
+// reportLoadError tells the user when the project could not be read completely, because errors
+// in its files may then be wrong.
+func (s *server) reportLoadError(ctx context.Context, snapshot *cache.Snapshot) {
+	e := snapshot.InitializationError()
+	msg := ""
+	if e != nil {
+		msg = strings.TrimSpace(e.MainError.Error())
+	}
+	s.loadErrorMu.Lock()
+	defer s.loadErrorMu.Unlock()
+	if msg != s.loadError && msg != "" {
+		showMessage(ctx, s.client, protocol.Warning, "The project did not load completely: "+msg)
+	}
+	s.loadError = msg
+}
+
+// DiagnosticWorkspace implements workspace/diagnostic: every file of every package of the
+// workspace, those without problems included.
+func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.WorkspaceDiagnosticParams) (*protocol.WorkspaceDiagnosticReport, error) {
+	jsonrpc2.Async(ctx)
+
+	all := make(diagMap)
+	for _, v := range s.session.Views() {
+		snapshot, release, err := v.Snapshot()
+		if err != nil {
+			continue // shutting down
+		}
+		err = s.diagnoseWorkspace(ctx, snapshot, all)
+		release()
+		if err != nil {
+			return nil, err
+		}
+	}
+	report := &protocol.WorkspaceDiagnosticReport{Items: []protocol.WorkspaceDocumentDiagnosticReport{}}
+	for uri, ds := range moremaps.Sorted(all) {
+		report.Items = append(report.Items, protocol.WorkspaceDocumentDiagnosticReport{
+			Value: protocol.WorkspaceFullDocumentDiagnosticReport{
+				URI: uri,
+				FullDocumentDiagnosticReport: protocol.FullDocumentDiagnosticReport{
+					Kind:  string(protocol.DiagnosticFull),
+					Items: cache.ToProtocolDiagnostics(ds...),
+				},
+			},
+		})
+	}
+	return report, nil
+}
+
+func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
+	mps, err := snapshot.WorkspaceMetadata(ctx)
+	if err != nil {
+		return err
+	}
+	s.reportLoadError(ctx, snapshot)
+	add := func(ds diagMap) {
+		for uri, ds := range ds {
+			for _, d := range ds {
+				same := func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }
+				if !slices.ContainsFunc(all[uri], same) {
+					all[uri] = append(all[uri], d)
+				}
+			}
+		}
+	}
+	module, err := moduleDiagnostics(ctx, snapshot)
+	if err != nil {
+		return err
+	}
+	add(module)
+
+	// The widest package per path is the one to analyze; see fileDiagnosticsOf.
+	widest := make(map[metadata.PackagePath]*metadata.Package)
+	mps = slices.DeleteFunc(mps, func(mp *metadata.Package) bool {
+		return !slices.ContainsFunc(mp.CompiledGoFiles, func(u protocol.DocumentURI) bool { return !snapshot.IgnoredFile(u) })
+	})
+	for _, mp := range mps {
+		if w := widest[mp.PkgPath]; w == nil || len(mp.CompiledGoFiles) > len(w.CompiledGoFiles) {
+			widest[mp.PkgPath] = mp
+		}
+	}
+	slices.SortFunc(mps, func(a, b *metadata.Package) int { return strings.Compare(string(a.ID), string(b.ID)) })
+	for batch := range slices.Chunk(mps, checkBatch) {
+		var ids []metadata.PackageID
+		analyze := make(map[metadata.PackageID]*metadata.Package)
+		for _, mp := range batch {
+			ids = append(ids, mp.ID)
+			if widest[mp.PkgPath] == mp {
+				analyze[mp.ID] = mp
+			}
+		}
+		types, err := snapshot.PackageDiagnostics(ctx, ids...)
+		if err != nil {
+			return fmt.Errorf("checking packages: %w", err)
+		}
+		analysis, err := golang.Analyze(ctx, snapshot, analyze, nil)
+		if err != nil {
+			return fmt.Errorf("analyzing packages: %w", err)
+		}
+		found := make(diagMap)
+		for _, mp := range batch {
+			for _, uri := range mp.CompiledGoFiles {
+				if _, done := found[uri]; !done && uri.Path() != "" {
+					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
+					if _, ok := all[uri]; !ok {
+						all[uri] = nil // checked, and clean so far
+					}
+				}
+			}
+		}
+		add(found)
+	}
+	return nil
+}
