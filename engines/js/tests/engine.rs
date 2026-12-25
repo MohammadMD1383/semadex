@@ -164,6 +164,45 @@ fn usages_come_from_every_project_and_from_files_outside_them() {
 }
 
 #[test]
+fn usages_under_another_name_are_found_in_every_project() {
+    let mut e = Engine::on(&[
+        ("ui/tsconfig.json", CONFIG),
+        ("ui/src/button.ts", "export default function Button() { return 1 }\nexport const size = 2\n"),
+        ("ui/src/index.ts", "export { default as PushButton, size as buttonSize } from './button.js'\n"),
+        ("app/tsconfig.json", CONFIG),
+        ("app/src/a.ts", "import { PushButton, buttonSize } from '../../ui/src/index.js'\nPushButton()\nbuttonSize.toFixed()\n"),
+        ("web/tsconfig.json", CONFIG),
+        ("web/src/a.ts", "import B from '../../ui/src/button.js'\nB()\n"),
+    ]);
+    let found = references(&mut e, "ui/src/button.ts", "Button");
+    assert!(["app/src/a.ts:2", "web/src/a.ts:2"].iter().all(|p| found.iter().any(|f| f == p)), "{found:?}");
+    let found = references(&mut e, "ui/src/button.ts", "size");
+    assert!(found.contains(&"app/src/a.ts:3".to_owned()), "{found:?}");
+}
+
+#[test]
+fn components_of_frameworks_use_exports_too() {
+    let vue = "<script setup lang=\"ts\">\nimport { fmt } from './fmt'\nimport Total from './total'\n</script>\n<template>\n  <p :title=\"fmt(1)\">{{ fmt(2) }} fmt</p>\n  <Total />\n</template>\n";
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("fmt.ts", "export function fmt(n: number) { return `${n}` }\n"),
+        ("total.ts", "export default function total() {}\n"),
+        ("a.ts", "import { fmt } from './fmt'\nfmt(1)\n"),
+        ("a.vue", vue),
+        ("all.ts", "export * as Ui from './ui'\n"),
+        ("ui.ts", "export { fmt as Fmt } from './fmt'\nexport const Other = 1\n"),
+        ("b.svelte", "<script>\nimport { Ui } from './all'\n</script>\n{Ui.Other}\n{Ui.Fmt(1)}\n"),
+    ]);
+    let found = references(&mut e, "fmt.ts", "fmt");
+    assert!(["a.ts:2", "a.vue:2", "a.vue:6", "b.svelte:5"].iter().all(|p| found.iter().any(|f| f == p)), "{found:?}");
+    assert!(!found.contains(&"b.svelte:4".to_owned()), "{found:?}");
+    let found = references(&mut e, "total.ts", "total");
+    assert!(["a.vue:3", "a.vue:7"].iter().all(|p| found.iter().any(|f| f == p)), "{found:?}");
+    let edit = e.at("textDocument/rename", "fmt.ts", "fmt", json!({"newName": "show"}));
+    assert_eq!(edit.to_string().matches("\"show\"").count(), 7, "{edit}");
+}
+
+#[test]
 fn a_changed_file_is_seen_even_if_only_the_engine_has_it_open() {
     let mut e = monorepo();
     references(&mut e, "core/src/index.ts", "label");
@@ -1212,6 +1251,32 @@ fn tests_are_affected_by_the_functions_that_changed() {
     assert_eq!(after(&format!("// Why.\n{}", old.replace(";\n", "; // How.\n"))).0, Vec::<String>::new());
     assert_eq!(after(&format!("{old}console.log(1);\n")).0, all);
     assert_eq!(names(&task(&mut e, "affected-tests", &["u.ts:2"])["tests"], "file"), ["b.test.ts"]);
+}
+
+#[test]
+fn failed_tests_are_told_by_name_place_and_message() {
+    let test = "const { describe, it } = require(\"node:test\");\nconst { add } = require(\"../add\");\ndescribe(\"add\", () => {\n  it(\"adds\", () => {\n    if (add(1, 2) !== 3) throw new Error(\"wrong sum\");\n  });\n  it(\"adds text\", () => add(\"a\", 1));\n});\n";
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"scripts": {"test": "node --test test/"}}"#),
+        ("add.js", "exports.add = (a, b) => {\n  if (typeof a !== \"number\") throw new TypeError(\"no number\");\n  return a + b + 1;\n};\n"),
+        ("test/add.test.js", test),
+        ("test/bad.test.js", "require(\"./missing\");\n"),
+    ]);
+    let mut failed = |args: &[&str]| {
+        let mut v = e.ask("semadex/task", json!({"task": "tests", "args": args, "cwd": e.root}));
+        assert_eq!(v["ok"], false, "{v}");
+        v["data"].take()
+    };
+    let v = failed(&["test/add.test.js"]);
+    assert_eq!(names(&v["failed"], "at"), ["test/add.test.js:5", "test/add.test.js:7"], "{v}");
+    assert_eq!((v["failed"][0]["name"].clone(), v["failed"][1]["thrown_at"].clone()), (json!("add > adds"), json!("add.js:2")));
+    assert!(v["failed"][0]["message"].as_str().unwrap().contains("wrong sum"), "{v}");
+    let v = failed(&["test/add.test.js:7"]);
+    assert_eq!(names(&v["failed"], "name"), ["add > adds text"]);
+    let v = failed(&["test/bad.test.js"]);
+    assert!(v["failed"][0]["message"].as_str().unwrap().contains("Cannot find module './missing'"), "{v}");
+    let r = e.answer("semadex/task", json!({"task": "tests", "args": ["add.js"], "cwd": e.root}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("affected-tests add.js"), "{r}");
 }
 
 #[test]

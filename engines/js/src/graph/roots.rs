@@ -70,7 +70,7 @@ fn sources(dir: &Path, built: &str) -> Vec<PathBuf> {
     let tail = |n: usize| parts[n..].iter().collect::<PathBuf>();
     let mut out = vec![dir.join(&built)];
     for n in 1..parts.len() {
-        out.extend([dir.join("src").join(tail(n)), dir.join(tail(n)), dir.join("lib").join(tail(n))]);
+        out.extend(["src", "", "lib", "src/lib"].map(|d| dir.join(d).join(tail(n))));
     }
     if parts.len() == 1 {
         out.push(dir.join("src").join(&built));
@@ -124,6 +124,10 @@ impl Packages {
         if let Some(inside) = from.strip_prefix("@site/") {
             // Docusaurus calls the package with the site so.
             return probe(index, &self.dir_of(dir)?.join(inside));
+        }
+        if let Some(inside) = from.strip_prefix("$lib/") {
+            // SvelteKit writes this into a config only when it runs.
+            return probe(index, &self.dir_of(dir)?.join("src/lib").join(inside));
         }
         let k = self.all.iter().find(|k| {
             let name = k.json["name"].as_str().filter(|n| !n.is_empty());

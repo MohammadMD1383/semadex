@@ -107,7 +107,7 @@ pub struct Parsed {
     pub jsx: Option<String>,
 }
 
-const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify", "Deno"];
+pub const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify", "Deno"];
 /// Files with other languages around their scripts.
 pub const MIXED: [&str; 4] = ["vue", "svelte", "astro", "mdx"];
 
@@ -372,39 +372,71 @@ fn maker(d: &Declaration, name: &str) -> Option<String> {
     }
 }
 
-/// The scripts of a file in another language, with everything else blanked, so that lines stay.
-fn scripts(file: &Path, text: &str) -> Vec<String> {
-    let blank = |upto: usize| text[..upto].chars().filter(|c| *c == '\n').collect::<String>();
+/// Where the scripts of a file in another language are.
+pub fn script_ranges(file: &Path, text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     match file.extension().and_then(|e| e.to_str()) {
         Some("mdx") => {
-            let line = |l: &str| if l.starts_with("import ") || l.starts_with("export ") { format!("{l}\n") } else { "\n".into() };
-            out.push(text.lines().map(line).collect());
+            // Samples of code between fences are only shown.
+            let (mut at, mut shown) = (0, false);
+            for l in text.split_inclusive('\n') {
+                shown ^= l.trim_start().starts_with("```");
+                if !shown && (l.starts_with("import ") || l.starts_with("export ")) {
+                    out.push(at..at + l.len());
+                }
+                at += l.len();
+            }
+            return out;
         }
         Some("astro") => {
             if let Some((code, _)) = text.strip_prefix("---").and_then(|t| t.split_once("\n---")) {
-                out.push(code.to_owned());
+                out.push(3..3 + code.len());
             }
         }
         _ => {}
     }
-    let mut at = 0;
-    while let Some(i) = text[at..].find("<script") {
-        let open = at + i;
-        let Some(begin) = text[open..].find('>').map(|j| open + j + 1) else { break };
+    let mut at = out.first().map_or(0, |r| r.end);
+    while let Some(open) = text[at..].find("<script").map(|i| at + i) {
+        // An attribute can hold `>`: `generics="T extends Set<string>"`.
+        let mut quote = None;
+        let close = text[open..].find(|c| match quote {
+            Some(q) => {
+                quote = quote.filter(|_| c != q);
+                false
+            }
+            None => {
+                quote = Some(c).filter(|c| matches!(c, '"' | '\''));
+                c == '>'
+            }
+        });
+        let Some(begin) = close.map(|j| open + j + 1) else { break };
         let end = text[begin..].find("</script").map_or(text.len(), |j| begin + j);
-        if let Some(src) = text[open..begin].split_once("src=").map(|(_, s)| s.trim_matches(['"', '\'', '>', '/', ' '])) {
-            out.push(format!("{}import {src:?}", blank(open)));
-        }
-        out.push(blank(begin) + &text[begin..end]);
+        out.push(begin..end);
         at = end;
     }
     out
 }
 
+/// The scripts of a file in another language, with new lines before them, so that lines stay.
+fn scripts(file: &Path, text: &str) -> Vec<String> {
+    let blank = |upto: usize| "\n".repeat(text[..upto].matches('\n').count());
+    let mut out = Vec::new();
+    for r in script_ranges(file, text) {
+        let open = text[..r.start].rfind("<script").unwrap_or(r.start);
+        if let Some(src) = text[open..r.start].split_once("src=").map(|(_, s)| s.trim_matches(['"', '\'', '>', '/', ' '])) {
+            out.push(format!("{}import {src:?}", blank(open)));
+        }
+        out.push(blank(r.start) + &text[r]);
+    }
+    out
+}
+
+pub fn is_mixed(file: &Path) -> bool {
+    file.extension().and_then(|e| e.to_str()).is_some_and(|e| MIXED.contains(&e))
+}
+
 pub fn parse(file: &Path, text: &str) -> Parsed {
-    let mixed = file.extension().and_then(|e| e.to_str()).is_some_and(|e| MIXED.contains(&e));
-    if mixed {
+    if is_mixed(file) {
         let mut all = Parsed::default();
         for s in scripts(file, text) {
             // The markup uses what is imported, so nothing is known about how.
@@ -873,6 +905,10 @@ mod tests {
         let p = parse(Path::new("/a.vue"), "<template/>\n<script setup lang=\"ts\">\nimport B from './b.vue'\n</script>\n<script src=\"./c.ts\"></script>");
         let i: Vec<_> = p.imports.iter().map(|i| (i.from.as_str(), i.line)).collect();
         assert_eq!(i, [("./b.vue", 3), ("./c.ts", 5)]);
+        let p = parse(Path::new("/a.svelte"), "<script generics=\"T extends A<B>\">import A from './a'</script>");
+        assert_eq!(p.imports.len(), 1);
+        let p = parse(Path::new("/a.mdx"), "import A from './a'\n```ts\nimport B from './b'\n```\nimport C from './c'\n");
+        assert_eq!(p.imports.iter().map(|i| (i.from.as_str(), i.line)).collect::<Vec<_>>(), [("./a", 1), ("./c", 5)]);
     }
 
     #[test]
