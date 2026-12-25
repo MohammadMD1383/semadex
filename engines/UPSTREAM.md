@@ -45,8 +45,9 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/java-analyzer/src/{handlers,proto,config,main,global_state}.rs`: `workspaceSymbol/resolve`, so that a
   search doesn't write the source of every library class it lists.
 - `java/crates/java-analyzer/src/tools/`, `main.rs`, `global_state.rs`: the request `semadex/task`, questions about
-  libraries ported from jdx (API diff, `since`, uses, text, resources and more). For it:
-  `pool_uses` in `java/crates/decompiler/src/lib.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
+  libraries ported from jdx (API diff, `since`, uses, samples, text, resources, name mappings, metadata of mods, data flow
+  and more). For it: `pool_uses` and `flow.rs` in `java/crates/decompiler/src/`, line numbers in
+  `java/crates/classfile/src/code.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
 - `java/crates/classfile/src/zip_file.rs`: archives are read in pieces of 64 KB.
 - `java/crates/dap`, the debug adapter: runs a command (`command.rs`) and debugs each program that it
   starts, one after the other; Kotlin's inline functions lead to their files (`smap.rs`); whole values,

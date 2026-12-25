@@ -14,6 +14,7 @@ mod anon;
 mod bytecode;
 mod cfg;
 mod class_text;
+pub mod flow;
 mod header;
 mod ir;
 mod lambda;

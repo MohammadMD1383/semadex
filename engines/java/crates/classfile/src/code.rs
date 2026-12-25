@@ -166,6 +166,8 @@ pub struct Code {
     pub exception_table: Vec<ExceptionEntry>,
     pub local_variables: Vec<LocalVariable>,
     pub local_variable_types: Vec<LocalVariable>,
+    /// semadex: where the code of a line starts, and the line.
+    pub line_numbers: Vec<(u16, u16)>,
 }
 
 /// 声明注解（`Runtime(In)VisibleAnnotations` 里的一项），带元素值。
@@ -583,6 +585,15 @@ fn read_code(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Code> {
             "LocalVariableTable" => {
                 if let Ok(vars) = read_local_variables(pool, &mut body) {
                     code.local_variables.extend(vars);
+                }
+            }
+            "LineNumberTable" => {
+                let count = body.u16().unwrap_or(0);
+                for _ in 0..count {
+                    let (Ok(at), Ok(line)) = (body.u16(), body.u16()) else {
+                        break;
+                    };
+                    code.line_numbers.push((at, line));
                 }
             }
             "LocalVariableTypeTable" => {

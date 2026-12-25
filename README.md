@@ -101,11 +101,15 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 | task | answers |
 |---|---|
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`) |
-| `since` | the first Java version that has a class or method of the JDK, and when it went |
+| `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |
+| `samples` | code of the libraries that uses something, with the lines around it |
+| `flow` | how a compiled method ends: each `throw` and `return` with where the value comes from, and what it catches |
 | `annotated` | classes and members of libraries with an annotation |
 | `literals` | where a text comes from: strings in code, and property files |
 | `resources`, `services`, `modules`, `manifest` | what else is in the jars |
+| `mappings` | names of obfuscated code, one or all in a stack trace, from Tiny, ProGuard, SRG and TSRG files |
+| `check-mods` | errors in the metadata of Minecraft mods: Fabric, Quilt, Forge, NeoForge and mixins |
 
 ## Known gaps in Java and Kotlin
 

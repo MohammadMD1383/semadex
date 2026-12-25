@@ -108,6 +108,16 @@ engine = "java"
 about = "A name in every namespace of a mapping file (Tiny, ProGuard, SRG, TSRG): NAME --file FILE [--to NAMESPACE]; or a whole log: --text LOG --file FILE --to NAMESPACE"
 
 [[task]]
+name = "check-mods"
+engine = "java"
+about = "Errors in the metadata of Minecraft mods (Fabric, Quilt, Forge, NeoForge, mixins): of this project, or --jar JAR, or --libraries"
+
+[[task]]
+name = "flow"
+engine = "java"
+about = "How a compiled method ends: each throw and return with where the value comes from, and what it catches: TYPE#method; --throws"
+
+[[task]]
 name = "annotated"
 engine = "java"
 about = "What carries an annotation in the libraries: ANNOTATION [--where key=value]"

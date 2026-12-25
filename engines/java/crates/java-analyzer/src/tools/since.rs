@@ -23,7 +23,7 @@ fn versions(cx: &Tools, given: &[String]) -> anyhow::Result<Vec<Release>> {
             if folder.is_dir() {
                 jars = cx.find(&format!("{}/*.jar", folder.display()))?;
                 jars.retain(|j| !label(j).ends_with("sources") && !label(j).ends_with("javadoc"));
-                jars.sort_by_key(|j| parts(&label(j)));
+                jars.sort_by_cached_key(|j| parts(&label(j)));
             }
         }
         for jar in jars {
@@ -87,7 +87,7 @@ fn history(cx: &Tools, args: &mut Args) -> anyhow::Result<Vec<Release>> {
     Ok(out)
 }
 
-fn jdk_home(cx: &Tools) -> anyhow::Result<PathBuf> {
+pub fn jdk_home(cx: &Tools) -> anyhow::Result<PathBuf> {
     let class_paths = cx.snap.analysis.class_paths()?;
     let jdk =
         (0..class_paths.container_count() as u32).filter(|i| class_paths.is_jdk_container(*i));
