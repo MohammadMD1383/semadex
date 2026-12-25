@@ -155,6 +155,8 @@ fn member(f: &mut File, of: P<Symbol>, name: &str) -> Option<P<Symbol>> {
 
 fn kind(n: P<Node>) -> Option<&'static str> {
     Some(match n.kind() {
+        // `module.exports = ..`, `exports.a = ..`
+        Kind::BinaryExpression => assigned(n).and_then(kind).filter(|k| matches!(*k, "function" | "class")).unwrap_or("constant"),
         Kind::FunctionDeclaration | Kind::FunctionExpression | Kind::ArrowFunction => "function",
         Kind::ClassDeclaration | Kind::ClassExpression => "class",
         Kind::InterfaceDeclaration => "interface",
@@ -170,6 +172,10 @@ fn kind(n: P<Node>) -> Option<&'static str> {
     })
 }
 
+fn assigned(n: P<Node>) -> Option<P<Node>> {
+    (n.kind() == Kind::BinaryExpression).then(|| n.as_binary_expression().right.get())
+}
+
 /// What stands for a declaration: the whole statement of a variable, or `module.exports = ..`.
 fn whole(n: P<Node>) -> P<Node> {
     let mut at = n;
@@ -177,9 +183,8 @@ fn whole(n: P<Node>) -> P<Node> {
         for _ in 0..2 {
             at = at.parent().filter(|p| matches!(p.kind(), Kind::VariableDeclarationList | Kind::VariableStatement)).unwrap_or(at);
         }
-    } else if matches!(n.kind(), Kind::FunctionExpression | Kind::ArrowFunction | Kind::ClassExpression) {
-        let assigned = n.parent().filter(|p| p.kind() == Kind::BinaryExpression);
-        at = assigned.and_then(|p| p.parent()).filter(|p| p.kind() == Kind::ExpressionStatement).unwrap_or(at);
+    } else if n.kind() == Kind::BinaryExpression {
+        at = n.parent().filter(|p| p.kind() == Kind::ExpressionStatement).unwrap_or(n);
     }
     at
 }
@@ -196,7 +201,7 @@ fn entry(name: &str, s: P<Symbol>) -> Option<Entry> {
         let start = tsrs_astnav::get_start_of_node(n, file, false) as usize;
         let mut end = n.end().expect_source("a node of a file") as usize;
         // Of code that is no declaration file only the head says how to use it.
-        if let Some(b) = matches!(kind, "function" | "method").then(|| d.body()).flatten() {
+        if let Some(b) = matches!(kind, "function" | "method").then(|| assigned(d).unwrap_or(d).body()).flatten() {
             end = tsrs_astnav::get_start_of_node(b, file, false) as usize;
         }
         let code = if kind == "module" { "" } else { source[start..end].trim_end() };
