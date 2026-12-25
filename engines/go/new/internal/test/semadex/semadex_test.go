@@ -4,7 +4,9 @@ package semadex
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -239,6 +241,10 @@ func check(t *testing.T, env *Env) map[string][]string {
 	for _, item := range report.Items {
 		r := item.Value.(protocol.WorkspaceFullDocumentDiagnosticReport)
 		path := env.Sandbox.Workdir.URIToPath(r.URI)
+		if r.Kind == string(protocol.DiagnosticUnchanged) {
+			out[path] = nil
+			continue
+		}
 		out[path] = []string{}
 		for _, d := range r.Items {
 			if d.Severity == protocol.SeverityError {
@@ -277,6 +283,18 @@ package c
 var _ = Elsewhere
 -- c/c.go --
 package c
+-- c/testdata/bad.go --
+package bad
+
+var _ = Elsewhere
+-- _samples/one.go --
+package main
+
+func main() {}
+-- _samples/two.go --
+package main
+
+func main() { nowhere() }
 `
 	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
 		got := check(t, env)
@@ -290,14 +308,24 @@ package c
 		if len(got["b/b.go"]) == 0 || len(got["b/other.go"]) > 0 {
 			t.Errorf("b: %q, %q", got["b/b.go"], got["b/other.go"])
 		}
+		// Go ignores these; whoever names one gets an answer.
+		for _, f := range []string{"c/testdata/bad.go", "_samples/two.go"} {
+			if ds, listed := got[f]; !listed || ds != nil {
+				t.Errorf("%s: listed %v, %q", f, listed, ds)
+			}
+		}
+		env.OpenFile("_samples/two.go")
+		if ds := env.Diagnostics("_samples/two.go"); len(ds) != 1 || ds[0].MessageString() != "undefined: nowhere" {
+			t.Errorf("two.go: %v", ds)
+		}
 		env.OpenFile("c/tagged.go")
 		r, err := env.Editor.Server.Diagnostic(env.Ctx, &protocol.DocumentDiagnosticParams{TextDocument: env.Editor.TextDocumentIdentifier("c/tagged.go")})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ds := r.Value.(protocol.RelatedFullDocumentDiagnosticReport).Items
-		if len(ds) != 1 || ds[0].Severity != protocol.SeverityInformation || !strings.Contains(ds[0].MessageString(), "special") {
-			t.Errorf("tagged.go: %v", ds)
+		if len(ds) != 1 || !strings.Contains(ds[0].MessageString(), "Elsewhere") || !slices.Equal(got["c/tagged.go"], []string{ds[0].MessageString()}) {
+			t.Errorf("tagged.go: %v, and %q", ds, got["c/tagged.go"])
 		}
 	})
 }
@@ -328,5 +356,160 @@ func TestF(t *testing.T) { F() }
 		if refs := env.References(env.RegexpSearch("a.go", "F")); len(refs) != 2 {
 			t.Errorf("got %v", refs)
 		}
+	})
+}
+
+const systems = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- disk/disk.go --
+package disk
+
+func Free(path string) int { return free(path) + limit() }
+
+func limit() int { return 1 }
+
+func Unused() {}
+
+var _ int = system
+
+type Labeled interface{ Label() string }
+-- disk/linux.go --
+//go:build !windows
+
+package disk
+
+const system = 1
+-- disk/free_other.go --
+//go:build !windows
+
+package disk
+
+func free(path string) int { return len(path) }
+-- disk/free_windows.go --
+package disk
+
+func free(path string) int { return len(path) + limit() }
+
+const system = "windows"
+
+type drive struct{}
+
+func (drive) Label() string { return "C" }
+
+var _ Labeled = drive{}
+-- slow.go --
+//go:build slow && !fast
+
+package m
+
+import "example.com/m/disk"
+
+func Slow() int { disk.Unused(); return disk.Free("/") }
+
+var wrong int = ""
+-- never.go --
+//go:build ignore
+
+package main
+
+func main() { Unused() }
+`
+
+func TestOtherBuilds(t *testing.T) {
+	WithOptions(options()).Run(t, systems, func(t *testing.T, env *Env) {
+		all := check(t, env)
+		if got := all["disk/disk.go"]; len(got) != 1 || !strings.Contains(got[0], "GOOS=windows") {
+			t.Errorf("disk.go: %q", got)
+		}
+		if got := all["slow.go"]; len(got) != 1 {
+			t.Errorf("slow.go: %q", got)
+		}
+		// Checked without anybody naming the tag.
+		env.OpenFile("slow.go")
+		if ds := env.Diagnostics("slow.go"); len(ds) != 1 || !strings.Contains(ds[0].MessageString(), "cannot use") {
+			t.Errorf("slow.go: %v", ds)
+		}
+		env.CloseBuffer("slow.go")
+
+		env.OpenFile("disk/disk.go")
+		files := func(locs []protocol.Location) string {
+			var out []string
+			for _, l := range locs {
+				out = append(out, fmt.Sprintf("%s:%d", env.Sandbox.Workdir.URIToPath(l.URI), l.Range.Start.Line+1))
+			}
+			slices.Sort(out)
+			return strings.Join(out, " ")
+		}
+		if got, want := files(env.References(env.RegexpSearch("disk/disk.go", "func (Free)"))), "disk/disk.go:3 slow.go:7"; got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+		if got, want := files(env.References(env.RegexpSearch("disk/disk.go", "func (limit)"))), "disk/disk.go:3 disk/disk.go:5 disk/free_windows.go:3"; got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+		if _, refused := refactor(t, env, "disk/disk.go", "func (Unused)", "refactor.delete.safe", ""); !strings.Contains(refused, "-tags=slow") {
+			t.Errorf("Unused is used: %q", refused)
+		}
+
+		// Windows has an error of its own, which must not keep its files from being renamed.
+		env.Rename(env.RegexpSearch("disk/disk.go", "(Label)\\("), "Name")
+		env.OpenFile("disk/free_windows.go")
+		if text := env.BufferText("disk/free_windows.go"); !strings.Contains(text, "(drive) Name()") {
+			t.Errorf("free_windows.go:\n%s", text)
+		}
+		env.CloseBuffer("disk/free_windows.go")
+
+		// From one system's file through the call to the other's.
+		env.OpenFile("disk/free_other.go")
+		env.Rename(env.RegexpSearch("disk/free_other.go", "func (free)"), "room")
+		for _, f := range []string{"disk/disk.go", "disk/free_other.go", "disk/free_windows.go"} {
+			env.OpenFile(f)
+			if text := env.BufferText(f); strings.Contains(text, "free(") || !strings.Contains(text, "room(") {
+				t.Errorf("%s:\n%s", f, text)
+			}
+		}
+	})
+}
+
+func TestFixOfWarning(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package m
+
+import (
+	"io"
+	"os"
+)
+
+func Read(name string) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("a.go")
+		ds := env.Diagnostics("a.go")
+		if len(ds) != 1 || ds[0].MessageString() != "f is never closed" {
+			t.Fatalf("got %v", ds)
+		}
+		for _, a := range env.CodeActionForFile("a.go", ds) {
+			if a.Title == "Add defer f.Close()" {
+				env.ApplyCodeAction(a)
+				if ds := env.Diagnostics("a.go"); len(ds) != 0 {
+					t.Errorf("got %v", ds)
+				}
+				return
+			}
+		}
+		t.Error("no fix")
 	})
 }

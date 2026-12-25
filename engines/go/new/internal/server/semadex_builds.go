@@ -1,0 +1,280 @@
+// Part of semadex, not of gopls. See engines/go/README.md.
+
+package server
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/golang"
+	"golang.org/x/tools/gopls/internal/protocol"
+)
+
+// mostBuilds limits how many other builds a check of the whole project loads.
+const mostBuilds = 12
+
+// describe names a build as a person would, such as "GOOS=windows GOARCH=amd64".
+func describe(b *cache.SemadexBuild) string {
+	if len(b.Env) == 0 {
+		return "the usual build"
+	}
+	return strings.Join(b.Env, " ")
+}
+
+// verify refuses changes that would not compile, also not for the systems and build tags of files
+// that are not in this build.
+func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) error {
+	if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
+		return err
+	}
+	wanted, err := golang.SemadexAffected(ctx, snapshot, changes)
+	if err != nil || wanted == nil {
+		return err
+	}
+	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	if err != nil {
+		return err
+	}
+	for _, b := range builds {
+		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+			return golang.SemadexVerify(ctx, other, changes)
+		}); err != nil {
+			return fmt.Errorf("with %s, %w", describe(b), err)
+		}
+	}
+	return nil
+}
+
+// places returns where the other build has the same thing: the place itself, or, if its file is not
+// in that build, another that names it. A call in a file of both builds leads from open in
+// open_linux.go to open in open_windows.go.
+func places(ctx context.Context, other *cache.Snapshot, first protocol.Location, more []protocol.Location) []protocol.Location {
+	var out []protocol.Location
+	known := make(map[protocol.DocumentURI]bool)
+	for _, loc := range append([]protocol.Location{first}, more...) {
+		in, ok := known[loc.URI]
+		if !ok {
+			mps, err := other.MetadataForFile(ctx, loc.URI, false)
+			in = err == nil && len(mps) > 0
+			known[loc.URI] = in
+		}
+		if in {
+			out = append(out, loc)
+		}
+	}
+	return out
+}
+
+// renameInOtherBuilds adds the places in files for other systems and build tags.
+func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, params *protocol.RenameParams, changes []protocol.DocumentChange) ([]protocol.DocumentChange, error) {
+	name, wanted := golang.SemadexNamedAt(ctx, snapshot, fh, params.Range)
+	if wanted == nil {
+		return changes, nil
+	}
+	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	if err != nil || len(builds) == 0 {
+		return changes, err
+	}
+	var renamed []protocol.Location
+	for _, ch := range changes {
+		if ch.TextDocumentEdit == nil {
+			return changes, nil // a package that moves
+		}
+		uri := ch.TextDocumentEdit.TextDocument.URI
+		for _, e := range protocol.AsTextEdits(ch.TextDocumentEdit.Edits) {
+			renamed = append(renamed, protocol.Location{URI: uri, Range: e.Range})
+		}
+	}
+	for _, b := range builds {
+		err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+			for i, at := range places(ctx, other, protocol.Location{URI: fh.URI(), Range: params.Range}, renamed) {
+				fh, err := other.ReadFile(ctx, at.URI)
+				if err != nil {
+					return err
+				}
+				if there, _ := golang.SemadexNamedAt(ctx, other, fh, at.Range); there != name {
+					continue // the edit of an import, or of a comment
+				}
+				more, err := golang.SemadexRenameElsewhere(ctx, other, fh, at.Range, params.NewName)
+				if err != nil {
+					if i > 0 && strings.Contains(err.Error(), "no identifier") || strings.Contains(err.Error(), "no object") {
+						continue
+					}
+					return fmt.Errorf("with %s: %w", describe(b), err)
+				}
+				changes = mergeChanges(changes, more)
+				return nil
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return changes, nil
+}
+
+// mergeChanges adds edits that are not there yet.
+func mergeChanges(changes, more []protocol.DocumentChange) []protocol.DocumentChange {
+	for _, ch := range more {
+		if ch.TextDocumentEdit == nil {
+			continue
+		}
+		at := slices.IndexFunc(changes, func(c protocol.DocumentChange) bool {
+			return c.TextDocumentEdit != nil && c.TextDocumentEdit.TextDocument.URI == ch.TextDocumentEdit.TextDocument.URI
+		})
+		if at < 0 {
+			changes = append(changes, ch)
+			continue
+		}
+		have := protocol.AsTextEdits(changes[at].TextDocumentEdit.Edits)
+		for _, e := range protocol.AsTextEdits(ch.TextDocumentEdit.Edits) {
+			if !slices.Contains(have, e) {
+				have = append(have, e)
+			}
+		}
+		slices.SortStableFunc(have, func(a, b protocol.TextEdit) int { return protocol.CompareRange(a.Range, b.Range) })
+		changes[at].TextDocumentEdit.Edits = protocol.AsAnnotatedTextEdits(have)
+	}
+	return changes
+}
+
+// referencesInOtherBuilds adds the uses in files for other systems and build tags.
+func (s *server) referencesInOtherBuilds(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, params *protocol.ReferenceParams, refs []protocol.Location) ([]protocol.Location, error) {
+	name, wanted := golang.SemadexNamedAt(ctx, snapshot, fh, params.Range)
+	if wanted == nil {
+		return refs, nil
+	}
+	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, err
+	}
+	first := protocol.Location{URI: fh.URI(), Range: params.Range}
+	found := slices.Clone(refs)
+	for _, b := range builds {
+		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+			for _, at := range places(ctx, other, first, refs) {
+				fh, err := other.ReadFile(ctx, at.URI)
+				if err != nil {
+					return err
+				}
+				if there, _ := golang.SemadexNamedAt(ctx, other, fh, at.Range); there != name {
+					continue
+				}
+				more, err := golang.References(ctx, other, fh, at.Range, params.Context.IncludeDeclaration)
+				if err != nil {
+					continue
+				}
+				for _, loc := range more {
+					if !slices.Contains(found, loc) {
+						found = append(found, loc)
+					}
+				}
+				return nil
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+// diagnoseOtherBuilds checks the files that are not in the build of the snapshot, and what goes
+// wrong next to them only for their system or build tags.
+func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
+	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, func(protocol.DocumentURI, []byte) bool { return true })
+	if err != nil {
+		return err
+	}
+	// Those with the most files first; what is left is mostly rare processors.
+	slices.SortStableFunc(builds, func(a, b *cache.SemadexBuild) int { return len(b.Files) - len(a.Files) })
+	for i, b := range builds {
+		if !b.Named || i >= mostBuilds {
+			// Nobody says that the project works there. Some have a file for the rest that breaks
+			// the build on purpose.
+			for _, uri := range b.Files {
+				if fh, err := snapshot.ReadFile(ctx, uri); err == nil {
+					if all[uri], err = outsideBuild(ctx, snapshot, fh, nil, false); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+			// Types from the narrowest package, analyzers on the widest; see fileDiagnosticsOf.
+			packages := make(map[metadata.PackageID]bool)
+			analyze := make(map[metadata.PackageID]*metadata.Package)
+			within := make(map[protocol.DocumentURI]*metadata.Package)
+			for _, uri := range b.Files {
+				mps, err := other.MetadataForFile(ctx, uri, false)
+				if err != nil {
+					return err
+				}
+				if len(mps) == 0 || metadata.IsCommandLineArguments(mps[0].ID) || b.NeedsC(other, mps[0].ID) {
+					fh, err := other.ReadFile(ctx, uri)
+					if err != nil {
+						return err
+					}
+					if all[uri], err = outsideBuild(ctx, other, fh, nil, false); err != nil {
+						return err
+					}
+					continue
+				}
+				within[uri] = mps[0]
+				packages[mps[0].ID] = true
+				widest := mps[len(mps)-1]
+				analyze[widest.ID] = widest
+			}
+			found, err := other.PackageDiagnostics(ctx, slices.Collect(maps.Keys(packages))...)
+			if err != nil {
+				return err
+			}
+			analysis, err := golang.Analyze(ctx, other, analyze, nil)
+			if err != nil {
+				return err
+			}
+			for uri, mp := range within {
+				ds := found[uri]
+				if syntaxErrors(mp, found) {
+					ds = onlySyntax(ds)
+				}
+				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, analysis[uri]))
+				all[uri] = slices.DeleteFunc(slices.Clone(ds), onPurpose)
+			}
+			for uri, ds := range found {
+				if slices.Contains(b.Files, uri) || strings.HasSuffix(string(uri), "_test.go") {
+					continue
+				}
+				for _, d := range ds {
+					if d.Severity != protocol.SeverityError || onPurpose(d) || slices.ContainsFunc(all[uri], func(have *cache.Diagnostic) bool {
+						return have.Range == d.Range
+					}) {
+						continue
+					}
+					here := *d
+					here.Message += " (with " + describe(b) + ")"
+					all[uri] = append(all[uri], &here)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// onPurpose reports whether the error is likely there to stop a build that isn't supported: a file
+// with the name of another package, or none that can be built.
+func onPurpose(d *cache.Diagnostic) bool {
+	return d.Source == cache.ListError || d.Code == "MismatchedPkgName"
+}

@@ -169,6 +169,11 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
   `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+- It also finds files, connections, responses and rows that are not closed on every path, through the
+  project's own functions, and offers to close them.
+- Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
+  that the files ask for, and references, renames and refactorings reach them. A rename on Linux
+  changes the Windows file too.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
   project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
@@ -179,8 +184,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 
 Known gaps:
 
-- Files left out of the build by a tag get syntax errors only. Start semadex with
-  `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
+- Files that need C for another system get syntax errors only, as do those that merely say which
+  systems they are not for.
 - Changing a signature refuses where it can't be sure, for example when the result is used inside a
   larger expression. The message names the place.
 - The debugger runs `go test` of one package, `go run`, and programs that are built already.

@@ -6,8 +6,8 @@ at build time. No copy of gopls is kept here:
 - `build.sh` downloads the pinned version through the Go module proxy, which checks it against Go's
   public checksum database, applies the two below and builds the program.
 - `gopls.patch` holds the changes to existing files. It is short on purpose.
-- `new/` holds new files, in the folders of gopls they belong to. All but the tests are named
-  `semadex_*.go`.
+- `new/` holds new files, in the folders of gopls they belong to. All but the tests and the analyzer
+  are named `semadex_*.go`.
 
 ## What is added
 
@@ -20,11 +20,14 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_statements.go` | Handle an ignored error, surround with, unwrap |
 | `golang/semadex_edit.go` | Edits across files, with imports added and dropped |
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
+| `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
+| `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
 The patch hooks these in, limits gopls's caches, and names methods `Type.Method` in outlines and
 search results. It also mends a gap in gopls: references, implementations and renames missed the
-packages that had to be loaded again because an import had just changed.
+packages that had to be loaded again because an import had just changed. Quick fixes are found again
+for clients that ask for diagnostics instead of waiting for them.
 
 ## Changing it
 

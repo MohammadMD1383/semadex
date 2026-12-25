@@ -128,6 +128,11 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
     String::from_utf8(out).ok().map(PathBuf::from)
 }
 
+/// The URI as `uri` writes it. Engines differ in what they escape, such as `@`, `[` or `(`.
+pub fn own_uri(uri: &str) -> String {
+    path_of(uri).map_or_else(|| uri.to_owned(), |p| self::uri(&p))
+}
+
 pub fn position(line0: usize, utf16: usize) -> Value {
     json!({"line": line0, "character": utf16})
 }
@@ -143,6 +148,12 @@ mod tests {
             assert_eq!(from_utf16(l, to_utf16(l, col)), col);
         }
         assert_eq!(to_utf16(l, 3), 3);
+    }
+
+    #[test]
+    fn uris_compare() {
+        assert_eq!(own_uri("file:///a@1/[id]/(b)/%C3%A9.go"), uri(Path::new("/a@1/[id]/(b)/é.go")));
+        assert_eq!(own_uri("jar:x!/A.class"), "jar:x!/A.class");
     }
 
     #[test]
