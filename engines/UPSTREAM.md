@@ -41,6 +41,7 @@ List every change to engine code here, so upstream fixes can still be merged.
   The other extract and inline refactorings refuse too where a value might differ or a call be missed.
   `code_actions/create_from_use.rs` creates what is used and not declared. `indexing/watch.rs`: a change on
   disk to an open file counts as its save, so the open files that depend on it are checked again.
+  A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.

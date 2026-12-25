@@ -4069,6 +4069,19 @@ index 0000000..8937fd0
 +        assert_eq!(change(php, "go", "$b, $a, ...$r").unwrap(), "<?php\nfunction go($b, $a, ...$r) {}\ngo(2, 1, 3, 4);");
 +    }
 +}
+diff --git a/src/code_actions/replace_fqcn.rs b/src/code_actions/replace_fqcn.rs
+index 67625ea..524678f 100644
+--- a/src/code_actions/replace_fqcn.rs
++++ b/src/code_actions/replace_fqcn.rs
+@@ -92,7 +92,7 @@ impl ImportBatch {
+ fn symbol_name_and_kind(span: &SymbolSpan) -> Option<(&str, ImportKind)> {
+     match &span.kind {
+         SymbolKind::ClassReference { name, context, .. }
+-            if !matches!(context, ClassRefContext::UseImport | ClassRefContext::Dql) =>
++            if !matches!(context, ClassRefContext::UseImport | ClassRefContext::Dql | ClassRefContext::InString) =>
+         {
+             Some((name, ImportKind::Class))
+         }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
 index 0000000..bfc682d
@@ -4845,6 +4858,38 @@ index 0000000..bfc682d
 +    }
 +    count == 1
 +}
+diff --git a/src/diagnostics/invalid_class_kind.rs b/src/diagnostics/invalid_class_kind.rs
+index a824dae..e1a80d2 100644
+--- a/src/diagnostics/invalid_class_kind.rs
++++ b/src/diagnostics/invalid_class_kind.rs
+@@ -101,6 +101,7 @@ impl Backend {
+                     | ClassRefContext::CoversTarget
+                     | ClassRefContext::DocblockSee
+                     | ClassRefContext::Annotation
++                    | ClassRefContext::InString
+                     | ClassRefContext::Dql
+             ) {
+                 continue;
+@@ -405,6 +406,7 @@ fn check_kind_in_context(
+         | ClassRefContext::TypeOperatorOperand
+         | ClassRefContext::DocblockSee
+         | ClassRefContext::Annotation
++        | ClassRefContext::InString
+         | ClassRefContext::Dql => None,
+     }
+ }
+diff --git a/src/diagnostics/newer_builtins.rs b/src/diagnostics/newer_builtins.rs
+index 17029d4..b69bedd 100644
+--- a/src/diagnostics/newer_builtins.rs
++++ b/src/diagnostics/newer_builtins.rs
+@@ -365,6 +365,7 @@ fn names_class_in_code(context: ClassRefContext) -> bool {
+             | ClassRefContext::Dql
+             | ClassRefContext::DocblockSee
+             | ClassRefContext::Annotation
++            | ClassRefContext::InString
+     )
+ }
+ 
 diff --git a/src/diagnostics/type_errors/arguments.rs b/src/diagnostics/type_errors/arguments.rs
 index 466d203..6535a48 100644
 --- a/src/diagnostics/type_errors/arguments.rs
@@ -4862,6 +4907,19 @@ index 466d203..6535a48 100644
          if let Some(native) = native {
              self.check_against(call, filled, &native, out);
          }
+diff --git a/src/diagnostics/unknown_classes.rs b/src/diagnostics/unknown_classes.rs
+index 9805833..272ef27 100644
+--- a/src/diagnostics/unknown_classes.rs
++++ b/src/diagnostics/unknown_classes.rs
+@@ -108,7 +108,7 @@ impl Backend {
+             // (`@Given`, `@SuppressWarnings`).
+             if matches!(
+                 ref_context,
+-                ClassRefContext::DocblockSee | ClassRefContext::Annotation
++                ClassRefContext::DocblockSee | ClassRefContext::Annotation | ClassRefContext::InString
+             ) {
+                 continue;
+             }
 diff --git a/src/diagnostics/workspace.rs b/src/diagnostics/workspace.rs
 index 045bebe..71e0a6f 100644
 --- a/src/diagnostics/workspace.rs
@@ -4926,6 +4984,138 @@ index 3f8c113..063c205 100644
                          && !stubs.contains_uri(&update.uri)
                          && self
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
+diff --git a/src/rename/class/mod.rs b/src/rename/class/mod.rs
+index cbfd9e5..60f2451 100644
+--- a/src/rename/class/mod.rs
++++ b/src/rename/class/mod.rs
+@@ -25,6 +25,7 @@ use crate::symbol_map::SymbolKind;
+ use crate::util::{build_fqn, strip_fqn_prefix};
+ 
+ use super::RenameOutcome;
++pub(super) use rewrite::class_in_string;
+ use rewrite::locations_by_block;
+ 
+ impl Backend {
+diff --git a/src/rename/class/rewrite.rs b/src/rename/class/rewrite.rs
+index 32f23e5..b016bb3 100644
+--- a/src/rename/class/rewrite.rs
++++ b/src/rename/class/rewrite.rs
+@@ -13,6 +13,7 @@ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+ use crate::text_position::{position_to_byte_offset, ranges_overlap};
++use crate::util::strip_fqn_prefix;
+ 
+ use super::super::parse_edit_target_uri;
+ use super::imports::{
+@@ -54,6 +55,8 @@ pub(super) struct ReferenceRewrite {
+     /// Whether short-name references are rewritten at all: a move that
+     /// keeps the short name and adds no aliased import leaves them alone.
+     rewrite_short_refs: bool,
++    /// The class's new name in full.
++    new_fqn: String,
+ }
+ 
+ impl Backend {
+@@ -147,6 +150,7 @@ impl FileRewrite {
+             skip_alias_refs,
+             in_code_replacement,
+             rewrite_short_refs: class_name_changed || new_import_alias.is_some(),
++            new_fqn: strip_fqn_prefix(new_fqn).to_string(),
+         }
+     }
+ 
+@@ -205,7 +209,14 @@ impl FileRewrite {
+                 continue;
+             }
+ 
+-            if source_text.contains('\\') {
++            // A string names the class in full, whatever the file imports.
++            let quote = self.content[..start].chars().next_back();
++            if let Some(quote @ ('\'' | '"')) = quote {
++                edits.push(TextEdit {
++                    range: loc.range,
++                    new_text: class_in_string(source_text, &rewrite.new_fqn, quote),
++                });
++            } else if source_text.contains('\\') {
+                 edits.push(TextEdit {
+                     range: loc.range,
+                     new_text: qualified(source_text),
+@@ -230,3 +241,15 @@ impl FileRewrite {
+         (edits, has_short_name_ref)
+     }
+ }
++
++/// `new_fqn` as a string between `quote`s spells it that spelled `source`.
++pub(in crate::rename) fn class_in_string(source: &str, new_fqn: &str, quote: char) -> String {
++    let root = if source.starts_with('\\') { "\\" } else { "" };
++    let name = format!("{root}{new_fqn}");
++    // `"App\new"` would hold a line break.
++    if source.contains("\\\\") || quote == '"' {
++        name.replace('\\', "\\\\")
++    } else {
++        name
++    }
++}
+diff --git a/src/rename/namespace/mod.rs b/src/rename/namespace/mod.rs
+index 7b21c98..1c90a81 100644
+--- a/src/rename/namespace/mod.rs
++++ b/src/rename/namespace/mod.rs
+@@ -433,6 +433,21 @@ impl Backend {
+                 .get(span.start as usize..span.end as usize)
+                 .unwrap_or("");
+ 
++            if *ref_context == ClassRefContext::InString {
++                let quote = content[..span.start as usize].chars().next_back().unwrap_or('"');
++                if !source_spells_reference_fully(&source.replace("\\\\", "\\"), name) {
++                    return false;
++                }
++                edits.push(TextEdit {
++                    range: Range {
++                        start: offset_to_position(content, span.start as usize),
++                        end: offset_to_position(content, span.end as usize),
++                    },
++                    new_text: super::class::class_in_string(source, &new_fqn, quote),
++                });
++                continue;
++            }
++
+             // A same-length edit keeps `matches_source` happy while still
+             // moving the token, so re-read the span and require it to
+             // spell the name the map recorded.
+diff --git a/src/rename/validate.rs b/src/rename/validate.rs
+index bf830ba..77834c5 100644
+--- a/src/rename/validate.rs
++++ b/src/rename/validate.rs
+@@ -28,7 +28,7 @@ use std::sync::Arc;
+ use tower_lsp_server::gen_lsp_types::{Location, Range};
+ 
+ use crate::Backend;
+-use crate::symbol_map::{SymbolKind, SymbolSpan};
++use crate::symbol_map::{ClassRefContext, SymbolKind, SymbolSpan};
+ use crate::text_position::position_to_byte_offset;
+ 
+ /// What the source text at a reference range must still look like.
+@@ -171,6 +171,9 @@ pub(super) fn span_spells_its_name(content: &str, span: &SymbolSpan) -> bool {
+             SymbolKind::FunctionCall {
+                 callback: Some(_),
+                 ..
++            } | SymbolKind::ClassReference {
++                context: ClassRefContext::InString,
++                ..
+             }
+         ) && unescaped_name(text).is_some_and(|text| text.eq_ignore_ascii_case(name))
+ }
+@@ -304,8 +307,7 @@ fn range_matches(content: &str, range: Range, expected: &Expected) -> bool {
+         Expected::Method(name) => {
+             text.eq_ignore_ascii_case(name) || escaped_action_matches(content, start, text, name)
+         }
+-        Expected::Name => is_name_token(text),
+-        Expected::FunctionName => {
++        Expected::Name | Expected::FunctionName => {
+             is_name_token(text) || unescaped_name(text).is_some_and(|text| is_name_token(&text))
+         }
+         Expected::Key(key) => {
 diff --git a/src/scope_collector/mod.rs b/src/scope_collector/mod.rs
 index 8605cbb..c0b0080 100644
 --- a/src/scope_collector/mod.rs
@@ -5109,3 +5299,145 @@ index 0000000..5dfa2cb
 +        .unwrap_or_default()
 +    }
 +}
+diff --git a/src/semantic_export/occurrences.rs b/src/semantic_export/occurrences.rs
+index c61795a..246c4fc 100644
+--- a/src/semantic_export/occurrences.rs
++++ b/src/semantic_export/occurrences.rs
+@@ -111,6 +111,7 @@ pub(super) fn export_span(
+                     ClassRefContext::TypeOperatorOperand
+                         | ClassRefContext::DocblockSee
+                         | ClassRefContext::Annotation
++                        | ClassRefContext::InString
+                 )
+             {
+                 output.diagnostics.push(ExportDiagnostic {
+diff --git a/src/semantic_tokens.rs b/src/semantic_tokens.rs
+index a723490..c449487 100644
+--- a/src/semantic_tokens.rs
++++ b/src/semantic_tokens.rs
+@@ -291,6 +291,8 @@ impl Backend {
+                             continue;
+                         }
+                         (TT_DECORATOR, 0)
++                    } else if *context == ClassRefContext::InString {
++                        continue;
+                     } else if *context == ClassRefContext::UseImport {
+                         if !is_blade {
+                             continue;
+diff --git a/src/symbol_map/extraction/expressions/mod.rs b/src/symbol_map/extraction/expressions/mod.rs
+index c35e257..af8fc30 100644
+--- a/src/symbol_map/extraction/expressions/mod.rs
++++ b/src/symbol_map/extraction/expressions/mod.rs
+@@ -469,6 +469,7 @@ pub(super) fn extract_from_expression<'a>(
+             if ctx.yii {
+                 record_yii_alias(literal, ctx);
+             }
++            try_emit_class_string_span(expr, ctx.content, &mut ctx.string_callables);
+             try_emit_string_callable_span(expr, ctx.content, &mut ctx.string_callables);
+         }
+ 
+diff --git a/src/symbol_map/extraction/expressions/string_names.rs b/src/symbol_map/extraction/expressions/string_names.rs
+index f72f0db..428a7d3 100644
+--- a/src/symbol_map/extraction/expressions/string_names.rs
++++ b/src/symbol_map/extraction/expressions/string_names.rs
+@@ -112,6 +112,45 @@ pub(super) fn try_emit_array_callable_span(
+     }
+ }
+ 
++/// Record a class reference over a string that spells a qualified name
++/// (`'App\Mail\Mailer'`), held back like a callable string's method (see
++/// [`try_emit_string_callable_span`]).
++///
++/// A name without a namespace is left out: it is any word.
++pub(super) fn try_emit_class_string_span(
++    expr: &Expression<'_>,
++    content: &str,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
++    if let Some((value, start, end)) = resolved_string_literal(expr, content)
++        && value.trim_start_matches('\\').contains('\\')
++    {
++        hold_back_class(value, (start, end), (start, end), content, string_callables);
++    }
++}
++
++/// Hold back a class reference to `name`, spelled at `at` in the string at
++/// `string`, unless escapes other than of backslashes spell it.
++fn hold_back_class(
++    name: &str,
++    at: (usize, usize),
++    string: (usize, usize),
++    content: &str,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
++    let spelled = &content[at.0..at.1];
++    if spelled != name && spelled.replace("\\\\", "\\") != name {
++        return;
++    }
++    let Some(name) = class_string_subject(name).filter(|name| name.starts_with('\\')) else {
++        return;
++    };
++    string_callables.push((
++        class_ref_span_ctx(at.0 as u32, at.1 as u32, &name, ClassRefContext::InString),
++        (string.0 as u32, string.1 as u32),
++    ));
++}
++
+ /// Detect a callable string naming a static method — `'Class::method'`,
+ /// as `is_callable()`, `call_user_func()`, `array_map()` and
+ /// `Closure::fromCallable()` accept it — and record a span over the method
+@@ -141,6 +180,7 @@ pub(super) fn try_emit_string_callable_span(
+     let method_start = end - method.len();
+     // The class half is spelled as written unless an escape changed it.
+     let class_end = method_start - 2;
++    hold_back_class(class, (start, class_end), (start, end), content, string_callables);
+     let subject = SubjectText::new(subject, start as u32, class_end as u32, content);
+     string_callables.push((
+         array_callable_span(subject, method, method_start, true),
+diff --git a/src/symbol_map/span.rs b/src/symbol_map/span.rs
+index 83043d3..406b7ca 100644
+--- a/src/symbol_map/span.rs
++++ b/src/symbol_map/span.rs
+@@ -129,6 +129,12 @@ pub(crate) enum ClassRefContext {
+     /// a docblock tag is not obliged to name a class (`@Given`, `@group`),
+     /// so one that resolves to nothing is not an error.
+     Annotation,
++    /// As a class name in a string (`'App\Mail\Mailer'`), which PHP reads as
++    /// fully qualified when it uses the string as a class.
++    ///
++    /// Whether the string is used as one isn't known, so one that names no
++    /// class is not an error.
++    InString,
+ }
+ 
+ /// What reads the string a [`SymbolKind::FunctionCall`] callback span
+diff --git a/src/symbol_map/tests.rs b/src/symbol_map/tests.rs
+index 139ace2..e98c7a5 100644
+--- a/src/symbol_map/tests.rs
++++ b/src/symbol_map/tests.rs
+@@ -2664,16 +2664,20 @@ fn constant_call_names_the_constant_it_reads() {
+ 
+ #[test]
+ fn constant_call_naming_a_class_constant_declares_nothing() {
+-    // `constant('Foo::BAR')` names a class constant, not a global one; the
+-    // member half belongs to `MemberAccess`, which this does not emit.
++    // `constant('Foo::BAR')` names a class constant, not a global one.
+     let php = "<?php\necho constant('Foo::BAR');\n";
+     let map = parse_and_extract(php);
+ 
+     let name_offset = php.find("Foo::BAR").unwrap() as u32;
++    let hit = map.lookup(name_offset).expect("the class it names");
+     assert!(
+-        map.lookup(name_offset).is_none(),
+-        "A class constant name should declare nothing, got {:?}",
+-        map.lookup(name_offset).map(|hit| &hit.kind)
++        matches!(
++            hit.kind,
++            SymbolKind::ClassReference { ref name, context: ClassRefContext::InString, .. }
++                if name == "Foo"
++        ),
++        "Expected a use of the class only, got {:?}",
++        hit.kind
+     );
+ }
+ 

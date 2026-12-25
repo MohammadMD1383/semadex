@@ -693,3 +693,28 @@ fn what_is_missing_can_be_created() {
     assert_eq!(create("format("), None);
     assert_eq!(create("go(..."), None);
 }
+
+#[test]
+fn a_class_named_in_a_string_is_a_usage() {
+    let run = r#"<?php
+namespace App;
+$a = ['App\Mail\Mailer', 'App\\Mail\\Mailer', "\App\Mail\Mailer", 'App\Nope\Mailer', '~\d\w~'];
+call_user_func('App\Mail\Mailer::send');
+"#;
+    let mailer = "<?php\nnamespace App\\Mail;\nclass Mailer { static function send() {} }\n";
+    let mut e = Engine::new("strings", &[COMPOSER, ("src/Mail/Mailer.php", mailer), ("src/run.php", run)]);
+    assert!(e.check_all().iter().all(|(_, errors)| errors.is_empty()));
+    e.open("src/Mail/Mailer.php");
+    let uri = e.uri("src/Mail/Mailer.php");
+    let at = json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": 8}});
+    let mut ask = at.clone();
+    ask["context"] = json!({"includeDeclaration": false});
+    assert_eq!(e.ask("textDocument/references", ask).as_array().unwrap().len(), 4);
+    let mut ask = at;
+    ask["newName"] = json!("Post");
+    let edit = e.ask("textDocument/rename", ask).to_string();
+    for new in [r"App\\Mail\\Post", r"App\\\\Mail\\\\Post", r"\\\\App\\\\Mail\\\\Post"] {
+        assert!(edit.contains(&format!("\"newText\":\"{new}\"")), "{new}: {edit}");
+    }
+    assert!(!edit.contains("Nope"));
+}
