@@ -33,7 +33,11 @@ impl Engine {
         for t in ["ridx", "ridx-driver", "rust-analyzer"] {
             std::os::unix::fs::symlink(bin.join(t), dirs[1].path().join(t)).unwrap();
         }
-        let mut child = Command::new(program).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let start = || Command::new(&program).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        // A copy is busy for a moment when another test started a program while it was written.
+        let mut child = (0..50)
+            .find_map(|_| start().map_err(|_| std::thread::sleep(std::time::Duration::from_millis(20))).ok())
+            .expect("the engine starts");
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let mut e = Engine { child, stdin, stdout, root, next: 1, _dirs: dirs };
         let uri = format!("file://{}", e.root.display());
