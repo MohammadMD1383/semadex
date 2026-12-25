@@ -12,6 +12,7 @@ mod child;
 mod debug;
 
 mod nested;
+mod signature;
 mod text;
 
 use analyzer::Analyzer;
@@ -533,6 +534,12 @@ impl Engine {
         if only.is_empty() {
             out.extend(self.safe_delete(ridx, p));
         }
+        if only.is_empty() || only.iter().any(|o| SIGNATURE.starts_with(o)) {
+            out.extend(change_signature(&self.content(&file)?, p));
+        }
+        if only == [SIGNATURE] {
+            return Ok(json!(out));
+        }
         // An error with a known fix is mended first; that needs no second analysis of the project.
         if !fixing {
             let content = self.content(&file)?;
@@ -620,7 +627,52 @@ impl Engine {
         Some(a)
     }
 
+    /// The edits that give a function, all its other declarations and all its calls the parameters in `newName`.
+    fn change_signature(&self, mut action: Value) -> Answer {
+        let data = action["data"]["signature"].clone();
+        let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
+        let content = self.content(&file)?;
+        let gone = || failure("the code has changed since this was offered");
+        let list = action["data"]["newName"].as_str().unwrap_or("");
+        let plan = {
+            let source = signature::Source::read(&content).map_err(failure)?;
+            let d = source.declaration(text::offset(&content, &data["position"])).ok_or_else(gone)?;
+            signature::Change::read(list).and_then(|c| d.plan(&content, &c)).map_err(failure)?
+        };
+        // A rename has to find the same places: the trait, every `impl`, every call.
+        let ask = json!({"textDocument": data["textDocument"], "position": data["position"], "newName": "semadex_changes_this"});
+        let renamed = self.asked("textDocument/rename", ask).map_err(|e| {
+            failure(format!(
+                "nothing was changed: {}",
+                e["message"].as_str().unwrap_or("its calls can't be found").replace("Cannot rename", "cannot change")
+            ))
+        })?;
+        let mut changes = serde_json::Map::new();
+        for doc in nested::document_changes(&renamed) {
+            let uri = doc["textDocument"]["uri"].as_str().unwrap_or("");
+            let Some(f) = text::path_of(uri) else { continue };
+            let content = self.content(&f)?;
+            let places: Vec<usize> =
+                doc["edits"].as_array().into_iter().flatten().map(|e| text::offset(&content, &e["range"]["start"])).collect();
+            let short = f.strip_prefix(self.root()).unwrap_or(&f).display();
+            let shown = |at: usize| format!("{short}:{}", content[..at].matches('\n').count() + 1);
+            let edits = signature::edits(&content, &places, &plan, shown).map_err(|e| failure(format!("nothing was changed: {e}")))?;
+            let edits: Vec<Value> = edits
+                .into_iter()
+                .map(|e| json!({"range": {"start": text::position(&content, e.at.start), "end": text::position(&content, e.at.end)}, "newText": e.text}))
+                .collect();
+            if !edits.is_empty() {
+                changes.insert(uri.to_owned(), json!(edits));
+            }
+        }
+        action["edit"] = json!({"changes": changes});
+        Ok(action)
+    }
+
     fn resolve(&self, action: Value) -> Answer {
+        if action["data"]["signature"].is_object() {
+            return self.change_signature(action);
+        }
         if !action["data"]["analyzer"].is_object() {
             return self.ridx()?.request("codeAction/resolve", action, LIMIT);
         }
@@ -644,6 +696,26 @@ impl Engine {
         let mut a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner());
         a.ask(&w.root, || w.settings(), &file, &content, "rust-analyzer/expandMacro", p.clone())
     }
+}
+
+const SIGNATURE: &str = "refactor.rewrite.signature";
+
+/// "Change signature" where a function is declared.
+fn change_signature(content: &str, p: &Value) -> Option<Value> {
+    let at = text::offset(content, &p["range"]["start"]);
+    let start =
+        content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + content[i..].chars().next().map_or(1, char::len_utf8));
+    if content[..start].split_whitespace().next_back() != Some("fn") {
+        return None;
+    }
+    let d = signature::Source::read(content).ok()?.declaration(start)?;
+    let title = format!("Change the signature of `{}`, here and in all calls", text::word_at(content, start));
+    if let Some(reason) = d.fixed {
+        return Some(json!({"title": title, "kind": SIGNATURE, "disabled": {"reason": reason}}));
+    }
+    let data =
+        json!({"signature": {"textDocument": p["textDocument"], "position": text::position(content, start)}, "newName": d.list(content)});
+    Some(json!({"title": title, "kind": SIGNATURE, "data": data}))
 }
 
 /// Says of each `impl` block whose members it holds.

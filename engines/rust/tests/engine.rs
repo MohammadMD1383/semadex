@@ -340,6 +340,16 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
     let refused = titled(&a, "Delete `sum`")["disabled"]["reason"].as_str().unwrap();
     assert!(refused.contains("src/lib.rs:25") && refused.contains("tests/it.rs:3"), "{refused}");
 
+    let at = e.at("src/cart.rs", "sum(&self)", 0);
+    let a = e.actions("src/cart.rs", at.clone(), at, &[]);
+    let mut a = titled(&a, "Change the signature of `sum`").clone();
+    assert_eq!(a["data"]["newName"], "");
+    a["data"]["newName"] = json!("less: u32 = 0 -> i64");
+    let a = e.ask("codeAction/resolve", a);
+    assert!(e.edited(&a["edit"], "src/cart.rs").contains("pub fn sum(&self, less: u32) -> i64 {"));
+    assert!(e.edited(&a["edit"], "src/lib.rs").contains("c.sum(0) + apple()"));
+    assert!(e.edited(&a["edit"], "tests/it.rs").contains("default().sum(0), 0"));
+
     let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
     assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
     e.problems("src/lib.rs");

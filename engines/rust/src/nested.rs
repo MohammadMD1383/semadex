@@ -371,7 +371,7 @@ fn innermost<'a>(symbols: &'a Value, at: &Value) -> Option<&'a Value> {
 }
 
 /// Both ways to write down edits as the one that can also move files.
-fn document_changes(edit: &Value) -> Vec<Value> {
+pub fn document_changes(edit: &Value) -> Vec<Value> {
     if let Some(l) = edit["documentChanges"].as_array() {
         return l.clone();
     }
