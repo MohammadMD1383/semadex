@@ -44,10 +44,110 @@ index 9927ce0..4eb5fca 100644
      offer(REFACTOR, Backend::collect_generate_getter_setter_actions),
      offer(REFACTOR, Backend::collect_generate_property_hook_actions),
 diff --git a/src/code_actions/extract_constant.rs b/src/code_actions/extract_constant.rs
-index af51621..d0a35eb 100644
+index af51621..930dac6 100644
 --- a/src/code_actions/extract_constant.rs
 +++ b/src/code_actions/extract_constant.rs
-@@ -603,7 +603,9 @@ impl Backend {
+@@ -196,6 +196,65 @@ fn split_concat_parts(text: &str) -> Vec<&str> {
+     parts
+ }
+ 
++/// The values in `content` that can be written as a constant of the class
++/// around them: literals, and literals with `-` or `.`, but not text that
++/// only looks like one (in a string or a comment), the level of a `break`,
++/// or code of an anonymous class, whose `self` is another one.
++fn constant_places(content: &str) -> std::collections::HashSet<(usize, usize)> {
++    fn is_constant(expr: &Expression<'_>) -> bool {
++        match expr {
++            Expression::Literal(_) => true,
++            Expression::UnaryPrefix(prefix) => {
++                matches!(prefix.operator, UnaryPrefixOperator::Negation(_))
++                    && matches!(
++                        prefix.operand,
++                        Expression::Literal(Literal::Integer(_) | Literal::Float(_))
++                    )
++            }
++            Expression::Binary(binary) => {
++                binary.operator.is_concatenation()
++                    && is_constant(binary.lhs)
++                    && is_constant(binary.rhs)
++            }
++            _ => false,
++        }
++    }
++    let mut places = std::collections::HashSet::new();
++    crate::parser::with_parsed_program(content, "extract_constant", |program, _| {
++        crate::parser::walk_nodes(Node::Program(program), |node| match node {
++            Node::Break(_) | Node::Continue(_) | Node::AnonymousClass(_) | Node::Declare(_) => {
++                false
++            }
++            // `"$list[1]"` can only hold the number itself.
++            Node::StringPart(part) => !matches!(part, StringPart::Expression(_)),
++            Node::Expression(expr) => {
++                if is_constant(expr) {
++                    let span = expr.span();
++                    places.insert((span.start.offset as usize, span.end.offset as usize));
++                }
++                true
++            }
++            _ => true,
++        });
++    });
++    places
++}
++
++/// Whether the class-like around `cursor` is a trait.
++fn is_in_trait(content: &str, cursor: u32) -> bool {
++    crate::parser::with_parsed_program(content, "extract_constant", |program, _| {
++        let mut found = false;
++        crate::parser::walk_nodes(Node::Program(program), |node| {
++            if let Node::Trait(node) = node {
++                let span = node.span();
++                found |= span.start.offset <= cursor && cursor < span.end.offset;
++            }
++            !found
++        });
++        found
++    })
++}
++
+ // ─── Name generation ────────────────────────────────────────────────────────
+ 
+ /// Generate a SCREAMING_SNAKE_CASE constant name from a literal value.
+@@ -399,6 +458,8 @@ fn extract_class_body_info(
+                 }
+                 let end = constant.span().end.offset as usize;
+                 after_last_constant = Some(end);
++                // Only what follows the last constant can need a blank line.
++                first_non_const_start = None;
+             }
+             other => {
+                 // Track the first non-constant member for blank-line logic.
+@@ -542,6 +603,12 @@ impl Backend {
+             return;
+         }
+ 
++        // The text has to be a value of its own, not a part of one.
++        let start = start_offset + selected_text.len() - selected_text.trim_start().len();
++        if !constant_places(content).contains(&(start, start + trimmed.len())) {
++            return;
++        }
++
+         // Verify the cursor is inside a class-like body.  A method body
+         // (interfaces can't have concrete methods, but the parser still
+         // produces them, so we allow it) or a property default value is a
+@@ -600,10 +667,21 @@ impl Backend {
+             return None;
+         }
+ 
++        let places = constant_places(content);
++        let start = start_offset + selected_text.len() - selected_text.trim_start().len();
++        if !places.contains(&(start, start + trimmed.len())) {
++            return None;
++        }
++        if self.php_version() < PhpVersion::new(8, 2) && is_in_trait(content, start_offset as u32) {
++            return super::semadex::refuse("a trait can have constants only from PHP 8.2 on");
++        }
++
          let class_info = find_class_body_info(content, start_offset as u32)?;
  
          let base_name = generate_constant_name(trimmed);
@@ -58,6 +158,22 @@ index af51621..d0a35eb 100644
  
          let visibility = class_info.context_visibility;
          let indent = detect_member_indent(content, class_info.body_start);
+@@ -664,13 +742,14 @@ impl Backend {
+ 
+         if all_occurrences {
+             // ── All occurrences mode ────────────────────────────────
+-            let all_offsets = crate::code_actions::selection_and_identical_occurrences(
++            let mut all_offsets = crate::code_actions::selection_and_identical_occurrences(
+                 content,
+                 start_offset,
+                 end_offset,
+                 class_info.body_start,
+                 class_info.body_end,
+             );
++            all_offsets.retain(|place| *place == (start_offset, end_offset) || places.contains(place));
+ 
+             let mut edits = vec![TextEdit {
+                 range: Range {
 diff --git a/src/code_actions/extract_function/codegen.rs b/src/code_actions/extract_function/codegen.rs
 index 7c56ca5..ab71a18 100644
 --- a/src/code_actions/extract_function/codegen.rs
@@ -1945,10 +2061,250 @@ index 07f2aa4..9beb85a 100644
          // Collect public methods (excluding constructor and virtual members).
          let public_methods: Vec<&Arc<MethodInfo>> = current_class
 diff --git a/src/code_actions/extract_variable.rs b/src/code_actions/extract_variable.rs
-index cacba44..47f5b4b 100644
+index cacba44..aaf4d45 100644
 --- a/src/code_actions/extract_variable.rs
 +++ b/src/code_actions/extract_variable.rs
-@@ -772,7 +772,9 @@ impl Backend {
+@@ -8,7 +8,7 @@
+ //! (see [`extraction_site`]).
+ 
+ use mago_span::HasSpan;
+-use mago_syntax::cst::{Expression, Node, Program, Statement};
++use mago_syntax::cst::*;
+ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+@@ -507,21 +507,7 @@ fn extraction_site(program: &Program<'_>, range: (u32, u32)) -> Option<Extractio
+     let Node::Statement(statement) = path[stmt] else {
+         return None;
+     };
+-    let evaluated_first = match statement {
+-        Statement::Expression(_)
+-        | Statement::Echo(_)
+-        | Statement::Return(_)
+-        | Statement::Unset(_) => true,
+-        Statement::If(node) => contains(expr_span(node.condition), range),
+-        Statement::Switch(node) => contains(expr_span(node.expression), range),
+-        Statement::Foreach(node) => contains(expr_span(node.expression), range),
+-        Statement::For(node) => node
+-            .initializations
+-            .iter()
+-            .any(|init| contains(expr_span(init), range)),
+-        _ => false,
+-    };
+-    if !evaluated_first {
++    if !evaluated_first(statement, range) {
+         return None;
+     }
+     if path[stmt + 1..target].iter().any(|node| {
+@@ -532,6 +518,9 @@ fn extraction_site(program: &Program<'_>, range: (u32, u32)) -> Option<Extractio
+     }) {
+         return None;
+     }
++    if !always_runs(&path[stmt + 1..=target]) {
++        return None;
++    }
+     if is_written_place(&path[stmt..=target]) {
+         return None;
+     }
+@@ -542,6 +531,127 @@ fn extraction_site(program: &Program<'_>, range: (u32, u32)) -> Option<Extractio
+     })
+ }
+ 
++/// Whether the expression at `range` is in the part of `statement` that
++/// always runs, and once.
++fn evaluated_first(statement: &Statement<'_>, range: (u32, u32)) -> bool {
++    match statement {
++        Statement::Expression(_)
++        | Statement::Echo(_)
++        | Statement::Return(_)
++        | Statement::Unset(_) => true,
++        Statement::If(node) => contains(expr_span(node.condition), range),
++        Statement::Switch(node) => contains(expr_span(node.expression), range),
++        Statement::Foreach(node) => contains(expr_span(node.expression), range),
++        Statement::For(node) => node
++            .initializations
++            .iter()
++            .any(|init| contains(expr_span(init), range)),
++        _ => false,
++    }
++}
++
++/// Whether the expression at `range` is evaluated exactly once whenever the
++/// statement list at `list` runs to it.
++pub(super) fn runs_in_list(program: &Program<'_>, range: (u32, u32), list: (u32, u32)) -> bool {
++    let path = path_to(program, range);
++    let Some(target) = path
++        .iter()
++        .rposition(|node| matches!(node, Node::Expression(_)) && span_of(node) == range)
++    else {
++        // A variable in a string.
++        return extraction_list(&path, path.len() - 1, range) == Some(list);
++    };
++    extraction_list(&path, target, range) == Some(list)
++}
++
++fn extraction_list(path: &[Node<'_, '_>], target: usize, range: (u32, u32)) -> Option<(u32, u32)> {
++    let stmt = (1..target)
++        .rev()
++        .find(|&i| matches!(path[i], Node::Statement(_)) && holds_statement_list(&path[i - 1]))?;
++    let Node::Statement(statement) = path[stmt] else {
++        return None;
++    };
++    (evaluated_first(statement, range) && runs_with_parents(&path[stmt + 1..=target]))
++        .then(|| span_of(&path[stmt - 1]))
++}
++
++/// Whether the last node of `path` is evaluated whenever the statement is,
++/// or can as well be evaluated when it isn't: a literal or a variable
++/// neither does nor warns about anything.
++fn always_runs(path: &[Node<'_, '_>]) -> bool {
++    let Some(target) = path.last() else {
++        return true;
++    };
++    if let Node::Expression(expr) = target
++        && is_harmless(expr)
++    {
++        return true;
++    }
++    runs_with_parents(path)
++}
++
++/// Whether no node of `path` can skip the last one.
++fn runs_with_parents(path: &[Node<'_, '_>]) -> bool {
++    let Some((target, ancestors)) = path.split_last() else {
++        return true;
++    };
++    let range = span_of(target);
++    ancestors.iter().all(|node| match node {
++        Node::Binary(binary)
++            if (binary.operator.is_logical() && !matches!(binary.operator, BinaryOperator::LowXor(_)))
++                || binary.operator.is_null_coalesce() =>
++        {
++            contains(expr_span(binary.lhs), range)
++        }
++        Node::Conditional(conditional) => contains(expr_span(conditional.condition), range),
++        Node::Match(node) => contains(expr_span(node.expression), range),
++        Node::Assignment(assignment) => {
++            !matches!(assignment.operator, AssignmentOperator::Coalesce(_))
++        }
++        Node::NullSafeMethodCall(call) => contains(expr_span(call.object), range),
++        _ => true,
++    })
++}
++
++fn is_harmless(expr: &Expression<'_>) -> bool {
++    match expr {
++        Expression::Literal(_)
++        | Expression::Closure(_)
++        | Expression::ArrowFunction(_)
++        | Expression::MagicConstant(_)
++        | Expression::Construct(Construct::Isset(_) | Construct::Empty(_)) => true,
++        Expression::Access(Access::ClassConstant(_)) | Expression::ConstantAccess(_) => true,
++        // A property of `$this` is there, unless it is typed and unset.
++        Expression::Access(Access::Property(access)) => {
++            matches!(access.object, Expression::Variable(Variable::Direct(var)) if var.name == b"$this")
++                && matches!(access.property, ClassLikeMemberSelector::Identifier(_))
++        }
++        Expression::Parenthesized(inner) => is_harmless(inner.expression),
++        Expression::UnaryPrefix(prefix) => {
++            matches!(prefix.operator, UnaryPrefixOperator::Not(_)) && is_harmless(prefix.operand)
++        }
++        Expression::Binary(binary) => {
++            (binary.operator.is_logical() || binary.operator.is_identity())
++                && is_harmless(binary.lhs)
++                && is_harmless(binary.rhs)
++        }
++        _ => false,
++    }
++}
++
++/// `rhs` as the right side of `=`, which binds tighter than `and`, `or`
++/// and `xor`.
++fn assignable(rhs: &str) -> String {
++    let code = format!("<?php\n$x = {rhs};");
++    let low = with_parsed_program(&code, "extract_variable_value", |program, _| {
++        program.statements.iter().any(|stmt| {
++            matches!(stmt, Statement::Expression(stmt)
++                if !matches!(stmt.expression, Expression::Assignment(_)))
++        })
++    });
++    if low { format!("({rhs})") } else { rhs.to_string() }
++}
++
+ /// Whether the last node of `path` is a place that is written to, or that
+ /// must stay a variable (the operand of `isset()`, `unset()`, `empty()`,
+ /// the left of `??`, a `&` reference, the array a `foreach` walks by
+@@ -629,6 +739,69 @@ fn declaration_edit(content: &str, insert_at: usize, name: &str, rhs: &str) -> T
+     }
+ }
+ 
++const BY_REFERENCE: &str = "the call it is passed to changes it";
++
++/// Whether the expression at `selection` still has the value at `place`
++/// that it has at `from`.
++fn same_value(
++    content: &str,
++    scope_map: &ScopeMap,
++    selection: (usize, usize),
++    place: (usize, usize),
++    from: u32,
++) -> bool {
++    let as_range = |(start, end): (usize, usize)| (start as u32, end as u32);
++    let (selection, place) = (as_range(selection), as_range(place));
++    with_parsed_program(content, "extract_variable_value", |program, _| {
++        let path = path_to(program, selection);
++        let Some(Node::Expression(value)) = path
++            .iter()
++            .rev()
++            .find(|node| matches!(node, Node::Expression(_)) && span_of(node) == selection)
++        else {
++            return false;
++        };
++        let start = from.min(place.0);
++        let mut until = selection.0.max(place.0);
++        for node in super::inline_variable::enclosing_loops(&path_to(program, place)) {
++            if span_of(node).0 > from {
++                until = until.max(span_of(node).1);
++            }
++        }
++        let Some(frame) = scope_map.enclosing_frame(selection.0) else {
++            return true;
++        };
++        // `$x = f($x)` reads before it writes.
++        let assigned_from_it = |offset: u32| {
++            path.iter().any(|node| {
++                matches!(node, Node::Assignment(assignment)
++                    if contains(expr_span(assignment.lhs), (offset, offset))
++                        && contains(expr_span(assignment.rhs), selection))
++            })
++        };
++        let written = scope_map
++            .accesses
++            .iter()
++            .filter(|a| a.offset >= selection.0 && a.offset < selection.1 && a.name != "$this")
++            .any(|a| {
++                scope_map.accesses_in_frame(&a.name, frame).iter().any(|b| {
++                    b.kind != crate::scope_collector::AccessKind::Read
++                        && b.offset >= start
++                        && b.offset < until
++                        && !(b.offset >= selection.0 && b.offset < selection.1)
++                        && !assigned_from_it(b.offset)
++                })
++            });
++        !written
++            && !super::inline_variable::state_changes(
++                program,
++                value,
++                (start, until),
++                place == selection,
++            )
++    })
++}
++
+ // ─── Scope map building ─────────────────────────────────────────────────────
+ 
+ /// Build a `ScopeMap` for the file by walking the AST.
+@@ -772,9 +945,11 @@ impl Backend {
          let base_name = generate_variable_name(selected_text);
          let scope_map = build_scope_map(content, start_offset as u32);
          let existing_vars = scope_map.variables_in_scope(start_offset as u32);
@@ -1957,8 +2313,48 @@ index cacba44..47f5b4b 100644
 +            deduplicate_name(name, &existing_vars)
 +        })?;
  
-         let rhs = strip_outer_parens(trimmed);
+-        let rhs = strip_outer_parens(trimmed);
++        let rhs = &assignable(strip_outer_parens(trimmed));
          let replacement_text = format!("${}", var_name);
+ 
+         let doc_uri: Uri = match data.uri.parse() {
+@@ -819,6 +994,23 @@ impl Backend {
+                 }
+                 kept.push((start, end));
+             }
++            kept.retain(|&place| {
++                place == selection
++                    || same_value(content, &scope_map, selection, place, insert_at as u32)
++                        && !self.is_passed_by_reference(&data.uri, content, place)
++            });
++            if self.is_passed_by_reference(&data.uri, content, selection) {
++                return super::semadex::refuse(BY_REFERENCE);
++            }
++            // Only what comes before the first kept one can move up.
++            let insert_at = candidates
++                .iter()
++                .zip(&sites)
++                .filter(|(place, _)| kept.contains(place))
++                .filter_map(|(_, site)| site.filter(|site| site.list == anchor.list))
++                .map(|site| site.insert_at)
++                .min()
++                .unwrap_or(anchor.insert_at);
+ 
+             let mut edits = vec![declaration_edit(content, insert_at, &var_name, rhs)];
+             edits.extend(crate::code_actions::replace_spans_edits(
+@@ -831,6 +1023,12 @@ impl Backend {
+         } else {
+             // ── Single occurrence mode ──────────────────────────────
+             let site = extraction_sites(content, &[selection])[0]?;
++            if self.is_passed_by_reference(&data.uri, content, selection) {
++                return super::semadex::refuse(BY_REFERENCE);
++            }
++            if !same_value(content, &scope_map, selection, selection, site.insert_at as u32) {
++                return super::semadex::refuse("the statement changes its value before it reads it");
++            }
+             let edit_replace = TextEdit {
+                 range: crate::text_position::byte_range_to_lsp_range(
+                     content,
 diff --git a/src/code_actions/helpers.rs b/src/code_actions/helpers.rs
 index 9bcf96f..7e4cbd6 100644
 --- a/src/code_actions/helpers.rs
@@ -1983,6 +2379,398 @@ index 9bcf96f..7e4cbd6 100644
  }
  
  /// A deferred `quickfix` for `diagnostics`: no edit, and a `data` payload
+diff --git a/src/code_actions/inline_method/call_site.rs b/src/code_actions/inline_method/call_site.rs
+index b9535fa..1da5e40 100644
+--- a/src/code_actions/inline_method/call_site.rs
++++ b/src/code_actions/inline_method/call_site.rs
+@@ -113,6 +113,7 @@ impl CallSite {
+                             | Expression::ConstantAccess(_)
+                             | Expression::Access(Access::ClassConstant(_))
+                     ),
++                    scalar: Scalar::of_value(value),
+                 }
+             })
+             .collect();
+diff --git a/src/code_actions/inline_method/callee.rs b/src/code_actions/inline_method/callee.rs
+index 083bde6..dcb08d5 100644
+--- a/src/code_actions/inline_method/callee.rs
++++ b/src/code_actions/inline_method/callee.rs
+@@ -105,6 +105,8 @@ impl Callee {
+                     .to_string(),
+                 default: p.default_value.as_ref().map(|d| span_of(d.value.span())),
+                 default_atomic: p.default_value.as_ref().is_none_or(|d| is_atomic(d.value)),
++                scalar: p.hint.as_ref().and_then(Scalar::of_hint),
++                default_scalar: p.default_value.as_ref().and_then(|d| Scalar::of_value(d.value)),
+             })
+             .collect();
+ 
+@@ -267,6 +269,19 @@ impl Callee {
+             return Err(reason);
+         }
+ 
++        let returned = match function {
++            FunctionLike::Function(f) => f.return_type_hint.as_ref(),
++            FunctionLike::Method(m) => m.return_type_hint.as_ref(),
++            _ => None,
++        };
++        if let Some(Statement::Return(last)) = statements.last()
++            && let Some(to) = returned.and_then(|r| Scalar::of_hint(&r.hint))
++            && let Some(from) = last.value.and_then(Scalar::of_value)
++            && to != from
++        {
++            return Err(format!("`{name}()` converts the value it returns"));
++        }
++
+         let shape = match statements {
+             [] => Shape::Void { rest: None },
+             [.., last] => {
+@@ -328,6 +343,10 @@ impl Callee {
+             .ok_or("the declaration changed")?;
+         let mut seen_names: Vec<&str> = Vec::new();
+         for access in &scope.accesses {
++            // `self`, `static` and `parent` are listed too.
++            if !access.name.starts_with('$') {
++                continue;
++            }
+             if access.name != "$this" && !seen_names.contains(&access.name.as_str()) {
+                 seen_names.push(&access.name);
+             }
+diff --git a/src/code_actions/inline_method/mod.rs b/src/code_actions/inline_method/mod.rs
+index e026ddf..37537d7 100644
+--- a/src/code_actions/inline_method/mod.rs
++++ b/src/code_actions/inline_method/mod.rs
+@@ -238,6 +238,23 @@ impl Backend {
+             })
+     }
+ 
++    /// Whether a parent, an interface or a trait of the class declared around
++    /// `offset` in `uri` declares `method` too.
++    fn overrides_another(&self, uri: &str, offset: usize, method: &str) -> bool {
++        let Some(class) = self.class_at_offset(uri, offset as u32) else {
++            return true;
++        };
++        let class_loader = |fqn: Fqn<'_>| self.find_or_load_class(&fqn);
++        crate::inheritance::ancestors(&class, &class_loader)
++            .into_iter()
++            .any(|(_, ancestor)| {
++                ancestor
++                    .methods
++                    .iter()
++                    .any(|m| m.name.eq_ignore_ascii_case(method) && !m.is_virtual)
++            })
++    }
++
+     /// Whether every member `members` names is public on the class declared
+     /// around `offset` in `uri`.
+     fn members_are_public(&self, uri: &str, offset: usize, members: &[String]) -> bool {
+@@ -304,6 +321,22 @@ impl Backend {
+                 (Some(decl), Some(caller)) => decl.fqn() == caller.fqn(),
+                 _ => false,
+             };
++        // What a variable holds can be of a class beside this one.
++        if call.polymorphic
++            && callee.is_method()
++            && matches!(call.receiver, Receiver::Variable(_) | Receiver::Other)
++            && self.overrides_another(&target.uri, callee.name_start, &callee.name)
++        {
++            return Err(format!("other classes declare the same `{}()`", callee.name));
++        }
++        if !same_class
++            && complete
++            && callee.is_method()
++            && let Some(hidden) =
++                self.hidden_in(&target.uri, &target.content, callee.name_start, uri, name_start)
++        {
++            return Err(format!("it uses {hidden}, which isn't visible there"));
++        }
+         let this_members_public = !matches!(call.receiver, Receiver::Variable(_))
+             || same_class
+             || self.members_are_public(&target.uri, callee.name_start, &callee.this_members);
+@@ -443,31 +476,36 @@ impl Backend {
+         data: &CodeActionData,
+         content: &str,
+     ) -> Option<WorkspaceEdit> {
+-        let result = (|| -> Result<WorkspaceEdit, String> {
+-            const STALE: &str = "the call changed since the action was offered";
+-            let offset = position_to_byte_offset(content, data.range.start) as u32;
+-            let site = crate::parser::with_parsed_program(content, "inline_method", |p, _| {
+-                site_at(p, offset)
+-            });
+-            let Some(Site::Call(start, end)) = site else {
+-                return Err(STALE.into());
+-            };
+-            let (decl_uri, decl_offset) = self
+-                .call_declaration(&data.uri, content, end)
+-                .ok_or(STALE)?;
+-            let target = self.inline_target(&decl_uri, decl_offset)?;
+-            let edits = self.plan_inline(
+-                &target,
+-                &data.uri,
+-                content,
+-                start,
+-                true,
+-                &mut HashSet::new(),
+-            )?;
+-            let url = crate::util::parse_url(&data.uri).ok_or(STALE)?;
+-            Ok(super::single_file_edit(url, text_edits(content, edits)))
+-        })();
+-        self.report_inline_result(result)
++        self.report_inline_result(self.inline_call_edit(data, content))
++    }
++
++    pub(super) fn inline_call_edit(
++        &self,
++        data: &CodeActionData,
++        content: &str,
++    ) -> Result<WorkspaceEdit, String> {
++        const STALE: &str = "the call changed since the action was offered";
++        let offset = position_to_byte_offset(content, data.range.start) as u32;
++        let site = crate::parser::with_parsed_program(content, "inline_method", |p, _| {
++            site_at(p, offset)
++        });
++        let Some(Site::Call(start, end)) = site else {
++            return Err(STALE.into());
++        };
++        let (decl_uri, decl_offset) = self
++            .call_declaration(&data.uri, content, end)
++            .ok_or(STALE)?;
++        let target = self.inline_target(&decl_uri, decl_offset)?;
++        let edits = self.plan_inline(
++            &target,
++            &data.uri,
++            content,
++            start,
++            true,
++            &mut HashSet::new(),
++        )?;
++        let url = crate::util::parse_url(&data.uri).ok_or(STALE)?;
++        Ok(super::single_file_edit(url, text_edits(content, edits)))
+     }
+ 
+     /// Resolve an "Inline all calls" action into its edit.
+@@ -486,7 +524,7 @@ impl Backend {
+         }
+     }
+ 
+-    fn inline_all_calls_edit(&self, data: &CodeActionData) -> Result<WorkspaceEdit, String> {
++    pub(super) fn inline_all_calls_edit(&self, data: &CodeActionData) -> Result<WorkspaceEdit, String> {
+         const STALE: &str = "the declaration changed since the action was offered";
+         let decl_uri = data.extra["declUri"].as_str().ok_or(STALE)?;
+         let decl_offset = data.extra["declOffset"].as_u64().ok_or(STALE)? as usize;
+@@ -498,6 +536,24 @@ impl Backend {
+         let locations = self
+             .find_references_for_rename(decl_uri, &target.content, at, false)
+             .unwrap_or_default();
++        let known: HashSet<(String, u32)> = locations
++            .iter()
++            .map(|location| (location.uri.to_string(), location.range.start.line + 1))
++            .collect();
++        let doubts = self.doubtful_usages(
++            decl_uri,
++            decl_offset,
++            &name,
++            target.callee.is_method().then_some(true),
++            target.callee.whole,
++            &known,
++        );
++        if !doubts.is_empty() {
++            return Err(format!(
++                "`{name}()` was not removed: {} may call it, on a value of unknown type or by a computed name",
++                self.listed(&doubts)
++            ));
++        }
+         let mut offsets: HashMap<String, Vec<Range>> = HashMap::new();
+         for location in locations {
+             offsets
+diff --git a/src/code_actions/inline_method/plan.rs b/src/code_actions/inline_method/plan.rs
+index 1d0722c..e3736b4 100644
+--- a/src/code_actions/inline_method/plan.rs
++++ b/src/code_actions/inline_method/plan.rs
+@@ -49,6 +49,60 @@ pub(super) struct Param {
+     /// Whether the default value needs parentheses where an expression of
+     /// any precedence cannot stand.
+     pub(super) default_atomic: bool,
++    /// The one scalar type it is declared with, which PHP converts to.
++    pub(super) scalar: Option<Scalar>,
++    /// The scalar type of the default value.
++    pub(super) default_scalar: Option<Scalar>,
++}
++
++/// A scalar type of PHP.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum Scalar {
++    Int,
++    Float,
++    String,
++    Bool,
++}
++
++impl Scalar {
++    /// The type `hint` converts scalars to: a single scalar type, maybe
++    /// nullable.
++    pub(super) fn of_hint(hint: &Hint<'_>) -> Option<Self> {
++        match hint {
++            Hint::Nullable(inner) => Self::of_hint(inner.hint),
++            Hint::Parenthesized(inner) => Self::of_hint(inner.hint),
++            Hint::Integer(_) => Some(Self::Int),
++            Hint::Float(_) => Some(Self::Float),
++            Hint::String(_) => Some(Self::String),
++            Hint::Bool(_) => Some(Self::Bool),
++            _ => None,
++        }
++    }
++
++    /// The type of a value that is written out.
++    pub(super) fn of_value(expr: &Expression<'_>) -> Option<Self> {
++        match expr {
++            Expression::Parenthesized(inner) => Self::of_value(inner.expression),
++            Expression::UnaryPrefix(unary)
++                if matches!(
++                    unary.operator,
++                    UnaryPrefixOperator::Negation(_) | UnaryPrefixOperator::Plus(_)
++                ) =>
++            {
++                Self::of_value(unary.operand).filter(|t| matches!(t, Self::Int | Self::Float))
++            }
++            Expression::CompositeString(_) => Some(Self::String),
++            Expression::Binary(binary) if binary.operator.is_concatenation() => Some(Self::String),
++            Expression::Literal(literal) => match literal {
++                Literal::String(_) => Some(Self::String),
++                Literal::Integer(_) => Some(Self::Int),
++                Literal::Float(_) => Some(Self::Float),
++                Literal::True(_) | Literal::False(_) => Some(Self::Bool),
++                Literal::Null(_) => None,
++            },
++            _ => None,
++        }
++    }
+ }
+ 
+ /// What the body evaluates to.
+@@ -197,6 +251,8 @@ pub(super) struct CallArg {
+     pub(super) low: bool,
+     pub(super) plain_variable: bool,
+     pub(super) constant: bool,
++    /// The scalar type the value has whatever happens.
++    pub(super) scalar: Option<Scalar>,
+ }
+ 
+ /// A call of a named function or method.
+@@ -553,8 +609,22 @@ pub(super) fn plan(
+         if given[at].is_some() {
+             return Err("the call passes a parameter twice".into());
+         }
++        // The declared type turns `"5"` into 5; the inlined value stays "5".
++        let param = &callee.params[at];
++        if let (Some(to), Some(from)) = (param.scalar, arg.scalar)
++            && to != from
++        {
++            return Err(format!("`{name}()` converts the value of `${}`", param.name));
++        }
+         given[at] = Some(arg);
+     }
++    for (param, _) in callee.params.iter().zip(&given).filter(|(_, g)| g.is_none()) {
++        if let (Some(to), Some(from)) = (param.scalar, param.default_scalar)
++            && to != from
++        {
++            return Err(format!("`{name}()` converts the value of `${}`", param.name));
++        }
++    }
+     let any_temp = given.iter().flatten().any(|arg| !arg.stable);
+ 
+     // Names in use: the caller's, the body's own, and what other inlines
+diff --git a/src/code_actions/inline_variable.rs b/src/code_actions/inline_variable.rs
+index fe24d82..79b4f68 100644
+--- a/src/code_actions/inline_variable.rs
++++ b/src/code_actions/inline_variable.rs
+@@ -313,6 +313,16 @@ fn plan_reads(
+         if offset >= block_end || is_written_place(&path) || is_instantiated_class(&path) {
+             return None;
+         }
++        // What the value does has to happen once, however the code goes.
++        if info.has_side_effects
++            && !super::extract_variable::runs_in_list(
++                program,
++                (offset, offset + name.len() as u32),
++                span_of(parent),
++            )
++        {
++            return None;
++        }
+         for node in enclosing_loops(&path) {
+             let (loop_start, loop_end) = span_of(node);
+             if loop_start > stmt_start {
+@@ -365,6 +375,32 @@ fn plan_reads(
+     Some(replacements)
+ }
+ 
++/// Whether the code in `range` changes a member or an element that `value`
++/// reads.  With `writes_only`, a call that might isn't counted.
++pub(super) fn state_changes(
++    program: &Program<'_>,
++    value: &Expression<'_>,
++    range: (u32, u32),
++    writes_only: bool,
++) -> bool {
++    let mut reads = StateUse::default();
++    note_state_reads(Node::Expression(value), &mut reads);
++    if !reads.reads_any() {
++        return false;
++    }
++    let mut changes = StateUse::default();
++    // The innermost node around the range: a function's body isn't entered
++    // from outside.
++    if let Some(around) = path_to(program, range).last() {
++        note_state_changes(around, range, &mut changes);
++    }
++    if writes_only {
++        changes.calls = false;
++        reads.calls = false;
++    }
++    reads.is_changed_by(&changes)
++}
++
+ /// The members and calls an expression reads, or a stretch of code writes
+ /// and makes.  A member name is `None` when it is computed at runtime.
+ #[derive(Default)]
+@@ -579,7 +615,7 @@ fn is_captured_by_arrow_function(
+ }
+ 
+ /// The loops among `path` that sit in the same function as its last node.
+-fn enclosing_loops<'p, 'ast, 'arena>(
++pub(super) fn enclosing_loops<'p, 'ast, 'arena>(
+     path: &'p [Node<'ast, 'arena>],
+ ) -> impl Iterator<Item = &'p Node<'ast, 'arena>> {
+     let scope = path
+@@ -715,13 +751,25 @@ fn needs_parens_as_operand(value: &Expression<'_>, path: &[Node<'_, '_>]) -> boo
+             | Expression::Access(_)
+             | Expression::Construct(Construct::Isset(_) | Construct::Empty(_))
+     );
+-    if primary {
+-        return false;
+-    }
+     let Some(var) = path.last() else {
+         return true;
+     };
+     let span = span_of(var);
++    // `$this->x()` calls a method, `($this->x)()` what the property holds.
++    if let Some(Node::FunctionCall(call)) = parent_of(path) {
++        let callee = call.function.span();
++        if (callee.start.offset, callee.end.offset) == span
++            && matches!(
++                value,
++                Expression::Access(_) | Expression::ConstantAccess(_) | Expression::Identifier(_)
++            )
++        {
++            return true;
++        }
++    }
++    if primary {
++        return false;
++    }
+     let is_whole = |expr: &Expression<'_>| {
+         let s = expr.span();
+         (s.start.offset, s.end.offset) == span
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
 index a8787d0..5dd5d08 100644
 --- a/src/code_actions/mod.rs
@@ -2488,10 +3276,10 @@ index 0000000..8937fd0
 +}
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..04981fc
+index 0000000..bfc682d
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,770 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -2505,17 +3293,22 @@ index 0000000..04981fc
 +use mago_span::{HasSpan, Span};
 +use mago_syntax::cst::class_like::member::ClassLikeMember;
 +use mago_syntax::cst::class_like::property::Property;
-+use mago_syntax::cst::{ClassLikeMemberSelector, Node, Program, Sequence, Statement};
++use mago_syntax::cst::{
++    Access, Argument, ClassLikeMemberSelector, Expression, Node, Program, Sequence, Statement, Variable,
++};
 +use tower_lsp_server::gen_lsp_types::*;
 +
 +use super::cursor_context::innermost_at;
++use super::extract_variable::path_to;
 +use super::remove_parameter::signature;
 +use super::{CodeActionData, make_code_action_data};
 +use crate::Backend;
 +use crate::atom::bytes_to_str;
++use crate::diagnostics::undefined_variables::ByRefSite;
 +use crate::diagnostics::unused_private_members::{item_removal, line_removal};
 +use crate::class_lookup::Fqn;
 +use crate::inheritance::{ancestors, supertypes, used_traits_deep};
++use crate::scope_collector::ByRefCallKind;
 +use crate::signature_render::{detect_class_indent, format_params, format_return_type};
 +use crate::symbol_map::SymbolKind;
 +use crate::symbol_map::docblock::get_docblock_text_with_offset;
@@ -2626,10 +3419,26 @@ index 0000000..04981fc
 +            }
 +            kind if takes_a_name(kind) => {
 +                let name = raw["newName"].as_str().unwrap_or("").trim().trim_start_matches('$');
-+                (!name.is_empty()).then(|| self.extract_named(&data, &content, name))
++                Some(if name.is_empty() {
++                    REFUSED.set(None);
++                    self.extract(&data, &content).ok_or_else(|| REFUSED.take().unwrap_or(STALE).into())
++                } else {
++                    self.extract_named(&data, &content, name)
++                })
 +            }
++            super::inline_method::CALL_KIND => Some(self.inline_call_edit(&data, &content)),
++            super::inline_method::ALL_KIND => Some(self.inline_all_calls_edit(&data)),
 +            super::remove_parameter::ACTION_KIND => Some(self.remove_parameter_edit(&data)),
 +            _ => None,
++        }
++    }
++
++    fn extract(&self, data: &CodeActionData, content: &str) -> Option<WorkspaceEdit> {
++        match data.action_kind.as_str() {
++            "refactor.extractFunction" => self.resolve_extract_function(data, content),
++            "refactor.extractInterface" => self.resolve_extract_interface(data, content),
++            "refactor.extractConstant" | "refactor.extractConstantAll" => self.resolve_extract_constant(data, content),
++            _ => self.resolve_extract_variable(data, content),
 +        }
 +    }
 +
@@ -2665,12 +3474,7 @@ index 0000000..04981fc
 +        }
 +        GIVEN.set(Some(name.to_owned()));
 +        REFUSED.set(None);
-+        let edit = match kind {
-+            "refactor.extractFunction" => self.resolve_extract_function(data, content),
-+            "refactor.extractInterface" => self.resolve_extract_interface(data, content),
-+            "refactor.extractConstant" | "refactor.extractConstantAll" => self.resolve_extract_constant(data, content),
-+            _ => self.resolve_extract_variable(data, content),
-+        };
++        let edit = self.extract(data, content);
 +        let used = GIVEN.take().is_none();
 +        match edit {
 +            Some(edit) => Ok(edit),
@@ -2680,6 +3484,125 @@ index 0000000..04981fc
 +            None if used => Err(STALE.into()),
 +            None => taken(),
 +        }
++    }
++
++    /// Whether the property or element at `range` is an argument that the call takes by reference.
++    pub(super) fn is_passed_by_reference(&self, uri: &str, content: &str, range: (usize, usize)) -> bool {
++        let range = (range.0 as u32, range.1 as u32);
++        let ctx = self.file_context_at(uri, range.0);
++        let symbol_map = self.symbol_map_for(uri).unwrap_or_default();
++        let site = ByRefSite { file_ctx: &ctx, at: range.0, content, symbol_map: &symbol_map };
++        let class = ctx.classes.iter().find(|c| c.start_offset <= range.0 && range.0 <= c.end_offset);
++        let enclosing = class.map(|c| c.name.to_string());
++        crate::parser::with_parsed_program(content, "extract_variable", |program, _| {
++            let path = path_to(program, range);
++            let Some(at) = path.iter().rposition(|node| matches!(node, Node::ArgumentList(_))) else {
++                return false;
++            };
++            let (Node::ArgumentList(list), Some(call)) = (path[at], at.checked_sub(1).map(|i| path[i])) else {
++                return false;
++            };
++            let is_it = |value: &Expression<'_>| {
++                let span = value.span();
++                (span.start.offset, span.end.offset) == range
++                    && matches!(value, Expression::ArrayAccess(_) | Expression::Access(Access::Property(_) | Access::StaticProperty(_)))
++            };
++            let Some(index) = list.arguments.iter().position(|a| is_it(a.value())) else {
++                return false;
++            };
++            let kind = match call {
++                Node::FunctionCall(call) => match call.function {
++                    Expression::Identifier(name) => ByRefCallKind::Function(bytes_to_str(name.value())),
++                    _ => ByRefCallKind::CallAt(list.left_parenthesis.end.offset),
++                },
++                _ => ByRefCallKind::CallAt(list.left_parenthesis.end.offset),
++            };
++            let Some(parameters) = self.resolve_call_parameters(&kind, enclosing.as_deref(), &site) else {
++                return false;
++            };
++            let parameter = match list.arguments.iter().nth(index) {
++                Some(Argument::Named(named)) => parameters
++                    .iter()
++                    .find(|p| p.name.trim_start_matches('$').as_bytes() == named.name.value),
++                _ => parameters.get(index).or(parameters.last().filter(|p| p.is_variadic)),
++            };
++            parameter.is_some_and(|p| p.is_reference)
++        })
++    }
++
++    /// A member that the method declared at `name_start` uses and that code at `at` in `caller`
++    /// can't: private or protected, and of a class the caller is no part of.
++    pub(super) fn hidden_in(
++        &self,
++        uri: &str,
++        content: &str,
++        name_start: usize,
++        caller: &str,
++        at: usize,
++    ) -> Option<String> {
++        let ctx = self.file_context_at(uri, name_start as u32);
++        let own = self.class_at_offset(uri, name_start as u32)?;
++        let there = self.class_at_offset(caller, at as u32);
++        let resolve = |class: &ClassInfo| {
++            crate::virtual_members::resolve_class_fully_maybe_cached(
++                class,
++                &|name: Fqn<'_>| self.find_or_load_class(&name),
++                Some(&self.resolved_class_cache),
++            )
++        };
++        let visible = |member: Option<Visibility>, declared_in: &str| {
++            member.is_none_or(|v| v == Visibility::Public)
++                || there.as_ref().is_some_and(|c| c.fqn().eq_ignore_ascii_case(declared_in))
++        };
++        crate::parser::with_parsed_program(content, "inline_method", |program, _| {
++            let path = path_to(program, (name_start as u32, name_start as u32 + 1));
++            let method = path.iter().rev().find(|node| matches!(node, Node::Method(_)))?;
++            let mut hidden = None;
++            crate::parser::walk_nodes(*method, |node| {
++                let mut check = |class: &Expression<'_>, member: &str, is_new: bool| {
++                    let Expression::Identifier(name) = class else {
++                        return;
++                    };
++                    let fqn = crate::names::resolve_to_fqn(
++                        bytes_to_str(name.value()),
++                        ctx.use_map_at(name_start as u32),
++                        ctx.namespace_at(name_start as u32),
++                    );
++                    let Some(class) = self.find_or_load_class(&fqn) else {
++                        return;
++                    };
++                    let merged = resolve(&class);
++                    let visibility = if is_new {
++                        merged.get_method_ci("__construct").map(|m| m.visibility)
++                    } else {
++                        merged.get_method_ci(member).map(|m| m.visibility)
++                    };
++                    if !visible(visibility, &class.fqn()) {
++                        hidden = Some(format!("`{}::{member}()`", class.name));
++                    }
++                };
++                match node {
++                    Node::Instantiation(new) => check(new.class, "__construct", true),
++                    Node::StaticMethodCall(call) => {
++                        if let ClassLikeMemberSelector::Identifier(name) = &call.method {
++                            check(call.class, bytes_to_str(name.value), false);
++                        }
++                    }
++                    Node::PropertyAccess(access) => {
++                        let this = matches!(access.object, Expression::Variable(Variable::Direct(var)) if var.name == b"$this");
++                        if !this && let ClassLikeMemberSelector::Identifier(name) = &access.property {
++                            let name = bytes_to_str(name.value);
++                            if !visible(resolve(&own).get_property(name).map(|p| p.visibility), &own.fqn()) {
++                                hidden = Some(format!("`${name}`"));
++                            }
++                        }
++                    }
++                    _ => {}
++                }
++                hidden.is_none()
++            });
++            hidden
++        })
 +    }
 +
 +    pub(crate) fn collect_override_actions(
@@ -2770,6 +3693,55 @@ index 0000000..04981fc
 +        }));
 +    }
 +
++    /// The places that may use the declaration at `name_start` and aren't in `known`, those in
++    /// `removal` aside. `method` tells a method from another member, and is empty for the rest.
++    pub(super) fn doubtful_usages(
++        &self,
++        uri: &str,
++        name_start: usize,
++        name: &str,
++        method: Option<bool>,
++        removal: (usize, usize),
++        known: &HashSet<(String, u32)>,
++    ) -> Vec<(String, u32)> {
++        let name = name.trim_start_matches('$');
++        let removed = |at_uri: &str, at: usize| at_uri == uri && (removal.0..removal.1).contains(&at);
++        let mut used = Vec::new();
++        if let Some(method) = method {
++            let class = self.class_at_offset(uri, name_start as u32);
++            for m in class.iter().flat_map(|c| self.missed_usages(c, name, method)) {
++                if !removed(&m.uri, m.offset) && !known.contains(&(m.uri.clone(), m.line)) {
++                    used.push((m.uri, m.line));
++                }
++            }
++        }
++        // A callable or a class name in a string is a usage no index has.
++        for at_uri in self.uris_with_symbol_maps() {
++            if !self.is_editable_uri(&at_uri) {
++                continue;
++            }
++            let Some(text) = self.get_file_content(&at_uri) else { continue };
++            for (i, _) in text.match_indices(name) {
++                if !removed(&at_uri, i) && is_whole_string(&text, i, i + name.len()) {
++                    used.push((at_uri.clone(), text[..i].matches('\n').count() as u32 + 1));
++                }
++            }
++        }
++        used.sort();
++        used.dedup();
++        used
++    }
++
++    /// `places`, as many as fit in a message.
++    pub(super) fn listed(&self, places: &[(String, u32)]) -> String {
++        let root = self.workspace_root().read().clone();
++        let list: Vec<String> =
++            places.iter().take(SHOWN).map(|(uri, line)| format!("{}:{line}", shown(uri, root.as_deref()))).collect();
++        let more = places.len().saturating_sub(SHOWN);
++        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
++        format!("{}{more}", list.join(", "))
++    }
++
 +    fn delete_unused(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
 +        let offset = position_to_byte_offset(content, data.range.start);
 +        let t = crate::parser::with_parsed_program(content, "delete", |program, content| {
@@ -2808,41 +3780,12 @@ index 0000000..04981fc
 +            .map(|l| (l.uri.to_string(), l.range.start.line + 1))
 +            .collect();
 +        let known: HashSet<(String, u32)> = used.iter().cloned().collect();
-+        if t.what == What::Method || t.what == What::Property || t.what == What::Constant {
-+            let class = self.class_at_offset(&data.uri, t.name_start as u32);
-+            for m in class.iter().flat_map(|c| self.missed_usages(c, t.name.trim_start_matches('$'), t.what == What::Method)) {
-+                let removed = m.uri == data.uri && (t.removal.0..t.removal.1).contains(&m.offset);
-+                if !removed && !known.contains(&(m.uri.clone(), m.line)) {
-+                    used.push((m.uri, m.line));
-+                }
-+            }
-+        }
-+        // A callable or a class name in a string is a usage no index has.
-+        let name = t.name.trim_start_matches('$');
-+        for uri in self.uris_with_symbol_maps() {
-+            if !self.is_editable_uri(&uri) {
-+                continue;
-+            }
-+            let Some(text) = self.get_file_content(&uri) else { continue };
-+            for (i, _) in text.match_indices(name) {
-+                let removed = uri == data.uri && (t.removal.0..t.removal.1).contains(&i);
-+                if !removed && is_whole_string(&text, i, i + name.len()) {
-+                    used.push((uri.clone(), text[..i].matches('\n').count() as u32 + 1));
-+                }
-+            }
-+        }
++        let member = t.what == What::Method || t.what == What::Property || t.what == What::Constant;
++        used.extend(self.doubtful_usages(&data.uri, t.name_start, &t.name, member.then_some(t.what == What::Method), t.removal, &known));
 +        used.sort();
 +        used.dedup();
 +        if !used.is_empty() {
-+            let root = self.workspace_root().read().clone();
-+            let places: Vec<String> = used
-+                .iter()
-+                .take(SHOWN)
-+                .map(|(uri, line)| format!("{}:{line}", shown(uri, root.as_deref())))
-+                .collect();
-+            let more = used.len().saturating_sub(SHOWN);
-+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-+            return refuse(format!("it is used, or may be, at {}{more}", places.join(", ")));
++            return refuse(format!("it is used, or may be, at {}", self.listed(&used)));
 +        }
 +        if t.alone && self.workspace_root().read().is_some() {
 +            let delete = DocumentChange::DeleteFile(DeleteFile { uri: doc, options: None, annotation_id: None });

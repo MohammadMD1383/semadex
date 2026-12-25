@@ -159,6 +159,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
   and name the place, where a call might be missed: a value of unknown type, a computed name.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
   type only where the source proves it, and refuses code it can't move without changing what it does.
+- "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
+  reach the method too. Extracting a call can change the order of calls inside one statement.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.
