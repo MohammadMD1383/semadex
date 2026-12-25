@@ -1136,10 +1136,10 @@ index 3f8c113..063c205 100644
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..1396ea3
+index 0000000..5dfa2cb
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,144 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -1183,7 +1183,11 @@ index 0000000..1396ea3
 +    ///
 +    /// Call it after [`Self::project_ready`], where blocking is allowed. A file that can't be read or
 +    /// whose check panics is left out.
-+    pub fn check_whole_project(&self, each: &(dyn Fn(CheckedFile<'_>) + Sync)) {
++    pub fn check_whole_project(
++        &self,
++        matters: &(dyn Fn(&Diagnostic) -> bool + Sync),
++        each: &(dyn Fn(CheckedFile<'_>) + Sync),
++    ) {
 +        let mut uris = self.uris_with_symbol_maps();
 +        self.retain_workspace_diagnostic_uris(&mut uris);
 +        uris.sort();
@@ -1194,6 +1198,7 @@ index 0000000..1396ea3
 +        std::thread::scope(|scope| {
 +            for _ in 0..threads.min(uris.len()) {
 +                let work = || {
++                    let _purge = crate::PurgeThreadHeapOnDrop::All;
 +                    while let Some(uri) = uris.get(next.fetch_add(1, Ordering::Relaxed)) {
 +                        let Some(text) = self.get_file_content(uri) else {
 +                            continue;
@@ -1202,7 +1207,7 @@ index 0000000..1396ea3
 +                        else {
 +                            continue;
 +                        };
-+                        let native = self.native_type_mismatches(uri, &text, &found);
++                        let native = self.native_type_mismatches(uri, &text, &found, matters);
 +                        each(CheckedFile {
 +                            uri,
 +                            text: &text,
@@ -1217,6 +1222,10 @@ index 0000000..1396ea3
 +                    .expect("a worker thread starts");
 +            }
 +        });
++        // The next check is as fast without these, and a big project has 80 MB of them.
++        self.resolved_class_cache.write().clear();
++        self.clear_resolved_member_files();
++        drop(crate::PurgeThreadHeapOnDrop::All);
 +    }
 +
 +    /// Fills the active scope cache for the bodies that hold these offsets.
@@ -1239,17 +1248,18 @@ index 0000000..1396ea3
 +        );
 +    }
 +
-+    /// The type mismatches of a file that break a native type. Free when `found`, the file's
-+    /// findings, has none at all.
++    /// The type mismatches of a file that break a native type. Free when none of `found`,
++    /// the file's findings, is a mismatch that `matters`.
 +    pub fn native_type_mismatches(
 +        &self,
 +        uri: &str,
 +        content: &str,
 +        found: &[Diagnostic],
++        matters: &dyn Fn(&Diagnostic) -> bool,
 +    ) -> Vec<Diagnostic> {
 +        let mismatch =
 +            |d: &Diagnostic| matches!(&d.code, Some(Code::String(c)) if c.starts_with("type_mismatch_"));
-+        if !found.iter().any(mismatch) {
++        if !found.iter().any(|d| mismatch(d) && matters(d)) {
 +            return Vec::new();
 +        }
 +        crate::util::catch_panic_unwind_safe("native_types", uri, None, || {

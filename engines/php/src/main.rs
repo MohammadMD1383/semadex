@@ -116,7 +116,7 @@ async fn diagnostic(b: &Backend, mut params: DocumentDiagnosticParams) -> Result
         if let Some(text) = text {
             let found = &mut r.full_document_diagnostic_report.items;
             tokio::task::block_in_place(|| {
-                let native = b.native_type_mismatches(&uri, &text, found);
+                let native = b.native_type_mismatches(&uri, &text, found, &|d| certainty::may_be_certain(b, d));
                 finish(b, &text, found, &native);
             });
         }
