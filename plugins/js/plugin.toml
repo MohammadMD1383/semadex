@@ -12,6 +12,13 @@ roots = ["package.json", "tsconfig.json", "jsconfig.json"]
 watch = ["*.json"]
 check = "complete"
 
+[[debugger]]
+id = "node"
+command = ["{plugin}/bin/js-engine", "debug"]
+programs = ["node", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "vitest", "jest", "mocha"]
+files = ["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"]
+launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+
 # Every script of package.json is a task, run with the package manager its lock file names.
 #
 # tsc:                  src/a.ts(3,7): error TS2322: message

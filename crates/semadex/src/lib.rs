@@ -1,4 +1,6 @@
 pub mod daemon;
+pub mod dap;
+pub mod debug;
 pub mod edits;
 pub mod error;
 pub mod lsp;
