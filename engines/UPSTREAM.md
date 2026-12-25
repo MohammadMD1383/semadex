@@ -19,6 +19,8 @@ List every change to engine code here, so upstream fixes can still be merged.
 
 - `java/crates/project-model/src/maven.rs`: only modules of the same git checkout count as siblings,
   so a second checkout or a worktree next door is not loaded.
+- `java/crates/java-analyzer/src/handlers.rs`: `workspace/diagnostic` lists clean files and hints too,
+  so that a file that was not checked can be told from one without problems.
 
 ## Not a fork: `js/`
 

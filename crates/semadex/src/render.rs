@@ -94,14 +94,15 @@ pub fn text(op: &str, v: &Value) -> String {
             more(v, &mut o);
             let _ = write!(o, "{} errors in {} files", v["errors"], v["files"]);
             if v["complete"] == Value::Bool(false) {
-                o.push_str("; certain errors only, `semadex verify` runs the compiler");
+                o.push_str("; certain errors only");
+                if v["verify"] == Value::Bool(true) {
+                    o.push_str(", `semadex verify` finds the rest");
+                }
             }
             o.push('\n');
-            for n in v["notices"].as_array().into_iter().flatten() {
-                let _ = writeln!(o, "note: {}", n.as_str().unwrap_or(""));
-            }
+            notices(v, &mut o);
             if let Some(u) = v["unchecked"].as_array() {
-                let _ = writeln!(o, "{} files have no plugin and were not checked", u.len());
+                let _ = writeln!(o, "{} files have no working plugin and were not checked", u.len());
             }
             return o;
         }
@@ -144,7 +145,14 @@ pub fn text(op: &str, v: &Value) -> String {
         _ => return yaml(v),
     }
     more(v, &mut o);
+    notices(v, &mut o);
     o
+}
+
+fn notices(v: &Value, o: &mut String) {
+    for n in v["notices"].as_array().into_iter().flatten() {
+        let _ = writeln!(o, "note: {}", n.as_str().unwrap_or(""));
+    }
 }
 
 fn problem(p: &Value, o: &mut String) {

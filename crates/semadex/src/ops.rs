@@ -6,13 +6,15 @@ use crate::error::{Error, Kind, Result};
 use crate::plugin::{Coverage, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
-use crate::workspace::{Place, Workspace, bare};
+use crate::workspace::{Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const DEFAULT_LIMIT: usize = 50;
+/// From this many files on, an engine that can is asked about the whole project at once.
+const WHOLE_PROJECT: usize = 20;
 
 pub struct Call<'a> {
     pub ws: &'a Workspace,
@@ -251,7 +253,10 @@ impl Call<'_> {
                 let mut o = self.location(&sym["location"]["uri"], &sym["location"]["range"], &mut lines);
                 o["name"] = sym["name"].clone();
                 o["kind"] = json!(k);
-                o["container"] = sym["containerName"].clone();
+                let container = sym["containerName"].as_str().unwrap_or("");
+                if !repeats(sym["name"].as_str().unwrap_or(""), container) {
+                    o["container"] = json!(container);
+                }
                 items.push(tidy(o));
             }
         }
@@ -262,12 +267,21 @@ impl Call<'_> {
         }
         // Exact names first, then prefixes, then the rest.
         let rank = |v: &Value| {
-            let n = bare(v["name"].as_str().unwrap_or(""));
+            let n = last_part(v["name"].as_str().unwrap_or(""));
             if n == query { 0 } else if n.to_lowercase().starts_with(&query.to_lowercase()) { 1 } else { 2 }
         };
         sort_locations(&mut items);
         items.sort_by_key(|v| (rank(v), !own(v), v["name"].as_str().unwrap_or("").len()));
-        some(items, || format!("nothing matches `{query}`")).and_then(|i| self.page(i))
+        let failures = self.ws.failures();
+        let none = || {
+            let notes: String = failures.iter().map(|f| format!("\nnote: {f}")).collect();
+            format!("nothing matches `{query}`{notes}")
+        };
+        let mut v = self.page(some(items, none)?)?;
+        if !failures.is_empty() {
+            v["notices"] = json!(failures);
+        }
+        Ok(v)
     }
 
     fn locations(&self, method: &str, provider: &str) -> Result<Value> {
@@ -456,6 +470,7 @@ impl Call<'_> {
         let mut synced = Vec::new();
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
+        let mut whole = Vec::new();
         let mut checked = 0;
         let mut complete = true;
         for f in &files {
@@ -469,7 +484,16 @@ impl Call<'_> {
             };
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
-            items.extend(self.problems(&s, f)?.into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+            if files.len() >= WHOLE_PROJECT && !whole.iter().any(|(w, _)| Arc::ptr_eq(w, &s)) {
+                whole.push((s.clone(), s.all_diagnostics()?));
+            }
+            let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
+            // A file the report leaves out was not checked, which is not the same as clean.
+            let found = match report {
+                Some(found) => found,
+                None => s.diagnostics(f)?,
+            };
+            items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
         }
         items.sort_by_key(|p| severity_rank(p["severity"].as_str().unwrap_or("")).unwrap_or(9));
         let errors = items.iter().filter(|p| p["severity"] == "error").count();
@@ -480,6 +504,7 @@ impl Call<'_> {
         v["errors"] = json!(errors);
         v["files"] = json!(checked);
         v["complete"] = json!(complete);
+        v["verify"] = json!(self.ws.tasks().iter().any(|t| t.name == "verify"));
         // A half-read project makes for wrong errors, so say it here.
         let notices: Vec<String> = synced.iter().flat_map(|s| s.client.notices()).collect();
         if !notices.is_empty() {
@@ -491,10 +516,9 @@ impl Call<'_> {
         Ok(v)
     }
 
-    fn problems(&self, s: &Session, f: &Path) -> Result<Vec<Value>> {
+    fn problems(&self, f: &Path, found: &[Value]) -> Vec<Value> {
         let mut lines = Lines::default();
         let uri = json!(text::uri(f));
-        let found = s.diagnostics(f)?;
         let mut out: Vec<Value> = found
             .iter()
             .map(|d| {
@@ -528,7 +552,7 @@ impl Call<'_> {
             })
             .collect();
         sort_locations(&mut out);
-        Ok(out)
+        out
     }
 
     /// Code actions offered for a line, or one of them applied.
@@ -697,7 +721,7 @@ impl Call<'_> {
             })
             .collect();
         json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
-            "memory_mb": memory_mb(std::process::id()), "engines": engines, "plugins": plugins, "problems": self.ws.plugin_problems})
+            "memory_mb": memory_mb(std::process::id()), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
     }
 }
 

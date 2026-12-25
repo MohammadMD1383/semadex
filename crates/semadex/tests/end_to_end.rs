@@ -125,6 +125,20 @@ fn edits_made_by_other_tools_are_seen_at_once() {
 }
 
 #[test]
+fn a_large_check_finds_what_single_checks_find() {
+    let p = Project::new();
+    for i in 0..30 {
+        p.write(&format!("n{i}.toy"), &format!("def n{i}\nuse missing{i}\n"));
+    }
+    p.write("unlisted.toy", "use nothing\n");
+    let (code, out, _) = p.run(&["check", "--all"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("unlisted.toy:1:5: error: `nothing` is not declared"), "{out}");
+    assert!(out.contains("n7.toy:2:5: error: `missing7` is not declared"), "{out}");
+    assert!(out.contains("\n31 errors in 33 files; certain errors only, `semadex verify`"), "{out}");
+}
+
+#[test]
 fn a_rename_is_shown_first_and_written_on_request() {
     let p = Project::new();
     let out = p.ok(&["rename", "one", "uno"]);
@@ -160,6 +174,22 @@ fn a_killed_engine_is_started_again() {
     assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
     std::thread::sleep(std::time::Duration::from_millis(100));
     p.ok(&["def", "one"]);
+}
+
+#[test]
+fn an_engine_that_is_not_installed_leaves_the_others_working() {
+    let p = Project::new();
+    let dir = p.dir.path().join("plugins/absent");
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = "schema = 1\nid = 'absent'\nname = 'Absent'\nversion = '1'\n[[engine]]\nid = 'absent'\ncommand = ['{plugin}/none']\nlanguages = { zzz = 'zzz' }\n";
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    p.write("stray.zzz", "");
+    assert_eq!(p.ok(&["def", "one"]), "a.toy:1:5  def one\n");
+    assert!(p.ok(&["search", "one"]).contains("\nnote: could not start engine `absent`"));
+    let (code, _, err) = p.run(&["def", "nothing"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("could not start engine `absent`"), "{err}");
+    assert!(p.ok(&["check", "--all"]).contains("1 files have no working plugin"));
 }
 
 #[test]

@@ -17,6 +17,7 @@ pub struct Workspace {
     /// Held while an engine starts, so two queries don't start it twice.
     starting: Mutex<()>,
     log: Option<PathBuf>,
+    failures: Mutex<Vec<String>>,
     /// Written while an engine is shown text that is not on disk, read by every other query.
     pub drafts: RwLock<()>,
 }
@@ -42,7 +43,7 @@ pub fn find_root(from: &Path, plugins: &[Plugin]) -> PathBuf {
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
-        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), log, drafts: Default::default() }
+        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), log, failures: Default::default(), drafts: Default::default() }
     }
 
     pub fn sessions(&self) -> Vec<Arc<Session>> {
@@ -151,7 +152,8 @@ impl Workspace {
         files
     }
 
-    /// Every engine this workspace has files for, on each of its roots.
+    /// Every engine this workspace has files for, on each of its roots. One that fails does not
+    /// keep the others from answering; `failures` has the reason.
     pub fn all_sessions(&self) -> Result<Vec<Arc<Session>>> {
         let mut wanted: Vec<(&EngineSpec, PathBuf)> = Vec::new();
         for f in self.source_files() {
@@ -165,7 +167,24 @@ impl Workspace {
         if wanted.is_empty() {
             return Err(Error::new(Kind::NoEngine, "no file here belongs to an installed plugin"));
         }
-        wanted.iter().map(|(s, r)| self.session(s, r)).collect()
+        let mut failures = Vec::new();
+        let mut out = Vec::new();
+        for (spec, root) in wanted {
+            match self.session(spec, &root) {
+                Ok(s) => out.push(s),
+                Err(e) => failures.push(e),
+            }
+        }
+        *self.failures.lock().unwrap() = failures.iter().map(|e| e.message.clone()).collect();
+        match failures.into_iter().next() {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
+    }
+
+    /// Why engines were missing the last time all of them were asked for.
+    pub fn failures(&self) -> Vec<String> {
+        self.failures.lock().unwrap().clone()
     }
 
     pub fn tasks(&self) -> Vec<&TaskSpec> {
@@ -206,7 +225,11 @@ impl Workspace {
             _ => self.find_symbol(given)?,
         };
         match found.len() {
-            0 => Err(Error::not_found(format!("no symbol `{given}`; `semadex search` finds partial names"))),
+            0 => {
+                let mut m = format!("no symbol `{given}`; `semadex search` finds partial names");
+                self.failures().iter().for_each(|f| m += &format!("\nnote: {f}"));
+                Err(Error::not_found(m))
+            }
             1 => Ok(found.remove(0).place),
             n => {
                 let mut e = Error::new(Kind::Ambiguous, format!("`{given}` matches {n} symbols; use one of these"));
@@ -240,13 +263,27 @@ impl Workspace {
 
     fn find_symbol(&self, given: &str) -> Result<Vec<Hit>> {
         let q = SymbolQuery::parse(given)?;
+        let found = self.find_query(&q)?;
+        match q.binary_name() {
+            Some(q) if found.is_empty() => self.find_query(&q),
+            _ => Ok(found),
+        }
+    }
+
+    fn find_query(&self, q: &SymbolQuery) -> Result<Vec<Hit>> {
         let mut hits: Vec<Hit> = Vec::new();
         let mut by_engine = Vec::new();
         for s in self.all_sessions()? {
             let ask = |name: &str| s.query("workspace/symbol", json!({"query": name}));
             for sym in ask(q.name())?.as_array().into_iter().flatten() {
                 if q.matches(sym["name"].as_str().unwrap_or(""), sym["containerName"].as_str().unwrap_or("")) {
-                    self.add_hit(&mut hits, sym["location"]["uri"].as_str(), &sym["location"]["range"]["start"], q.name());
+                    let (uri, start) = (sym["location"]["uri"].as_str(), &sym["location"]["range"]["start"]);
+                    if !self.add_hit(&mut hits, uri, start, q.name())
+                        && let Some(p) = uri.and_then(text::path_of).filter(|p| p.is_file())
+                    {
+                        // The engine knows the file and not yet the place in it.
+                        self.members(&s, &p, q, &mut hits)?;
+                    }
                 }
             }
             // Engines may list only types; then look for the member inside its type.
@@ -262,12 +299,12 @@ impl Workspace {
                     }
                 }
                 for p in files.iter().filter(|p| p.starts_with(&self.root)) {
-                    self.members(&s, p, &q, &mut hits)?;
+                    self.members(&s, p, q, &mut hits)?;
                 }
             }
             by_engine.push((s, std::mem::take(&mut hits)));
         }
-        self.narrow(by_engine, &q)
+        self.narrow(by_engine, q)
     }
 
     /// Settles between symbols of one name: the project's own win over a library's, a type wins
@@ -309,12 +346,12 @@ impl Workspace {
             collect(&tree, "", &mut all);
             for h in hits.iter_mut().filter(|h| h.place.path == *path) {
                 let found = all.iter().find(|m| {
-                    bare(&m.name) == h.name && m.at["line"] == json!(h.place.line) && m.at["character"] == json!(h.place.character)
+                    last_part(&m.name) == h.name && m.at["line"] == json!(h.place.line) && m.at["character"] == json!(h.place.character)
                 });
                 let Some(m) = found else { continue };
                 h.kind = m.kind;
                 // The parameters are in the name or in the detail, by engine.
-                let sig = if m.name.contains('(') { m.name[bare(&m.name).len()..].to_owned() } else { m.detail.clone() };
+                let sig = if let Some(i) = m.name.find('(') { m.name[i..].to_owned() } else { m.detail.clone() };
                 if !sig.trim().is_empty() {
                     h.label += &format!("  {}", sig.trim());
                     h.signature = Some(sig);
@@ -324,31 +361,31 @@ impl Workspace {
         Ok(())
     }
 
-    fn add_hit(&self, hits: &mut Vec<Hit>, uri: Option<&str>, start: &Value, name: &str) {
-        let Some(path) = uri.and_then(text::path_of) else { return };
-        let Ok(content) = session::read(&path) else { return };
-        let mut line = start["line"].as_u64().unwrap_or(0) as usize;
+    /// False when the name is not where the engine says.
+    fn add_hit(&self, hits: &mut Vec<Hit>, uri: Option<&str>, start: &Value, name: &str) -> bool {
+        let Some(path) = uri.and_then(text::path_of) else { return false };
+        let Ok(content) = session::read(&path) else { return false };
+        let first = start["line"].as_u64().unwrap_or(0) as usize;
+        let other = name.strip_prefix('$').map_or_else(|| format!("${name}"), str::to_owned);
         // Some engines give the start of the declaration, annotations included: move to the name.
-        let mut col = None;
-        let first = line;
         for n in first..first + 12 {
             let Some(l) = text::line(&content, n) else { break };
             let from = if n == first { start["character"].as_u64().unwrap_or(0) as usize } else { 0 };
             let skip = text::from_utf16(l, from) - 1;
             let rest: String = l.chars().skip(skip).collect();
-            if let Some(c) = text::find_word(&rest, name) {
-                (line, col) = (n, Some(text::to_utf16(l, skip + c)));
-                break;
+            for name in [name, &other] {
+                let Some(c) = text::find_word(&rest, name) else { continue };
+                hits.push(Hit {
+                    label: format!("{}:{}:{name}", self.shown(&path), n + 1),
+                    place: Place { path, line: n, character: text::to_utf16(l, skip + c) },
+                    name: name.to_owned(),
+                    kind: 0,
+                    signature: None,
+                });
+                return true;
             }
         }
-        let character = col.unwrap_or(start["character"].as_u64().unwrap_or(0) as usize);
-        hits.push(Hit {
-            label: format!("{}:{}:{name}", self.shown(&path), line + 1),
-            place: Place { path, line, character },
-            name: name.to_owned(),
-            kind: 0,
-            signature: None,
-        });
+        false
     }
 }
 
@@ -360,7 +397,7 @@ fn split_position(s: &str) -> Option<(&str, usize, &str)> {
 }
 
 /// A symbol's name without parameters or type arguments.
-pub fn bare(name: &str) -> &str {
+fn bare(name: &str) -> &str {
     let end = name.find(['(', '<', ':', ' ']).unwrap_or(name.len());
     &name[..end]
 }
@@ -397,7 +434,7 @@ fn collect(tree: &Value, container: &str, out: &mut Vec<Member>) {
             kind: s["kind"].as_u64().unwrap_or(0),
             at: s.get("selectionRange").unwrap_or(&s["location"]["range"])["start"].clone(),
         });
-        let inner = if container.is_empty() { bare(name).to_owned() } else { format!("{container}.{}", bare(name)) };
+        let inner = full_path(name, container).join(".");
         collect(&s["children"], &inner, out);
     }
 }
@@ -436,6 +473,44 @@ fn same_types(want: &[String], have: &[String]) -> bool {
         })
 }
 
+/// The parts of an engine's symbol, outermost first. PHP engines put the whole name into `name`,
+/// as in `App\User::find`, and repeat `App\User` as the container.
+fn full_path(name: &str, container: &str) -> Vec<String> {
+    let parts = |s: &str| -> Vec<String> {
+        let s = s.replace("::", ".");
+        bare(&s).split(['.', '\\', '#', '/']).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+    };
+    let name = if name.contains(['\\']) || name.contains("::") { parts(name) } else { vec![bare(name).to_owned()] };
+    // Containers may hold type arguments anywhere, so they are cut part by part.
+    let mut path: Vec<String> = container
+        .replace("::", ".")
+        .split(['.', '\\', '$', '#', '/'])
+        .filter(|p| !p.is_empty())
+        .map(|p| bare(p).to_owned())
+        .collect();
+    let repeats = name.len() > 1 && name.starts_with(&path);
+    if repeats {
+        path.clear();
+    }
+    path.extend(name);
+    path
+}
+
+/// The last part of an engine's symbol name.
+pub fn last_part(name: &str) -> String {
+    full_path(name, "").pop().unwrap_or_default()
+}
+
+/// Whether `container` only says again what `name` starts with.
+pub fn repeats(name: &str, container: &str) -> bool {
+    !container.is_empty() && full_path(name, container) == full_path(name, "")
+}
+
+/// PHP writes `$name` where it declares a property and `name` where it uses one.
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.strip_prefix('$') == Some(b) || b.strip_prefix('$') == Some(a)
+}
+
 struct SymbolQuery {
     /// Name segments, outermost first. Never empty.
     path: Vec<String>,
@@ -452,8 +527,9 @@ impl SymbolQuery {
             }
             None => (given, None),
         };
-        let path: Vec<String> =
-            head.replace("::", ".").split(['.', '#', '$']).map(|s| s.trim().to_owned()).collect();
+        // A leading `\\` is how PHP writes a full name.
+        let head = head.strip_prefix('\\').unwrap_or(head).replace("::", ".");
+        let path: Vec<String> = head.split(['.', '\\', '#']).map(|s| s.trim().to_owned()).collect();
         if path.iter().any(|s| s.is_empty() || s.contains(['/', ' '])) {
             return Err(Error::usage(format!(
                 "`{given}` is not a position or a symbol; write file:line:column, file:line:name, Type or Type#member"
@@ -470,18 +546,23 @@ impl SymbolQuery {
         self.path.iter().rev().nth(1).map(String::as_str)
     }
 
+    /// `Outer$Inner` read as Java's binary name for `Outer.Inner`. In other languages `$` is a letter.
+    fn binary_name(&self) -> Option<SymbolQuery> {
+        let split = |p: &String| p.split('$').map(str::to_owned).collect::<Vec<_>>();
+        let path: Vec<String> = self.path.iter().flat_map(split).collect();
+        let changed = path.len() > self.path.len() && path.iter().all(|p| !p.is_empty());
+        changed.then(|| SymbolQuery { path, params: self.params.clone() })
+    }
+
     fn matches(&self, name: &str, container: &str) -> bool {
-        if bare(name) != self.name() {
-            return false;
-        }
-        let mut have = container.split(['.', '$', '#', '/']).filter(|s| !s.is_empty()).rev();
-        let wanted: Vec<&String> = self.path.iter().rev().skip(1).collect();
-        // An engine may name only the innermost container, so a missing outer part is no mismatch,
-        // but the owner itself has to be there.
-        for (i, w) in wanted.iter().enumerate() {
+        let path = full_path(name, container);
+        let mut have = path.iter().rev();
+        for (i, want) in self.path.iter().rev().enumerate() {
             match have.next() {
-                Some(h) if bare(h) == w.as_str() => {}
-                None if i > 0 => return true,
+                Some(h) if same_name(h, want) => {}
+                // An engine may name only the innermost container, so a missing outer part is no
+                // mismatch, but the owner itself has to be there.
+                None if i > 1 => return true,
                 _ => return false,
             }
         }
@@ -522,6 +603,22 @@ mod tests {
     }
 
     #[test]
+    fn php_names_are_found_however_they_are_written() {
+        let (class, method) = (("Composer\\Factory", "Composer"), ("Composer\\Factory::create", "Composer\\Factory"));
+        let m = |q: &str, (n, c): (&str, &str)| SymbolQuery::parse(q).unwrap().matches(n, c);
+        for q in ["Factory", "Composer\\Factory", "\\Composer\\Factory"] {
+            assert!(m(q, class) && !m(q, method), "{q}");
+        }
+        for q in ["create", "Factory::create", "Factory#create", "Composer\\Factory::create"] {
+            assert!(m(q, method) && !m(q, class), "{q}");
+        }
+        assert!(!m("Other\\Factory", class));
+        assert!(m("Factory::$io", ("Composer\\Factory::$io", "Composer\\Factory")));
+        assert_eq!(last_part("Composer\\Factory::create"), "create");
+        assert!(repeats("Composer\\Factory", "Composer") && !repeats("Factory", "Composer"));
+    }
+
+    #[test]
     fn symbols_match_by_name_container_and_parameters() {
         let m = |q: &str, n: &str, c: &str| SymbolQuery::parse(q).unwrap().matches(n, c);
         assert!(m("Gson", "Gson", "com.google.gson"));
@@ -529,6 +626,11 @@ mod tests {
         assert!(m("com.google.gson.Gson#toJson", "toJson", "Gson"));
         assert!(!m("Gson#toJson", "toJson", "GsonBuilder"));
         assert!(!m("Gson#toJson", "toJson", ""));
+        assert!(m("a.Outer#run", "run", "a.Outer<T>"));
+        assert!(m("prop", "$prop", "Foo") && m("Foo::$prop", "prop", "Foo"));
+        let binary = SymbolQuery::parse("a.Outer$Inner").unwrap().binary_name().unwrap();
+        assert!(binary.matches("Inner", "a.Outer"));
+        assert!(SymbolQuery::parse("$store").unwrap().binary_name().is_none());
         let p = |w: &str, sig: &str| {
             let q = SymbolQuery::parse(w).unwrap();
             same_types(&q.params.unwrap(), &parameters(sig).unwrap())

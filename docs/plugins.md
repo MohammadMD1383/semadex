@@ -52,8 +52,9 @@ problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
 one plugin can serve several build tools. Tasks run in the project root with the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the
-groups `file`, `line`, `col`, `severity` and `message`. `verify` should run the real compiler
-without producing artefacts.
+groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
+one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable
+check the language has, the real compiler if there is one, without producing artefacts.
 
 ## What the core promises an engine
 
@@ -65,7 +66,8 @@ without producing artefacts.
   text `didChange` when it changed. `complete --expr` shows the engine text that is not on disk,
   under a new version, and takes it back before any other query runs.
 - **Readiness is `$/progress`.** While a token has begun and not ended, or for 150 ms after the
-  last report, the engine counts as loading and queries wait, up to `load-timeout`.
+  last report or after `initialized`, the engine counts as loading and queries wait, up to
+  `load-timeout`. An engine that loads in the background has to report it.
 - **Engines get stopped.** After five idle minutes an engine receives `shutdown` and `exit`; the
   next query starts a new one. Cache on disk what is slow to compute.
 - **Late answers are fine.** `ContentModified` (-32801), `ServerCancelled` (-32802) and
@@ -90,7 +92,7 @@ An operation works when the engine announces its capability, else semadex exits 
 | `complete` | `textDocument/completion` |
 | `callers`, `callees` | `callHierarchy/*` |
 | `supers`, `subs` | `typeHierarchy/*` |
-| `check` | `textDocument/diagnostic`, else `publishDiagnostics` after `didOpen` |
+| `check` | `textDocument/diagnostic`, else `publishDiagnostics` after `didOpen`; from 20 files on `workspace/diagnostic`, where announced |
 | `fixes` | `textDocument/codeAction`, `codeAction/resolve` |
 | `rename` | `textDocument/prepareRename`, `rename` |
 | `format` | `textDocument/formatting` |
@@ -101,7 +103,9 @@ An operation works when the engine announces its capability, else semadex exits 
 Agents name symbols instead of counting columns. The core turns a name into a position:
 
 - `Type`, `Type#member`, `pkg.Type`, `Type#method(int, String)` go through `workspace/symbol`. The
-  engine's `name` and `containerName` decide, compared from the innermost part outwards.
+  engine's `name` and `containerName` decide, compared from the innermost part outwards. `.`, `#`, `\` and `::` separate parts. `name` may be the
+  whole name (`App\User::find`); a container that it repeats is ignored. A symbol without a real
+  position is looked up in its file's outline.
 - `path/to/file#name` or `path/to/file#Outer.name` goes through that file's `documentSymbol`, so
   languages without qualified names need nothing extra.
 
@@ -113,6 +117,10 @@ shows them when a name is ambiguous, and uses them to pick an overload.
 `check = "complete"` says that no diagnostic means the compiler accepts the file. The default,
 `"certain"`, says that every error reported is real but some may be missing; `check` then points to
 `verify`. **A false error is worse than a missing one**: an agent will try to fix it.
+
+A `workspace/diagnostic` report should list every file it checked, clean ones with no items, and all
+severities. Files it leaves out are asked for one by one, which is slow but never reports an unchecked
+file as clean.
 
 `severity`, `code`, `source`, `message` and `relatedInformation` are passed on. Files that belong to
 several projects should be checked in each, with duplicates merged by the engine.
