@@ -21,6 +21,7 @@ use crate::{
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
     command,
     decompiled::{outermost, Decompiled},
+    evaluator::Cx,
     hotswap::ClassFiles,
     jdwp::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
@@ -1266,7 +1267,16 @@ impl Session {
             Err(_) if strict => return None,
             Err(_) => "java.lang.Throwable".to_owned(),
         };
-        let message = self.throwable_message(id);
+        let mut message = self.throwable_message(id);
+        // The JVM words it only when asked: `Cannot invoke "Object.hashCode()" because …`
+        if self.agent && message.is_none() && type_name == "java.lang.NullPointerException" {
+            if let Ok(frame) = self.top_frame(vm, thread) {
+                let mut cx = Cx::new(vm.clone(), frame, true);
+                let text = self.call_no_arg(&mut cx, id, "getMessage", "()Ljava/lang/String;");
+                let text = text.ok().and_then(|text| text.object_id());
+                message = text.and_then(|text| vm.string_value(text).ok());
+            }
+        }
         if strict && vm.connection().is_closed() {
             return None;
         }
@@ -1712,6 +1722,9 @@ impl Session {
                 entry["source"] = source;
                 entry["line"] = json!(self.line_to_client(line));
             } else {
+                if let Some(name) = own {
+                    entry["source"] = json!({ "name": name });
+                }
                 entry["presentationHint"] = json!("subtle");
             }
             result.push(entry);

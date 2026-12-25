@@ -4651,3 +4651,83 @@ public class Shop {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// semadex: JUnit catches what a test throws, yet the debugger stops there. Of other exceptions that
+/// are caught it says nothing.
+#[cfg(unix)]
+#[test]
+fn a_failing_test_stops_where_it_fails() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("failing");
+    let runner = dir.join("lib/org/junit/Runner.java");
+    write(
+        &runner,
+        r#"package org.junit;
+
+public class Runner {
+    public static void main(String[] args) throws Exception {
+        for (var method : Class.forName(args[0]).getDeclaredMethods()) {
+            try {
+                method.invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                System.out.println("failed: " + e.getCause());
+            }
+        }
+    }
+}
+"#,
+    );
+    let source = dir.join("src/demo/ShopTest.java");
+    write(
+        &source,
+        r#"package demo;
+
+public class ShopTest {
+    public static void sells() {
+        try {
+            Integer.parseInt("x");
+        } catch (NumberFormatException e) {
+            System.out.println("no number");
+        }
+        Object nothing = null;
+        nothing.hashCode();
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source, &runner]);
+    let mut client = Client::start();
+    client.request(
+        "initialize",
+        json!({"clientID": "semadex", "linesStartAt1": true}),
+    );
+    client.request(
+        "launch",
+        json!({
+            "command": [java(&jdk), "-cp", out, "org.junit.Runner", "demo.ShopTest"],
+            "cwd": dir,
+            "sourcePaths": [dir.join("src")],
+        }),
+    );
+    client.wait_event("initialized");
+    client.request("setExceptionBreakpoints", json!({"filters": ["uncaught"]}));
+    client.request("configurationDone", json!({}));
+
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("exception"));
+    let text = stop["text"].as_str().unwrap();
+    assert!(
+        text.contains("because \"nothing\" is null") || text.contains("because \"<local"),
+        "{text}"
+    );
+    let (_, _, line, _) = client.top_frame(stop["threadId"].as_i64().unwrap());
+    assert_eq!(line, 11);
+    client.request("continue", json!({"threadId": stop["threadId"]}));
+    client.wait_event("terminated");
+    assert!(client
+        .output
+        .contains("failed: java.lang.NullPointerException"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}

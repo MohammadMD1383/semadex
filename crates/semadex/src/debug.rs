@@ -199,7 +199,8 @@ pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
         }
         "eval" => {
             let code = p["expr"].as_str().filter(|e| !e.is_empty()).ok_or_else(|| Error::usage("`expr` is missing"))?;
-            let frame = program.frame(p)?;
+            let frames = program.frames()?;
+            let frame = &frames[program.frame_number(ws, p, &frames)? - 1];
             let r = program.client.request("evaluate", json!({"expression": code, "frameId": frame["id"], "context": "repl"}))?;
             let mut value = short(r["result"].as_str().unwrap_or(""));
             // Adapters that show only the outside of a value.
@@ -429,14 +430,16 @@ impl Program {
         Ok(r["stackFrames"].as_array().cloned().unwrap_or_default())
     }
 
-    /// The call asked for: a number from the list, or the one it stopped in.
-    fn frame(&self, p: &Value) -> Result<Value> {
-        let n = p["frame"].as_u64().unwrap_or(1) as usize;
-        let mut all = self.frames()?;
+    /// The number of the call asked for. Otherwise it is the one it stopped in or, for an exception
+    /// from inside a library, the project's code that called the library.
+    fn frame_number(&self, ws: &Workspace, p: &Value, all: &[Value]) -> Result<usize> {
+        let thrown = self.shared.state().stops.front().is_some_and(|s| s.reason == "exception");
+        let own = thrown.then(|| all.iter().position(|f| own(ws, f))).flatten();
+        let n = p["frame"].as_u64().map_or(own.unwrap_or(0) + 1, |n| n as usize);
         if n == 0 || n > all.len() {
             return Err(Error::usage(format!("there is no call {n}; the stack has {}", all.len())));
         }
-        Ok(all.swap_remove(n - 1))
+        Ok(n)
     }
 
     fn variables(&self, reference: u64) -> Result<Map<String, Value>> {
@@ -487,8 +490,8 @@ impl Program {
             v["text"] = json!(short(&stop.1));
         }
         let frames = self.frames()?;
-        let n = p["frame"].as_u64().unwrap_or(1).max(1) as usize;
-        let frame = frames.get(n - 1).ok_or_else(|| Error::usage(format!("there is no call {n}; the stack has {}", frames.len())))?;
+        let n = self.frame_number(ws, p, &frames)?;
+        let frame = &frames[n - 1];
         let path = |f: &Value| f["source"]["path"].as_str().map(PathBuf::from);
         if let Some(file) = path(frame) {
             let line = frame["line"].as_u64().unwrap_or(1);
@@ -517,11 +520,10 @@ impl Program {
             v["more"] = others.into();
         }
         // The project's own calls; those of libraries are only counted.
-        let own = |f: &Value| path(f).is_some_and(|p| p.starts_with(&ws.root) && !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "vendor" | "site-packages"))));
         let mut stack: Vec<Value> = Vec::new();
         let mut hidden = 0;
         for (i, f) in frames.iter().enumerate() {
-            if stack.len() >= MAX_FRAMES || (!own(f) && i > 0 && p["all"] != json!(true)) {
+            if stack.len() >= MAX_FRAMES || (!own(ws, f) && i > 0 && p["all"] != json!(true)) {
                 hidden += 1;
                 continue;
             }
@@ -533,6 +535,13 @@ impl Program {
         }
         Ok(v)
     }
+}
+
+/// A call in the project's own code, not in a library that lies in its folder.
+fn own(ws: &Workspace, frame: &Value) -> bool {
+    let Some(path) = frame["source"]["path"].as_str().map(Path::new) else { return false };
+    let library = |c: std::path::Component| matches!(c.as_os_str().to_str(), Some("node_modules" | "vendor" | "site-packages"));
+    path.starts_with(&ws.root) && !path.components().any(library)
 }
 
 /// The lines around one, by number.

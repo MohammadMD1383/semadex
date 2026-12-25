@@ -56,9 +56,16 @@ the place, the code, the variables and the calls. The program then waits for the
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached.
 
-Works for PHP (see below) and Node.js: plain JavaScript, TypeScript run directly, and compiled or bundled code
-with source maps, also in processes that the command starts, such as those of test runners. Not in
-worker threads, Deno, Bun or browsers.
+Works for:
+
+- **Java and Kotlin**: `java`, `kotlin`, and the tests and programs that Gradle and Maven start, such as
+  `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
+  breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
+  Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+- **PHP**, see below.
+- **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
+  maps, also in processes that the command starts, such as those of test runners. Not in worker
+  threads, Deno, Bun or browsers.
 
 ## Exit codes
 

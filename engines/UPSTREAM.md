@@ -48,6 +48,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   libraries ported from jdx (API diff, `since`, uses, text, resources and more). For it:
   `pool_uses` in `java/crates/decompiler/src/lib.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
 - `java/crates/classfile/src/zip_file.rs`: archives are read in pieces of 64 KB.
+- `java/crates/dap`, the debug adapter: runs a command (`command.rs`) and debugs each program that it
+  starts, one after the other; Kotlin's inline functions lead to their files (`smap.rs`); whole values,
+  names and expressions of Kotlin when the client is semadex (`agent.rs`); an exception that ends a
+  test stops there.
 - `kotlin/crates/ide/src/java_stubs.rs`, `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs`, `kotlin/crates/hir/src/lib.rs`: the request
   `semadex/javaStubs`, which writes Kotlin files down as Java declarations.
 - `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
