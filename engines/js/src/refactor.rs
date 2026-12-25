@@ -58,6 +58,10 @@ pub struct File<'a> {
 }
 
 impl File<'_> {
+    pub fn js(&self) -> bool {
+        self.js
+    }
+
     /// Where a node starts, after the space and comments before it.
     pub fn start(&self, n: P<Node>) -> usize {
         tsrs_astnav::get_start_of_node(n, self.file, false) as usize

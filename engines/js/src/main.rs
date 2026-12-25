@@ -19,6 +19,7 @@ mod siblings;
 mod syntax;
 mod text;
 mod uncovered;
+mod untyped;
 
 use docs::Docs;
 use projects::Projects;
@@ -203,6 +204,8 @@ impl Engine {
                 }
             }
             "workspace/symbol"
+            | "textDocument/definition"
+            | "textDocument/hover"
             | "textDocument/references"
             | "textDocument/rename"
             | "textDocument/implementation"
@@ -249,6 +252,14 @@ impl Engine {
                 self.load_projects_with(p["query"].as_str().unwrap_or(""), false);
                 Some(outline::search(self, p))
             }
+            "textDocument/definition" => {
+                let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
+                js.then(|| untyped::definition(self, p))
+            }
+            "textDocument/hover" => {
+                let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
+                js.then(|| untyped::hover(self, p))
+            }
             "textDocument/prepareCallHierarchy" => Some(calls::prepare(self, p)),
             "callHierarchy/outgoingCalls" => calls::is_ours(&p["item"]).then(|| calls::callees(self, &p["item"])),
             "callHierarchy/incomingCalls" => {
@@ -281,10 +292,13 @@ impl Engine {
     }
 
     fn usages(&self, p: &Value) -> Answer {
+        let left = untyped::canonical(self, p);
+        let p = left.as_ref().unwrap_or(p);
         let mut found = commonjs::references(self, p)?;
         if let Some(all) = found.as_array_mut() {
             siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
             outline::without_closing_tags(self, all);
+            untyped::usages(self, p, all)?;
         }
         Ok(found)
     }
@@ -433,8 +447,12 @@ impl Engine {
     }
 
     fn say_what_was_checked(&self, what: &str) {
-        self.to_core(&json!({"jsonrpc": "2.0", "method": "window/showMessage", "params": {"type": 2,
-            "message": format!("some files are in no tsconfig.json; {what}")}}));
+        self.note(&format!("some files are in no tsconfig.json; {what}"));
+    }
+
+    /// Tells the reader of an answer what to know about it.
+    pub fn note(&self, message: &str) {
+        self.to_core(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
 }
 

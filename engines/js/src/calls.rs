@@ -1,6 +1,7 @@
 //! Callers and callees of what TypeScript has none for: constants and properties that hold a
 //! function made by another, such as `const Card = memo((props) => ..)`, and unwritten methods.
 
+use crate::commonjs::is_js;
 use crate::outline::kinds;
 use crate::refactor::{File, node_at, walk, with_file};
 use crate::{Answer, Engine, text};
@@ -17,6 +18,19 @@ const FUNCTION: u32 = 12;
 const VARIABLE: u32 = 13;
 
 pub fn prepare(e: &Engine, p: &Value) -> Answer {
+    let left = crate::untyped::canonical(e, p);
+    let p = left.as_ref().unwrap_or(p);
+    // tsrs knows `exports.a = function () {}`, but none of its callers.
+    if p["textDocument"]["uri"].as_str().is_some_and(is_js) {
+        let mut found = definitions(e, p)?;
+        if found.is_empty() {
+            found = crate::untyped::declarations(e, p)?;
+        }
+        let assigned: Vec<Value> = found.iter().filter_map(|l| declared(e, l)).filter(|i| i["data"] == "value" && i["assigned"] == true).collect();
+        if !assigned.is_empty() {
+            return Ok(json!(assigned));
+        }
+    }
     let found = e.ask("textDocument/prepareCallHierarchy", p.clone())?;
     if found.as_array().is_some_and(|a| !a.is_empty()) {
         return Ok(found);
@@ -52,6 +66,12 @@ fn declared(e: &Engine, location: &Value) -> Option<Value> {
     let found = with_file(e, uri, |f| {
         let at = text::offset(f.text, &location["range"]["start"]);
         let name = node_at(f, &(at..at))?;
+        if let Some((whole, value)) = assignment(name) {
+            let mut item = item(f, uri, name, whole, if ast::is_function_like(value) { FUNCTION } else { PROPERTY });
+            item["data"] = json!("value");
+            item["assigned"] = json!(true);
+            return Some(item);
+        }
         let whole = name.parent().filter(|p| p.name() == Some(name))?;
         let kind = match whole.kind() {
             Kind::VariableDeclaration => kinds(f).get(&f.start(name)).copied().unwrap_or(VARIABLE),
@@ -67,6 +87,14 @@ fn declared(e: &Engine, location: &Value) -> Option<Value> {
         Some(item)
     });
     found.ok()?
+}
+
+/// For the `b` of `a.b = c`, all of it and `c`.
+fn assignment(name: P<Node>) -> Option<(P<Node>, P<Node>)> {
+    let member = name.parent().filter(|p| p.kind() == Kind::PropertyAccessExpression && p.name() == Some(name))?;
+    let whole = member.parent().filter(|p| p.kind() == Kind::BinaryExpression && ast::is_assignment_expression(*p, true))?;
+    let whole_as = whole.as_binary_expression();
+    (whole_as.left == member).then(|| (whole, whole_as.right.get()))
 }
 
 /// The call, `new`, tag or template whose callee is the name `n`.
@@ -94,6 +122,10 @@ fn around(f: &File, uri: &str, call: P<Node>) -> Value {
             Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => named.map(|n| (n, METHOD)),
             Kind::VariableDeclaration if inside => named.map(|n| (n, FUNCTION)),
             Kind::PropertyDeclaration => named.map(|n| (n, PROPERTY)),
+            Kind::BinaryExpression if inside && ast::is_assignment_expression(p, true) => {
+                let left = p.as_binary_expression().left;
+                left.name().filter(|_| left.kind() == Kind::PropertyAccessExpression).map(|n| (n, FUNCTION))
+            }
             _ => None,
         };
         if let Some((name, kind)) = found {
