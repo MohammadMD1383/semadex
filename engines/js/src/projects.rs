@@ -2,7 +2,7 @@
 
 use crate::compat::{Configs, WithAdded};
 use crate::uncovered::{self, Added};
-use crate::text;
+use crate::{renamed, text};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -148,6 +148,32 @@ impl Projects {
             .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole)))
             .map(|(f, _)| f.clone())
             .collect();
+        out.sort();
+        out
+    }
+
+    /// Files of projects that are not loaded yet and that know the export `word` by another name.
+    pub fn by_other_names(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
+        // A key that no name can have.
+        if word.is_empty() || !self.done.insert((format!("as {word}"), true)) {
+            return Vec::new();
+        }
+        self.known(root);
+        let files = self.files.as_ref().expect("just looked");
+        let open: Vec<&PathBuf> = files.iter().filter(|(_, owners)| !owners.iter().any(|o| self.loaded.contains(o))).map(|(f, _)| f).collect();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let texts = |want: &dyn Fn(&str) -> bool| {
+            let read = |f: &PathBuf| std::fs::read_to_string(f).ok().filter(|t| want(t)).map(|t| (f.clone(), t));
+            files.keys().filter_map(read).collect::<Vec<_>>()
+        };
+        let others = renamed::others(root, word, &texts);
+        if others == renamed::Others::default() {
+            return Vec::new();
+        }
+        let known = |t: &str| others.names.iter().any(|n| mentions(t, n, true)) || renamed::imports(t, &others.modules);
+        let mut out: Vec<PathBuf> = open.into_iter().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| known(&t))).cloned().collect();
         out.sort();
         out
     }

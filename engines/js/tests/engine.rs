@@ -164,6 +164,23 @@ fn usages_come_from_every_project_and_from_files_outside_them() {
 }
 
 #[test]
+fn usages_under_another_name_are_found_in_every_project() {
+    let mut e = Engine::on(&[
+        ("ui/tsconfig.json", CONFIG),
+        ("ui/src/button.ts", "export default function Button() { return 1 }\nexport const size = 2\n"),
+        ("ui/src/index.ts", "export { default as PushButton, size as buttonSize } from './button.js'\n"),
+        ("app/tsconfig.json", CONFIG),
+        ("app/src/a.ts", "import { PushButton, buttonSize } from '../../ui/src/index.js'\nPushButton()\nbuttonSize.toFixed()\n"),
+        ("web/tsconfig.json", CONFIG),
+        ("web/src/a.ts", "import B from '../../ui/src/button.js'\nB()\n"),
+    ]);
+    let found = references(&mut e, "ui/src/button.ts", "Button");
+    assert!(["app/src/a.ts:2", "web/src/a.ts:2"].iter().all(|p| found.iter().any(|f| f == p)), "{found:?}");
+    let found = references(&mut e, "ui/src/button.ts", "size");
+    assert!(found.contains(&"app/src/a.ts:3".to_owned()), "{found:?}");
+}
+
+#[test]
 fn a_changed_file_is_seen_even_if_only_the_engine_has_it_open() {
     let mut e = monorepo();
     references(&mut e, "core/src/index.ts", "label");

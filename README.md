@@ -162,8 +162,6 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
   count; their configuration files do not. All other rules come from the project's own `lint` task.
-- Projects are loaded when they mention the name asked for. A usage in another project that only
-  uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
