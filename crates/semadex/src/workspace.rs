@@ -294,6 +294,8 @@ impl Workspace {
         let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}))?;
         let mut all = Vec::new();
         collect(&tree, "", &mut all);
+        // The file is found, and its modules' names stand nowhere in it.
+        let q = &SymbolQuery { gaps: false, ..q.clone() };
         for m in all {
             if q.matches(&m.name, &m.container) {
                 self.add_hit(hits, Some(&uri), &m.at, q.name());
@@ -333,11 +335,11 @@ impl Workspace {
         for s in self.all_sessions()? {
             let mut list = s.query("workspace/symbol", json!({"query": q.name()}))?;
             let list = list.as_array_mut().map(std::mem::take).unwrap_or_default();
-            found.extend(list.into_iter().filter(|x| q.matches(name_of(x), container_of(x))).map(|x| (s.clone(), x)));
+            found.extend(list.into_iter().filter(|x| containers_of(x).any(|c| q.matches(name_of(x), c))).map(|x| (s.clone(), x)));
         }
         // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`.
-        if q.path.len() > 1 && found.iter().any(|(_, x)| full_path(name_of(x), container_of(x)) == q.path) {
-            found.retain(|(_, x)| full_path(name_of(x), container_of(x)) == q.path);
+        if q.path.len() > 1 && found.iter().any(|(_, x)| is_called(x, &q.path)) {
+            found.retain(|(_, x)| is_called(x, &q.path));
         }
         // A name such as `Builder` can be in every library, and placing them all takes long.
         let far = |x: &Value| x["location"]["range"].is_null();
@@ -695,6 +697,16 @@ fn container_of(symbol: &Value) -> &str {
     symbol["containerName"].as_str().unwrap_or("")
 }
 
+/// The container of a symbol, and those from which it can be reached, too.
+fn containers_of(symbol: &Value) -> impl Iterator<Item = &str> {
+    let more = symbol["data"]["alsoIn"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    std::iter::once(container_of(symbol)).chain(more)
+}
+
+fn is_called(symbol: &Value, path: &[String]) -> bool {
+    containers_of(symbol).any(|c| full_path(name_of(symbol), c) == path)
+}
+
 /// The smallest symbol of a document symbol tree around a place.
 pub fn declaration_at(tree: &Value, at: (u64, u64)) -> Option<&Value> {
     declarations_at(tree, at).pop()
@@ -727,7 +739,8 @@ fn collect(tree: &Value, container: &str, out: &mut Vec<Member>) {
             kind: s["kind"].as_u64().unwrap_or(0),
             at: s.get("selectionRange").unwrap_or(&s["location"]["range"])["start"].clone(),
         });
-        let inner = full_path(name, container).join(".");
+        // Rust's `impl Cart` and the like hold members of a type that is declared elsewhere.
+        let inner = full_path(s["extends"].as_str().unwrap_or(name), container).join(".");
         collect(&s["children"], &inner, out);
     }
 }
@@ -818,6 +831,7 @@ fn same_name(a: &str, b: &str) -> bool {
     a == b || a.strip_prefix('$') == Some(b) || b.strip_prefix('$') == Some(a)
 }
 
+#[derive(Clone)]
 struct SymbolQuery {
     /// Name segments, outermost first. Never empty.
     path: Vec<String>,

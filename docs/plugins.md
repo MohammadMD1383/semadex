@@ -116,7 +116,7 @@ The core sends `initialize`, `launch`, `setBreakpoints` for each file after the 
   next query starts a new one. Cache on disk what is slow to compute.
 - **Late answers are fine.** `ContentModified` (-32801), `ServerCancelled` (-32802) and
   `RequestCancelled` (-32800) are asked again, up to five times. After 60 seconds the core sends
-  `$/cancelRequest` and gives up.
+  `$/cancelRequest` and gives up. Diagnostics may take as long as `load-timeout`.
 - **Edits are all or nothing.** A `WorkspaceEdit` may edit, create, rename and delete files. The
   core shows it as a diff, checks that no file changed meanwhile and that all are inside the
   project, writes everything, and rolls back if one write fails. `workspace/applyEdit` is refused:
@@ -141,6 +141,7 @@ An operation works when the engine announces its capability, else semadex exits 
 | `rename` | `textDocument/prepareRename`, `rename` |
 | `format` | `textDocument/formatting` |
 | `imports` | `codeAction` with `only: ["source.organizeImports"]` |
+| `expand` | `semadex/expandMacro`, where `experimental.expandMacro` is announced: takes a position, returns `{name, expansion}` or null |
 
 ## Names
 
@@ -150,12 +151,17 @@ Agents name symbols instead of counting columns. The core turns a name into a po
   engine's `name` and `containerName` decide, compared from the innermost part outwards. `.`, `#`, `\` and `::` separate parts. `name` may be the
   whole name (`App\User::find`); a container that it repeats is ignored. A symbol without a real
   position is looked up in its file's outline.
+- `a::b::Name` that no container matches is tried once more with modules left out, because Rust and others
+  export names from elsewhere: `tokio::sync::Mutex` is declared in `tokio::sync::mutex`.
 - Libraries work the same way. Listing them must be cheap, so give a library symbol a `location` with
   only a `uri` and announce `workspaceSymbolProvider.resolveProvider`: the core asks
   `workspaceSymbol/resolve` for the few it needs, and the engine unpacks or decompiles then. A member
   that its type doesn't declare is looked up in the supertypes, through `typeHierarchy/*`.
 - A library declaration whose code the engine can't show has `/* compiled code */` for a body. `body`
   then asks the other engines, which is how a Kotlin class gets its code from the Java decompiler.
+- A symbol that can be reached under other paths, too, can list their containers in `data.alsoIn`.
+- A document symbol that holds members of a type declared elsewhere, such as Rust's `impl Cart`, names
+  the type in `extends`.
 - `path/to/file#name` or `path/to/file#Outer.name` goes through that file's `documentSymbol`, so
   languages without qualified names need nothing extra.
 
@@ -173,6 +179,9 @@ title. These help an agent:
 - `data.newName` can hold more than a name when the title says so: the JavaScript engine takes a path
   for "Move to another file", and for "Change signature" the new parameters, as in
   `b, a, c: string = "x"`, where the value of a new parameter is what callers pass.
+- With `experimental.newErrors` announced, the core sends `semadex/newErrors` with a `textDocument` after it
+  wrote a fix, and shows what comes back in `{items: [{uri, items: [diagnostic]}]}`: the errors that were not
+  there before. Return null when that is not known. It is for refactorings that can break code.
 - With `only: ["quickfix"]` the core asks about one problem. Leave refactorings out then.
 
 ## Diagnostics

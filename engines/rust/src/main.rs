@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 pub const TOOLCHAIN: &str = "1.100.0";
 /// The token of the only progress the core hears about.
 const LOADING: &str = "rust-engine/load";
+/// How many re-exports of a name are looked into.
+const MOST_IMPORTS: usize = 40;
 /// The core gives up after 60 seconds.
 const LIMIT: Duration = Duration::from_secs(50);
 
@@ -329,17 +331,56 @@ impl Engine {
         }
         let ridx = self.ridx()?;
         self.prepare(ridx, method, &p)?;
+        let mut p = p;
+        let name = p["query"].as_str().unwrap_or("").to_lowercase();
+        if method == "workspace/symbol"
+            && let Some(q) = p["query"].as_str().filter(|q| !q.is_empty() && !q.contains("::"))
+        {
+            // Functions too, and not only when no type matches.
+            p["query"] = json!(format!("{q}#"));
+        }
         let mut a = ridx.request(method, p, LIMIT)?;
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
+        if method == "textDocument/hover"
+            && let Some(Value::String(t)) = a.pointer_mut("/contents/value")
+        {
+            // How many usages there are is `refs`' business.
+            *t = t.lines().filter(|l| !l.starts_with("**Blast Radius:**")).collect::<Vec<_>>().join("\n");
+        }
+        if method == "textDocument/documentSymbol" {
+            mark_impls(&mut a);
+        }
         if method == "workspace/symbol" {
             // The whole path, so that `a::Type` and `b::Type` can be told apart.
             let Value::Array(all) = &mut a else { return Ok(a) };
+            // `Mutex` also gives `MaxChunkLengthExceeded`, whose letters come in that order.
+            let holds = |s: &Value| s["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&name));
+            if all.iter().any(holds) {
+                all.retain(holds);
+            }
             // A `use` that passes an item on is no declaration when the item itself is there.
-            let import = |s: &Value| s["containerPath"].as_str().is_some_and(|c| c.contains("{use#"));
+            let mut lines = HashMap::new();
+            let mut import = |s: &Value| s["containerPath"].as_str().is_some_and(|c| c.contains("{use#")) || is_use(s, &mut lines);
             let declared: Vec<Value> = all.iter().filter(|s| !import(s)).map(|s| s["name"].clone()).collect();
-            all.retain(|s| !import(s) || !declared.contains(&s["name"]));
+            let (uses, rest): (Vec<Value>, Vec<Value>) = all.drain(..).partition(|s| declared.contains(&s["name"]) && import(s));
+            *all = rest;
+            // They make a name known in one more module.
+            for u in uses.iter().filter(|u| u["name"].as_str().is_some_and(|n| n.to_lowercase() == name)).take(MOST_IMPORTS) {
+                let place = &u["location"];
+                let ask = json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"]});
+                let to = ridx.request("textDocument/definition", ask, LIMIT).unwrap_or_default();
+                let module = u["containerPath"].as_str().unwrap_or("").split("::{use#").next().unwrap_or("").to_owned();
+                let first = |v: &Value| if v.is_array() { v[0].clone() } else { v.clone() };
+                let (to, line) = (first(&to)["uri"].clone(), first(&to)["range"]["start"]["line"].clone());
+                if let Some(s) = all.iter_mut().find(|s| s["location"]["uri"] == to && s["location"]["range"]["start"]["line"] == line) {
+                    match s["data"]["alsoIn"].as_array_mut() {
+                        Some(l) => l.push(json!(module)),
+                        None => s["data"] = json!({"alsoIn": [module]}),
+                    }
+                }
+            }
             for s in all {
                 if s["containerPath"].as_str().is_some_and(|c| !c.is_empty()) {
                     s["containerName"] = json!(s["containerPath"].as_str().unwrap_or("").split("::{use#").next());
@@ -545,6 +586,49 @@ impl Engine {
     }
 }
 
+/// Says of each `impl` block whose members it holds.
+fn mark_impls(symbols: &mut Value) {
+    for s in symbols.as_array_mut().into_iter().flatten() {
+        if let Some(t) = s["name"].as_str().and_then(implementer) {
+            s["extends"] = json!(t);
+        }
+        mark_impls(&mut s["children"]);
+    }
+}
+
+/// `Cart` for `impl<T: Fn() -> u8> Item<T> for &mut shop::Cart<T>`.
+fn implementer(title: &str) -> Option<String> {
+    let rest = title.strip_prefix("impl").filter(|r| r.starts_with([' ', '<']))?;
+    // Outside of angle brackets there is only `Trait for Type`.
+    let mut depth = 0;
+    let mut bare = String::new();
+    let mut before = ' ';
+    for c in rest.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' if before == '-' => {}
+            '>' => depth -= 1,
+            c if depth == 0 => bare.push(c),
+            _ => {}
+        }
+        before = c;
+    }
+    let of = bare.split(" where ").next()?;
+    let of = of.rsplit(" for ").next()?.trim().trim_start_matches('&').trim_start_matches("mut ").trim();
+    let name = of.rsplit("::").next()?.trim();
+    (!name.is_empty() && name.chars().all(text::is_name_char)).then(|| name.to_owned())
+}
+
+/// Whether a symbol stands in a `use` line. `lines` keeps the texts that were read for it.
+fn is_use(s: &Value, texts: &mut HashMap<PathBuf, String>) -> bool {
+    let Some(f) = s["location"]["uri"].as_str().and_then(text::path_of) else { return false };
+    let line = s["location"]["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+    let text = texts.entry(f).or_insert_with_key(|f| std::fs::read_to_string(f).unwrap_or_default());
+    let l = text.lines().nth(line).unwrap_or("").trim_start();
+    let l = l.strip_prefix("pub").map_or(l, |r| r.trim_start().strip_prefix('(').and_then(|r| r.split_once(')')).map_or(r, |(_, r)| r));
+    l.trim_start().starts_with("use ")
+}
+
 /// Removes the imports that no target using the file needs. The order is rustfmt's business.
 fn unused_imports(r: &Report, file: &Path) -> Vec<Value> {
     let everywhere = |p: &&Problem| p.lsp["code"] == json!("unused_imports") && p.times >= r.times_compiled(file);
@@ -618,4 +702,22 @@ fn compiler_fixes(problems: &[Problem], range: &Value) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impl_blocks_tell_their_type() {
+        for (title, t) in [
+            ("impl Cart", Some("Cart")),
+            ("impl<K, V: Fn() -> u8, S> HashMap<K, V, S>", Some("HashMap")),
+            ("impl<T> Item<T> for &mut shop::Cart<T> where T: Copy", Some("Cart")),
+            ("impl Item for [u8]", None),
+            ("implicit", None),
+        ] {
+            assert_eq!(implementer(title).as_deref(), t, "{title}");
+        }
+    }
 }

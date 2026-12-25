@@ -256,7 +256,9 @@ impl Call<'_> {
         s.open(path)?;
         let mut tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
         if let Some(own) = at.and_then(|p| workspace::declaration_at(&tree, (p.line as u64, p.character as u64))) {
-            tree = json!([own]);
+            // Members can stand outside the type, as in Rust.
+            let more = tree.as_array().into_iter().flatten().filter(|s| s["extends"].is_string() && s["extends"] == own["name"]);
+            tree = std::iter::once(own).chain(more).cloned().collect();
         }
         fn convert(v: &Value) -> Vec<Value> {
             let mut out: Vec<Value> = v

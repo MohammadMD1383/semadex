@@ -139,7 +139,8 @@ fn main() {
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
                     "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
-                    "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true}}})
+                    "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true},
+                    "experimental": {"expandMacro": true, "newErrors": true}}})
             }
             "textDocument/didOpen" => {
                 files.0.insert(uri, p["textDocument"]["text"].as_str().unwrap().to_owned());
@@ -200,6 +201,12 @@ fn main() {
                 // The core has to ask about this file by itself.
                 let listed = |uri: &&String| !uri.ends_with("/unlisted.toy");
                 json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>()})
+            }
+            "semadex/expandMacro" => here.map(|w| json!({"name": w.name, "expansion": format!("{0} {0}\n", w.name)})).unwrap_or_default(),
+            // Everything that is wrong now counts as new.
+            "semadex/newErrors" => {
+                let of_file = |uri: &String| json!({"uri": uri, "items": problems(&words, uri)});
+                json!({"items": files.0.keys().map(of_file).collect::<Vec<_>>()})
             }
             "exit" => return,
             _ => Value::Null,
