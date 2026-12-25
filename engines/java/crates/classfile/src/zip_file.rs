@@ -32,18 +32,53 @@ impl Stamp {
     }
 }
 
+/// semadex: an open file, and the part of it around the last read. An archive is read in many small
+/// pieces, and going to the system for each took most of the time in archives with many classes.
+struct Open {
+    file: File,
+    start: u64,
+    window: Vec<u8>,
+}
+
+const WINDOW: usize = 64 * 1024;
+
+impl Open {
+    fn read(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let end = self.start + self.window.len() as u64;
+        if pos < self.start || pos >= end {
+            self.file.seek(SeekFrom::Start(pos))?;
+            if buf.len() >= WINDOW {
+                return self.file.read(buf);
+            }
+            self.start = pos;
+            self.window.resize(WINDOW, 0);
+            let read = self.file.read(&mut self.window);
+            self.window.truncate(*read.as_ref().unwrap_or(&0));
+            read?;
+        }
+        let from = &self.window[(pos - self.start) as usize..];
+        let n = from.len().min(buf.len());
+        buf[..n].copy_from_slice(&from[..n]);
+        Ok(n)
+    }
+}
+
 /// 读的时候才打开文件的 reader；句柄放在共享的槽里，读完由 [`CachedZip::with`] 关掉。
 pub(crate) struct Reopening {
     path: Arc<Path>,
-    handle: Arc<Mutex<Option<File>>>,
+    handle: Arc<Mutex<Option<Open>>>,
     pos: u64,
 }
 
 impl Reopening {
-    fn file<T>(&self, f: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+    fn file<T>(&self, f: impl FnOnce(&mut Open) -> io::Result<T>) -> io::Result<T> {
         let mut slot = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(File::open(&self.path)?);
+            *slot = Some(Open {
+                file: File::open(&self.path)?,
+                start: 0,
+                window: Vec::new(),
+            });
         }
         f(slot.as_mut().expect("opened above"))
     }
@@ -52,10 +87,7 @@ impl Reopening {
 impl Read for Reopening {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let pos = self.pos;
-        let n = self.file(|file| {
-            file.seek(SeekFrom::Start(pos))?;
-            file.read(buf)
-        })?;
+        let n = self.file(|open| open.read(pos, buf))?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -67,7 +99,7 @@ impl Seek for Reopening {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
             SeekFrom::End(d) => self
-                .file(|file| file.metadata())?
+                .file(|open| open.file.metadata())?
                 .len()
                 .checked_add_signed(d),
         };
@@ -121,7 +153,7 @@ pub(crate) struct CachedZip {
     id: usize,
     path: Arc<Path>,
     access: Mutex<()>,
-    handle: Arc<Mutex<Option<File>>>,
+    handle: Arc<Mutex<Option<Open>>>,
 }
 
 impl Drop for CachedZip {

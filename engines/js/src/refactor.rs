@@ -10,10 +10,13 @@ mod inline;
 mod lint;
 mod moving;
 mod project;
+mod rewrite;
 mod scope;
 mod types;
 
 use crate::{Answer, Engine, failure, text};
+pub use fixes::at as node_at;
+pub use scope::walk;
 use scope::Selection;
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -42,10 +45,10 @@ struct Refactoring {
 }
 
 /// One file and what is needed to read and change it.
-struct File<'a> {
-    file: P<SourceFile>,
-    text: &'static str,
-    checker: &'a mut Checker,
+pub struct File<'a> {
+    pub file: P<SourceFile>,
+    pub text: &'static str,
+    pub checker: &'a mut Checker,
     program: &'static tsrs_compiler::Program,
     js: bool,
     /// One level of indentation.
@@ -55,11 +58,11 @@ struct File<'a> {
 
 impl File<'_> {
     /// Where a node starts, after the space and comments before it.
-    fn start(&self, n: P<Node>) -> usize {
+    pub fn start(&self, n: P<Node>) -> usize {
         tsrs_astnav::get_start_of_node(n, self.file, false) as usize
     }
 
-    fn end(&self, n: P<Node>) -> usize {
+    pub fn end(&self, n: P<Node>) -> usize {
         offset(n.end())
     }
 
@@ -177,7 +180,7 @@ fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
 }
 
 /// Runs `f` on a file in its project, with the types at hand.
-fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
+pub fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
     // Answered in order, so tsrs has seen every edit sent before, and has loaded the project.
     e.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}}))?;
     let server = e.tsrs.get().ok_or_else(|| failure("not started"))?;
@@ -201,6 +204,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     out.extend(project::offered(f, &range));
     out.extend(convert::offered(f, &range, name));
     out.extend(exports::offered(f, &range, name));
+    out.extend(rewrite::offered(f, &range));
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
         Ok(None) => {}
@@ -265,7 +269,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     if id == exports::ID {
         return Some(exports::resolve(e, action));
     }
-    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE) {
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT) {
         return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {

@@ -40,6 +40,11 @@ scripts = "scripts.json"
 command = ["echo", "running", "{{script}}"]
 show = true
 
+[[task]]
+name = "ask"
+engine = "toy"
+about = "WORDS: asks the engine"
+
 [[debugger]]
 id = "toy"
 command = ["{}"]
@@ -217,8 +222,25 @@ fn the_scripts_of_a_project_are_tasks() {
     let p = Project::new();
     p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
     // A plugin's own `verify` comes before the script of that name.
-    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\n");
+    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n");
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
+    std::fs::create_dir_all(p.root.join("packages/a")).unwrap();
+    p.write("packages/a/scripts.json", r#"{"scripts": {"unit": "c"}}"#);
+    let all = p.ok(&["tasks"]);
+    assert!(all.ends_with("\nIn folders, run as `packages/a:unit`:\npackages/a  unit\n"), "{all}");
+    assert!(p.ok(&["run", "packages/a:unit"]).starts_with("running unit\npackages/a:unit ok in "));
+    // Problems are read from where the task ran.
+    assert!(p.run(&["run", "packages/a:verify"]).1.starts_with("packages/a/a.toy:2: error: bad\n"));
+    assert!(p.run(&["run", "packages/a:none"]).2.contains("tasks here: verify, unit"));
+}
+
+#[test]
+fn an_engine_does_a_task_of_its_own() {
+    let p = Project::new();
+    assert_eq!(p.ok(&["run", "ask", "--", "a", "b"]), "a b\n");
+    let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "--json", "--", "a"])).unwrap();
+    assert_eq!(answer["data"]["words"], serde_json::json!(["a"]));
+    assert_eq!(p.run(&["run", "ask"]).0, 1);
 }
 
 #[test]
@@ -349,4 +371,51 @@ fn two_languages_see_each_other() {
     // What the other language no longer has is an error in this one.
     p.write("c.tic", "def four\n");
     assert!(p.run(&["check", "d.toy"]).1.contains("`tree` is not declared"));
+}
+
+#[test]
+fn plugins_come_from_a_release_an_archive_or_a_folder() {
+    let p = Project::new();
+    let base = p.dir.path().canonicalize().unwrap();
+    let release = base.join("release");
+    let sh = |script: &str| {
+        let o = Command::new("sh").args(["-ec", script]).current_dir(&base).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let archive = format!("semadex-plugin-go-{}-{}.tar.gz", std::env::consts::ARCH, std::env::consts::OS);
+    sh(&format!(
+        "mkdir -p new/go/bin release; echo '#!/bin/sh' > new/go/bin/e
+        printf 'schema=1\\nid=\"go\"\\nname=\"Go\"\\nversion=\"2\"\\n[[engine]]\\nid=\"go\"\\ncommand=[\"{{plugin}}/bin/e\"]\\nlanguages={{go=\"go\"}}\\n' > new/go/plugin.toml
+        tar -czf release/{archive} -C new go; cd release; sha256sum {archive} > SHA256SUMS"
+    ));
+    let run = |args: &[&str]| {
+        let mut c = p.command(args);
+        c.env("SEMADEX_PLUGINS_URL", format!("file://{}", release.display()));
+        let o = c.output().unwrap();
+        (o.status.code().unwrap(), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
+    };
+    p.write("a.go", "package a\n");
+    let (code, out) = run(&["outline", "a.go"]);
+    assert!(code == 4 && out.contains("`semadex plugin install go`"), "{out}");
+    let to = base.join("none/semadex/plugins/go");
+    assert_eq!(run(&["plugin", "install", "go"]), (0, format!("installed go 2 in {}\n", to.display())));
+    assert!(to.join("bin/e").is_file());
+    let (_, list) = run(&["plugin", "list"]);
+    assert!(list.contains(&format!("go 2  Go: go  {}\n", to.display())), "{list}");
+    // A folder replaces it, and what doesn't work leaves it alone.
+    sh("sed -i 's/version=\"2\"/version=\"3\"/' new/go/plugin.toml");
+    assert!(run(&["plugin", "install", "../new/go"]).1.starts_with("installed go 3, was 2 in "));
+    sh(&format!("echo more >> release/{archive}; rm new/go/bin/e"));
+    let (code, out) = run(&["plugin", "install", "go"]);
+    assert!(code == 5 && out.contains("nothing was installed"), "{out}");
+    let (code, out) = run(&["plugin", "install", "../new/go"]);
+    assert!(code == 3 && out.contains("lacks its program bin/e"), "{out}");
+    let (code, out) = run(&["plugin", "install", "rust"]);
+    assert!(code == 1 && out.contains("no plugin `rust`; there: go"), "{out}");
+    assert!(run(&["plugin", "list"]).1.contains("go 3  Go"));
+    assert_eq!(run(&["plugin", "remove", "go"]).0, 0);
+    let (code, out) = run(&["plugin", "remove", "toy"]);
+    assert!(code == 3 && out.contains("was not installed by"), "{out}");
+    let left: Vec<_> = std::fs::read_dir(to.parent().unwrap()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 }

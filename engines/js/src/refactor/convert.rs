@@ -117,7 +117,7 @@ fn return_type(f: &mut File, function: P<Node>) -> Result<Vec<Edit>, Refusal> {
 }
 
 /// The offset after the last `)`, comments aside.
-fn closing(code: &str) -> Option<usize> {
+pub fn closing(code: &str) -> Option<usize> {
     let (mut at, mut found) = (0, None);
     while let Some(c) = code[at..].chars().next() {
         let skip = if code[at..].starts_with("//") { Some(code[at..].find('\n').unwrap_or(code.len() - at)) } else if code[at..].starts_with("/*") { code[at..].find("*/").map(|i| i + 2) } else { None };

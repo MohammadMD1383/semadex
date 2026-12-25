@@ -97,6 +97,12 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
     d.severity = Some(new);
 }
 
+/// Whether a type mismatch can be an error if native types say the same.
+pub fn may_be_certain(b: &Backend, d: &Diagnostic) -> bool {
+    let facts = FileFacts { strict_types: true, ..FileFacts::default() };
+    type_mismatch(b, &facts, message(d)) == Severity::Error
+}
+
 /// Neither the class nor a known subclass has the member, and the class has no magic method.
 fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
     // `Method A\\B::c() not found`, `Property A\\B::$c …`, `Constant A\\B::C …`

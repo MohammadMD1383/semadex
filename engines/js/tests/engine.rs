@@ -170,6 +170,50 @@ fn a_changed_file_is_seen_even_if_only_the_engine_has_it_open() {
 }
 
 #[test]
+fn usages_of_a_method_leave_out_the_classes_beside_it() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", CONFIG),
+        ("src/a.ts", "export interface Animal { speak(): void }\nexport class Pet implements Animal { speak() {} }\nexport class Cat extends Pet { speak() {} }\nexport class Dog extends Pet { speak() {} }\nexport class Lion extends Cat {}\n"),
+        ("src/b.ts", "import { Animal, Cat, Dog, Lion } from './a.js'\nexport function all(a: Animal, c: Cat, d: Dog, l: Lion, x: Cat | Dog) {\n  a.speak()\n  c.speak()\n  d.speak()\n  l.speak()\n  x.speak()\n}\n"),
+    ]);
+    let calls = |v: Vec<String>| v.into_iter().filter(|p| p.starts_with("src/b.ts")).collect::<Vec<_>>();
+    let mut ask = |start: usize| {
+        let uri = e.uri("src/a.ts");
+        let line = std::fs::read_to_string(e.root.join("src/a.ts")).unwrap().lines().nth(start).unwrap().find("speak").unwrap();
+        let at = json!({"textDocument": {"uri": uri}, "position": {"line": start, "character": line}});
+        let mut p = at.clone();
+        p["context"] = json!({"includeDeclaration": false});
+        let r = e.ask("textDocument/references", p);
+        let item = e.ask("textDocument/prepareCallHierarchy", at)[0].clone();
+        let from = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let ranges = from[0]["fromRanges"].as_array().map_or(0, Vec::len);
+        (calls(e.places(&r)), ranges)
+    };
+    assert_eq!(ask(2), (["3", "4", "6", "7"].map(|l| format!("src/b.ts:{l}")).to_vec(), 4));
+    assert_eq!(ask(0).0.len(), 5);
+}
+
+#[test]
+fn an_outline_tells_overloads_apart() {
+    let mut e = Engine::on(&[("a.ts", "export class A {\n  get(k: string): string;\n  get(\n    k: number,\n  ): number;\n  get(k: any) { return k; }\n}\nexport const f = async <T,>(a: T) => a;\nexport const g = function* (n = 1) { yield n; };\n")]);
+    let uri = e.uri("a.ts");
+    let r = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let details = |v: &Value| v.as_array().unwrap().iter().map(|s| s["detail"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+    assert_eq!(details(&r[0]["children"]), ["(k: string): string", "(k: number): number", "(k: any)"]);
+    assert_eq!(details(&r)[1..], ["<T,>(a: T)", "* (n = 1)"]);
+}
+
+#[test]
+fn declarations_of_the_language_are_files() {
+    let mut e = Engine::on(&[("a.ts", "export const a = [1].flatMap(x => x);\n")]);
+    let r = e.at("textDocument/definition", "a.ts", "flatMap", json!({}));
+    let r = if r.is_array() { r[0].clone() } else { r };
+    let uri = r["uri"].as_str().or(r["targetUri"].as_str()).unwrap();
+    let text = std::fs::read_to_string(uri.trim_start_matches("file://")).unwrap();
+    assert!(text.contains("flatMap<"), "{uri}");
+}
+
+#[test]
 fn types_know_their_direct_parents_and_children() {
     let mut e = monorepo();
     let mut near = |file: &str, name: &str, step: &str| {
@@ -358,6 +402,57 @@ fn a_type_is_extracted_with_the_type_parameters_it_needs() {
     assert!(refused("export type P<T> = { [K in «keyof T»]: T[K] };\n").contains("readonly"));
     assert!(refused("export type E<T> = T extends («infer U»)[] ? U : never;\n").contains("infer"));
     assert!(refused("export function f(a: number, b: «typeof a») { return a + b; }\n").contains("`a` is declared inside"));
+}
+
+#[test]
+fn functions_change_their_form_when_nothing_else_changes() {
+    let ok = |code: &str, title: &str, expected: &str| assert_eq!(refactor("a.tsx", code, title).unwrap(), expected, "{title}: {code}");
+    let arrow = "Convert to arrow function";
+    let named = "Convert to function declaration";
+    ok("export async function «»f<T>(a: T): Promise<T> { return a; }\nf(1);\n", arrow, "export const f = async <T,>(a: T): Promise<T> => { return a; };\nf(1);\n");
+    ok("export const a = [1].map(«»function (x) { return x; });\n", arrow, "export const a = [1].map((x) => { return x; });\n");
+    ok("export const a = «»function () { return 1; } as () => unknown;\n", arrow, "export const a = (() => { return 1; }) as () => unknown;\n");
+    ok("export const «»f = async (a = 1) => ({ a }); // x\n", named, "export async function f(a = 1) {\n    return { a };\n} // x\n");
+    ok("const «»f = function* (a: number) { yield a; };\n", named, "function* f(a: number) { yield a; }\n");
+    ok("export const f = <T,>(a: T): T[] «»=> {\n  return [a];\n};\n", named, "export function f<T,>(a: T): T[] {\n  return [a];\n}\n");
+    let refused = |code: &str, title: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("f();\nfunction «»f() {}\n", arrow).contains("line 1 uses it before"));
+    assert!(refused("function «»f(this: Date) { return this; }\n", arrow).contains("its own `this`"));
+    assert!(refused("function «»f(n: number) { if (n) f(n - 1); return 0; }\n", arrow).contains("return type"));
+    assert!(refused("function «»f() {}\nnew (f as any)();\nf.prototype;\n", arrow).contains("prototype"));
+    assert!(refused("export class A { m() { const «»f = () => this; return f; } }\n", named).contains("code around it"));
+    assert!(refused("const «»f: () => void = () => {};\n", named).contains("type of its own"));
+    assert!(refused("export function g(a?: { b: number }) {\n  if (!a) return;\n  const «»f = () => a.b;\n  return f;\n}\n", named).contains("known about `a`"));
+    assert_eq!(refactor("a.ts", "export const «»f = (n: number) => { throw new Promise(() => n); };\n", named).unwrap(), "export function f(n: number): never { throw new Promise(() => n); }\n");
+}
+
+#[test]
+fn conditions_become_optional_chains() {
+    let title = "Convert to optional chain";
+    let ok = |code: &str, expected: &str| {
+        let head = "declare const a: { b?: { c(): number; d: string[]; e?: () => void }; n: number | null } | undefined;\n";
+        assert_eq!(refactor("a.ts", &format!("{head}{code}"), title).unwrap(), format!("{head}{expected}"), "{code}");
+    };
+    ok("export const x = a «»&& a.b && a.b.c();\n", "export const x = a?.b?.c();\n");
+    ok("export const x = a && a.b && a.b.«»d[0].length;\n", "export const x = a?.b?.d[0].length;\n");
+    ok("if (1 && a?.b «»&& a.b.e && a.b.e()) {}\n", "if (1 && a?.b?.e?.()) {}\n");
+    ok("export const x = a «»? a.b : undefined;\n", "export const x = a?.b;\n");
+    ok("export const x = a?.b «»&& a.b[\"d\"];\n", "export const x = a?.b?.[\"d\"];\n");
+    let refused = |code: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("declare const s: string | undefined;\nexport const n = s «»&& s.length;\n").contains("empty"));
+    assert!(refused("declare const s: { a: 1 } | null;\nexport const n = s «»&& s.a;\n").contains("null"));
+}
+
+#[test]
+fn a_property_gets_accessors() {
+    let title = "Convert to getter and setter";
+    let ok = |code: &str, expected: &str| assert_eq!(refactor("a.ts", code, title).unwrap(), expected, "{code}");
+    ok(
+        "export class A {\n  protected «»x?: number = 1; // one\n  constructor() {\n    this.x = 2;\n  }\n}\n",
+        "export class A {\n  private _x?: number = 1; // one\n  protected get x(): number | undefined {\n    return this._x;\n  }\n  protected set x(value: number | undefined) {\n    this._x = value;\n  }\n  constructor() {\n    this._x = 2;\n  }\n}\n",
+    );
+    ok("export class A {\n  static readonly «»x = 1;\n}\n", "export class A {\n  private static readonly _x = 1;\n  static get x() {\n    return A._x;\n  }\n}\n");
+    assert!(refactor("a.ts", "class A { x = 1; }\nexport class B extends A {\n  «»x = 2;\n}\n", title).unwrap_err().contains("parent"));
 }
 
 #[test]
@@ -625,6 +720,27 @@ fn a_changed_signature_reaches_callers() {
     let apart = [("a.ts", "type F = (a: number) => number;\nexport const twice: F = (a) => a * 2;\n")];
     assert!(across(&apart, "a.ts", "twice", "Change signature", "a, b: number = 1").unwrap_err().contains("`F`"));
     assert!(change("write", "text, level, x: string").unwrap_err().contains("what callers pass"));
+}
+
+#[test]
+fn parameters_become_one_object_everywhere() {
+    let files = [
+        ("a.ts", "export interface Log { write(text: string, level?: number): void }\nexport class A implements Log {\n  write(line: string, level = 1) {\n    console.log(line, level);\n  }\n}\nexport function all(a = 1, ...more: string[]) { return [a, ...more]; }\nexport function is(a: unknown, b: number): a is number { return a === b; }\n"),
+        ("b.ts", "import { type Log, all } from \"./a\";\nconst level = 2;\nconst l = [\"x\"];\nexport const go = (g: Log) => { g.write(\"x\", level); g.write(\"y\"); };\nall();\nall(2, ...l);\nall(\n  undefined,\n  \"b\",\n  \"c\",\n);\n"),
+        ("c.ts", "import { all } from \"./a\";\nexport const x = [1].map(n => all(n));\n"),
+    ];
+    let change = |name: &str| across(&files, "a.ts", name, "Convert parameters", "");
+    let out = change("write").unwrap();
+    assert!(out["a.ts"].starts_with("export interface Log { write(options: { text: string; level?: number }): void }"), "{out:#?}");
+    assert!(out["a.ts"].contains("  write({ text: line, level = 1 }: { text: string; level?: number }) {"), "{out:#?}");
+    assert!(out["b.ts"].contains("g.write({ text: \"x\", level }); g.write({ text: \"y\" });"), "{out:#?}");
+    let out = change("all").unwrap();
+    assert!(out["a.ts"].contains("function all({ a = 1, more = [] }: { a?: number; more?: string[] } = {})"), "{out:#?}");
+    assert!(out["b.ts"].ends_with("all();\nall({ a: 2, more: l });\nall(\n  {\n    more: [\"b\", \"c\"],\n  },\n);\n"), "{out:#?}");
+    assert!(out["c.ts"].contains("all({ a: n })"), "{out:#?}");
+    assert!(change("is").unwrap_err().contains("return type"));
+    let apart = [("a.ts", "interface C { close(code?: number, why?: string): void }\nexport const c: C = { close(code = 1, why) { console.log(code, why); } };\nexport const d = { close(code: number, why: string) { console.log(code, why); } };\nexport const e: C = d as C;\n")];
+    assert!(across(&apart, "a.ts", "close(code = 1", "Convert parameters", "").unwrap_err().contains("left out"));
 }
 
 #[test]

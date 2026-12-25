@@ -1,11 +1,13 @@
 //! A project folder: which engines apply to it, and how names and positions are resolved.
 
 use crate::error::{Error, Kind, Result};
+use crate::memory::Use;
 use crate::plugin::{EngineSpec, Plugin, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -70,6 +72,28 @@ impl Workspace {
         drop(stop);
     }
 
+    /// Stops engines while all of them together use more than `limit` MB.
+    pub fn save_memory(&self, limit: u64) {
+        let mut all = self.sessions.lock().unwrap();
+        loop {
+            let used: Vec<Use> = all
+                .iter()
+                .map(|s| {
+                    // More than one owner means a query is running on it.
+                    let busy = Arc::strong_count(s) > 1;
+                    let mb = crate::memory::of_tree(s.client.pid());
+                    if !busy {
+                        let _ = s.loaded_mb.compare_exchange(0, mb, Relaxed, Relaxed);
+                    }
+                    Use { mb, loaded_mb: s.loaded_mb.load(Relaxed), idle_secs: s.used.lock().unwrap().elapsed().as_secs(), busy }
+                })
+                .collect();
+            let Some(i) = crate::memory::to_stop(&used, limit) else { return };
+            let s = all.remove(i);
+            eprintln!("stopped the engine `{}`, which used {} MB: the limit for all is {limit} MB", s.spec.id, used[i].mb);
+        }
+    }
+
     pub fn shown(&self, p: &Path) -> String {
         p.strip_prefix(&self.root).unwrap_or(p).display().to_string()
     }
@@ -102,7 +126,10 @@ impl Workspace {
         let spec = self.specs().find(|e| e.language_of(file).is_some()).ok_or_else(|| {
             Error::new(
                 Kind::NoEngine,
-                format!("no installed plugin handles {}; `semadex status` lists what is installed", self.shown(file)),
+                match crate::install::plugin_for(file) {
+                    Some(id) => format!("no installed plugin handles {}; `semadex plugin install {id}` gets one", self.shown(file)),
+                    None => format!("no installed plugin handles {}; `semadex plugin list` lists them", self.shown(file)),
+                },
             )
         })?;
         self.session(spec, &self.engine_root(spec, file))
@@ -201,16 +228,59 @@ impl Workspace {
 
     /// The tasks of this project. The first of a plugin's tasks with one name wins.
     pub fn tasks(&self) -> Vec<TaskSpec> {
+        self.tasks_in(&self.root)
+    }
+
+    fn tasks_in(&self, dir: &Path) -> Vec<TaskSpec> {
         let mut out: Vec<TaskSpec> = Vec::new();
         for p in &self.plugins {
             let from = out.len();
-            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root)) {
+            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root, dir)) {
                 if !out[from..].iter().any(|o| o.name == t.name) {
                     out.push(t);
                 }
             }
         }
         out
+    }
+
+    /// Folders below the root with scripts of their own, such as the packages of a monorepo, and
+    /// the names of those scripts.
+    pub fn folders_with_scripts(&self) -> Vec<(String, Vec<String>)> {
+        let scripts: Vec<&TaskSpec> = self.plugins.iter().flat_map(|p| &p.tasks).filter(|t| t.scripts.is_some()).collect();
+        if scripts.is_empty() {
+            return Vec::new();
+        }
+        let mut found = session::walk(&self.root, |f| scripts.iter().any(|t| t.scripts.as_deref() == f.file_name().and_then(|n| n.to_str())));
+        found.sort();
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for dir in found.iter().filter_map(|f| f.parent()).filter(|d| *d != self.root) {
+            let mut names: Vec<String> = scripts.iter().flat_map(|t| t.in_project(&self.root, dir)).map(|t| t.name).collect();
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|n| seen.insert(n.clone()));
+            if !names.is_empty() {
+                out.push((self.shown(dir), names));
+            }
+        }
+        out
+    }
+
+    /// `test`, or `packages/a:test` for the one of a folder.
+    pub fn task(&self, name: &str) -> Result<TaskSpec> {
+        let mut all = self.tasks();
+        if let Some(i) = all.iter().position(|t| t.name == name) {
+            return Ok(all.swap_remove(i));
+        }
+        let inside = name.split_once(':').map(|(d, n)| (self.root.join(d), n)).filter(|(d, _)| d.is_dir());
+        if let Some((dir, own)) = inside {
+            all = self.tasks_in(&dir).into_iter().filter(|t| t.engine.is_none()).collect();
+            if let Some(t) = all.iter().find(|t| t.name == own) {
+                return Ok(TaskSpec { name: name.to_owned(), dir: Some(dir), ..t.clone() });
+            }
+        }
+        let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+        let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
+        Err(Error::not_found(format!("no task `{name}`; tasks here: {have}")))
     }
 
     /// Reads `file:line:column`, `file:line:name`, or a symbol such as `Type`, `Type#member` or `pkg.Type`.

@@ -3,7 +3,8 @@
 
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
-use crate::plugin::{Coverage, TaskSpec};
+use crate::memory;
+use crate::plugin::Coverage;
 use crate::session::{self, Session};
 use crate::stubs;
 use crate::text;
@@ -956,24 +957,35 @@ impl Call<'_> {
     }
 
     fn tasks(&self) -> Value {
-        let items: Vec<Value> = self.ws.tasks().iter().map(|t| json!({"name": t.name, "command": t.command.join(" ")})).collect();
-        json!({"total": items.len(), "items": items})
+        // An engine's own tasks run anywhere, but are only listed where the engine has a project.
+        let here = |engine: &str| self.ws.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.ws.root.join(r).exists()));
+        let all = self.ws.tasks();
+        let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
+        let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
+        let mut v = json!({"total": items.len(), "items": items});
+        let folders = self.ws.folders_with_scripts();
+        if !folders.is_empty() {
+            v["more_folders"] = json!(folders.len().saturating_sub(self.limit()));
+            v["folders"] = folders.into_iter().take(self.limit()).map(|(dir, tasks)| json!({"dir": dir, "tasks": tasks})).collect();
+        }
+        v
     }
 
     fn run_task(&self) -> Result<Value> {
-        let name = self.need("task")?;
-        let all = self.ws.tasks();
-        let found: Vec<&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
-        let t = match found.as_slice() {
-            [] => {
-                let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
-                let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
-                return Err(Error::not_found(format!("no task `{name}`; tasks here: {have}")));
-            }
-            [t, ..] => t,
-        };
-        let extra = self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
-        crate::tasks::run(self.ws, t, extra.collect())
+        let t = self.ws.task(self.need("task")?)?;
+        let args: Vec<String> =
+            self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
+        let begin = std::time::Instant::now();
+        let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
+        // Works in a folder without a project as well.
+        let s = self.ws.session(spec, &self.ws.root)?;
+        let params = json!({"task": t.name, "args": args, "cwd": self.cwd()});
+        let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
+        Ok(json!({
+            "task": t.name, "ok": v["ok"], "text": v["text"].take(), "data": v["data"].take(),
+            "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        }))
     }
 
     fn status(&self) -> Value {
@@ -982,7 +994,7 @@ impl Call<'_> {
             .sessions()
             .iter()
             .map(|s| {
-                let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory_mb(s.client.pid()),
+                let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory::of_tree(s.client.pid()),
                     "check": if s.spec.check == Coverage::Complete { "complete" } else { "certain" }});
                 let notices = s.notices();
                 if !notices.is_empty() {
@@ -1006,7 +1018,7 @@ impl Call<'_> {
             })
             .collect();
         json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
-            "memory_mb": memory_mb(std::process::id()), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
+            "memory_mb": memory::of(std::process::id()), "memory_limit_mb": memory::limit(), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
     }
 }
 
@@ -1017,14 +1029,6 @@ fn step_name(step: &str) -> &'static str {
         "supertypes" => "supertypes",
         _ => "subtypes",
     }
-}
-
-fn memory_mb(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok()))
-        .unwrap_or(0)
-        / 1024
 }
 
 fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {

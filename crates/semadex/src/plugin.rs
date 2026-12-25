@@ -93,7 +93,14 @@ pub struct TaskSpec {
     /// The task applies when this file exists in the project root. The first match wins.
     #[serde(default)]
     pub when: Option<String>,
+    #[serde(default)]
     pub command: Vec<String>,
+    /// Instead of a command: the engine that does it, asked with `semadex/task`.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// What it does and takes, for the list of tasks.
+    #[serde(default)]
+    pub about: Option<String>,
     /// Regular expressions with the groups `file`, `line`, `col`, `severity` and `message`.
     #[serde(default)]
     pub problems: Vec<String>,
@@ -104,6 +111,9 @@ pub struct TaskSpec {
     /// The output is what the task is for, so it is shown when nothing failed, too.
     #[serde(default)]
     pub show: bool,
+    /// The folder it runs in, when that is not the project root.
+    #[serde(skip)]
+    pub dir: Option<PathBuf>,
 }
 
 /// A debug adapter.
@@ -148,13 +158,14 @@ impl DebuggerSpec {
 }
 
 impl TaskSpec {
-    /// The tasks this one stands for in a project.
-    pub fn in_project(&self, root: &Path) -> Vec<TaskSpec> {
-        if self.when.as_ref().is_some_and(|w| !root.join(w).exists()) {
+    /// The tasks this one stands for in a folder of a project. What says which build tool the
+    /// project has, such as a lock file, can also be in the root.
+    pub fn in_project(&self, root: &Path, dir: &Path) -> Vec<TaskSpec> {
+        if self.when.as_ref().is_some_and(|w| !dir.join(w).exists() && !root.join(w).exists()) {
             return Vec::new();
         }
         let Some(file) = &self.scripts else { return vec![self.clone()] };
-        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
         let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
         let names = json["scripts"].as_object().into_iter().flatten().map(|(name, _)| name);
         let fill = |s: &String, name: &str| s.replace("{script}", name);
@@ -212,8 +223,13 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
         }
     }
     for t in &p.tasks {
-        if t.command.is_empty() {
-            return Err(bad(format!("task `{}` has no command", t.name)));
+        match &t.engine {
+            None if t.command.is_empty() => return Err(bad(format!("task `{}` has no command", t.name))),
+            Some(_) if !t.command.is_empty() => return Err(bad(format!("task `{}` has a command and an engine", t.name))),
+            Some(e) if !p.engines.iter().any(|x| x.id == *e) => {
+                return Err(bad(format!("task `{}`: there is no engine `{e}`", t.name)));
+            }
+            _ => {}
         }
         for r in &t.problems {
             regex_lite::Regex::new(r).map_err(|e| bad(format!("task `{}`: {e}", t.name)))?;
@@ -231,15 +247,19 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
     Ok(p)
 }
 
+/// Where plugins are installed for this user.
+pub fn user_dir() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let data = set("XDG_DATA_HOME").or_else(|| Some(set("HOME")?.join(".local/share")));
+    data.map(|d| d.join("semadex/plugins"))
+}
+
 /// Folders searched for plugins, first match for an id wins.
 pub fn search_path() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("SEMADEX_PLUGIN_PATH")
         .map(|v| std::env::split_paths(&v).collect())
         .unwrap_or_default();
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
-    });
-    dirs.extend(data.map(|d| d.join("semadex/plugins")));
+    dirs.extend(user_dir());
     // Next to the program: `<prefix>/bin/semadex` with `<prefix>/plugins`, or a source checkout.
     if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) {
         dirs.extend(exe.ancestors().skip(1).take(4).map(|a| a.join("plugins")));

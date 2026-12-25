@@ -139,8 +139,23 @@ pub fn text(op: &str, v: &Value) -> String {
         }
         "tasks" => {
             for i in items(v) {
-                let _ = writeln!(o, "{}  {}", s(i, "name"), s(i, "command"));
+                let what = if s(i, "about").is_empty() { s(i, "command") } else { s(i, "about") };
+                let _ = writeln!(o, "{}  {what}", s(i, "name"));
             }
+            let folders: Vec<&Value> = v["folders"].as_array().into_iter().flatten().collect();
+            if let Some(first) = folders.first() {
+                let _ = writeln!(o, "\nIn folders, run as `{}:{}`:", s(first, "dir"), first["tasks"][0].as_str().unwrap_or(""));
+                for f in &folders {
+                    let names: Vec<&str> = f["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let _ = writeln!(o, "{}  {}", s(f, "dir"), names.join(", "));
+                }
+                if let Some(more) = v["more_folders"].as_u64().filter(|n| *n > 0) {
+                    let _ = writeln!(o, "({more} more folders; --limit 0 shows all)");
+                }
+            }
+        }
+        "run" if v.get("text").is_some() => {
+            let _ = writeln!(o, "{}", s(v, "text"));
         }
         "run" => {
             v["problems"].as_array().into_iter().flatten().for_each(|p| problem(p, &mut o));
@@ -153,6 +168,29 @@ pub fn text(op: &str, v: &Value) -> String {
                 _ => "was killed".to_owned(),
             };
             let _ = writeln!(o, "{} {end} in {}s", s(v, "task"), v["seconds"]);
+        }
+        "plugins" => {
+            for i in items(v) {
+                let files: Vec<&str> = i["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let _ = writeln!(o, "{} {}  {}: {}  {}", s(i, "id"), s(i, "version"), s(i, "name"), files.join(" "), s(i, "dir"));
+            }
+            let more: Vec<&str> = v["available"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !more.is_empty() {
+                let _ = writeln!(o, "to install: {}", more.join(", "));
+            }
+            for p in v["problems"].as_array().into_iter().flatten() {
+                let _ = writeln!(o, "note: {}", p.as_str().unwrap_or(""));
+            }
+        }
+        "installed" => {
+            let old = if s(v, "replaced").is_empty() { String::new() } else { format!(", was {}", s(v, "replaced")) };
+            let _ = writeln!(o, "installed {} {}{old} in {}", s(v, "id"), s(v, "version"), s(v, "dir"));
+            if !s(v, "hidden_by").is_empty() {
+                let _ = writeln!(o, "note: the one in {} is found first and stays in use", s(v, "hidden_by"));
+            }
+        }
+        "removed" => {
+            let _ = writeln!(o, "removed {}", s(v, "removed"));
         }
         "debug" => debug(v, &mut o),
         "stop" => o.push_str(if v["stopped"] == Value::Bool(true) { "stopped\n" } else { "nothing was running\n" }),

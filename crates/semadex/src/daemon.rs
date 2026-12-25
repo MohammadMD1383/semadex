@@ -72,8 +72,12 @@ pub fn root_for(cwd: &Path) -> Result<PathBuf> {
 /// Runs an operation on a project.
 pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     // Tasks run here and not in the daemon, so they see the caller's environment.
+    // What an engine does itself needs the engine.
     if matches!(op, "run" | "tasks") {
-        return ops::run(&Workspace::new(root.to_owned(), None), op, params);
+        let ws = Workspace::new(root.to_owned(), None);
+        if op == "tasks" || ws.task(params["task"].as_str().unwrap_or(""))?.engine.is_none() {
+            return ops::run(&ws, op, params);
+        }
     }
     let mut params = params.clone();
     // The program to debug sees the caller's environment too.
@@ -157,9 +161,11 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
         let (ws, busy, last, sock) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned());
         std::thread::spawn(move || {
             let (engine, daemon) = (idle_secs(ENGINE_IDLE), idle_secs(DAEMON_IDLE));
+            let limit = crate::memory::limit();
             loop {
                 std::thread::sleep((engine / 4).clamp(Duration::from_millis(200), Duration::from_secs(15)));
                 ws.stop_idle(engine);
+                ws.save_memory(limit);
                 if busy.load(Ordering::SeqCst) == 0 && last.lock().unwrap().elapsed() > daemon {
                     leave(&ws, &sock);
                 }

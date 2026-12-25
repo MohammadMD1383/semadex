@@ -37,6 +37,8 @@ pub struct Session {
     pub client: Client,
     files: Mutex<Files>,
     pub used: Mutex<Instant>,
+    /// Memory it took to load the project, in MB; 0 until that is known.
+    pub loaded_mb: std::sync::atomic::AtomicU64,
     /// Where the stubs this engine reads are, if it reads any.
     pub stubs_dir: Option<PathBuf>,
     pub stubs: Mutex<crate::stubs::State>,
@@ -92,6 +94,7 @@ impl Session {
             client,
             files: Mutex::new(Files { seen, open: HashMap::new() }),
             used: Mutex::new(Instant::now()),
+            loaded_mb: Default::default(),
             stubs_dir,
             stubs: Default::default(),
         })

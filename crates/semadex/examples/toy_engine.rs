@@ -201,6 +201,10 @@ fn main() {
                 let listed = |uri: &&String| !uri.ends_with("/unlisted.toy");
                 json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>()})
             }
+            "semadex/task" => {
+                let words: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}})
+            }
             "exit" => return,
             _ => Value::Null,
         };

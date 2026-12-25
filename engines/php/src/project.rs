@@ -14,7 +14,7 @@ pub async fn diagnostic(b: &Backend, _: WorkspaceDiagnosticParams) -> Result<Wor
         return Err(tower_lsp_server::jsonrpc::Error::request_cancelled());
     }
     tokio::task::block_in_place(|| {
-        b.check_whole_project(&|file| {
+        b.check_whole_project(&|d| crate::certainty::may_be_certain(b, d), &|file| {
             let mut found = file.found;
             crate::finish(b, file.text, &mut found, &file.native);
             let Ok(uri) = file.uri.parse() else { return };
