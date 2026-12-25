@@ -1017,3 +1017,97 @@ fn a_function_is_inlined_where_that_changes_nothing() {
     assert!(one("const zed = (a: number) => a;\nexport const n = [1].map(zed);\n").unwrap_err().contains("without calling"));
     assert!(one("const k = 1;\nconst zed = () => k;\nexport const n = (k: string) => k + zed();\n").unwrap_err().contains("`k` means something else"));
 }
+
+const SHOP: &[(&str, &str)] = &[
+    ("package.json", r#"{"name": "shop", "main": "dist/index.js", "scripts": {"seed": "node scripts/seed.js"}}"#),
+    ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "outDir": "dist"}, "include": ["src"]}"#),
+    ("src/index.ts", "export * from './cart'\nimport './setup'\n"),
+    ("src/setup.ts", "import { tax, type Rate } from './money/index'\nlet r: Rate = tax(1)\nconsole.log(r, new URL('./worker.ts', import.meta.url))\n"),
+    ("src/worker.ts", "postMessage(1)\n"),
+    ("src/cart.ts", "import type { Rate } from './money/index'\nexport function total(r: Rate) { return r }\n"),
+    ("src/money/index.ts", "export * from './rates'\nexport { round } from './round'\n"),
+    (
+        "src/money/rates.ts",
+        "export type Rate = number\nexport const tax = (n: number): Rate => half(n)\nexport const half = (n: number) => n / 2\nexport function gone() {}\nexport const forTests = 1\n/** @public */\nexport const kept = 1\n",
+    ),
+    ("src/money/round.ts", "export const round = (n: number) => Math.round(n)\n"),
+    ("src/money/rates.test.ts", "import { forTests } from './rates'\ntest('it', () => { forTests })\n"),
+    ("src/setup.test.ts", "test('it', async () => { await import('./setup') })\n"),
+    ("src/cart.test.ts", "import { total } from './cart'\ntest('it', () => { total(1) })\n"),
+    ("src/old.ts", "import { older } from './older'\nolder()\n"),
+    ("src/older.ts", "import './old'\nexport function older() {}\n"),
+    ("scripts/seed.js", "console.log(1)\n"),
+];
+
+fn task(e: &mut Engine, name: &str, args: &[&str]) -> Value {
+    let cwd = e.root.display().to_string();
+    let mut v = e.ask("semadex/task", json!({"task": name, "args": args, "cwd": cwd}));
+    assert_eq!(v["ok"], true, "{v}");
+    v["data"].take()
+}
+
+fn names(v: &Value, key: &str) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn unused_exports_and_files_are_told_from_what_tests_and_tools_use() {
+    let mut e = Engine::on(SHOP);
+    let v = task(&mut e, "unused", &[]);
+    assert_eq!(names(&v["unused"], "name"), ["gone", "round"]);
+    assert_eq!(v["unused"][1]["passed_on_by"], json!(["src/money/index.ts"]));
+    assert_eq!(names(&v["used_by_tests"], "name"), ["forTests"]);
+    assert_eq!(names(&v["used_in_own_file"], "name"), ["half"]);
+    assert_eq!(v["files"], json!(["src/old.ts", "src/older.ts"]));
+    let v = task(&mut e, "unused", &["src/money", "--entry", "src/old.ts"]);
+    assert_eq!((names(&v["unused"], "name").len(), v["files"].clone()), (2, json!([])));
+}
+
+#[test]
+fn tests_are_affected_by_what_they_run_and_not_by_types() {
+    let mut e = Engine::on(SHOP);
+    let v = task(&mut e, "affected-tests", &["src/money/rates.ts"]);
+    assert_eq!(names(&v["tests"], "file"), ["src/money/rates.test.ts", "src/setup.test.ts"], "the nearest first");
+    assert_eq!(v["tests"][1]["through"], json!(["src/setup.ts", "src/money/rates.ts"]));
+    assert_eq!((v["by_types"].clone(), v["of"].clone()), (json!(["src/cart.test.ts"]), json!(3)));
+    // Nobody takes `round` from the file between them.
+    assert_eq!(task(&mut e, "affected-tests", &["src/money/round.ts"])["tests"], json!([]));
+    assert_eq!(names(&task(&mut e, "affected-tests", &["src/money/index.ts"])["tests"], "file"), ["src/setup.test.ts"]);
+}
+
+#[test]
+fn files_that_need_each_other_are_a_cycle_unless_only_for_types() {
+    let mut e = Engine::on(SHOP);
+    let v = task(&mut e, "import-cycles", &[]);
+    assert_eq!(v["cycles"], json!([{"group": 2, "files": ["src/older.ts", "src/old.ts"]}]));
+}
+
+#[test]
+fn a_package_is_known_by_its_declarations() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"types": []}}"#),
+        ("a.ts", "export {}\n"),
+        ("node_modules/lib/package.json", r#"{"name": "lib", "version": "1.2.3", "types": "index.d.ts", "exports": {".": {"types": "./index.d.ts"}, "./more": {"types": "./more.d.ts"}}}"#),
+        ("node_modules/lib/index.d.ts", "import { Base } from './inner'\nexport * from './inner'\nexport declare const it: Base\n"),
+        (
+            "node_modules/lib/inner.d.ts",
+            "/**\n * Adds up. Slowly.\n */\nexport declare function add(a: number): number\nexport declare function add(\n  a: string,\n): string\nexport interface Base { /** Ends it. */ end(): void }\nexport declare class Big<T> implements Base { of: T; end(): void }\nexport declare class Bigger extends Big<string> {}\n",
+        ),
+        ("node_modules/lib/more.d.ts", "declare function more(): void\ndeclare namespace more { const x: 1 }\nexport = more\n"),
+        ("node_modules/plain/package.json", r#"{"name": "plain", "main": "main.js"}"#),
+        ("node_modules/plain/main.js", "/** Doubles. */\nmodule.exports = function twice(n) { return n * 2 }\n"),
+    ]);
+    let v = task(&mut e, "package-api", &["lib"]);
+    assert_eq!(names(&v["exports"], "name"), ["add", "Big", "Bigger", "it", "Base"]);
+    assert_eq!(names(&v["exports"], "signature")[..3], ["function add(a: number): number  (+1 overloads)", "class Big<T> implements Base", "class Bigger extends Big<string>"]);
+    assert_eq!((v["exports"][0]["about"].clone(), v["entries"].clone(), v["version"].clone()), (json!("Adds up."), json!(["lib/more"]), json!("1.2.3")));
+    // An inherited member, and a value with its type.
+    let v = task(&mut e, "package-api", &["lib", "Bigger.end", "it"]);
+    assert_eq!(names(&v["found"], "name"), ["Bigger.end", "it"]);
+    assert_eq!((names(&v["found"][1]["declarations"], "kind"), &v["found"][1]["type"]), (vec!["constant".to_owned(), "interface".to_owned()], &json!("Base")));
+    assert_eq!(names(&task(&mut e, "package-api", &["lib/more"])["exports"], "signature"), ["export = function more(): void", "const x: 1"]);
+    let v = task(&mut e, "package-api", &["plain"]);
+    assert_eq!((v["exports"][0]["signature"].clone(), v["exports"][0]["about"].clone()), (json!("module.exports = function twice(n)"), json!("Doubles.")), "{v}");
+    let r = e.answer("semadex/task", json!({"task": "package-api", "args": ["nothing"], "cwd": "/"}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("not installed"), "{r}");
+}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,7 +48,34 @@ func TestTotal(t *testing.T) {
 func TestCrash(t *testing.T) { Crash(nil) }
 `,
 	"other/other_test.go": "package other\n\nimport \"testing\"\n\nfunc TestOther(t *testing.T) {}\n",
-	"broken/main.go":      "package main\n\nfunc main() { missing() }\n",
+	"server/main.go": `package main
+
+import (
+	"fmt"
+	_ "net" // uses libc, where there is a C compiler
+	"time"
+
+	"example.com/m/shop"
+)
+
+func main() {
+	for {
+		time.Sleep(100 * time.Millisecond)
+		fmt.Println((&shop.Cart{Items: []*shop.Item{{Name: "tea", Price: 3}}}).Total())
+	}
+}
+`,
+	// Linux may let a process debug only those that it started, or that allow it.
+	"server/allow_linux.go": `package main
+
+import "syscall"
+
+func init() {
+	const setPtracer, any = 0x59616d61, ^uintptr(0)
+	syscall.RawSyscall(syscall.SYS_PRCTL, setPtracer, any, 0)
+}
+`,
+	"broken/main.go": "package main\n\nfunc main() { missing() }\n",
 }
 
 func project(t *testing.T) string {
@@ -121,6 +149,9 @@ func (c *client) until(name string) map[string]any {
 		}
 		var v map[string]any
 		json.Unmarshal(m, &v)
+		if name == "initialized" && v["success"] == false {
+			c.t.Fatalf("%v: %v", v["command"], v["message"])
+		}
 		if v["event"] == name || v["command"] == name {
 			body, _ := v["body"].(map[string]any)
 			if body == nil {
@@ -147,6 +178,11 @@ func (c *client) top(stop map[string]any) (id any, name string, line float64) {
 
 func start(t *testing.T, program, dir, command string, breakpoints ...any) *client {
 	t.Helper()
+	return begin(t, program, dir, "launch", map[string]any{"command": strings.Fields(command), "cwd": dir}, breakpoints...)
+}
+
+func begin(t *testing.T, program, dir, how string, arguments map[string]any, breakpoints ...any) *client {
+	t.Helper()
 	cmd := exec.Command(program)
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
@@ -160,7 +196,7 @@ func start(t *testing.T, program, dir, command string, breakpoints ...any) *clie
 	})
 	c := &client{t: t, in: in, out: bufio.NewReader(out)}
 	c.ask("initialize", map[string]any{"adapterID": "go", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path"})
-	c.send("launch", map[string]any{"command": strings.Fields(command), "cwd": dir})
+	c.send(how, arguments)
 	c.until("initialized")
 	c.ask("setBreakpoints", map[string]any{"source": map[string]any{"path": filepath.Join(dir, "shop/shop.go")}, "breakpoints": breakpoints})
 	c.ask("setExceptionBreakpoints", map[string]any{"filters": []string{"unrecovered-panic", "runtime-fatal-throw"}})
@@ -211,6 +247,49 @@ func TestSession(t *testing.T) {
 		}
 		if r := c.until("exited"); r["exitCode"] != 0.0 {
 			t.Error(r)
+		}
+	})
+	t.Run("attach", func(t *testing.T) {
+		server := filepath.Join(t.TempDir(), "server")
+		build := exec.Command("go", "build", "-trimpath", "-gcflags=all=-N -l", "-o", server, "./server")
+		build.Dir = dir
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("%s", out)
+		}
+		running := exec.Command(server)
+		said, _ := running.StdoutPipe()
+		if err := running.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer running.Process.Kill()
+		c := begin(t, program, dir, "attach", map[string]any{"pid": running.Process.Pid, "cwd": dir}, map[string]any{"line": 12})
+		stop := c.until("stopped")
+		id, name, line := c.top(stop)
+		if name != "shop.(*Cart).Total" || line != 12 {
+			t.Errorf("stopped in %s, line %v", name, line)
+		}
+		if r := c.ask("evaluate", map[string]any{"expression": "item.Name", "frameId": id}); r["result"] != `"tea"` {
+			t.Error(r)
+		}
+		c.ask("setBreakpoints", map[string]any{"source": map[string]any{"path": filepath.Join(dir, "shop/shop.go")}, "breakpoints": []any{}})
+		c.ask("disconnect", map[string]any{"terminateDebuggee": false})
+		c = begin(t, program, dir, "attach", map[string]any{"pid": running.Process.Pid, "cwd": dir})
+		c.send("pause", map[string]any{"threadId": 1})
+		if stop := c.until("stopped"); stop["reason"] != "pause" {
+			t.Error(stop)
+		}
+		// It goes on after we leave.
+		c.ask("disconnect", map[string]any{"terminateDebuggee": false})
+		if line, err := bufio.NewReader(said).ReadString('\n'); err != nil || line != "3\n" {
+			t.Errorf("%q, %v", line, err)
+		}
+		for _, bad := range []struct {
+			pid int
+			why string
+		}{{os.Getpid() + 1<<22, "is running"}, {1, ""}} {
+			if _, err := attach(t.Context(), fmt.Appendf(nil, `{"pid": %d, "cwd": %q}`, bad.pid, dir)); err == nil || !strings.Contains(err.Error(), bad.why) {
+				t.Errorf("%d: %v", bad.pid, err)
+			}
 		}
 	})
 	t.Run("panic", func(t *testing.T) {

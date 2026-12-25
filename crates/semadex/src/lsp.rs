@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::plugin::EngineSpec;
+use crate::text;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -137,7 +138,7 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
                 }
             }
             "textDocument/publishDiagnostics" => {
-                let e = inc.pushed.entry(token(&p["uri"])).or_default();
+                let e = inc.pushed.entry(text::own_uri(p["uri"].as_str().unwrap_or(""))).or_default();
                 *e = (e.0 + 1, p["diagnostics"].clone());
             }
             _ => continue,

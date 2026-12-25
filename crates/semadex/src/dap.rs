@@ -21,6 +21,8 @@ struct Shared {
 pub struct Client {
     child: Mutex<Child>,
     shared: Arc<Shared>,
+    /// The program ran before us, and goes on after us.
+    attached: bool,
 }
 
 fn write(w: &mut impl Write, m: &Value) -> std::io::Result<()> {
@@ -44,7 +46,7 @@ impl Shared {
 
 impl Client {
     /// Starts an adapter. `event` gets every event, with its name, and `terminated` at the end.
-    pub fn start(command: &[String], cwd: &std::path::Path, log: Stdio, event: impl Fn(&str, &Value) + Send + 'static) -> Result<Client> {
+    pub fn start(command: &[String], cwd: &std::path::Path, attached: bool, log: Stdio, event: impl Fn(&str, &Value) + Send + 'static) -> Result<Client> {
         let mut child = Command::new(&command[0])
             .args(&command[1..])
             .current_dir(cwd)
@@ -78,7 +80,7 @@ impl Client {
             s.pending.lock().unwrap().take();
             event("terminated", &Value::Null);
         });
-        Ok(Client { child: Mutex::new(child), shared })
+        Ok(Client { child: Mutex::new(child), shared, attached })
     }
 
     /// Sends a request whose answer is fetched later with [`Client::finish`].
@@ -112,11 +114,13 @@ impl Drop for Client {
 }
 
 impl Client {
-    /// Has the adapter end the program and then itself. Requests still waiting fail.
+    /// Has the adapter end the program, or leave it if it was attached to, and then itself.
+    /// Requests still waiting fail.
     pub fn close(&self) {
-        self.shared.send(json!({"type": "request", "command": "disconnect", "arguments": {"terminateDebuggee": true}}), None);
+        self.shared.send(json!({"type": "request", "command": "disconnect", "arguments": {"terminateDebuggee": !self.attached}}), None);
         let mut child = self.child.lock().unwrap();
-        for _ in 0..100 {
+        // An adapter killed too early leaves its breakpoints in the program, which dies of them.
+        for _ in 0..if self.attached { 1500 } else { 100 } {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
             }

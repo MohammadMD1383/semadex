@@ -1,3 +1,16 @@
+diff --git a/internal/cache/analysis.go b/internal/cache/analysis.go
+index fa4820d..7ebec18 100644
+--- a/internal/cache/analysis.go
++++ b/internal/cache/analysis.go
+@@ -1221,7 +1221,7 @@ func toGobDiagnostic(pkg *Package, a *analysis.Analyzer, diag analysis.Diagnosti
+ 	// information as "Source(Code)" where code is a link to CodeHref.
+ 	// (The code field must be nonempty for anything to appear.)
+ 	diagURL := effectiveURL(a, diag)
+-	code := "default"
++	code := a.Name
+ 	if diag.Category != "" {
+ 		code = diag.Category
+ 	}
 diff --git a/internal/cache/cache.go b/internal/cache/cache.go
 index 4803576..e8669a8 100644
 --- a/internal/cache/cache.go
@@ -12,6 +25,19 @@ index 4803576..e8669a8 100644
  
  // New Creates a new cache for gopls operation results, using the given file
  // set, shared store, and session options.
+diff --git a/internal/cache/errors.go b/internal/cache/errors.go
+index d7c1ca9..4119263 100644
+--- a/internal/cache/errors.go
++++ b/internal/cache/errors.go
+@@ -322,7 +322,7 @@ func toSourceDiagnostic(srcAnalyzer *settings.Analyzer, gobDiag *gobDiagnostic)
+ 			// Ensure that the analyzer specifies a category for all its no-edit fixes.
+ 			// This is asserted by analysistest.RunWithSuggestedFixes, but there
+ 			// may be gaps in test coverage.
+-			if diag.Code == "" || diag.Code == "default" {
++			if diag.Code == "" || diag.Code == string(diag.Source) {
+ 				bug.Reportf("missing Diagnostic.Code: %#v", *diag)
+ 			}
+ 		}
 diff --git a/internal/cache/fs_memoized.go b/internal/cache/fs_memoized.go
 index 6d0110b..7a651ea 100644
 --- a/internal/cache/fs_memoized.go
@@ -131,8 +157,70 @@ index 51b3c0f..5b26c23 100644
  		} else {
  			heap.Push(&c.lru, e)
  			break
+diff --git a/internal/cache/port.go b/internal/cache/port.go
+index be360df..dc7b05c 100644
+--- a/internal/cache/port.go
++++ b/internal/cache/port.go
+@@ -70,12 +70,10 @@ var (
+ 		{"openbsd", "amd64"},
+ 		{"openbsd", "arm"},
+ 		{"openbsd", "arm64"},
+-		{"openbsd", "mips64"},
+ 		{"plan9", "386"},
+ 		{"plan9", "amd64"},
+ 		{"plan9", "arm"},
+ 		{"solaris", "amd64"},
+-		{"windows", "arm"},
+ 		{"windows", "arm64"},
+ 
+ 		{"aix", "ppc64"},
+@@ -90,7 +88,6 @@ var (
+ 		{"freebsd", "amd64"},
+ 		{"freebsd", "arm"},
+ 		{"freebsd", "arm64"},
+-		{"freebsd", "riscv64"},
+ 		{"illumos", "amd64"},
+ 		{"ios", "amd64"},
+ 		{"ios", "arm64"},
+@@ -108,7 +105,6 @@ var (
+ 		{"linux", "ppc64le"},
+ 		{"linux", "riscv64"},
+ 		{"linux", "s390x"},
+-		{"linux", "sparc64"},
+ 		{"netbsd", "386"},
+ 		{"netbsd", "amd64"},
+ 		{"netbsd", "arm"},
+@@ -117,7 +113,6 @@ var (
+ 		{"openbsd", "amd64"},
+ 		{"openbsd", "arm"},
+ 		{"openbsd", "arm64"},
+-		{"openbsd", "mips64"},
+ 		{"openbsd", "ppc64"},
+ 		{"openbsd", "riscv64"},
+ 		{"plan9", "386"},
+@@ -127,7 +122,6 @@ var (
+ 		{"wasip1", "wasm"},
+ 		// {"windows", "386"},
+ 		// {"windows", "amd64"},
+-		{"windows", "arm"},
+ 		{"windows", "arm64"},
+ 	}
+ )
+@@ -139,7 +133,12 @@ var (
+ // because we trim content before matching for performance reasons, and
+ // therefore need to do this outside of matches when considering multiple ports.
+ func (p port) matches(path string, content []byte) bool {
++	return p.matchesWith(path, content, nil, build.Default.CgoEnabled)
++}
++
++func (p port) matchesWith(path string, content []byte, tags []string, cgo bool) bool {
+ 	ctxt := build.Default // make a copy
++	ctxt.BuildTags, ctxt.CgoEnabled = tags, cgo
+ 	ctxt.UseAllFiles = false
+ 	path = filepath.Clean(path)
+ 	if !filepath.IsAbs(path) {
 diff --git a/internal/cache/session.go b/internal/cache/session.go
-index 117190f..8d982b1 100644
+index 117190f..f1a1778 100644
 --- a/internal/cache/session.go
 +++ b/internal/cache/session.go
 @@ -43,7 +43,7 @@ func NewSession(ctx context.Context, c *Cache) *Session {
@@ -144,6 +232,58 @@ index 117190f..8d982b1 100644
  		viewMap:     make(map[protocol.DocumentURI]*View),
  	}
  	event.Log(ctx, "New session", KeyCreateSession.Of(s))
+@@ -744,9 +744,7 @@ func matchingView[V viewDefiner](fh file.Handle, relevantViews []V) V {
+ 	path := fh.URI().Path()
+ 	content = buildConstraintFile(kind, content)
+ 	for _, v := range relevantViews {
+-		def := v.definition()
+-		viewPort := port{def.GOOS(), def.GOARCH()}
+-		if viewPort.matches(path, content) {
++		if v.definition().semadexMatches(path, content) {
+ 			return v
+ 		}
+ 	}
+diff --git a/internal/cache/view.go b/internal/cache/view.go
+index a696b08..f1149ec 100644
+--- a/internal/cache/view.go
++++ b/internal/cache/view.go
+@@ -67,6 +67,7 @@ type GoEnv struct {
+ 	GOPATH      string
+ 	GOPRIVATE   string
+ 	GOFLAGS     string
++	CGO_ENABLED string
+ 	GO111MODULE string
+ 	GOTOOLCHAIN string
+ 	GOROOT      string
+@@ -871,18 +872,8 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+ 				// choice of behavior shouldn't actually matter. In this case, we should
+ 				// only call defineView with Overlays, which always have content.
+ 				content = buildConstraintFile(kind, content)
+-				viewPort := port{def.folder.Env.GOOS, def.folder.Env.GOARCH}
+-				if !viewPort.matches(path, content) {
+-					for _, p := range preferredPorts {
+-						if p.matches(path, content) {
+-							if def.envOverlay == nil {
+-								def.envOverlay = make(map[string]string)
+-							}
+-							def.envOverlay["GOOS"] = p.GOOS
+-							def.envOverlay["GOARCH"] = p.GOARCH
+-							break
+-						}
+-					}
++				if !def.semadexMatches(path, content) {
++					def.envOverlay = def.semadexEnv(path, content)
+ 				}
+ 			}
+ 		}
+@@ -1033,6 +1024,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
+ 		"GOPRIVATE":   &env.GOPRIVATE,
+ 		"GOMODCACHE":  &env.GOMODCACHE,
+ 		"GOFLAGS":     &env.GOFLAGS,
++		"CGO_ENABLED": &env.CGO_ENABLED,
+ 		"GO111MODULE": &env.GO111MODULE,
+ 		"GOTOOLCHAIN": &env.GOTOOLCHAIN,
+ 		"GOROOT":      &env.GOROOT,
 diff --git a/internal/filecache/filecache.go b/internal/filecache/filecache.go
 index 4fe5565..9eed73e 100644
 --- a/internal/filecache/filecache.go
@@ -227,6 +367,21 @@ index 84e95b5..dfab3e0 100644
  	variants, err := snapshot.MetadataForFile(ctx, declURI, false)
  	if err != nil {
  		return nil, err
+diff --git a/internal/golang/rename_check.go b/internal/golang/rename_check.go
+index 1f2094b..11f78bc 100644
+--- a/internal/golang/rename_check.go
++++ b/internal/golang/rename_check.go
+@@ -844,6 +844,10 @@ func (r *renamer) satisfy() map[satisfy.Constraint]bool {
+ 			// type-checker.
+ 			//
+ 			// Only proceed if all packages have no errors.
++			if semadexElsewhere.Load() > 0 {
++				r.satisfyConstraints = semadexSatisfy(pkg)
++				return r.satisfyConstraints
++			}
+ 			if len(pkg.ParseErrors()) > 0 || len(pkg.TypeErrors()) > 0 {
+ 				var filename string
+ 				if len(pkg.ParseErrors()) > 0 {
 diff --git a/internal/golang/symbols.go b/internal/golang/symbols.go
 index b4bc7e2..0c0f39c 100644
 --- a/internal/golang/symbols.go
@@ -310,7 +465,7 @@ index f5e7a27..1a57315 100644
  	if s.daemon {
  		log.Printf("Session %s: connected", session.ID())
 diff --git a/internal/server/code_action.go b/internal/server/code_action.go
-index d9e195f..bbce8e0 100644
+index d9e195f..83bb43a 100644
 --- a/internal/server/code_action.go
 +++ b/internal/server/code_action.go
 @@ -160,7 +160,7 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
@@ -342,6 +497,19 @@ index d9e195f..bbce8e0 100644
  	// Only resolve the code action if there is Data provided.
  	var cmd protocol.Command
  	if ca.Data != nil {
+@@ -306,7 +310,11 @@ func (s *server) codeActionsMatchingDiagnostics(ctx context.Context, uri protoco
+ 	}
+ 
+ 	for _, pd := range unbundled {
+-		for _, sd := range s.findMatchingDiagnostics(uri, pd) {
++		matching := s.findMatchingDiagnostics(uri, pd)
++		if len(matching) == 0 {
++			matching = s.pulledDiagnostics(ctx, snapshot, uri, pd)
++		}
++		for _, sd := range matching {
+ 			diagActions, err := codeActionsForDiagnostic(ctx, snapshot, sd, &pd, enabled)
+ 			if err != nil {
+ 				return nil, err
 diff --git a/internal/server/command.go b/internal/server/command.go
 index fe318ab..5cfa1b8 100644
 --- a/internal/server/command.go
@@ -414,11 +582,51 @@ index a50d700..8d707ff 100644
  			},
  		}
  	}
+diff --git a/internal/server/references.go b/internal/server/references.go
+index 05eeb6e..8123bb3 100644
+--- a/internal/server/references.go
++++ b/internal/server/references.go
+@@ -36,7 +36,11 @@ func (s *server) References(ctx context.Context, params *protocol.ReferenceParam
+ 	case file.Tmpl:
+ 		return template.References(ctx, snapshot, fh, params)
+ 	case file.Go:
+-		return golang.References(ctx, snapshot, fh, params.Range, params.Context.IncludeDeclaration)
++		refs, err := golang.References(ctx, snapshot, fh, params.Range, params.Context.IncludeDeclaration)
++		if err != nil {
++			return nil, err
++		}
++		return s.referencesInOtherBuilds(ctx, snapshot, fh, params, refs)
+ 	case file.Mod:
+ 		return mod.References(ctx, snapshot, fh, params)
+ 	case file.Asm:
+diff --git a/internal/server/rename.go b/internal/server/rename.go
+index e12e915..32f58a9 100644
+--- a/internal/server/rename.go
++++ b/internal/server/rename.go
+@@ -34,6 +34,9 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if changes, err = s.renameInOtherBuilds(ctx, snapshot, fh, params, changes); err != nil {
++		return nil, err
++	}
+ 	return protocol.NewWorkspaceEdit(changes...), nil
+ }
+ 
 diff --git a/internal/server/server.go b/internal/server/server.go
-index 3109084..4ef39ff 100644
+index 3109084..8d18368 100644
 --- a/internal/server/server.go
 +++ b/internal/server/server.go
-@@ -120,6 +120,9 @@ type server struct {
+@@ -91,6 +91,8 @@ func (s serverState) String() string {
+ type server struct {
+ 	client protocol.ClientCloser
+ 
++	otherBuilds sync.Map // what was last found in builds for other systems (semadex)
++
+ 	stateMu sync.Mutex
+ 	state   serverState
+ 	// notifications generated before serverInitialized
+@@ -120,6 +122,9 @@ type server struct {
  
  	watchedFiles *watchedFileDebouncer
  
@@ -443,3 +651,23 @@ index 24656ce..40ebd50 100644
  func (s *server) DidChangeNotebookDocument(context.Context, *protocol.DidChangeNotebookDocumentParams) error {
  	return notImplemented("DidChangeNotebookDocument")
  }
+diff --git a/internal/settings/analysis.go b/internal/settings/analysis.go
+index 470239d..c478771 100644
+--- a/internal/settings/analysis.go
++++ b/internal/settings/analysis.go
+@@ -32,6 +32,7 @@ import (
+ 	"golang.org/x/tools/gopls/internal/analysis/simplifycompositelit"
+ 	"golang.org/x/tools/gopls/internal/analysis/simplifyrange"
+ 	"golang.org/x/tools/gopls/internal/analysis/simplifyslice"
++	"golang.org/x/tools/gopls/internal/analysis/unclosed"
+ 	"golang.org/x/tools/gopls/internal/analysis/unusedfunc"
+ 	"golang.org/x/tools/gopls/internal/analysis/unusedparams"
+ 	"golang.org/x/tools/gopls/internal/analysis/unusedvariable"
+@@ -203,6 +204,7 @@ func initAnalyzers() (res []*Analyzer) {
+ 		// other simplifiers
+ 		{analyzer: infertypeargs.Analyzer, severity: protocol.SeverityInformation},
+ 		{analyzer: maprange.Analyzer, severity: protocol.SeverityHint},
++		{analyzer: unclosed.Analyzer},
+ 		{analyzer: unusedparams.Analyzer, severity: protocol.SeverityInformation},
+ 		{analyzer: unusedfunc.Analyzer, severity: protocol.SeverityInformation},
+ 		{analyzer: unusedwrite.Analyzer, severity: protocol.SeverityInformation}, // uses go/ssa

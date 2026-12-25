@@ -1397,7 +1397,7 @@ fn source_actions_organize_the_imports_now_or_when_resolved_and_say_why_not() {
     assert_eq!(
         initialized["capabilities"]["codeActionProvider"],
         json!({
-            "codeActionKinds": ["quickfix", "source", "source.organizeImports", "source.fixAll"],
+            "codeActionKinds": ["quickfix", "refactor", "source", "source.organizeImports", "source.fixAll"],
             "resolveProvider": true,
         })
     );
@@ -1475,13 +1475,15 @@ fn source_actions_organize_the_imports_now_or_when_resolved_and_say_why_not() {
         .as_array()
         .into_iter()
         .flatten()
+        // Refactorings are always there.
+        .filter(|action| {
+            let kind = action["kind"].as_str().unwrap_or_default();
+            !kind.starts_with("refactor")
+        })
         .filter_map(|action| action["title"].as_str())
         .collect();
-    assert_eq!(
-        titles,
-        ["Invalidate caches and restart kotlin-analyzer"],
-        "{offered}"
-    );
+    // Restarting is for a person in an editor.
+    assert!(titles.is_empty(), "{offered}");
     client.shut_down();
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// AT is file:line:name, file:line:column, or a symbol: Type, Type#member, pkg.Type, file#name.
 ///
 /// Exit codes: 0 ok, 1 nothing found or problems found, 2 ambiguous, 3 usage, 4 no plugin for this, 5 file error,
-/// 6 internal error.
+/// 6 internal error, 7 no answer in time (--within).
 #[derive(Parser)]
 #[command(version, max_term_width = 100)]
 struct Cli {
@@ -25,6 +25,9 @@ struct Cli {
     /// Longest list to print, 0 for no limit
     #[arg(long, global = true, default_value_t = ops::DEFAULT_LIMIT)]
     limit: usize,
+    /// Seconds to wait at most, such as while an engine loads a large project; it goes on loading
+    #[arg(long, global = true, value_name = "SECONDS")]
+    within: Option<u64>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -234,6 +237,19 @@ enum Debug {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Debug a program that runs already; `debug stop` lets it go on
+    Attach {
+        /// Number of the process
+        pid: u32,
+        /// As for start
+        #[arg(long)]
+        at: Vec<String>,
+        /// Also stop at exceptions that are caught
+        #[arg(long)]
+        throws: bool,
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Go on to the next breakpoint
     Continue(Wait),
     /// Run this line
@@ -265,7 +281,7 @@ enum Debug {
     Break { at: Vec<String> },
     /// Remove breakpoints
     Clear { at: Vec<String> },
-    /// End the program
+    /// End the program, or let it go if it was attached to
     Stop,
 }
 
@@ -287,6 +303,7 @@ impl Debug {
         let go = |action: &str, w: Wait| json!({"action": action, "timeout": w.timeout});
         match self {
             Debug::Start { at, throws, wait, command } => json!({"action": "start", "at": at, "throws": throws, "timeout": wait.timeout, "command": command}),
+            Debug::Attach { pid, at, throws, wait } => json!({"action": "start", "pid": pid, "at": at, "throws": throws, "timeout": wait.timeout}),
             Debug::Continue(w) => go("continue", w),
             Debug::Next(w) => go("next", w),
             Debug::Into(w) => go("into", w),
@@ -387,7 +404,7 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         return Ok(0);
     }
     let (op, params) = request(cli.command);
-    let params = with(params, json!({"cwd": cwd, "limit": cli.limit}));
+    let params = with(params, json!({"cwd": cwd, "limit": cli.limit, "within": cli.within}));
     let v = daemon::call(&daemon::root_for(&cwd)?, op, &params)?;
     show(op, &v);
     let failed = match op {

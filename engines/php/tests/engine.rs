@@ -542,3 +542,71 @@ fn extracted_code_does_what_it_did() {
         assert!(refused.contains(why), "{what}: {refused}");
     }
 }
+
+const VALUES: &str = r#"<?php
+namespace App;
+class Values {
+    private $list = [1];
+    const LAST = 9;
+    public function next(): int { return count($this->list); }
+    public function all($on) {
+        $low = ($on and $this->list);
+        $popped = array_pop($this->list) + 1;
+        $maybe = $on ? $this->next() : 0;
+        $texts = ['1' => 1, 'a' => "1 $on", 'b' => 1];
+        $call = $this->list;
+        $call(2);
+        $name = 'computed';
+        return [$this->computed(), $this->$name(), $low, $popped, $maybe, $texts];
+    }
+    private function computed(): int { return 4; }
+    private function whole(int $n): int { return $n; }
+    public function wholes(): array { return [$this->whole('5'), $this->whole(6)]; }
+}
+"#;
+
+#[test]
+fn small_refactorings_keep_what_the_code_does() {
+    let mut e = Engine::new("values", &[COMPOSER, ("src/Values.php", VALUES)]);
+    e.open("src/Values.php");
+    e.check_all();
+    // The place of `what`, which is on one line.
+    let place = |what: &str| {
+        let at = VALUES.find(what).unwrap();
+        let line = VALUES[..at].matches('\n').count() as u32;
+        let column = (at - VALUES[..at].rfind('\n').unwrap() - 1) as u32;
+        ((line, column), (line, column + what.len() as u32))
+    };
+    let mut change = |from: (u32, u32), to: (u32, u32), title: &str, name: Option<&str>| {
+        refactor_range(&mut e, "src/Values.php", from, to, title, name).map(|edits| edits.join("\n"))
+    };
+
+    let (from, to) = place("$on and $this->list");
+    assert!(change(from, to, "Extract variable", Some("both")).unwrap().contains("$both = ($on and $this->list);"));
+    let (from, to) = place("$this->list) + 1");
+    let popped = change(from, (to.0, to.1 - 5), "Extract variable", Some("list")).unwrap_err();
+    assert!(popped.contains("the call it is passed to changes it"), "{popped}");
+
+    let (from, _) = place("1, 'a'");
+    let ones = change(from, (from.0, from.1 + 1), "Extract constant (all", Some("ONE")).unwrap();
+    assert_eq!(ones.matches("self::ONE").count(), 4, "{ones}");
+
+    let (from, _) = place("$call = ");
+    assert!(change(from, from, "Inline variable", None).unwrap().contains("($this->list)"));
+    let (from, _) = place("computed(), ");
+    let computed = change(from, from, "Inline all calls", None).unwrap_err();
+    assert!(computed.contains("may call it"), "{computed}");
+
+    let (from, _) = place("whole(6)");
+    assert_eq!(change(from, from, "Inline call", None).unwrap().split(": ").last(), Some("6"));
+
+    // Only `$on` decides whether the call runs, and `whole` makes '5' a number.
+    let (next, next_end) = place("$this->next()");
+    let (whole, _) = place("whole('5')");
+    for (from, to, title) in [(next, next_end, "Extract variable"), (whole, whole, "Inline call")] {
+        let uri = e.uri("src/Values.php");
+        let range = json!({"start": {"line": from.0, "character": from.1}, "end": {"line": to.0, "character": to.1}});
+        let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}));
+        assert!(!offered.to_string().contains(title), "{offered:#}");
+    }
+}

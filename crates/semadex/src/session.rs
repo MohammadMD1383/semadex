@@ -208,8 +208,9 @@ impl Session {
     }
 
     /// Diagnostics of the whole project in one request, by URI. `None` if the engine can't.
-    /// `files` are the ones that matter; an engine may tell about others as well.
-    pub fn all_diagnostics(&self, files: &[PathBuf]) -> Result<Option<HashMap<String, Vec<Value>>>> {
+    /// `files` are the ones that matter; an engine may tell about others as well. `None` stands for a
+    /// file that the language's own tools ignore.
+    pub fn all_diagnostics(&self, files: &[PathBuf]) -> Result<Option<HashMap<String, Option<Vec<Value>>>>> {
         if self.client.capabilities["diagnosticProvider"]["workspaceDiagnostics"] != json!(true) {
             return Ok(None);
         }
@@ -217,10 +218,13 @@ impl Session {
         let files: Vec<String> = files.iter().map(|f| text::uri(f)).collect();
         let params = json!({"previousResultIds": [], "files": files});
         let mut r = self.client.request_within("workspace/diagnostic", params, limit)?;
-        let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut out: HashMap<String, Option<Vec<Value>>> = HashMap::new();
         for f in r["items"].as_array_mut().into_iter().flatten() {
-            if let (Some(uri), Value::Array(items)) = (f["uri"].as_str().map(str::to_owned), f["items"].take()) {
-                out.entry(uri).or_default().extend(items);
+            let Some(uri) = f["uri"].as_str().map(text::own_uri) else { continue };
+            if let Value::Array(items) = f["items"].take() {
+                out.entry(uri).or_default().get_or_insert_default().extend(items);
+            } else if f["kind"] == "unchanged" {
+                out.entry(uri).or_default();
             }
         }
         Ok(Some(out))

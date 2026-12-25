@@ -19,6 +19,11 @@ pub use line_index::{ColumnUnit, LineColumn, LineIndex};
 pub struct FileId(u32);
 
 impl FileId {
+    /// semadex: the file with this [`FileId::index`].
+    pub fn from_index(index: usize) -> FileId {
+        FileId(index as u32)
+    }
+
     pub fn index(self) -> usize {
         self.0 as usize
     }

@@ -104,7 +104,10 @@ impl Edits {
             file_edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
         }
         edits.sort_by_key(|(file, _)| *file);
-        SourceChange { edits }
+        SourceChange {
+            edits,
+            created: Vec::new(),
+        }
     }
 }
 

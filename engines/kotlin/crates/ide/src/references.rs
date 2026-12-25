@@ -19,6 +19,8 @@ pub struct FileRange {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SourceChange {
     pub edits: Vec<(FileId, Vec<TextEdit>)>,
+    /// semadex: new files with their text.
+    pub created: Vec<(std::path::PathBuf, String)>,
 }
 
 /// Why a rename can't happen.
@@ -211,7 +213,7 @@ pub(crate) fn highlights(db: &RootDatabase, file: FileId, offset: usize) -> Vec<
 
 /// Whether the name at `range` is what an assignment (`x = …`, `this.x +=
 /// …`) or an increment (`x++`, `--x`) writes.
-fn is_written(parse: &syntax::Parse, range: TextRange) -> bool {
+pub(crate) fn is_written(parse: &syntax::Parse, range: TextRange) -> bool {
     let Some(mut node) = parse
         .root()
         .descendant_for_byte_range(range.start as usize, range.end as usize)
@@ -326,7 +328,10 @@ pub(crate) fn rename(
             None => by_file.push((occurrence.file, vec![edit])),
         }
     }
-    Ok(SourceChange { edits: by_file })
+    Ok(SourceChange {
+        edits: by_file,
+        created: Vec::new(),
+    })
 }
 
 fn check_renameable(db: &RootDatabase, target: &Target) -> Result<(), RenameError> {

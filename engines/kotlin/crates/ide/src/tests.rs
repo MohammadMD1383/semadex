@@ -5530,3 +5530,22 @@ fun use(text: Text, unknown: Missing) {
             [argument-mismatch] 20: None of the 2 `part` overloads takes these arguments"#]],
     );
 }
+
+#[test]
+fn a_name_in_a_string_template_is_renamed_from_there() {
+    let files =
+        "//- /app/a/A.kt\npackage a\nfun f(count: Int): String = \"$$0count of ${count}\"\n";
+    let fixture = Fixture::with_mini_stdlib(files);
+    let (file, offset) = fixture.cursor();
+    let change = analysis(&fixture).rename(file, offset, "total");
+    let mut text = fixture.vfs.contents(file).unwrap().to_string();
+    let mut edits = change.unwrap().unwrap().edits.remove(0).1;
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+    for edit in edits {
+        text.replace_range(edit.range.as_range(), &edit.new_text);
+    }
+    assert!(
+        text.contains("fun f(total: Int): String = \"$total of ${total}\""),
+        "{text}"
+    );
+}

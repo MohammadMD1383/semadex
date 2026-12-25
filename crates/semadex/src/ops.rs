@@ -728,7 +728,7 @@ impl Call<'_> {
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
         let mut whole = Vec::new();
-        let mut checked = 0;
+        let (mut checked, mut ignored) = (0, 0);
         let mut complete = true;
         for f in &files {
             let s = match self.ws.session_for_known(f, &mut synced) {
@@ -747,7 +747,12 @@ impl Call<'_> {
             let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
             // A file the report leaves out was not checked, which is not the same as clean.
             let found = match report {
-                Some(found) => found,
+                Some(Some(found)) => found,
+                Some(None) => {
+                    checked -= 1;
+                    ignored += 1;
+                    continue;
+                }
                 None => s.diagnostics(f)?,
             };
             items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
@@ -760,6 +765,9 @@ impl Call<'_> {
         v["worst"] = json!(worst);
         v["errors"] = json!(errors);
         v["files"] = json!(checked);
+        if ignored > 0 {
+            v["ignored"] = json!(ignored);
+        }
         v["complete"] = json!(complete);
         v["verify"] = json!(self.ws.tasks().iter().any(|t| t.name == "verify"));
         // A half-read project makes for wrong errors, so say it here.
@@ -875,13 +883,46 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             a = s.query("codeAction/resolve", a)?;
         }
+        if let Some(why) = a["disabled"]["reason"].as_str() {
+            return Err(Error::usage(why));
+        }
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
-        let mut v = self.finish(Plan::from_workspace_edit(&a["edit"])?)?;
-        if v["applied"] == json!(true)
-            && let Some(new) = s.new_errors(&path)
-        {
+        self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, &s, &path)
+    }
+
+    /// Like `finish`, and says what the change broke in the files it touched.
+    fn finish_checked(&self, plan: Plan, s: &Session, near: &Path) -> Result<Value> {
+        let itself = s.client.capabilities["experimental"]["newErrors"] == json!(true);
+        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).collect();
+        let errors = |f: &PathBuf| {
+            let all = if f.exists() { s.diagnostics(f).unwrap_or_default() } else { Vec::new() };
+            all.into_iter().filter(|d| matches!(d["severity"].as_u64(), None | Some(1))).collect::<Vec<Value>>()
+        };
+        // More files take longer than the answer is worth.
+        let compare = !itself && self.flag("apply") && files.len() <= 20;
+        let before: Vec<Value> = if compare { files.iter().flat_map(errors).collect() } else { Vec::new() };
+        let mut v = self.finish(plan)?;
+        if v["applied"] != json!(true) {
+            return Ok(v);
+        }
+        let new = if itself {
+            s.new_errors(near)
+        } else if compare && s.sync().is_ok() {
+            let mut known: Vec<&Value> = before.iter().map(|d| &d["message"]).collect();
+            let mut is_new = |d: &Value| match known.iter().position(|m| **m == d["message"]) {
+                Some(i) => {
+                    known.swap_remove(i);
+                    false
+                }
+                None => true,
+            };
+            Some(files.iter().map(|f| (f.clone(), errors(f).into_iter().filter(&mut is_new).collect())).collect())
+        } else {
+            None
+        };
+        if let Some(new) = new {
             v["new_errors"] = json!(new.iter().flat_map(|(f, found)| self.problems(f, found)).collect::<Vec<_>>());
         }
         Ok(v)
@@ -922,7 +963,8 @@ impl Call<'_> {
         let own = ask(&s, &p, &to)?;
         let others: Vec<View> = views.collect();
         if others.is_empty() {
-            return self.finish(Plan::from_workspace_edit(&own)?);
+            let near = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
+            return self.finish_checked(Plan::from_workspace_edit(&own)?, &s, &near);
         }
         let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
         let source = session::read(&path)?;

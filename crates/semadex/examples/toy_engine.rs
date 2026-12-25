@@ -226,6 +226,9 @@ fn main() {
             }
             "semadex/task" => {
                 let words: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if words == ["slowly"] {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
                 json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}})
             }
             "exit" => return,

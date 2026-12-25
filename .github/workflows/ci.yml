@@ -32,7 +32,7 @@ jobs:
           go-version: '1.27'
           cache: false
       - run: scripts/build-engines.sh go
-      - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex
+      - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex ./internal/analysis/unclosed
         working-directory: engines/go/target/gopls
       - run: go vet . && go test .
         working-directory: engines/go/debug
