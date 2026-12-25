@@ -39,6 +39,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   What is extracted can be named, and "extract function" keeps what the code does: native types only
   where the source proves them (`extract_function/facts.rs`), a refusal where a value would get lost.
   The other extract and inline refactorings refuse too where a value might differ or a call be missed.
+  `make_static.rs`, `introduce_parameter.rs` and, next to "pull up", `push_down.rs` and
+  `move_member.rs` are ours. "Pull up" now says why it refuses, and refuses what `__CLASS__`, a static
+  variable or a hidden constructor would change.
   `code_actions/create_from_use.rs` creates what is used and not declared. `indexing/watch.rs`: a change on
   disk to an open file counts as its save, so the open files that depend on it are checked again.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
