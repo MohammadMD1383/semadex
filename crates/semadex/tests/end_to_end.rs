@@ -39,8 +39,15 @@ name = "{{script}}"
 scripts = "scripts.json"
 command = ["echo", "running", "{{script}}"]
 show = true
+
+[[debugger]]
+id = "toy"
+command = ["{}"]
+programs = ["toy"]
+launch = {{ words = "{{args}}", folder = "{{cwd}}" }}
 "#,
-            engine.display()
+            engine.display(),
+            engine.with_file_name("toy_debugger").display()
         );
         std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
         let root = base.join("project");
@@ -212,6 +219,46 @@ fn the_scripts_of_a_project_are_tasks() {
     // A plugin's own `verify` comes before the script of that name.
     assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\n");
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
+}
+
+#[test]
+fn a_program_is_debugged() {
+    let p = Project::new();
+    p.write("c.toy", "one\ntwo\nthree\nfour\n");
+    let stopped = |at: usize, why: &str, code: &str, text: &str| format!("stopped at c.toy:{at} in main ({why})\n{code}Locals:\n  line = {text}\nCalls:\n  1. main  c.toy:{at}\n");
+    let code = |at: usize| ["one", "two", "three", "four"].iter().enumerate().map(|(i, l)| format!("{} {:>4}  {l}\n", if i + 1 == at { '>' } else { ' ' }, i + 1)).collect::<String>();
+    let first = p.ok(&["debug", "start", "--at", "c.toy:2", "--at", "c.toy:3 log line", "--", "toy", "c.toy"]);
+    assert_eq!(first, format!("| ran one\n{}", stopped(2, "breakpoint", &code(2), "two")));
+    assert_eq!(p.ok(&["debug", "eval", "x"]), "x at 2\n");
+    // The program stays while other questions are asked.
+    assert_eq!(p.ok(&["def", "one"]), "a.toy:1:5  def one\n");
+    let next = p.ok(&["debug", "next"]);
+    assert_eq!(next, format!("c.toy:3  line = three\n| ran two\n{}", stopped(3, "step", &code(3), "three")));
+    assert_eq!(p.ok(&["debug", "clear", "c.toy:3"]), "breakpoint c.toy:2: reached\n");
+    assert_eq!(p.ok(&["debug", "continue"]), "| ran three\n| ran four\nended with exit code 0\n");
+    let (code, _, err) = p.run(&["debug", "next"]);
+    assert_eq!((code, err.contains("debug start")), (1, true), "{err}");
+    let missed = p.ok(&["debug", "start", "--at", "a.toy:1", "--", "toy", "c.toy"]);
+    assert!(missed.ends_with("ended with exit code 0\nbreakpoint a.toy:1: not reached\n"), "{missed}");
+    assert_eq!(p.run(&["debug", "start", "--", "python", "x"]).0, 4);
+    assert_eq!(p.run(&["debug", "start", "--at", "c.toy:99", "--", "toy", "c.toy"]).0, 3);
+}
+
+#[test]
+fn a_running_program_can_be_paused_and_stopped() {
+    let p = Project::new();
+    p.write("c.toy", "sleep\ntwo\nsleep\nfour\n");
+    let start = p.ok(&["debug", "start", "--timeout", "1", "--", "toy", "c.toy"]);
+    assert_eq!(start, "| ran sleep\nstill running; `debug wait` waits on, `debug pause` stops it\n");
+    assert_eq!(p.run(&["debug", "next"]).0, 3);
+    assert!(p.ok(&["debug", "pause"]).starts_with("stopped at c.toy:2 in main (pause)\n"));
+    // Stopping ends it even while someone waits for it.
+    let begin = std::time::Instant::now();
+    let waiting = p.command(&["debug", "continue", "--timeout", "60"]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(p.ok(&["debug", "stop"]), "stopped by you\n");
+    waiting.wait_with_output().unwrap();
+    assert!(begin.elapsed().as_secs() < 20);
 }
 
 #[test]

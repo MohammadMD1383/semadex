@@ -1,0 +1,168 @@
+//! Source maps: from the code that runs to the code that was written, and back.
+
+use serde_json::Value;
+use std::path::{Component, Path, PathBuf};
+
+/// A position in the generated code, and what it was made from. All count from 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mapping {
+    line: u32,
+    column: u32,
+    source: u32,
+    source_line: u32,
+    source_column: u32,
+}
+
+pub struct SourceMap {
+    pub sources: Vec<PathBuf>,
+    /// In the order of the generated code.
+    mappings: Vec<Mapping>,
+}
+
+impl SourceMap {
+    /// Reads what a script says about its map: a `data:` URL, or a file next to it.
+    pub fn load(script: &Path, url: &str) -> Option<SourceMap> {
+        let folder = script.parent()?;
+        if let Some(data) = url.strip_prefix("data:") {
+            let (kind, data) = data.split_once(',')?;
+            let text = if kind.ends_with(";base64") { String::from_utf8(base64(data)?).ok()? } else { percent(data) };
+            return SourceMap::parse(&text, folder);
+        }
+        let file = normal(&folder.join(percent(url.strip_prefix("file://").unwrap_or(url))));
+        SourceMap::parse(&std::fs::read_to_string(&file).ok()?, file.parent()?)
+    }
+
+    fn parse(text: &str, folder: &Path) -> Option<SourceMap> {
+        let map: Value = serde_json::from_str(text).ok()?;
+        let base = folder.join(map["sourceRoot"].as_str().unwrap_or(""));
+        let source = |s: &Value| {
+            let s = s.as_str().unwrap_or("");
+            normal(&base.join(percent(s.strip_prefix("file://").unwrap_or(s))))
+        };
+        let sources = map["sources"].as_array()?.iter().map(source).collect();
+        let mut mappings = Vec::new();
+        let (mut source, mut source_line, mut source_column) = (0i64, 0i64, 0i64);
+        for (line, l) in map["mappings"].as_str()?.split(';').enumerate() {
+            let mut column = 0;
+            for segment in l.split(',').filter(|s| !s.is_empty()) {
+                let n = numbers(segment)?;
+                column += n.first()?;
+                if let [_, a, b, c, ..] = n[..] {
+                    source += a;
+                    source_line += b;
+                    source_column += c;
+                    let at = |n: i64| u32::try_from(n).ok();
+                    mappings.push(Mapping { line: line as u32, column: at(column)?, source: at(source)?, source_line: at(source_line)?, source_column: at(source_column)? });
+                }
+            }
+        }
+        mappings.sort_by_key(|m| (m.line, m.column));
+        Some(SourceMap { sources, mappings })
+    }
+
+    /// Where code comes from: the file and the line and column in it.
+    pub fn original(&self, line: u32, column: u32) -> Option<(&Path, u32, u32)> {
+        let i = self.mappings.partition_point(|m| (m.line, m.column) <= (line, column));
+        let before = i.checked_sub(1).map(|i| self.mappings[i]).filter(|m| m.line == line);
+        let m = before.or_else(|| self.mappings.get(i).copied().filter(|m| m.line == line))?;
+        Some((self.sources.get(m.source as usize)?, m.source_line, m.source_column))
+    }
+
+    /// Where the code of a line, or of the next line that has any, went.
+    pub fn generated(&self, file: &Path, line: u32) -> Option<(u32, u32)> {
+        let source = self.sources.iter().position(|s| s == file)? as u32;
+        let of = |m: &&Mapping| m.source == source && m.source_line >= line;
+        self.mappings.iter().filter(of).min_by_key(|m| (m.source_line, m.line, m.column)).map(|m| (m.line, m.column))
+    }
+}
+
+/// The numbers of one segment, in base 64 with the sign in the last bit.
+fn numbers(segment: &str) -> Option<Vec<i64>> {
+    let mut out = Vec::new();
+    let (mut n, mut shift) = (0i64, 0);
+    for c in segment.bytes() {
+        let d = digit(c)? as i64;
+        n |= (d & 31).checked_shl(shift)?;
+        shift += 5;
+        if d & 32 == 0 {
+            out.push(if n & 1 == 1 { -(n >> 1) } else { n >> 1 });
+            (n, shift) = (0, 0);
+        }
+    }
+    Some(out)
+}
+
+fn digit(c: u8) -> Option<u8> {
+    Some(match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' | b'-' => 62,
+        b'/' | b'_' => 63,
+        _ => return None,
+    })
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut n) = (0u32, 0);
+    for c in text.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()) {
+        bits = bits << 6 | u32::from(digit(c)?);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn percent(text: &str) -> String {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let code = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten().and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(code.unwrap_or(b[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_go_both_ways() {
+        // `const a = 1;` on line 0, and `f(a);` on line 2 of the source, moved to line 1.
+        let text = r#"{"version":3,"sources":["../src/a.ts"],"mappings":"AAAA,MAAM;AAEN,EAAE"}"#;
+        let m = SourceMap::parse(text, Path::new("/p/dist")).unwrap();
+        let a = Path::new("/p/src/a.ts");
+        assert_eq!(m.original(1, 0).map(|o| (o.0, o.1)), Some((a, 2)));
+        assert_eq!(m.original(0, 7).map(|o| (o.1, o.2)), Some((0, 6)));
+        assert_eq!(m.generated(a, 1), Some((1, 0)));
+        assert_eq!(m.generated(a, 3), None);
+    }
+
+    #[test]
+    fn data_urls_are_read() {
+        assert_eq!(base64("aGk=").unwrap(), b"hi");
+        assert_eq!(percent("a%20b%"), "a b%");
+        assert_eq!(numbers("2HwcqxB"), Some(vec![123, 456, 789]));
+    }
+}

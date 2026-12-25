@@ -29,7 +29,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   so that a file that was not checked can be told from one without problems.
 - `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
   native types from those with docblocks, a cache for the calls of a long method, and a project's
-  own function winning over one of an extension that is not part of PHP (`defer` of Swoole).
+  own function winning over one of an extension that is not part of PHP (`defer` of Swoole),
+  and three refactorings: change signature, safe delete, override a method.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.

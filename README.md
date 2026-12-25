@@ -13,6 +13,7 @@ $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ semadex rename 'User#key' keyName --apply
 $ semadex verify
+$ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test.ts
 ```
 
 - **No guessing.** An ambiguous name exits with 2 and lists the candidates, ready to paste.
@@ -36,12 +37,24 @@ scripts/build-engines.sh     # all engines, several minutes each; or one: build-
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```
 
+## Debugging
+
+`debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows
+the place, the code, the variables and the calls. The program then waits for the next command:
+`next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
+`file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
+on. At the end it says which breakpoints were never reached.
+
+Works for Node.js so far: plain JavaScript, TypeScript run directly, and compiled or bundled code
+with source maps, also in processes that the command starts, such as those of test runners. Not in
+worker threads, Deno, Bun or browsers.
+
 ## Exit codes
 
 | | |
 |---|---|
 | 0 | ok |
-| 1 | nothing found, `check` found errors, or a task failed |
+| 1 | nothing found, `check` found errors, or a task or debugged program failed |
 | 2 | ambiguous, candidates on stderr |
 | 3 | wrong usage |
 | 4 | no plugin for this file, or the engine can't do this |
@@ -93,13 +106,15 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
+- `fixes` on the name of a function or method changes its signature with all calls, or deletes it
+  when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
+  and name the place, where a call might be missed: a value of unknown type, a computed name.
 
 Known gaps:
 
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
-- Changing a signature, safe delete and overriding a method are not there yet.
 
 ## Licence
 

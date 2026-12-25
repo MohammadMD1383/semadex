@@ -66,6 +66,40 @@ below, as with failed assertions, `details` adds up to that many of them, ending
 the next problem. `verify` should run the most reliable
 check the language has, the real compiler if there is one, without producing artefacts.
 
+## Debuggers
+
+A plugin brings a debugger by naming a program that speaks the
+[Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) on stdin and stdout:
+
+```toml
+[[debugger]]
+id = "go"
+command = ["{plugin}/bin/dlv", "dap"]
+programs = ["go", "dlv"]                  # first words of commands it can debug
+files = ["go"]                            # or: extensions of the files with breakpoints; tried first
+launch = { mode = "exec", program = "{program}", args = "{args}", cwd = "{cwd}", env = "{env}" }
+```
+
+`launch` holds the arguments of the `launch` request. In it `{command}` is the command to debug as a
+list, `{args}` the same without the first word, `{env}` an object with its environment, `{program}`
+the first word, and `{cwd}` the folder. The adapter starts the program and ends it, with everything
+it started, on `disconnect` and when its stdin closes.
+
+The core sends `initialize`, `launch`, `setBreakpoints` for each file after the event `initialized`,
+`setExceptionBreakpoints` with the filters that are on by default or named `uncaught`,
+`configurationDone`, and then `continue`, `next`, `stepIn`, `stepOut`, `pause`, `threads`,
+`stackTrace`, `scopes`, `variables` and `evaluate` as the user asks. It relies on these:
+
+- The first scope holds the local variables. Later ones marked `expensive` are shown only on request.
+- `value` is the whole value on a few levels, such as `Cart { items: [ { price: 2 } ] }`. An agent
+  can't click to open it. `variablesReference` is followed only after `evaluate`, one level deep.
+- What a breakpoint with a `logMessage` prints is an `output` event with category `console`, and
+  the `source` and `line` of the breakpoint.
+- `breakpoint` events say when a breakpoint finds its code later, and `stopped` has
+  `hitBreakpointIds`. Otherwise the report at the end calls it not reached.
+
+`crates/semadex/examples/toy_debugger.rs` does it in 100 lines.
+
 ## What the core promises an engine
 
 - **Positions are UTF-16.** The core converts to and from the characters people see.

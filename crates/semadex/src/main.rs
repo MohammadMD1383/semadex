@@ -164,6 +164,12 @@ enum Cmd {
     },
     /// Check with the project's real compiler, the same as `run verify`
     Verify,
+    /// Run a program and stop in it: breakpoints, steps, values
+    ///
+    /// Every stop shows the place, the code, the variables and the calls. The program stays
+    /// stopped until the next command. It also stops where an exception is not caught.
+    #[command(subcommand)]
+    Debug(Debug),
     /// Plugins, running engines and their memory
     Status,
     /// Stop the background process of this project
@@ -172,6 +178,83 @@ enum Cmd {
     Mcp,
     #[command(hide = true)]
     Daemon { root: PathBuf, socket: PathBuf },
+}
+
+#[derive(Args)]
+struct Wait {
+    /// Seconds to wait for the next stop
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+}
+
+#[derive(Subcommand)]
+enum Debug {
+    /// Run a command until it stops or ends
+    Start {
+        /// file:12, file:12 if n > 3, or file:12 log n, total to print values and go on
+        #[arg(long)]
+        at: Vec<String>,
+        /// Also stop at exceptions that are caught
+        #[arg(long)]
+        throws: bool,
+        #[command(flatten)]
+        wait: Wait,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Go on to the next breakpoint
+    Continue(Wait),
+    /// Run this line
+    Next(Wait),
+    /// Go into the call on this line
+    Into(Wait),
+    /// Finish this function
+    Out(Wait),
+    /// Stop where the program is now
+    Pause(Wait),
+    /// Wait for the next stop of a program that is still running
+    Wait(Wait),
+    /// Where it is stopped, again or for another call of the stack
+    Show {
+        /// Number of the call in the stack
+        #[arg(long)]
+        frame: Option<u64>,
+        /// All variables and calls, those of libraries too
+        #[arg(long)]
+        all: bool,
+    },
+    /// Value of an expression there; it can also change things
+    Eval {
+        expr: String,
+        #[arg(long)]
+        frame: Option<u64>,
+    },
+    /// Add breakpoints
+    Break { at: Vec<String> },
+    /// Remove breakpoints
+    Clear { at: Vec<String> },
+    /// End the program
+    Stop,
+}
+
+impl Debug {
+    fn json(self) -> Value {
+        let go = |action: &str, w: Wait| json!({"action": action, "timeout": w.timeout});
+        match self {
+            Debug::Start { at, throws, wait, command } => json!({"action": "start", "at": at, "throws": throws, "timeout": wait.timeout, "command": command}),
+            Debug::Continue(w) => go("continue", w),
+            Debug::Next(w) => go("next", w),
+            Debug::Into(w) => go("into", w),
+            Debug::Out(w) => go("out", w),
+            Debug::Pause(w) => go("pause", w),
+            Debug::Wait(w) => go("wait", w),
+            Debug::Show { frame, all } => json!({"action": "show", "frame": frame, "all": all}),
+            Debug::Eval { expr, frame } => json!({"action": "eval", "expr": expr, "frame": frame}),
+            Debug::Break { at } => json!({"action": "break", "at": at}),
+            Debug::Clear { at } => json!({"action": "clear", "at": at}),
+            Debug::Stop => json!({"action": "stop"}),
+        }
+    }
 }
 
 impl Files {
@@ -213,6 +296,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Tasks => ("tasks", json!({})),
         Cmd::Run { task, args } => ("run", json!({"task": task, "args": args})),
         Cmd::Verify => ("run", json!({"task": "verify"})),
+        Cmd::Debug(d) => ("debug", d.json()),
         Cmd::Status => ("status", json!({})),
         Cmd::Stop => ("stop", json!({})),
         Cmd::Mcp | Cmd::Daemon { .. } => unreachable!("handled before"),
@@ -245,6 +329,7 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
     let failed = match op {
         "check" => fail_on.is_some_and(|f| v["worst"].as_u64().is_some_and(|w| w as usize <= f)),
         "run" => v["ok"] != json!(true),
+        "debug" => v["exit"].as_i64().is_some_and(|c| c != 0),
         _ => false,
     };
     Ok(failed as i32)
