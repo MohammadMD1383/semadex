@@ -105,6 +105,11 @@ name = "clean"
 when = "Cargo.toml"
 command = ["cargo", "clean"]
 
+[[task]]
+name = "coverage"
+engine = "rust"
+about = "[PATH..] [--since COMMIT] [-- CARGO-TEST-ARGS]: lines that no test runs, or only those changed since a commit"
+
 # `$x` stands for any expression or type.
 [[task]]
 name = "find"

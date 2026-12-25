@@ -497,3 +497,29 @@ fn code_is_found_and_replaced_by_its_shape() {
     assert_eq!(wrong["result"]["data"]["new_errors"].as_array().map(Vec::len), Some(1), "{wrong}");
     assert!(e.text("src/lib.rs").contains("Option::Some(3 + 2 + 1 + \"\")"), "{}", e.text("src/lib.rs"));
 }
+
+#[test]
+fn lines_that_no_test_runs_are_told() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"runs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        // The one with the LLVM tools, which `build-engines.sh` adds.
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\n"),
+        ("src/lib.rs", "pub fn half(n: u32) -> Option<u32> {\n    if n % 2 == 1 {\n        return None;\n    }\n    Some(n / 2)\n}\n"),
+        ("src/main.rs", "fn main() {\n    println!(\"{:?}\", runs::half(3));\n}\n"),
+        ("tests/it.rs", "#[test]\nfn even() {\n    assert_eq!(runs::half(4), Some(2));\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let run = |e: &mut Engine, args: &[&str]| e.answer("semadex/task", json!({"task": "coverage", "args": args, "cwd": cwd}));
+    let a = run(&mut e, &["src/lib.rs"]);
+    assert_eq!(a["result"]["data"]["files"], json!([{"file": "src/lib.rs", "lines": 6, "ran": 5, "never_ran": [[3, 3]]}]), "{a}");
+    let text = e.text("tests/it.rs")
+        + "#[test]\nfn odd() {\n    let p = std::process::Command::new(env!(\"CARGO_BIN_EXE_runs\"));\n    assert!({ p }.status().unwrap().success());\n    panic!();\n}\n";
+    e.write("tests/it.rs", &text);
+    let a = run(&mut e, &[]);
+    assert_eq!(
+        (&a["result"]["ok"], &a["result"]["data"]["ran"], &a["result"]["data"]["lines"]),
+        (&json!(false), &json!(9), &json!(9)),
+        "a program that a test starts counts too: {a}"
+    );
+    assert_eq!(run(&mut e, &["--", "odd"])["result"]["data"]["failed"], json!(["test odd ... FAILED"]));
+}

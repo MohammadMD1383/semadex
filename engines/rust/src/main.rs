@@ -9,6 +9,7 @@
 mod analyzer;
 mod cargo;
 mod child;
+mod coverage;
 mod debug;
 
 mod moving;
@@ -73,6 +74,7 @@ struct Engine {
 }
 
 fn main() {
+    coverage::stand_in();
     if std::env::args().nth(1).as_deref() == Some("debug") {
         return debug::main();
     }
@@ -353,6 +355,7 @@ impl Engine {
             "codeAction/resolve" => return self.resolve(p),
             "semadex/expandMacro" => return self.expand(&p),
             "semadex/newErrors" => return self.new_errors(&p),
+            "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
             _ => {}
         }
