@@ -674,7 +674,7 @@ impl Call<'_> {
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
             if files.len() >= WHOLE_PROJECT && !whole.iter().any(|(w, _)| Arc::ptr_eq(w, &s)) {
-                whole.push((s.clone(), s.all_diagnostics()?));
+                whole.push((s.clone(), s.all_diagnostics(&files)?));
             }
             let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
             // A file the report leaves out was not checked, which is not the same as clean.
@@ -962,7 +962,13 @@ impl Call<'_> {
         let all = self.ws.tasks();
         let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
         let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
-        json!({"total": items.len(), "items": items})
+        let mut v = json!({"total": items.len(), "items": items});
+        let folders = self.ws.folders_with_scripts();
+        if !folders.is_empty() {
+            v["more_folders"] = json!(folders.len().saturating_sub(self.limit()));
+            v["folders"] = folders.into_iter().take(self.limit()).map(|(dir, tasks)| json!({"dir": dir, "tasks": tasks})).collect();
+        }
+        v
     }
 
     fn run_task(&self) -> Result<Value> {

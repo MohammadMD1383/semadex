@@ -16,10 +16,11 @@ const SHOWN: usize = 400;
 pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
     let begin = std::time::Instant::now();
     let program = &t.command[0];
+    let dir = t.dir.as_ref().unwrap_or(&ws.root);
     let out = Command::new(program)
         .args(&t.command[1..])
         .args(extra)
-        .current_dir(&ws.root)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
@@ -42,6 +43,7 @@ pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
 }
 
 fn parse(ws: &Workspace, t: &TaskSpec, output: &str) -> Vec<Value> {
+    let dir = t.dir.as_ref().unwrap_or(&ws.root);
     let patterns: Vec<_> = t.problems.iter().filter_map(|p| regex_lite::Regex::new(p).ok()).collect();
     let mut out: Vec<Value> = Vec::new();
     for l in output.lines() {
@@ -55,7 +57,7 @@ fn parse(ws: &Workspace, t: &TaskSpec, output: &str) -> Vec<Value> {
         };
         let mut o = json!({});
         if let Some(f) = get("file") {
-            o["path"] = json!(ws.shown(std::path::Path::new(f)));
+            o["path"] = json!(ws.shown(&dir.join(f)));
         }
         for k in ["line", "col"] {
             if let Some(n) = num(k) {

@@ -170,6 +170,50 @@ fn a_changed_file_is_seen_even_if_only_the_engine_has_it_open() {
 }
 
 #[test]
+fn usages_of_a_method_leave_out_the_classes_beside_it() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", CONFIG),
+        ("src/a.ts", "export interface Animal { speak(): void }\nexport class Pet implements Animal { speak() {} }\nexport class Cat extends Pet { speak() {} }\nexport class Dog extends Pet { speak() {} }\nexport class Lion extends Cat {}\n"),
+        ("src/b.ts", "import { Animal, Cat, Dog, Lion } from './a.js'\nexport function all(a: Animal, c: Cat, d: Dog, l: Lion, x: Cat | Dog) {\n  a.speak()\n  c.speak()\n  d.speak()\n  l.speak()\n  x.speak()\n}\n"),
+    ]);
+    let calls = |v: Vec<String>| v.into_iter().filter(|p| p.starts_with("src/b.ts")).collect::<Vec<_>>();
+    let mut ask = |start: usize| {
+        let uri = e.uri("src/a.ts");
+        let line = std::fs::read_to_string(e.root.join("src/a.ts")).unwrap().lines().nth(start).unwrap().find("speak").unwrap();
+        let at = json!({"textDocument": {"uri": uri}, "position": {"line": start, "character": line}});
+        let mut p = at.clone();
+        p["context"] = json!({"includeDeclaration": false});
+        let r = e.ask("textDocument/references", p);
+        let item = e.ask("textDocument/prepareCallHierarchy", at)[0].clone();
+        let from = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let ranges = from[0]["fromRanges"].as_array().map_or(0, Vec::len);
+        (calls(e.places(&r)), ranges)
+    };
+    assert_eq!(ask(2), (["3", "4", "6", "7"].map(|l| format!("src/b.ts:{l}")).to_vec(), 4));
+    assert_eq!(ask(0).0.len(), 5);
+}
+
+#[test]
+fn an_outline_tells_overloads_apart() {
+    let mut e = Engine::on(&[("a.ts", "export class A {\n  get(k: string): string;\n  get(\n    k: number,\n  ): number;\n  get(k: any) { return k; }\n}\nexport const f = async <T,>(a: T) => a;\nexport const g = function* (n = 1) { yield n; };\n")]);
+    let uri = e.uri("a.ts");
+    let r = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let details = |v: &Value| v.as_array().unwrap().iter().map(|s| s["detail"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+    assert_eq!(details(&r[0]["children"]), ["(k: string): string", "(k: number): number", "(k: any)"]);
+    assert_eq!(details(&r)[1..], ["<T,>(a: T)", "* (n = 1)"]);
+}
+
+#[test]
+fn declarations_of_the_language_are_files() {
+    let mut e = Engine::on(&[("a.ts", "export const a = [1].flatMap(x => x);\n")]);
+    let r = e.at("textDocument/definition", "a.ts", "flatMap", json!({}));
+    let r = if r.is_array() { r[0].clone() } else { r };
+    let uri = r["uri"].as_str().or(r["targetUri"].as_str()).unwrap();
+    let text = std::fs::read_to_string(uri.trim_start_matches("file://")).unwrap();
+    assert!(text.contains("flatMap<"), "{uri}");
+}
+
+#[test]
 fn types_know_their_direct_parents_and_children() {
     let mut e = monorepo();
     let mut near = |file: &str, name: &str, step: &str| {
@@ -200,6 +244,29 @@ fn files_outside_every_config_get_syntax_errors_only() {
     let uri = e.uri("x.ts");
     let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
     assert_eq!(r["items"][0]["code"], 2322, "without any config the defaults are all there is");
+}
+
+#[test]
+fn a_whole_project_is_checked_in_one_request() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}, "include": ["src"]}"#),
+        ("src/good.ts", "export const n = 1;\n"),
+        ("src/bad.ts", "import { n } from './good';\nexport const s: string = n;\n"),
+        ("outside.ts", "const s: string = 1;\n"),
+    ]);
+    let mut found = |params: Value| {
+        let r = e.ask("workspace/diagnostic", params);
+        let one = |f: &Value| {
+            let errors = f["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1).count();
+            (f["uri"].as_str().unwrap().rsplit('/').next().unwrap().to_owned(), errors)
+        };
+        let mut all: Vec<_> = r["items"].as_array().unwrap().iter().map(one).collect();
+        all.sort();
+        all
+    };
+    // The file outside of every project is missing, so nobody takes it for clean.
+    assert_eq!(found(json!({"previousResultIds": []})), [("bad.ts".to_owned(), 1), ("good.ts".to_owned(), 0)]);
+    assert_eq!(found(json!({"previousResultIds": [], "files": []})), []);
 }
 
 #[test]

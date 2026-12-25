@@ -69,7 +69,9 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
-one plugin can serve several build tools. Tasks run in the project root with the caller's
+one plugin can serve several build tools. `semadex run some/folder:test` looks for `when` and
+`scripts` in that folder, for `when` in the root as well, and runs the task there. Other tasks run
+in the project root. All have the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the
 groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
 one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable
@@ -194,9 +196,10 @@ title. These help an agent:
 `"certain"`, says that every error reported is real but some may be missing; `check` then points to
 `verify`. **A false error is worse than a missing one**: an agent will try to fix it.
 
-A `workspace/diagnostic` report should list every file it checked, clean ones with no items, and all
-severities. Files it leaves out are asked for one by one, which is slow but never reports an unchecked
-file as clean.
+A `workspace/diagnostic` request has `files`, the URIs that matter, besides the standard's
+parameters; an engine can look at those only. The report should list every file it checked, clean ones
+with no items, and all severities. Files it leaves out are asked for one by one, which is slow but
+never reports an unchecked file as clean.
 
 `severity`, `code`, `source`, `message` and `relatedInformation` are passed on. Files that belong to
 several projects should be checked in each, with duplicates merged by the engine.
