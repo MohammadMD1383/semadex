@@ -89,7 +89,8 @@ name = "format"
 when = "mago.toml"
 command = ["mago", "format"]
 
-# The whole program: the analyser the project is set up for, else PHP's own parser.
+# The whole program: the analyser the project is set up for, else PHP's own parser. It takes
+# several files at once from PHP 8.3 on. Its exit code 255 would end xargs, hence `exit 1`.
 
 [[task]]
 name = "verify"
@@ -124,13 +125,37 @@ problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P
 [[task]]
 name = "verify"
 when = "composer.json"
-command = ["sh", "-c", "find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | xargs -0 -n 1 -P 2 php -l"]
+command = ["sh", "-c", '''
+n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+
+[[task]]
+name = "verify"
+when = "*.php"
+command = ["sh", "-c", '''
+n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
 problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "syntax"
 when = "composer.json"
-command = ["sh", "-c", "find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | xargs -0 -n 1 -P 2 php -l"]
+command = ["sh", "-c", '''
+n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+
+[[task]]
+name = "syntax"
+when = "*.php"
+command = ["sh", "-c", '''
+n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
 problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]

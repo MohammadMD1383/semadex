@@ -168,7 +168,7 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## PHP
 
-PHP 7.4 to 8.6, for projects with a `composer.json`.
+PHP 7.4 to 8.6, with or without a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
   depends on a value or on a type that only a docblock gives is a warning or an info.
@@ -178,6 +178,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
+  of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
 - `fixes` on a name that nothing declares creates the class, method, property, constant or function,
   with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
