@@ -271,7 +271,7 @@ fn function_at(e: &Engine, l: &Value) -> Option<(String, String, String)> {
 }
 
 /// The text of the JSDoc comment that ends right before `at`.
-fn comment_before(source: &str, at: usize) -> String {
+pub fn comment_before(source: &str, at: usize) -> String {
     let before = source[..at].trim_end();
     let Some(inside) = before.strip_suffix("*/").and_then(|b| b.rfind("/**").map(|i| &b[i + 3..])) else { return String::new() };
     let lines = inside.lines().map(|l| {

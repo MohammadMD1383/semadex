@@ -4,12 +4,14 @@
 //! Messages from the core pass through `Engine::core_says`. Most go on to tsrs unchanged; a few
 //! are answered here, or held back until the projects they concern are loaded.
 
+mod api;
 mod calls;
 mod commonjs;
 mod compat;
 mod debug;
 mod docs;
 mod format;
+mod graph;
 mod heritage;
 mod libraries;
 mod outline;
@@ -17,6 +19,7 @@ mod projects;
 mod refactor;
 mod siblings;
 mod syntax;
+mod tasks;
 mod text;
 mod uncovered;
 mod untyped;
@@ -220,6 +223,7 @@ impl Engine {
             | "codeAction/resolve"
             | "textDocument/documentSymbol"
             | "workspace/diagnostic"
+            | "semadex/task"
             | "textDocument/formatting" => {
                 let e = self.clone();
                 let run = move || {
@@ -284,11 +288,18 @@ impl Engine {
             "textDocument/codeAction" => Some(refactor::offer(self, p)),
             "codeAction/resolve" => refactor::resolve(self, p),
             "textDocument/diagnostic" => Some(self.diagnostics(p)),
+            "semadex/task" => Some(tasks::run(self, p)),
             "workspace/diagnostic" => Some(Ok(self.all_diagnostics(p))),
             "textDocument/documentSymbol" => Some(outline::symbols(self, p)),
             "textDocument/formatting" => format::with_project_tool(self, p["textDocument"]["uri"].as_str()?),
             _ => None,
         }
+    }
+
+    /// Who uses what, over all projects, as the disk has them.
+    pub fn graph(&self) -> graph::Graph {
+        let files = self.projects.lock().unwrap().everything(self.root());
+        graph::Graph::new(self.root(), &files)
     }
 
     fn usages(&self, p: &Value) -> Answer {

@@ -383,6 +383,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "js-engine"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "ignore",
  "libc",
  "mimalloc-safe 0.1.49",
@@ -403,6 +404,7 @@ dependencies = [
  "tsrs_lint",
  "tsrs_lsp",
  "tsrs_lsproto",
+ "tsrs_module",
  "tsrs_parser",
  "tsrs_scanner",
  "tsrs_tsoptions",

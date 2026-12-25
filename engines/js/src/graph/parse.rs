@@ -1,0 +1,609 @@
+//! What one file takes from others and gives to them, read from its syntax alone.
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+/// What is used of a module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Wanted {
+    Name(String),
+    /// Everything it exports, or it can't be told what.
+    All,
+    /// It only has to run.
+    Nothing,
+}
+
+/// When a file needs another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum When {
+    /// Before it runs itself.
+    First,
+    /// While it runs.
+    Later,
+    /// Only for its types, which are gone at run time.
+    Never,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Import {
+    pub from: String,
+    pub wanted: Vec<Wanted>,
+    pub line: usize,
+    pub when: When,
+    pub require: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Export {
+    pub name: String,
+    pub kind: &'static str,
+    pub line: usize,
+    /// Its own file uses it as well.
+    pub used_here: bool,
+    /// The function whose call gives the value: calling it may be what counts.
+    pub made_by: Option<String>,
+    /// Its comment has the tag `@public`.
+    pub public: bool,
+}
+
+/// `export { from as name } from "module"`. Without a name: `export * from "module"`.
+#[derive(Debug, PartialEq)]
+pub struct Passed {
+    pub name: Option<String>,
+    pub wanted: Wanted,
+    pub from: String,
+    pub line: usize,
+    pub at_load: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct Parsed {
+    pub imports: Vec<Import>,
+    pub exports: Vec<Export>,
+    pub passed: Vec<Passed>,
+    /// Strings that may name files, with whether the file is only replaced by a mock.
+    pub strings: Vec<(String, bool)>,
+    /// Calls `test(..)` or the like at the top.
+    pub tests: bool,
+    /// Has imports or exports.
+    pub module: bool,
+}
+
+const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify", "Deno"];
+/// Files with other languages around their scripts.
+pub const MIXED: [&str; 4] = ["vue", "svelte", "astro", "mdx"];
+
+/// How a name of an import is used in the file.
+#[derive(Default)]
+struct Uses {
+    /// Only `ns.member`, with these members.
+    members: BTreeSet<String>,
+    whole: bool,
+    /// Used other than as a type.
+    value: bool,
+}
+
+#[derive(Default)]
+struct Visitor {
+    names: HashMap<String, Uses>,
+    imports: Vec<Import>,
+    strings: Vec<(String, bool)>,
+    lines: Vec<usize>,
+    in_type: usize,
+}
+
+/// A string without a half of a surrogate pair, which no file is named after.
+fn value<'b>(s: &'b StringLiteral) -> &'b str {
+    s.value.as_str().unwrap_or("")
+}
+
+fn line_of(lines: &[usize], at: u32) -> usize {
+    lines.partition_point(|&l| l <= at as usize)
+}
+
+/// The names taken by `{ a, b: c }`, or `None` with a rest or a computed key.
+fn taken(pattern: &BindingPattern) -> Option<Vec<Wanted>> {
+    let BindingPattern::ObjectPattern(o) = pattern else { return None };
+    if o.rest.is_some() {
+        return None;
+    }
+    o.properties.iter().map(|p| p.key.static_name().and_then(|n| Some(Wanted::Name(n.as_str()?.to_owned())))).collect()
+}
+
+/// `require("x")` or `import("x")`, awaited or not, and whether it is the first.
+fn loads<'b>(e: &'b Expression) -> Option<(&'b str, u32, bool)> {
+    match e.get_inner_expression() {
+        Expression::AwaitExpression(a) => loads(&a.argument),
+        Expression::ImportExpression(i) => match i.source.get_inner_expression() {
+            Expression::StringLiteral(s) => Some((value(s), i.span.start, false)),
+            _ => None,
+        },
+        Expression::CallExpression(c) => c.common_js_require().map(|s| (value(s), c.span.start, true)),
+        _ => None,
+    }
+}
+
+impl Visitor {
+    fn import(&mut self, (from, at, require): (&str, u32, bool), wanted: Vec<Wanted>) {
+        let when = if require { When::First } else { When::Later };
+        self.imports.push(Import { from: from.into(), wanted, line: line_of(&self.lines, at), when, require });
+    }
+
+    fn string(&mut self, s: &str, mocked: bool) {
+        // Paths and globs. Everything else that has a dot or a slash is not found on the disk later.
+        if s.len() < 300 && s.contains(['.', '/']) && !s.contains(char::is_whitespace) && !s.contains("://") {
+            self.strings.push((s.to_owned(), mocked));
+        }
+    }
+
+    fn member(&mut self, name: &str, member: &str) {
+        let value = self.in_type == 0;
+        let uses = self.names.entry(name.to_owned()).or_default();
+        uses.members.insert(member.to_owned());
+        uses.value |= value;
+    }
+}
+
+impl<'a> Visit<'a> for Visitor {
+    fn visit_import_declaration(&mut self, _: &ImportDeclaration<'a>) {}
+    fn visit_export_from_declaration(&mut self, _: &ExportFromDeclaration<'a>) {}
+    fn visit_export_all_declaration(&mut self, _: &ExportAllDeclaration<'a>) {}
+
+    fn visit_export_named_declaration(&mut self, d: &ExportNamedDeclaration<'a>) {
+        // Exporting a name is no use of it, but an imported module goes on to others whole.
+        for s in &d.specifiers {
+            let uses = self.names.entry(s.local.name().to_string()).or_default();
+            uses.whole = true;
+            uses.value |= !d.export_kind.is_type() && !s.export_kind.is_type();
+        }
+    }
+
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        let value = self.in_type == 0;
+        let uses = self.names.entry(i.name.to_string()).or_default();
+        uses.whole = true;
+        uses.value |= value;
+    }
+
+    fn visit_ts_type_name(&mut self, n: &TSTypeName<'a>) {
+        self.in_type += 1;
+        walk::walk_ts_type_name(self, n);
+        self.in_type -= 1;
+    }
+
+    fn visit_ts_qualified_name(&mut self, q: &TSQualifiedName<'a>) {
+        match &q.left {
+            TSTypeName::IdentifierReference(i) => self.member(&i.name, &q.right.name),
+            _ => walk::walk_ts_qualified_name(self, q),
+        }
+    }
+
+    fn visit_jsx_member_expression(&mut self, m: &JSXMemberExpression<'a>) {
+        match &m.object {
+            JSXMemberExpressionObject::IdentifierReference(i) => self.member(&i.name, &m.property.name),
+            _ => walk::walk_jsx_member_expression(self, m),
+        }
+    }
+
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        if let Expression::Identifier(i) = m.object.get_inner_expression() {
+            self.member(&i.name, &m.property.name);
+        } else if let Some(load) = loads(&m.object) {
+            self.import(load, vec![Wanted::Name(m.property.name.to_string())]);
+        } else {
+            walk::walk_static_member_expression(self, m);
+        }
+    }
+
+    fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
+        if let Some((load, names)) = d.init.as_ref().and_then(loads).zip(taken(&d.id)) {
+            self.import(load, names);
+        } else {
+            walk::walk_variable_declarator(self, d);
+        }
+    }
+
+    fn visit_import_expression(&mut self, i: &ImportExpression<'a>) {
+        if let Expression::StringLiteral(s) = i.source.get_inner_expression() {
+            self.import((value(s), i.span.start, false), vec![Wanted::All]);
+        } else {
+            walk::walk_import_expression(self, i);
+        }
+    }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        if let Some(s) = c.common_js_require() {
+            return self.import((value(s), c.span.start, true), vec![Wanted::All]);
+        }
+        if let Expression::StaticMemberExpression(m) = &c.callee {
+            // `import("x").then((m) => m.name)`, `.then(({ name }) => ..)`
+            if let Some(load) = loads(&m.object).filter(|_| m.property.name == "then")
+                && let Some(Argument::ArrowFunctionExpression(f)) = c.arguments.first()
+                && let Some(p) = f.params.items.first()
+            {
+                let only = || {
+                    let BindingPattern::BindingIdentifier(p) = &p.pattern else { return None };
+                    let mut inside = Visitor::default();
+                    inside.visit_arrow_function_body(&f.body);
+                    let uses = inside.names.remove(p.name.as_str())?;
+                    (!uses.whole).then(|| uses.members.into_iter().map(Wanted::Name).collect())
+                };
+                self.import(load, taken(&p.pattern).or_else(only).unwrap_or_else(|| vec![Wanted::All]));
+                return self.visit_arguments(&c.arguments);
+            }
+            if matches!(m.property.name.as_str(), "mock" | "unmock" | "doMock" | "dontMock" | "unstable_mockModule")
+                && let Some(Argument::StringLiteral(s)) = c.arguments.first()
+            {
+                self.string(value(s), true);
+                self.visit_expression(&c.callee);
+                return c.arguments.iter().skip(1).for_each(|a| self.visit_argument(a));
+            }
+        }
+        walk::walk_call_expression(self, c);
+    }
+
+    fn visit_ts_import_type(&mut self, t: &TSImportType<'a>) {
+        let mut q = t.qualifier.as_ref();
+        while let Some(TSImportTypeQualifier::QualifiedName(n)) = q {
+            q = Some(&n.left);
+        }
+        let wanted = match q {
+            Some(TSImportTypeQualifier::Identifier(i)) => Wanted::Name(i.name.to_string()),
+            _ => Wanted::All,
+        };
+        self.import((value(&t.source), t.span.start, false), vec![wanted]);
+        self.imports.last_mut().expect("just added").when = When::Never;
+        if let Some(a) = &t.type_arguments {
+            self.visit_ts_type_parameter_instantiation(a);
+        }
+    }
+
+    fn visit_string_literal(&mut self, s: &StringLiteral<'a>) {
+        self.string(value(s), false);
+    }
+
+    fn visit_template_element(&mut self, t: &TemplateElement<'a>) {
+        if let Some(s) = t.value.cooked.as_ref().and_then(|s| s.as_str()) {
+            self.string(s, false);
+        }
+    }
+}
+
+fn declared<'b>(d: &'b Declaration, out: &mut Vec<(&'b str, &'static str, u32)>) {
+    fn bound<'b>(p: &'b BindingPattern, kind: &'static str, out: &mut Vec<(&'b str, &'static str, u32)>) {
+        match p {
+            BindingPattern::BindingIdentifier(i) => out.push((i.name.as_str(), kind, i.span.start)),
+            BindingPattern::ObjectPattern(o) => {
+                o.properties.iter().for_each(|p| bound(&p.value, kind, out));
+                o.rest.iter().for_each(|r| bound(&r.argument, kind, out));
+            }
+            BindingPattern::ArrayPattern(a) => {
+                a.elements.iter().filter_map(|e| e.as_binding_pattern()).for_each(|p| bound(p, kind, out));
+                a.rest.iter().for_each(|r| bound(&r.argument, kind, out));
+            }
+            BindingPattern::AssignmentPattern(a) => bound(&a.left, kind, out),
+        }
+    }
+    let mut one = |i: &'b BindingIdentifier, kind| out.push((i.name.as_str(), kind, i.span.start));
+    match d {
+        Declaration::VariableDeclaration(v) => {
+            for d in &v.declarations {
+                let function = d.init.as_ref().is_some_and(|i| {
+                    matches!(i.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+                });
+                bound(&d.id, if function { "function" } else if v.kind.is_const() { "constant" } else { "variable" }, out);
+            }
+        }
+        Declaration::FunctionDeclaration(f) => f.id.iter().for_each(|i| one(i, "function")),
+        Declaration::ClassDeclaration(c) => c.id.iter().for_each(|i| one(i, "class")),
+        Declaration::TSTypeAliasDeclaration(t) => one(&t.id, "type"),
+        Declaration::TSInterfaceDeclaration(i) => one(&i.id, "interface"),
+        Declaration::TSEnumDeclaration(e) => one(&e.id, "enum"),
+        Declaration::TSImportEqualsDeclaration(i) => one(&i.id, "import"),
+        Declaration::TSNamespaceDeclaration(n) => {
+            // `namespace a.b` declares `a`.
+            let name = n.id.span();
+            out.push(("", "namespace", name.start));
+        }
+        _ => {}
+    }
+}
+
+/// `register` for the `a` of `const a = register(..)`.
+fn maker(d: &Declaration, name: &str) -> Option<String> {
+    let Declaration::VariableDeclaration(v) = d else { return None };
+    let is_it = |p: &BindingPattern| matches!(p, BindingPattern::BindingIdentifier(i) if i.name == name);
+    match v.declarations.iter().find(|d| is_it(&d.id))?.init.as_ref()?.get_inner_expression() {
+        Expression::CallExpression(c) => match &c.callee {
+            Expression::Identifier(i) => Some(i.name.to_string()),
+            Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The scripts of a file in another language, with everything else blanked, so that lines stay.
+fn scripts(file: &Path, text: &str) -> Vec<String> {
+    let blank = |upto: usize| text[..upto].chars().filter(|c| *c == '\n').collect::<String>();
+    let mut out = Vec::new();
+    match file.extension().and_then(|e| e.to_str()) {
+        Some("mdx") => {
+            let line = |l: &str| if l.starts_with("import ") || l.starts_with("export ") { format!("{l}\n") } else { "\n".into() };
+            out.push(text.lines().map(line).collect());
+        }
+        Some("astro") => {
+            if let Some((code, _)) = text.strip_prefix("---").and_then(|t| t.split_once("\n---")) {
+                out.push(code.to_owned());
+            }
+        }
+        _ => {}
+    }
+    let mut at = 0;
+    while let Some(i) = text[at..].find("<script") {
+        let open = at + i;
+        let Some(begin) = text[open..].find('>').map(|j| open + j + 1) else { break };
+        let end = text[begin..].find("</script").map_or(text.len(), |j| begin + j);
+        if let Some(src) = text[open..begin].split_once("src=").map(|(_, s)| s.trim_matches(['"', '\'', '>', '/', ' '])) {
+            out.push(format!("{}import {src:?}", blank(open)));
+        }
+        out.push(blank(begin) + &text[begin..end]);
+        at = end;
+    }
+    out
+}
+
+pub fn parse(file: &Path, text: &str) -> Parsed {
+    let mixed = file.extension().and_then(|e| e.to_str()).is_some_and(|e| MIXED.contains(&e));
+    if mixed {
+        let mut all = Parsed::default();
+        for s in scripts(file, text) {
+            // The markup uses what is imported, so nothing is known about how.
+            let one = script(&s, SourceType::tsx(), true);
+            all.imports.extend(one.imports);
+            all.passed.extend(one.passed);
+            all.strings.extend(one.strings);
+        }
+        return all;
+    }
+    let kind = SourceType::from_path(file).unwrap_or_default();
+    // Plain .js files can hold JSX.
+    script(text, if kind.is_typescript() { kind } else { kind.with_jsx(true) }, false)
+}
+
+fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, kind).parse();
+    let lines: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let mut v = Visitor { lines, ..Default::default() };
+    v.visit_program(&parsed.program);
+    let mut out = Parsed { imports: v.imports, strings: v.strings, ..Default::default() };
+    let line = |at: u32| line_of(&v.lines, at);
+    // `/// <reference path="..." />`
+    for l in text.lines().take_while(|l| l.starts_with("//") || l.trim().is_empty()) {
+        if let Some(p) = l.strip_prefix("///").and_then(|l| l.split_once("path=")).and_then(|(_, p)| p.split(['"', '\'']).nth(1)) {
+            let from = if p.starts_with('.') { p.to_owned() } else { format!("./{p}") };
+            out.imports.push(Import { from, wanted: vec![Wanted::All], line: 1, when: When::Never, require: false });
+        }
+    }
+    let mut imported: HashMap<&str, (&str, Wanted, usize)> = HashMap::new();
+    let mut declared_at: HashMap<&str, (&'static str, u32)> = HashMap::new();
+    for s in &parsed.program.body {
+        if let Some(d) = s.as_declaration() {
+            let mut names = Vec::new();
+            declared(d, &mut names);
+            names.into_iter().for_each(|(n, k, at)| _ = declared_at.entry(n).or_insert((k, at)));
+        }
+    }
+    let export = |name: &str, local: Option<&str>, kind: &'static str, at: u32, statement: u32| {
+        let before = text[..statement as usize].trim_end();
+        let comment = before.ends_with("*/").then(|| before.rfind("/**").map(|i| &before[i..])).flatten();
+        Export {
+            name: name.into(),
+            kind,
+            line: line(at),
+            used_here: local.is_some_and(|l| v.names.contains_key(l)),
+            made_by: None,
+            public: comment.is_some_and(|c| c.contains("@public")),
+        }
+    };
+    for s in &parsed.program.body {
+        match s {
+            Statement::ImportDeclaration(d) => {
+                let types = d.import_kind.is_type();
+                let from = value(&d.source);
+                let (mut wanted, mut value) = (Vec::new(), d.specifiers.is_none());
+                for s in d.specifiers.iter().flatten() {
+                    let (local, want, types) = match s {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            (&s.local, Wanted::Name(s.imported.name().to_string()), types || s.import_kind.is_type())
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, Wanted::Name("default".into()), types),
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (&s.local, Wanted::All, types),
+                    };
+                    let name = local.name.as_str();
+                    let uses = v.names.get(name);
+                    value |= !types && (markup || uses.is_some_and(|u| u.value));
+                    imported.insert(name, (from, want.clone(), line(d.span.start)));
+                    match uses {
+                        Some(u) if want == Wanted::All && !u.whole && !markup => {
+                            wanted.extend(u.members.iter().cloned().map(Wanted::Name));
+                        }
+                        _ => wanted.push(want),
+                    }
+                }
+                if wanted.is_empty() {
+                    wanted.push(Wanted::Nothing);
+                }
+                out.imports.push(Import { from: from.into(), wanted, line: line(d.span.start), when: if value { When::First } else { When::Never }, require: false });
+            }
+            Statement::TSImportEqualsDeclaration(d) => {
+                if let TSModuleReference::ExternalModuleReference(r) = &d.module_reference {
+                    let when = if d.import_kind.is_type() { When::Never } else { When::First };
+                    out.imports.push(Import {
+                        from: value(&r.expression).to_owned(),
+                        wanted: vec![Wanted::All],
+                        line: line(d.span.start),
+                        when,
+                        require: true,
+                    });
+                }
+            }
+            Statement::ExportAllDeclaration(d) => out.passed.push(Passed {
+                name: d.exported.as_ref().map(|n| n.name().to_string()),
+                wanted: Wanted::All,
+                from: value(&d.source).to_owned(),
+                line: line(d.span.start),
+                at_load: !d.export_kind.is_type(),
+            }),
+            Statement::ExportFromDeclaration(d) => {
+                for s in &d.specifiers {
+                    out.passed.push(Passed {
+                        name: Some(s.exported.name().to_string()),
+                        wanted: Wanted::Name(s.local.name().to_string()),
+                        from: value(&d.source).to_owned(),
+                        line: line(s.span.start),
+                        at_load: !d.export_kind.is_type() && !s.export_kind.is_type(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &parsed.program.body {
+        match s {
+            Statement::ExportDeclaration(d) => {
+                let mut names = Vec::new();
+                declared(&d.declaration, &mut names);
+                for (name, kind, at) in names {
+                    let name = if kind == "namespace" { crate::text::word_at(text, at as usize) } else { name };
+                    // Overloads and merged declarations are one export.
+                    if !out.exports.iter().any(|e| e.name == name) {
+                        out.exports.push(Export { made_by: maker(&d.declaration, name), ..export(name, Some(name), kind, at, d.span.start) });
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(d) => {
+                for s in &d.specifiers {
+                    let (local, name) = (s.local.name(), s.exported.name());
+                    if let Some((from, wanted, _)) = imported.get(local.as_str()) {
+                        let at_load = !d.export_kind.is_type() && !s.export_kind.is_type();
+                        let (from, wanted) = ((*from).to_owned(), wanted.clone());
+                        out.passed.push(Passed { name: Some(name.to_string()), wanted, from, line: line(s.span.start), at_load });
+                    } else {
+                        let (kind, at) = declared_at.get(local.as_str()).copied().unwrap_or(("name", s.span.start));
+                        // Every exported name counts as used, so the file is searched for a second one.
+                        let mut e = export(&name, None, kind, at, d.span.start);
+                        e.used_here = crate::text::mentions(text, &local).count() > 2;
+                        out.exports.push(e);
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(d) => {
+                let (kind, local) = match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => ("function", f.id.as_ref().map(|i| i.name.as_str())),
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => ("class", c.id.as_ref().map(|i| i.name.as_str())),
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => ("interface", Some(i.id.name.as_str())),
+                    _ => ("value", None),
+                };
+                out.exports.push(export("default", local, kind, d.span.start, d.span.start));
+            }
+            Statement::TSExportAssignment(d) => out.exports.push(export("export =", None, "value", d.span.start, d.span.start)),
+            Statement::ExpressionStatement(e) => {
+                let mut callee = match &e.expression {
+                    Expression::CallExpression(c) => &c.callee,
+                    _ => continue,
+                };
+                // `test.each(..)(..)`, `describe.only(..)`
+                loop {
+                    callee = match callee {
+                        Expression::CallExpression(c) => &c.callee,
+                        Expression::StaticMemberExpression(m) => &m.object,
+                        Expression::TaggedTemplateExpression(t) => &t.tag,
+                        _ => break,
+                    };
+                }
+                out.tests |= matches!(callee, Expression::Identifier(i) if TESTS.contains(&i.name.as_str()));
+            }
+            _ => {}
+        }
+    }
+    out.module = parsed.program.body.iter().any(|s| s.as_module_declaration().is_some());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(text: &str) -> Parsed {
+        parse(Path::new("/a.tsx"), text)
+    }
+
+    fn wanted(text: &str) -> Vec<Vec<Wanted>> {
+        of(text).imports.into_iter().map(|i| i.wanted).collect()
+    }
+
+    fn names(names: &[&str]) -> Vec<Wanted> {
+        names.iter().map(|n| Wanted::Name((*n).to_owned())).collect()
+    }
+
+    #[test]
+    fn only_what_is_used_of_a_module_is_wanted() {
+        assert_eq!(wanted("import a, { b as c } from 'x'"), [names(&["default", "b"])]);
+        assert_eq!(wanted("import * as n from 'x'; n.a(); let v: n.B; <n.C />"), [names(&["B", "C", "a"])]);
+        assert_eq!(wanted("import * as n from 'x'; n.a(n)"), [[Wanted::All]]);
+        assert_eq!(wanted("import 'x'"), [[Wanted::Nothing]]);
+        assert_eq!(wanted("const { a, b: c } = require('x'); require('y').d"), [names(&["a", "b"]), names(&["d"])]);
+        assert_eq!(wanted("import('x').then((m) => m.a); import('x').then(({ b }) => b)"), [names(&["a"]), names(&["b"])]);
+        assert_eq!(wanted("let a: import('x').B.C; let b: typeof import('x')"), [names(&["B"]), vec![Wanted::All]]);
+    }
+
+    #[test]
+    fn imports_of_types_are_gone_at_run_time() {
+        let when = |t: &str| of(t).imports[0].when;
+        assert!(["import { A } from 'x'; let a: A", "import type { A } from 'x'", "let a: import('x').A"].iter().all(|t| when(t) == When::Never));
+        assert!(["import { A } from 'x'; new A()", "import 'x'", "require('x')"].iter().all(|t| when(t) == When::First));
+        assert_eq!(when("import('x')"), When::Later);
+    }
+
+    #[test]
+    fn exports_know_what_they_are_and_whether_their_file_uses_them() {
+        let p = of("export const a = 1, b = () => a\n/** @public */\nexport class C {}\nfunction d() {}\nexport { d as e }\nexport namespace N.M {}");
+        let e: Vec<_> = p.exports.iter().map(|e| (e.name.as_str(), e.kind, e.line, e.used_here, e.public)).collect();
+        let expected = [
+            ("a", "constant", 1, true, false),
+            ("b", "function", 1, false, false),
+            ("C", "class", 3, false, true),
+            ("N", "namespace", 6, false, false),
+        ];
+        assert_eq!(e.iter().filter(|e| e.0 != "e").copied().collect::<Vec<_>>(), expected);
+        assert!(e.contains(&("e", "function", 4, false, false)));
+    }
+
+    #[test]
+    fn exports_that_are_passed_on() {
+        let p = of("import { a } from 'x'; export { a as b }; export * from 'y'; export { default as c } from 'z'");
+        let e: Vec<_> = p.passed.iter().map(|p| (p.name.as_deref(), p.wanted.clone(), p.from.as_str())).collect();
+        let name = |n: &str| Wanted::Name(n.into());
+        assert_eq!(e, [(None, Wanted::All, "y"), (Some("c"), name("default"), "z"), (Some("b"), name("a"), "x")]);
+    }
+
+    #[test]
+    fn scripts_in_other_languages_keep_their_lines() {
+        let p = parse(Path::new("/a.vue"), "<template/>\n<script setup lang=\"ts\">\nimport B from './b.vue'\n</script>\n<script src=\"./c.ts\"></script>");
+        let i: Vec<_> = p.imports.iter().map(|i| (i.from.as_str(), i.line)).collect();
+        assert_eq!(i, [("./b.vue", 3), ("./c.ts", 5)]);
+    }
+
+    #[test]
+    fn tests_are_told_by_their_calls() {
+        assert!(of("describe.each([1])('x', () => {})").tests && of("test('x', () => {})").tests);
+        assert!(!of("const it = 1; run('x')").tests);
+    }
+}
