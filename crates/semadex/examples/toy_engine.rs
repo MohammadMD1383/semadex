@@ -186,7 +186,12 @@ fn main() {
                 parents(&files, &words, of).into_iter().map(item).collect()
             }
             "textDocument/definition" => named(true).map(Word::location).collect(),
-            "textDocument/references" => named(false).map(Word::location).collect(),
+            "textDocument/references" => {
+                if here.is_some_and(|w| w.name.starts_with("far")) {
+                    send(json!({"jsonrpc": "2.0", "method": "semadex/partial", "params": {"message": "the moon was not searched"}}));
+                }
+                named(false).map(Word::location).collect()
+            }
             "textDocument/rename" => {
                 let mut changes: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
                 for w in named(true).chain(named(false)) {

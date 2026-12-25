@@ -36,6 +36,25 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
+    let said: Vec<(Arc<Session>, usize)> = ws.sessions().into_iter().map(|s| (s.clone(), s.client.partial(0).len())).collect();
+    let mut answer = answer(&c, op);
+    let since = |s: &Arc<Session>| said.iter().find(|(o, _)| Arc::ptr_eq(o, s)).map_or(0, |o| o.1);
+    let mut left_out: Vec<String> = ws.sessions().iter().flat_map(|s| s.client.partial(since(s))).collect();
+    left_out.dedup();
+    match &mut answer {
+        _ if left_out.is_empty() => {}
+        Ok(v) if v.is_object() => {
+            let mut all = v["notices"].as_array().cloned().unwrap_or_default();
+            all.extend(left_out.into_iter().map(Value::from));
+            v["notices"] = Value::Array(all);
+        }
+        Err(e) => left_out.iter().for_each(|n| e.message += &format!("\nnote: {n}")),
+        _ => {}
+    }
+    answer
+}
+
+fn answer(c: &Call, op: &str) -> Result<Value> {
     match op {
         "outline" => c.outline(),
         "search" => c.search(),

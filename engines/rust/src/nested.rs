@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 /// More workspaces than this are not loaded for one question.
 const MOST: usize = 8;
+/// A workspace of more packages takes minutes and gigabytes to index, too much for a question about another one.
+const LARGE: usize = 200;
 /// So many places with the right name are looked at in one workspace.
 const PLACES: usize = 50;
 
@@ -114,6 +116,12 @@ fn first(v: &Value) -> &Value {
     if v.is_array() { &v[0] } else { v }
 }
 
+/// How many packages a workspace builds with, if Cargo has worked that out.
+fn packages_locked(workspace: &Path) -> Option<usize> {
+    let lock = std::fs::read_to_string(workspace.join("Cargo.lock")).ok()?;
+    Some(lock.matches("[[package]]").count())
+}
+
 /// One place to ask about the same item, in the index of another workspace.
 struct Site {
     workspace: PathBuf,
@@ -168,7 +176,7 @@ impl Engine {
         }
         for w in found.iter().take(MOST) {
             if let Err(m) = self.load_workspace(ridx, w) {
-                self.warn(&m);
+                self.left_out(&m);
             }
         }
     }
@@ -232,12 +240,26 @@ impl Engine {
             }
         }
         for (i, (w, files)) in mentions.into_iter().enumerate() {
-            let loaded = if i < MOST { self.load_workspace(ridx, &w) } else { Err(format!("{} was not looked at", w.display())) };
+            let shown = w.strip_prefix(main).unwrap_or(&w).display();
+            let size = packages_locked(&w).or_else(|| packages_locked(main)).unwrap_or(0);
+            let large = size > LARGE && !w.join("target/ridx/ridx_manifest.json").is_file() && self.needs_loading(ridx, &w)?;
+            let loaded = if large {
+                Err(format!(
+                    "{shown} is a workspace of its own with {size} packages and has no index yet; a query about one of its files makes it"
+                ))
+            } else if i < MOST {
+                self.load_workspace(ridx, &w)
+            } else {
+                Err(format!("{shown} was not looked at"))
+            };
             if let Err(m) = loaded {
-                if whole && m.contains("still being indexed") {
-                    return Err(failure(m));
+                if whole && (large || m.contains("still being indexed")) {
+                    return Err(failure(format!("{m}. `{name}` is mentioned there")));
                 }
-                self.warn(&format!("{m}. `{name}` is mentioned there, in {}", files[0].0.display()));
+                self.left_out(&format!(
+                    "{m}. `{name}` is mentioned there, in {}",
+                    files[0].0.strip_prefix(main).unwrap_or(&files[0].0).display()
+                ));
                 continue;
             }
             let places = files.iter().flat_map(|(f, t)| words(t, name).map(move |i| (json!(text::uri(f)), text::position(t, i))));

@@ -422,3 +422,40 @@ fn a_workspace_beside_the_main_one_is_part_of_the_project() {
     assert_eq!(refs(&mut e, "lib/src/lib.rs", "go()", 0), all);
     assert_eq!(refs(&mut e, "fuzz/src/main.rs", "go()", 0), all);
 }
+
+#[test]
+fn an_item_moves_with_its_impls_and_everything_follows() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "mod cart;\nmod sale;\nuse cart::{Cart, Pear};\nuse std::fmt::Write;\n\npub fn text(c: &Cart) -> String {\n    let mut s = String::new();\n    write!(s, \"{} {}\", c.sum(), Pear(2).0).unwrap();\n    s\n}\npub fn sale() -> u32 {\n    sale::half(&crate::cart::Cart::default())\n}\n",
+        ),
+        (
+            "src/cart.rs",
+            "use std::collections::HashMap;\nuse std::fmt;\n\npub struct Pear(pub u32);\n\n/// What is bought.\n#[derive(Default)]\npub struct Cart {\n    items: HashMap<String, u32>,\n}\n\nimpl Cart {\n    pub fn sum(&self) -> u32 {\n        self.items.values().sum::<u32>() + start()\n    }\n}\n\nimpl fmt::Debug for Cart {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        write!(f, \"{}\", self.items.len())\n    }\n}\n\nfn start() -> u32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn empty() {\n        assert!(Cart::default().items.is_empty());\n    }\n}\n",
+        ),
+        ("src/sale.rs", "use crate::cart::Cart;\n\npub fn half(c: &Cart) -> u32 {\n    c.sum() / 2\n}\n"),
+    ]);
+    let at = e.at("src/cart.rs", "Cart {", 0);
+    let a = e.actions("src/cart.rs", at.clone(), at, &[]);
+    let a = titled(&a, "Move `Cart`").clone();
+    let mut beside = a.clone();
+    beside["data"]["newName"] = json!("crate::sale");
+    let r = e.ask("codeAction/resolve", beside);
+    let new = e.edited(&r["edit"], "src/sale.rs");
+    assert!(new.starts_with("use crate::cart::start;\nuse std::collections::HashMap;\nuse std::fmt;\n\npub fn half"), "{new}");
+    assert!(new.contains("/// What is bought.\n#[derive(Default)]\npub struct Cart {\n    pub(crate) items:"), "{new}");
+    let old = e.edited(&r["edit"], "src/cart.rs");
+    assert_eq!(
+        old,
+        "\npub struct Pear(pub u32);\n\npub(crate) fn start() -> u32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use crate::sale::Cart;\n    #[test]\n    fn empty() {\n        assert!(Cart::default().items.is_empty());\n    }\n}\n"
+    );
+    let lib = e.edited(&r["edit"], "src/lib.rs");
+    assert!(lib.contains("use crate::sale::Cart;\nuse cart::{Pear};") && lib.contains("half(&crate::sale::Cart::default())"), "{lib}");
+
+    let mut away = a;
+    away["data"]["newName"] = json!("crate::a::b");
+    let refused = e.answer("codeAction/resolve", away);
+    assert_eq!(refused["error"]["message"], "nothing was moved: there is no module `crate::a`");
+}

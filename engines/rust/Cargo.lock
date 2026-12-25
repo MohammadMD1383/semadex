@@ -225,6 +225,7 @@ version = "0.1.0"
 dependencies = [
  "ignore",
  "proc-macro2",
+ "quote",
  "serde_json",
  "syn",
  "tempfile",

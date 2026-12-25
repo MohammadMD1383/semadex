@@ -26,6 +26,8 @@ struct Incoming {
     pushed: HashMap<String, (u64, Value)>,
     /// What the engine wanted to tell its user, such as a build file it could not read.
     notices: Vec<String>,
+    /// What an answer leaves out, in the order it was said.
+    partial: Vec<String>,
 }
 
 struct Shared {
@@ -128,6 +130,7 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
                     inc.notices.push(m);
                 }
             }
+            "semadex/partial" => inc.partial.extend(p["message"].as_str().map(str::to_owned)),
             "textDocument/publishDiagnostics" => {
                 let e = inc.pushed.entry(token(&p["uri"])).or_default();
                 *e = (e.0 + 1, p["diagnostics"].clone());
@@ -279,6 +282,11 @@ impl Client {
 
     pub fn notices(&self) -> Vec<String> {
         self.shared.incoming.lock().unwrap().notices.clone()
+    }
+
+    /// What answers left out, from the `since`th time on.
+    pub fn partial(&self, since: usize) -> Vec<String> {
+        self.shared.incoming.lock().unwrap().partial.iter().skip(since).cloned().collect()
     }
 
     pub fn push_count(&self, uri: &str) -> u64 {
