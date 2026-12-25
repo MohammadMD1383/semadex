@@ -157,7 +157,18 @@ fn main() {
                 continue;
             }
             "toy/stubs" => write_stubs(&files, Path::new(p["dir"].as_str().unwrap())),
-            "textDocument/documentSymbol" => words.iter().filter(|w| w.uri == uri && w.declares).map(symbol).collect(),
+            // `def big` has everything after it inside.
+            "textDocument/documentSymbol" => {
+                let own = || words.iter().filter(|w| w.uri == uri && w.declares);
+                let whole = |w: &Word| {
+                    let mut s = symbol(w);
+                    if w.name == "big" {
+                        s["children"] = own().skip(1).map(symbol).collect();
+                    }
+                    s
+                };
+                own().map(whole).collect()
+            }
             "workspace/symbol" => {
                 let q = p["query"].as_str().unwrap();
                 // Of a library only the file is told, as by engines that would have to unpack it first.

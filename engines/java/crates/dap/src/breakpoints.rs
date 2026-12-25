@@ -17,6 +17,7 @@ use crate::{
         Location, Modifier, Vm, CLASS_STATUS_PREPARED,
     },
     session::Session,
+    smap::path_of,
     sources::SourceClasses,
 };
 
@@ -396,8 +397,16 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
     }
     source.examined.push(class);
     // 同名的类可能来自另一个源文件（比如测试目录里的同名类）
+    let smap = source.classes.is_kotlin().then(|| vm.smap(class)).flatten();
+    let path = source.classes.relative_path();
+    let copied = smap.map(|s| s.parts_from(&path)).unwrap_or_default();
     if let Ok(Some(file)) = vm.source_file(class) {
-        if file != source.classes.file_name {
+        let other = file != source.classes.file_name
+            || source.classes.is_kotlin()
+                && vm
+                    .class_name(class)
+                    .is_ok_and(|c| path_of(&c, &file) != path);
+        if other && copied.is_empty() {
             return Vec::new();
         }
     }
@@ -412,6 +421,19 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
         .iter()
         .filter_map(|m| Some((m.id, vm.line_table(class, m.id).ok()?)))
         .filter(|(_, table)| !table.lines.is_empty())
+        .flat_map(|(method, table)| {
+            if copied.is_empty() {
+                return vec![(method, table)];
+            }
+            // Each copy of a line on its own, with the numbers it has in its file.
+            let part = |(from, count, offset): &(i32, i32, i32)| {
+                let here = |line: i32| line >= from + offset && line < from + offset + count;
+                let lines = table.lines.iter().filter(|(_, line)| here(*line));
+                let lines: Vec<_> = lines.map(|(code, line)| (*code, line - offset)).collect();
+                (!lines.is_empty()).then(|| (method, Rc::new(LineTable { lines })))
+            };
+            copied.iter().filter_map(part).collect()
+        })
         .collect();
     let mut changed = Vec::new();
     for (i, bp) in source.breakpoints.iter_mut().enumerate() {
@@ -562,7 +584,8 @@ impl Session {
             "line": self.line_to_client(bp.actual_line.unwrap_or(bp.line)),
             "source": { "path": path, "name": path.file_name().map(|n| n.to_string_lossy().into_owned()) },
         });
-        if !verified {
+        // Not worth a message for a command: its programs come later.
+        if !verified && !(self.running_command && self.vm.is_none()) {
             value["message"] = json!(if self.vm.is_some() {
                 trs!(
                     "类还没有加载，或者这一行没有可执行的代码",
@@ -599,11 +622,17 @@ impl Session {
         };
         if source.prepare_requests.is_empty() {
             // 先注册事件再列已加载的类，中间加载的类也不会漏掉（重复的由 `examined` 去掉）
-            for pattern in source.classes.class_patterns() {
+            let filters: Vec<Modifier> = match source.classes.is_kotlin() {
+                true => vec![Modifier::SourceNameMatch(source.classes.file_name.clone())],
+                false => (source.classes.class_patterns().into_iter())
+                    .map(Modifier::ClassMatch)
+                    .collect(),
+            };
+            for filter in filters {
                 match vm.set_event(
                     event_kind::CLASS_PREPARE,
                     suspend_policy::EVENT_THREAD,
-                    &[Modifier::ClassMatch(pattern)],
+                    &[filter],
                 ) {
                     Ok(request) => source.prepare_requests.push(request),
                     Err(err) => tracing::warn!("注册类准备事件失败: {err:#}"),
@@ -778,15 +807,22 @@ impl Session {
         }
         let (caught, uncaught) = self.exception_filters;
         if caught || uncaught {
-            let request = vm.set_event(
-                event_kind::EXCEPTION,
-                suspend_policy::ALL,
-                &[Modifier::ExceptionOnly {
-                    class: 0,
-                    caught,
-                    uncaught,
-                }],
-            )?;
+            let mut modifiers = vec![Modifier::ExceptionOnly {
+                class: 0,
+                // What a test framework catches is told apart later.
+                caught: caught || self.agent,
+                uncaught,
+            }];
+            if self.agent {
+                // They throw a lot and mean nothing by it.
+                let noisy = [
+                    "java.lang.ClassLoader",
+                    "java.net.URLClassLoader",
+                    "jdk.internal.loader.*",
+                ];
+                modifiers.extend(noisy.map(|n| Modifier::ClassExclude(n.to_owned())));
+            }
+            let request = vm.set_event(event_kind::EXCEPTION, suspend_policy::ALL, &modifiers)?;
             self.exception_request = Some(request);
         }
         Ok(())
@@ -960,7 +996,12 @@ impl Session {
         }
         if let Some(message) = log_message {
             let text = self.interpolate_log_message(thread, &message);
-            self.out.output("console", &format!("{text}\n"));
+            let bp = &self.breakpoints[&path].breakpoints[index];
+            let line = self.line_to_client(bp.actual_line.unwrap_or(bp.line));
+            self.out.event(
+                "output",
+                json!({ "category": "console", "output": format!("{text}\n"), "source": { "path": path }, "line": line }),
+            );
             return None;
         }
         Some(id)

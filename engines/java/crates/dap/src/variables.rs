@@ -7,10 +7,11 @@ use base_db::{tr, trs};
 use serde_json::{json, Value as Json};
 
 use crate::{
-    evaluator::{is_subtype, Cx, Val, OBJECT},
+    agent::{is_marker, kotlin_name},
+    evaluator::{is_kotlin, is_subtype, Cx, Val, OBJECT},
     hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
-    session::{FrameRef, Session, VarRef},
+    session::{in_copied_code, FrameRef, Session, VarRef},
 };
 
 /// 一次最多返回的数组元素（客户端没有分页时）
@@ -90,7 +91,7 @@ fn field_size(vm: &Vm, id: u64, depth: u32) -> anyhow::Result<Option<i32>> {
 pub(crate) struct Described {
     pub(crate) value: String,
     type_name: String,
-    reference: Option<VarRef>,
+    pub(crate) reference: Option<VarRef>,
     indexed: Option<i64>,
     /// 值还没算出来（DAP 的 `presentationHint.lazy`）：客户端要值时用 `reference` 取
     lazy: bool,
@@ -333,13 +334,22 @@ impl Session {
 
     fn variable_json(
         &mut self,
-        vm: &Vm,
+        vm: &Rc<Vm>,
         name: &str,
         value: &Value,
         declared: Option<&str>,
         evaluate_name: Option<String>,
     ) -> Json {
         let described = self.describe(vm, value, declared);
+        if self.agent {
+            let inner = self.unwrapped(vm, value);
+            return json!({
+                "name": name,
+                "value": self.deep(vm, &inner, declared),
+                "type": described.type_name,
+                "variablesReference": 0,
+            });
+        }
         let mut json = json!({
             "name": name,
             "value": described.value,
@@ -410,7 +420,7 @@ impl Session {
             scopes.push(json!({
                 "name": "Static",
                 "variablesReference": statics,
-                "expensive": false,
+                "expensive": self.agent,
             }));
         }
         Ok(json!({ "scopes": scopes }))
@@ -473,9 +483,12 @@ impl Session {
         match target {
             VarRef::Locals(frame) => {
                 let this = vm.this_object(frame.thread, frame.frame)?;
-                if !this.is_null() {
-                    result.push(self.variable_json(&vm, "this", &this, None, Some("this".into())));
-                }
+                let show_this = |session: &mut Session, result: &mut Vec<Json>| {
+                    if !this.is_null() {
+                        let name = Some("this".into());
+                        result.push(session.variable_json(&vm, "this", &this, None, name));
+                    }
+                };
                 match self.visible_locals(&vm, &frame)? {
                     Some(vars) => {
                         let slots: Vec<(i32, u8)> = vars
@@ -487,7 +500,28 @@ impl Session {
                         } else {
                             vm.frame_values(frame.thread, frame.frame, &slots)?
                         };
+                        // Showing a value may call methods, after which the frame has another id.
+                        show_this(self, &mut result);
+                        let kotlin = is_kotlin(&vm, &frame);
+                        let copied = kotlin && in_copied_code(&vm, &frame.location);
                         for (var, value) in vars.iter().zip(values) {
+                            if self.agent && kotlin {
+                                // Either the inline function's variables or those around it.
+                                if is_marker(&var.name) || var.name.ends_with("$iv") != copied {
+                                    continue;
+                                }
+                                // Of two with one name, the later is the inner one.
+                                let name = kotlin_name(&var.name);
+                                result.retain(|v: &Json| v["name"] != json!(name));
+                                result.push(self.variable_json(
+                                    &vm,
+                                    &name,
+                                    &value,
+                                    Some(&var.signature),
+                                    None,
+                                ));
+                                continue;
+                            }
                             result.push(self.variable_json(
                                 &vm,
                                 &var.name,
@@ -497,14 +531,17 @@ impl Session {
                             ));
                         }
                     }
-                    None => result.push(json!({
-                        "name": trs!("<局部变量>", "<local variables>"),
-                        "value": trs!(
-                            "没有局部变量信息（编译时加上 -g）",
-                            "No local variable information (compile with -g)"
-                        ),
-                        "variablesReference": 0,
-                    })),
+                    None => {
+                        show_this(self, &mut result);
+                        result.push(json!({
+                            "name": trs!("<局部变量>", "<local variables>"),
+                            "value": trs!(
+                                "没有局部变量信息（编译时加上 -g）",
+                                "No local variable information (compile with -g)"
+                            ),
+                            "variablesReference": 0,
+                        }))
+                    }
                 }
             }
             VarRef::Statics(class) => {
@@ -645,7 +682,7 @@ impl Session {
     }
 
     /// 集合的元素：`toArray()`，`Map` 是 `entrySet().toArray()`。在最近停下的线程上调用。
-    fn collection_elements(&mut self, vm: &Rc<Vm>, id: u64) -> anyhow::Result<VarRef> {
+    pub(crate) fn collection_elements(&mut self, vm: &Rc<Vm>, id: u64) -> anyhow::Result<VarRef> {
         let frame = self.last_frame(vm).context(trs!(
             "程序没有停下，不能调用方法",
             "The program is not stopped; cannot call methods"
@@ -694,7 +731,11 @@ impl Session {
 
     /// 条目的键和值：先读字段（`HashMap.Node`、`TreeMap.Entry` 都有 `key` 和 `value`/`val`），
     /// 读不到时调用 `getKey()` 和 `getValue()`。
-    fn entry_parts(&mut self, vm: &Rc<Vm>, entry: u64) -> anyhow::Result<(Value, Value)> {
+    pub(crate) fn entry_parts(
+        &mut self,
+        vm: &Rc<Vm>,
+        entry: u64,
+    ) -> anyhow::Result<(Value, Value)> {
         let class = vm.object_type(entry)?;
         let key = find_field(vm, class, "key")?;
         let value = match find_field(vm, class, "value")? {
@@ -985,7 +1026,10 @@ impl Session {
                     Val::Str(text) => Ok(quote(&text)),
                     val => {
                         let (value, signature) = self.materialize(cx, val)?;
-                        Ok(self.describe(&vm, &value, signature.as_deref()).value)
+                        Ok(match self.agent {
+                            true => self.deep(&vm, &value, signature.as_deref()),
+                            false => self.describe(&vm, &value, signature.as_deref()).value,
+                        })
                     }
                 }) {
                     Ok(text) => text,

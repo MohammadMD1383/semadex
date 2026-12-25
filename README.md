@@ -55,9 +55,16 @@ the place, the code, the variables and the calls. The program then waits for the
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached.
 
-Works for PHP and Go (see below) and Node.js: plain JavaScript, TypeScript run directly, and compiled or bundled code
-with source maps, also in processes that the command starts, such as those of test runners. Not in
-worker threads, Deno, Bun or browsers.
+Works for:
+
+- **Java and Kotlin**: `java`, `kotlin`, and the tests and programs that Gradle and Maven start, such as
+  `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
+  breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
+  Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+- **PHP** and **Go**, see below.
+- **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
+  maps, also in processes that the command starts, such as those of test runners. Not in worker
+  threads, Deno, Bun or browsers.
 
 ## Exit codes
 
@@ -163,7 +170,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
   `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
-  each took. It doesn't see every guard, so take the list as places to look at.
+  each took. It doesn't see every guard, so take the list as places to look at. The first run in a
+  project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
   error, surround with or take out of `if`, `for` and functions. The result is compiled before it is

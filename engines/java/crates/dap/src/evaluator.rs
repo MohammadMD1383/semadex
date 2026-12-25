@@ -29,6 +29,7 @@ use syntax::{
 };
 
 use crate::{
+    agent::{java_from_kotlin, kotlin_name},
     eval::{self, Lit},
     fragment::{fragment_timeout, Fragment},
     jdwp::{
@@ -78,6 +79,14 @@ pub(crate) struct Cx {
     /// 正在执行代码片段时：它的局部变量和时限
     pub fragment: Option<Fragment>,
     imports: Option<Rc<Imports>>,
+    /// semadex: the code of the frame is Kotlin
+    pub kotlin: bool,
+    converted: bool,
+}
+
+pub(crate) fn is_kotlin(vm: &Vm, frame: &FrameRef) -> bool {
+    let file = vm.source_file(frame.location.class).ok().flatten();
+    file.is_some_and(|f| f.ends_with(".kt") || f.ends_with(".kts"))
 }
 
 /// 没能打断、不再等的方法调用：异常和单步请求还留在目标 JVM 里，返回之后要收尾。
@@ -99,11 +108,13 @@ fn request_step(vm: &Vm, thread: u64) -> anyhow::Result<i32> {
 impl Cx {
     pub fn new(vm: Rc<Vm>, frame: FrameRef, allow_invoke: bool) -> Cx {
         Cx {
+            kotlin: is_kotlin(&vm, &frame),
             vm,
             frame,
             allow_invoke,
             fragment: None,
             imports: None,
+            converted: false,
         }
     }
 }
@@ -193,6 +204,18 @@ enum Target {
 impl Session {
     /// 解析并求值。结果不会是类型名或包名。
     pub(crate) fn eval_text(&mut self, cx: &mut Cx, text: &str) -> anyhow::Result<Val> {
+        if cx.kotlin && !cx.converted {
+            cx.converted = true;
+            let result = self.eval_text(cx, &java_from_kotlin(text));
+            cx.converted = false;
+            return match result {
+                // `a?.b` of no `a`
+                Err(err) if text.contains("?.") && err.to_string().contains("NullPointer") => {
+                    Ok(Val::Jdwp(null(), None))
+                }
+                result => result,
+            };
+        }
         let expr = eval::parse(text).map_err(anyhow::Error::msg)?;
         self.eval_value(cx, &expr)
     }
@@ -374,7 +397,9 @@ impl Session {
         let vm = cx.vm.clone();
         let frame = cx.frame;
         if let Some(vars) = self.visible_locals(&vm, &frame)? {
-            if let Some(var) = vars.iter().rev().find(|v| v.name == name) {
+            let exact = vars.iter().rev().find(|v| v.name == name);
+            let same = || (vars.iter().rev()).find(|v| cx.kotlin && kotlin_name(&v.name) == name);
+            if let Some(var) = exact.or_else(same) {
                 let values = vm.frame_values(
                     frame.thread,
                     frame.frame,
@@ -384,7 +409,9 @@ impl Session {
                     "JVM 没有返回变量值",
                     "The JVM returned no variable value"
                 ))?;
-                return Ok(Val::Jdwp(value, Some(var.signature.clone())));
+                let inner = self.unwrapped(&vm, &value);
+                let signature = (inner == value).then(|| var.signature.clone());
+                return Ok(Val::Jdwp(inner, signature));
             }
         }
         let this = vm.this_object(frame.thread, frame.frame)?;
@@ -416,15 +443,54 @@ impl Session {
                 return field_value(&vm, declaring, field, object);
             }
         }
+        if cx.kotlin {
+            objects.extend(self.kotlin_receiver(&vm, &frame)?);
+            for &object in &objects {
+                let class = vm.object_type(object)?;
+                if let Some((declaring, field)) = find_field(&vm, class, name)? {
+                    return field_value(&vm, declaring, field, object);
+                }
+                // What a lambda keeps from the code around it.
+                if let Some((declaring, field)) = find_field(&vm, class, &format!("${name}"))? {
+                    let Val::Jdwp(value, _) = field_value(&vm, declaring, field, object)? else {
+                        continue;
+                    };
+                    return Ok(Val::Jdwp(self.unwrapped(&vm, &value), None));
+                }
+                if let Some(value) = self.kotlin_property(cx, object, name)? {
+                    return Ok(value);
+                }
+            }
+        }
         match self.resolve_simple_type(cx, name)? {
             Some((class, signature)) => Ok(Val::Type { class, signature }),
             None => Ok(Val::Package(name.to_owned())),
         }
     }
 
+    /// semadex: `this` of an extension function or of a lambda with a receiver, the inner one first.
+    fn kotlin_receiver(&self, vm: &Vm, frame: &FrameRef) -> anyhow::Result<Option<u64>> {
+        let vars = self.visible_locals(vm, frame)?.unwrap_or_default();
+        let Some(var) = vars.iter().rev().find(|v| v.name.starts_with("$this$")) else {
+            return Ok(None);
+        };
+        let slot = [(var.slot, var.signature.as_bytes()[0])];
+        let values = vm.frame_values(frame.thread, frame.frame, &slot)?;
+        Ok(values
+            .first()
+            .and_then(Value::object_id)
+            .filter(|id| *id != 0))
+    }
+
     /// `this` 或 `Outer.this`。
     fn eval_this(&mut self, cx: &mut Cx, qualifier: Option<ast::Expr>) -> anyhow::Result<Val> {
         let vm = cx.vm.clone();
+        if cx.kotlin && qualifier.is_none() {
+            if let Some(id) = self.kotlin_receiver(&vm, &cx.frame)? {
+                let tag = tag::OBJECT;
+                return Ok(Val::Jdwp(Value::Object { tag, id }, None));
+            }
+        }
         let this = vm.this_object(cx.frame.thread, cx.frame.frame)?;
         let this = this.object_id().context(trs!(
             "静态方法里没有 this",
@@ -533,6 +599,10 @@ impl Session {
                     )),
                 }
             }
+            Val::Str(text) if cx.kotlin && name == "length" => Ok(Val::Jdwp(
+                Value::Int(text.encode_utf16().count() as i32),
+                None,
+            )),
             Val::Str(_) => bail!(tr!(
                 "String 没有可访问的字段 `{name}`",
                 "String has no accessible field `{name}`"
@@ -564,6 +634,12 @@ impl Session {
                 if found.is_none() && id != 0 {
                     found = find_field(&vm, vm.object_type(id)?, &name)?;
                 }
+                // A property is its getter; the field behind it, if any, is a detail.
+                if cx.kotlin && id != 0 {
+                    if let Some(value) = self.kotlin_property(cx, id, &name)? {
+                        return Ok(value);
+                    }
+                }
                 let Some((declaring, field)) = found else {
                     if id == 0 {
                         bail!(null_pointer(receiver_expr.syntax().text()));
@@ -590,6 +666,18 @@ impl Session {
         let array_expr = operand(access.array())?;
         let array = self.eval(cx, &array_expr)?;
         let index = self.eval(cx, &operand(access.index())?)?;
+        if let (true, Val::Jdwp(Value::Object { id, .. }, _)) = (cx.kotlin, &array) {
+            let (id, vm) = (*id, cx.vm.clone());
+            if id != 0 && !vm.class_signature(vm.object_type(id)?)?.starts_with('[') {
+                // `list[0]` is `list.get(0)`
+                let candidates = self.methods_named(&vm, vm.object_type(id)?, "get")?;
+                let target = Target::Object {
+                    id,
+                    nonvirtual: false,
+                };
+                return self.call_method(cx, target, "get", &candidates, vec![index]);
+            }
+        }
         let index = match self.primitive(cx, &index)? {
             Some(v @ (Value::Byte(_) | Value::Short(_) | Value::Char(_) | Value::Int(_))) => {
                 match eval::convert_primitive(v, b'I') {
@@ -806,6 +894,22 @@ impl Session {
             return Ok(Some(a == b));
         }
         match (left, right) {
+            (Val::Jdwp(a, _), Val::Jdwp(b, _)) if a.object_id() == b.object_id() => Ok(Some(true)),
+            // `==` in Kotlin
+            (Val::Jdwp(Value::Object { id, .. }, _), Val::Jdwp(..))
+                if cx.kotlin && cx.allow_invoke =>
+            {
+                let vm = cx.vm.clone();
+                let mut candidates = self.methods_named(&vm, vm.object_type(*id)?, "equals")?;
+                candidates.retain(|(_, m)| m.signature == "(Ljava/lang/Object;)Z");
+                let target = Target::Object {
+                    id: *id,
+                    nonvirtual: false,
+                };
+                let equal =
+                    self.call_method(cx, target, "equals", &candidates, vec![right.clone()])?;
+                self.truthy(cx, &equal).map(Some)
+            }
             (Val::Jdwp(a, _), Val::Jdwp(b, _)) => Ok(Some(a.object_id() == b.object_id())),
             _ => Ok(Some(false)),
         }
@@ -1255,7 +1359,7 @@ impl Session {
         let class_name = vm.class_name(class).ok()?;
         let source_file = vm.source_file(class).ok().flatten();
         let relative = relative_source_path(&class_name, source_file.as_deref());
-        let text = match self.sources.find(&relative)? {
+        let text = match self.find_source(&relative)? {
             FoundSource::File(path) => crate::sources::read_lossy(&path)?,
             FoundSource::Archive { reference, .. } => {
                 self.sources.read_reference(reference).ok()?

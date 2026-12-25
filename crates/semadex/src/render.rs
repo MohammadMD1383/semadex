@@ -232,7 +232,8 @@ fn outline(v: &Value, depth: usize, o: &mut String) {
         let (line, end) = (&i["line"], &i["end"]);
         let span = if line == end { line.to_string() } else { format!("{line}-{end}") };
         let detail = if s(i, "detail").is_empty() { String::new() } else { format!("  {}", s(i, "detail")) };
-        let _ = writeln!(o, "{}{span} {} {}{detail}", "  ".repeat(depth), s(i, "kind"), s(i, "name"));
+        let inside = i["inside"].as_u64().map_or(String::new(), |n| format!("  (+{n} inside)"));
+        let _ = writeln!(o, "{}{span} {} {}{detail}{inside}", "  ".repeat(depth), s(i, "kind"), s(i, "name"));
         outline(&i["children"], depth + 1, o);
     }
 }
