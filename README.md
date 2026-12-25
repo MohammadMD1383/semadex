@@ -123,6 +123,19 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   or down a class exist for Java only.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
+## JavaScript and TypeScript projects
+
+These tasks answer for a whole project or package, in a second or two:
+
+| task | answers |
+|---|---|
+| `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
+| `affected-tests` | the test files that a change can break, the nearest first: of the files git shows as changed, since a commit (`--since`), or of files you name |
+| `import-cycles` | files that need each other while they are loaded, with the line of each import |
+| `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
+
+Exports of CommonJS files are not counted in `unused`, only the files.
+
 ## Known gaps in JavaScript and TypeScript
 
 - Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
@@ -137,7 +150,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
-- `check` warns about packages that are used but not named in `package.json`. It does not look for
+- `check` warns about packages that are used but not named in `package.json`. Nothing looks for
   named ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
