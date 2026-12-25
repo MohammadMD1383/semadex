@@ -10,6 +10,7 @@ use std::sync::Arc;
 use phpantom_lsp::Backend;
 use phpantom_lsp::ci_map::CiMap;
 use phpantom_lsp::types::ClassLikeKind;
+use crate::guess::{is_guess, may_take_fewer, opening};
 use crate::text::message;
 use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, DiagnosticSeverity as Severity};
 
@@ -59,7 +60,7 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
                     s => s,
                 },
             };
-            if worst == Severity::Error && doubtful_value(text, d) { Severity::Warning } else { worst }
+            if worst == Severity::Error && (doubtful_value(b, text, d) || value_is_guess(b, text, d)) { Severity::Warning } else { worst }
         }
         "unknown_member" => unknown_member(b, text, d),
         // Any other mention may set it: later in a loop, or as a by-reference argument.
@@ -84,6 +85,7 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         "argument_count_mismatch" if mocks(text) || calls_a_variable(text, d) || on_a_result(text, d) || called(text, d).rsplit_once("->").is_some_and(|(r, _)| untyped_property(text, r.trim_end()) || r.trim_end().ends_with("$this") && rebinds_this(text)) => Severity::Warning,
         // A library made for several versions of another one asks which it has first.
         "argument_count_mismatch" if text.contains("version_compare(") => Severity::Warning,
+        "argument_count_mismatch" if other_signature(b, text, d) => Severity::Warning,
         // `null` is what is left when PHPantom can't follow the value.
         "unhandled_match" if message(d).ends_with("handle null") => Severity::Warning,
         // PHPantom believes the line is never reached.
@@ -127,6 +129,10 @@ fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
     // `method_exists($a, 'b')` and the like come before a call that depends on it.
     let bare = member.trim_end_matches("()").trim_start_matches('$');
     if ["method_exists", "property_exists", "is_callable"].iter().any(|f| text.contains(f)) && [format!("'{bare}'"), format!("\"{bare}\"")].iter().any(|q| text.contains(q)) {
+        return Severity::Warning;
+    }
+    // Before the lock below: it takes the same one.
+    if !receiver.ends_with("$this") && object_is_guess(b, text, receiver.len()) {
         return Severity::Warning;
     }
     let index = b.fqn_class_index().read();
@@ -188,22 +194,47 @@ fn contradicts(c: &phpantom_lsp::ClassInfo, receiver: &str) -> bool {
     !returns.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).any(|w| ["static", "self", "$this", own.as_str()].contains(&w))
 }
 
-/// Where the parenthesis that ends the text was opened.
-fn opening(text: &str) -> Option<usize> {
-    let mut depth = 0;
-    text.bytes().enumerate().rev().take(5000).find_map(|(i, c)| {
-        depth += match c {
-            b')' => 1,
-            b'(' => -1,
-            _ => 0,
-        };
-        (depth == 0).then_some(i)
-    })
-}
-
 /// How often `$name` stands in the text.
 fn mentions(text: &str, name: &str) -> usize {
     text.match_indices(name).filter(|(i, _)| !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).count()
+}
+
+/// Where the variable or property that ends the text begins.
+fn start_of(text: &str) -> usize {
+    text.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '-' | '>' | '?' | ':' | '\\')).len()
+}
+
+/// Whether the type of the object that stands before `end` is a guess.
+fn object_is_guess(b: &Backend, text: &str, end: usize) -> bool {
+    let object = text[..end].trim_end();
+    let called = if object.ends_with(')') { opening(object).unwrap_or(object.len()) } else { object.len() };
+    let from = start_of(object[..called].trim_end());
+    is_guess(b, text, from, &object[from..])
+}
+
+/// The same for the object whose method the text ends with.
+fn receiver_is_guess(b: &Backend, called: &str) -> bool {
+    let before = called.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').trim_end();
+    before.strip_suffix("->").is_some_and(|r| object_is_guess(b, r, r.trim_end_matches('?').len()))
+}
+
+fn value_is_guess(b: &Backend, text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    is_guess(b, text, start, covered(text, d))
+}
+
+/// Whether the method called may be another one than the finding is about: the type of the object
+/// is a guess, or a class below that type has a method that asks for less.
+fn other_signature(b: &Backend, text: &str, d: &Diagnostic) -> bool {
+    let called = called(text, d);
+    let before = called.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let method = &called[before.len()..];
+    if !before.trim_end().ends_with("->") {
+        return false;
+    }
+    let mut numbers = message(d).split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok());
+    let (Some(expected), Some(given)) = (numbers.next(), numbers.next()) else { return false };
+    receiver_is_guess(b, called) || given < expected && may_take_fewer(b, method, expected, given)
 }
 
 /// Libraries whose doubles answer to more than their class has.
@@ -247,7 +278,7 @@ fn follows_a_call(called: &str) -> bool {
 }
 
 /// Whether the type of what is passed or returned, or of what takes it, is a guess.
-fn doubtful_value(text: &str, d: &Diagnostic) -> bool {
+fn doubtful_value(b: &Backend, text: &str, d: &Diagnostic) -> bool {
     let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
     let value = covered(text, d);
     let word = |w: &str| value.trim_start_matches("static ").starts_with(w);
@@ -265,7 +296,7 @@ fn doubtful_value(text: &str, d: &Diagnostic) -> bool {
     });
     let call = open.filter(|&i| text.as_bytes()[i] == b'(').map(|i| text[..i].trim_end());
     // It has three signatures, and the stubs hold one.
-    callback || call.is_some_and(follows_a_call) || call.is_some_and(|c| c.ends_with("DatePeriod"))
+    callback || call.is_some_and(|c| follows_a_call(c) || receiver_is_guess(b, c)) || call.is_some_and(|c| c.ends_with("DatePeriod"))
 }
 
 /// Whether the package a missing name would come from is there at all. If not, `composer install`
@@ -495,7 +526,7 @@ fn is_template_name(n: &str) -> bool {
 type Classes = CiMap<Arc<phpantom_lsp::ClassInfo>>;
 
 /// Whether `from` is `to` or below it, with `unknown` as the answer for a class that isn't known.
-fn descends(index: &Classes, from: &str, to: &str, unknown: bool) -> bool {
+pub fn descends(index: &Classes, from: &str, to: &str, unknown: bool) -> bool {
     let (mut todo, mut seen) = (vec![from.to_owned()], HashSet::new());
     while let Some(n) = todo.pop() {
         if n.eq_ignore_ascii_case(to) {

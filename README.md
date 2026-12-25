@@ -135,7 +135,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 PHP 7.4 to 8.6, for projects with a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
-  depends on a value, or only contradicts a docblock, is a warning or an info.
+  depends on a value or on a type that only a docblock gives is a warning or an info.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.

@@ -315,6 +315,40 @@ fn what_only_docblocks_say_is_no_error() {
     assert_eq!(e.errors("src/Registry.php"), [""; 0]);
 }
 
+/// Each marked line is wrong by the type a docblock gives, and right by the object that comes.
+#[test]
+fn an_object_only_docblocks_describe_is_no_error() {
+    let text = r#"<?php
+namespace App;
+interface Routes { function get($uri, $action); }
+class Router implements Routes { function get($uri, $action = null) {} }
+class Store { function put(int $a, int $b) {} }
+class Uses {
+    private Routes $routes;
+    /** @return Store */
+    function store() { return make(); }
+    function typed(): Store { return new Store; }
+    /** @param Store[] $all */
+    function run(array $all, Store $s) {
+        $this->routes->get('/');
+        $store = $this->store();
+        $store->put(1);
+        $store->forget();
+        $this->store()->forget();
+        foreach ($all as $one) { $one->forget(); }
+        $s->forget();
+        $t = $this->typed();
+        $t->forget();
+        $t->put(1);
+    }
+}
+"#;
+    let mut e = Engine::new("described", &[COMPOSER, ("src/Uses.php", text)]);
+    let errors = e.errors("src/Uses.php");
+    let lines: Vec<&str> = errors.iter().map(|l| l.split(':').next().unwrap()).filter(|l| *l != "9").collect();
+    assert_eq!(lines, ["19", "21", "22"], "{errors:?}");
+}
+
 #[test]
 fn syntax_of_a_newer_php_is_a_warning() {
     let text = "<?php\nnamespace App;\n#[\\Attribute]\nclass When { function __construct(public \\Closure $c) {} }\n#[When(static function (): bool { return true; })]\nclass Used {}\n";
