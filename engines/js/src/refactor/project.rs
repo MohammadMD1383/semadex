@@ -16,6 +16,7 @@ use tsrs_core::P;
 pub const DELETE: &str = "delete";
 pub const SIGNATURE: &str = "signature";
 pub const INLINE: &str = "inline-function";
+pub const OBJECT: &str = "one-object";
 
 pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
     let mut out = Vec::new();
@@ -29,6 +30,9 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
         let parameters = own_parameters(function);
         let now = parameters.iter().map(|p| tidy(f.slice(*p))).collect::<Vec<_>>().join(", ");
         out.push(add(format!("Change signature of '{what}'"), "refactor.rewrite.signature", SIGNATURE, Some(now), Ok(())));
+        if parameters.len() > 1 {
+            out.push(add(format!("Convert parameters of '{what}' to one object"), "refactor.rewrite.parameters.toDestructured", OBJECT, None, gathered(f, function, None).map(|_| ())));
+        }
     }
     if let Some(removable) = deletion(f, n) {
         out.push(add(format!("Safe delete '{what}'"), "refactor.rewrite.delete", DELETE, None, removable.map(|_| ())));
@@ -131,6 +135,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     let edits = match id {
         DELETE => delete(e, uri, &start, &usages)?,
         INLINE => inline(e, uri, &start, &usages)?,
+        OBJECT => to_object(e, uri, &start, &usages)?,
         _ => signature(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
     };
     let edits: serde_json::Map<String, Value> = edits.into_iter().filter(|(_, e)| !e.is_null()).collect();
@@ -522,6 +527,13 @@ fn signature(e: &Engine, uri: &str, start: &Value, usages: &Usages, list: &str) 
         let list: Vec<&str> = now.iter().map(|n| n.1.as_str()).collect();
         return Err(failure(format!("give the parameters it should have; now they are `{}`", list.join(", "))));
     }
+    everywhere(e, usages, &|f, function| declaration(f, function, &now, &wanted), &|f, call| arguments(f, call, &now, &wanted))
+}
+
+type Change<'a> = &'a dyn Fn(&mut File, P<Node>) -> Result<Option<Edit>, Refusal>;
+
+/// Changes every declaration of a function and every call.
+fn everywhere(e: &Engine, usages: &Usages, declared: Change, called: Change) -> Result<Changed, Value> {
     let mut out = Vec::new();
     let mut passed_on = Vec::new();
     for (file, places) in &usages.files {
@@ -536,9 +548,9 @@ fn signature(e: &Engine, uri: &str, start: &Value, usages: &Usages, list: &str) 
                     if f.file.is_declaration_file() || file.contains("/node_modules/") {
                         return Err(format!("it is declared in {file}, which is not code of this project"));
                     }
-                    edits.extend(declaration(f, function, &now, &wanted)?);
+                    edits.extend(declared(f, function)?);
                 } else if let Some(call) = call_of(n) {
-                    edits.extend(arguments(f, call, &now, &wanted)?);
+                    edits.extend(called(f, call)?);
                 } else if !is_neutral(n) {
                     others.push(place(e, f, n));
                 }
@@ -579,15 +591,12 @@ fn relist(f: &File, all: &[P<Node>], start: usize, list: Vec<String>) -> Edit {
     Edit { at: f.start(first)..end, text: list.join(&gap) }
 }
 
-fn declaration(f: &mut File, function: P<Node>, now: &[(String, String)], wanted: &[Wanted]) -> Result<Option<Edit>, Refusal> {
-    let own = own_parameters(function);
+/// Something else than this declaration says what the parameters are.
+fn is_fixed(f: &File, function: P<Node>) -> Result<(), Refusal> {
     let line = f.line(f.start(function));
     let overloads = function.symbol().is_some_and(|s| s.declarations().iter().filter(|d| d.parent() == function.parent() && ast::is_function_like(**d)).count() > 1);
     if overloads {
         return Err(format!("it has overloads on line {line}"));
-    }
-    if own.len() > now.len() {
-        return Err(format!("line {line} declares it with more parameters"));
     }
     // `const f: Handler = (a) => ...` has to go on fitting `Handler`.
     let typed = ast::find_ancestor(function, |n| matches!(n.kind(), Kind::VariableDeclaration | Kind::PropertyDeclaration) || ast::is_statement(n)).and_then(|d| match d.kind() {
@@ -601,6 +610,16 @@ fn declaration(f: &mut File, function: P<Node>, now: &[(String, String)], wanted
     if let Some(v) = holder.and_then(|p| p.initializer()) {
         return Err(format!("line {line} gives it the function `{}`; change that one first", tidy(f.slice(v))));
     }
+    Ok(())
+}
+
+fn declaration(f: &mut File, function: P<Node>, now: &[(String, String)], wanted: &[Wanted]) -> Result<Option<Edit>, Refusal> {
+    let own = own_parameters(function);
+    let line = f.line(f.start(function));
+    if own.len() > now.len() {
+        return Err(format!("line {line} declares it with more parameters"));
+    }
+    is_fixed(f, function)?;
     // An implementation can name them differently, or leave some out at the end.
     let mut list: Vec<Option<String>> = Vec::new();
     for w in wanted {
@@ -710,6 +729,155 @@ fn arguments(f: &mut File, call: P<Node>, now: &[(String, String)], wanted: &[Wa
     let start = call.argument_list().map_or(f.end(call) - 1, |l| offset(l.pos()));
     let edit = relist(f, own, start, list);
     Ok((f.text[edit.at.clone()] != edit.text).then_some(edit))
+}
+
+// Parameters to one object
+
+/// A parameter as callers see it.
+struct Field {
+    name: String,
+    optional: bool,
+    rest: bool,
+}
+
+fn to_object(e: &Engine, uri: &str, start: &Value, usages: &Usages) -> Result<Changed, Value> {
+    let fields = with_file(e, uri, |f| {
+        let start = text::offset(f.text, start);
+        let function = name_at(f, &(start..start)).and_then(function_of)?;
+        Some(own_parameters(function).into_iter().map(|p| Field { name: parameter_name(f, p), optional: is_optional(p), rest: is_rest(p) }).collect::<Vec<_>>())
+    })?
+    .ok_or_else(|| failure("the code has changed since this was offered"))?;
+    everywhere(e, usages, &|f, function| gathered(f, function, Some(&fields)).map(Some), &|f, call| as_object(f, call, &fields))
+}
+
+fn is_rest(p: P<Node>) -> bool {
+    p.as_parameter_declaration().dot_dot_dot_token().is_some()
+}
+
+fn is_optional(p: P<Node>) -> bool {
+    p.initializer().is_some() || p.question_token().is_some() || is_rest(p)
+}
+
+/// The parameters of a declaration as one. `fields` has the names that callers use.
+fn gathered(f: &mut File, function: P<Node>, fields: Option<&[Field]>) -> Result<Edit, Refusal> {
+    let own = own_parameters(function);
+    let line = f.line(f.start(function));
+    is_fixed(f, function)?;
+    if fields.is_some_and(|n| n.len() != own.len()) {
+        return Err(format!("line {line} declares it with another number of parameters"));
+    }
+    if own.len() < function.parameters().len() {
+        return Err("it has a `this` parameter".into());
+    }
+    if function.type_node().is_some_and(|t| t.kind() == Kind::TypePredicate) {
+        return Err("its return type is about a parameter, which has to stay one".into());
+    }
+    if Facts::of(f, function.body().as_slice()).arguments {
+        return Err("it uses `arguments`".into());
+    }
+    let inside = &f.text[f.start(own[0])..f.end(own[own.len() - 1])];
+    if inside.contains("typeof ") {
+        return Err("the type of one parameter is taken from another".into());
+    }
+    let lines = own.windows(2).all(|w| f.line(f.start(w[0])) != f.line(f.start(w[1])));
+    for w in own.windows(2) {
+        if f.text[f.end(w[0])..f.start(w[1])].contains('/') {
+            return Err("there are comments between the parameters".into());
+        }
+    }
+    let has_body = function.body().is_some();
+    let (mut names, mut types) = (Vec::new(), Vec::new());
+    for (i, &p) in own.iter().enumerate() {
+        let name = p.name().filter(|n| n.kind() == Kind::Identifier).ok_or_else(|| format!("`{}` has no name for callers to use", parameter_name(f, p)))?;
+        if p.modifiers().is_some() {
+            return Err(format!("`{}` is also a property of the class, or decorated", name.text()));
+        }
+        if fields.is_some_and(|n| n[i].optional != is_optional(p)) {
+            return Err(format!("`{}` can be left out in one declaration and not in the one on line {line}", name.text()));
+        }
+        let outer = fields.map_or(name.text(), |n| n[i].name.as_str()).to_owned();
+        let default = match p.initializer() {
+            Some(v) => format!(" = {}", f.slice(v)),
+            None if is_rest(p) => " = []".into(),
+            None => String::new(),
+        };
+        names.push(format!("{}{default}", if outer == name.text() { outer.clone() } else { format!("{outer}: {}", name.text()) }));
+        if f.js {
+            continue;
+        }
+        let of = match p.type_node() {
+            Some(t) => f.slice(t).to_owned(),
+            None => {
+                let t = f.checker.get_type_at_location(p);
+                let (text, _) = super::extract::type_text(f, t, function, function).filter(|(t, _)| !t.contains("import(")).ok_or_else(|| format!("the type of `{}` has a name that can't be used here; write it out first", name.text()))?;
+                text.trim_end_matches(" | undefined").to_owned()
+            }
+        };
+        types.push(format!("{outer}{}: {of}", if fields.map_or(is_optional(p), |n| n[i].optional) { "?" } else { "" }));
+    }
+    let indent = f.indent(f.start(own[0])).to_owned();
+    let (outer, inner) = (indent.clone(), format!("{indent}{}", f.unit));
+    let list = |items: &[String], mark: &str| {
+        if lines { format!("{{\n{}{outer}}}", items.iter().map(|t| format!("{inner}{t}{mark}\n")).collect::<String>()) } else { format!("{{ {} }}", items.join(&format!("{} ", if mark.is_empty() { ";" } else { mark }))) }
+    };
+    let optional = own.iter().enumerate().all(|(i, p)| fields.map_or(is_optional(*p), |n| n[i].optional));
+    let mut text = if has_body { list(&names, ",") } else { "options".to_owned() };
+    if !f.js {
+        let of = list(&types, f.semi);
+        text += &if !has_body && optional { format!("?: {of}") } else { format!(": {of}") };
+    }
+    if has_body && optional {
+        text += " = {}";
+    }
+    // `(a, b,)`
+    Ok(Edit { at: f.start(own[0])..f.end(own[own.len() - 1]), text })
+}
+
+fn as_object(f: &mut File, call: P<Node>, fields: &[Field]) -> Result<Option<Edit>, Refusal> {
+    let none = call.kind() == Kind::NewExpression && call.argument_list().is_none();
+    let own: &[P<Node>] = if none { &[] } else { call.arguments() };
+    let line = f.line(f.start(call));
+    if own.is_empty() {
+        return if fields.iter().all(|n| n.optional) { Ok(None) } else { Err(format!("line {line} passes no arguments")) };
+    }
+    let rest = fields.iter().position(|n| n.rest);
+    if own.len() > fields.len() && rest.is_none() {
+        return Err(format!("line {line} passes too many arguments"));
+    }
+    if own.iter().enumerate().any(|(i, a)| a.kind() == Kind::SpreadElement && rest.is_none_or(|r| i < r)) {
+        return Err(format!("line {line} passes `...`, so it isn't clear which argument is which"));
+    }
+    let lines = f.line(f.start(own[0])) != f.line(f.start(call)) && own.windows(2).all(|w| f.line(f.end(w[0])) != f.line(f.start(w[1])));
+    let indent = f.indent(f.start(own[0]));
+    let inner = format!("{indent}{}", f.unit);
+    let code = |a: P<Node>| if lines { f.moved(&[a], f.start(a)..f.end(a), &inner) } else { f.slice(a).to_owned() };
+    let mut list = Vec::new();
+    for (i, n) in fields.iter().enumerate() {
+        let value = if n.rest {
+            let more: Vec<String> = own.iter().skip(i).map(|a| code(*a)).collect();
+            // `...all` alone is the list itself.
+            match &more[..] {
+                [] => continue,
+                [one] if one.starts_with("...") => one[3..].trim().to_owned(),
+                _ => format!("[{}]", more.join(", ")),
+            }
+        } else {
+            let Some(a) = own.get(i) else { break };
+            code(*a)
+        };
+        if n.optional && value == "undefined" {
+            continue;
+        }
+        list.push(if value == n.name { value } else { format!("{}: {value}", n.name) });
+    }
+    let text = if list.is_empty() {
+        "{}".into()
+    } else if lines {
+        format!("{{\n{}{indent}}}", list.iter().map(|l| format!("{inner}{l},\n")).collect::<String>())
+    } else {
+        format!("{{ {} }}", list.join(", "))
+    };
+    Ok(Some(Edit { at: f.start(own[0])..f.end(own[own.len() - 1]), text }))
 }
 
 #[cfg(test)]
