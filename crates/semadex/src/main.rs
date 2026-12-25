@@ -51,8 +51,13 @@ struct Files {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Declarations in a file
-    Outline { path: String },
+    /// Declarations in a file, or in a type given by name
+    Outline {
+        path: String,
+        /// Also those of the supertypes
+        #[arg(long)]
+        inherited: bool,
+    },
     /// Find symbols by name
     Search {
         query: String,
@@ -89,6 +94,8 @@ enum Cmd {
     },
     /// Parameters of the call at a place
     Signature(At),
+    /// The code a macro makes at a place
+    Expand(At),
     /// Who calls it
     Callers(At),
     /// What it calls
@@ -183,7 +190,7 @@ fn with(mut v: Value, more: Value) -> Value {
 fn request(c: Cmd) -> (&'static str, Value) {
     let at = |a: At| json!({"at": a.at});
     match c {
-        Cmd::Outline { path } => ("outline", json!({"path": path})),
+        Cmd::Outline { path, inherited } => ("outline", json!({"path": path, "inherited": inherited})),
         Cmd::Search { query, kind, libraries } => ("search", json!({"query": query, "kind": kind, "libraries": libraries})),
         Cmd::Def(a) => ("def", at(a)),
         Cmd::Typedef(a) => ("typedef", at(a)),
@@ -193,6 +200,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Body(a) => ("body", at(a)),
         Cmd::Complete { at, expr } => ("complete", json!({"at": at, "expr": expr})),
         Cmd::Signature(a) => ("signature", at(a)),
+        Cmd::Expand(a) => ("expand", at(a)),
         Cmd::Callers(a) => ("callers", at(a)),
         Cmd::Callees(a) => ("callees", at(a)),
         Cmd::Supers(a) => ("supers", at(a)),

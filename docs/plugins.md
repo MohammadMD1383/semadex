@@ -48,13 +48,22 @@ name = "test"                             # build, test, lint, format, verify, o
 when = "go.mod"                           # only if this file is in the project root
 command = ["go", "test", "./..."]
 problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
+details = 3                               # optional: lines after a problem that belong to it
+show = true                               # optional: print the output when nothing failed, too
+
+[[task]]                # one task for each key of the object `scripts` in a JSON file
+name = "{script}"
+scripts = "package.json"
+command = ["npm", "run", "{script}"]
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
 one plugin can serve several build tools. Tasks run in the project root with the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the
-groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
-one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable
+groups `file`, `line`, `col`, `severity`, `code` and `message`, matched line by line, so give tools a
+one-line output format such as PHPStan's `--error-format=raw`. Where the reason stands in the lines
+below, as with failed assertions, `details` adds up to that many of them, ending at an empty line or
+the next problem. `verify` should run the most reliable
 check the language has, the real compiler if there is one, without producing artefacts.
 
 ## What the core promises an engine
@@ -107,6 +116,12 @@ Agents name symbols instead of counting columns. The core turns a name into a po
   engine's `name` and `containerName` decide, compared from the innermost part outwards. `.`, `#`, `\` and `::` separate parts. `name` may be the
   whole name (`App\User::find`); a container that it repeats is ignored. A symbol without a real
   position is looked up in its file's outline.
+- Libraries work the same way. Listing them must be cheap, so give a library symbol a `location` with
+  only a `uri` and announce `workspaceSymbolProvider.resolveProvider`: the core asks
+  `workspaceSymbol/resolve` for the few it needs, and the engine unpacks or decompiles then. A member
+  that its type doesn't declare is looked up in the supertypes, through `typeHierarchy/*`.
+- A library declaration whose code the engine can't show has `/* compiled code */` for a body. `body`
+  then asks the other engines, which is how a Kotlin class gets its code from the Java decompiler.
 - `path/to/file#name` or `path/to/file#Outer.name` goes through that file's `documentSymbol`, so
   languages without qualified names need nothing extra.
 

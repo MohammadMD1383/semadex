@@ -22,25 +22,26 @@ load-timeout = 1800
 name = "build"
 when = "Cargo.toml"
 command = ["cargo", "build", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "Cargo.toml"
 command = ["cargo", "test", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+details = 8
 
 [[task]]
 name = "lint"
 when = "Cargo.toml"
 command = ["cargo", "clippy", "--workspace", "--all-targets", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "Cargo.toml"
 command = ["cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "format"
@@ -51,20 +52,22 @@ command = ["cargo", "fmt", "--all"]
 name = "doc"
 when = "Cargo.toml"
 command = ["cargo", "doc", "--workspace", "--no-deps", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?P<message>.*)$']
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
 
 [[task]]
 name = "bench"
 when = "Cargo.toml"
 command = ["cargo", "bench", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?P<message>.*)$']
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
 
 # Takes cargo's arguments: semadex run run -- --bin server
 [[task]]
 name = "run"
 when = "Cargo.toml"
 command = ["cargo", "run"]
+show = true
 problems = ['^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+details = 8
 
 [[task]]
 name = "fix"
@@ -75,16 +78,19 @@ command = ["cargo", "fix", "--workspace", "--all-targets", "--allow-dirty"]
 name = "add"
 when = "Cargo.toml"
 command = ["cargo", "add"]
+show = true
 
 [[task]]
 name = "update"
 when = "Cargo.toml"
 command = ["cargo", "update"]
+show = true
 
 [[task]]
 name = "tree"
 when = "Cargo.toml"
 command = ["cargo", "tree"]
+show = true
 
 [[task]]
 name = "clean"

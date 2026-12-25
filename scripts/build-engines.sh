@@ -11,11 +11,31 @@ build() { # folder of the engine, plugin, program
     # A new file, not an overwrite: a running engine keeps the old one.
     install -s -m 755 "engines/$1/target/release/$3" "plugins/$2/bin/$3"
 }
-[ $# -gt 0 ] || set -- java kotlin js
+build_rust() {
+    # ridx reads the compiler's own data, so it is built with and runs with exactly this compiler.
+    # Projects keep the toolchain they have.
+    v=1.100.0
+    rustup toolchain install $v --profile minimal --component rustc-dev,rust-src
+    engines/rust/fetch.sh
+    (cd engines/rust/ridx && cargo +$v build --release --locked -p ridx &&
+        RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C prefer-dynamic" \
+            cargo +$v build --release --locked -p ridx-driver --target-dir target/driver)
+    (cd engines/rust/rust-analyzer && cargo +$v build --release --locked -p rust-analyzer --bin rust-analyzer)
+    build rust rust rust-engine
+    for f in ridx/target/release/ridx ridx/target/driver/release/ridx-driver rust-analyzer/target/release/rust-analyzer; do
+        install -s -m 755 "engines/rust/$f" "plugins/rust/bin/${f##*/}"
+    done
+}
+[ $# -gt 0 ] || set -- java kotlin js php rust
 for e in "$@"; do
     case $e in
         java | kotlin) build "$e" jvm "$e-analyzer" ;;
         js) build js js js-engine ;;
+        php)
+            engines/php/fetch.sh
+            build php php semadex-php
+            ;;
+        rust) build_rust ;;
         *) echo "unknown engine: $e" >&2; exit 2 ;;
     esac
 done

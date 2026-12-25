@@ -7,6 +7,12 @@ The Java and Kotlin engines are forks. Their own licences and notices stay in th
 | `java/` | https://github.com/l0ng-ai/java-analyzer | MIT | `5c13d2be4b13834436bf31f2f65d7efb872cfc2a` (0.3.36) |
 | `kotlin/` | https://github.com/bash-spbu/kotlin-analyzer | Apache-2.0 | `3d5adb9ea55bd2d27a1b1b3c05558a26f1c0c4ae` (1.3.0) |
 
+`php/` holds no copy. It is a small program around PHPantom
+(https://github.com/PHPantom-dev/phpantom_lsp, MIT) at
+`a443d94d5aaa5d30780b1caca818008edb16124d`, which `fetch.sh` downloads and patches. Its rules
+for what PHP refuses come partly from Mago
+(https://github.com/carthage-software/mago, MIT or Apache-2.0), 1.69.1 from crates.io.
+
 Left out of the copies: editor extensions, websites, CI files and the Java fuzzing project.
 Kept: everything needed to build and test, plus the Kotlin engine's Gradle export script.
 
@@ -21,6 +27,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   so a second checkout or a worktree next door is not loaded.
 - `java/crates/java-analyzer/src/handlers.rs`: `workspace/diagnostic` lists clean files and hints too,
   so that a file that was not checked can be told from one without problems.
+- `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
+  native types from those with docblocks, a cache for the calls of a long method, and a project's
+  own function winning over one of an extension that is not part of PHP (`defer` of Swoole).
+  Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
 - `java/crates/java-analyzer/src/gaps.rs`, `java/crates/project-model/src/{lib,gradle,maven}.rs`: a class that isn't
@@ -28,6 +38,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   dependency that couldn't be downloaded, sources not generated yet, a file outside the build.
 - `java/crates/project-model/src/gradle.rs`: a Gradle source set other than `main` and `test` is a module of its
   own, and the class path of its compile task counts too.
+- `java/crates/classfile/src/{container,lib}.rs`, `java/crates/ide/src/library.rs`: where the class path has the
+  JDK's `ct.sym`, which only holds signatures, bodies are decompiled from `lib/modules`. One method
+  the two sides disagree about no longer costs the bodies of the whole class.
+- `java/crates/java-analyzer/src/{handlers,proto,config,main,global_state}.rs`: `workspaceSymbol/resolve`, so that a
+  search doesn't write the source of every library class it lists.
 - `kotlin/crates/ide/src/java_stubs.rs`, `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs`, `kotlin/crates/hir/src/lib.rs`: the request
   `semadex/javaStubs`, which writes Kotlin files down as Java declarations.
 - `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
@@ -48,6 +63,8 @@ Our own program around libraries from crates.io, pinned to exact versions in its
   (Copyright Microsoft Corporation, Apache-2.0). TypeScript's `lib.*.d.ts` files are inside the
   program; tsrs's `NOTICE` lists their authors.
 - [oxc](https://github.com/oxc-project/oxc) 0.164.0, MIT.
+- `tsrs_lint` 7.1.0, from the tsrs repository, Apache-2.0: typescript-eslint's rules in Rust. Its
+  rules run on the open program's own checker (`refactor/lint.rs`), without its engine.
 
 tsrs keeps no stable Rust interface. The engine starts its language server
 (`main.rs`), reads tsconfig files with it (`projects.rs`), and reads its syntax trees and types

@@ -148,6 +148,12 @@ impl Engine {
 
     fn initialize(&self, mut params: Value) -> Answer {
         let root = params["rootUri"].as_str().and_then(text::path_of).ok_or_else(|| failure("rootUri is missing"))?;
+        if analyzer::library().is_none() {
+            return Err(failure(format!(
+                "the Rust plugin reads compiler data of Rust {TOOLCHAIN}, which is not installed. Your project keeps its own \
+                 toolchain; this one is only added: rustup toolchain install {TOOLCHAIN} --profile minimal --component rust-src"
+            )));
+        }
         let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
         // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
         c.arg("lsp").current_dir(&root).env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
@@ -170,7 +176,7 @@ impl Engine {
         let caps = &mut answer["capabilities"];
         caps["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
         caps["codeActionProvider"] = json!({"codeActionKinds": ["quickfix", "refactor", "source.organizeImports"], "resolveProvider": true});
-        caps["experimental"] = json!({"expandMacro": true});
+        caps["experimental"] = json!({"expandMacro": true, "newErrors": true});
         let _ = self.root.set(root);
         let _ = self.ridx.set(server);
         Ok(answer)
@@ -318,6 +324,7 @@ impl Engine {
             "textDocument/codeAction" => return self.actions(&p),
             "codeAction/resolve" => return self.resolve(p),
             "semadex/expandMacro" => return self.expand(&p),
+            "semadex/newErrors" => return self.new_errors(&p),
             _ => {}
         }
         let ridx = self.ridx()?;
@@ -379,6 +386,14 @@ impl Engine {
             }
         };
         Ok(json!({"kind": "full", "items": items}))
+    }
+
+    /// What the last change broke. `null` when it is not known how things were before it.
+    fn new_errors(&self, p: &Value) -> Answer {
+        let Some(w) = self.workspace(&Self::file_of(p)?) else { return Ok(Value::Null) };
+        let Some(new) = w.new_errors(self.generation.load(Ordering::SeqCst))? else { return Ok(Value::Null) };
+        let items: Vec<Value> = new.iter().map(|(f, found)| json!({"uri": text::uri(f), "items": found})).collect();
+        Ok(json!({"items": items}))
     }
 
     fn all_diagnostics(&self) -> Answer {

@@ -172,6 +172,10 @@ impl Analyzer {
             if LEFT_OUT.contains(&id.as_str()) {
                 continue;
             }
+            let here = |k: &str| text::offset(content, &params["range"][k]);
+            if id == "extract_module" && holds_module_file(content.get(here("start")..here("end")).unwrap_or("")) {
+                continue;
+            }
             let mut mine = json!({"title": a["title"], "kind": a["kind"], "data": {"analyzer": a, "id": id, "file": params["textDocument"]["uri"]}});
             if a.get("group").is_some() {
                 mine["group"] = a["group"].clone();
@@ -180,6 +184,9 @@ impl Analyzer {
                 && let Ok(full) = r.server.request_settled("codeAction/resolve", a.clone(), LIMIT)
                 && let Some(name) = made_name(&full["edit"])
             {
+                if id == "extract_constant" && !is_constant(&full["edit"]) {
+                    continue;
+                }
                 mine["data"]["newName"] = json!(name);
             }
             out.push(mine);
@@ -205,12 +212,14 @@ impl Analyzer {
             if !is_name(new) {
                 return Err(failure(format!("`{new}` is not a name in Rust")));
             }
-            each_text(&mut edit, &mut |t| {
-                let at: Vec<usize> = text::mentions(t, &old).filter(|&i| is_made(t, i, &old)).collect();
-                for i in at.into_iter().rev() {
-                    t.replace_range(i..i + old.len(), new);
+            for change in edit["documentChanges"].as_array_mut().into_iter().flatten() {
+                let Some(f) = change["textDocument"]["uri"].as_str().and_then(text::path_of) else { continue };
+                // A file that is still to be made has no text.
+                let old_text = if f == file { content.to_owned() } else { std::fs::read_to_string(&f).unwrap_or_default() };
+                if let Some(edits) = change["edits"].as_array_mut() {
+                    rename_made(edits, &old_text, &old, new, action["data"]["id"] == json!("extract_function"));
                 }
-            });
+            }
         }
         let mut out = action.clone();
         out["edit"] = edit;
@@ -243,18 +252,106 @@ pub fn library() -> Option<&'static Path> {
     FOUND.get_or_init(|| library_of(cargo::command("rustup").args(["run", crate::TOOLCHAIN, "rustc"]))).as_deref()
 }
 
-/// Whether a mention of a made-up name in new text is that name, and not code that was moved along.
-fn is_made(t: &str, i: usize, name: &str) -> bool {
+/// Gives what a refactoring made another name.
+fn rename_made(edits: &mut [Value], content: &str, old: &str, new: &str, function: bool) {
+    let span = |e: &Value| (text::offset(content, &e["range"]["start"]), text::offset(content, &e["range"]["end"]));
+    let mut order: Vec<usize> = (0..edits.len()).collect();
+    order.sort_by_key(|&i| span(&edits[i]));
+    // The edits may cut the code anywhere, so what stands around a name is seen in the whole new text.
+    let mut whole = String::with_capacity(content.len());
+    let mut starts = vec![0; edits.len()];
+    let mut done = 0;
+    for i in order {
+        let (from, to) = span(&edits[i]);
+        whole.push_str(content.get(done..from).unwrap_or(""));
+        starts[i] = whole.len();
+        whole.push_str(edits[i]["newText"].as_str().unwrap_or(""));
+        done = to;
+    }
+    whole.push_str(content.get(done..).unwrap_or(""));
+    // What the new variable stands for is code that was there before.
+    let declared = whole.match_indices(old).map(|(i, _)| i).find(|&i| {
+        ["let ", "let mut ", "const ", "type "].iter().any(|w| whole[..i].ends_with(w)) && edits.iter().zip(&starts).any(|(e, s)| (*s..=s + e["newText"].as_str().unwrap_or("").len()).contains(&i))
+    });
+    let moved = declared.filter(|_| !function).map(|i| i + old.len()..i + statement(&whole[i..]));
+    for (e, start) in edits.iter_mut().zip(starts) {
+        let (from, to) = span(e);
+        // `a: value` becomes `a` when the new variable is called like the field.
+        let field = content.get(from..to).is_some_and(|t| t.contains(&format!("{old}: ")));
+        let Some(Value::String(t)) = e.get_mut("newText") else { continue };
+        let is = |i: &usize| is_made(&whole, start + i, start, old, function) && !moved.as_ref().is_some_and(|m| m.contains(&(start + i)));
+        let at: Vec<usize> = t.match_indices(old).map(|(i, _)| i).filter(is).collect();
+        for i in at.into_iter().rev() {
+            let end = i + old.len();
+            let (before, after) = (whole[..start + i].trim_end(), whole[start + end..].trim_start());
+            if field && before.ends_with(['{', ',']) && after.starts_with([',', '}']) {
+                t.insert_str(end, &format!(": {new}"));
+            } else {
+                t.replace_range(i..end, new);
+            }
+        }
+    }
+}
+
+/// Whether moving items elsewhere would leave files of modules behind.
+fn holds_module_file(items: &str) -> bool {
+    items.lines().any(|l| l.trim_end().ends_with(';') && l.split_whitespace().rev().nth(1) == Some("mod"))
+}
+
+/// rust-analyzer also offers constants for values that only exist while the program runs.
+fn is_constant(edit: &Value) -> bool {
+    match edit {
+        Value::String(t) => {
+            let text = plain(t).0;
+            let Some(i) = text.find("const ") else { return true };
+            let value = &text[i..i + statement(&text[i..])];
+            let mut words = value.split(|c: char| !text::is_name_char(c));
+            !words.any(|w| ["self", "continue", "break", "return", "await"].contains(&w))
+        }
+        Value::Array(a) => a.iter().all(is_constant),
+        Value::Object(o) => o.values().all(is_constant),
+        _ => true,
+    }
+}
+
+/// Length of a statement, up to the `;` that ends it.
+fn statement(t: &str) -> usize {
+    let (mut depth, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in t.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    t.len()
+}
+
+/// Whether a mention of a made-up name is that name, and not code that was moved along.
+/// Quotes are counted from `from` on.
+fn is_made(t: &str, i: usize, from: usize, name: &str, function: bool) -> bool {
+    let (before, after) = (&t[..i], &t[i + name.len()..]);
+    if before.ends_with(text::is_name_char) || after.starts_with(text::is_name_char) {
+        return false;
+    }
     // These two occur nowhere else.
     if name.starts_with("fun_name") || name.starts_with("modname") {
         return true;
     }
-    let (before, after) = (&t[..i], &t[i + name.len()..]);
+    if function {
+        let own = before.ends_with("self.") || before.ends_with("Self::");
+        return after.starts_with(['(', '<']) && (own || !before.ends_with(['.', ':']));
+    }
     let member = (before.ends_with('.') && !before.ends_with("..")) || before.ends_with("::");
     let called = after.starts_with(['(', '!']) || after.starts_with("::");
     let mut quoted = false;
     let mut escaped = false;
-    for c in before.chars() {
+    for c in t[from..i].chars() {
         match c {
             _ if escaped => escaped = false,
             '\\' if quoted => escaped = true,
@@ -263,22 +360,6 @@ fn is_made(t: &str, i: usize, name: &str) -> bool {
         }
     }
     !member && !called && !quoted
-}
-
-/// Calls `f` for every inserted text of a workspace edit.
-fn each_text(edit: &mut Value, f: &mut impl FnMut(&mut String)) {
-    match edit {
-        Value::Object(o) => {
-            for (k, v) in o.iter_mut() {
-                match v {
-                    Value::String(t) if k == "newText" => f(t),
-                    v => each_text(v, f),
-                }
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(|v| each_text(v, f)),
-        _ => {}
-    }
 }
 
 /// Turns snippets into plain text.
@@ -395,9 +476,38 @@ mod tests {
     #[test]
     fn code_that_was_moved_keeps_its_names() {
         let t = "let replace = \"replace \\\" replace\".replace(replace::x, 0..replace); use(replace)";
-        let made: Vec<usize> = text::mentions(t, "replace").filter(|&i| is_made(t, i, "replace")).collect();
+        let made: Vec<usize> = t.match_indices("replace").map(|(i, _)| i).filter(|&i| is_made(t, i, 0, "replace", false)).collect();
         assert_eq!(made, [4, t.find("..replace").unwrap() + 2, t.rfind("replace").unwrap()]);
-        assert!(is_made("self.fun_name()", 5, "fun_name"));
+        assert!(is_made("self.fun_name()", 5, 0, "fun_name", false));
+        let t = "let len = self.len(); fn len(&self) { self.x.len() }";
+        let made: Vec<usize> = t.match_indices("len").map(|(i, _)| i).filter(|&i| is_made(t, i, 0, "len", true)).collect();
+        assert_eq!(made, [15, 25]);
+    }
+
+    #[test]
+    fn edits_that_cut_a_name_off_its_dot() {
+        let at = |a: u32, b: u32| json!({"start": {"line": 0, "character": a}, "end": {"line": 0, "character": b}});
+        let mut e = [json!({"range": at(2, 6), "newText": "trim()"}), json!({"range": at(0, 0), "newText": "let trim = "}), json!({"range": at(9, 10), "newText": "trim"})];
+        rename_made(&mut e, "s.skip();x", "trim", "new", false);
+        let texts: Vec<&str> = e.iter().map(|e| e["newText"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["trim()", "let new = ", "new"]);
+    }
+
+    #[test]
+    fn a_variable_called_like_the_field_it_was_made_for() {
+        let at = |a: u32, b: u32| json!({"start": {"line": 0, "character": a}, "end": {"line": 0, "character": b}});
+        let mut e = [json!({"range": at(0, 0), "newText": "let child = fix(child);"}), json!({"range": at(2, 20), "newText": "child}"})];
+        rename_made(&mut e, "L{child: fix(child)}", "child", "new", false);
+        assert_eq!(e[0]["newText"], "let new = fix(child);");
+        assert_eq!(e[1]["newText"], "child: new}");
+    }
+
+    #[test]
+    fn only_constants_become_constants() {
+        for (t, ok) in [("const $0A: u8 = 1 + 2;", true), ("const $0A: u8 = self.a;\nx", false), ("const $0A: u8 = 1; self", true)] {
+            assert_eq!(is_constant(&json!({"newText": t})), ok, "{t}");
+        }
+        assert!(holds_module_file("mod a;") && holds_module_file("fn x() {}\npub(crate) mod b;") && !holds_module_file("mod a { fn b(); }"));
     }
 
     #[test]

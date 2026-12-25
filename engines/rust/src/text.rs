@@ -44,13 +44,6 @@ pub fn name_end(text: &str, at: usize) -> usize {
     text[at..].find(|c: char| !is_name_char(c)).map_or(text.len(), |i| at + i)
 }
 
-/// Where `word` stands on its own and not inside a longer name.
-pub fn mentions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
-    text.match_indices(word).map(|(i, _)| i).filter(move |&i| {
-        !text[..i].ends_with(is_name_char) && !text[i + word.len()..].starts_with(is_name_char)
-    })
-}
-
 pub fn uri(p: &Path) -> String {
     let mut s = String::from("file://");
     for b in p.to_string_lossy().bytes() {

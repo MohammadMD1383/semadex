@@ -187,6 +187,29 @@ impl Workspace {
         Ok(r)
     }
 
+    /// Errors that the last change brought. `None` if the state right before it was not checked.
+    pub fn new_errors(&self, generation: u64) -> Result<Option<BTreeMap<PathBuf, Vec<Value>>>, Value> {
+        let before = match &*self.last.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((g, _, r)) if *g == generation || *g + 1 == generation => r.clone(),
+            _ => return Ok(None),
+        };
+        let now = self.check(generation)?;
+        // Lines move, so errors are told apart by their words.
+        let errors = |r: &Report| -> Vec<(PathBuf, String, Value)> {
+            let all = r.problems.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p)));
+            all.filter(|(_, p)| p.lsp["severity"] == json!(1)).map(|(f, p)| (f.clone(), p.head.clone(), p.lsp.clone())).collect()
+        };
+        let mut old: Vec<String> = errors(&before).into_iter().map(|(_, head, _)| head).collect();
+        let mut new: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
+        for (f, head, lsp) in errors(&now) {
+            match old.iter().position(|o| *o == head) {
+                Some(i) => drop(old.swap_remove(i)),
+                None => new.entry(f).or_default().push(lsp),
+            }
+        }
+        Ok(Some(new))
+    }
+
     /// The last report if nothing changed since, without running anything.
     pub fn known(&self, generation: u64) -> Option<Arc<Report>> {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, ..)| *g == generation).map(|(.., r)| r.clone())
@@ -366,7 +389,7 @@ impl Collector<'_> {
         }
         // A library and its unit tests are compiled one after the other, with mostly the same problems.
         let of_file = self.report.problems.entry(path).or_default();
-        match of_file.iter_mut().find(|p| p.lsp["range"] == lsp["range"] && p.lsp["code"] == lsp["code"] && p.head == head) {
+        match of_file.iter_mut().find(|p| p.lsp["range"] == lsp["range"] && p.lsp["code"] == lsp["code"] && same(&p.head, head)) {
             Some(p) => p.times += 1,
             None => of_file.push(Problem { lsp, head: head.to_owned(), times: 1, fixes }),
         }
@@ -434,12 +457,16 @@ impl Collector<'_> {
         let compiled = &r.compiled;
         for (file, problems) in &mut r.problems {
             for p in problems.iter_mut().filter(|p| ["unused_imports", "dead_code"].contains(&p.lsp["code"].as_str().unwrap_or(""))) {
-                if compiled.get(file).is_some_and(|n| p.times < *n) {
-                    // The compiler sees one target at a time; its suggestion would break the others.
-                    p.fixes.clear();
-                    let m = p.lsp["message"].as_str().unwrap_or("").split("\nhelp: ").next().unwrap_or("").to_owned();
-                    p.lsp["message"] = json!(format!("{m}\nnote: another target of this crate, such as its tests, does use it"));
-                }
+                let note = match compiled.get(file) {
+                    Some(n) if p.times < *n => "\nnote: another target of this crate, such as its tests, does use it",
+                    // With errors around, some target may use it in code the compiler did not get to.
+                    None => "",
+                    _ => continue,
+                };
+                // The compiler sees one target at a time; its suggestion would break the others.
+                p.fixes.clear();
+                let m = p.lsp["message"].as_str().unwrap_or("").split("\nhelp: ").next().unwrap_or("").to_owned();
+                p.lsp["message"] = json!(m + note);
             }
         }
         Ok(self.report)
@@ -448,6 +475,19 @@ impl Collector<'_> {
 
 fn related_at((path, range): &(PathBuf, Value), message: &str) -> Value {
     json!({"location": {"uri": text::uri(path), "range": range}, "message": message})
+}
+
+/// Whether two messages say the same. With `lib` and its tests a type may be `Cart` in one and `cart::Cart` in the other.
+fn same(a: &str, b: &str) -> bool {
+    let bare = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        for part in s.split_inclusive("::") {
+            let kept = part.strip_suffix("::").map_or(part, |p| p.trim_end_matches(text::is_name_char));
+            out.push_str(kept);
+        }
+        out
+    };
+    a == b || bare(a) == bare(b)
 }
 
 /// The compiler counts lines and characters from 1.
@@ -485,6 +525,12 @@ mod tests {
         let s = json!({"line_start": 3, "line_end": 4, "column_start": 3, "column_end": 2,
             "text": [{"text": "𝒳x + y"}, {"text": "𝒳)"}]});
         assert_eq!(range(&s), json!({"start": {"line": 2, "character": 3}, "end": {"line": 3, "character": 2}}));
+    }
+
+    #[test]
+    fn paths_in_types_make_no_difference() {
+        assert!(same("no field `x` on type `&Cart`", "no field `x` on type `&shop::cart::Cart`"));
+        assert!(!same("no field `x` on type `a::B`", "no field `x` on type `a::C`"));
     }
 
     #[test]

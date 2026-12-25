@@ -531,6 +531,9 @@ pub fn workspace_symbol(
 ) -> anyhow::Result<Option<lsp::WorkspaceSymbolResponse>> {
     // 依赖库里的类要物化成文件才有位置（有缓存），每次最多物化排在前面的这么多个
     const LIBRARY_SYMBOLS: usize = 20;
+    if snap.config.symbol_resolve {
+        return unresolved_symbols(&snap, &params.query);
+    }
     let navs =
         snap.analysis
             .workspace_symbols_with_library_limit(&params.query, 128, LIBRARY_SYMBOLS)?;
@@ -539,6 +542,71 @@ pub fn workspace_symbol(
         .map(|(idx, location)| proto::symbol_information(&navs[idx], location))
         .collect();
     Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+}
+
+/// semadex: like [`workspace_symbol`], with only the archive of library classes.
+fn unresolved_symbols(
+    snap: &Snapshot,
+    query: &str,
+) -> anyhow::Result<Option<lsp::WorkspaceSymbolResponse>> {
+    let mut symbols = Vec::new();
+    for nav in snap.analysis.workspace_symbols(query, 128)? {
+        let (location, data) = match &nav.file {
+            ide::NavFile::Library {
+                class,
+                container: Some(container),
+                member: None,
+            } => {
+                let Some(info) = snap.analysis.library_container(*container)? else {
+                    continue;
+                };
+                let uri = proto::path_to_url(&info.path)?;
+                (
+                    lsp::OneOf::Right(lsp::WorkspaceLocation { uri }),
+                    Some(serde_json::json!({ "class": class.as_str(), "container": container })),
+                )
+            }
+            _ => match proto::nav_location(snap, &nav)? {
+                Some(location) => (lsp::OneOf::Left(location.focus()), None),
+                None => continue,
+            },
+        };
+        symbols.push(proto::workspace_symbol(&nav, location, data));
+    }
+    Ok(Some(lsp::WorkspaceSymbolResponse::Nested(symbols)))
+}
+
+/// semadex: `workspaceSymbol/resolve`, which writes the source of a library class.
+pub fn resolve_workspace_symbol(
+    snap: Snapshot,
+    mut symbol: lsp::WorkspaceSymbol,
+) -> anyhow::Result<lsp::WorkspaceSymbol> {
+    let field = |key: &str| symbol.data.as_ref().and_then(|d| d.get(key));
+    let (Some(class), Some(container)) = (
+        field("class").and_then(|v| v.as_str()),
+        field("container").and_then(|v| v.as_u64()),
+    ) else {
+        return Ok(symbol);
+    };
+    let nav = ide::NavigationTarget {
+        file: ide::NavFile::Library {
+            class: class.into(),
+            container: Some(container as u32),
+            member: None,
+        },
+        full_range: Default::default(),
+        focus_range: Default::default(),
+        name: symbol.name.as_str().into(),
+        kind: ide::SymbolKind::Class,
+        container: None,
+        detail: None,
+        deprecated: false,
+        key: None,
+    };
+    if let Some(location) = proto::nav_location(&snap, &nav)? {
+        symbol.location = lsp::OneOf::Left(location.focus());
+    }
+    Ok(symbol)
 }
 
 pub fn folding_range(

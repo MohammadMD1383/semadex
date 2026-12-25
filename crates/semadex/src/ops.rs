@@ -7,7 +7,7 @@ use crate::plugin::{Coverage, TaskSpec};
 use crate::session::{self, Session};
 use crate::stubs;
 use crate::text;
-use crate::workspace::{Place, Workspace, last_part, repeats};
+use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         "body" => c.body(),
         "complete" => c.complete(),
         "signature" => c.signature(),
+        "expand" => c.expand(),
         "callers" => c.hierarchy("callHierarchy", "incomingCalls", "from"),
         "callees" => c.hierarchy("callHierarchy", "outgoingCalls", "to"),
         "supers" => c.hierarchy("typeHierarchy", "supertypes", ""),
@@ -120,6 +121,15 @@ impl Lines {
     }
 }
 
+/// How many classes of libraries a search opens to give their line.
+const PLACED: usize = 5;
+
+/// One symbol a search found, as every engine that knows it tells it.
+struct Found {
+    own: bool,
+    by: Vec<(Arc<Session>, Value)>,
+}
+
 impl Call<'_> {
     fn str(&self, key: &str) -> Option<&str> {
         self.params[key].as_str()
@@ -137,13 +147,18 @@ impl Call<'_> {
         self.str("cwd").map_or(&self.ws.root, Path::new)
     }
 
+    /// How many results to give; 0 as asked for means all.
+    fn limit(&self) -> usize {
+        match self.params["limit"].as_u64() {
+            Some(0) => usize::MAX,
+            n => n.map_or(DEFAULT_LIMIT, |n| n as usize),
+        }
+    }
+
     /// Cuts a list to the limit and says how many there were.
     fn page(&self, mut items: Vec<Value>) -> Result<Value> {
         let total = items.len();
-        let limit = self.params["limit"].as_u64().map_or(DEFAULT_LIMIT, |n| n as usize);
-        if limit > 0 {
-            items.truncate(limit);
-        }
+        items.truncate(self.limit());
         Ok(json!({"items": items, "total": total}))
     }
 
@@ -208,12 +223,41 @@ impl Call<'_> {
         out
     }
 
+    /// Declarations of a file, or of a type given by name, wherever it comes from.
     fn outline(&self) -> Result<Value> {
-        let path = self.ws.resolve_path(self.need("path")?, self.cwd())?;
+        let given = self.need("path")?;
+        let (path, at) = match self.ws.resolve_path(given, self.cwd()) {
+            Ok(p) => (p, None),
+            Err(e) if given.contains('/') => return Err(e),
+            Err(e) => {
+                let place = self.ws.locate(given, self.cwd()).map_err(|l| if l.kind == Kind::NotFound { e } else { l })?;
+                (place.path.clone(), Some(place))
+            }
+        };
         let s = self.ws.session_for(&path)?;
         self.require(&s, "documentSymbolProvider")?;
-        s.open(&path)?;
-        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&path)}}))?;
+        let mut out = self.outline_of(&s, &path, at.as_ref())?;
+        if self.flag("inherited") {
+            let place = at.ok_or_else(|| Error::usage("inherited members are for a type; give its name"))?;
+            self.require(&s, "typeHierarchyProvider")?;
+            let mut all = Vec::new();
+            for (name, place) in self.ws.supertypes(&s, &place)? {
+                let mut o = self.outline_of(&s, &place.path, Some(&place))?;
+                o["type"] = json!(name);
+                all.push(o);
+            }
+            out["inherited"] = json!(all);
+        }
+        Ok(out)
+    }
+
+    /// The outline of a file, or of the declaration at a place in it.
+    fn outline_of(&self, s: &Session, path: &Path, at: Option<&Place>) -> Result<Value> {
+        s.open(path)?;
+        let mut tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
+        if let Some(own) = at.and_then(|p| workspace::declaration_at(&tree, (p.line as u64, p.character as u64))) {
+            tree = json!([own]);
+        }
         fn convert(v: &Value) -> Vec<Value> {
             let mut out: Vec<Value> = v
                 .as_array()
@@ -238,9 +282,9 @@ impl Call<'_> {
         }
         let symbols = convert(&tree);
         if symbols.is_empty() {
-            return Err(Error::not_found(format!("{} declares nothing", self.ws.shown(&path))));
+            return Err(Error::not_found(format!("{} declares nothing", self.ws.shown(path))));
         }
-        Ok(json!({"path": self.ws.shown(&path), "symbols": symbols}))
+        Ok(json!({"path": self.ws.shown(path), "symbols": symbols}))
     }
 
     fn search(&self) -> Result<Value> {
@@ -249,45 +293,82 @@ impl Call<'_> {
         if let Some(k) = kind.filter(|k| !KINDS.contains(k)) {
             return Err(Error::usage(format!("unknown kind `{k}`; use one of {}", KINDS.join(", "))));
         }
-        let mut lines = Lines::default();
-        let mut items = Vec::new();
+        // Engines know short names; the rest of a full one is checked here.
+        let last = query.rsplit(['.', '#', '\\', '$', ':', '/']).find(|p| !p.is_empty()).unwrap_or(query);
+        let full = last.len() < query.len();
+        let mut found: Vec<Found> = Vec::new();
         for s in self.ws.all_sessions()? {
             if !s.client.supports("workspaceSymbolProvider") {
                 continue;
             }
-            for sym in s.query("workspace/symbol", json!({"query": query}))?.as_array().into_iter().flatten() {
-                let k = kind_name(&KINDS, &sym["kind"]);
-                if kind.is_some_and(|want| want != k) || self.ws.is_stub_uri(&sym["location"]["uri"]) {
+            let mut list = s.query("workspace/symbol", json!({"query": last}))?;
+            for sym in list.as_array_mut().map(std::mem::take).unwrap_or_default() {
+                let other = kind.is_some_and(|want| want != kind_name(&KINDS, &sym["kind"]));
+                if other || self.ws.is_stub_uri(&sym["location"]["uri"]) || (full && !names_match(query, &sym)) {
                     continue;
                 }
-                let mut o = self.location(&sym["location"]["uri"], &sym["location"]["range"], &mut lines);
-                o["name"] = sym["name"].clone();
-                o["kind"] = json!(k);
-                let container = sym["containerName"].as_str().unwrap_or("");
-                if !repeats(sym["name"].as_str().unwrap_or(""), container) {
-                    o["container"] = json!(container);
+                let own = self.ws.is_own(&sym);
+                // Two engines may know one library class; the first that can place it will do.
+                let same = |f: &&mut Found| !own && !f.own && ["name", "containerName"].iter().all(|k| f.by[0].1[*k] == sym[*k]);
+                match found.iter_mut().find(same) {
+                    Some(f) => f.by.push((s.clone(), sym)),
+                    None => found.push(Found { own, by: vec![(s.clone(), sym)] }),
                 }
-                items.push(tidy(o));
             }
         }
-        // Libraries answer only when the project has nothing, or when asked for.
-        let own = |v: &Value| !v["path"].as_str().unwrap_or("/").starts_with('/') && !v["path"].as_str().unwrap_or("").contains("://");
-        if !self.flag("libraries") && items.iter().any(own) {
-            items.retain(own);
+        let name = |f: &Found| last_part(f.by[0].1["name"].as_str().unwrap_or(""));
+        // Libraries answer only when the project has nothing by this name, or when asked for.
+        if !self.flag("libraries") && found.iter().any(|f| f.own) {
+            let known = found.iter().any(|f| f.own && name(f) == last);
+            found.retain(|f| f.own || (!known && name(f) == last));
         }
         // Exact names first, then prefixes, then the rest.
-        let rank = |v: &Value| {
-            let n = last_part(v["name"].as_str().unwrap_or(""));
-            if n == query { 0 } else if n.to_lowercase().starts_with(&query.to_lowercase()) { 1 } else { 2 }
-        };
-        sort_locations(&mut items);
-        items.sort_by_key(|v| (rank(v), !own(v), v["name"].as_str().unwrap_or("").len()));
+        found.sort_by_cached_key(|f| {
+            let n = name(f);
+            let prefix = n.to_lowercase().starts_with(&last.to_lowercase());
+            let at = &f.by[0].1["location"];
+            let number = |k: &str| at["range"]["start"][k].as_u64();
+            let place = (at["uri"].as_str().unwrap_or("").to_owned(), number("line"), number("character"));
+            (n != last, !prefix, !f.own, f.by[0].1["name"].as_str().unwrap_or("").len(), place)
+        });
+        let total = found.len();
+        found.truncate(self.limit());
+        let mut lines = Lines::default();
+        let mut items = Vec::new();
+        for (i, mut f) in found.into_iter().enumerate() {
+            // Placing a library class can mean decompiling it. The later ones are given by archive
+            // and full name, which is enough to ask for them.
+            let far = i >= PLACED && f.by[0].1["location"]["range"].is_null();
+            let sym = if far { f.by.remove(0).1 } else { self.ws.place_one(f.by)?.unwrap_or_default() };
+            let mut o = match sym["location"]["uri"].as_str().and_then(text::path_of) {
+                Some(p) if far => json!({"path": self.ws.shown(&p)}),
+                Some(_) => self.location(&sym["location"]["uri"], &sym["location"]["range"], &mut lines),
+                None => continue,
+            };
+            o["name"] = sym["name"].clone();
+            o["kind"] = json!(kind_name(&KINDS, &sym["kind"]));
+            let container = sym["containerName"].as_str().unwrap_or("");
+            if !repeats(sym["name"].as_str().unwrap_or(""), container) {
+                o["container"] = json!(container);
+            }
+            items.push(tidy(o));
+        }
+        // A member of a type, for engines that list only types.
+        if full && items.is_empty() {
+            for p in self.ws.places(query).unwrap_or_default() {
+                let at = json!({"start": text::position(p.line, p.character)});
+                let mut o = self.location(&json!(text::uri(&p.path)), &at, &mut lines);
+                o["name"] = json!(last);
+                items.push(o);
+            }
+        }
         let failures = self.ws.failures();
         let none = || {
             let notes: String = failures.iter().map(|f| format!("\nnote: {f}")).collect();
             format!("nothing matches `{query}`{notes}")
         };
-        let mut v = self.page(some(items, none)?)?;
+        let items = some(items, none)?;
+        let mut v = json!({"total": total.max(items.len()), "items": items});
         if !failures.is_empty() {
             v["notices"] = json!(failures);
         }
@@ -317,7 +398,9 @@ impl Call<'_> {
     fn views(&self) -> Result<Vec<View>> {
         let (s, place, p) = self.at()?;
         let alone = |s, params| Ok(vec![View { session: s, params, name: None }]);
-        let Some((reader, writer)) = self.ws.pair(&s)? else { return alone(s, p) };
+        let Some((reader, writer)) = self.ws.pair(&s)? else {
+            return alone(s, p);
+        };
         let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
         let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
         let (path, line, character) = self.ws.unstub(path, number("line"), number("character"));
@@ -403,14 +486,34 @@ impl Call<'_> {
                 self.ws.unstub(path, line_of(&start) as usize - 1, start["character"].as_u64().unwrap_or(0) as usize);
             place = Place { path, line, character };
         }
-        let s = self.ws.session_for(&place.path)?;
-        let content = s.open(&place.path)?;
-        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&place.path)}}))?;
-        let here = (place.line as u64, place.character as u64);
-        let range = innermost(&tree, here).ok_or_else(|| Error::not_found("no declaration at this place"))?;
+        let (s, content, tree) = self.read(&place.path)?;
+        let own = self.source(&place, &content, &tree).ok_or_else(|| Error::not_found("no declaration at this place"))?;
+        // Another engine may be able to decompile what this one could not.
+        let empty = |v: &Value| v["code"].as_str().is_some_and(|c| c.contains("/* compiled code */"));
+        if empty(&own)
+            && let Some(other) = self.ws.same_in_other_engine(&s, &content, &tree, &place)?
+        {
+            let (_, content, tree) = self.read(&other.path)?;
+            if let Some(better) = self.source(&other, &content, &tree).filter(|v| !empty(v)) {
+                return Ok(better);
+            }
+        }
+        Ok(own)
+    }
+
+    /// A file as its engine has it, with its symbols.
+    fn read(&self, path: &Path) -> Result<(Arc<Session>, String, Value)> {
+        let s = self.ws.session_for(path)?;
+        let content = s.open(path)?;
+        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
+        Ok((s, content, tree))
+    }
+
+    fn source(&self, place: &Place, content: &str, tree: &Value) -> Option<Value> {
+        let range = innermost(tree, (place.line as u64, place.character as u64))?;
         let (from, to) = (line_of(&range["start"]) as usize, line_of(&range["end"]) as usize);
         let code: Vec<&str> = content.lines().skip(from - 1).take(to + 1 - from).collect();
-        Ok(json!({"path": self.ws.shown(&place.path), "line": from, "end": to, "code": code.join("\n")}))
+        Some(json!({"path": self.ws.shown(&place.path), "line": from, "end": to, "code": code.join("\n")}))
     }
 
     fn complete(&self) -> Result<Value> {
@@ -481,6 +584,16 @@ impl Call<'_> {
             v["parameter"] = json!(p + 1);
         }
         Ok(v)
+    }
+
+    fn expand(&self) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        if s.client.capabilities["experimental"]["expandMacro"] != json!(true) {
+            return Err(Error::new(Kind::NoEngine, format!("the {} engine does not expand macros", s.spec.id)));
+        }
+        let r = s.query("semadex/expandMacro", p)?;
+        let code = r["expansion"].as_str().ok_or_else(|| Error::not_found("no macro is used at this place"))?;
+        Ok(json!({"name": r["name"], "expansion": code.trim_end()}))
     }
 
     fn hierarchy(&self, family: &str, step: &str, side: &str) -> Result<Value> {
@@ -707,7 +820,13 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
-        self.finish(Plan::from_workspace_edit(&a["edit"])?)
+        let mut v = self.finish(Plan::from_workspace_edit(&a["edit"])?)?;
+        if v["applied"] == json!(true)
+            && let Some(new) = s.new_errors(&path)
+        {
+            v["new_errors"] = json!(new.iter().flat_map(|(f, found)| self.problems(f, found)).collect::<Vec<_>>());
+        }
+        Ok(v)
     }
 
     /// Shows a plan as a diff, and writes it when the call says so.
@@ -776,7 +895,9 @@ impl Call<'_> {
     fn rename_uses(&self, v: &View, own: &Value, from: &str, to: &str, edit: &mut Merged) -> Result<()> {
         let mut asks = vec![v.params.clone()];
         for (uri, edits) in text_edits(own).filter(|(u, _)| self.ws.is_stub_uri(u)) {
-            let Some(stub) = uri.as_str().and_then(text::path_of) else { continue };
+            let Some(stub) = uri.as_str().and_then(text::path_of) else {
+                continue;
+            };
             for e in edits.as_array().into_iter().flatten() {
                 let Some((path, line, character)) = stubs::source_of(&stub, line_of(&e["range"]["start"]) as usize - 1) else { continue };
                 let at = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
@@ -790,7 +911,9 @@ impl Call<'_> {
         for mut p in asks {
             p["context"] = json!({"includeDeclaration": true});
             for l in v.session.query("textDocument/references", p)?.as_array().into_iter().flatten() {
-                let Some(path) = l["uri"].as_str().and_then(text::path_of) else { continue };
+                let Some(path) = l["uri"].as_str().and_then(text::path_of) else {
+                    continue;
+                };
                 if v.session.spec.language_of(&path).is_none() || !path.starts_with(&self.ws.root) {
                     continue;
                 }
@@ -837,7 +960,9 @@ impl Call<'_> {
             let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&f)}, "range": {"start": text::position(0, 0), "end": end},
                 "context": {"diagnostics": [], "only": ["source.organizeImports"]}}))?;
             let organize = |a: &&Value| a["kind"].as_str().is_some_and(|k| k.starts_with("source.organizeImports"));
-            let Some(mut a) = r.as_array().and_then(|l| l.iter().find(organize)).cloned() else { continue };
+            let Some(mut a) = r.as_array().and_then(|l| l.iter().find(organize)).cloned() else {
+                continue;
+            };
             if a.get("edit").is_none() {
                 a = s.query("codeAction/resolve", a)?;
             }
@@ -855,7 +980,7 @@ impl Call<'_> {
     fn run_task(&self) -> Result<Value> {
         let name = self.need("task")?;
         let all = self.ws.tasks();
-        let found: Vec<&&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
+        let found: Vec<&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
         let t = match found.as_slice() {
             [] => {
                 let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
@@ -911,12 +1036,19 @@ fn step_name(step: &str) -> &'static str {
     }
 }
 
+/// Memory of a process and of those it started.
 fn memory_mb(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok()))
-        .unwrap_or(0)
-        / 1024
+    let mut kb = 0;
+    let mut left = vec![pid];
+    while let Some(p) = left.pop() {
+        let status = std::fs::read_to_string(format!("/proc/{p}/status")).unwrap_or_default();
+        kb += status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok()).unwrap_or(0);
+        for t in std::fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten() {
+            let children = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
+            left.extend(children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+        }
+    }
+    kb / 1024
 }
 
 fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {
@@ -943,14 +1075,14 @@ fn trailing_word(s: &str) -> String {
 
 /// The range of the smallest declaration around a position.
 fn innermost(tree: &Value, at: (u64, u64)) -> Option<Value> {
-    let pos = |p: &Value| (p["line"].as_u64().unwrap_or(0), p["character"].as_u64().unwrap_or(0));
-    for s in tree.as_array()? {
-        let r = s.get("range").unwrap_or(&s["location"]["range"]);
-        if pos(&r["start"]) <= at && at <= pos(&r["end"]) {
-            return innermost(&s["children"], at).or_else(|| Some(r.clone()));
-        }
-    }
-    None
+    workspace::declaration_at(tree, at).map(|s| s.get("range").unwrap_or(&s["location"]["range"]).clone())
+}
+
+/// Does `java.util.Map`, as typed, name this symbol?
+fn names_match(query: &str, symbol: &Value) -> bool {
+    let plain = |s: &str| s.replace("::", ".").replace(['\\', '#', '$', '/'], ".");
+    let have = format!(".{}.{}", plain(symbol["containerName"].as_str().unwrap_or("")), last_part(symbol["name"].as_str().unwrap_or("")));
+    have.ends_with(&format!(".{}", plain(query).trim_start_matches('.')))
 }
 
 /// Formatting options read off the file itself.

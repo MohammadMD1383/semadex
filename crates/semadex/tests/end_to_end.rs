@@ -33,6 +33,12 @@ roots = ["toy.root"]
 name = "verify"
 command = ["sh", "-c", "echo a.toy:2: bad; exit 3"]
 problems = ['^(?P<file>\S+):(?P<line>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "{{script}}"
+scripts = "scripts.json"
+command = ["echo", "running", "{{script}}"]
+show = true
 "#,
             engine.display()
         );
@@ -92,6 +98,29 @@ fn queries_answer_in_text_json_and_yaml() {
     assert_eq!(p.ok(&["refs", "a.toy#one", "--yaml"]).lines().next(), Some("items:"));
     let v: Value = serde_json::from_str(&p.ok(&["search", "o", "--json", "--limit", "1"])).unwrap();
     assert_eq!((v["total"].clone(), v["items"].as_array().unwrap().len()), (json!(2), 1));
+}
+
+#[test]
+fn libraries_are_found_by_name() {
+    let p = Project::new();
+    let lib = p.root.with_file_name("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join("base.toy"), "def Base\ndef Base::hello\ndef x::Same\n").unwrap();
+    std::fs::write(lib.join("other.toy"), "def y::Same\ndef onePlus\n").unwrap();
+    p.write("child.toy", "def Child < Base\ndef Child::own\n");
+    let base = lib.join("base.toy");
+    let base = base.display();
+    // The project comes first, and a library only where it has the very name.
+    assert_eq!(p.ok(&["search", "one"]), "a.toy:1:5  function one\n");
+    assert_eq!(p.ok(&["search", "one", "--libraries"]).lines().count(), 2);
+    assert_eq!(p.ok(&["search", "Base"]), format!("{base}:1:5  function Base\n{base}:2:5  function Base::hello\n"));
+    assert_eq!(p.ok(&["outline", "Base"]), format!("{base}\n1 function Base\n"));
+    assert_eq!(p.ok(&["body", "Base#hello"]), format!("{base}:2-2\ndef Base::hello\n"));
+    // An inherited member is found where it is declared.
+    assert_eq!(p.ok(&["body", "Child#hello"]), format!("{base}:2-2\ndef Base::hello\n"));
+    assert_eq!(p.ok(&["outline", "Child", "--inherited"]), format!("child.toy\n1 function Child\n{base}\n1 function Base\n"));
+    let (code, _, err) = p.run(&["outline", "Same"]);
+    assert_eq!((code, err.lines().skip(1).collect::<Vec<_>>()), (2, vec!["  x.Same", "  y.Same"]));
 }
 
 #[test]
@@ -174,6 +203,15 @@ fn a_task_reports_its_problems() {
     let (code, out, _) = p.run(&["verify"]);
     assert_eq!(code, 1);
     assert!(out.starts_with("a.toy:2: error: bad\nverify failed with exit code 3"), "{out}");
+}
+
+#[test]
+fn the_scripts_of_a_project_are_tasks() {
+    let p = Project::new();
+    p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
+    // A plugin's own `verify` comes before the script of that name.
+    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\n");
+    assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
 }
 
 #[test]

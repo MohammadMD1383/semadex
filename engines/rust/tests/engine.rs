@@ -1,0 +1,337 @@
+//! The real engine over LSP, with ridx and rust-analyzer, on small projects.
+//! `scripts/build-engines.sh rust` has to run once before.
+
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+struct Engine {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    root: PathBuf,
+    next: i64,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Engine {
+    fn on(files: &[(&str, &str)]) -> Engine {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let root = dirs[0].path().canonicalize().unwrap();
+        for (name, text) in files {
+            let p = root.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        // The engine looks for the other programs beside itself.
+        let program = dirs[1].path().join("rust-engine");
+        std::fs::copy(env!("CARGO_BIN_EXE_rust-engine"), &program).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/rust/bin").canonicalize().expect("run scripts/build-engines.sh rust");
+        for t in ["ridx", "ridx-driver", "rust-analyzer"] {
+            std::os::unix::fs::symlink(bin.join(t), dirs[1].path().join(t)).unwrap();
+        }
+        let mut child = Command::new(program).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let mut e = Engine { child, stdin, stdout, root, next: 1, _dirs: dirs };
+        let uri = format!("file://{}", e.root.display());
+        let capabilities = json!({"window": {"workDoneProgress": true}, "workspace": {"workspaceEdit": {"documentChanges": true}},
+            "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}});
+        e.ask("initialize", json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}], "capabilities": capabilities}));
+        e.send(json!({"method": "initialized", "params": {}}));
+        let mut busy = HashSet::new();
+        loop {
+            let m = e.read();
+            let v = &m["params"]["value"]["kind"];
+            let token = m["params"]["token"].to_string();
+            if *v == json!("begin") {
+                busy.insert(token);
+            } else if *v == json!("end") && busy.remove(&token) && busy.is_empty() {
+                break;
+            }
+        }
+        e
+    }
+
+    fn send(&mut self, mut m: Value) {
+        m["jsonrpc"] = json!("2.0");
+        let b = m.to_string();
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{b}", b.len()).unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        let mut m = self.answer(method, params);
+        assert!(m.get("error").is_none(), "{method}: {}", m["error"]);
+        m["result"].take()
+    }
+
+    fn answer(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"id": id, "method": method, "params": params}));
+        loop {
+            let m = self.read();
+            if m.get("method").is_none() && m["id"] == id {
+                return m;
+            }
+        }
+    }
+
+    fn read(&mut self) -> Value {
+        let mut len = 0;
+        loop {
+            let mut l = String::new();
+            assert!(self.stdout.read_line(&mut l).unwrap() > 0, "the engine ended");
+            if l == "\r\n" {
+                break;
+            }
+            if let Some(n) = l.strip_prefix("Content-Length: ") {
+                len = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        self.stdout.read_exact(&mut body).unwrap();
+        let m: Value = serde_json::from_slice(&body).unwrap();
+        if m.get("method").is_some()
+            && let Some(id) = m.get("id")
+        {
+            self.send(json!({"id": id, "result": null}));
+        }
+        m
+    }
+
+    fn uri(&self, file: &str) -> String {
+        format!("file://{}", self.root.join(file).display())
+    }
+
+    fn text(&self, file: &str) -> String {
+        std::fs::read_to_string(self.root.join(file)).unwrap()
+    }
+
+    /// Writes a file and tells the engine, as the core does before a question.
+    fn write(&mut self, file: &str, text: &str) {
+        std::fs::write(self.root.join(file), text).unwrap();
+        let uri = self.uri(file);
+        self.send(json!({"method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 2}]}}));
+    }
+
+    /// The place where `mark` starts, moved on by `skip` characters.
+    fn at(&self, file: &str, mark: &str, skip: usize) -> Value {
+        let text = self.text(file);
+        let i = text.find(mark).unwrap_or_else(|| panic!("no `{mark}` in {file}")) + skip;
+        let line = text[..i].matches('\n').count();
+        json!({"line": line, "character": i - text[..i].rfind('\n').map_or(0, |n| n + 1)})
+    }
+
+    fn place(&self, file: &str, mark: &str, skip: usize) -> Value {
+        json!({"textDocument": {"uri": self.uri(file)}, "position": self.at(file, mark, skip)})
+    }
+
+    /// `file:line` of locations, sorted.
+    fn lines(&self, locations: &Value) -> Vec<String> {
+        let one = [locations.clone()];
+        let all = locations.as_array().map_or(&one[..], Vec::as_slice);
+        let prefix = self.uri("");
+        let mut out: Vec<String> = all
+            .iter()
+            .map(|l| format!("{}:{}", l["uri"].as_str().unwrap().trim_start_matches(&prefix), l["range"]["start"]["line"].as_u64().unwrap() + 1))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn problems(&mut self, file: &str) -> Vec<String> {
+        let r = self.ask("textDocument/diagnostic", json!({"textDocument": {"uri": self.uri(file)}}));
+        let line = |d: &Value| format!("{} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["severity"], d["message"].as_str().unwrap());
+        r["items"].as_array().unwrap().iter().map(line).collect()
+    }
+
+    fn actions(&mut self, file: &str, from: Value, to: Value, only: &[&str]) -> Vec<Value> {
+        let context = if only.is_empty() { json!({"diagnostics": []}) } else { json!({"diagnostics": [], "only": only}) };
+        let p = json!({"textDocument": {"uri": self.uri(file)}, "range": {"start": from, "end": to}, "context": context});
+        self.ask("textDocument/codeAction", p).as_array().unwrap().clone()
+    }
+
+    /// Text of the files after an edit.
+    fn edited(&self, edit: &Value, file: &str) -> String {
+        let uri = self.uri(file);
+        let mut edits: Vec<Value> = edit["changes"][&uri].as_array().cloned().unwrap_or_default();
+        for d in edit["documentChanges"].as_array().into_iter().flatten().filter(|d| d["textDocument"]["uri"] == json!(uri)) {
+            edits.extend(d["edits"].as_array().unwrap().iter().cloned());
+        }
+        assert!(!edits.is_empty(), "nothing changes in {file}: {edit}");
+        let mut text = self.text(file);
+        let offset = |t: &str, p: &Value| {
+            let line = p["line"].as_u64().unwrap() as usize;
+            t.split_inclusive('\n').take(line).map(str::len).sum::<usize>() + p["character"].as_u64().unwrap() as usize
+        };
+        let mut spans: Vec<(usize, usize, &str)> =
+            edits.iter().map(|e| (offset(&text, &e["range"]["start"]), offset(&text, &e["range"]["end"]), e["newText"].as_str().unwrap())).collect();
+        spans.sort_by_key(|s| (s.0, s.1));
+        for (from, to, new) in spans.into_iter().rev() {
+            text.replace_range(from..to, new);
+        }
+        text
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.send(json!({"method": "exit"}));
+        let _ = self.child.wait();
+    }
+}
+
+fn titled<'a>(actions: &'a [Value], part: &str) -> &'a Value {
+    actions.iter().find(|a| a["title"].as_str().unwrap().contains(part)).unwrap_or_else(|| panic!("no action `{part}` in {actions:#?}"))
+}
+
+const LIB: &str = "\
+use std::fmt::Display;
+use std::rc::Rc;
+
+pub mod cart;
+#[cfg(feature = \"extra\")]
+pub mod extra;
+pub use cart::Cart;
+
+macro_rules! price {
+    ($name:ident, $v:expr) => {
+        pub fn $name() -> u32 {
+            $v
+        }
+    };
+}
+price!(apple, 3);
+
+/// Something to buy.
+pub trait Item {
+    fn cost(&self) -> u32;
+}
+
+pub fn total(c: &Cart) -> u32 {
+    let extra = 1;
+    c.sum() + apple() + extra
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rc() {
+        assert_eq!(*Rc::new(total(&Cart::default())), 4);
+    }
+}
+";
+
+const CART: &str = "\
+use crate::Item;
+
+pub struct Pear;
+
+impl Item for Pear {
+    fn cost(&self) -> u32 {
+        2
+    }
+}
+
+#[derive(Default)]
+pub struct Cart {
+    pub items: Vec<Pear>,
+}
+
+impl Cart {
+    pub fn sum(&self) -> u32 {
+        self.items.iter().map(|i| i.cost()).sum()
+    }
+}
+";
+
+fn shop() -> Engine {
+    Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n"),
+        ("src/lib.rs", LIB),
+        ("src/cart.rs", CART),
+        ("src/extra.rs", "pub fn nothing() {}\n"),
+        ("tests/it.rs", "#[test]\nfn it() {\n    assert_eq!(shop::Cart::default().sum(), 0);\n}\n"),
+    ])
+}
+
+#[test]
+fn code_is_found_through_traits_macros_and_targets() {
+    let mut e = shop();
+    let p = e.place("src/lib.rs", "apple() +", 0);
+    let d = e.ask("textDocument/definition", p);
+    assert_eq!(e.lines(&d), ["src/lib.rs:16"]);
+    let mut p = e.place("src/cart.rs", "sum(&self)", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&r), ["src/lib.rs:25", "tests/it.rs:3"]);
+    let p = e.place("src/lib.rs", "Item {", 0);
+    let i = e.ask("textDocument/implementation", p);
+    assert_eq!(e.lines(&i), ["src/cart.rs:5"]);
+
+    let mut p = e.place("src/lib.rs", "cost(", 0);
+    p["newName"] = json!("price_of");
+    let r = e.ask("textDocument/rename", p);
+    assert!(e.edited(&r, "src/lib.rs").contains("fn price_of(&self)"));
+    let cart = e.edited(&r, "src/cart.rs");
+    assert!(cart.contains("fn price_of(&self)") && cart.contains("i.price_of()"), "{cart}");
+
+    let p = e.place("src/lib.rs", "price!(apple", 0);
+    let x = e.ask("semadex/expandMacro", p);
+    assert!(x["expansion"].as_str().unwrap().contains("pub fn apple() -> u32"), "{x}");
+}
+
+#[test]
+fn the_compiler_reports_problems_of_every_target() {
+    let mut e = shop();
+    let p = e.problems("src/lib.rs");
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert!(p[0].starts_with("1 2 unused import: `std::fmt::Display`"), "{p:?}");
+    assert!(p[1].starts_with("2 2 unused import: `std::rc::Rc`") && p[1].contains("its tests, does use it"), "{p:?}");
+    assert!(e.problems("src/extra.rs")[0].contains("cargo does not compile this file"));
+
+    // Only what no target needs is removed.
+    let zero = json!({"line": 0, "character": 0});
+    let a = e.actions("src/lib.rs", zero.clone(), zero, &["source.organizeImports"]);
+    assert_eq!(e.edited(&a[0]["edit"], "src/lib.rs"), LIB.replace("use std::fmt::Display;\n", ""));
+
+    // A mistake, what follows from it, and the compiler's own way out.
+    e.write("src/cart.rs", &CART.replace("self.items.iter()", "self.itemz.iter()"));
+    let p = e.problems("src/cart.rs");
+    assert!(p.len() == 1 && p[0].starts_with("18 1 no field `itemz` on type `&Cart`"), "{p:?}");
+    assert!(e.problems("tests/it.rs")[0].contains("a crate that this one needs has errors"));
+    let at = e.at("src/cart.rs", "itemz", 0);
+    let a = e.actions("src/cart.rs", at.clone(), at, &["quickfix"]);
+    assert_eq!(e.edited(&a[0]["edit"], "src/cart.rs"), CART);
+    e.write("src/cart.rs", CART);
+    assert!(e.problems("src/cart.rs").is_empty());
+}
+
+#[test]
+fn refactorings_take_a_name_and_tell_what_they_broke() {
+    let mut e = shop();
+    let (from, to) = (e.at("src/lib.rs", "c.sum() + apple()", 0), e.at("src/lib.rs", "c.sum() + apple()", 17));
+    let a = e.actions("src/lib.rs", from, to, &[]);
+    let mut a = titled(&a, "Extract into variable").clone();
+    a["data"]["newName"] = json!("base");
+    let a = e.ask("codeAction/resolve", a);
+    let new = e.edited(&a["edit"], "src/lib.rs");
+    assert!(new.contains("let base = c.sum() + apple();\n    base + extra"), "{new}");
+
+    let at = e.at("src/cart.rs", "sum(&self)", 0);
+    let a = e.actions("src/cart.rs", at.clone(), at, &[]);
+    let refused = titled(&a, "Delete `sum`")["disabled"]["reason"].as_str().unwrap();
+    assert!(refused.contains("src/lib.rs:25") && refused.contains("tests/it.rs:3"), "{refused}");
+
+    let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
+    assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
+    e.problems("src/lib.rs");
+    e.write("src/lib.rs", &new);
+    assert_eq!(e.ask("semadex/newErrors", near.clone())["items"], json!([]));
+    e.write("src/lib.rs", &new.replace("let base", "let other"));
+    let r = e.ask("semadex/newErrors", near);
+    assert_eq!(r["items"][0]["items"][0]["message"].as_str().unwrap().lines().next(), Some("cannot find value `base` in this scope: not found in this scope"));
+}

@@ -54,20 +54,25 @@ fn flag(about: &str) -> Value {
 const TOOLS: [Tool; 12] = [
     Tool {
         name: "outline",
-        about: "Declarations in a file with their line ranges.",
-        schema: || schema(json!({"path": text("File")}), &["path"]),
+        about: "Declarations in a file or type, with lines.",
+        schema: || {
+            schema(
+                json!({"path": text("File or type name, also of libraries"), "inherited": flag("Add inherited ones")}),
+                &["path"],
+            )
+        },
         writes: false,
     },
     Tool {
         name: "search",
         about: "Find symbols by full or partial name across the project.",
-        schema: || schema(json!({"query": text("Name"), "kind": text("class, interface, method, function, field, ..."), "libraries": flag("Include libraries; default only when the project has no match"), "limit": limit()}), &["query"]),
+        schema: || schema(json!({"query": text("Name"), "kind": text("class, interface, method, function, field, ..."), "libraries": flag("Libraries too, even if the project has a match"), "limit": limit()}), &["query"]),
         writes: false,
     },
     Tool {
         name: "inspect",
-        about: "One symbol: its doc and type (doc), source code (body), definition (def), type's definition (typedef), or the parameters of the call at that place (signature).",
-        schema: || schema(json!({"at": text(AT), "what": choice(&["doc", "body", "def", "typedef", "signature"])}), &["at", "what"]),
+        about: "One symbol: its doc and type (doc), source code (body), definition (def), type's definition (typedef), the parameters of the call at that place (signature), or the code a macro makes there (expand).",
+        schema: || schema(json!({"at": text(AT), "what": choice(&["doc", "body", "def", "typedef", "signature", "expand"])}), &["at", "what"]),
         writes: false,
     },
     Tool {
@@ -177,7 +182,9 @@ fn call(home: &Path, params: &Value) -> Result<Value, String> {
             Some(allowed) => match args["what"].as_str() {
                 Some(w) if allowed.contains(&json!(w)) => w,
                 None if name == "format" => "format",
-                _ => return Err(Error::usage(format!("`what` must be one of {}", json!(allowed)))),
+                _ => {
+                    return Err(Error::usage(format!("`what` must be one of {}", json!(allowed))));
+                }
             },
         };
         let v = daemon::call(&daemon::root_for(&project)?, op, &args)?;
@@ -216,8 +223,12 @@ pub fn serve(home: PathBuf) -> crate::error::Result<()> {
             write(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "not JSON"}}));
             continue;
         };
-        let Some(id) = m.get("id").cloned() else { continue };
-        let Some(method) = m["method"].as_str() else { continue };
+        let Some(id) = m.get("id").cloned() else {
+            continue;
+        };
+        let Some(method) = m["method"].as_str() else {
+            continue;
+        };
         let ok = |v: Value| json!({"jsonrpc": "2.0", "id": id, "result": v});
         match method {
             "initialize" => {

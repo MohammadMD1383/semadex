@@ -92,9 +92,34 @@ pub struct TaskSpec {
     #[serde(default)]
     pub when: Option<String>,
     pub command: Vec<String>,
-    /// Regular expressions with the groups `file`, `line`, `col`, `severity` and `message`.
+    /// Regular expressions with the groups `file`, `line`, `col`, `severity`, `code` and `message`.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// How many lines after a problem belong to it, unless an empty line or another problem comes first.
+    #[serde(default)]
+    pub details: usize,
+    /// A JSON file in the project root with an object `scripts`. The task stands for one task for
+    /// each of them, and `{script}` in `name` and `command` for its name.
+    #[serde(default)]
+    pub scripts: Option<String>,
+    /// The output is what the task is for, so it is shown when nothing failed, too.
+    #[serde(default)]
+    pub show: bool,
+}
+
+impl TaskSpec {
+    /// The tasks this one stands for in a project.
+    pub fn in_project(&self, root: &Path) -> Vec<TaskSpec> {
+        if self.when.as_ref().is_some_and(|w| !root.join(w).exists()) {
+            return Vec::new();
+        }
+        let Some(file) = &self.scripts else { return vec![self.clone()] };
+        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+        let names = json["scripts"].as_object().into_iter().flatten().map(|(name, _)| name);
+        let fill = |s: &String, name: &str| s.replace("{script}", name);
+        names.map(|n| TaskSpec { name: fill(&self.name, n), command: self.command.iter().map(|c| fill(c, n)).collect(), ..self.clone() }).collect()
+    }
 }
 
 impl EngineSpec {
