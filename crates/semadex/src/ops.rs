@@ -644,47 +644,63 @@ impl Call<'_> {
     /// Code actions offered for a line, or one of them applied.
     fn fixes(&self) -> Result<Value> {
         let given = self.need("at")?;
-        // `file:line` is enough: fixes belong to a line.
-        let place = match given.rsplit_once(':').and_then(|(f, l)| Some((f, l.parse::<usize>().ok()?))) {
-            Some((f, l)) if !f.rsplit_once(':').is_some_and(|(_, n)| n.parse::<usize>().is_ok()) => {
-                Place { path: self.ws.resolve_path(f, self.cwd())?, line: l.max(1) - 1, character: 0 }
+        let (path, start, end) = match self.ws.locate_range(given, self.cwd())? {
+            Some(r) => (r.path, r.start, r.end),
+            None => {
+                let p = self.ws.locate(given, self.cwd())?;
+                (p.path, (p.line, p.character), (p.line, p.character))
             }
-            _ => self.ws.locate(given, self.cwd())?,
         };
-        let s = self.ws.session_for(&place.path)?;
+        let s = self.ws.session_for(&path)?;
         self.require(&s, "codeActionProvider")?;
-        let content = s.open(&place.path)?;
-        let len = text::line(&content, place.line).unwrap_or("").encode_utf16().count();
-        let row = place.line as u64;
+        s.open(&path)?;
         let near: Vec<Value> = s
-            .diagnostics(&place.path)?
+            .diagnostics(&path)?
             .into_iter()
-            .filter(|d| line_of(&d["range"]["start"]) <= row + 1 && line_of(&d["range"]["end"]) > row)
+            .filter(|d| line_of(&d["range"]["start"]) <= end.0 as u64 + 1 && line_of(&d["range"]["end"]) > start.0 as u64)
             .collect();
-        // Asked per problem at its own range, plus once for the place itself.
-        let mut asks: Vec<(Value, Vec<Value>)> = near.iter().map(|d| (d["range"].clone(), vec![d.clone()])).collect();
-        let to = if place.character == 0 { len } else { place.character };
-        asks.push((json!({"start": text::position(place.line, place.character), "end": text::position(place.line, to)}), near));
-        let mut actions: Vec<Value> = Vec::new();
-        for (range, diagnostics) in asks {
-            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&place.path)}, "range": range, "context": {"diagnostics": diagnostics}}))?;
+        // Asked per problem at its own range, for fixes only, plus once for the place itself.
+        let mut asks: Vec<(Value, Value)> =
+            near.iter().map(|d| (d["range"].clone(), json!({"diagnostics": [d], "only": ["quickfix"]}))).collect();
+        let range = json!({"start": text::position(start.0, start.1), "end": text::position(end.0, end.1)});
+        asks.push((range, json!({"diagnostics": near})));
+        let (mut actions, mut refused): (Vec<Value>, Vec<Value>) = Default::default();
+        for (range, context) in asks {
+            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&path)}, "range": range, "context": context}))?;
             for a in r.as_array().into_iter().flatten() {
-                if a.get("disabled").is_none() && !actions.iter().any(|b| b["title"] == a["title"]) {
-                    actions.push(a.clone());
+                let list = if a.get("disabled").is_none() { &mut actions } else { &mut refused };
+                if !list.iter().any(|b| b["title"] == a["title"]) {
+                    list.push(a.clone());
                 }
             }
         }
         let quick = |a: &Value| !a["kind"].as_str().unwrap_or("").starts_with("quickfix");
         actions.sort_by_key(quick);
-        let actions = some(actions, || "no fixes offered here".into())?;
+        let actions = some(actions, || {
+            let reasons = refused.iter().map(|a| format!("\n{}: {}", a["title"].as_str().unwrap_or(""), a["disabled"]["reason"].as_str().unwrap_or("")));
+            format!("no fixes offered here{}", reasons.collect::<String>())
+        })?;
         let Some(n) = self.params["pick"].as_u64() else {
-            let items = actions.iter().enumerate().map(|(i, a)| tidy(json!({"n": i + 1, "title": a["title"], "kind": a["kind"]}))).collect();
+            let mut items: Vec<Value> = actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| tidy(json!({"n": i + 1, "title": a["title"], "kind": a["kind"], "new_name": a["data"]["newName"]})))
+                .collect();
+            if start != end {
+                items.extend(refused.iter().map(|a| tidy(json!({"title": a["title"], "kind": a["kind"], "refused": a["disabled"]["reason"]}))));
+            }
             return self.page(items);
         };
         let mut a = actions
             .get((n as usize).wrapping_sub(1))
             .cloned()
             .ok_or_else(|| Error::usage(format!("there is no fix {n}; {} are offered", actions.len())))?;
+        if let Some(name) = self.params["name"].as_str() {
+            if a["data"].get("newName").is_none() {
+                return Err(Error::usage(format!("{} makes nothing that could be named", a["title"])));
+            }
+            a["data"]["newName"] = json!(name);
+        }
         if a.get("edit").is_none() {
             a = s.query("codeAction/resolve", a)?;
         }

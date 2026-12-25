@@ -30,6 +30,14 @@ pub struct Place {
     pub character: usize,
 }
 
+/// Two places in a file, as line and UTF-16 column.
+#[derive(Debug)]
+pub struct Range {
+    pub path: PathBuf,
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
 /// The folder a command works on: the git checkout, else the outermost folder with a root marker.
 pub fn find_root(from: &Path, plugins: &[Plugin]) -> PathBuf {
     let marked = |d: &Path| plugins.iter().flat_map(|p| &p.engines).flat_map(|e| &e.roots).any(|r| d.join(r).exists());
@@ -243,6 +251,36 @@ impl Workspace {
         }
     }
 
+    /// `file:12`, `file:12-20`, `file:12:5-14:20`, `file:12:5-20` and `file:12:some text`. `None`
+    /// for what is a single place, which [`Self::locate`] understands.
+    pub fn locate_range(&self, given: &str, cwd: &Path) -> Result<Option<Range>> {
+        let Some((file, first, last)) = split_range(given) else { return Ok(None) };
+        let path = self.resolve_path(file, cwd)?;
+        let content = session::read(&path)?;
+        let line = |n: usize| {
+            let l = text::line(&content, n.wrapping_sub(1));
+            l.ok_or_else(|| Error::usage(format!("{} has no line {n}", self.shown(&path))))
+        };
+        let (start, end) = match last {
+            Last::Line(n) => ((first, 1), (n, usize::MAX)),
+            Last::Columns(from, n, to) => ((first, from), (n, to)),
+            Last::Text(t) => {
+                let mut found = line(first)?.match_indices(t);
+                let at = found.next().ok_or_else(|| Error::not_found(format!("`{t}` is not on {}:{first}", self.shown(&path))))?.0;
+                if found.next().is_some() {
+                    return Err(Error::usage(format!("`{t}` is on {}:{first} more than once; give columns, {file}:{first}:5-20", self.shown(&path))));
+                }
+                let col = line(first)?[..at].chars().count() + 1;
+                ((first, col), (first, col + t.chars().count()))
+            }
+        };
+        if start >= end {
+            return Err(Error::usage(format!("`{given}` ends before it starts")));
+        }
+        let place = |(n, col): (usize, usize)| Ok::<_, Error>((n - 1, text::to_utf16(line(n)?, col)));
+        Ok(Some(Range { start: place(start)?, end: place(end)?, path }))
+    }
+
     fn find_in_file(&self, path: &Path, name: &str) -> Result<Vec<Hit>> {
         let q = SymbolQuery::parse(name)?;
         let mut hits = Vec::new();
@@ -402,6 +440,39 @@ fn split_position(s: &str) -> Option<(&str, usize, &str)> {
     let (head, last) = s.rsplit_once(':')?;
     let (file, line) = head.rsplit_once(':')?;
     Some((file, line.parse().ok()?, last))
+}
+
+#[derive(Debug, PartialEq)]
+enum Last<'a> {
+    Line(usize),
+    /// Column of the first line, line, column.
+    Columns(usize, usize, usize),
+    Text(&'a str),
+}
+
+fn split_range(s: &str) -> Option<(&str, usize, Last<'_>)> {
+    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (at, n) = s.match_indices(':').map(|(i, _)| (i, digits(&s[i + 1..]))).find(|&(i, n)| {
+        n > 0 && matches!(s[i + 1 + n..].chars().next(), None | Some(':' | '-'))
+    })?;
+    let (file, line, rest) = (&s[..at], s[at + 1..at + 1 + n].parse().ok()?, &s[at + 1 + n..]);
+    let last = match rest.split_at_checked(1) {
+        None => Last::Line(line),
+        Some(("-", to)) => Last::Line(to.parse().ok()?),
+        Some((_, rest)) => {
+            let columns = rest.split_once('-').and_then(|(from, to)| {
+                let (l, c) = to.split_once(':').map_or(Some((line, to)), |(l, c)| Some((l.parse().ok()?, c)))?;
+                Some(Last::Columns(from.parse().ok()?, l, c.parse().ok()?))
+            });
+            let name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+            // A column or a name is one place, and so is a name with a signature after it.
+            if columns.is_none() && rest.split("  ").next()?.chars().all(name) {
+                return None;
+            }
+            columns.unwrap_or(Last::Text(rest))
+        }
+    };
+    Some((file, line, last))
 }
 
 /// A symbol's name without parameters or type arguments.
@@ -606,6 +677,14 @@ mod tests {
         assert_eq!(split_position("a/B.java:12:foo"), Some(("a/B.java", 12, "foo")));
         assert_eq!(split_position("c:/x.kt:3:4"), Some(("c:/x.kt", 3, "4")));
         assert_eq!(split_position("com.acme::Foo"), None);
+        assert_eq!(split_range("a.ts:12"), Some(("a.ts", 12, Last::Line(12))));
+        assert_eq!(split_range("a.ts:12-20"), Some(("a.ts", 12, Last::Line(20))));
+        assert_eq!(split_range("c:/a.ts:12:5-14:20"), Some(("c:/a.ts", 12, Last::Columns(5, 14, 20))));
+        assert_eq!(split_range("a.ts:12:5-9"), Some(("a.ts", 12, Last::Columns(5, 12, 9))));
+        assert_eq!(split_range("a.ts:12:x ? a : b:3"), Some(("a.ts", 12, Last::Text("x ? a : b:3"))));
+        for place in ["a.ts:12:5", "a.ts:12:foo", "a.ts#Foo.bar", "Foo#bar(int)", "a.ts:12:foo  (x: a-b)"] {
+            assert_eq!(split_range(place), None, "{place}");
+        }
         assert!(SymbolQuery::parse("a/b.kt").is_err());
         assert!(SymbolQuery::parse("f(int").is_err());
     }

@@ -1,6 +1,6 @@
 # Where the engines come from
 
-Both engines are forks. Their own licences and notices stay in their folders.
+The Java and Kotlin engines are forks. Their own licences and notices stay in their folders.
 
 | Folder | Upstream | Licence | Forked at |
 | --- | --- | --- | --- |
@@ -39,3 +39,17 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/syntax/src/lib.rs`: a statement may start with `(name) infix`.
 - `kotlin/crates/hir-ty/src/infer/{call,declarations,type_mismatches,type_operations}.rs`: the class a generic
   call gives is judged, and a call is an error when every overload surely rejects an argument.
+
+## Not a fork: `js/`
+
+Our own program around libraries from crates.io, pinned to exact versions in its `Cargo.toml`:
+
+- [tsrs](https://github.com/oxc-project/tsrs) 7.1.0, Apache-2.0, a Rust port of TypeScript 7.1.2
+  (Copyright Microsoft Corporation, Apache-2.0). TypeScript's `lib.*.d.ts` files are inside the
+  program; tsrs's `NOTICE` lists their authors.
+- [oxc](https://github.com/oxc-project/oxc) 0.164.0, MIT.
+
+tsrs keeps no stable Rust interface. The engine starts its language server
+(`main.rs`), reads tsconfig files with it (`projects.rs`), and reads its syntax trees and types
+for the refactorings (`refactor.rs` and `refactor/`). An update can touch these. Many accessors of
+tsrs's nodes panic on a node of another kind, so check the kind first.

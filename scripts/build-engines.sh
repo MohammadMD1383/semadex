@@ -1,13 +1,21 @@
 #!/bin/sh
-# Builds the engines of the bundled plugins into plugins/*/bin.
+# Builds the engines of the bundled plugins into plugins/*/bin: all, or those named, as in
+# `scripts/build-engines.sh js`.
 # CARGO_BUILD_JOBS=1 keeps memory low on small machines.
 set -eu
 cd "$(dirname "$0")/.."
-bin=plugins/jvm/bin
-mkdir -p "$bin"
-for e in java kotlin; do
+build() { # folder of the engine, plugin, program
     # Each engine has its own workspace, so cargo has to run inside it.
-    (cd "engines/$e" && cargo build --release --locked --bin "$e-analyzer")
+    (cd "engines/$1" && cargo build --release --locked --bin "$3")
+    mkdir -p "plugins/$2/bin"
     # A new file, not an overwrite: a running engine keeps the old one.
-    install -s -m 755 "engines/$e/target/release/$e-analyzer" "$bin/$e-analyzer"
+    install -s -m 755 "engines/$1/target/release/$3" "plugins/$2/bin/$3"
+}
+[ $# -gt 0 ] || set -- java kotlin js
+for e in "$@"; do
+    case $e in
+        java | kotlin) build "$e" jvm "$e-analyzer" ;;
+        js) build js js js-engine ;;
+        *) echo "unknown engine: $e" >&2; exit 2 ;;
+    esac
 done
