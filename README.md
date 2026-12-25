@@ -3,8 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP and Rust work, with the gaps listed below.
-> Go is next.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -66,7 +65,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP**, see below.
+- **PHP** and **Go**, see below.
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, such as those of test runners. Not in worker
   threads, Deno, Bun or browsers.
@@ -168,6 +167,35 @@ Known gaps:
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
 
+## Go
+
+Needs Go 1.26 or newer on the path. The project itself may be for any version of Go.
+
+- `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
+  it found every one of 1,755 planted compile errors.
+- The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
+  remembered; later ones take a second or two.
+- `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
+  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+- `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
+  each took. It doesn't see every guard, so take the list as places to look at. The first run in a
+  project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+- `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
+  interface or type, constructor, inline everywhere, move to another package, handle an ignored
+  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  shown; a refactoring that would break the project is refused with the error.
+
+Known gaps:
+
+- Files left out of the build by a tag get syntax errors only. Start semadex with
+  `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
+- Changing a signature refuses where it can't be sure, for example when the result is used inside a
+  larger expression. The message names the place.
+- The debugger runs `go test` of one package, `go run`, and programs that are built already.
+  `eval` can call only functions that the program uses itself, and not on values that live on the
+  stack. It has been tried on Linux only.
+- cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
+
 ## Rust
 
 Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.100.0
@@ -182,6 +210,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them.
+- `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
+  panic. Values are shown as Rust writes them. It needs GDB 14 or newer.
 - To index other features or another target, put this into `Cargo.toml`:
 
   ```toml
@@ -197,6 +227,8 @@ Known gaps:
   refuses when the name is mentioned there.
 - About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
   not import what it used, and extracting code can run into the borrow checker.
+- The debugger follows one program, doesn't step into closures that the standard library calls, and has
+  nothing for macOS, where GDB can't be used.
 - No change of a signature and no moving of items to another module yet.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.

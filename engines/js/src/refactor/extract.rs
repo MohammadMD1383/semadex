@@ -90,6 +90,9 @@ fn replaceable(n: P<Node>) -> Result<(), Refusal> {
     if n.kind() == Kind::TypeOfExpression && matches!(p.kind(), Kind::BinaryExpression | Kind::SwitchStatement) {
         return refuse("TypeScript only learns from `typeof` where it is compared");
     }
+    if matches!(p.kind(), Kind::JsxOpeningElement | Kind::JsxSelfClosingElement | Kind::JsxClosingElement) && p.tag_name() == n {
+        return refuse("this is the name of a tag; select the whole element");
+    }
     let written = matches!(p.kind(), Kind::PrefixUnaryExpression | Kind::PostfixUnaryExpression) && ast::is_write_access(n);
     if ast::is_assignment_target(n) || written || p.kind() == Kind::DeleteExpression {
         return refuse("this is assigned to or deleted, not read");
@@ -208,6 +211,21 @@ fn is_literal(n: P<Node>) -> bool {
     }
 }
 
+/// Whether a function in `n` returns an array literal, which can be meant as a pair.
+fn returns_a_list(n: P<Node>) -> bool {
+    let is_list = |e: Option<P<Node>>| e.is_some_and(|e| ast::skip_parentheses(e).kind() == Kind::ArrayLiteralExpression);
+    let mut found = false;
+    scope::walk(n, &mut |n| {
+        found |= match n.kind() {
+            Kind::ArrowFunction => is_list(n.body()),
+            Kind::ReturnStatement => is_list(n.expression()),
+            _ => false,
+        };
+        !found
+    });
+    found
+}
+
 /// The type an expression must be given when it leaves the place that says what it should be:
 /// `{ kind: "a" }` alone has a `string` in it, and `x => x` an `any`.
 fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> Result<Option<Written>, Refusal> {
@@ -232,6 +250,10 @@ fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> Resul
     if e.kind() == Kind::NewExpression && wanted.is_some() && e.type_arguments().is_empty() && f.checker.type_to_string_exported(own).ends_with('>') {
         return Ok(type_text(f, own, place, e));
     }
+    // So does the `[a, b]` that a callback inside of it returns.
+    if wanted.is_some() && !sensitive && !is_literal(e) && returns_a_list(e) {
+        return Ok(type_text(f, own, place, e));
+    }
     if !sensitive && !widens && !generic && !is_literal(e) {
         return Ok(None);
     }
@@ -246,9 +268,47 @@ fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> Resul
     type_text(f, own, place, e).map(Some).ok_or_else(|| "this gets its parameter types from where it stands, and they can't be written elsewhere".into())
 }
 
+/// `import("react").Ref` is `React.Ref` where the file has `import * as React`. The type of `<b/>`
+/// belongs to a module that only compilers import; people write `React.JSX.Element`, or import
+/// `JSX` from `react`.
+fn with_namespaces(f: &File, mut text: String) -> String {
+    let mut replace = |module: &str, by: &str| {
+        for q in ['"', '\''] {
+            text = text.replace(&format!("import({q}{module}{q})."), &by.replace('"', &q.to_string()));
+        }
+    };
+    for runtime in ["react/jsx-runtime", "react/jsx-dev-runtime"] {
+        replace(runtime, "import(\"react\").");
+    }
+    for &m in f.file.imports() {
+        let Some(import) = m.parent().filter(|p| p.kind() == Kind::ImportDeclaration) else { continue };
+        let head = f.slice(import).trim_start_matches("import").trim_start();
+        let head = head.strip_prefix("type ").unwrap_or(head).trim_start();
+        // Only of React is the default import known to be all of it.
+        let name = match head.strip_prefix('*') {
+            Some(rest) => rest.trim_start().strip_prefix("as").map(str::trim_start),
+            None => (m.text() == "react").then_some(head),
+        };
+        let name = name.and_then(|n| n.split(|c| !crate::text::is_name_char(c)).next()).filter(|n| !n.is_empty());
+        if let Some(name) = name {
+            replace(m.text(), &format!("{name}."));
+        }
+    }
+    text
+}
+
+/// Whether a type imported as `name` would take the place of a global one that `text` or the file
+/// means, such as the `KeyboardEvent` of the DOM.
+fn hides_a_global(f: &mut File, name: &str, text: &str, at: P<Node>) -> bool {
+    f.checker.resolve_name_exported(name, at, SymbolFlags::Value | SymbolFlags::Type, false).is_some()
+        && (crate::text::mentions(f.text, name).next().is_some()
+            || crate::text::mentions(text, name).any(|i| !text[..i].ends_with(").")))
+}
+
 /// Turns `import("./a").A` into `A` and remembers to import it.
 pub fn shorten(f: &mut File, text: String, at: P<Node>, imports: &mut Vec<(String, String)>) -> String {
     let mut out = String::new();
+    let text = with_namespaces(f, text);
     let mut rest = text.as_str();
     let start = if text.contains("import(\"") { "import(\"" } else { "import('" };
     let stop = if start.ends_with('"') { "\")." } else { "')." };
@@ -260,10 +320,10 @@ pub fn shorten(f: &mut File, text: String, at: P<Node>, imports: &mut Vec<(Strin
             (module, &tail[..len], &tail[len..])
         });
         match parsed {
-            Some((module, name, tail)) if !tail.starts_with('.') && !before.ends_with("typeof ") && name != "default" => {
+            Some((module, name, tail)) if name != "default" => {
                 let known = imports.iter().find(|(n, _)| n == name).map(|(_, m)| m == module);
                 let file = f.file.as_node();
-                if known.unwrap_or_else(|| f.name_is_free(name, &[at, file])) {
+                if known.unwrap_or_else(|| f.name_is_free(name, &[at, file]) && !hides_a_global(f, name, &text, at)) {
                     if known.is_none() {
                         imports.push((name.to_owned(), module.to_owned()));
                     }
@@ -437,6 +497,7 @@ fn near_constant(f: &mut File, s: &Selection, facts: &Facts, e: P<Node>, name: &
     replaceable(e)?;
     no_directive(f, e)?;
     checks_for_later(f, s, true)?;
+    stays_with_its_properties(f, s)?;
     members_checked(f, s)?;
     let target = before(e, facts)?;
     let around = match target {
@@ -680,6 +741,7 @@ impl Function {
         checked_before(f, s)?;
         members_checked(f, s)?;
         checks_for_later(f, s, false)?;
+        stays_with_its_properties(f, s)?;
 
         // What the code uses from around it.
         let (mut parameters, mut outs, mut locals) = (Vec::new(), Vec::new(), Vec::new());
@@ -731,6 +793,9 @@ impl Function {
             } else {
                 if written && !f.js && narrowed(f, uses[0]) {
                     return Err(format!("`{name}` was checked before the range and is changed in it; include the check"));
+                }
+                if !f.js && narrowed(f, uses[0]) && let Some(check) = checked_through(f, s, facts, uses[0]) {
+                    return Err(format!("`{name}` is checked here through `{check}`, which a function would not know; include the line that declares `{check}`"));
                 }
                 let ty = self.type_of(f, uses[0], written)?;
                 parameters.push((name, format!("{name}{ty}")));
@@ -935,7 +1000,7 @@ impl Function {
             let promised = around.modifier_flags().intersects(ModifierFlags::Async) && !facts.awaits;
             let Some(declared) = around.type_node().filter(|t| t.kind() != Kind::TypePredicate && !promised) else {
                 // A callback returns what its caller wants: `[a, b]` can be a pair.
-                let literal = facts.returns.iter().filter_map(|r| r.expression()).find(|e| is_literal(*e) || matches!(e.kind(), Kind::ArrowFunction | Kind::FunctionExpression))?;
+                let literal = facts.returns.iter().filter_map(|r| r.expression()).find(|e| is_literal(*e) || matches!(e.kind(), Kind::ArrowFunction | Kind::FunctionExpression) || e.kind() == Kind::NewExpression && e.type_arguments().is_empty())?;
                 let wanted = f.checker.get_contextual_type_exported(literal, ContextFlags::None);
                 let wanted = wanted.filter(|t| !promised && !facts.awaits && !t.flags().intersects(TypeFlags::AnyOrUnknown))?;
                 return self.written_type(f, wanted, literal);
@@ -1041,6 +1106,20 @@ fn narrowed(f: &mut File, u: &Use) -> bool {
     let declared = f.checker.get_type_of_symbol(u.symbol);
     let Some(here) = f.checker.get_type_of_symbol_at_location(u.symbol, Some(u.node)) else { return false };
     f.checker.type_to_string_exported(declared) != f.checker.type_to_string_exported(here)
+}
+
+/// The constant that holds a check of a variable, `const ok = !!a`, and is asked in the selection
+/// before the variable is used.
+fn checked_through(f: &File, s: &Selection, facts: &Facts, used: &Use) -> Option<&'static str> {
+    let name = used.node.text();
+    let holds = |u: &&Use| {
+        f.start(u.node) < f.start(used.node)
+            && !scope::declared_in(f, u.symbol, s)
+            && scope::declarations(f, u.symbol).any(|d| {
+                d.kind() == Kind::VariableDeclaration && d.initializer().is_some_and(|i| crate::text::mentions(f.slice(i), name).next().is_some())
+            })
+    };
+    facts.uses.iter().find(holds).map(|u| u.node.text())
 }
 
 /// Uses of a symbol outside the selection, without its declaration, and whether one of them
@@ -1183,6 +1262,38 @@ fn checked_before(f: &mut File, s: &Selection) -> Result<(), Refusal> {
         // Variables are passed as they are.
         if !c.variable && !local && c.is_narrowed(f, c.node) {
             return Err(format!("`{0}` was checked before the range, which a function would not know; include the check, or put `{0}` in a constant first", c.path));
+        }
+    }
+    Ok(())
+}
+
+/// `Menu.Item = Item` after `const Menu = () => ..` gives `Menu` a property, which TypeScript only
+/// sees where both stand side by side.
+fn stays_with_its_properties(f: &mut File, s: &Selection) -> Result<(), Refusal> {
+    if f.js {
+        return Ok(());
+    }
+    let around = ast::find_ancestor(s.first(), |n| matches!(n.kind(), Kind::Block | Kind::ModuleBlock | Kind::SourceFile));
+    let statements: Vec<P<Node>> = around.map(|b| b.iter_children()).unwrap_or_default();
+    for n in statements {
+        let Some(e) = Some(n).filter(|n| n.kind() == Kind::ExpressionStatement).and_then(|n| n.expression()) else { continue };
+        if !ast::is_assignment_expression(e, true) {
+            continue;
+        }
+        let Some(object) = Some(e.as_binary_expression().left.get()).filter(|l| l.kind() == Kind::PropertyAccessExpression).and_then(|l| l.expression()) else { continue };
+        if object.kind() != Kind::Identifier {
+            continue;
+        }
+        let Some(symbol) = f.checker.get_symbol_at_location_exported(object) else { continue };
+        let Some(d) = symbol.value_declaration() else { continue };
+        let value = match d.kind() {
+            Kind::FunctionDeclaration => Some(d),
+            Kind::VariableDeclaration if d.type_node().is_none() => d.initializer().filter(|i| matches!(i.kind(), Kind::ArrowFunction | Kind::FunctionExpression)),
+            _ => None,
+        };
+        let Some(value) = value else { continue };
+        if s.has(n) != s.has(d) || s.nodes() == [value] {
+            return Err(format!("`{}` gets properties on line {}, and TypeScript only sees that next to its function", object.text(), f.line(f.start(n))));
         }
     }
     Ok(())

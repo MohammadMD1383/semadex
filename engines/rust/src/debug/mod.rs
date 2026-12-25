@@ -1,0 +1,646 @@
+//! `rust-engine debug`: a debug adapter for Rust. The work is done by GDB, which reads Rust's expressions
+//! and speaks the Debug Adapter Protocol. What it lacks is added here: cargo commands become the program
+//! they run, values are written the way Rust writes them, and a panic stops the program.
+//!
+//! LLDB was tried too. Version 18 hangs when Rust's own formatters list a `Vec`.
+
+mod target;
+mod value;
+
+use crate::cargo;
+use crate::child::{read, write};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// References from here on are ours: scopes put together from several.
+const OURS: u64 = 1 << 40;
+/// Keeps GDB from reading long lists to their end.
+const PRINTERS: &str = include_str!("printers.py");
+/// So many entries of a list are gone through for one far behind.
+const FAR: usize = 100_000;
+/// What a panic runs through when nothing catches it before the program unwinds.
+const PANIC: [&str; 2] = ["__rustc::rust_panic", "rust_panic"];
+
+struct Debugger {
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    next: AtomicI64,
+    pending: Mutex<HashMap<i64, Sender<Value>>>,
+    /// How many parts a reference has. GDB fails when asked for more.
+    counts: Mutex<HashMap<u64, u64>>,
+}
+
+/// A breakpoint that is decided here and not by the debugger.
+#[derive(Clone)]
+struct Special {
+    condition: Option<String>,
+    log: Option<String>,
+    path: Value,
+    line: Value,
+}
+
+#[derive(Default)]
+struct State {
+    panics: HashSet<u64>,
+    special: HashMap<u64, Special>,
+    /// Which of them are in a file.
+    of_file: HashMap<String, Vec<u64>>,
+    scopes: HashMap<u64, Vec<u64>>,
+    /// The end of what the program wrote to stderr.
+    said: String,
+    process: Option<u64>,
+}
+
+struct Session {
+    out: Mutex<std::io::Stdout>,
+    next: AtomicI64,
+    debugger: OnceLock<Debugger>,
+    state: Mutex<State>,
+    /// It stopped because of a panic.
+    panicked: AtomicBool,
+    stepping: AtomicBool,
+    scope: AtomicU64,
+    ended: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Debugger {
+    fn begin(&self, command: &str, arguments: Value) -> std::sync::mpsc::Receiver<Value> {
+        let seq = self.next.fetch_add(1, Ordering::SeqCst);
+        let (to, from) = channel();
+        lock(&self.pending).insert(seq, to);
+        let m = json!({"seq": seq, "type": "request", "command": command, "arguments": arguments});
+        if write(&mut *lock(&self.stdin), &m).is_err() {
+            lock(&self.pending).remove(&seq);
+        }
+        from
+    }
+
+    fn finish(&self, answer: std::sync::mpsc::Receiver<Value>, limit: Duration) -> Result<Value, String> {
+        let r = answer.recv_timeout(limit).map_err(|_| "the debugger does not answer".to_owned())?;
+        if r["success"] == json!(true) {
+            let b = &r["body"];
+            let lists = [&b["variables"], &b["scopes"]].into_iter().filter_map(Value::as_array).flatten();
+            for v in lists.chain([b]) {
+                let count = v["indexedVariables"].as_u64().or(v["namedVariables"].as_u64());
+                if let (Some(reference), Some(count)) = (v["variablesReference"].as_u64(), count) {
+                    lock(&self.counts).insert(reference, count);
+                }
+            }
+            return Ok(b.clone());
+        }
+        let long = r["body"]["error"]["format"].as_str();
+        Err(long.or(r["message"].as_str()).unwrap_or("the debugger refused").to_owned())
+    }
+
+    fn request(&self, command: &str, arguments: Value) -> Result<Value, String> {
+        self.finish(self.begin(command, arguments), LIMIT)
+    }
+
+    fn parts(&self, reference: u64, most: usize) -> Vec<Value> {
+        let mut p = json!({"variablesReference": reference});
+        if let Some(count) = lock(&self.counts).get(&reference) {
+            (p["start"], p["count"]) = (json!(0), json!((most as u64).min(*count)));
+        }
+        if p["count"] == json!(0) {
+            return Vec::new();
+        }
+        let list = |r: Value| r["variables"].as_array().cloned().unwrap_or_default();
+        let one = |i: u64| self.request("variables", json!({"variablesReference": reference, "start": i, "count": 1})).ok();
+        let mut all = match self.request("variables", p.clone()) {
+            Ok(r) => list(r),
+            // One without a value yet can spoil the whole list.
+            Err(_) => (0..p["count"].as_u64().unwrap_or(0)).filter_map(one).flat_map(list).collect(),
+        };
+        all.truncate(most);
+        all
+    }
+
+    fn evaluate(&self, code: &str, frame: &Value) -> Result<Value, String> {
+        let ask = |c: &str| self.request("evaluate", json!({"expression": c, "frameId": frame, "context": "watch"}));
+        let far = value::furthest(code).filter(|n| *n >= 200);
+        let limit = |n: usize| {
+            let set = json!({"expression": format!("python semadex_limit[0] = {n}"), "context": "repl"});
+            let _ = self.request("evaluate", set);
+        };
+        if let Some(n) = far {
+            if n >= FAR {
+                return Err(format!("entries after {FAR} can't be shown"));
+            }
+            limit(n + 1);
+        }
+        let r = value::evaluate(code, &ask, &|r, n| self.parts(r, n));
+        if far.is_some() {
+            limit(200);
+        }
+        r
+    }
+
+    fn render(&self, v: &Value) -> String {
+        value::render(v, &|r, n| self.parts(r, n))
+    }
+}
+
+pub fn main() {
+    let s = Arc::new(Session {
+        out: Mutex::new(std::io::stdout()),
+        next: AtomicI64::new(1),
+        debugger: OnceLock::new(),
+        state: Default::default(),
+        panicked: AtomicBool::new(false),
+        stepping: AtomicBool::new(false),
+        scope: AtomicU64::new(OURS),
+        ended: AtomicBool::new(false),
+    });
+    let mut input = std::io::stdin().lock();
+    while let Some(m) = read(&mut input) {
+        let command = m["command"].as_str().unwrap_or("").to_owned();
+        match command.as_str() {
+            // Takes as long as cargo does. Meanwhile the user may give up.
+            "launch" => {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    let r = s.launch(&m["arguments"]);
+                    let failed = r.is_err();
+                    s.answer(&m, r);
+                    if failed {
+                        s.event("terminated", json!({}));
+                    }
+                });
+            }
+            "disconnect" | "terminate" => {
+                s.end();
+                s.answer(&m, Ok(json!({})));
+                return;
+            }
+            _ => {
+                let r = s.handle(&command, &m["arguments"]);
+                s.answer(&m, r);
+            }
+        }
+    }
+    s.end();
+}
+
+impl Session {
+    fn say(&self, mut m: Value) {
+        m["seq"] = json!(self.next.fetch_add(1, Ordering::SeqCst));
+        let _ = write(&mut *lock(&self.out), &m);
+    }
+
+    fn event(&self, name: &str, body: Value) {
+        self.say(json!({"type": "event", "event": name, "body": body}));
+    }
+
+    fn answer(&self, m: &Value, r: Result<Value, String>) {
+        let mut a = json!({"type": "response", "request_seq": m["seq"], "command": m["command"], "success": r.is_ok()});
+        match r {
+            Ok(b) => a["body"] = b,
+            Err(e) => a["message"] = json!(e),
+        }
+        self.say(a);
+    }
+
+    fn note(&self, text: &str) {
+        self.event("output", json!({"category": "important", "output": format!("{text}\n")}));
+    }
+
+    fn debugger(&self) -> Result<&Debugger, String> {
+        self.debugger.get().ok_or_else(|| "no program was started".to_owned())
+    }
+
+    fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        let Some(d) = self.debugger.get() else { return };
+        let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": true})), Duration::from_millis(400));
+        if let Some(p) = lock(&self.state).process {
+            // With what it started: both debuggers give it a group of its own.
+            for who in [format!("-{p}"), p.to_string()] {
+                let _ = Command::new("kill").args(["-9", "--", &who]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+        let mut c = lock(&d.child);
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    fn launch(self: &Arc<Self>, p: &Value) -> Result<Value, String> {
+        let command: Vec<String> = p["command"].as_array().into_iter().flatten().filter_map(|w| Some(w.as_str()?.to_owned())).collect();
+        if command.is_empty() {
+            return Err("`command` is missing".into());
+        }
+        let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or("."));
+        let mut env: Vec<(String, String)> =
+            p["env"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect();
+        if env.is_empty() {
+            env = std::env::vars().collect();
+        }
+        let program = installed()?;
+        self.event("progressStart", json!({"progressId": "build", "title": "Building"}));
+        let t = target::find(&command, &cwd, &env, |l| self.event("progressUpdate", json!({"progressId": "build", "message": l})));
+        let ready = t.and_then(|t| self.start(&program, &cwd, t, env));
+        self.event("progressEnd", json!({"progressId": "build"}));
+        ready?;
+        self.event("initialized", json!({}));
+        Ok(json!({}))
+    }
+
+    /// Starts the debugger with the program loaded, so that breakpoints find their place. The program runs
+    /// from `configurationDone` on.
+    fn start(self: &Arc<Self>, program: &Path, cwd: &Path, t: target::Target, mut env: Vec<(String, String)>) -> Result<(), String> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Err("ended".into());
+        }
+        let root = target::sysroot(cwd);
+        let etc = root.as_ref().map(|r| r.join("lib/rustlib/etc")).filter(|e| e.is_dir());
+        // The standard library names its files after the commit it was built from.
+        let sources = root.as_ref().map(|r| r.join("lib/rustlib/src/rust")).filter(|s| s.is_dir());
+        let mapped = sources.and_then(|s| Some((format!("/rustc/{}", commit(cwd)?), s.display().to_string())));
+        let mut c = Command::new(program);
+        c.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        env.retain(|(k, _)| !t.env.iter().any(|(n, _)| n == k));
+        env.extend(t.env);
+        let mut launch = json!({"program": t.program, "args": t.args, "cwd": t.cwd});
+        c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
+        // Steps go through the user's code.
+        for library in ["core", "alloc", "std"] {
+            c.arg("-iex").arg(format!("skip -rfu ^<*{library}::"));
+        }
+        if let Some(e) = &etc {
+            c.arg(format!("--directory={}", e.display()))
+                .arg("-iex")
+                .arg(format!("add-auto-load-safe-path {}", e.display()))
+                .env("PYTHONPATH", e);
+            // A JSON string is one for Python too.
+            c.arg("-iex").arg(format!("python exec({}, globals())", json!(PRINTERS)));
+        }
+        if let Some((from, to)) = &mapped {
+            c.arg("-iex").arg(format!("set substitute-path {from} {to}"));
+        }
+        c.args(["-i", "dap"]).arg(&t.program);
+        launch["env"] = env.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
+        let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
+        let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
+        let d = Debugger {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            next: AtomicI64::new(1),
+            pending: Default::default(),
+            counts: Default::default(),
+        };
+        let _ = self.debugger.set(d);
+        let d = self.debugger()?;
+        let (events, heard) = channel::<Value>();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut out = BufReader::new(stdout);
+            let d = me.debugger.get().expect("just set");
+            while let Some(m) = read(&mut out) {
+                if m["type"] == json!("event") {
+                    let _ = events.send(m);
+                } else if let Some(to) = m["request_seq"].as_i64().and_then(|i| lock(&d.pending).remove(&i)) {
+                    let _ = to.send(m);
+                }
+            }
+            lock(&d.pending).clear();
+            let _ = events.send(json!({"event": "terminated"}));
+        });
+        d.request(
+            "initialize",
+            json!({"clientID": "semadex", "adapterID": "rust", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path",
+            "supportsVariableType": true, "supportsVariablePaging": true}),
+        )?;
+        let _ = LAUNCH.set(launch);
+        let begin = Instant::now();
+        while begin.elapsed() < LIMIT {
+            match heard.recv_timeout(Duration::from_millis(100)) {
+                Ok(m) if m["event"] == json!("initialized") => {
+                    if let Some(n) = &t.note {
+                        self.note(n);
+                    }
+                    let me = self.clone();
+                    std::thread::spawn(move || {
+                        for m in heard {
+                            me.heard(m);
+                        }
+                    });
+                    return Ok(());
+                }
+                Ok(m) if m["event"] == json!("terminated") => return Err(format!("{} ended at once", program.display())),
+                _ => {}
+            }
+        }
+        Err("the debugger does not get ready".into())
+    }
+
+    fn handle(&self, command: &str, p: &Value) -> Result<Value, String> {
+        if command == "initialize" {
+            return Ok(json!({"supportsConfigurationDoneRequest": true, "supportsConditionalBreakpoints": true, "supportsLogPoints": true,
+                "exceptionBreakpointFilters": [{"filter": "panic", "label": "Panics", "default": true}]}));
+        }
+        let d = self.debugger()?;
+        match command {
+            "setBreakpoints" => self.set(d, p),
+            "setExceptionBreakpoints" => {
+                let on = p["filters"].as_array().is_some_and(|f| f.contains(&json!("panic")));
+                let names: Vec<Value> = PANIC.iter().filter(|_| on).map(|n| json!({"name": n})).collect();
+                let r = d.request("setFunctionBreakpoints", json!({"breakpoints": names}))?;
+                lock(&self.state).panics = r["breakpoints"].as_array().into_iter().flatten().filter_map(|b| b["id"].as_u64()).collect();
+                Ok(json!({}))
+            }
+            "configurationDone" => {
+                // Some versions of GDB run the program on `launch`, and later ones here. Both have the breakpoints by now.
+                let launched = d.begin("launch", LAUNCH.get().cloned().unwrap_or_default());
+                let _ = d.begin(command, json!({}));
+                d.finish(launched, LIMIT)?;
+                Ok(json!({}))
+            }
+            "continue" | "next" | "stepIn" | "stepOut" => {
+                self.stepping.store(command != "continue", Ordering::SeqCst);
+                self.panicked.store(false, Ordering::SeqCst);
+                lock(&self.state).scopes.clear();
+                lock(&d.counts).clear();
+                d.request(command, p.clone())
+            }
+            "stackTrace" => {
+                let mut r = d.request(command, p.clone())?;
+                for f in r["stackFrames"].as_array_mut().into_iter().flatten() {
+                    f["name"] = json!(value::without_generics(f["name"].as_str().unwrap_or("")));
+                }
+                if self.panicked.load(Ordering::SeqCst)
+                    && let Some(all) = r["stackFrames"].as_array_mut()
+                {
+                    // The panic's own machinery is not where it happened.
+                    let own = |f: &Value| f["source"]["path"].as_str().is_some_and(|p| !p.contains("/library/") && Path::new(p).is_file());
+                    all.drain(..all.iter().position(own).unwrap_or(0));
+                }
+                Ok(r)
+            }
+            "scopes" => {
+                let r = d.request(command, p.clone())?;
+                let all: Vec<u64> = r["scopes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| matches!(s["name"].as_str(), Some("Arguments" | "Locals")))
+                    .filter_map(|s| s["variablesReference"].as_u64())
+                    .collect();
+                let id = self.scope.fetch_add(1, Ordering::SeqCst);
+                lock(&self.state).scopes.insert(id, all);
+                Ok(json!({"scopes": [{"name": "Locals", "variablesReference": id, "expensive": false}]}))
+            }
+            "variables" => {
+                let id = p["variablesReference"].as_u64().unwrap_or(0);
+                let from = lock(&self.state).scopes.get(&id).cloned().unwrap_or_else(|| vec![id]);
+                let mut all: Vec<Value> = Vec::new();
+                for v in from.into_iter().flat_map(|r| d.parts(r, 200)) {
+                    // What `for`, `match` or `async` keep for themselves, and variables hidden by one of the same name.
+                    if v["name"].as_str().is_some_and(|n| {
+                        n.starts_with("__") || n == "_task_context" || n.contains(" #") || n == "iter" && v["type"].as_str().is_some_and(|t| t.contains("::iter::"))
+                    }) {
+                        continue;
+                    }
+                    all.push(json!({"name": v["name"], "value": d.render(&v), "type": v["type"], "variablesReference": 0}));
+                }
+                Ok(json!({"variables": all}))
+            }
+            "evaluate" => {
+                let v = d.evaluate(p["expression"].as_str().unwrap_or(""), &p["frameId"])?;
+                Ok(json!({"result": d.render(&v), "type": v["type"], "variablesReference": 0}))
+            }
+            // GDB knows no threads while the program runs, and stops all of them at once.
+            "threads" => d.request(command, p.clone()).or_else(|_| Ok(json!({"threads": [{"id": 1, "name": "main"}]}))),
+            _ => d.request(command, p.clone()),
+        }
+    }
+
+    fn set(&self, d: &Debugger, p: &Value) -> Result<Value, String> {
+        let mut p = p.clone();
+        let path = p["source"]["path"].clone();
+        let mut ours: Vec<Option<Special>> = Vec::new();
+        for b in p["breakpoints"].as_array_mut().into_iter().flatten() {
+            let (condition, log) = (b["condition"].as_str().map(str::to_owned), b["logMessage"].as_str().map(str::to_owned));
+            // Comparing numbers is quicker in the debugger. It can't call `len()` or look into a `Vec`.
+            let simple = condition.as_ref().is_none_or(|c| !c.contains(['(', '[', '"', '\'']));
+            if simple && log.is_none() {
+                ours.push(None);
+                continue;
+            }
+            if let Some(o) = b.as_object_mut() {
+                o.remove("condition");
+                o.remove("logMessage");
+            }
+            ours.push(Some(Special { condition, log, path: path.clone(), line: b["line"].clone() }));
+        }
+        let r = d.request("setBreakpoints", p)?;
+        let mut s = lock(&self.state);
+        for old in s.of_file.remove(path.as_str().unwrap_or("")).unwrap_or_default() {
+            s.special.remove(&old);
+        }
+        let mut ids = Vec::new();
+        for (b, o) in r["breakpoints"].as_array().into_iter().flatten().zip(ours) {
+            if let (Some(id), Some(mut o)) = (b["id"].as_u64(), o) {
+                if b["line"].is_u64() {
+                    o.line = b["line"].clone();
+                }
+                s.special.insert(id, o);
+                ids.push(id);
+            }
+        }
+        s.of_file.insert(path.as_str().unwrap_or("").to_owned(), ids);
+        Ok(r)
+    }
+
+    fn heard(&self, m: Value) {
+        let body = &m["body"];
+        match m["event"].as_str().unwrap_or("") {
+            "stopped" => return self.stopped(body.clone()),
+            "process" => lock(&self.state).process = body["systemProcessId"].as_u64(),
+            "breakpoint" => {
+                let b = &body["breakpoint"];
+                if let (Some(id), true) = (b["id"].as_u64(), b["line"].is_u64())
+                    && let Some(s) = lock(&self.state).special.get_mut(&id)
+                {
+                    s.line = b["line"].clone();
+                }
+            }
+            "output" => {
+                let text = body["output"].as_str().unwrap_or("");
+                // What the debugger itself has to say is of no use to the user.
+                if !matches!(body["category"].as_str(), Some("stdout" | "stderr")) || is_chatter(text) {
+                    return;
+                }
+                let said = &mut lock(&self.state).said;
+                said.push_str(text);
+                if said.len() > 20_000 {
+                    let cut = (said.len() - 10_000..).find(|i| said.is_char_boundary(*i)).unwrap_or(0);
+                    said.drain(..cut);
+                }
+            }
+            "module" | "loadedSource" | "initialized" | "capabilities" | "memory" | "invalidated" => return,
+            _ => {}
+        }
+        self.say(json!({"type": "event", "event": m["event"], "body": body}));
+    }
+
+    fn stopped(&self, mut body: Value) {
+        let hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        let (panic, special) = {
+            let s = lock(&self.state);
+            (hit.iter().any(|h| s.panics.contains(h)), hit.iter().map(|h| s.special.get(h).cloned()).collect::<Vec<_>>())
+        };
+        if panic {
+            self.panicked.store(true, Ordering::SeqCst);
+            body["reason"] = json!("exception");
+            body["text"] = json!(self.panic_message());
+            return self.event("stopped", body);
+        }
+        self.panicked.store(false, Ordering::SeqCst);
+        if special.is_empty() || special.iter().any(Option::is_none) {
+            return self.event("stopped", body);
+        }
+        let Ok(d) = self.debugger() else { return };
+        let top = d.request("stackTrace", json!({"threadId": body["threadId"], "startFrame": 0, "levels": 1}));
+        let frame = top.map(|t| t["stackFrames"][0]["id"].clone()).unwrap_or_default();
+        let mut stop = false;
+        for s in special.into_iter().flatten() {
+            if let Some(c) = &s.condition {
+                match d.evaluate(c, &frame) {
+                    Ok(v) if d.render(&v) == "true" => {}
+                    Ok(v) if v["type"] == json!("bool") => continue,
+                    // Better one stop too many than none.
+                    other => {
+                        let why = other.map_or_else(|e| e, |_| "it is neither true nor false".into());
+                        self.note(&format!("condition `{c}`: {why}"));
+                        stop = true;
+                        continue;
+                    }
+                }
+            }
+            let Some(log) = &s.log else {
+                stop = true;
+                continue;
+            };
+            let text = filled(log, |code| d.evaluate(code, &frame).map_or_else(|e| format!("<{e}>"), |v| d.render(&v)));
+            self.event("output", json!({"category": "console", "output": format!("{text}\n"), "source": {"path": s.path}, "line": s.line}));
+        }
+        if stop || self.stepping.load(Ordering::SeqCst) {
+            return self.event("stopped", body);
+        }
+        if let Err(e) = d.request("continue", json!({"threadId": body["threadId"]})) {
+            self.note(&e);
+            self.event("stopped", body);
+        }
+    }
+
+    /// `src/lib.rs:3:9: index out of bounds`. It is written to stderr before the program unwinds.
+    fn panic_message(&self) -> String {
+        for _ in 0..10 {
+            {
+                let mut s = lock(&self.state);
+                if let Some(m) = message(&s.said) {
+                    s.said.clear();
+                    return m;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        "panic".into()
+    }
+}
+
+/// The arguments of GDB's `launch`, which comes after the breakpoints.
+static LAUNCH: OnceLock<Value> = OnceLock::new();
+
+fn message(said: &str) -> Option<String> {
+    let (_, m) = said.rsplit_once("panicked at ")?;
+    let m = m.split("\nnote: ").next().unwrap_or(m).split("\nstack backtrace:").next()?;
+    Some(m.replacen(":\n", ": ", 1).trim_end().to_owned())
+}
+
+/// Lines of GDB that it marks as output of the program.
+fn is_chatter(text: &str) -> bool {
+    let t = text.trim_start();
+    [
+        "[Thread debugging using",
+        "Using host libthread_db",
+        "[New Thread ",
+        "[Thread ",
+        "[Inferior ",
+        "[Switching to ",
+        "warning: Error disabling address space",
+        "File(s) ",
+        "Breakpoint ",
+        "Function \"",
+        "Function(s) ",
+        "Make breakpoint pending",
+        "[Detaching after ",
+    ]
+    .iter()
+    .any(|c| t.starts_with(c))
+}
+
+/// Replaces each `{code}` in the message of a breakpoint.
+fn filled(message: &str, eval: impl Fn(&str) -> String) -> String {
+    let (mut out, mut rest) = (String::new(), message);
+    while let Some(i) = rest.find('{') {
+        let mut depth = 0;
+        let end = rest[i..].char_indices().find_map(|(j, c)| {
+            depth += (c == '{') as i32 - (c == '}') as i32;
+            (depth == 0).then_some(i + j)
+        });
+        let Some(end) = end else { break };
+        out.push_str(&rest[..i]);
+        out.push_str(&eval(&rest[i + 1..end]));
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+fn commit(cwd: &Path) -> Option<String> {
+    let o = cargo::command("rustc").arg("-vV").current_dir(cwd).output().ok()?;
+    String::from_utf8(o.stdout).ok()?.lines().find_map(|l| l.strip_prefix("commit-hash: ")).map(str::to_owned)
+}
+
+/// The GDB to use. Only from version 14 on it speaks the protocol well enough.
+fn installed() -> Result<PathBuf, String> {
+    let program = std::env::var("SEMADEX_GDB").unwrap_or_else(|_| "gdb".into());
+    let o = Command::new(&program).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let said = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1"
+    let version = said.lines().next().and_then(|l| l.rsplit(' ').next()).unwrap_or("");
+    match version.split('.').next().and_then(|v| v.parse::<u32>().ok()) {
+        Some(14..) => Ok(program.into()),
+        Some(_) => Err(format!("debugging Rust needs GDB 14 or newer, and this is {version}; SEMADEX_GDB can name another one")),
+        None => Err("debugging Rust needs GDB 14 or newer, which is not installed (for example: apt install gdb)".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_are_filled_in() {
+        assert_eq!(filled("n = {n}, {A { b: 1 }}!", |c| format!("<{c}>")), "n = <n>, <A { b: 1 }>!");
+        assert_eq!(filled("open {n", |_| String::new()), "open {n");
+    }
+
+    #[test]
+    fn a_panic_tells_place_and_reason() {
+        let said = "0 1\n\nthread 'main' (12) panicked at src/lib.rs:3:5:\nassertion failed\n  left: 1\nnote: run with\n";
+        assert_eq!(message(said).unwrap(), "src/lib.rs:3:5: assertion failed\n  left: 1");
+        assert!(message("fine").is_none());
+    }
+}

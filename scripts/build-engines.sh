@@ -26,7 +26,7 @@ build_rust() {
         install -s -m 755 "engines/rust/$f" "plugins/rust/bin/${f##*/}"
     done
 }
-[ $# -gt 0 ] || set -- java kotlin js php rust
+[ $# -gt 0 ] || set -- java kotlin js php go rust
 for e in "$@"; do
     case $e in
         java | kotlin) build "$e" jvm "$e-analyzer" ;;
@@ -34,6 +34,14 @@ for e in "$@"; do
         php)
             engines/php/fetch.sh
             build php php semadex-php
+            ;;
+        go)
+            mkdir -p plugins/go/bin
+            engines/go/build.sh plugins/go/bin/semadex-go.new
+            for p in debug nil; do
+                (cd "engines/go/$p" && GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "../../../plugins/go/bin/semadex-go-$p.new" .)
+            done
+            for p in semadex-go semadex-go-debug semadex-go-nil; do mv "plugins/go/bin/$p.new" "plugins/go/bin/$p"; done
             ;;
         rust) build_rust ;;
         *) echo "unknown engine: $e" >&2; exit 2 ;;

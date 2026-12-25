@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// How long a command waits for the next stop, in seconds.
 const WAIT: u64 = 30;
+/// How long an adapter may prepare a program, such as by building it.
+const PREPARE: Duration = Duration::from_secs(30 * 60);
 /// Lines of code shown before and after the one it stopped at.
 const AROUND: usize = 3;
 const MAX_FRAMES: usize = 12;
@@ -64,6 +66,8 @@ impl Tail {
 #[derive(Default)]
 struct State {
     initialized: bool,
+    /// Between `progressStart` and `progressEnd`.
+    preparing: bool,
     stops: VecDeque<Stop>,
     code: Option<i64>,
     ended: bool,
@@ -95,6 +99,8 @@ impl Shared {
         let mut s = self.state();
         match name {
             "initialized" => s.initialized = true,
+            "progressStart" => s.preparing = true,
+            "progressEnd" => s.preparing = false,
             "stopped" => {
                 let reason = p["reason"].as_str().unwrap_or("stop").to_owned();
                 let text = p["text"].as_str().or(p["description"].as_str()).unwrap_or("").to_owned();
@@ -377,7 +383,12 @@ fn start(ws: &Workspace, p: &Value) -> Result<Program> {
     // Many adapters answer this only after `configurationDone`.
     let launched = client.begin("launch", spec.launch(&command, cwd, &p["env"]));
     let program = Program { client, shared, command: command.join(" ") };
-    if !program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended) || program.shared.state().ended {
+    let mut ready = program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended);
+    if !ready && program.shared.state().preparing {
+        ready = program.shared.wait(PREPARE, |s| s.initialized || s.ended || !s.preparing)
+            && program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended);
+    }
+    if !ready || program.shared.state().ended {
         program.client.finish(launched)?;
         return Err(Error::internal("the debugger did not get ready"));
     }

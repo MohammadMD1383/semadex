@@ -101,7 +101,8 @@ launch = { mode = "exec", program = "{program}", args = "{args}", cwd = "{cwd}",
 `launch` holds the arguments of the `launch` request. In it `{command}` is the command to debug as a
 list, `{args}` the same without the first word, `{env}` an object with its environment, `{program}`
 the first word, and `{cwd}` the folder. The adapter starts the program and ends it, with everything
-it started, on `disconnect` and when its stdin closes.
+it started, on `disconnect` and when its stdin closes. If it has to build the program first, it sends
+`progressStart` and `progressEnd` around that, and the core waits longer for `initialized`.
 
 The core sends `initialize`, `launch`, `setBreakpoints` for each file after the event `initialized`,
 `setExceptionBreakpoints` with the filters that are on by default or named `uncaught`,

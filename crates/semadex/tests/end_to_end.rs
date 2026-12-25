@@ -332,6 +332,19 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
 }
 
 #[test]
+fn a_long_outline_counts_what_functions_have_inside() {
+    let p = Project::new();
+    let text = |n: usize| "def big\n".to_owned() + &(1..n).map(|i| format!("def f{i}\n")).collect::<String>();
+    p.write("short.toy", &text(3));
+    assert_eq!(p.ok(&["outline", "short.toy"]).lines().count(), 3 + 2);
+    p.write("long.toy", &text(80));
+    let out = p.ok(&["outline", "long.toy"]);
+    assert_eq!((out.lines().next(), out.lines().count()), (Some("1 function big  (+79 inside)"), 80));
+    assert_eq!(p.ok(&["outline", "long.toy", "--limit", "0"]).lines().count(), 80 + 79);
+    assert_eq!(p.ok(&["outline", "./long.toy#big"]).lines().count(), 1 + 79);
+}
+
+#[test]
 fn many_first_queries_share_one_daemon() {
     let p = Project::new();
     let all: Vec<_> = (0..8).map(|_| p.command(&["status", "--json"]).stdout(Stdio::piped()).spawn().unwrap()).collect();
@@ -450,8 +463,15 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
         printf 'schema=1\\nid=\"go\"\\nname=\"Go\"\\nversion=\"2\"\\n[[engine]]\\nid=\"go\"\\ncommand=[\"{{plugin}}/bin/e\"]\\nlanguages={{go=\"go\"}}\\n' > new/go/plugin.toml
         tar -czf release/{archive} -C new go; cd release; sha256sum {archive} > SHA256SUMS"
     ));
+    // A program away from this checkout, which has plugins of its own.
+    let program = base.join("bin/semadex");
+    std::fs::create_dir(base.join("bin")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_semadex"), &program).unwrap();
     let run = |args: &[&str]| {
-        let mut c = p.command(args);
+        let like = p.command(args);
+        let mut c = Command::new(&program);
+        c.args(args).current_dir(like.get_current_dir().unwrap());
+        c.envs(like.get_envs().filter_map(|(k, v)| Some((k, v?))));
         c.env("SEMADEX_PLUGINS_URL", format!("file://{}", release.display()));
         let o = c.output().unwrap();
         (o.status.code().unwrap(), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
