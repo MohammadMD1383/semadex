@@ -15,4 +15,7 @@ and share crate names.
 
 ## Changes made here
 
-None yet. List every change to engine code below, so upstream fixes can still be merged.
+List every change to engine code here, so upstream fixes can still be merged.
+
+- `java/crates/project-model/src/maven.rs`: only modules of the same git checkout count as siblings,
+  so a second checkout or a worktree next door is not loaded.

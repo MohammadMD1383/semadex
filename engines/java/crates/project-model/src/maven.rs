@@ -620,9 +620,17 @@ fn sibling_dirs(root: &Path) -> Vec<PathBuf> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .filter(|path| path != root)
+        // semadex: two checkouts side by side, git worktrees of one project above all, are
+        // separate projects even though they share a parent.
+        .filter(|path| git_checkout(path) == git_checkout(root))
         .collect();
     dirs.sort();
     dirs
+}
+
+/// The enclosing git checkout. `.git` is a file in worktrees and submodules.
+fn git_checkout(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|a| a.join(".git").exists())
 }
 
 /// 本地的父 POM 在 `<modules>` 里列出了这个模块时，父 POM 聚合的其他模块目录；没找到聚合它的

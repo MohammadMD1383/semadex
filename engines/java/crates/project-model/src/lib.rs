@@ -2224,6 +2224,9 @@ mod tests {
         write("modules/module-a/pom.xml", pom("app", &dep("lib")));
         write("modules/module-b/pom.xml", pom("lib", &dep("util")));
         write("modules/module-c/pom.xml", pom("util", ""));
+        // semadex: another checkout of the same project next door is not a sibling
+        write("modules/worktree/.git", "gitdir: elsewhere".to_owned());
+        write("modules/worktree/pom.xml", pom("copy", ""));
         // parent 坐标不同、或没有 parent 的邻居：不拉进来
         write(
             "modules/module-x/pom.xml",
