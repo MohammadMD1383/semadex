@@ -108,12 +108,17 @@ enum Cmd {
         #[arg(long, default_value = "error")]
         fail_on: String,
     },
-    /// Quick fixes and refactorings at a place; file:line is enough
+    /// Quick fixes and refactorings at a place or for a range
     Fixes {
+        /// A place, file:line, lines file:12-20, text on a line file:12:a + b, or
+        /// file:12:5-14:20 up to and without the last column
         at: String,
         /// Take this one from the list
         #[arg(long)]
         pick: Option<u64>,
+        /// What to call what it makes; the file to move to; or the new parameters: b, a, c: number = 0
+        #[arg(long, requires = "pick")]
+        name: Option<String>,
         /// Write the change instead of showing it
         #[arg(long, requires = "pick")]
         apply: bool,
@@ -193,7 +198,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Supers(a) => ("supers", at(a)),
         Cmd::Subs(a) => ("subs", at(a)),
         Cmd::Check { files, severity, .. } => ("check", with(files.json(), json!({"severity": severity}))),
-        Cmd::Fixes { at, pick, apply } => ("fixes", json!({"at": at, "pick": pick, "apply": apply})),
+        Cmd::Fixes { at, pick, name, apply } => ("fixes", json!({"at": at, "pick": pick, "name": name, "apply": apply})),
         Cmd::Rename { at, to, apply } => ("rename", json!({"at": at, "to": to, "apply": apply})),
         Cmd::Format { files, apply } => ("format", with(files.json(), json!({"apply": apply}))),
         Cmd::Imports { files, apply } => ("imports", with(files.json(), json!({"apply": apply}))),

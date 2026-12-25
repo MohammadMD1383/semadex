@@ -128,18 +128,66 @@ pub fn visible_top_level(
     // found without ordering them all; when its declarations don't have
     // the name after all, the next ones, in order.
     let declaring = |library_package: LibraryPackage| library_package.declares(db, name);
-    let Some(first) = first_classpath_package(db, from, package, declaring) else {
+    let mut count = 0;
+    let first = first_classpath_package(db, from, package, |library_package| {
+        let declares = declaring(library_package);
+        count += u32::from(declares);
+        declares
+    });
+    let Some(first) = first else {
         return Vec::new();
     };
+    let is_class = |declared: &[ItemLocation]| {
+        declared.iter().any(|location| {
+            let tree = library_package_tree_of(db, *location);
+            tree.is_none_or(|tree| tree.item(location.item).kind.is_classifier())
+        })
+    };
     let declared = declared_in(db, first, name);
-    if !declared.is_empty() {
+    if count == 1 || is_class(&declared) {
         return declared;
     }
-    classpath_packages(db, from, package, declaring)
-        .into_iter()
-        .map(|library_package| declared_in(db, library_package, name))
-        .find(|declared| !declared.is_empty())
-        .unwrap_or_default()
+    // semadex: functions and properties of one name are in several libraries (Gradle's
+    // `configure`): all are overloads, but not those of a facade class an earlier library has,
+    // which the JVM never loads.
+    let mut found = Vec::new();
+    let mut facades: FxHashSet<Arc<str>> = FxHashSet::default();
+    for library_package in classpath_packages(db, from, package, declaring) {
+        let declared = declared_in(db, library_package, name);
+        if is_class(&declared) {
+            if found.is_empty() {
+                return declared;
+            }
+            continue;
+        }
+        let tree = library_package_tree(db, library_package);
+        let mut own: FxHashSet<Arc<str>> = FxHashSet::default();
+        for location in declared {
+            let mut compiled = tree.compiled_classes.iter();
+            let facade = compiled.find(|(item, _)| *item == location.item);
+            let facade = facade.map(|(_, class)| class.clone());
+            let is_hidden = match &facade {
+                Some(class) => facades.contains(class),
+                None => !found.is_empty(),
+            };
+            if !is_hidden {
+                found.push(location);
+                own.extend(facade);
+            }
+        }
+        facades.extend(own);
+    }
+    found
+}
+
+fn library_package_tree_of(
+    db: &dyn SourceDatabase,
+    location: ItemLocation,
+) -> Option<Arc<ItemTree>> {
+    match location.container {
+        ItemContainer::Library(package) => Some(library_package_tree(db, package)),
+        ItemContainer::File(_) => None,
+    }
 }
 
 /// The top-level declarations named `name` in a library's package.
@@ -433,12 +481,12 @@ fn first_classpath_package(
     db: &dyn SourceDatabase,
     from: SourceFile,
     package: &Path,
-    wanted: impl Fn(LibraryPackage) -> bool,
+    mut wanted: impl FnMut(LibraryPackage) -> bool,
 ) -> Option<LibraryPackage> {
     let mut first: Option<(u32, LibraryPackage)> = None;
     for_each_classpath_package(db, from, package, |position, library_package| {
         let is_earlier = first.is_none_or(|(earliest, _)| position < earliest);
-        if is_earlier && wanted(library_package) {
+        if wanted(library_package) && is_earlier {
             first = Some((position, library_package));
         }
     });

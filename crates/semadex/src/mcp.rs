@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const AT: &str = "file:line:name, file:line:column, or a symbol: Type, Type#member, pkg.Type, file#name";
+const RANGE: &str = "file:line, file:line:name, whole lines file:12-20, text on a line file:12:a + b, or file:12:5-14:20 up to and without the last column";
 
 const INSTRUCTIONS: &str = "Compiler-grade code intelligence for this project. Prefer these tools over text search \
 for symbols, usages and types, and call check after editing. Files are read from disk, so edit them any way you \
@@ -96,8 +97,8 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "fixes",
-        about: "Quick fixes and refactorings offered at a place (file:line is enough). With pick, shows that one as a diff, or writes it with apply.",
-        schema: || schema(json!({"at": text(AT), "pick": {"type": "integer", "minimum": 1}, "apply": flag("Write the change")}), &["at"]),
+        about: "Quick fixes and refactorings (extract, inline) offered at a place or for a range. With pick, shows that one as a diff, or writes it with apply.",
+        schema: || schema(json!({"at": text(RANGE), "pick": {"type": "integer", "minimum": 1}, "name": text("New name, or path for a move, or parameters: b, a, c: number = 0"), "apply": flag("Write the change")}), &["at"]),
         writes: true,
     },
     Tool {

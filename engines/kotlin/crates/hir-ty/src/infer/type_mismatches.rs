@@ -218,6 +218,23 @@ impl Inferrer<'_> {
         actual: &Ty,
         expected: &Ty,
     ) {
+        let mismatch = self.is_certain_mismatch(value, actual, expected);
+        let finding = mismatch.then(|| TypeMismatch {
+            site,
+            range: salient_range(value),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        });
+        self.record_type_mismatch(value.start_byte() as u32, finding);
+    }
+
+    /// Whether `value`, of type `actual`, surely can't go where `expected` does.
+    pub(super) fn is_certain_mismatch(
+        &self,
+        value: SyntaxNode<'_>,
+        actual: &Ty,
+        expected: &Ty,
+    ) -> bool {
         // A Java value's type (`T!`) may come through generics this
         // inference doesn't follow (a builder's `build(): T`).
         let from_java = actual.nullability() == Nullability::Platform;
@@ -231,16 +248,9 @@ impl Inferrer<'_> {
         // receivers for members, and almost every value fits anyway.
         let class_mismatch = !from_java
             && !may_be_null_only
-            && (self.class_mismatch(actual, expected) || self.argument_mismatch(actual, expected))
-            && self.examinable(value);
-        let mismatch = class_mismatch || self.null_mismatch(value, actual, expected);
-        let finding = mismatch.then(|| TypeMismatch {
-            site,
-            range: salient_range(value),
-            expected: expected.clone(),
-            actual: actual.clone(),
-        });
-        self.record_type_mismatch(value.start_byte() as u32, finding);
+            && ((self.class_mismatch(actual, expected) && self.class_examinable(value))
+                || (self.argument_mismatch(actual, expected) && self.examinable(value)));
+        class_mismatch || self.null_mismatch(value, actual, expected)
     }
 
     /// A value that may be null where one that can't goes: its class

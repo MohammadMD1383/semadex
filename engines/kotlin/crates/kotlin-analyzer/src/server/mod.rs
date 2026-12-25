@@ -17,6 +17,7 @@ mod gradle_export;
 mod handlers;
 mod hierarchy;
 mod invalidate;
+mod java_stubs;
 mod jdk_download;
 pub(crate) mod library_sources;
 mod maven_export;
@@ -2605,6 +2606,7 @@ const KNOWN_METHODS: &[&str] = &[
     "codeAction/resolve",
     "textDocument/diagnostic",
     "workspace/diagnostic",
+    java_stubs::METHOD,
     "workspace/executeCommand",
     "workspace/willRenameFiles",
     "textDocument/prepareTypeHierarchy",

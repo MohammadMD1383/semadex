@@ -1,10 +1,11 @@
 //! What semadex can do. Every operation takes JSON and returns JSON; the CLI and the MCP
 //! server are two ways to call them.
 
-use crate::edits::Plan;
+use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
 use crate::plugin::{Coverage, TaskSpec};
 use crate::session::{self, Session};
+use crate::stubs;
 use crate::text;
 use crate::workspace::{Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
@@ -15,6 +16,13 @@ use std::sync::Arc;
 pub const DEFAULT_LIMIT: usize = 50;
 /// From this many files on, an engine that can is asked about the whole project at once.
 const WHOLE_PROJECT: usize = 20;
+
+/// A symbol as one engine knows it: where to ask that engine about it, and its name there.
+struct View {
+    session: Arc<Session>,
+    params: Value,
+    name: Option<String>,
+}
 
 pub struct Call<'a> {
     pub ws: &'a Workspace,
@@ -32,7 +40,7 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         "search" => c.search(),
         "def" => c.locations("textDocument/definition", "definitionProvider"),
         "typedef" => c.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
-        "impl" => c.locations("textDocument/implementation", "implementationProvider"),
+        "impl" => c.implementations(),
         "refs" => c.refs(),
         "doc" => c.doc(),
         "body" => c.body(),
@@ -175,6 +183,8 @@ impl Call<'_> {
         let Some(p) = text::path_of(uri) else {
             return json!({"path": uri, "line": line, "col": ch + 1});
         };
+        let (p, line, ch) = self.ws.unstub(p, line as usize - 1, ch);
+        let line = line as u64 + 1;
         let l = lines.get(&p, line as usize - 1).unwrap_or("");
         json!({"path": self.ws.shown(&p), "line": line, "col": text::from_utf16(l, ch), "text": l.trim()})
     }
@@ -247,7 +257,7 @@ impl Call<'_> {
             }
             for sym in s.query("workspace/symbol", json!({"query": query}))?.as_array().into_iter().flatten() {
                 let k = kind_name(&KINDS, &sym["kind"]);
-                if kind.is_some_and(|want| want != k) {
+                if kind.is_some_and(|want| want != k) || self.ws.is_stub_uri(&sym["location"]["uri"]) {
                     continue;
                 }
                 let mut o = self.location(&sym["location"]["uri"], &sym["location"]["range"], &mut lines);
@@ -291,16 +301,92 @@ impl Call<'_> {
         some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
+    /// Where the symbol at a place is declared, as its own engine sees it.
+    fn declaration(&self, s: &Session, p: &Value) -> Result<Option<(PathBuf, Value)>> {
+        if !s.client.supports("definitionProvider") {
+            return Ok(None);
+        }
+        let d = s.query("textDocument/definition", p.clone())?;
+        let first = if d.is_array() { d[0].clone() } else { d };
+        let (uri, range) = (first.get("targetUri").unwrap_or(&first["uri"]), first.get("targetSelectionRange").unwrap_or(&first["range"]));
+        Ok(uri.as_str().and_then(text::path_of).map(|path| (path, range["start"].clone())))
+    }
+
+    /// The symbol at the place asked about, in every engine that knows uses of it. The first is
+    /// the engine of the language it is declared in.
+    fn views(&self) -> Result<Vec<View>> {
+        let (s, place, p) = self.at()?;
+        let alone = |s, params| Ok(vec![View { session: s, params, name: None }]);
+        let Some((reader, writer)) = self.ws.pair(&s)? else { return alone(s, p) };
+        let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
+        let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
+        let (path, line, character) = self.ws.unstub(path, number("line"), number("character"));
+        if !path.starts_with(&self.ws.root) {
+            return alone(s, p);
+        }
+        let here = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
+        let view = |s: &Arc<Session>, params: Value, name| View { session: s.clone(), params, name };
+        if reader.spec.language_of(&path).is_some() {
+            reader.open(&path)?;
+            return Ok(vec![view(&reader, here.clone(), None), view(&writer, here, None)]);
+        }
+        writer.open(&path)?;
+        let mut views = vec![view(&writer, here, None)];
+        let dir = reader.stubs_dir.as_deref().unwrap_or(Path::new("/"));
+        views.extend(stubs::names_for(dir, &path, line, character).into_iter().map(|n| {
+            let p = json!({"textDocument": {"uri": text::uri(&n.path)}, "position": text::position(n.line, n.character)});
+            view(&reader, p, Some(n.name))
+        }));
+        Ok(views)
+    }
+
+    /// Asks every view that can answer, and puts the lists together.
+    fn ask_views(&self, method: &str, provider: &str, more: Value) -> Result<Vec<Value>> {
+        let views = self.views()?;
+        self.require(&views[0].session, provider)?;
+        let mut all = Vec::new();
+        for v in views.into_iter().filter(|v| v.session.client.supports(provider)) {
+            let mut p = v.params;
+            more.as_object().into_iter().flatten().for_each(|(k, x)| p[k] = x.clone());
+            match v.session.query(method, p)? {
+                Value::Array(a) => all.extend(a),
+                Value::Null => {}
+                one => all.push(one),
+            }
+        }
+        Ok(all)
+    }
+
+    fn implementations(&self) -> Result<Value> {
+        let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
+        let items = self.location_list(&json!(all));
+        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+    }
+
     fn refs(&self) -> Result<Value> {
-        let (s, _, mut p) = self.at()?;
-        self.require(&s, "referencesProvider")?;
-        p["context"] = json!({"includeDeclaration": self.flag("declaration")});
-        let items = self.location_list(&s.query("textDocument/references", p)?);
+        let more = json!({"context": {"includeDeclaration": self.flag("declaration")}});
+        let mut all = self.ask_views("textDocument/references", "referencesProvider", more)?;
+        // What the stubs mention, the engine that wrote them has found in the source.
+        all.retain(|l| !self.ws.is_stub_uri(&l["uri"]));
+        let items = self.location_list(&json!(all));
         some(items, || format!("`{}` is not used", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
     fn doc(&self) -> Result<Value> {
-        let (s, place, p) = self.at()?;
+        let (mut s, place, mut p) = self.at()?;
+        // Of a declaration known by its stub, the source has the documentation.
+        if s.spec.stubs.is_some()
+            && let Some((path, start)) = self.declaration(&s, &p)?
+            && self.ws.is_stub(&path)
+        {
+            let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
+            let (path, line, character) = self.ws.unstub(path, number("line"), number("character"));
+            if !self.ws.is_stub(&path) {
+                s = self.ws.session_for(&path)?;
+                s.open(&path)?;
+                p = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
+            }
+        }
         self.require(&s, "hoverProvider")?;
         let t = markup(&s.query("textDocument/hover", p)?["contents"]);
         if t.trim().is_empty() {
@@ -312,18 +398,10 @@ impl Call<'_> {
     /// The source of the declaration at a place, or of the one its name refers to.
     fn body(&self) -> Result<Value> {
         let (s, mut place, p) = self.at()?;
-        if s.client.supports("definitionProvider") {
-            let d = s.query("textDocument/definition", p)?;
-            let first = if d.is_array() { d[0].clone() } else { d };
-            let (uri, range) = (first.get("targetUri").unwrap_or(&first["uri"]), first.get("targetSelectionRange").unwrap_or(&first["range"]));
-            if let Some(path) = uri.as_str().and_then(text::path_of) {
-                let start = &range["start"];
-                place = Place {
-                    path,
-                    line: line_of(start) as usize - 1,
-                    character: start["character"].as_u64().unwrap_or(0) as usize,
-                };
-            }
+        if let Some((path, start)) = self.declaration(&s, &p)? {
+            let (path, line, character) =
+                self.ws.unstub(path, line_of(&start) as usize - 1, start["character"].as_u64().unwrap_or(0) as usize);
+            place = Place { path, line, character };
         }
         let s = self.ws.session_for(&place.path)?;
         let content = s.open(&place.path)?;
@@ -406,13 +484,18 @@ impl Call<'_> {
     }
 
     fn hierarchy(&self, family: &str, step: &str, side: &str) -> Result<Value> {
-        let (s, _, p) = self.at()?;
-        self.require(&s, &format!("{family}Provider"))?;
+        let views = self.views()?;
+        let provider = format!("{family}Provider");
+        self.require(&views[0].session, &provider)?;
         let prepare = format!("textDocument/prepare{}{}", family[..1].to_uppercase(), &family[1..]);
-        let start = s.query(&prepare, p)?;
+        let mut start = Vec::new();
+        for v in views.into_iter().filter(|v| v.session.client.supports(&provider)) {
+            let found = v.session.query(&prepare, v.params)?;
+            start.extend(found.as_array().into_iter().flatten().map(|i| (v.session.clone(), i.clone())));
+        }
         let mut lines = Lines::default();
-        let mut items = Vec::new();
-        for item in start.as_array().into_iter().flatten() {
+        let mut items: Vec<Value> = Vec::new();
+        for (s, item) in &start {
             for r in s.query(&format!("{family}/{step}"), json!({"item": item}))?.as_array().into_iter().flatten() {
                 let it = if side.is_empty() { r } else { &r[side] };
                 let mut o = self.location(&it["uri"], &it["selectionRange"], &mut lines);
@@ -423,7 +506,10 @@ impl Call<'_> {
                 if !sites.is_empty() {
                     o["calls"] = json!(sites);
                 }
-                items.push(tidy(o));
+                // Two engines may both have found it.
+                if !items.iter().any(|i| ["path", "line", "col"].iter().all(|k| i[*k] == o[*k])) {
+                    items.push(tidy(o));
+                }
             }
         }
         sort_locations(&mut items);
@@ -506,7 +592,7 @@ impl Call<'_> {
         v["complete"] = json!(complete);
         v["verify"] = json!(self.ws.tasks().iter().any(|t| t.name == "verify"));
         // A half-read project makes for wrong errors, so say it here.
-        let notices: Vec<String> = synced.iter().flat_map(|s| s.client.notices()).collect();
+        let notices: Vec<String> = synced.iter().flat_map(|s| s.notices()).collect();
         if !notices.is_empty() {
             v["notices"] = json!(notices);
         }
@@ -558,47 +644,63 @@ impl Call<'_> {
     /// Code actions offered for a line, or one of them applied.
     fn fixes(&self) -> Result<Value> {
         let given = self.need("at")?;
-        // `file:line` is enough: fixes belong to a line.
-        let place = match given.rsplit_once(':').and_then(|(f, l)| Some((f, l.parse::<usize>().ok()?))) {
-            Some((f, l)) if !f.rsplit_once(':').is_some_and(|(_, n)| n.parse::<usize>().is_ok()) => {
-                Place { path: self.ws.resolve_path(f, self.cwd())?, line: l.max(1) - 1, character: 0 }
+        let (path, start, end) = match self.ws.locate_range(given, self.cwd())? {
+            Some(r) => (r.path, r.start, r.end),
+            None => {
+                let p = self.ws.locate(given, self.cwd())?;
+                (p.path, (p.line, p.character), (p.line, p.character))
             }
-            _ => self.ws.locate(given, self.cwd())?,
         };
-        let s = self.ws.session_for(&place.path)?;
+        let s = self.ws.session_for(&path)?;
         self.require(&s, "codeActionProvider")?;
-        let content = s.open(&place.path)?;
-        let len = text::line(&content, place.line).unwrap_or("").encode_utf16().count();
-        let row = place.line as u64;
+        s.open(&path)?;
         let near: Vec<Value> = s
-            .diagnostics(&place.path)?
+            .diagnostics(&path)?
             .into_iter()
-            .filter(|d| line_of(&d["range"]["start"]) <= row + 1 && line_of(&d["range"]["end"]) > row)
+            .filter(|d| line_of(&d["range"]["start"]) <= end.0 as u64 + 1 && line_of(&d["range"]["end"]) > start.0 as u64)
             .collect();
-        // Asked per problem at its own range, plus once for the place itself.
-        let mut asks: Vec<(Value, Vec<Value>)> = near.iter().map(|d| (d["range"].clone(), vec![d.clone()])).collect();
-        let to = if place.character == 0 { len } else { place.character };
-        asks.push((json!({"start": text::position(place.line, place.character), "end": text::position(place.line, to)}), near));
-        let mut actions: Vec<Value> = Vec::new();
-        for (range, diagnostics) in asks {
-            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&place.path)}, "range": range, "context": {"diagnostics": diagnostics}}))?;
+        // Asked per problem at its own range, for fixes only, plus once for the place itself.
+        let mut asks: Vec<(Value, Value)> =
+            near.iter().map(|d| (d["range"].clone(), json!({"diagnostics": [d], "only": ["quickfix"]}))).collect();
+        let range = json!({"start": text::position(start.0, start.1), "end": text::position(end.0, end.1)});
+        asks.push((range, json!({"diagnostics": near})));
+        let (mut actions, mut refused): (Vec<Value>, Vec<Value>) = Default::default();
+        for (range, context) in asks {
+            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&path)}, "range": range, "context": context}))?;
             for a in r.as_array().into_iter().flatten() {
-                if a.get("disabled").is_none() && !actions.iter().any(|b| b["title"] == a["title"]) {
-                    actions.push(a.clone());
+                let list = if a.get("disabled").is_none() { &mut actions } else { &mut refused };
+                if !list.iter().any(|b| b["title"] == a["title"]) {
+                    list.push(a.clone());
                 }
             }
         }
         let quick = |a: &Value| !a["kind"].as_str().unwrap_or("").starts_with("quickfix");
         actions.sort_by_key(quick);
-        let actions = some(actions, || "no fixes offered here".into())?;
+        let actions = some(actions, || {
+            let reasons = refused.iter().map(|a| format!("\n{}: {}", a["title"].as_str().unwrap_or(""), a["disabled"]["reason"].as_str().unwrap_or("")));
+            format!("no fixes offered here{}", reasons.collect::<String>())
+        })?;
         let Some(n) = self.params["pick"].as_u64() else {
-            let items = actions.iter().enumerate().map(|(i, a)| tidy(json!({"n": i + 1, "title": a["title"], "kind": a["kind"]}))).collect();
+            let mut items: Vec<Value> = actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| tidy(json!({"n": i + 1, "title": a["title"], "kind": a["kind"], "new_name": a["data"]["newName"]})))
+                .collect();
+            if start != end {
+                items.extend(refused.iter().map(|a| tidy(json!({"title": a["title"], "kind": a["kind"], "refused": a["disabled"]["reason"]}))));
+            }
             return self.page(items);
         };
         let mut a = actions
             .get((n as usize).wrapping_sub(1))
             .cloned()
             .ok_or_else(|| Error::usage(format!("there is no fix {n}; {} are offered", actions.len())))?;
+        if let Some(name) = self.params["name"].as_str() {
+            if a["data"].get("newName").is_none() {
+                return Err(Error::usage(format!("{} makes nothing that could be named", a["title"])));
+            }
+            a["data"]["newName"] = json!(name);
+        }
         if a.get("edit").is_none() {
             a = s.query("codeAction/resolve", a)?;
         }
@@ -623,15 +725,90 @@ impl Call<'_> {
 
     fn rename(&self) -> Result<Value> {
         let to = self.need("to")?.to_owned();
-        let (s, _, mut p) = self.at()?;
+        let mut views = self.views()?.into_iter();
+        let View { session: s, params: p, .. } = views.next().expect("the place itself");
         self.require(&s, "renameProvider")?;
-        if s.client.capabilities["renameProvider"]["prepareProvider"] == json!(true)
-            && s.query("textDocument/prepareRename", p.clone())?.is_null()
-        {
-            return Err(Error::usage("this can't be renamed"));
+        let mut from = None;
+        if s.client.capabilities["renameProvider"]["prepareProvider"] == json!(true) {
+            let r = s.query("textDocument/prepareRename", p.clone())?;
+            if r.is_null() {
+                return Err(Error::usage("this can't be renamed"));
+            }
+            from = Some(r.get("range").unwrap_or(&r).clone());
         }
-        p["newName"] = json!(to);
-        self.finish(Plan::from_workspace_edit(&s.query("textDocument/rename", p)?)?)
+        let ask = |s: &Session, p: &Value, to: &str| {
+            let mut p = p.clone();
+            p["newName"] = json!(to);
+            s.query("textDocument/rename", p)
+        };
+        let mut edit = Merged::default();
+        let own = ask(&s, &p, &to)?;
+        let others: Vec<View> = views.collect();
+        if others.is_empty() {
+            return self.finish(Plan::from_workspace_edit(&own)?);
+        }
+        let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
+        let source = session::read(&path)?;
+        let at = |k: &str| p["position"][k].as_u64().unwrap_or(0) as usize;
+        let from = match from {
+            Some(r) => text::between(&source, &r),
+            None => text::word_at(&source, at("line"), at("character")).map(str::to_owned),
+        };
+        let from = from.ok_or_else(|| Error::usage("this can't be renamed"))?;
+        let from = from.trim_matches('`');
+        edit.add(&own, |u| !self.ws.is_stub_uri(u))?;
+        for v in others {
+            match &v.name {
+                // Declared in the language the stubs are made of.
+                Some(name) => {
+                    if let Some(new) = stubs::renamed(name, from, &to) {
+                        edit.add(&ask(&v.session, &v.params, &new)?, |u| !self.ws.is_stub_uri(u))?;
+                    }
+                }
+                None => self.rename_uses(&v, &own, from, &to, &mut edit)?,
+            }
+        }
+        self.finish(Plan::from_workspace_edit(&edit.into_workspace_edit())?)
+    }
+
+    /// Renames what the writer of the stubs knows of a symbol of the reader's language: its uses,
+    /// and the declarations that override it, which `own` changes in the stubs.
+    fn rename_uses(&self, v: &View, own: &Value, from: &str, to: &str, edit: &mut Merged) -> Result<()> {
+        let mut asks = vec![v.params.clone()];
+        for (uri, edits) in text_edits(own).filter(|(u, _)| self.ws.is_stub_uri(u)) {
+            let Some(stub) = uri.as_str().and_then(text::path_of) else { continue };
+            for e in edits.as_array().into_iter().flatten() {
+                let Some((path, line, character)) = stubs::source_of(&stub, line_of(&e["range"]["start"]) as usize - 1) else { continue };
+                let at = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
+                // A stub's line may mention the symbol without being about it.
+                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from);
+                if same && !asks.contains(&at) {
+                    asks.push(at);
+                }
+            }
+        }
+        for mut p in asks {
+            p["context"] = json!({"includeDeclaration": true});
+            for l in v.session.query("textDocument/references", p)?.as_array().into_iter().flatten() {
+                let Some(path) = l["uri"].as_str().and_then(text::path_of) else { continue };
+                if v.session.spec.language_of(&path).is_none() || !path.starts_with(&self.ws.root) {
+                    continue;
+                }
+                let now = text::between(&session::read(&path)?, &l["range"]).unwrap_or_default();
+                let new = if now.trim_matches('`') == from {
+                    to.to_owned()
+                } else if stubs::property_of(from).as_deref() == Some(now.trim_matches('`')) {
+                    // `x.name` for `x.getName()`.
+                    stubs::property_of(to).ok_or_else(|| {
+                        Error::usage(format!("{}:{} uses `{from}` as `{now}`, which needs a name like `getX`; nothing was changed", self.ws.shown(&path), line_of(&l["range"]["start"])))
+                    })?
+                } else {
+                    continue;
+                };
+                edit.add(&json!({"changes": {l["uri"].as_str().unwrap_or(""): [{"range": l["range"], "newText": new}]}}), |_| true)?;
+            }
+        }
+        Ok(())
     }
 
     fn format(&self) -> Result<Value> {
@@ -699,7 +876,7 @@ impl Call<'_> {
             .map(|s| {
                 let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory_mb(s.client.pid()),
                     "check": if s.spec.check == Coverage::Complete { "complete" } else { "certain" }});
-                let notices = s.client.notices();
+                let notices = s.notices();
                 if !notices.is_empty() {
                     o["notices"] = json!(notices);
                 }

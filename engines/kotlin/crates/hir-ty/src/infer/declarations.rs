@@ -104,6 +104,8 @@ pub(crate) struct Inferrer<'db> {
     /// Where a call was resolved without every argument known to fit, or
     /// chosen among several: by the start of its name.
     pub(super) uncertain_calls: FxHashSet<u32>,
+    /// semadex: those of them that give one class whichever overload is meant.
+    pub(super) one_class_calls: FxHashSet<u32>,
     /// What the data flow knows here (see `flow`).
     pub(super) flow: Flow,
     /// The loops around, innermost last, collecting the ways that leave
@@ -173,6 +175,7 @@ impl<'db> Inferrer<'db> {
             return_targets: Vec::new(),
             certain_locals: FxHashSet::default(),
             uncertain_calls: FxHashSet::default(),
+            one_class_calls: FxHashSet::default(),
             flow: Flow::default(),
             loops: Vec::new(),
             not_null_implies: FxHashMap::default(),
@@ -1192,7 +1195,8 @@ impl<'db> Inferrer<'db> {
                         let local = self.declare_node(name, ty.clone(), LocalKind::Parameter);
                         self.mark_certain_if_known(local, &written);
                     }
-                    last_type = written;
+                    // semadex: the default of a `vararg` is an array.
+                    last_type = ty;
                     vararg = false;
                 }
                 _ => defaults.push((child, last_type.clone())),

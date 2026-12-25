@@ -94,6 +94,8 @@ struct ResolutionProgress {
     /// The one candidate of a level the arguments' shape fitted, when
     /// their types didn't.
     rejected: Option<(Candidate, Vec<usize>)>,
+    /// semadex: every candidate the arguments' shape fitted and their types didn't.
+    shaped: Vec<Shaped>,
 }
 
 impl Candidate {
@@ -1028,7 +1030,8 @@ impl<'db> Inferrer<'db> {
                 call.expected,
                 Some(call.name),
             ) else {
-                progress.rejected = Some((only.candidate, only.parameter_of));
+                progress.rejected = Some((only.candidate.clone(), only.parameter_of.clone()));
+                progress.shaped.push(only);
                 return None;
             };
             self.mark_call_certainty(call.name_node, true);
@@ -1039,19 +1042,34 @@ impl<'db> Inferrer<'db> {
             self.type_pending(arguments);
             progress.arguments_typed = true;
         }
-        let applicable: Vec<Shaped> = shaped
+        let (applicable, rejected): (Vec<Shaped>, Vec<Shaped>) = shaped
             .into_iter()
-            .filter(|shaped| self.arguments_fit(shaped, arguments) != Fit::No)
-            .collect();
+            .partition(|shaped| self.arguments_fit(shaped, arguments) != Fit::No);
         if applicable.is_empty() {
+            progress.shaped.extend(rejected);
             return None;
         }
+        // semadex: whichever is chosen, the class is the same.
+        let result_class = |shaped: &Shaped| {
+            let class = shaped.candidate.signature.result.class();
+            class.map(|class| class.class)
+        };
+        let first_class = result_class(&applicable[0]);
+        let is_one_class = first_class.is_some()
+            && applicable
+                .iter()
+                .all(|one| result_class(one) == first_class);
         let several_applicable = applicable.len() > 1;
         let best = self.most_specific(applicable, arguments);
         if let [only] = &best[..] {
             // Chosen among several by specificity, which isn't
             // modelled as fully as the compiler's.
             self.mark_call_certainty(call.name_node, !several_applicable);
+            if let Some(name_node) = call.name_node
+                && is_one_class
+            {
+                self.one_class_calls.insert(name_node.start_byte() as u32);
+            }
             let result = self
                 .complete(
                     only,
@@ -1117,9 +1135,16 @@ impl<'db> Inferrer<'db> {
         {
             self.check_arguments(candidate, parameter_of, arguments);
         }
+        // semadex: also when every one its shape fits surely doesn't take an argument.
+        let none_fits = |this: &Self| {
+            !only_candidate
+                && progress.shaped.iter().all(|shaped| {
+                    this.surely_rejects(&shaped.candidate, &shaped.parameter_of, arguments)
+                })
+        };
         if let Some(name_node) = call.name_node
-            && no_shape_fits
             && lookup_certain
+            && (no_shape_fits || none_fits(self))
         {
             self.record_argument_mismatch(ArgumentMismatch {
                 range: syntax::TextRange::of(name_node),
@@ -1177,6 +1202,36 @@ impl<'db> Inferrer<'db> {
             }
             self.check_value(super::MismatchSite::Argument, written, ty, &declared);
         }
+    }
+
+    /// semadex: whether an argument's class can't be its parameter's.
+    fn surely_rejects(
+        &self,
+        candidate: &Candidate,
+        parameter_of: &[usize],
+        arguments: &[Argument<'_>],
+    ) -> bool {
+        if self.is_multiplatform(candidate.callable.location()) {
+            return false;
+        }
+        arguments
+            .iter()
+            .zip(parameter_of)
+            .any(|(argument, parameter_index)| {
+                let parameter = &candidate.signature.parameters[*parameter_index];
+                let (ArgumentValue::Typed { ty, .. }, Some(written)) =
+                    (&argument.value, argument.written)
+                else {
+                    return false;
+                };
+                let declared = parameter.ty.substitute(&candidate.substitution);
+                // A named `vararg` takes an array.
+                let is_array = parameter.vararg && argument.name.is_some();
+                !argument.spread
+                    && !is_array
+                    && !declared.has_type_parameter()
+                    && self.is_certain_mismatch(written, ty, &declared)
+            })
     }
 
     /// Whether `location` or a class around it is `expect` or `actual`.
