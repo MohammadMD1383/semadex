@@ -1,6 +1,6 @@
 //! Questions about a whole project that no other command answers. Each is a task of the plugin.
 
-use crate::graph::{Export, Graph, Wanted, When};
+use crate::graph::{Export, Graph, Wanted, units_of};
 use crate::{Answer, Engine, failure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -206,82 +206,214 @@ fn unused(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     answer(text, data)
 }
 
-/// Paths that git says are changed, seen from `dir`.
-fn changed(dir: &Path, since: &str) -> Result<Vec<PathBuf>, Value> {
-    let git = |args: &[&str]| {
+struct Git {
+    top: PathBuf,
+}
+
+impl Git {
+    fn run(dir: &Path, args: &[&str]) -> Result<String, Value> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| failure(format!("git: {e}")))?;
         if !out.status.success() {
             return Err(failure(format!("git: {}", String::from_utf8_lossy(&out.stderr).trim())));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let top = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?.trim_end());
-    let mut all = git(&["diff", "--name-only", "-z", "--no-renames", since, "--"])?;
-    all += &git(&["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])?;
-    Ok(all.split('\0').filter(|l| !l.is_empty()).map(|l| top.join(l)).collect())
+    }
+
+    fn at(dir: &Path) -> Result<Git, Value> {
+        Ok(Git { top: PathBuf::from(Self::run(dir, &["rev-parse", "--show-toplevel"])?.trim_end()) })
+    }
+
+    /// The files that differ from a commit, new ones included.
+    fn changed(&self, dir: &Path, since: &str) -> Result<Vec<PathBuf>, Value> {
+        let mut all = Self::run(dir, &["diff", "--name-only", "-z", "--no-renames", since, "--"])?;
+        all += &Self::run(dir, &["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])?;
+        Ok(all.split('\0').filter(|l| !l.is_empty()).map(|l| self.top.join(l)).collect())
+    }
+
+    /// A file as it was.
+    fn before(&self, path: &Path, since: &str) -> Option<String> {
+        let name = path.strip_prefix(&self.top).ok()?.to_str()?;
+        Self::run(&self.top, &["show", &format!("{since}:{name}")]).ok()
+    }
 }
 
-/// The files that a change of some can reach, each with the one that it comes from. `types` counts
-/// what only takes types from another.
-fn reached_by(g: &Graph, changed: &BTreeSet<usize>, types: bool) -> HashMap<usize, Option<usize>> {
-    // A file that only passes a name on counts when it changed itself.
-    let mut users: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+/// A unit of a file. The first of each file is what runs when it is loaded.
+type Node = (usize, usize);
+
+fn every(g: &Graph, file: usize) -> Vec<Node> {
+    (0..g.files[file].units.len()).map(|u| (file, u)).collect()
+}
+
+/// The units of a file that differ from what they were.
+fn differ(g: &Graph, file: usize, old: &str) -> Vec<Node> {
+    let new = &g.files[file].units;
+    let old = units_of(&g.files[file].path, old);
+    if new.len() == 1 || old.len() == 1 {
+        // One that could not be told apart.
+        let same = new.len() == old.len() && new[0].hash == old[0].hash;
+        return if same { Vec::new() } else { every(g, file) };
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for (i, u) in new.iter().enumerate().skip(1) {
+        let before = old[1..].iter().find(|o| o.name == u.name);
+        if before.is_none_or(|o| o.hash != u.hash) {
+            out.push(i);
+        }
+    }
+    // Who asks for an export that is gone gets nothing.
+    let gone = old[1..].iter().flat_map(|o| &o.exports).any(|e| !new.iter().any(|u| u.exports.contains(e)));
+    if gone || new[0].hash != old[0].hash {
+        out.push(0);
+    }
+    out.into_iter().map(|u| (file, u)).collect()
+}
+
+/// What a change of some units can reach, each with the one that it comes from. `types` counts what
+/// is only used as a type.
+fn reached_by(g: &Graph, changed: &[Node], types: bool) -> HashMap<Node, Option<Node>> {
+    let mut users: HashMap<Node, Vec<Node>> = HashMap::new();
+    let mut found: HashMap<(usize, &Wanted), Vec<Node>> = HashMap::new();
     for (i, f) in g.files.iter().enumerate() {
-        let mut uses = BTreeSet::new();
-        for l in f.links.iter().filter(|l| types || l.when != When::Never) {
-            uses.extend(changed.contains(&l.target).then_some(l.target));
-            for f in l.wanted.iter().flat_map(|w| g.find(l.target, w)) {
-                uses.insert(f.file);
-                uses.extend(f.through.into_iter().filter(|t| changed.contains(t)));
+        for (t, only_types) in g.needed(i) {
+            if types || !only_types {
+                users.entry((t, 0)).or_default().push((i, 0));
             }
         }
-        uses.remove(&i);
-        uses.into_iter().for_each(|u| users.entry(u).or_default().push(i));
+        for (n, u) in f.units.iter().enumerate() {
+            for &(other, only_types) in &u.here {
+                if types || !only_types {
+                    users.entry((i, other)).or_default().push((i, n));
+                }
+            }
+            for (t, w, _) in u.links.iter().filter(|l| types || !l.2) {
+                let nodes = found.entry((*t, w)).or_insert_with(|| used(g, *t, w));
+                nodes.iter().for_each(|x| users.entry(*x).or_default().push((i, n)));
+            }
+        }
     }
-    let mut from: HashMap<usize, Option<usize>> = changed.iter().map(|&c| (c, None)).collect();
-    let mut open: VecDeque<usize> = changed.iter().copied().collect();
-    while let Some(i) = open.pop_front() {
-        for &u in users.get(&i).into_iter().flatten() {
+    let mut from: HashMap<Node, Option<Node>> = changed.iter().map(|&c| (c, None)).collect();
+    let mut open: VecDeque<Node> = changed.iter().copied().collect();
+    while let Some(n) = open.pop_front() {
+        for &u in users.get(&n).into_iter().flatten() {
             from.entry(u).or_insert_with(|| {
                 open.push_back(u);
-                Some(i)
+                Some(n)
             });
         }
     }
     from
 }
 
+/// The units that some export of a file stands for, and the files that are loaded for it.
+fn used(g: &Graph, file: usize, wanted: &Wanted) -> Vec<Node> {
+    let mut out = BTreeSet::from([(file, 0)]);
+    for f in g.find(file, wanted) {
+        out.extend(f.through.iter().map(|&t| (t, 0)));
+        out.insert((f.file, 0));
+        let units = g.files[f.file].units.iter().enumerate().skip(1);
+        match &f.wanted {
+            Wanted::Name(n) => out.extend(units.filter(|(_, u)| u.exports.contains(n)).map(|(u, _)| (f.file, u))),
+            Wanted::All => out.extend(units.filter(|(_, u)| !u.exports.is_empty()).map(|(u, _)| (f.file, u))),
+            Wanted::Nothing => {}
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `src/a.ts:12` or `src/a.ts:12-20`, or a file alone.
+fn place(cwd: &Path, arg: &str) -> Result<(PathBuf, Option<(usize, usize)>), Value> {
+    let find = |f: &str| cwd.join(f).canonicalize();
+    if let Ok(p) = find(arg) {
+        return Ok((p, None));
+    }
+    let lines = arg.rsplit_once(':').and_then(|(f, l)| {
+        let (a, b) = l.split_once('-').unwrap_or((l, l));
+        Some((find(f).ok()?, Some((a.parse().ok()?, b.parse().ok()?))))
+    });
+    lines.ok_or_else(|| failure(format!("{arg}: no such file")))
+}
+
 fn affected(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     let (named, files) = options(args, &["--since"])?;
     let since = named.last().map_or("HEAD", |(_, v)| *v);
-    let paths = if files.is_empty() {
-        changed(e.root(), since)?
+    let mut changed: Vec<Node> = Vec::new();
+    let paths: Vec<PathBuf>;
+    let g;
+    if files.is_empty() {
+        let git = Git::at(e.root())?;
+        paths = git.changed(e.root(), since)?;
+        if paths.is_empty() {
+            return Err(failure(format!("git shows no change since {since}; name files, or a commit with --since")));
+        }
+        g = e.graph();
+        // With very many files the question is not about one function any more.
+        let exact = paths.len() <= 200;
+        for (p, i) in paths.iter().filter_map(|p| Some((p, g.at(p)?))) {
+            let old = if exact { git.before(p, since) } else { None };
+            changed.extend(old.map_or_else(|| every(&g, i), |old| differ(&g, i, &old)));
+        }
     } else {
-        files.iter().map(|f| cwd.join(f).canonicalize().map_err(|e| failure(format!("{f}: {e}")))).collect::<Result<_, _>>()?
-    };
-    if paths.is_empty() {
-        return Err(failure(format!("git shows no change since {since}; name files, or a commit with --since")));
+        let places = files.iter().map(|f| place(cwd, f)).collect::<Result<Vec<_>, _>>()?;
+        g = e.graph();
+        for (p, lines) in &places {
+            let Some(i) = g.at(p) else { continue };
+            let there = |(a, b): (usize, usize)| {
+                let units = g.files[i].units.iter().enumerate().skip(1).filter(|(_, u)| u.lines.0 <= b && a <= u.lines.1);
+                let mut units: Vec<Node> = units.map(|(u, _)| (i, u)).collect();
+                // In the comment above it.
+                let text = std::fs::read_to_string(p).unwrap_or_default();
+                let line = text.lines().nth(b.saturating_sub(1)).unwrap_or("").trim_start();
+                if units.is_empty() && ["//", "/*", "*"].iter().any(|c| line.starts_with(c)) {
+                    let next = g.files[i].units.iter().enumerate().skip(1).filter(|(_, u)| u.lines.0 > b).min_by_key(|(_, u)| u.lines.0);
+                    units.extend(next.map(|(u, _)| (i, u)));
+                }
+                if units.is_empty() { vec![(i, 0)] } else { units }
+            };
+            changed.extend(lines.map_or_else(|| every(&g, i), there));
+        }
+        paths = places.into_iter().map(|(p, _)| p).collect();
     }
-    let g = e.graph();
-    let changed: BTreeSet<usize> = paths.iter().filter_map(|p| g.at(p)).collect();
     let from = reached_by(&g, &changed, false);
     let with_types = reached_by(&g, &changed, true);
     let all = g.files.iter().filter(|f| f.test).count();
-    let mut tests: Vec<usize> = from.keys().copied().filter(|&i| g.files[i].test).collect();
     // The nearest first: they are the likeliest to fail.
-    let steps = |i: usize| std::iter::successors(Some(i), |i| from[i]).count();
-    tests.sort_by_cached_key(|&i| (steps(i), g.name(i)));
-    let what = if let [one] = paths.as_slice() { g.at(one).map(|i| g.name(i)) } else { None };
-    let what = what.unwrap_or_else(|| count(paths.len(), "changed file"));
-    let mut text = format!("{} of {all} can notice {what}{}\n", count(tests.len(), "test file"), if tests.is_empty() { "." } else { ":" });
-    let mut data = Vec::new();
-    for (n, &t) in tests.iter().enumerate() {
-        let mut way = Vec::new();
-        let mut at = from[&t];
-        while let Some(i) = at {
-            way.push(g.name(i));
-            at = from[&i];
+    let steps = |n: Node| std::iter::successors(Some(n), |n| from[n]).count();
+    let mut nearest: BTreeMap<usize, (usize, Node)> = BTreeMap::new();
+    for &n in from.keys().filter(|n| g.files[n.0].test) {
+        let at = (steps(n), n);
+        nearest.entry(n.0).and_modify(|o| *o = at.min(*o)).or_insert(at);
+    }
+    let mut tests: Vec<(usize, Node)> = nearest.into_values().collect();
+    tests.sort_by_cached_key(|(s, n)| (*s, g.name(n.0)));
+    let title = |n: Node| {
+        let u = &g.files[n.0].units[n.1];
+        if u.name.is_empty() { g.name(n.0) } else { format!("{} in {}", u.name, g.name(n.0)) }
+    };
+    let whole = |i: usize| changed.iter().filter(|c| c.0 == i).count() == g.files[i].units.len();
+    let mut what: Vec<String> = Vec::new();
+    for &c in &changed {
+        let one = if whole(c.0) { g.name(c.0) } else if c.1 == 0 { format!("the code that {} runs when it is loaded", g.name(c.0)) } else { title(c) };
+        if !what.contains(&one) {
+            what.push(one);
         }
+    }
+    let subject = match what.as_slice() {
+        [] => count(paths.len(), "changed file"),
+        [one] => one.clone(),
+        many => format!("{} changes", many.len()),
+    };
+    let mut text = format!("{} of {all} can notice {subject}{}\n", count(tests.len(), "test file"), if tests.is_empty() { "." } else { ":" });
+    let mut data = Vec::new();
+    for (n, &(_, t)) in tests.iter().enumerate() {
+        // Of each file on the way, the unit that leads on.
+        let mut nodes: Vec<Node> = Vec::new();
+        for n in std::iter::successors(from[&t], |n| from[n]).filter(|n| n.0 != t.0) {
+            match nodes.last_mut() {
+                Some(last) if last.0 == n.0 => *last = n,
+                _ => nodes.push(n),
+            }
+        }
+        let way: Vec<String> = nodes.into_iter().map(|n| if whole(n.0) { g.name(n.0) } else { title(n) }).collect();
         // The ends tell enough of a long way.
         let through = match way.as_slice() {
             [] => "  (changed itself)".to_owned(),
@@ -290,27 +422,32 @@ fn affected(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
             [first, ..] => format!("  through {first} and {} more", way.len() - 2),
         };
         if n < SHOWN {
-            text += &format!("  {}{through}\n", g.name(t));
+            text += &format!("  {}{through}\n", g.name(t.0));
         }
-        data.push(json!({"file": g.name(t), "through": way}));
+        data.push(json!({"file": g.name(t.0), "through": way}));
     }
     if tests.len() > SHOWN {
         text += &format!("  and {} more, which JSON output lists\n", tests.len() - SHOWN);
+    }
+    if what.len() > 1 {
+        let shown: Vec<&str> = what.iter().take(12).map(String::as_str).collect();
+        let more = if what.len() > 12 { format!(" and {} more", what.len() - 12) } else { String::new() };
+        text += &format!("Changed: {}{more}\n", shown.join("; "));
     }
     let settings: Vec<String> = paths
         .iter()
         .filter(|p| g.at(p).is_none() && p.extension().is_some_and(|x| ["json", "yaml", "yml", "toml", "lock"].iter().any(|k| x == *k)))
         .map(|p| p.strip_prefix(e.root()).unwrap_or(p).display().to_string())
         .collect();
-    let mut typed: Vec<String> = with_types.keys().filter(|i| g.files[**i].test && !from.contains_key(i)).map(|&i| g.name(i)).collect();
-    typed.sort();
+    let reached: HashSet<usize> = from.keys().map(|n| n.0).collect();
+    let typed: BTreeSet<String> = with_types.keys().filter(|n| g.files[n.0].test && !reached.contains(&n.0)).map(|n| g.name(n.0)).collect();
     if !typed.is_empty() {
         text += &format!("{} it by types only, which matters to a type check and to tests of types.\n", count(typed.len(), "more test file") + if typed.len() == 1 { " reaches" } else { " reach" });
     }
     if !settings.is_empty() {
         text += &format!("Settings and dependencies can change every test: {}\n", settings.join(", "));
     }
-    answer(text, json!({"tests": data, "of": all, "by_types": typed, "settings": settings}))
+    answer(text, json!({"tests": data, "of": all, "changed": what, "by_types": typed, "settings": settings}))
 }
 
 /// Groups of files that all reach each other when they are loaded, by Tarjan's algorithm.

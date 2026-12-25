@@ -135,7 +135,7 @@ These tasks answer for a whole project or package, in a second or two:
 | task | answers |
 |---|---|
 | `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
-| `affected-tests` | the test files that a change can break, the nearest first: of the files git shows as changed, since a commit (`--since`), or of files you name |
+| `affected-tests` | the test files that a change can break, the nearest first: of what git shows as changed, since a commit (`--since`), or of a file, or the function at `FILE:LINE`. It goes by function, so that one changed helper does not bring every test that loads its file |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -143,8 +143,9 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
-- Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, turn its
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
+  interface (from a class), extract members to a new superclass or pull them up to the one there is,
+  take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
@@ -152,7 +153,7 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`. Nothing looks for

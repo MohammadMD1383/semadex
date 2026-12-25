@@ -477,7 +477,11 @@ fn refactor(file: &str, marked: &str, title: &str) -> Result<String, String> {
     if action["data"].get("newName").is_some() {
         action["data"]["newName"] = json!("fresh");
     }
-    let edit = e.ask("codeAction/resolve", action)["edit"]["changes"][e.uri(file)].take();
+    let mut answer = e.answer("codeAction/resolve", action);
+    if let Some(m) = answer["error"]["message"].as_str() {
+        return Err(m.into());
+    }
+    let edit = answer["result"]["edit"]["changes"][e.uri(file)].take();
     let out = applied(&source, &edit);
     let uri = e.uri(file);
     e.send(json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": out}]}}));
@@ -705,8 +709,30 @@ fn an_export_changes_its_form_everywhere() {
 }
 
 #[test]
+fn quick_fixes_follow_the_settings_of_the_project() {
+    let config = r#"{"compilerOptions": {"strict": true, "module": "node16", "noPropertyAccessFromIndexSignature": true, "allowUnreachableCode": false}}"#;
+    let mut e = Engine::on(&[("tsconfig.json", config), ("package.json", r#"{"type": "module"}"#), ("lib/index.ts", "export const go = 1;\n")]);
+    let cases = [
+        ("Name the file", "export * from \"./lib\";\n", "export * from \"./lib/index.js\";\n"),
+        ("Read it as", "declare const a: { [k: string]: number };\nexport const b = a.c;\n", "declare const a: { [k: string]: number };\nexport const b = a[\"c\"];\n"),
+        ("Remove what never", "export function f() {\n  return 1;\n  f();\n}\n", "export function f() {\n  return 1;\n}\n"),
+    ];
+    for (i, (title, source, expected)) in cases.into_iter().enumerate() {
+        let file = format!("case{i}.ts");
+        std::fs::write(e.root.join(&file), source).unwrap();
+        e.open(&file);
+        let uri = e.uri(&file);
+        let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
+        let d = &problems[0];
+        let actions = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+        let action = actions.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title)).unwrap_or_else(|| panic!("{title}: {problems} {actions}"));
+        assert_eq!(applied(source, &action["edit"]["changes"][&uri]), expected);
+    }
+}
+
+#[test]
 fn quick_fixes_repair_the_error_they_belong_to() {
-    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
+    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "allowUnusedLabels": false, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
     let mut e = Engine::on(&[("tsconfig.json", config), ("lib.ts", "export interface Options { kind: string; size: number; tags: string[]; run(a: string): void }\nexport class Total { x = 1 }\nexport const go = () => 1;\n")]);
     let lib = "import { go } from \"./lib\";\ngo();\n";
     let cases: Vec<(&str, String, String)> = [
@@ -730,6 +756,15 @@ fn quick_fixes_repair_the_error_they_belong_to() {
         ("Remove unused", "import { Total } from \"./lib\";\nimport { go } from \"./lib\";\ngo();\n", lib),
         ("Remove unused `a`", "import { go } from \"./lib\";\nconst a = go();\n", lib),
         ("Remove unused `f`", "import { go } from \"./lib\";\n\n/** Docs. */\nfunction f() {}\n\ngo();\n", "import { go } from \"./lib\";\n\ngo();\n"),
+        ("Return a `Promise`", "export async function f(): number {\n  return 1;\n}\n", "export async function f(): Promise<number> {\n  return 1;\n}\n"),
+        ("Import or export it as a value", "import type { Options, Total } from \"./lib\";\nexport const t = new Total();\nexport let o: Options;\n", "import { type Options, Total } from \"./lib\";\nexport const t = new Total();\nexport let o: Options;\n"),
+        ("Convert through `unknown`", "export const a = \"a\" as number;\n", "export const a = \"a\" as unknown as number;\n"),
+        ("Go on only when `a.b` is there", "export const f = (a: { b?: { c: number } }) => a.b.c;\n", "export const f = (a: { b?: { c: number } }) => a.b?.c;\n"),
+        ("Go on only when `a.b` is there", "export const f = (a: { b?: () => number }) => a.b();\n", "export const f = (a: { b?: () => number }) => a.b?.();\n"),
+        ("Go on only when `a` is there", "export const f = (a?: { c: number }) => 1 + a.c;\n", "export const f = (a?: { c: number }) => 1 + a?.c;\n"),
+        ("Give `a` the type `string | number`", "const f = a => [a];\nexport const all = [f(\"\"), f(1)];\n", "const f = (a: string | number) => [a];\nexport const all = [f(\"\"), f(1)];\n"),
+        ("Declare function `make`", "const name = \"a\";\nexport const n: number = make(name, 1);\n", "const name = \"a\";\nexport const n: number = make(name, 1);\n\nfunction make(name: string, arg1: number): number {\n    throw new Error(\"Not implemented\");\n}\n"),
+        ("Remove the unused label", "a: for (;;) {\n  break;\n}\nexport {};\n", "for (;;) {\n  break;\n}\nexport {};\n"),
         ("Rename unused `a`", "export const f = (a: number, b: number) => b;\n", "export const f = (_a: number, b: number) => b;\n"),
     ]
     .iter()
@@ -993,6 +1028,83 @@ fn parameters_become_one_object_everywhere() {
 }
 
 #[test]
+fn a_value_becomes_a_parameter_that_callers_may_leave_out() {
+    let title = "Extract to parameter";
+    let out = refactor("a.ts", "export function f(a: number) {\n  return a * «60»;\n}\nf(1);\n", title).unwrap();
+    assert_eq!(out, "export function f(a: number, fresh = 60) {\n  return a * fresh;\n}\nf(1);\n");
+    // Alone, `fresh` would be a `string`.
+    let out = refactor("a.ts", "function go(way: \"up\" | \"down\") { return way; }\nexport const f = () => go(«\"up\"»);\n", title).unwrap();
+    assert!(out.contains("f = (fresh: \"down\" | \"up\" = \"up\") => go(fresh)"), "{out}");
+    let refused = |code: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("function f(a: number) { return a * «60»; }\nexport const b = [1].map(f);\n").contains("without a call"));
+    assert!(refused("export function f(a: number) { const b = a + 1; return «b * 2»; }\n").contains("does not exist yet"));
+    assert!(refused("export function f(a: number) { a++; return «a * 2»; }\n").contains("is changed"));
+    assert!(refused("export function f(a: { k: \"a\"; x: 1 } | { k: \"b\" }) { return a.k === «\"a\"» ? a.x : 0; }\n").contains("the literal itself"));
+}
+
+#[test]
+fn a_value_becomes_a_field() {
+    let title = "Extract to field";
+    let out = refactor("a.ts", "export class A {\n  b() {\n    return «60 * 60» + 1;\n  }\n}\n", title).unwrap();
+    assert_eq!(out, "export class A {\n  private readonly fresh = 60 * 60;\n\n  b() {\n    return this.fresh + 1;\n  }\n}\n");
+    let out = refactor("a.ts", "export class A {\n  static b() {\n    return «\"x\"»;\n  }\n}\n", title).unwrap();
+    assert!(out.contains("private static readonly fresh = \"x\";") && out.contains("return A.fresh;"), "{out}");
+    assert!(refactor("a.ts", "class B {}\nexport class A extends B {\n  c: number;\n  constructor() {\n    super();\n    this.c = «60»;\n  }\n}\n", title).unwrap_err().contains("super()"));
+}
+
+#[test]
+fn an_object_is_taken_apart_where_only_its_members_are_read() {
+    let out = refactor("a.ts", "export function f(«»o: { a: number; b: string }) {\n  return o.a + o.b.length;\n}\n", "Destructure 'o'").unwrap();
+    assert_eq!(out, "export function f({ a, b }: { a: number; b: string }) {\n  return a + b.length;\n}\n");
+    let refused = |code: &str| refactor("a.ts", code, "Destructure 'o'").unwrap_err();
+    assert!(refused("export function f(«»o: { a: number }) {\n  console.log(o);\n  return o.a;\n}\n").contains("as a whole"));
+    assert!(refused("export function f(«»o: { a: number }) {\n  o.a = 2;\n  return o.a;\n}\n").contains("changes"));
+    let out = refactor("a.ts", "declare const o: { a: { b: number } };\nexport const «»c = o.a.b;\n", "Convert to object destructuring").unwrap();
+    assert!(out.ends_with("export const { b: c } = o.a;\n"), "{out}");
+}
+
+#[test]
+fn an_interface_has_what_the_class_shows() {
+    let code = "export class «»A<T> {\n  readonly a = 1;\n  private b = 2;\n  constructor(public c: T) {}\n  d(e: number, f = \"\"): T { return this.c; }\n  get g() { return this.b; }\n  static h() {}\n}\n";
+    let out = refactor("a.ts", code, "Extract interface").unwrap();
+    assert!(out.starts_with("export interface fresh<T> {\n  readonly a: number;\n  c: T;\n  d(e: number, f?: string): T;\n  readonly g: number;\n}\n\nexport class A<T> implements fresh<T> {\n"), "{out}");
+}
+
+#[test]
+fn a_member_goes_to_the_class_above() {
+    let base = "export class Base {\n  a = 1;\n\n  b() {}\n}\n";
+    let files = [
+        ("base.ts", base),
+        ("util.ts", "export const twice = (n: number) => n * 2;\n"),
+        ("sub/c.ts", "import { Base } from \"../base\";\nimport { twice } from \"../util\";\n\ninterface Way { up: boolean }\n\nexport class C extends Base {\n  /** Why. */\n  private c = 2;\n\n  // How.\n  d(w: Way) {\n    return w.up ? twice(this.a) : 0;\n  }\n\n  e() {\n    return this.c;\n  }\n}\n"),
+    ];
+    let up = |name: &str| across(&files, "sub/c.ts", name, "Pull '", "");
+    let now = up("c = 2").unwrap();
+    assert_eq!(now["base.ts"], "export class Base {\n  a = 1;\n  /** Why. */\n  protected c = 2;\n\n  b() {}\n}\n");
+    assert!(now["sub/c.ts"].contains("extends Base {\n  // How."), "{now:?}");
+    let now = up("d(w").unwrap();
+    assert_eq!(now["base.ts"], "import { twice } from \"./util\";\nimport type { Way } from \"./sub/c\";\n\nexport class Base {\n  a = 1;\n\n  b() {}\n\n  // How.\n  d(w: Way) {\n    return w.up ? twice(this.a) : 0;\n  }\n}\n");
+    assert!(now["sub/c.ts"].starts_with("import { Base } from \"../base\";\n\nexport interface Way"), "{now:?}");
+    assert!(up("e()").unwrap_err().contains("uses `c`, which stays in `C`"));
+    let other = [("base.ts", base), ("c.ts", "import { Base } from \"./base\";\nexport class C extends Base {\n  c = 2;\n}\n"), ("d.ts", "import { Base } from \"./base\";\nexport class D extends Base {\n  c = \"\";\n}\n")];
+    assert!(across(&other, "c.ts", "c = 2", "Pull 'c'", "").unwrap_err().ends_with("at d.ts:3"));
+}
+
+#[test]
+fn members_go_to_a_new_class_above() {
+    let title = "Extract superclass";
+    let out = refactor("a.ts", "export class A<T> {\n  «private b?: T;\n\n  c() {\n    return this.b;\n  }»\n\n  constructor(readonly d: number) {\n    this.b = undefined;\n  }\n}\n", title).unwrap();
+    assert_eq!(out, "export class fresh<T> {\n  protected b?: T;\n\n  c() {\n    return this.b;\n  }\n}\n\nexport class A<T> extends fresh<T> {\n  constructor(readonly d: number) {\n    super();\n    this.b = undefined;\n  }\n}\n");
+    let out = refactor("a.ts", "class B { x = 1; }\nexport class A extends B {\n  constructor() { super(); }\n\n  «c() { return super.toString() + this.x; }»\n}\n", title).unwrap();
+    assert_eq!(out, "class B { x = 1; }\nexport class fresh extends B {\n  c() { return super.toString() + this.x; }\n}\n\nexport class A extends fresh {\n  constructor() { super(); }\n}\n");
+    let refused = |code: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("export class A {\n  a = 1;\n  «b() { return this.a; }»\n}\n").contains("uses `a`"));
+    assert!(refused("export class A {\n  «a: number;»\n  constructor() { this.a = 1; }\n}\n").contains("in the constructor"));
+    assert!(refused("export class A {\n  «#a = 1;»\n  b() { return this.#a; }\n}\n").contains("`#a`"));
+    assert!(refused("export class «»A {\n  a = 1;\n}\n").contains("select the members"));
+}
+
+#[test]
 fn only_what_nothing_uses_is_deleted() {
     let files = [
         ("a.ts", "export function used() {}\n\n/** Docs. */\nexport function unused(): void {\n  unused();\n}\n\nexport class A {\n  a = 1;\n\n  b() {}\n}\n"),
@@ -1068,11 +1180,38 @@ fn tests_are_affected_by_what_they_run_and_not_by_types() {
     let mut e = Engine::on(SHOP);
     let v = task(&mut e, "affected-tests", &["src/money/rates.ts"]);
     assert_eq!(names(&v["tests"], "file"), ["src/money/rates.test.ts", "src/setup.test.ts"], "the nearest first");
-    assert_eq!(v["tests"][1]["through"], json!(["src/setup.ts", "src/money/rates.ts"]));
+    assert_eq!(v["tests"][1]["through"], json!(["r in src/setup.ts", "src/money/rates.ts"]));
     assert_eq!((v["by_types"].clone(), v["of"].clone()), (json!(["src/cart.test.ts"]), json!(3)));
     // Nobody takes `round` from the file between them.
     assert_eq!(task(&mut e, "affected-tests", &["src/money/round.ts"])["tests"], json!([]));
     assert_eq!(names(&task(&mut e, "affected-tests", &["src/money/index.ts"])["tests"], "file"), ["src/setup.test.ts"]);
+}
+
+#[test]
+fn tests_are_affected_by_the_functions_that_changed() {
+    let old = "export const a = () => 1;\nexport const b = () => a() + 1;\nexport const c = () => 3;\nconst log = (x: number) => x;\nexport const d = log(4);\n";
+    let test = |n: &str| format!("import {{ {n} }} from \"./u\";\ntest(\"{n}\", () => void {n});\n");
+    let tests: Vec<(String, String)> = ["a", "b", "c"].iter().map(|n| (format!("{n}.test.ts"), test(n))).collect();
+    let mut files = vec![("tsconfig.json", "{}"), ("u.ts", old), ("k.ts", "export class K { m() { return import(\"./u\").then((u) => u.c()); } }\n"), ("k.test.ts", "import { K } from \"./k\";\ntest(\"k\", () => new K().m());\n")];
+    files.extend(tests.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+    let mut e = Engine::on(&files);
+    let git = |e: &Engine, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&e.root).args(args).output().unwrap().status.success());
+    git(&e, &["init", "-q"]);
+    git(&e, &["add", "."]);
+    git(&e, &["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "a"]);
+    let mut after = |new: &str| {
+        std::fs::write(e.root.join("u.ts"), new).unwrap();
+        let v = task(&mut e, "affected-tests", &[]);
+        (names(&v["tests"], "file"), v["changed"].clone())
+    };
+    let all = ["a.test.ts", "b.test.ts", "c.test.ts", "k.test.ts"];
+    assert_eq!(after(&old.replace("=> 1", "=> 9")), (vec!["a.test.ts".to_owned(), "b.test.ts".into()], json!(["a in u.ts"])));
+    assert_eq!(after(&old.replace("=> 3", "=> 9")).0, ["c.test.ts", "k.test.ts"]);
+    // Calls run when the file is loaded, and so does what they call.
+    assert_eq!(after(&old.replace("=> x", "=> -x")).0, all);
+    assert_eq!(after(&format!("// Why.\n{}", old.replace(";\n", "; // How.\n"))).0, Vec::<String>::new());
+    assert_eq!(after(&format!("{old}console.log(1);\n")).0, all);
+    assert_eq!(names(&task(&mut e, "affected-tests", &["u.ts:2"])["tests"], "file"), ["b.test.ts"]);
 }
 
 #[test]

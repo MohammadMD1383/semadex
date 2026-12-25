@@ -59,12 +59,12 @@ pub fn unique(f: &mut File, base: &str, at: P<Node>) -> String {
     n
 }
 
-fn named(f: &mut File, name: &str, at: &[P<Node>]) -> Result<(), Refusal> {
+pub fn named(f: &mut File, name: &str, at: &[P<Node>]) -> Result<(), Refusal> {
     if f.name_is_free(name, at) { Ok(()) } else { Err(format!("`{name}` already means something here")) }
 }
 
 /// The expression a selection consists of, if it is one.
-fn value(s: &Selection) -> Option<P<Node>> {
+pub fn value(s: &Selection) -> Option<P<Node>> {
     match &s.picked {
         Picked::Expression(e) => Some(*e),
         Picked::Statements(n) if n.len() == 1 && n[0].kind() == Kind::ExpressionStatement => n[0].expression(),
@@ -77,7 +77,7 @@ fn is_head(p: P<Node>, n: P<Node>) -> bool {
 }
 
 /// Whether a name or a call can stand where the expression does.
-fn replaceable(n: P<Node>) -> Result<(), Refusal> {
+pub fn replaceable(n: P<Node>) -> Result<(), Refusal> {
     let refuse = |r: &str| Err(r.to_owned());
     match n.kind() {
         Kind::Identifier | Kind::ThisKeyword | Kind::SuperKeyword | Kind::ImportKeyword => return refuse("this is only a name"),
@@ -126,7 +126,7 @@ fn replaceable(n: P<Node>) -> Result<(), Refusal> {
 }
 
 /// `// @ts-expect-error` is about an error on the next line, which may well leave with this.
-fn no_directive(f: &File, n: P<Node>) -> Result<(), Refusal> {
+pub fn no_directive(f: &File, n: P<Node>) -> Result<(), Refusal> {
     let line = f.line_start(f.start(n));
     let before = &f.text[f.line_start(line.saturating_sub(1))..line];
     if before.contains("@ts-expect-error") || before.contains("@ts-ignore") {
@@ -136,7 +136,7 @@ fn no_directive(f: &File, n: P<Node>) -> Result<(), Refusal> {
 }
 
 /// `n` in braces where JSX wants them.
-fn in_jsx(f: &File, n: P<Node>, code: String) -> String {
+pub fn in_jsx(f: &File, n: P<Node>, code: String) -> String {
     let braces = n.parent().is_some_and(|p| matches!(p.kind(), Kind::JsxElement | Kind::JsxFragment | Kind::JsxAttribute)) && !f.slice(n).starts_with('{');
     if braces { format!("{{{code}}}") } else { code }
 }
@@ -228,7 +228,7 @@ fn returns_a_list(n: P<Node>) -> bool {
 
 /// The type an expression must be given when it leaves the place that says what it should be:
 /// `{ kind: "a" }` alone has a `string` in it, and `x => x` an `any`.
-fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> Result<Option<Written>, Refusal> {
+pub fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> Result<Option<Written>, Refusal> {
     if f.js {
         return Ok(None);
     }
@@ -578,7 +578,7 @@ fn module_constant(f: &mut File, s: &Selection, facts: &Facts, e: P<Node>, name:
 
 /// Where a new function goes: after the `member` or statement that holds the code.
 #[derive(Clone, Copy)]
-enum Place {
+pub enum Place {
     Class { class: P<Node>, member: P<Node>, static_: bool },
     Module { block: P<Node>, statement: P<Node> },
     Function { function: P<Node>, statement: P<Node> },
@@ -614,7 +614,7 @@ impl Place {
 }
 
 /// The nearest class, namespace, module and function, the most useful first.
-fn places(f: &File, s: &Selection) -> Vec<Place> {
+pub fn places(f: &File, s: &Selection) -> Vec<Place> {
     let (mut out, mut inner) = (Vec::new(), None);
     // The last, because the new function goes after it.
     let mut n = s.last();
