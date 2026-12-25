@@ -39,6 +39,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   What is extracted can be named, and "extract function" keeps what the code does: native types only
   where the source proves them (`extract_function/facts.rs`), a refusal where a value would get lost.
   The other extract and inline refactorings refuse too where a value might differ or a call be missed.
+  `code_actions/create_from_use.rs` creates what is used and not declared. `indexing/watch.rs`: a change on
+  disk to an open file counts as its save, so the open files that depend on it are checked again.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
