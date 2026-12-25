@@ -124,6 +124,7 @@ fn libraries_are_found_by_name() {
     let base = base.display();
     // The project comes first, and a library only where it has the very name.
     assert_eq!(p.ok(&["search", "one"]), "a.toy:1:5  function one\n");
+    assert_eq!(p.ok(&["find", "one"]), "a.toy:1:5  function one\n", "a name agents try first");
     assert_eq!(p.ok(&["search", "one", "--libraries"]).lines().count(), 2);
     assert_eq!(p.ok(&["search", "Base"]), format!("{base}:1:5  function Base\n{base}:2:5  function Base::hello\n"));
     assert_eq!(p.ok(&["outline", "Base"]), format!("{base}\n1 function Base\n"));

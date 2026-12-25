@@ -84,6 +84,11 @@ fn kind_name(names: &[&'static str], v: &Value) -> &'static str {
     v.as_u64().and_then(|k| names.get((k as usize).wrapping_sub(1))).copied().unwrap_or("symbol")
 }
 
+fn symbol_kind(v: &Value) -> &'static str {
+    // LSP has no number for `type A = B`; this one is ours.
+    if *v == 101 { "type" } else { kind_name(&KINDS, v) }
+}
+
 /// Text of the forms LSP allows for documentation.
 fn markup(v: &Value) -> String {
     match v {
@@ -267,7 +272,7 @@ impl Call<'_> {
                     let range = s.get("range").unwrap_or(&s["location"]["range"]);
                     let start = s.get("selectionRange").unwrap_or(range);
                     let mut o = tidy(json!({
-                        "name": s["name"], "kind": kind_name(&KINDS, &s["kind"]), "detail": s["detail"],
+                        "name": s["name"], "kind": symbol_kind(&s["kind"]), "detail": s["detail"],
                         "line": line_of(&start["start"]), "end": line_of(&range["end"]),
                     }));
                     let inner = convert(&s["children"]);
@@ -290,8 +295,8 @@ impl Call<'_> {
     fn search(&self) -> Result<Value> {
         let query = self.need("query")?;
         let kind = self.str("kind");
-        if let Some(k) = kind.filter(|k| !KINDS.contains(k)) {
-            return Err(Error::usage(format!("unknown kind `{k}`; use one of {}", KINDS.join(", "))));
+        if let Some(k) = kind.filter(|k| *k != "type" && !KINDS.contains(k)) {
+            return Err(Error::usage(format!("unknown kind `{k}`; use one of {}, type", KINDS.join(", "))));
         }
         // Engines know short names; the rest of a full one is checked here.
         let last = query.rsplit(['.', '#', '\\', '$', ':', '/']).find(|p| !p.is_empty()).unwrap_or(query);
@@ -303,7 +308,7 @@ impl Call<'_> {
             }
             let mut list = s.query("workspace/symbol", json!({"query": last}))?;
             for sym in list.as_array_mut().map(std::mem::take).unwrap_or_default() {
-                let other = kind.is_some_and(|want| want != kind_name(&KINDS, &sym["kind"]));
+                let other = kind.is_some_and(|want| want != symbol_kind(&sym["kind"]));
                 if other || self.ws.is_stub_uri(&sym["location"]["uri"]) || (full && !names_match(query, &sym)) {
                     continue;
                 }
@@ -322,14 +327,18 @@ impl Call<'_> {
             let known = found.iter().any(|f| f.own && name(f) == last);
             found.retain(|f| f.own || (!known && name(f) == last));
         }
-        // Exact names first, then prefixes, then the rest.
+        // Exact names first, then prefixes, then the rest; among those, types and functions before
+        // members, which often share one name.
+        let is_member = |s: &Value| {
+            matches!(symbol_kind(&s["kind"]), "method" | "property" | "field" | "constructor" | "enum-member" | "key")
+        };
         found.sort_by_cached_key(|f| {
             let n = name(f);
             let prefix = n.to_lowercase().starts_with(&last.to_lowercase());
             let at = &f.by[0].1["location"];
             let number = |k: &str| at["range"]["start"][k].as_u64();
             let place = (at["uri"].as_str().unwrap_or("").to_owned(), number("line"), number("character"));
-            (n != last, !prefix, !f.own, f.by[0].1["name"].as_str().unwrap_or("").len(), place)
+            (n != last, !prefix, !f.own, n == last && is_member(&f.by[0].1), f.by[0].1["name"].as_str().unwrap_or("").len(), place)
         });
         let total = found.len();
         found.truncate(self.limit());
@@ -346,7 +355,7 @@ impl Call<'_> {
                 None => continue,
             };
             o["name"] = sym["name"].clone();
-            o["kind"] = json!(kind_name(&KINDS, &sym["kind"]));
+            o["kind"] = json!(symbol_kind(&sym["kind"]));
             let container = sym["containerName"].as_str().unwrap_or("");
             if !repeats(sym["name"].as_str().unwrap_or(""), container) {
                 o["container"] = json!(container);
@@ -603,7 +612,7 @@ impl Call<'_> {
                 let it = if side.is_empty() { r } else { &r[side] };
                 let mut o = self.location(&it["uri"], &it["selectionRange"], &mut lines);
                 o["name"] = it["name"].clone();
-                o["kind"] = json!(kind_name(&KINDS, &it["kind"]));
+                o["kind"] = json!(symbol_kind(&it["kind"]));
                 o["detail"] = it["detail"].clone();
                 let sites: Vec<u64> = r["fromRanges"].as_array().into_iter().flatten().map(|f| line_of(&f["start"])).collect();
                 if !sites.is_empty() {

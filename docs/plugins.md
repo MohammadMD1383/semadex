@@ -157,6 +157,8 @@ An operation works when the engine announces its capability, else semadex exits 
 | `format` | `textDocument/formatting` |
 | `imports` | `codeAction` with `only: ["source.organizeImports"]` |
 
+A symbol of kind 101 is a type alias (`type`), which LSP has no number for.
+
 ## Names
 
 Agents name symbols instead of counting columns. The core turns a name into a position:

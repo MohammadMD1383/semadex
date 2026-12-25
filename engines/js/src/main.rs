@@ -4,6 +4,7 @@
 //! Messages from the core pass through `Engine::core_says`. Most go on to tsrs unchanged; a few
 //! are answered here, or held back until the projects they concern are loaded.
 
+mod calls;
 mod commonjs;
 mod debug;
 mod docs;
@@ -181,7 +182,9 @@ impl Engine {
             | "textDocument/references"
             | "textDocument/rename"
             | "textDocument/implementation"
+            | "textDocument/prepareCallHierarchy"
             | "callHierarchy/incomingCalls"
+            | "callHierarchy/outgoingCalls"
             | "textDocument/prepareTypeHierarchy"
             | "typeHierarchy/supertypes"
             | "typeHierarchy/subtypes"
@@ -219,8 +222,10 @@ impl Engine {
         match method {
             "workspace/symbol" => {
                 self.load_projects_with(p["query"].as_str().unwrap_or(""), false);
-                None
+                Some(outline::search(self, p))
             }
+            "textDocument/prepareCallHierarchy" => Some(calls::prepare(self, p)),
+            "callHierarchy/outgoingCalls" => calls::is_ours(&p["item"]).then(|| calls::callees(self, &p["item"])),
             "callHierarchy/incomingCalls" => {
                 self.load_projects_with(p["item"]["name"].as_str().unwrap_or(""), true);
                 Some(self.callers(p))
@@ -231,12 +236,7 @@ impl Engine {
             }
             "textDocument/references" => {
                 self.load_projects_around(p);
-                Some(commonjs::references(self, p).map(|mut found| {
-                    if let Some(all) = found.as_array_mut() {
-                        siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
-                    }
-                    found
-                }))
+                Some(self.usages(p))
             }
             "textDocument/rename" => {
                 self.load_projects_around(p);
@@ -255,8 +255,22 @@ impl Engine {
         }
     }
 
+    fn usages(&self, p: &Value) -> Answer {
+        let mut found = commonjs::references(self, p)?;
+        if let Some(all) = found.as_array_mut() {
+            siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
+            outline::without_closing_tags(self, all);
+        }
+        Ok(found)
+    }
+
     /// The calls of a function, without those of another class's method of the same name.
     fn callers(&self, p: &Value) -> Answer {
+        if calls::is_ours(&p["item"]) {
+            let at = json!({"textDocument": {"uri": p["item"]["uri"]}, "position": p["item"]["selectionRange"]["start"],
+                "context": {"includeDeclaration": false}});
+            return Ok(calls::callers(self, self.usages(&at)?.as_array().map_or(&[], Vec::as_slice)));
+        }
         let mut found = self.ask("callHierarchy/incomingCalls", p.clone())?;
         let calls = found.as_array().into_iter().flatten();
         let mut all: Vec<(usize, String, Value)> = calls

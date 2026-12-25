@@ -124,6 +124,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
+- `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
 - `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,

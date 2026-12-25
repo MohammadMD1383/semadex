@@ -247,6 +247,44 @@ fn files_outside_every_config_get_syntax_errors_only() {
 }
 
 #[test]
+fn components_are_called_by_what_shows_them() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "jsx": "preserve"}}"#),
+        ("jsx.d.ts", "declare namespace JSX { interface Element {} interface IntrinsicElements { b: {} } interface ElementChildrenAttribute { children: {} } }\n"),
+        ("card.tsx", "type Props = { children?: unknown };\nconst memo = <T,>(f: T): T => f;\nconst mark = () => null;\n\
+            export const Card = memo((p: Props) => { mark(); return <b/>; });\n"),
+        ("page.tsx", "import { Card } from './card';\nexport const Page = memo(() => <Card>text</Card>);\n\
+            class View { render() { return <Card/>; } }\ndeclare function memo<T>(f: T): T;\n"),
+    ]);
+    e.open("card.tsx");
+    let uri = e.uri("card.tsx");
+    let at = json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 14}});
+    let item = e.ask("textDocument/prepareCallHierarchy", at.clone())[0].take();
+    assert_eq!(item["name"], "Card");
+    let names = |found: Value, side: &str| {
+        let mut all: Vec<_> = found.as_array().unwrap().iter().map(|c| c[side]["name"].as_str().unwrap().to_owned()).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(names(e.ask("callHierarchy/incomingCalls", json!({"item": item})), "from"), ["Page", "render"]);
+    assert_eq!(names(e.ask("callHierarchy/outgoingCalls", json!({"item": item})), "to"), ["mark", "memo"]);
+
+    let mut asked = at;
+    asked["context"] = json!({"includeDeclaration": false});
+    let usages = e.ask("textDocument/references", asked.clone());
+    assert_eq!(usages.as_array().unwrap().len(), 2, "two tags, without the closing one: {usages}");
+    asked["newName"] = json!("Box");
+    let edit = e.ask("textDocument/rename", asked).to_string();
+    assert_eq!(edit.matches("\"Box\"").count(), 5, "a rename changes the closing tag too: {edit}");
+
+    let mut kind = |name: &str| {
+        let found = e.ask("workspace/symbol", json!({"query": name}));
+        found.as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["kind"].as_u64().unwrap()
+    };
+    assert_eq!([kind("Props"), kind("mark"), kind("Card"), kind("View")], [101, 12, 13, 5]);
+}
+
+#[test]
 fn a_whole_project_is_checked_in_one_request() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"strict": true}, "include": ["src"]}"#),
