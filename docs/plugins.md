@@ -107,6 +107,12 @@ Agents name symbols instead of counting columns. The core turns a name into a po
   engine's `name` and `containerName` decide, compared from the innermost part outwards. `.`, `#`, `\` and `::` separate parts. `name` may be the
   whole name (`App\User::find`); a container that it repeats is ignored. A symbol without a real
   position is looked up in its file's outline.
+- Libraries work the same way. Listing them must be cheap, so give a library symbol a `location` with
+  only a `uri` and announce `workspaceSymbolProvider.resolveProvider`: the core asks
+  `workspaceSymbol/resolve` for the few it needs, and the engine unpacks or decompiles then. A member
+  that its type doesn't declare is looked up in the supertypes, through `typeHierarchy/*`.
+- A library declaration whose code the engine can't show has `/* compiled code */` for a body. `body`
+  then asks the other engines, which is how a Kotlin class gets its code from the Java decompiler.
 - `path/to/file#name` or `path/to/file#Outer.name` goes through that file's `documentSymbol`, so
   languages without qualified names need nothing extra.
 

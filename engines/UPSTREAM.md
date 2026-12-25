@@ -38,6 +38,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   dependency that couldn't be downloaded, sources not generated yet, a file outside the build.
 - `java/crates/project-model/src/gradle.rs`: a Gradle source set other than `main` and `test` is a module of its
   own, and the class path of its compile task counts too.
+- `java/crates/classfile/src/{container,lib}.rs`, `java/crates/ide/src/library.rs`: where the class path has the
+  JDK's `ct.sym`, which only holds signatures, bodies are decompiled from `lib/modules`. One method
+  the two sides disagree about no longer costs the bodies of the whole class.
+- `java/crates/java-analyzer/src/{handlers,proto,config,main,global_state}.rs`: `workspaceSymbol/resolve`, so that a
+  search doesn't write the source of every library class it lists.
 - `kotlin/crates/ide/src/java_stubs.rs`, `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs`, `kotlin/crates/hir/src/lib.rs`: the request
   `semadex/javaStubs`, which writes Kotlin files down as Java declarations.
 - `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
