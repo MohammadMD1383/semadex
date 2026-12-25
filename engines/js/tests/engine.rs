@@ -417,6 +417,26 @@ fn quick_fixes_repair_the_error_they_belong_to() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+#[test]
+fn mistakes_that_only_types_show_are_warnings() {
+    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext"}}"#;
+    let source = "declare function save(): Promise<void>;\nexport async function f(a: number[]) {\n  save();\n  // eslint-disable-next-line @typescript-eslint/no-floating-promises -- on purpose\n  save();\n  void save();\n  delete a[0];\n  if (save()) await 1;\n}\n";
+    let mut e = Engine::on(&[("tsconfig.json", config), ("a.ts", source), ("b.js", "export const f = async () => {};\nf();\n")]);
+    let uri = e.uri("a.ts");
+    e.open("a.ts");
+    e.open("b.js");
+    let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
+    let mut found: Vec<_> = problems.as_array().unwrap().iter().filter(|d| d["source"] == "lint").map(|d| (d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"].as_str().unwrap(), d["severity"].as_u64().unwrap())).collect();
+    found.sort();
+    assert_eq!(found, [(3, "no-floating-promises", 2), (7, "no-array-delete", 2), (8, "await-thenable", 3), (8, "no-misused-promises", 2)]);
+    let d = problems.as_array().unwrap().iter().find(|d| d["code"] == "no-floating-promises").unwrap();
+    let actions = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+    let results: Vec<String> = actions.as_array().unwrap().iter().map(|a| applied(source, &a["edit"]["changes"][&uri])).collect();
+    assert!(results.iter().any(|r| *r == source.replacen("  save();", "  await save();", 1)), "{actions}");
+    let js = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("b.js")}}));
+    assert!(js["items"].as_array().unwrap().iter().all(|d| d["source"] != "lint"), "{js}");
+}
+
 type Files = std::collections::BTreeMap<String, String>;
 
 fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<Files, String> {

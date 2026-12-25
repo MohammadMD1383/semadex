@@ -5,6 +5,7 @@
 mod extract;
 mod fixes;
 mod inline;
+mod lint;
 mod moving;
 mod project;
 mod scope;
@@ -207,6 +208,11 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
         }),
     }
     out
+}
+
+/// Warnings beyond the compiler's.
+pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
+    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), lint::warnings).unwrap_or_default()
 }
 
 /// What tsrs offers, and the refactorings possible in the range.

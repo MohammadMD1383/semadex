@@ -69,6 +69,9 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
   mostly where a type was inferred from its surroundings, the result needs a type annotation;
   `check` shows where.
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
+  awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
+  count; their configuration files do not. All other rules come from the project's own `lint` task.
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.

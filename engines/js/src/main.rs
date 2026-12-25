@@ -279,6 +279,9 @@ impl Engine {
     /// project never asked for. Only its syntax errors are certain.
     fn diagnostics(&self, p: &Value) -> Answer {
         let mut r = self.ask("textDocument/diagnostic", p.clone())?;
+        if let Some(items) = r["items"].as_array_mut() {
+            items.extend(refactor::warnings(self, p));
+        }
         let semantic = |d: &Value| {
             let syntax = d["code"].as_i64().is_some_and(|c| (1000..2000).contains(&c) || (8000..9000).contains(&c));
             d["severity"].as_i64().unwrap_or(1) <= 2 && !syntax
