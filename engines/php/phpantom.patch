@@ -1,0 +1,233 @@
+diff --git a/src/backend/settings.rs b/src/backend/settings.rs
+index 97db40c..55e3597 100644
+--- a/src/backend/settings.rs
++++ b/src/backend/settings.rs
+@@ -53,6 +53,9 @@ impl Backend {
+     /// [`DiagnosticsConfig::docblock_type_mismatches_enabled`](config::DiagnosticsConfig::docblock_type_mismatches_enabled).
+     /// Reads the one flag without cloning the whole config.
+     pub(crate) fn docblock_type_mismatches_enabled(&self) -> bool {
++        if crate::semadex::native_types_only() {
++            return false;
++        }
+         self.workspace
+             .config
+             .lock()
+diff --git a/src/call_hierarchy.rs b/src/call_hierarchy.rs
+index f188934..8df6332 100644
+--- a/src/call_hierarchy.rs
++++ b/src/call_hierarchy.rs
+@@ -151,6 +151,13 @@ impl Backend {
+             .cloned()
+             .collect();
+ 
++        // Without shared caches every call walks the body again, and those of the methods it
++        // reaches: minutes for a long method.
++        let _request = self.enter_request_scope_borrowed(uri, &content);
++        let _scopes = crate::type_engine::variable::forward_walk::with_diagnostic_scope_cache();
++        let offsets: Vec<u32> = call_sites.iter().map(|span| span.start).collect();
++        self.walk_bodies_of(uri, &content, &offsets);
++
+         let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
+         for span in call_sites {
+             let position = offset_to_position(&content, span.start as usize);
+diff --git a/src/diagnostics/type_errors/arguments.rs b/src/diagnostics/type_errors/arguments.rs
+index 466d203..6535a48 100644
+--- a/src/diagnostics/type_errors/arguments.rs
++++ b/src/diagnostics/type_errors/arguments.rs
+@@ -857,6 +857,12 @@ impl<'a> ArgumentCheck<'a> {
+                 return;
+             }
+         }
++        // PHP does not look at what goes into a built-in's by-reference
++        // parameter, and stubs do not say which of them only write to it.
++        // Nor does a signature reached through `__call` or `@mixin` bind it.
++        if !self.docblock_types && (param.is_reference || !call.target.binds_named_args) {
++            return;
++        }
+         if let Some(native) = native {
+             self.check_against(call, filled, &native, out);
+         }
+diff --git a/src/diagnostics/workspace.rs b/src/diagnostics/workspace.rs
+index 045bebe..71e0a6f 100644
+--- a/src/diagnostics/workspace.rs
++++ b/src/diagnostics/workspace.rs
+@@ -386,7 +386,7 @@ impl Backend {
+     /// Keep only the URIs the workspace pass diagnoses: not a stub, not
+     /// library code (a vendor path that `[indexing] include` names is project
+     /// code), and not under a `[diagnostics] exclude` path.
+-    fn retain_workspace_diagnostic_uris(&self, uris: &mut Vec<String>) {
++    pub(crate) fn retain_workspace_diagnostic_uris(&self, uris: &mut Vec<String>) {
+         let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
+         let excludes = self.diagnostic_excludes();
+         uris.retain(|uri| {
+diff --git a/src/lib.rs b/src/lib.rs
+index 7202006..92718f9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -373,6 +373,7 @@ pub(crate) mod scope_collector;
+ mod selection_range;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub mod self_update;
++pub mod semadex;
+ // The `analyze --resolutions` dump is built on the export, so the module is
+ // always compiled; the feature only makes its API public.
+ #[cfg(feature = "semantic-export")]
+diff --git a/src/parser/ast_publish/globals.rs b/src/parser/ast_publish/globals.rs
+index 3f8c113..063c205 100644
+--- a/src/parser/ast_publish/globals.rs
++++ b/src/parser/ast_publish/globals.rs
+@@ -251,7 +251,13 @@ impl Backend {
+                     // target PHP version does not have yet: there the
+                     // polyfill is what runs.
+                     if (func_info.is_polyfill || !fqn.contains('\\'))
+-                        && self.stub_function_index.read().contains_key(fqn.as_str())
++                        // The function of an extension that may not be there (`defer` of
++                        // Swoole) doesn't stand in for the project's own.
++                        && self
++                            .stub_function_index
++                            .read()
++                            .get(fqn.as_str())
++                            .is_some_and(|stub| crate::stubs::is_bundled_extension_stub_file(stub))
+                         && !stubs.contains_uri(&update.uri)
+                         && self
+                             .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
+diff --git a/src/semadex.rs b/src/semadex.rs
+new file mode 100644
+index 0000000..1396ea3
+--- /dev/null
++++ b/src/semadex.rs
+@@ -0,0 +1,134 @@
++//! What semadex needs beyond the language server protocol.
++
++use std::cell::Cell;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use tower_lsp_server::gen_lsp_types::{Code, Diagnostic};
++
++use crate::Backend;
++use crate::type_engine::resolver::LendsLoaders;
++
++thread_local! {
++    /// Whether this thread checks values against native types only.
++    static NATIVE_TYPES_ONLY: Cell<bool> = const { Cell::new(false) };
++}
++
++pub(crate) fn native_types_only() -> bool {
++    NATIVE_TYPES_ONLY.get()
++}
++
++/// One file's findings.
++pub struct CheckedFile<'a> {
++    pub uri: &'a str,
++    pub text: &'a str,
++    pub found: Vec<Diagnostic>,
++    /// The type mismatches that break a native type, not only a docblock.
++    pub native: Vec<Diagnostic>,
++}
++
++impl Backend {
++    /// Waits until the project's settings are read and its files are indexed. `false` when the
++    /// server shuts down first.
++    pub async fn project_ready(&self) -> bool {
++        self.wait_for_init_complete().await
++            && tokio::task::block_in_place(|| {
++                self.ensure_workspace_indexed();
++                true
++            })
++    }
++
++    /// Checks every project file, on all cores, and hands each to `each`.
++    ///
++    /// Call it after [`Self::project_ready`], where blocking is allowed. A file that can't be read or
++    /// whose check panics is left out.
++    pub fn check_whole_project(&self, each: &(dyn Fn(CheckedFile<'_>) + Sync)) {
++        let mut uris = self.uris_with_symbol_maps();
++        self.retain_workspace_diagnostic_uris(&mut uris);
++        uris.sort();
++        let rules =
++            crate::diagnostics::ignore_rules::compile_ignore_rules(&self.config().diagnostics.ignore);
++        let next = AtomicUsize::new(0);
++        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
++        std::thread::scope(|scope| {
++            for _ in 0..threads.min(uris.len()) {
++                let work = || {
++                    while let Some(uri) = uris.get(next.fetch_add(1, Ordering::Relaxed)) {
++                        let Some(text) = self.get_file_content(uri) else {
++                            continue;
++                        };
++                        let Some(found) = self.collect_workspace_file_diagnostics(uri, &rules)
++                        else {
++                            continue;
++                        };
++                        let native = self.native_type_mismatches(uri, &text, &found);
++                        each(CheckedFile {
++                            uri,
++                            text: &text,
++                            found,
++                            native,
++                        });
++                    }
++                };
++                std::thread::Builder::new()
++                    .stack_size(crate::PARSE_WORKER_STACK_SIZE)
++                    .spawn_scoped(scope, work)
++                    .expect("a worker thread starts");
++            }
++        });
++    }
++
++    /// Fills the active scope cache for the bodies that hold these offsets.
++    pub(crate) fn walk_bodies_of(&self, uri: &str, content: &str, offsets: &[u32]) {
++        let file = self.file_context(uri);
++        let classes = self.resolved_class_loaders(&file);
++        let source_classes = self.class_loaders(&file);
++        let owned = self.diagnostic_loaders(&file);
++        crate::type_engine::variable::forward_walk::build_diagnostic_scopes_for_offsets(
++            content,
++            &file.classes,
++            &classes.as_dyn_resolved(),
++            &source_classes.as_dyn(),
++            &file.block_imports(),
++            Some(self),
++            Some(uri),
++            owned.loaders(),
++            Some(&self.resolved_class_cache),
++            offsets,
++        );
++    }
++
++    /// The type mismatches of a file that break a native type. Free when `found`, the file's
++    /// findings, has none at all.
++    pub fn native_type_mismatches(
++        &self,
++        uri: &str,
++        content: &str,
++        found: &[Diagnostic],
++    ) -> Vec<Diagnostic> {
++        let mismatch =
++            |d: &Diagnostic| matches!(&d.code, Some(Code::String(c)) if c.starts_with("type_mismatch_"));
++        if !found.iter().any(mismatch) {
++            return Vec::new();
++        }
++        crate::util::catch_panic_unwind_safe("native_types", uri, None, || {
++            let _project = self.enter_project_scope(uri);
++            let _parse = crate::parser::with_parse_cache(content);
++            let _classes = crate::virtual_members::with_active_resolved_class_cache(
++                &self.resolved_class_cache,
++            );
++            struct Reset;
++            impl Drop for Reset {
++                fn drop(&mut self) {
++                    NATIVE_TYPES_ONLY.set(false);
++                }
++            }
++            NATIVE_TYPES_ONLY.set(true);
++            let _reset = Reset;
++            let mut out = Vec::new();
++            self.collect_slow_diagnostics(uri, content, &mut out);
++            out.retain(mismatch);
++            out
++        })
++        .unwrap_or_default()
++    }
++}
