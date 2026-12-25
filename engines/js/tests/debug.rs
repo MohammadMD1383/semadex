@@ -189,7 +189,7 @@ fn a_pause_waits_for_code_of_the_program() {
     a.ask("pause", json!({"threadId": 1}));
     let (stop, _) = a.next();
     assert_eq!(stop["reason"], "pause");
-    assert_eq!(a.place(&stop).0, "tick a.js:4");
+    assert_eq!(a.place(&stop).0, "tick a.js:5");
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn a_worker_thread_stops_on_its_own() {
 
 #[test]
 fn a_running_program_is_attached_to_and_let_go() {
-    let code = "let n = 0;\nfunction tick() {\n  n++;\n  Math.max(n);\n}\nsetInterval(tick, 20);\nconsole.log('up');\n";
+    let code = "require('node:http').createServer(() => console.log('asked')).listen(0, '127.0.0.1');\nlet n = 0;\nfunction tick() {\n  n++;\n  Math.max(n);\n}\nsetInterval(tick, 20);\nconsole.log('up');\n";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("a.js"), code).unwrap();
@@ -220,15 +220,18 @@ fn a_running_program_is_attached_to_and_let_go() {
     for _ in 0..2 {
         let mut a = Adapter::on(&[]);
         a.ask("attach", json!({"processId": c.id()}));
-        a.ask("setBreakpoints", json!({"source": {"path": root.join("a.js")}, "breakpoints": [{"line": 4, "condition": "n > 3"}]}));
+        a.ask("setBreakpoints", json!({"source": {"path": root.join("a.js")}, "breakpoints": [{"line": 5, "condition": "n > 3"}]}));
         a.ask("configurationDone", json!({}));
         let (stop, _) = a.next();
-        assert_eq!((&stop["reason"], a.place(&stop).0), (&json!("breakpoint"), "tick a.js:4".to_owned()));
+        assert_eq!((&stop["reason"], a.place(&stop).0), (&json!("breakpoint"), "tick a.js:5".to_owned()));
         a.ask("disconnect", json!({"terminateDebuggee": false}));
         assert!(a.child.wait().unwrap().success());
         assert!(c.try_wait().unwrap().is_none(), "the program ended");
     }
     c.kill().unwrap();
+    let mut said = String::new();
+    c.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!(said, "", "its own server got a request");
     c.wait().unwrap();
     // A program that knows nothing of the signal would end from it.
     let mut a = Adapter::on(&[]);

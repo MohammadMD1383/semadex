@@ -16,7 +16,10 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::ESRCH) { format!("no process {pid}") } else { format!("process {pid}: {e}") });
     }
-    if let Some(url) = listening(pid) {
+    // The program's own servers are not to get a request from us.
+    let before = ports(pid);
+    let asked = started_with_inspector(pid);
+    if let Some(url) = before.iter().filter(|p| asked || **p == PORT).find_map(|p| address(*p)) {
         return Ok((url, false));
     }
     // The signal ends a program that does not expect it.
@@ -30,7 +33,7 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
     unsafe { libc::kill(pid, libc::SIGUSR1) };
     let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end {
-        if let Some(url) = listening(pid) {
+        if let Some(url) = ports(pid).into_iter().filter(|p| !before.contains(p)).find_map(address) {
             return Ok((url, true));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -55,13 +58,20 @@ fn expects_signal(pid: i32) -> bool {
     is_node(pid) && caught.is_none_or(|m| m & (1 << (libc::SIGUSR1 - 1)) != 0)
 }
 
-fn listening(pid: i32) -> Option<String> {
-    ports(pid).into_iter().find_map(address)
+/// Whether `--inspect`, which can name any port, is among its arguments or in NODE_OPTIONS.
+fn started_with_inspector(pid: i32) -> bool {
+    let read = |f: &str| std::fs::read(format!("/proc/{pid}/{f}")).unwrap_or_default();
+    let has = |b: &[u8]| b.windows(9).any(|w| w == b"--inspect");
+    has(&read("cmdline")) || read("environ").split(|b| *b == 0).any(|v| v.starts_with(b"NODE_OPTIONS=") && has(v))
 }
 
 /// The TCP ports a process listens on.
 fn ports(pid: i32) -> Vec<u16> {
-    let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return if is_node(pid) { vec![PORT] } else { Vec::new() } };
+    let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { 
+        // Without /proc, whether anything answers at Node's port has to do.
+        let there = is_node(pid) && TcpStream::connect(("127.0.0.1", PORT)).is_ok();
+        return if there { vec![PORT] } else { Vec::new() };
+    };
     let links = open.flatten().filter_map(|f| std::fs::read_link(f.path()).ok());
     let sockets: Vec<String> = links.filter_map(|l| Some(l.to_str()?.strip_prefix("socket:[")?.trim_end_matches(']').to_owned())).collect();
     let mut out = Vec::new();
