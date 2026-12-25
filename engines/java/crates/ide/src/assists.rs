@@ -68,6 +68,75 @@ pub struct Assist {
     pub label: String,
     pub kind: AssistKind,
     pub change: SourceChange,
+    /// semadex: the name that the edits make up, which can be another (see [`with_name`]).
+    pub new_name: Option<String>,
+}
+
+impl Assist {
+    fn named(mut self, name: &str) -> Assist {
+        self.new_name = Some(name.to_owned());
+        self
+    }
+}
+
+/// semadex: the change with another name for what it makes.
+pub(crate) fn with_name(
+    db: &dyn Db,
+    range: FileRange,
+    assist: &Assist,
+    name: &str,
+) -> Result<SourceChange, String> {
+    if assist
+        .new_name
+        .as_deref()
+        .is_none_or(|made_up| made_up == name)
+    {
+        return Ok(assist.change.clone());
+    }
+    if !is_plain_identifier(name) || !crate::rename::is_valid_identifier(name) {
+        return Err(format!("`{name}` is no name for it"));
+    }
+    if let Some(file) = base_db::source_file(db, range.file_id) {
+        let root = base_db::parse(db, file).syntax_node();
+        let around = match root.covering_element(range.range) {
+            syntax::SyntaxElement::Node(node) => Some(node),
+            syntax::SyntaxElement::Token(token) => token.parent(),
+        };
+        // Every use of the name in the same method would mean something else.
+        let member = around.iter().flat_map(|n| n.ancestors()).find(|n| {
+            n.parent().is_some_and(|p| {
+                matches!(
+                    p.kind(),
+                    SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT
+                )
+            })
+        });
+        let mut tokens = member
+            .iter()
+            .flat_map(|n| n.descendants_with_tokens())
+            .filter_map(|e| e.into_token());
+        let class = member
+            .iter()
+            .flat_map(|n| n.ancestors())
+            .find_map(ast::TypeDecl::cast);
+        let has_field = class.is_some_and(|c| fields_of(&c).iter().any(|f| f.name == name));
+        if tokens.any(|t| t.kind() == SyntaxKind::IDENT && t.text() == name)
+            || has_field && assist.id != "extract_method"
+        {
+            return Err(format!("`{name}` is something else there already"));
+        }
+    }
+    let same = |all: &[Assist], wanted: &Assist| {
+        let mut all = all.iter().filter(|a| a.id == wanted.id);
+        all.position(|a| a.label == wanted.label)
+    };
+    let index = same(&assists(db, range), assist);
+    let named = assists_named(db, range, Some(name));
+    let mut named = named.into_iter().filter(|a| a.id == assist.id);
+    let found = index.and_then(|index| named.nth(index));
+    found
+        .map(|found| found.change)
+        .ok_or_else(|| "the code has changed; ask for the fixes again".to_owned())
 }
 
 struct AssistCtx<'a> {
@@ -78,6 +147,8 @@ struct AssistCtx<'a> {
     text: &'a str,
     root: SyntaxNode,
     range: TextRange,
+    /// semadex: the name that was chosen for what an assist makes.
+    name: Option<&'a str>,
 }
 
 impl AssistCtx<'_> {
@@ -98,6 +169,7 @@ impl AssistCtx<'_> {
             label: label.into(),
             kind,
             change: SourceChange::single_file(self.file_id, edits),
+            new_name: None,
         }
     }
 
@@ -126,6 +198,54 @@ impl AssistCtx<'_> {
     /// 往类体末尾（右花括号之前）插入成员。`members` 的每个元素是一个成员的各行（不含缩进）。
     fn insert_members(&self, decl: &ast::TypeDecl, members: &[Vec<String>]) -> Option<TextEdit> {
         insert_members_in(self.text, decl, members)
+    }
+}
+
+/// semadex: what the selected code is part of.
+struct Position {
+    /// A label of a `switch`, or an argument of an annotation.
+    constant: bool,
+    /// The arguments of `this(…)` or `super(…)`.
+    constructor_call: bool,
+}
+
+fn root_position(ctx: &AssistCtx<'_>) -> Position {
+    let node = match ctx.root.covering_element(ctx.range) {
+        syntax::SyntaxElement::Node(node) => Some(node),
+        syntax::SyntaxElement::Token(token) => token.parent(),
+    };
+    let is_member = |n: &SyntaxNode| n.kind() == SyntaxKind::CLASS_BODY;
+    let around: Vec<SyntaxKind> = node
+        .iter()
+        .flat_map(|n| n.ancestors())
+        .take_while(|n| !is_member(n))
+        .map(|n| n.kind())
+        .collect();
+    // The name of a class is no value.
+    let name = node.iter().flat_map(|n| n.ancestors()).take(2);
+    let name = name.into_iter().find_map(ast::NameExpr::cast);
+    let is_type = !ctx.range.is_empty()
+        && name.is_some_and(|name| {
+            let name = name.name_ref();
+            let meaning = name.and_then(|n| ctx.sema.classify_name_ref(ctx.file, &n));
+            matches!(
+                meaning,
+                Some(Definition::Class(_) | Definition::Package(_) | Definition::TypeParam(_))
+            )
+        });
+    Position {
+        constant: is_type
+            || around.contains(&SyntaxKind::SWITCH_LABEL)
+            || around.contains(&SyntaxKind::ANNOTATION)
+            // `while (true)` ends in another way than `while (extracted)`.
+            || ctx.text[ctx.range].trim() == "true"
+                && around.iter().any(|kind| {
+                    matches!(
+                        kind,
+                        SyntaxKind::WHILE_STMT | SyntaxKind::DO_WHILE_STMT | SyntaxKind::FOR_STMT
+                    )
+                }),
+        constructor_call: around.contains(&SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL),
     }
 }
 
@@ -624,7 +744,17 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             .map(|f| format!("    this.{0} = {0};", f.name)),
     );
     lines.push("}".to_owned());
-    let Some(edit) = ctx.insert_members(&decl, &[lines]) else {
+    let mut made = vec![lines];
+    // semadex: the constructor that a class has without writing one goes away.
+    let is_implicit = !data.constructors().any(|(_, ctor)| ctor.decl != data.decl);
+    if arity > 0
+        && is_implicit
+        && (ctx.text.contains(&format!("new {}()", data.name))
+            || ctx.text.contains(&format!("extends {} ", data.name)))
+    {
+        made.insert(0, vec![format!("public {}() {{}}", data.name)]);
+    }
+    let Some(edit) = ctx.insert_members(&decl, &made) else {
         return;
     };
     let mut edits = vec![edit];
@@ -676,6 +806,10 @@ fn super_constructor_params(
     }
     if !explicit {
         return Some((Vec::new(), Vec::new()));
+    }
+    // semadex: the type parameters of a constructor have no meaning outside of it.
+    if !sup_data.methods[idx as usize].type_params.is_empty() {
+        return None;
     }
     let subst = hir::Subst::for_class(db, ctx.platform(), *sup, args);
     let tys: Vec<Ty> = sig.params.iter().map(|ty| ty.subst(&subst)).collect();
@@ -766,6 +900,16 @@ fn generate_object_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             .iter()
             .any(|m| m.decl != data.decl && m.name == name && m.params.len() == arity)
     };
+    // semadex: a class above may not allow it.
+    let above = all_methods(ctx.db, ctx.platform(), &this_ty(ctx.db, class));
+    let is_final = |name: &str, arity: usize| {
+        above.iter().any(|m| {
+            let owner = class_data(ctx.db, m.id.class);
+            let method = owner.and_then(|owner| owner.methods.get(m.id.idx as usize).cloned());
+            method.is_some_and(|m| m.name == name && m.params.len() == arity && m.flags.is_final())
+        })
+    };
+    let declares = |name: &str, arity: usize| declares(name, arity) || is_final(name, arity);
     let fields: Vec<FieldInfo> = fields_of(&decl)
         .into_iter()
         .filter(|f| !f.is_static)
@@ -924,11 +1068,24 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if data.is_interface() {
         return;
     }
+    // semadex: the constants of an enum implement what it leaves open.
+    let by_constants = decl.body().is_some_and(|body| {
+        let mut constants = body.syntax().children().filter_map(ast::EnumConstant::cast);
+        constants.any(|constant| constant.body().is_some())
+    });
+    if by_constants {
+        return;
+    }
+    let needed = ide_diagnostics::methods_to_implement(db, ctx.platform(), class);
     let mut members: Vec<Vec<String>> = Vec::new();
     // 生成的签名里写出来的类型：在这个文件里看不见的要加 import
     let mut used_tys: Vec<Ty> = Vec::new();
     for candidate in all_methods(db, ctx.platform(), &this_ty(db, class)) {
-        if candidate.id.class == class {
+        if candidate.id.class == class
+            || needed
+                .as_ref()
+                .is_some_and(|needed| !needed.contains(&candidate.id))
+        {
             continue;
         }
         let Some(owner) = class_data(db, candidate.id.class) else {
@@ -1156,8 +1313,9 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let ty = ctx.sema.type_of_expr(ctx.file, &expr);
     // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
     let (ty_text, imports, filled) = match &ty {
-        Some(Ty::Void) => return,
-        Some(ty) if !ty.contains_unknown() && !matches!(ty, Ty::Null) => {
+        // semadex: `null` alone says nothing.
+        Some(Ty::Void | Ty::Null) => return,
+        Some(ty) if !ty.contains_unknown() => {
             let scope = enclosing_classes(ctx, expr.syntax());
             let filled = fill_unbound_class_params(ctx.db, ctx.platform(), ty, &scope);
             let Some(imports) = fixes::imports_for_types(ctx, &[&filled], &stmt) else {
@@ -1177,7 +1335,10 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             at: start,
             indent: ctx.indent_at(start),
             init: init.syntax().text().to_string(),
-            name: fresh_local_name(init, at),
+            name: match ctx.name {
+                Some(name) => name.to_owned(),
+                None => fresh_local_name(init, at),
+            },
             imports,
         }
     };
@@ -1236,12 +1397,15 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     } else {
         base_db::trs!("提取为局部变量", "Extract local variable")
     };
-    out.push(ctx.assist(
-        "extract_variable",
-        label,
-        AssistKind::RefactorExtract,
-        make_edits(&single, &[]),
-    ));
+    out.push(
+        ctx.assist(
+            "extract_variable",
+            label,
+            AssistKind::RefactorExtract,
+            make_edits(&single, &[]),
+        )
+        .named(&single.name),
+    );
     let count = other_occurrences.len() + 1;
     if count > 1 {
         let label = if from_caret {
@@ -1257,12 +1421,15 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 count
             )
         };
-        out.push(ctx.assist(
-            "extract_variable",
-            label,
-            AssistKind::RefactorExtract,
-            make_edits(&all, &other_occurrences),
-        ));
+        out.push(
+            ctx.assist(
+                "extract_variable",
+                label,
+                AssistKind::RefactorExtract,
+                make_edits(&all, &other_occurrences),
+            )
+            .named(&all.name),
+        );
     }
 }
 
@@ -1647,6 +1814,10 @@ fn add_override(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 }
 
 pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
+    assists_named(db, range, None)
+}
+
+fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> Vec<Assist> {
     let Some(file) = base_db::source_file(db, range.file_id) else {
         return Vec::new();
     };
@@ -1663,6 +1834,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
         text,
         root,
         range: range.range,
+        name,
     };
     let mut out = Vec::new();
     // 每个代码操作单独计时（`JA_DIAG_TIMING`），找慢的操作用
@@ -1730,11 +1902,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
         strings::concat_loop_to_builder,
         implement_methods,
         add_override,
-        extract_variable,
-        refactor::extract_method,
         refactor::extract_constant,
-        introduce::introduce_parameter,
-        fields::extract_field,
         encapsulate::encapsulate_field,
         extract_interface::extract_interface,
         fields::inline_constant,
@@ -1770,6 +1938,18 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
         generate_object_methods,
         organize_imports,
     );
+    // semadex: only a constant can stand there.
+    let before = root_position(&ctx);
+    if !before.constant {
+        if !before.constructor_call {
+            run!(
+                extract_variable,
+                refactor::extract_method,
+                fields::extract_field
+            );
+        }
+        run!(introduce::introduce_parameter);
+    }
     out
 }
 
@@ -1827,6 +2007,7 @@ pub(crate) fn fix_all(db: &dyn Db, file_id: base_db::FileId) -> Option<Assist> {
         return None;
     }
     Some(Assist {
+        new_name: None,
         id: "fix_all",
         label: base_db::trs!("修复文件里的全部问题", "Fix all problems in file").to_owned(),
         kind: AssistKind::FixAll,

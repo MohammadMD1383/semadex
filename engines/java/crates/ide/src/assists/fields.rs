@@ -224,6 +224,7 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let name = field_data.name.to_string();
     out.push(Assist {
+        new_name: None,
         id: "inline_constant",
         label: base_db::tr!("内联常量 {name}", "Inline constant {name}"),
         kind: AssistKind::RefactorInline,
@@ -275,6 +276,19 @@ fn insert_field(ctx: &AssistCtx<'_>, class_decl: &ast::TypeDecl, line: &str) -> 
     }
 }
 
+/// Whether a type has a parameter of a method, or any at all.
+fn mentions_type_param(ty: &Ty, any: bool) -> bool {
+    match ty {
+        Ty::TypeParam(param) => any || !matches!(param.owner, hir::GenericOwner::Class(_)),
+        Ty::Class(_, args) => args.iter().any(|arg| mentions_type_param(arg, any)),
+        Ty::Array(element) => mentions_type_param(element, any),
+        Ty::Wildcard(hir::Wildcard::Extends(bound) | hir::Wildcard::Super(bound)) => {
+            mentions_type_param(bound, any)
+        }
+        _ => false,
+    }
+}
+
 /// 选中的表达式提取成字段。表达式不用局部变量时成为字段的初值（`private final`），
 /// 否则在当前语句前面给字段赋值。
 pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -321,7 +335,12 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }) else {
         return;
     };
-    let Some(class_decl) = member.ancestors().find_map(ast::TypeDecl::cast) else {
+    // semadex: a member of an anonymous class isn't one of the class around it.
+    let Some(class_decl) = member
+        .parent()
+        .and_then(|body| body.parent())
+        .and_then(ast::TypeDecl::cast)
+    else {
         return;
     };
     if class_decl.syntax().kind() == SyntaxKind::INTERFACE_DECL
@@ -355,6 +374,17 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 Some(Definition::Local(_))
             )
         });
+    // semadex: what a field or a call gives can be another value when the object is made.
+    let uses_locals = uses_locals
+        || expr.syntax().descendants().any(|n| {
+            matches!(n.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::FIELD_ACCESS)
+                || n.kind() == SyntaxKind::NAME_EXPR && {
+                    let field = ast::NameExpr::cast(n)
+                        .and_then(|n| n.name_ref())
+                        .and_then(|n| ctx.sema.classify_name_ref(ctx.file, &n));
+                    matches!(field, Some(Definition::Field(_)))
+                }
+        });
     let Some(stmt) = expr
         .syntax()
         .ancestors()
@@ -362,6 +392,15 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
+    if uses_locals
+        && (super::uses_inner_local(ctx, &expr, &stmt) || !super::hoistable(expr.syntax(), &stmt))
+    {
+        return;
+    }
+    // semadex: a type parameter that the field doesn't have.
+    if mentions_type_param(&ty, is_static) {
+        return;
+    }
     // 字段名：按表达式起名，避开已有的字段和体里用到的名字
     let mut name = super::fresh_local_name(&expr, &stmt);
     let fields = super::fields_of(&class_decl);
@@ -370,6 +409,9 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     while fields.iter().any(|f| f.name == name) {
         name = format!("{base}{n}");
         n += 1;
+    }
+    if let Some(chosen) = ctx.name {
+        name = chosen.to_owned();
     }
     let ty_text = ty.display(db);
     let modifiers = match (is_static, uses_locals) {
@@ -431,24 +473,30 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         edits.sort_by_key(|e| e.range.start());
         edits
     };
-    out.push(ctx.assist(
-        "extract_field",
-        base_db::trs!("提取为字段", "Extract field"),
-        AssistKind::RefactorExtract,
-        make_edits(false),
-    ));
+    out.push(
+        ctx.assist(
+            "extract_field",
+            base_db::trs!("提取为字段", "Extract field"),
+            AssistKind::RefactorExtract,
+            make_edits(false),
+        )
+        .named(&name),
+    );
     let count = other_occurrences.len() + 1;
     if count > 1 {
-        out.push(ctx.assist(
-            "extract_field",
-            base_db::tr!(
-                "提取为字段（替换全部 {} 处）",
-                "Extract field (replace all {} occurrences)",
-                count
-            ),
-            AssistKind::RefactorExtract,
-            make_edits(true),
-        ));
+        out.push(
+            ctx.assist(
+                "extract_field",
+                base_db::tr!(
+                    "提取为字段（替换全部 {} 处）",
+                    "Extract field (replace all {} occurrences)",
+                    count
+                ),
+                AssistKind::RefactorExtract,
+                make_edits(true),
+            )
+            .named(&name),
+        );
     }
 }
 
@@ -498,6 +546,7 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|m| (m.name.to_string(), m.params.len()))
         .collect();
     let mut members: Vec<Vec<String>> = Vec::new();
+    let mut used: Vec<Ty> = Vec::new();
     for candidate in hir::all_methods(db, ctx.platform(), &field_ty) {
         let Some(owner) = class_data(db, candidate.id.class) else {
             continue;
@@ -547,22 +596,26 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let names: Vec<String> = sig.throws.iter().map(|t| t.display(db)).collect();
             format!(" throws {}", names.join(", "))
         };
+        used.push(ret.clone());
+        used.extend(candidate.param_tys(db, ctx.platform()));
+        used.extend(sig.throws.iter().cloned());
         let call = format!("{field_name}.{}({})", method.name, args.join(", "));
         let body = if ret == Ty::Void {
             format!("    {call};")
         } else {
             format!("    return {call};")
         };
-        members.push(vec![
-            format!(
-                "public {type_params}{} {}({}){throws} {{",
-                ret.display(db),
-                method.name,
-                params.join(", ")
-            ),
-            body,
-            "}".to_owned(),
-        ]);
+        let head = format!(
+            "public {type_params}{} {}({}){throws} {{",
+            ret.display(db),
+            method.name,
+            params.join(", ")
+        );
+        // semadex: a `?` inside of another can't be written.
+        if head.contains("super ?") || head.contains("extends ?") {
+            continue;
+        }
+        members.push(vec![head, body, "}".to_owned()]);
     }
     if members.is_empty() {
         return;
@@ -571,6 +624,13 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(edit) = ctx.insert_members(&decl, &members) else {
         return;
     };
+    // semadex: with the imports that their signatures need.
+    let used: Vec<&Ty> = used.iter().collect();
+    let Some(mut edits) = super::fixes::imports_for_types(ctx, &used, decl.syntax()) else {
+        return;
+    };
+    edits.push(edit);
+    edits.sort_by(|a, b| (a.range.start(), &a.new_text).cmp(&(b.range.start(), &b.new_text)));
     out.push(ctx.assist(
         "generate_delegates",
         base_db::tr!(
@@ -578,6 +638,6 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             "Generate {count} delegate method(s) for `{field_name}`"
         ),
         AssistKind::Generate,
-        vec![edit],
+        edits,
     ));
 }

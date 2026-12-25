@@ -121,6 +121,10 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   move a declaration to another file, implement and override members, and a dozen conversions, such as
   `if` to `when`. They refuse what would change the program. Extracting an interface and moving members up
   or down a class exist for Java only.
+- `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
+  interface, inlines, moves members up and down, changes signatures and generates members; `--name` names what
+  it makes. A generated constructor can leave calls in other files without the one they need; `fixes --apply`
+  lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
 ## Known gaps in JavaScript and TypeScript

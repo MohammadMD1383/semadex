@@ -1134,6 +1134,13 @@ pub fn code_action(
     }
     let mut name_diagnostics = None;
     for assist in assists {
+        // semadex: an agent writes an `if` around code itself; only what takes more is of use.
+        if snap.config.symbol_resolve
+            && assist.id.starts_with("surround_")
+            && assist.id != "surround_try_catch"
+        {
+            continue;
+        }
         let kind = proto::assist_code_action_kind(&assist);
         let accepted = wanted.is_none_or(|only| {
             only.iter().any(|prefix| {
@@ -1169,12 +1176,16 @@ pub fn code_action(
         };
         // 客户端支持 resolve 时列表里只给标题，选中之后再算 `edit`（`code_action_resolve`）
         let (edit, data) = if snap.config.code_action_resolve {
-            let data = serde_json::json!({
+            let mut data = serde_json::json!({
                 "uri": params.text_document.uri,
                 "range": params.range,
                 "id": assist.id,
                 "label": assist.label,
             });
+            // semadex: the client may send another name back.
+            if let Some(name) = &assist.new_name {
+                data["newName"] = serde_json::json!(name);
+            }
             (None, Some(data))
         } else {
             (Some(proto::workspace_edit(&snap, &assist.change)?), None)
@@ -1230,6 +1241,8 @@ pub fn code_action_resolve(
         range: lsp::Range,
         id: String,
         label: String,
+        #[serde(default, rename = "newName")]
+        new_name: Option<String>,
     }
     let data: Data = serde_json::from_value(data)?;
     let file_id = snap.file_id(&data.uri)?;
@@ -1249,7 +1262,20 @@ pub fn code_action_resolve(
             "The code action no longer applies (the file may have changed)"
         ));
     };
-    action.edit = Some(proto::workspace_edit(&snap, &assist.change)?);
+    let change = match &data.new_name {
+        None => assist.change,
+        Some(name) => {
+            let range = ide::FileRange { file_id, range };
+            match snap.analysis.assist_with_name(range, &assist, name)? {
+                Ok(change) => change,
+                Err(reason) => {
+                    action.disabled = Some(lsp::CodeActionDisabled { reason });
+                    return Ok(action);
+                }
+            }
+        }
+    };
+    action.edit = Some(proto::workspace_edit(&snap, &change)?);
     Ok(action)
 }
 

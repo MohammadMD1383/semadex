@@ -1453,7 +1453,25 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .members()
         .filter(|m| matches!(m, ast::Member::FieldDecl(_)))
         .last();
-    let field_line = format!("private final {ty_text} {name};");
+    // semadex: a type parameter of the constructor has no meaning outside of it.
+    let own_params = ctor
+        .syntax()
+        .children()
+        .any(|n| n.kind() == SyntaxKind::TYPE_PARAM_LIST);
+    if own_params {
+        return;
+    }
+    // semadex: another constructor that doesn't call this one leaves the field without a value.
+    let others = class_body.syntax().children().filter(|m| {
+        m.kind() == SyntaxKind::CONSTRUCTOR_DECL
+            && m != ctor.syntax()
+            && !m.descendants().any(|n| {
+                n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
+                    && n.text().to_string().trim_start().starts_with("this")
+            })
+    });
+    let word = if others.count() == 0 { "final " } else { "" };
+    let field_line = format!("private {word}{ty_text} {name};");
     let field_edit = match last_field {
         Some(field) => TextEdit::insert(
             field.syntax().text_range().end(),

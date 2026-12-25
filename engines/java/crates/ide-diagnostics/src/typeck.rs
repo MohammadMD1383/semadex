@@ -3988,12 +3988,36 @@ fn inherited_implements(
             ))
 }
 
+/// semadex: the abstract methods that a class has to implement; `None` where that isn't known.
+pub fn methods_to_implement(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+) -> Option<Vec<hir::MethodId>> {
+    let methods = inherited_methods(db, platform, class)?;
+    let missing = unimplemented_in(db, platform, class, &methods);
+    Some(missing.into_iter().map(|m| m.id).collect())
+}
+
 fn unimplemented_abstract_methods(
     db: &dyn Db,
     platform: hir::Platform,
     class: ClassId,
     methods: &[InheritedMethod],
 ) -> Vec<String> {
+    let missing = unimplemented_in(db, platform, class, methods);
+    let mut missing: Vec<String> = missing.iter().map(|m| m.name.to_string()).collect();
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
+fn unimplemented_in<'a>(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    methods: &'a [InheritedMethod],
+) -> Vec<&'a InheritedMethod> {
     // 直接父类不是抽象类时，父类那条继承链上的抽象方法由父类负责（javac 也只在父类上报）。
     // 枚举常量的类体例外：枚举可以把抽象方法留给每个常量的类体实现
     let mut settled_by_superclass: Vec<ClassId> = Vec::new();
@@ -4007,7 +4031,7 @@ fn unimplemented_abstract_methods(
     }
     // 继承链上任何地方有非抽象的、同名且形参类型覆写等价、返回类型兼容的方法，就认为实现了。
     // 同名的静态方法是另一种错误（静态方法不能隐藏实例方法），这里按"有实现"处理
-    let mut missing: Vec<String> = methods
+    methods
         .iter()
         .filter(|m| m.is_abstract() && !settled_by_superclass.contains(&m.owner))
         // 被更具体的声明覆写的抽象方法不再要求实现（`J extends I` 重新声明了默认方法）
@@ -4028,11 +4052,7 @@ fn unimplemented_abstract_methods(
                 })
                 && !implemented_in_superclass(db, platform, class, methods, m)
         })
-        .map(|m| m.name.to_string())
-        .collect();
-    missing.sort();
-    missing.dedup();
-    missing
+        .collect()
 }
 
 /// `method` 是否被 `methods` 里另一个继承得到的实例方法真正覆写（形参覆写等价、返回类型
