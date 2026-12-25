@@ -709,8 +709,30 @@ fn an_export_changes_its_form_everywhere() {
 }
 
 #[test]
+fn quick_fixes_follow_the_settings_of_the_project() {
+    let config = r#"{"compilerOptions": {"strict": true, "module": "node16", "noPropertyAccessFromIndexSignature": true, "allowUnreachableCode": false}}"#;
+    let mut e = Engine::on(&[("tsconfig.json", config), ("package.json", r#"{"type": "module"}"#), ("lib/index.ts", "export const go = 1;\n")]);
+    let cases = [
+        ("Name the file", "export * from \"./lib\";\n", "export * from \"./lib/index.js\";\n"),
+        ("Read it as", "declare const a: { [k: string]: number };\nexport const b = a.c;\n", "declare const a: { [k: string]: number };\nexport const b = a[\"c\"];\n"),
+        ("Remove what never", "export function f() {\n  return 1;\n  f();\n}\n", "export function f() {\n  return 1;\n}\n"),
+    ];
+    for (i, (title, source, expected)) in cases.into_iter().enumerate() {
+        let file = format!("case{i}.ts");
+        std::fs::write(e.root.join(&file), source).unwrap();
+        e.open(&file);
+        let uri = e.uri(&file);
+        let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
+        let d = &problems[0];
+        let actions = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+        let action = actions.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title)).unwrap_or_else(|| panic!("{title}: {problems} {actions}"));
+        assert_eq!(applied(source, &action["edit"]["changes"][&uri]), expected);
+    }
+}
+
+#[test]
 fn quick_fixes_repair_the_error_they_belong_to() {
-    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
+    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "allowUnusedLabels": false, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
     let mut e = Engine::on(&[("tsconfig.json", config), ("lib.ts", "export interface Options { kind: string; size: number; tags: string[]; run(a: string): void }\nexport class Total { x = 1 }\nexport const go = () => 1;\n")]);
     let lib = "import { go } from \"./lib\";\ngo();\n";
     let cases: Vec<(&str, String, String)> = [
@@ -734,6 +756,15 @@ fn quick_fixes_repair_the_error_they_belong_to() {
         ("Remove unused", "import { Total } from \"./lib\";\nimport { go } from \"./lib\";\ngo();\n", lib),
         ("Remove unused `a`", "import { go } from \"./lib\";\nconst a = go();\n", lib),
         ("Remove unused `f`", "import { go } from \"./lib\";\n\n/** Docs. */\nfunction f() {}\n\ngo();\n", "import { go } from \"./lib\";\n\ngo();\n"),
+        ("Return a `Promise`", "export async function f(): number {\n  return 1;\n}\n", "export async function f(): Promise<number> {\n  return 1;\n}\n"),
+        ("Import or export it as a value", "import type { Options, Total } from \"./lib\";\nexport const t = new Total();\nexport let o: Options;\n", "import { type Options, Total } from \"./lib\";\nexport const t = new Total();\nexport let o: Options;\n"),
+        ("Convert through `unknown`", "export const a = \"a\" as number;\n", "export const a = \"a\" as unknown as number;\n"),
+        ("Go on only when `a.b` is there", "export const f = (a: { b?: { c: number } }) => a.b.c;\n", "export const f = (a: { b?: { c: number } }) => a.b?.c;\n"),
+        ("Go on only when `a.b` is there", "export const f = (a: { b?: () => number }) => a.b();\n", "export const f = (a: { b?: () => number }) => a.b?.();\n"),
+        ("Go on only when `a` is there", "export const f = (a?: { c: number }) => 1 + a.c;\n", "export const f = (a?: { c: number }) => 1 + a?.c;\n"),
+        ("Give `a` the type `string | number`", "const f = a => [a];\nexport const all = [f(\"\"), f(1)];\n", "const f = (a: string | number) => [a];\nexport const all = [f(\"\"), f(1)];\n"),
+        ("Declare function `make`", "const name = \"a\";\nexport const n: number = make(name, 1);\n", "const name = \"a\";\nexport const n: number = make(name, 1);\n\nfunction make(name: string, arg1: number): number {\n    throw new Error(\"Not implemented\");\n}\n"),
+        ("Remove the unused label", "a: for (;;) {\n  break;\n}\nexport {};\n", "for (;;) {\n  break;\n}\nexport {};\n"),
         ("Rename unused `a`", "export const f = (a: number, b: number) => b;\n", "export const f = (_a: number, b: number) => b;\n"),
     ]
     .iter()

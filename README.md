@@ -153,7 +153,7 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`. Nothing looks for

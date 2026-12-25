@@ -133,6 +133,12 @@ fn check(f: &mut File, c: &Chosen, base: Option<P<Node>>) -> Result<(), Refusal>
             return Err(format!("it uses `{}`, a type that only `{class_name}` has", u.node.text()));
         }
     }
+    let hidden = |m: &P<Node>| m.kind() == Kind::Constructor && m.modifier_flags().intersects(ModifierFlags::Private | ModifierFlags::Protected);
+    if c.class.members().iter().any(hidden)
+        && let Some(u) = facts.uses.iter().find(|u| u.symbol.declarations().contains(&c.class) && !ast::is_part_of_type_node(u.node))
+    {
+        return Err(format!("line {} uses `{class_name}`, whose constructor only the class itself may call", f.line(f.start(u.node))));
+    }
     // `A.b` and `other.b`, which only code of the class may read.
     let mut read = Vec::new();
     for &m in &c.members {
@@ -466,6 +472,15 @@ fn extracted(f: &mut File, c: &Chosen, class_name: P<Node>, name: &str) -> Resul
             };
             edits.push(Edit { at: end..end, text: format!(" extends {name}{passed}") });
             edits.extend(super_call(f, c.class));
+            // Now that it extends something, these count as members of a class above.
+            if f.program.options().no_implicit_override.is_true() {
+                let of_object = ["toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"];
+                for &m in c.class.members().iter().filter(|m| !c.members.contains(m) && !ast::is_static(**m) && m.kind() != Kind::Constructor) {
+                    if m.name().is_some_and(|n| of_object.contains(&f.slice(n))) {
+                        edits.extend(super::fixes::add_override(f, m).into_iter().flatten());
+                    }
+                }
+            }
         }
     }
     edits.extend(code.removed);
