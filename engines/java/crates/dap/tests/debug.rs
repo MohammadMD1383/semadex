@@ -4574,3 +4574,160 @@ fn only_evaluate_requests_run_fragments() {
     let thread = client.wait_stopped("breakpoint");
     finish_fragments(client, &dir, thread);
 }
+
+/// semadex: a command that runs two programs, one after the other, and values for an agent.
+#[cfg(unix)]
+#[test]
+fn a_command_is_debugged_with_all_its_programs() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("command");
+    let source = dir.join("src/demo/Shop.java");
+    write(
+        &source,
+        r#"package demo;
+
+import java.util.*;
+
+public class Shop {
+    record Item(String name, int price) {}
+    enum Size { SMALL }
+
+    List<Item> items = new ArrayList<>(List.of(new Item("tea", 2)));
+    Map<String, Size> sizes = Map.of("cup", Size.SMALL);
+    int[] numbers = { 1, 2 };
+    Object nothing;
+
+    public static void main(String[] args) {
+        Shop shop = new Shop();
+        System.out.println("run " + args[0] + shop.items.size());
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let run = |arg: &str| format!("'{}' -cp '{}' demo.Shop {arg}", java(&jdk), out.display());
+    let script = format!("{} && {}; exit 3", run("one"), run("two"));
+
+    let mut client = Client::start();
+    client.request(
+        "initialize",
+        json!({"clientID": "semadex", "linesStartAt1": true}),
+    );
+    client.request(
+        "launch",
+        json!({
+            "command": ["sh", "-c", script],
+            "cwd": dir,
+            "sourcePaths": [dir.join("src")],
+            "env": {"PATH": std::env::var("PATH").unwrap()},
+        }),
+    );
+    client.wait_event("initialized");
+    let set = client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 16}]}),
+    );
+    assert_eq!(set["breakpoints"][0].get("message"), None, "{set}");
+    client.request("configurationDone", json!({}));
+
+    for program in ["one", "two"] {
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, _, line, path) = client.top_frame(thread);
+        assert_eq!((line, path), (16, source.display().to_string()));
+        let locals = client.locals(frame);
+        assert_eq!(value_of(&locals, "args").1, format!("[\"{program}\"]"));
+        assert_eq!(
+            value_of(&locals, "shop").1,
+            "Shop { items: [Shop.Item { name: \"tea\", price: 2 }], sizes: {\"cup\": SMALL}, \
+             numbers: [1, 2], nothing: null }"
+        );
+        client.request("continue", json!({"threadId": thread}));
+    }
+    let exited = client.wait_event("exited");
+    assert_eq!(exited["exitCode"], json!(3));
+    client.wait_event("terminated");
+    assert!(client.output.contains("run one1") && client.output.contains("run two1"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// semadex: JUnit catches what a test throws, yet the debugger stops there. Of other exceptions that
+/// are caught it says nothing.
+#[cfg(unix)]
+#[test]
+fn a_failing_test_stops_where_it_fails() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("failing");
+    let runner = dir.join("lib/org/junit/Runner.java");
+    write(
+        &runner,
+        r#"package org.junit;
+
+public class Runner {
+    public static void main(String[] args) throws Exception {
+        for (var method : Class.forName(args[0]).getDeclaredMethods()) {
+            try {
+                method.invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                System.out.println("failed: " + e.getCause());
+            }
+        }
+    }
+}
+"#,
+    );
+    let source = dir.join("src/demo/ShopTest.java");
+    write(
+        &source,
+        r#"package demo;
+
+public class ShopTest {
+    public static void sells() {
+        try {
+            Integer.parseInt("x");
+        } catch (NumberFormatException e) {
+            System.out.println("no number");
+        }
+        Object nothing = null;
+        nothing.hashCode();
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source, &runner]);
+    let mut client = Client::start();
+    client.request(
+        "initialize",
+        json!({"clientID": "semadex", "linesStartAt1": true}),
+    );
+    client.request(
+        "launch",
+        json!({
+            "command": [java(&jdk), "-cp", out, "org.junit.Runner", "demo.ShopTest"],
+            "cwd": dir,
+            "sourcePaths": [dir.join("src")],
+        }),
+    );
+    client.wait_event("initialized");
+    client.request("setExceptionBreakpoints", json!({"filters": ["uncaught"]}));
+    client.request("configurationDone", json!({}));
+
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("exception"));
+    let text = stop["text"].as_str().unwrap();
+    assert!(
+        text.contains("because \"nothing\" is null") || text.contains("because \"<local"),
+        "{text}"
+    );
+    let (_, _, line, _) = client.top_frame(stop["threadId"].as_i64().unwrap());
+    assert_eq!(line, 11);
+    client.request("continue", json!({"threadId": stop["threadId"]}));
+    client.wait_event("terminated");
+    assert!(client
+        .output
+        .contains("failed: java.lang.NullPointerException"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}

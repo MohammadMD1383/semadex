@@ -5,6 +5,8 @@
 
 mod certainty;
 mod compile;
+mod debug;
+mod guess;
 mod hover;
 mod project;
 mod text;
@@ -30,6 +32,10 @@ const RENAMED: [(&str, &str); 4] = [
 fn main() -> std::process::ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("semadex-php {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
+    if std::env::args().nth(1).as_deref() == Some("debug") {
+        debug::serve();
         return std::process::ExitCode::SUCCESS;
     }
     phpantom_lsp::configure_allocator();

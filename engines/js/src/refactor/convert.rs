@@ -76,19 +76,27 @@ fn arrow(f: &File, function: P<Node>) -> Range<usize> {
 fn return_type(f: &mut File, function: P<Node>) -> Result<Vec<Edit>, Refusal> {
     let signature = f.checker.get_signature_from_declaration_exported(function);
     let mut imports = Vec::new();
-    let text = match f.checker.get_type_predicate_of_signature_exported(signature) {
-        Some(p) => f.checker.type_predicate_to_string_exported(p),
-        None => {
-            let t = f.checker.get_return_type_of_signature_exported(signature);
-            // Read from around it, because its own node also sees what is declared in its body. Its
-            // type parameters are then `needed`, and there.
-            let outside = function.parent().unwrap_or(function);
-            let (text, _) = type_text(f, t, outside, function).ok_or("the type has a name that can't be used there")?;
-            shorten(f, text, function, &mut imports)
-        }
+    let predicate = f.checker.get_type_predicate_of_signature_exported(signature);
+    let t = match predicate {
+        Some(p) => p.type_(),
+        None => Some(f.checker.get_return_type_of_signature_exported(signature)),
     };
+    let mut text = String::new();
+    if let Some(t) = t {
+        // Read from around it, because its own node also sees what is declared in its body. Its
+        // type parameters are then `needed`, and there.
+        let outside = function.parent().unwrap_or(function);
+        let (whole, _) = type_text(f, t, outside, function).ok_or("the type has a name that can't be used there")?;
+        text = shorten(f, whole, function, &mut imports);
+    }
+    if let Some(p) = predicate {
+        // `asserts value is `, without the type.
+        let all = f.checker.type_predicate_to_string_exported(p);
+        let head = if t.is_some() { all.find(" is ").map_or(&*all, |i| &all[..i + 4]) } else { &all };
+        text.insert_str(0, head);
+    }
     if text.contains("import(") {
-        return Err("the type has a name that would have to be imported from a file of another name".into());
+        return Err("the type has a name that is taken here, or that its module does not export".into());
     }
     let mut edits = Vec::new();
     if function.kind() == Kind::ArrowFunction {

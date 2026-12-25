@@ -1,7 +1,7 @@
 //! The real program, daemon included, on the toy engine from `examples/`.
 
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -130,6 +130,7 @@ fn libraries_are_found_by_name() {
     let base = base.display();
     // The project comes first, and a library only where it has the very name.
     assert_eq!(p.ok(&["search", "one"]), "a.toy:1:5  function one\n");
+    assert_eq!(p.ok(&["find", "one"]), "a.toy:1:5  function one\n", "a name agents try first");
     assert_eq!(p.ok(&["search", "one", "--libraries"]).lines().count(), 2);
     assert_eq!(p.ok(&["search", "Base"]), format!("{base}:1:5  function Base\n{base}:2:5  function Base::hello\n"));
     assert_eq!(p.ok(&["outline", "Base"]), format!("{base}\n1 function Base\n"));
@@ -331,6 +332,19 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
 }
 
 #[test]
+fn a_long_outline_counts_what_functions_have_inside() {
+    let p = Project::new();
+    let text = |n: usize| "def big\n".to_owned() + &(1..n).map(|i| format!("def f{i}\n")).collect::<String>();
+    p.write("short.toy", &text(3));
+    assert_eq!(p.ok(&["outline", "short.toy"]).lines().count(), 3 + 2);
+    p.write("long.toy", &text(80));
+    let out = p.ok(&["outline", "long.toy"]);
+    assert_eq!((out.lines().next(), out.lines().count()), (Some("1 function big  (+79 inside)"), 80));
+    assert_eq!(p.ok(&["outline", "long.toy", "--limit", "0"]).lines().count(), 80 + 79);
+    assert_eq!(p.ok(&["outline", "./long.toy#big"]).lines().count(), 1 + 79);
+}
+
+#[test]
 fn many_first_queries_share_one_daemon() {
     let p = Project::new();
     let all: Vec<_> = (0..8).map(|_| p.command(&["status", "--json"]).stdout(Stdio::piped()).spawn().unwrap()).collect();
@@ -339,6 +353,47 @@ fn many_first_queries_share_one_daemon() {
         .map(|c| serde_json::from_slice::<Value>(&c.wait_with_output().unwrap().stdout).unwrap()["pid"].to_string())
         .collect();
     assert_eq!(pids.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upgrade_ends_the_old_daemon_and_running_mcp_servers_go_on() {
+    let p = Project::new();
+    let exe = p.dir.path().join("semadex");
+    let install = || {
+        std::fs::copy(env!("CARGO_BIN_EXE_semadex"), exe.with_extension("new")).unwrap();
+        std::fs::rename(exe.with_extension("new"), &exe).unwrap();
+    };
+    install();
+    let like = p.command(&["mcp"]);
+    let mut c = Command::new(&exe);
+    c.args(like.get_args()).current_dir(&p.root).envs(like.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    // Engines are looked at every quarter of this.
+    let mut c = c.env("SEMADEX_IDLE_SECS", "8").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = c.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut ask = || {
+        let arguments = json!({"at": "one", "what": "def"});
+        let m = json!({"id": 1, "method": "tools/call", "params": {"name": "inspect", "arguments": arguments}});
+        writeln!(input, "{m}").unwrap();
+        output.next().unwrap().unwrap()
+    };
+    let sockets = || -> Vec<PathBuf> {
+        let run = std::fs::read_dir(p.dir.path().join("run/semadex")).unwrap();
+        run.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "sock")).collect()
+    };
+    assert!(ask().contains("a.toy:1:5  def one"));
+    let old = sockets();
+    assert_eq!(old.len(), 1);
+    install();
+    assert!(ask().contains("a.toy:1:5  def one"));
+    let begin = std::time::Instant::now();
+    while old[0].exists() {
+        assert!(begin.elapsed().as_secs() < 6, "the old daemon is still there");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    drop(input);
+    c.wait().unwrap();
 }
 
 #[test]

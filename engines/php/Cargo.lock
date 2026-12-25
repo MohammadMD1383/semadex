@@ -1513,6 +1513,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1628,6 +1637,8 @@ dependencies = [
 name = "semadex-php"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "libc",
  "mago-allocator",
  "mago-database",
  "mago-names",
@@ -1637,6 +1648,7 @@ dependencies = [
  "mago-span",
  "mago-syntax",
  "phpantom_lsp",
+ "roxmltree",
  "serde_json",
  "tokio",
  "tower-lsp-server",

@@ -56,9 +56,16 @@ the place, the code, the variables and the calls. The program then waits for the
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached.
 
-Works for Node.js so far: plain JavaScript, TypeScript run directly, and compiled or bundled code
-with source maps, also in processes that the command starts, such as those of test runners. Not in
-worker threads, Deno, Bun or browsers.
+Works for:
+
+- **Java and Kotlin**: `java`, `kotlin`, and the tests and programs that Gradle and Maven start, such as
+  `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
+  breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
+  Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+- **PHP**, see below.
+- **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
+  maps, also in processes that the command starts, such as those of test runners. Not in worker
+  threads, Deno, Bun or browsers.
 
 ## Exit codes
 
@@ -124,6 +131,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
+- `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
 - `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,
@@ -135,13 +143,16 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 PHP 7.4 to 8.6, for projects with a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
-  depends on a value, or only contradicts a docblock, is a warning or an info.
+  depends on a value or on a type that only a docblock gives is a warning or an info.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
+  `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
+  catches. `debug pause` needs Linux and Xdebug 3.5.
 
 Known gaps:
 
