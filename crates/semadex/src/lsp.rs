@@ -27,6 +27,8 @@ struct Incoming {
     pushed: HashMap<String, (u64, Value)>,
     /// What the engine wanted to tell its user, such as a build file it could not read.
     notices: Vec<String>,
+    /// What to know about the answer that comes next.
+    notes: Vec<String>,
 }
 
 struct Shared {
@@ -127,6 +129,12 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
                 let m = p["message"].as_str().unwrap_or("").trim().to_owned();
                 if !m.is_empty() && !inc.notices.contains(&m) && inc.notices.len() < MAX_NOTICES {
                     inc.notices.push(m);
+                }
+            }
+            "semadex/note" => {
+                let m = p["message"].as_str().unwrap_or("").trim().to_owned();
+                if !m.is_empty() && !inc.notes.contains(&m) && inc.notes.len() < MAX_NOTICES {
+                    inc.notes.push(m);
                 }
             }
             "textDocument/publishDiagnostics" => {
@@ -280,6 +288,10 @@ impl Client {
 
     pub fn notices(&self) -> Vec<String> {
         self.shared.incoming.lock().unwrap().notices.clone()
+    }
+
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.incoming.lock().unwrap().notes)
     }
 
     pub fn push_count(&self, uri: &str) -> u64 {

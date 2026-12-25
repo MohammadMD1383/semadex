@@ -231,7 +231,7 @@ fn types_know_their_direct_parents_and_children() {
 }
 
 #[test]
-fn files_outside_every_config_get_syntax_errors_only() {
+fn files_outside_every_config_get_certain_errors_only() {
     let mut e = monorepo();
     let mut errors = |file: &str| {
         e.open(file);
@@ -241,7 +241,7 @@ fn files_outside_every_config_get_syntax_errors_only() {
     };
     assert_eq!(errors("app/test/a.ts"), 0);
     assert_eq!(errors("app/src/index.ts"), 0);
-    assert!(e.messages.iter().any(|m| m["method"] == "window/showMessage"), "and it says so");
+    assert!(e.messages.iter().any(|m| m["method"] == "semadex/note"), "and it says so");
 
     let mut e = Engine::on(&[("x.ts", "const n: number = ''\n")]);
     e.open("x.ts");
@@ -289,6 +289,95 @@ fn components_are_called_by_what_shows_them() {
 }
 
 #[test]
+fn members_of_unknown_values_are_matched_by_name() {
+    let mut e = Engine::on(&[
+        ("app.js", "var app = exports = module.exports = {}; /** Adds one. */\napp.use = function use(fn) { this.set(1); return this; };\napp.set = function (x) {};\n"),
+        ("main.js", "var mixin = require('mixin');\nmodule.exports = function make() { var a = {}; mixin(a, require('./app')); return a; };\n"),
+        ("test.js", "var make = require('anything');\nmake().use(1);\nfunction f(a) { a.use(2); }\nclass Own { use() {} }\nnew Own().use();\ncall({ use: 1 });\n"),
+        ("lib.js", "exports.known = function known() {};\n"),
+        ("user.js", "var known = require('./lib').known;\nfunction g() { known(); }\n"),
+    ]);
+    assert_eq!(references(&mut e, "app.js", "use = "), ["test.js:2", "test.js:3"]);
+    assert_eq!(references(&mut e, "app.js", "use(fn)"), ["test.js:2", "test.js:3"], "both names are the same function");
+    assert!(e.messages.iter().any(|m| m["method"] == "semadex/note"), "and it says so");
+    let r = e.at("textDocument/definition", "test.js", "use(2)", json!({}));
+    assert_eq!(e.places(&r), ["app.js:2"]);
+
+    let r = e.at("textDocument/hover", "test.js", "use(2)", json!({}));
+    assert_eq!(r["contents"]["value"], "```typescript\nfunction use(fn)\n```\n\nAdds one.");
+    let uri = e.uri("app.js");
+    let r = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let named: Vec<_> = r.as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), &s["selectionRange"]["start"]["character"], s["detail"].as_str().unwrap_or(""))).collect();
+    assert_eq!(named[1..], [("use", &json!(4), "(fn)"), ("set", &json!(4), "(x)")]);
+
+    let callers = |e: &mut Engine, file: &str, name: &str| {
+        let item = e.at("textDocument/prepareCallHierarchy", file, name, json!({}))[0].clone();
+        let r = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let mut names: Vec<String> = r.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(callers(&mut e, "app.js", "use(fn)"), ["f", "test.js"]);
+    assert_eq!(callers(&mut e, "app.js", "set = "), ["use"]);
+    assert_eq!(callers(&mut e, "lib.js", "known()"), ["g"]);
+    let r = e.ask("workspace/symbol", json!({"query": "use"}));
+    let lines: Vec<_> = r.as_array().unwrap().iter().filter(|s| s["location"]["uri"].as_str().unwrap().ends_with("app.js")).map(|s| &s["kind"]).collect();
+    assert_eq!(lines, [&json!(12)]);
+}
+
+/// `line code` of the errors in a file.
+fn errors(e: &mut Engine, file: &str) -> Vec<String> {
+    e.open(file);
+    let uri = e.uri(file);
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let errors = r["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1);
+    errors.map(|d| format!("{} {}", d["range"]["start"]["line"].as_i64().unwrap() + 1, d["code"])).collect()
+}
+
+#[test]
+fn a_project_is_read_as_its_own_typescript_does() {
+    let files = |version: &'static str| {
+        [
+            ("package.json", version),
+            ("base.json", r#"{"compilerOptions": {"baseUrl": "./src", "paths": {"@/*": ["lib/*"]}}}"#),
+            ("tsconfig.json", r#"{"extends": "./base.json", "compilerOptions": {"moduleResolution": "node"}, "include": ["src"]}"#),
+            ("node_modules/@types/tool/index.d.ts", "declare const tool: string;\n"),
+            ("node_modules/deep/package.json", r#"{"name": "deep", "version": "1.0.0", "exports": {".": "./index.js"}}"#),
+            ("node_modules/deep/inner.d.ts", "export const inner: number;\n"),
+            ("src/lib/a.ts", "export const a = 1;\nexport function f(x) { return x; }\n"),
+            ("src/b.ts", "import { a } from 'lib/a';\nimport { f } from '@/a';\nimport { inner } from 'deep/inner';\nexport const s: string = f(a) + tool + inner;\nlet n: number = null;\n"),
+        ]
+    };
+    let mut e = Engine::on(&files(r#"{"devDependencies": {"typescript": "^5.4.0"}}"#));
+    assert_eq!(errors(&mut e, "src/b.ts"), Vec::<String>::new());
+    assert_eq!(errors(&mut e, "src/lib/a.ts"), Vec::<String>::new());
+    assert_eq!(references(&mut e, "src/lib/a.ts", "a = 1"), ["src/b.ts:4"]);
+    let mut e = Engine::on(&files(r#"{"devDependencies": {"typescript": "~6.0.3"}}"#));
+    assert_eq!(errors(&mut e, "src/b.ts"), ["4 2304", "5 2322"], "strict, and no types unless asked for");
+}
+
+#[test]
+fn tests_get_the_config_beside_the_one_that_leaves_them_out() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "paths": {"@/*": ["./src/*"]}}, "exclude": ["**/*.spec.ts", "scripts", "*.ts"]}"#),
+        ("tsconfig.spec.json", r#"{"extends": "./tsconfig.json", "include": ["**/*.spec.ts"], "exclude": []}"#),
+        ("src/a.ts", "export const a = 1;\nexport const wrong: string = a;\n"),
+        ("src/a.spec.ts", "import { a } from '@/a';\nconst s: string = a;\n"),
+        ("scripts/b.ts", "import { a } from '@/a';\nimport { c } from '@/a';\nconst s: string = a;\nmissing();\nexpect(s);\n"),
+    ]);
+    assert_eq!(errors(&mut e, "src/a.spec.ts"), ["2 2322"]);
+    assert_eq!(errors(&mut e, "src/a.ts"), ["2 2322"], "the file still belongs to its own project");
+    assert_eq!(errors(&mut e, "scripts/b.ts"), ["2 2305", "4 2304"], "what is wrong with any options");
+    assert_eq!(references(&mut e, "src/a.ts", "a = 1"), ["scripts/b.ts:3", "src/a.spec.ts:2", "src/a.ts:2"]);
+
+    // A file that comes later gets there as well.
+    std::fs::write(e.root.join("src/late.spec.ts"), "import { a } from '@/a';\nconst s: string = a;\n").unwrap();
+    let uri = e.uri("src/late.spec.ts");
+    e.send(json!({"method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 1}]}}));
+    assert_eq!(errors(&mut e, "src/late.spec.ts"), ["2 2322"]);
+}
+
+#[test]
 fn a_whole_project_is_checked_in_one_request() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"strict": true}, "include": ["src"]}"#),
@@ -306,8 +395,8 @@ fn a_whole_project_is_checked_in_one_request() {
         all.sort();
         all
     };
-    // The file outside of every project is missing, so nobody takes it for clean.
-    assert_eq!(found(json!({"previousResultIds": []})), [("bad.ts".to_owned(), 1), ("good.ts".to_owned(), 0)]);
+    // Of the file outside of every project only the syntax is looked at.
+    assert_eq!(found(json!({"previousResultIds": []})), [("bad.ts".to_owned(), 1), ("good.ts".to_owned(), 0), ("outside.ts".to_owned(), 0)]);
     assert_eq!(found(json!({"previousResultIds": [], "files": []})), []);
 }
 
@@ -469,6 +558,8 @@ fn a_function_gets_what_it_needs_and_gives_back_what_is_needed() {
     assert_eq!(out.unwrap().replace("(items, n)", "(n, items)").replace("items: T[], n: number)", "n: number, items: T[])"), expected);
     let out = refactor("a.js", "async function f(u) {\n«    const r = await u();\n    return r.x;»\n}\nf(null);\n", module).unwrap();
     assert_eq!(out, "async function f(u) {\n    return await fresh(u);\n}\n\nasync function fresh(u) {\n    const r = await u();\n    return r.x;\n}\nf(null);\n");
+    let out = refactor("a.js", "function f(u) {\n  if (u) {\n«    var r = u();»\n  }\n  return r;\n}\nf(null);\n", module).unwrap();
+    assert!(out.contains("    var r = fresh(u);\n"), "a `let` would end with the block: {out}");
     let out = refactor("a.ts", "export class A {\n  #n = 1;\n  get(by: number) {\n    return «this.#n * by»;\n  }\n}\n", "Extract to method").unwrap();
     assert_eq!(out, "export class A {\n  #n = 1;\n  get(by: number) {\n    return this.fresh(by);\n  }\n\n  private fresh(by: number) {\n    return this.#n * by;\n  }\n}\n");
 }
@@ -729,7 +820,7 @@ fn an_import_is_changed_in_a_file_of_two_projects() {
 /// Runs a refactoring at the first `name` in `file` and gives all files as they are then, after
 /// checking them.
 fn across(files: &[(&str, &str)], file: &str, name: &str, title: &str, new_name: &str) -> Result<Files, String> {
-    let mut all = vec![("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true}}"#)];
+    let mut all = vec![("tsconfig.json", r#"{"compilerOptions": {"strict": true, "jsx": "preserve", "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true}}"#)];
     all.extend(files);
     let mut e = Engine::on(&all);
     e.open(file);
@@ -788,6 +879,55 @@ fn moved_code_takes_its_imports_along_and_importers_follow() {
     // Into a file that is there and imports it.
     let out = move_to(&files, "src/a.ts", "add", "use.ts").unwrap();
     assert_eq!(out["src/use.ts"], "import { twice } from \"./a\";\nimport { x, type T } from \"./x\";\nimport { base } from \"./a\";\nexport const n = add(1) + twice();\n\n/** Adds. */\nexport function add(t: T): number {\n  return t + x + base;\n}\n");
+}
+
+#[test]
+fn a_name_is_imported_as_other_files_import_it() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("package.json", r#"{"name": "root"}"#),
+        ("app/package.json", r#"{"name": "app", "dependencies": {"ui": "1"}}"#),
+        // The package here and its types above it.
+        ("app/node_modules/ui/package.json", r#"{"name": "ui", "version": "1.0.0", "main": "index.js"}"#),
+        ("app/node_modules/ui/index.js", "exports.useRef = () => {};\n"),
+        ("node_modules/@types/ui/package.json", r#"{"name": "@types/ui", "version": "1.0.0", "types": "index.d.ts"}"#),
+        ("node_modules/@types/ui/index.d.ts", "export function useRef(): void;\nexport function other(): void;\n"),
+        ("app/a.ts", "export const Tip = 1;\nexport interface Shape { a: number }\n"),
+        ("app/b.ts", "export const Tip = 2;\n"),
+        ("app/one.ts", "import { useRef } from \"ui\";\nimport { Tip } from \"./b\";\nimport type { Shape } from \"./a\";\nexport const s: Shape = { a: Tip };\nuseRef();\n"),
+        ("app/new.ts", "import { other } from \"ui\";\nother();\nuseRef();\nexport const t = Tip;\nexport let s: Shape;\n"),
+    ]);
+    e.open("app/new.ts");
+    let uri = e.uri("app/new.ts");
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let mut first = |name: &str| {
+        let is = |d: &&Value| d["message"].as_str().unwrap().contains(&format!("'{name}'"));
+        let d = found["items"].as_array().unwrap().iter().find(is).unwrap();
+        let context = json!({"diagnostics": [d], "only": ["quickfix"]});
+        let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": context}));
+        (r[0]["title"].as_str().unwrap_or("").to_owned(), r[0]["edit"].to_string())
+    };
+    let (title, edit) = first("useRef");
+    assert!(title.ends_with("import from \"ui\"") && edit.contains(", useRef"), "{title} {edit}");
+    assert!(first("Tip").0.ends_with("import from \"./b\""));
+    let (title, edit) = first("Shape");
+    assert!(title.ends_with("import from \"./a\"") && edit.contains("Shape"), "{title} {edit}");
+}
+
+#[test]
+fn a_moved_component_takes_its_properties_along() {
+    let files = [
+        ("types.d.ts", "declare module 'react' { const React: { memo<T>(f: T): T }; export default React; export const useState: () => void; }\n\
+            declare namespace JSX { interface Element {} interface IntrinsicElements { b: {} } }\n"),
+        ("a.tsx", "import React from \"react\";\nimport \"./types.d.ts\";\n\nconst Item = () => <b/>;\nexport const Menu = () => <b/>;\n\nconst other = React.memo(1);\nMenu.Item = Item;\nexport { other };\n"),
+        ("b.tsx", "import React, { useState } from \"react\";\nexport const b = React.memo(useState);\n"),
+        ("c.ts", "export const c = 1;\n"),
+        ("use.tsx", "import { Menu } from \"./a\";\nexport const use = [<Menu/>, Menu.Item];\n"),
+    ];
+    let out = move_to(&files, "a.tsx", "Menu", "b").unwrap();
+    assert_eq!(out["b.tsx"], "import React, { useState } from \"react\";\nimport { Item } from \"./a\";\nexport const b = React.memo(useState);\n\nexport const Menu = () => <b/>;\n\nMenu.Item = Item;\n");
+    assert_eq!(out["a.tsx"], "import React from \"react\";\nimport \"./types.d.ts\";\n\nexport const Item = () => <b/>;\n\nconst other = React.memo(1);\nexport { other };\n");
+    assert!(move_to(&files, "a.tsx", "Menu", "c.ts").unwrap_err().contains("needs a `.tsx` file"));
 }
 
 #[test]

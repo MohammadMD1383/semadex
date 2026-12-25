@@ -221,7 +221,9 @@ never reports an unchecked file as clean. A file that the language's own tools i
 several projects should be checked in each, with duplicates merged by the engine.
 
 `window/showMessage` with type error or warning reaches the user as a note on `check` and
-`status`. Use it when the project could not be read completely.
+`status`, from then on. Use it when the project could not be read completely. What concerns one answer
+only, such as that usages were matched by name, goes in a `semadex/note` notification (`{"message": text}`)
+before that answer.
 
 ## Stubs
 

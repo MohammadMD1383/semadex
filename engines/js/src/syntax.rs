@@ -1,0 +1,36 @@
+//! Errors that need no types and no other file.
+
+use crate::text;
+use serde_json::{Value, json};
+use std::path::Path;
+use tsrs_ast::SourceFileParseOptions;
+use tsrs_core::ScriptKind;
+use tsrs_core::arena::Region;
+
+pub fn errors(file: &Path, source: &str) -> Vec<Value> {
+    let kind = match file.extension().and_then(|e| e.to_str()) {
+        Some("tsx") => ScriptKind::TSX,
+        Some("jsx" | "js" | "mjs" | "cjs") => ScriptKind::JSX,
+        _ => ScriptKind::TS,
+    };
+    // Everything the parser allocates is freed with the region.
+    let region = Region::new(64 << 10);
+    let _scope = region.enter();
+    let options = SourceFileParseOptions { file_name: file.to_string_lossy().into_owned(), ..Default::default() };
+    let parsed = tsrs_parser::parse_source_file_owned(options, source.to_owned(), kind);
+    let found = parsed.diagnostics().iter().map(|d| {
+        let (start, end) = (d.pos().unwrap_or(0) as usize, d.end().unwrap_or(0) as usize);
+        json!({"range": text::range(source, start, end), "severity": 1, "code": d.code(), "source": "ts", "message": d.localize()})
+    });
+    found.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_what_cannot_be_read_is_an_error() {
+        let codes = |s: &str| super::errors("/a.ts".as_ref(), s).iter().map(|d| d["code"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert!(codes("const a: string = 1; b.c; @d class E {}").is_empty());
+        assert_eq!(codes("const a = ;"), [1109]);
+    }
+}

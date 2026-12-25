@@ -403,6 +403,7 @@ dependencies = [
  "tsrs_lint",
  "tsrs_lsp",
  "tsrs_lsproto",
+ "tsrs_parser",
  "tsrs_scanner",
  "tsrs_tsoptions",
  "tsrs_vfs",

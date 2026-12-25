@@ -36,31 +36,45 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
-    match op {
-        "outline" => c.outline(),
-        "search" => c.search(),
-        "def" => c.locations("textDocument/definition", "definitionProvider"),
-        "typedef" => c.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
-        "impl" => c.implementations(),
-        "refs" => c.refs(),
-        "doc" => c.doc(),
-        "body" => c.body(),
-        "complete" => c.complete(),
-        "signature" => c.signature(),
-        "expand" => c.expand(),
-        "callers" => c.hierarchy("callHierarchy", "incomingCalls", "from"),
-        "callees" => c.hierarchy("callHierarchy", "outgoingCalls", "to"),
-        "supers" => c.hierarchy("typeHierarchy", "supertypes", ""),
-        "subs" => c.hierarchy("typeHierarchy", "subtypes", ""),
-        "check" => c.check(),
-        "fixes" => c.fixes(),
-        "rename" => c.rename(),
-        "format" => c.format(),
-        "imports" => c.imports(),
-        "tasks" => Ok(c.tasks()),
-        "run" => c.run_task(),
-        "status" => Ok(c.status()),
-        _ => Err(Error::usage(format!("unknown operation `{op}`"))),
+    let mut answer = c.answer(op);
+    let notes: Vec<String> = ws.sessions().iter().flat_map(|s| s.client.take_notes()).collect();
+    if let Ok(Value::Object(o)) = &mut answer
+        && !notes.is_empty()
+        && let Value::Array(all) = o.entry("notices").or_insert_with(|| json!([]))
+    {
+        all.extend(notes.into_iter().map(Value::String));
+    }
+    answer
+}
+
+impl Call<'_> {
+    fn answer(&self, op: &str) -> Result<Value> {
+        match op {
+            "outline" => self.outline(),
+            "search" => self.search(),
+            "def" => self.locations("textDocument/definition", "definitionProvider"),
+            "typedef" => self.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
+            "impl" => self.implementations(),
+            "refs" => self.refs(),
+            "doc" => self.doc(),
+            "body" => self.body(),
+            "complete" => self.complete(),
+            "signature" => self.signature(),
+            "expand" => self.expand(),
+            "callers" => self.hierarchy("callHierarchy", "incomingCalls", "from"),
+            "callees" => self.hierarchy("callHierarchy", "outgoingCalls", "to"),
+            "supers" => self.hierarchy("typeHierarchy", "supertypes", ""),
+            "subs" => self.hierarchy("typeHierarchy", "subtypes", ""),
+            "check" => self.check(),
+            "fixes" => self.fixes(),
+            "rename" => self.rename(),
+            "format" => self.format(),
+            "imports" => self.imports(),
+            "tasks" => Ok(self.tasks()),
+            "run" => self.run_task(),
+            "status" => Ok(self.status()),
+            _ => Err(Error::usage(format!("unknown operation `{op}`"))),
+        }
     }
 }
 

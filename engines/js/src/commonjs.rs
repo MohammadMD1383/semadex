@@ -12,7 +12,7 @@ use oxc_span::{GetSpan, SourceType};
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn is_js(uri: &str) -> bool {
+pub fn is_js(uri: &str) -> bool {
     matches!(Path::new(uri).extension().and_then(|e| e.to_str()), Some("js" | "cjs" | "mjs" | "jsx"))
 }
 
@@ -24,11 +24,11 @@ fn list(v: Value) -> Vec<Value> {
     }
 }
 
-fn definitions(e: &Engine, uri: &str, position: &Value) -> Result<Vec<Value>, Value> {
+pub fn definitions(e: &Engine, uri: &str, position: &Value) -> Result<Vec<Value>, Value> {
     Ok(list(e.ask("textDocument/definition", json!({"textDocument": {"uri": uri}, "position": position}))?))
 }
 
-fn same(a: &Value, b: &Value) -> bool {
+pub fn same(a: &Value, b: &Value) -> bool {
     a["uri"] == b["uri"] && a["range"]["start"] == b["range"]["start"]
 }
 
@@ -37,7 +37,17 @@ fn declared_in_js(e: &Engine, p: &Value) -> Result<Option<(String, Vec<Value>)>,
     let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
     let Some(source) = e.text(uri) else { return Ok(None) };
     let word = text::word_at(&source, text::offset(&source, &p["position"])).to_owned();
-    let declared = definitions(e, uri, &p["position"])?;
+    let mut declared = definitions(e, uri, &p["position"])?;
+    // `exports.name = function name() {}`: other files can lead to either.
+    let mut twins = Vec::new();
+    for d in declared.iter().filter(|d| d["uri"].as_str().is_some_and(is_js)) {
+        let uri = d["uri"].as_str().unwrap_or("");
+        let source = e.text(uri).unwrap_or_default();
+        let at = text::offset(&source, &d["range"]["start"]);
+        let twin = crate::untyped::pairs(uri, &source, Some(&word)).into_iter().find(|(left, _)| *left == at);
+        twins.extend(twin.map(|(_, name)| json!({"uri": uri, "range": text::range(&source, name, name + word.len())})));
+    }
+    declared.extend(twins);
     let js = !word.is_empty() && declared.iter().any(|d| d["uri"].as_str().is_some_and(is_js));
     Ok(js.then_some((word, declared)))
 }
@@ -127,6 +137,12 @@ fn add_edit(edit: &mut Value, uri: &str, change: Value) {
 }
 
 pub fn rename(e: &Engine, p: &Value) -> Answer {
+    let edit = renamed(e, p).map_err(|why| crate::untyped::no_rename(e, p).unwrap_or(why))?;
+    crate::untyped::left_alone(e, p, &edited(&edit))?;
+    Ok(edit)
+}
+
+fn renamed(e: &Engine, p: &Value) -> Answer {
     let mut edit = e.ask("textDocument/rename", p.clone())?;
     if edit.is_null() {
         return Ok(edit);

@@ -1,8 +1,10 @@
 //! Which files belong to which tsconfig.json, and which of those projects are loaded.
 
+use crate::compat::{Configs, WithAdded};
+use crate::uncovered::{self, Added};
 use crate::text;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tsrs_core::arena::Region;
@@ -13,7 +15,15 @@ const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 const CONFIGS: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 
 pub fn file_system() -> Arc<dyn FS> {
-    Arc::new(bundled::wrap_fs(osvfs::fs()))
+    Arc::new(Configs(Arc::new(WithAdded(Arc::new(bundled::wrap_fs(osvfs::fs()))))))
+}
+
+/// What a config says, of which much can come from the ones it extends.
+#[derive(Default)]
+pub struct Config {
+    pub files: Vec<PathBuf>,
+    pub references: Vec<PathBuf>,
+    pub types: Vec<String>,
 }
 
 struct Host {
@@ -36,6 +46,8 @@ pub struct Projects {
     /// Every source file, and the configs that include it.
     files: Option<HashMap<PathBuf, Vec<PathBuf>>>,
     loaded: HashSet<PathBuf>,
+    /// The configs that the last look at the disk gave another content.
+    changed: Vec<PathBuf>,
     /// Names whose projects are all loaded.
     done: HashSet<(String, bool)>,
 }
@@ -44,12 +56,12 @@ pub fn has_config_above(file: &Path, root: &Path) -> bool {
     file.ancestors().skip(1).take_while(|d| d.starts_with(root)).any(|d| CONFIGS.iter().any(|c| d.join(c).exists()))
 }
 
-/// The files a config includes, and the configs it references.
-fn read_config(config: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+/// Reads a config as it is on the disk.
+fn read_config(config: &Path) -> Option<Config> {
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
-    let host = Host { fs: file_system(), dir: config.parent()?.to_string_lossy().into_owned() };
+    let host = Host { fs: Arc::new(Configs(Arc::new(bundled::wrap_fs(osvfs::fs())))), dir: config.parent()?.to_string_lossy().into_owned() };
     let name = config.to_string_lossy();
     let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&name, None, None, &host, None);
     let options = &parsed?.parsed_config;
@@ -58,10 +70,11 @@ fn read_config(config: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
         let p = PathBuf::from(&r.path);
         if p.extension().is_some_and(|e| e == "json") { p } else { p.join("tsconfig.json") }
     });
-    Some((files, references.collect()))
+    let types = options.compiler_options.as_ref().and_then(|o| o.types.clone()).unwrap_or_default();
+    Some(Config { files, references: references.collect(), types })
 }
 
-fn scan(root: &Path) -> HashMap<PathBuf, Vec<PathBuf>> {
+fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
     let (mut files, mut configs) = (HashMap::new(), Vec::new());
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
@@ -72,17 +85,22 @@ fn scan(root: &Path) -> HashMap<PathBuf, Vec<PathBuf>> {
             files.insert(p, Vec::new());
         }
     }
-    let mut seen: HashSet<PathBuf> = configs.iter().cloned().collect();
+    let mut read: HashMap<PathBuf, Config> = HashMap::new();
     while let Some(c) = configs.pop() {
-        let Some((included, references)) = read_config(&c) else { continue };
-        for f in included {
-            if let Some(owners) = files.get_mut(&f) {
+        if read.contains_key(&c) {
+            continue;
+        }
+        let Some(config) = read_config(&c) else { continue };
+        for f in &config.files {
+            if let Some(owners) = files.get_mut(f) {
                 owners.push(c.clone());
             }
         }
-        configs.extend(references.into_iter().filter(|r| seen.insert(r.clone())));
+        configs.extend(config.references.iter().cloned());
+        read.insert(c, config);
     }
-    files
+    let added = uncovered::add(&mut files, &read, read_config);
+    (files, added)
 }
 
 fn mentions(text: &str, word: &str, whole: bool) -> bool {
@@ -94,12 +112,29 @@ fn mentions(text: &str, word: &str, whole: bool) -> bool {
 }
 
 impl Projects {
+    fn known(&mut self, root: &Path) -> &HashMap<PathBuf, Vec<PathBuf>> {
+        self.files.get_or_insert_with(|| {
+            let (files, added) = scan(root);
+            let before = crate::compat::replace(added.clone());
+            self.changed.extend(before.changes(&added).into_iter().map(PathBuf::from));
+            files
+        })
+    }
+
+    /// Finds out about all projects, unless that is known. Gives the configs that tsrs has to read
+    /// again, once.
+    pub fn look(&mut self, root: &Path) -> Vec<PathBuf> {
+        self.known(root);
+        std::mem::take(&mut self.changed)
+    }
+
     /// Files that contain `word` and whose project is not loaded yet, in a stable order.
     pub fn mentioning(&mut self, root: &Path, word: &str, whole: bool) -> Vec<PathBuf> {
         if !self.done.insert((word.to_owned(), whole)) {
             return Vec::new();
         }
-        let files = self.files.get_or_insert_with(|| scan(root));
+        self.known(root);
+        let files = self.files.as_ref().expect("just looked");
         let open = files.iter().filter(|(_, owners)| !owners.iter().any(|o| self.loaded.contains(o)));
         let mut out: Vec<PathBuf> = open
             .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole)))
@@ -111,18 +146,24 @@ impl Projects {
 
     /// Every source file that contains the name `word`.
     pub fn all_mentioning(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
-        let files = self.files.get_or_insert_with(|| scan(root));
+        let files = self.known(root);
         let mut out: Vec<PathBuf> =
             files.keys().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, true))).cloned().collect();
         out.sort();
         out
     }
 
-    /// Every source file that a config includes.
-    pub fn covered(&mut self, root: &Path) -> Vec<PathBuf> {
-        let files = self.files.get_or_insert_with(|| scan(root));
-        let mut out: Vec<PathBuf> = files.iter().filter(|(_, owners)| !owners.is_empty()).map(|(f, _)| f.clone()).collect();
-        out.sort();
+    /// The source files that configs include, by the one that each belongs to.
+    pub fn covered(&mut self, root: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+        let mut out: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        for (f, owners) in self.known(root) {
+            // Several can include it, and tsrs takes the nearest.
+            let near = |o: &&PathBuf| o.parent().filter(|d| f.starts_with(d)).map_or(0, |d| d.components().count());
+            if let Some(o) = owners.iter().rev().max_by_key(near) {
+                out.entry(o.clone()).or_default().push(f.clone());
+            }
+        }
+        out.values_mut().for_each(|files| files.sort());
         out
     }
 
@@ -143,13 +184,14 @@ impl Projects {
     }
 
     /// Forgets what `didChangeWatchedFiles` may have made untrue.
-    pub fn changed(&mut self, changes: &[Value]) {
+    pub fn changed(&mut self, changes: &[Value]) -> bool {
         self.done.clear();
         let json = |c: &Value| c["uri"].as_str().is_some_and(|u| u.ends_with(".json"));
         if changes.iter().any(|c| c["type"] != 2 || json(c)) {
             self.files = None;
             self.loaded.clear();
         }
+        self.files.is_none()
     }
 }
 
@@ -181,7 +223,8 @@ mod tests {
         let mut p = Projects::default();
         assert_eq!(p.mentioning(&root, "name", true), [inside.clone(), outside.clone()]);
         assert_eq!(p.owners(&inside), std::slice::from_ref(&app));
-        assert!(!p.is_covered(&outside) && has_config_above(&outside, &root) && config.exists());
+        assert_eq!(p.owners(&outside), [root.join("tsconfig.semadex.json")]);
+        assert!(p.covered(&root)[&root.join("tsconfig.semadex.json")].contains(&outside) && has_config_above(&outside, &root) && config.exists());
         assert!(p.mentioning(&root, "name", true).is_empty(), "asked before");
         p.loaded(&app);
         assert!(p.is_loaded(&inside) && !p.is_loaded(&outside));

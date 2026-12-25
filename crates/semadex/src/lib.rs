@@ -11,6 +11,7 @@ pub mod ops;
 pub mod plugin;
 pub mod render;
 pub mod session;
+pub mod setup;
 pub mod stubs;
 pub mod tasks;
 pub mod text;

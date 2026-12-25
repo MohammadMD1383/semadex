@@ -43,6 +43,10 @@ scripts/build-engines.sh     # all engines, several minutes each; or one: build-
 
 ## MCP
 
+`semadex setup claude-code` connects this project to the agent, `--user` all of your projects. Also codex,
+cursor, copilot, opencode, kilo, cline, antigravity, windsurf and aider-desk; without a name it says which
+have it. By hand:
+
 ```json
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```
@@ -96,11 +100,15 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 | task | answers |
 |---|---|
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`) |
-| `since` | the first Java version that has a class or method of the JDK, and when it went |
+| `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |
+| `samples` | code of the libraries that uses something, with the lines around it |
+| `flow` | how a compiled method ends: each `throw` and `return` with where the value comes from, and what it catches |
 | `annotated` | classes and members of libraries with an annotation |
 | `literals` | where a text comes from: strings in code, and property files |
 | `resources`, `services`, `modules`, `manifest` | what else is in the jars |
+| `mappings` | names of obfuscated code, one or all in a stack trace, from Tiny, ProGuard, SRG and TSRG files |
+| `check-mods` | errors in the metadata of Minecraft mods: Fabric, Quilt, Forge, NeoForge and mixins |
 
 ## Known gaps in Java and Kotlin
 
@@ -149,6 +157,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
+  type only where the source proves it, and refuses code it can't move without changing what it does.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.

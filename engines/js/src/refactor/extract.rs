@@ -825,7 +825,9 @@ impl Function {
             if facts.of_symbol(u.symbol).any(|u| u.nested) && (assigned || facts.of_symbol(u.symbol).filter(|u| u.write).count() > 1) {
                 return Err(format!("a function in the range shares `{name}`, which changes"));
             }
-            let keyword = if list.flags().intersects(NodeFlags::Const) { "const" } else { "let" };
+            let flags = list.flags();
+            // A `var` can be used outside of the block it is in, and declared twice.
+            let keyword = if flags.intersects(NodeFlags::Const) { "const" } else if flags.intersects(NodeFlags::Let) { "let" } else { "var" };
             outs.push(Variable { name, symbol: u.symbol, keyword });
         }
 
@@ -1066,7 +1068,7 @@ impl Function {
         let semi = f.semi;
         let names: Vec<&str> = outs.iter().map(|o| o.name).collect();
         let list = names.join(", ");
-        let keyword = if outs.iter().any(|o| o.keyword == "let") { "let" } else { "const" };
+        let keyword = ["var", "let"].into_iter().find(|k| outs.iter().any(|o| o.keyword == *k)).unwrap_or("const");
         let lines = match (outs, returns) {
             ([], Return::Value) => vec![format!("return {call}{semi}")],
             ([], Return::After) => vec![format!("{call}{semi}"), format!("return{semi}")],
@@ -1268,31 +1270,33 @@ fn checked_before(f: &mut File, s: &Selection) -> Result<(), Refusal> {
 }
 
 /// `Menu.Item = Item` after `const Menu = () => ..` gives `Menu` a property, which TypeScript only
-/// sees where both stand side by side.
+/// sees where both stand side by side. The name, its declaration and the function.
+pub fn gives_property(f: &mut File, statement: P<Node>) -> Option<(P<Node>, P<Node>, P<Node>)> {
+    let e = Some(statement).filter(|n| n.kind() == Kind::ExpressionStatement)?.expression()?;
+    if !ast::is_assignment_expression(e, true) {
+        return None;
+    }
+    let left = Some(e.as_binary_expression().left.get()).filter(|l| l.kind() == Kind::PropertyAccessExpression)?;
+    let object = left.expression().filter(|o| o.kind() == Kind::Identifier)?;
+    let declaration = f.checker.get_symbol_at_location_exported(object)?.value_declaration()?;
+    let function = match declaration.kind() {
+        Kind::FunctionDeclaration => declaration,
+        Kind::VariableDeclaration if declaration.type_node().is_none() => {
+            declaration.initializer().filter(|i| matches!(i.kind(), Kind::ArrowFunction | Kind::FunctionExpression))?
+        }
+        _ => return None,
+    };
+    Some((object, declaration, function))
+}
+
 fn stays_with_its_properties(f: &mut File, s: &Selection) -> Result<(), Refusal> {
     if f.js {
         return Ok(());
     }
     let around = ast::find_ancestor(s.first(), |n| matches!(n.kind(), Kind::Block | Kind::ModuleBlock | Kind::SourceFile));
-    let statements: Vec<P<Node>> = around.map(|b| b.iter_children()).unwrap_or_default();
-    for n in statements {
-        let Some(e) = Some(n).filter(|n| n.kind() == Kind::ExpressionStatement).and_then(|n| n.expression()) else { continue };
-        if !ast::is_assignment_expression(e, true) {
-            continue;
-        }
-        let Some(object) = Some(e.as_binary_expression().left.get()).filter(|l| l.kind() == Kind::PropertyAccessExpression).and_then(|l| l.expression()) else { continue };
-        if object.kind() != Kind::Identifier {
-            continue;
-        }
-        let Some(symbol) = f.checker.get_symbol_at_location_exported(object) else { continue };
-        let Some(d) = symbol.value_declaration() else { continue };
-        let value = match d.kind() {
-            Kind::FunctionDeclaration => Some(d),
-            Kind::VariableDeclaration if d.type_node().is_none() => d.initializer().filter(|i| matches!(i.kind(), Kind::ArrowFunction | Kind::FunctionExpression)),
-            _ => None,
-        };
-        let Some(value) = value else { continue };
-        if s.has(n) != s.has(d) || s.nodes() == [value] {
+    for n in around.map(|b| b.iter_children()).unwrap_or_default() {
+        let Some((object, declaration, function)) = gives_property(f, n) else { continue };
+        if s.has(n) != s.has(declaration) || s.nodes() == [function] {
             return Err(format!("`{}` gets properties on line {}, and TypeScript only sees that next to its function", object.text(), f.line(f.start(n))));
         }
     }
