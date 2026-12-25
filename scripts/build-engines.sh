@@ -23,7 +23,8 @@ for e in "$@"; do
         go)
             mkdir -p plugins/go/bin
             engines/go/build.sh plugins/go/bin/semadex-go.new
-            mv plugins/go/bin/semadex-go.new plugins/go/bin/semadex-go
+            (cd engines/go/debug && GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../../../plugins/go/bin/semadex-go-debug.new .)
+            for p in semadex-go semadex-go-debug; do mv "plugins/go/bin/$p.new" "plugins/go/bin/$p"; done
             ;;
         *) echo "unknown engine: $e" >&2; exit 2 ;;
     esac

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// How long a command waits for the next stop, in seconds.
 const WAIT: u64 = 30;
+/// How long an adapter may take before the program can start. It may have to build it.
+const READY: u64 = 900;
 /// Lines of code shown before and after the one it stopped at.
 const AROUND: usize = 3;
 const MAX_FRAMES: usize = 12;
@@ -376,7 +378,7 @@ fn start(ws: &Workspace, p: &Value) -> Result<Program> {
     // Many adapters answer this only after `configurationDone`.
     let launched = client.begin("launch", spec.launch(&command, cwd, &p["env"]));
     let program = Program { client, shared, command: command.join(" ") };
-    if !program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended) || program.shared.state().ended {
+    if !program.shared.wait(Duration::from_secs(READY), |s| s.initialized || s.ended) || program.shared.state().ended {
         program.client.finish(launched)?;
         return Err(Error::internal("the debugger did not get ready"));
     }

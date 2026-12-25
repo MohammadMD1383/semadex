@@ -36,3 +36,10 @@ Edit there with git (`git init && git add -A && git commit` right after a build 
 sources), then write the diff of existing files to `gopls.patch` and copy new files to `new/`.
 
 A new gopls version: change `version` in `build.sh`, and mend the patch where it no longer applies.
+
+## The debugger
+
+`debug/` is a second program around [Delve](https://github.com/go-delve/delve), used as a library. It
+takes the command a person would type, builds it without optimizations, and speaks the Debug Adapter
+Protocol on stdin and stdout. Compared with `dlv dap` it shows values a few levels deep, calls
+functions and assigns without a special word, and after a panic starts the stack where it happened.

@@ -14,6 +14,14 @@ check = "complete"
 # The core says itself when files changed, so there is nothing to wait for or to push.
 initialization-options = { pullDiagnostics = true, watchedFileDelay = "0s" }
 
+# Delve with a small front that builds what `go test` and `go run` would run.
+[[debugger]]
+id = "go"
+command = ["{plugin}/bin/semadex-go-debug"]
+programs = ["go"]
+files = ["go"]
+launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+
 # Tasks run the project's own Go. With a go.work file, `work` stands for the packages of all its
 # modules. Arguments go at the end: `semadex run test -- -run TestName -count=1`.
 #

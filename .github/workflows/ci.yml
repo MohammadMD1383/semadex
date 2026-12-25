@@ -34,3 +34,5 @@ jobs:
       - run: scripts/build-engines.sh go
       - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex
         working-directory: engines/go/target/gopls
+      - run: go vet . && go test .
+        working-directory: engines/go/debug
