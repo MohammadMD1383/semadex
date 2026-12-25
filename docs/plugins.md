@@ -54,6 +54,11 @@ show = true                               # optional: print the output when noth
 name = "{script}"
 scripts = "package.json"
 command = ["npm", "run", "{script}"]
+
+[[task]]                # a task the engine does itself: a question no other command asks
+name = "api-diff"
+engine = "go"                             # the id of an engine of this plugin, in place of `command`
+about = "OLD NEW: what changed between two versions of a library"   # shown in the list of tasks
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
@@ -62,6 +67,10 @@ environment, so they find the project's own tools. `problems` are regular expres
 groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
 one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable
 check the language has, the real compiler if there is one, without producing artefacts.
+
+An engine's own task arrives as the request `semadex/task` with `{task, args, cwd}`: the name, the
+words after it, and the caller's folder. The answer is `{ok, text, data}`: whether it succeeded, the
+text to print, and the same as JSON for `--json`. An error is shown as wrong usage.
 
 ## Debuggers
 

@@ -1536,6 +1536,7 @@ impl GlobalState {
             .on::<lsp_ext::MoveInfo>(Tier::Normal, handlers::move_info)
             .on::<lsp_ext::Move>(Tier::Normal, handlers::move_edit)
             .on::<lsp_ext::FindUsages>(Tier::Normal, handlers::find_usages)
+            .on::<crate::tools::Task>(Tier::Background, crate::tools::run)
             .finish();
     }
 

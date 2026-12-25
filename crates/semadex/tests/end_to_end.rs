@@ -40,6 +40,11 @@ scripts = "scripts.json"
 command = ["echo", "running", "{{script}}"]
 show = true
 
+[[task]]
+name = "ask"
+engine = "toy"
+about = "WORDS: asks the engine"
+
 [[debugger]]
 id = "toy"
 command = ["{}"]
@@ -217,8 +222,17 @@ fn the_scripts_of_a_project_are_tasks() {
     let p = Project::new();
     p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
     // A plugin's own `verify` comes before the script of that name.
-    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\n");
+    assert_eq!(p.ok(&["tasks"]), "verify  sh -c echo a.toy:2: bad; exit 3\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n");
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
+}
+
+#[test]
+fn an_engine_does_a_task_of_its_own() {
+    let p = Project::new();
+    assert_eq!(p.ok(&["run", "ask", "--", "a", "b"]), "a b\n");
+    let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "--json", "--", "a"])).unwrap();
+    assert_eq!(answer["data"]["words"], serde_json::json!(["a"]));
+    assert_eq!(p.run(&["run", "ask"]).0, 1);
 }
 
 #[test]
