@@ -57,7 +57,8 @@ have it. By hand:
 the place, the code, the variables and the calls. The program then waits for the next command:
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
-on. At the end it says which breakpoints were never reached.
+on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
+program that runs already, so far for Go, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -220,7 +221,9 @@ Known gaps:
   systems they are not for.
 - Changing a signature refuses where it can't be sure, for example when the result is used inside a
   larger expression. The message names the place.
-- The debugger runs `go test` of one package, `go run`, and programs that are built already.
+- The debugger runs `go test` of one package, `go run`, and programs that are built already, and
+  attaches to running ones. Those are usually optimized, so some variables are missing; build with
+  `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   `eval` can call only functions that the program uses itself, and not on values that live on the
   stack. It has been tried on Linux only.
 - cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.

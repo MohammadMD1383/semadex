@@ -136,19 +136,15 @@ pub struct DebuggerSpec {
     /// the command to debug, what follows its first word, and its environment; `{program}` is
     /// the first word and `{cwd}` the folder.
     pub launch: toml::Table,
+    /// Arguments of the `attach` request, for programs that run already. `{pid}` as a whole value
+    /// is the number of the process, and `{cwd}` the folder.
+    #[serde(default)]
+    pub attach: Option<toml::Table>,
 }
 
 impl DebuggerSpec {
     /// The arguments of `launch` for a command.
     pub fn launch(&self, command: &[String], cwd: &str, env: &serde_json::Value) -> serde_json::Value {
-        fn fill(v: &toml::Value, whole: &dyn Fn(&str) -> Option<serde_json::Value>, part: &dyn Fn(&str) -> String) -> serde_json::Value {
-            match v {
-                toml::Value::String(s) => whole(s).unwrap_or_else(|| part(s).into()),
-                toml::Value::Array(a) => a.iter().map(|v| fill(v, whole, part)).collect(),
-                toml::Value::Table(t) => t.iter().map(|(k, v)| (k.clone(), fill(v, whole, part))).collect(),
-                v => serde_json::to_value(v).unwrap_or_default(),
-            }
-        }
         let whole = |s: &str| match s {
             "{command}" => Some(command.into()),
             "{args}" => Some(command[1..].into()),
@@ -157,6 +153,22 @@ impl DebuggerSpec {
         };
         let part = |s: &str| s.replace("{program}", &command[0]).replace("{cwd}", cwd);
         fill(&toml::Value::Table(self.launch.clone()), &whole, &part)
+    }
+
+    /// The arguments of `attach` for a process.
+    pub fn attach(&self, pid: u64, cwd: &str) -> Option<serde_json::Value> {
+        let whole = |s: &str| (s == "{pid}").then(|| pid.into());
+        Some(fill(&toml::Value::Table(self.attach.clone()?), &whole, &|s| s.replace("{cwd}", cwd)))
+    }
+}
+
+/// A value of the manifest with its placeholders filled in, those that are a whole string first.
+fn fill(v: &toml::Value, whole: &dyn Fn(&str) -> Option<serde_json::Value>, part: &dyn Fn(&str) -> String) -> serde_json::Value {
+    match v {
+        toml::Value::String(s) => whole(s).unwrap_or_else(|| part(s).into()),
+        toml::Value::Array(a) => a.iter().map(|v| fill(v, whole, part)).collect(),
+        toml::Value::Table(t) => t.iter().map(|(k, v)| (k.clone(), fill(v, whole, part))).collect(),
+        v => serde_json::to_value(v).unwrap_or_default(),
     }
 }
 
