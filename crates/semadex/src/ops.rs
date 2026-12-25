@@ -38,11 +38,16 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
     let mut answer = c.answer(op);
     let notes: Vec<String> = ws.sessions().iter().flat_map(|s| s.client.take_notes()).collect();
-    if let Ok(Value::Object(o)) = &mut answer
-        && !notes.is_empty()
-        && let Value::Array(all) = o.entry("notices").or_insert_with(|| json!([]))
-    {
-        all.extend(notes.into_iter().map(Value::String));
+    match &mut answer {
+        _ if notes.is_empty() => {}
+        Ok(Value::Object(o)) => {
+            if let Value::Array(all) = o.entry("notices").or_insert_with(|| json!([])) {
+                all.extend(notes.into_iter().map(Value::String));
+            }
+        }
+        // `nothing uses it` is only true for what was searched.
+        Err(e) => notes.iter().for_each(|n| e.message += &format!("\nnote: {n}")),
+        _ => {}
     }
     answer
 }

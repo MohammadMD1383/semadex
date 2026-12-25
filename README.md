@@ -57,7 +57,8 @@ have it. By hand:
 the place, the code, the variables and the calls. The program then waits for the next command:
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
-on. At the end it says which breakpoints were never reached.
+on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
+program that runs already, so far for Go, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -127,6 +128,19 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
+## JavaScript and TypeScript projects
+
+These tasks answer for a whole project or package, in a second or two:
+
+| task | answers |
+|---|---|
+| `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
+| `affected-tests` | the test files that a change can break, the nearest first: of the files git shows as changed, since a commit (`--since`), or of files you name |
+| `import-cycles` | files that need each other while they are loaded, with the line of each import |
+| `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
+
+Exports of CommonJS files are not counted in `unused`, only the files.
+
 ## Known gaps in JavaScript and TypeScript
 
 - Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
@@ -141,7 +155,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
-- `check` warns about packages that are used but not named in `package.json`. It does not look for
+- `check` warns about packages that are used but not named in `package.json`. Nothing looks for
   named ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
@@ -168,6 +182,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `fixes` on a name that nothing declares creates the class, method, property, constant or function,
+  with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
   type only where the source proves it, and refuses code it can't move without changing what it does.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
@@ -200,6 +216,12 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
   project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+- `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
+  code. What other modules could use is left out, unless you add `--public`.
+- `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
+  git shows as changed, since a commit (`--since`), or of files you name. It follows calls and
+  not only packages, so it often names a few tests where go would run all.
+- `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
   error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
@@ -211,7 +233,9 @@ Known gaps:
   systems they are not for.
 - Changing a signature refuses where it can't be sure, for example when the result is used inside a
   larger expression. The message names the place.
-- The debugger runs `go test` of one package, `go run`, and programs that are built already.
+- The debugger runs `go test` of one package, `go run`, and programs that are built already, and
+  attaches to running ones. Those are usually optimized, so some variables are missing; build with
+  `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   `eval` can call only functions that the program uses itself, and not on values that live on the
   stack. It has been tried on Linux only.
 - cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
@@ -228,8 +252,16 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
   which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+- `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
+  all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
+  result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a
+  value, or a macro reads the call in its own way.
+- `fixes` on the name of an item where it is declared also moves it, with its `impl` blocks, to another module:
+  `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
+  parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
+  new one is private. It refuses when a name would mean something else there.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
-  callers and implementations include them.
+  callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer.
 - To index other features or another target, put this into `Cargo.toml`:
@@ -249,7 +281,6 @@ Known gaps:
   not import what it used, and extracting code can run into the borrow checker.
 - The debugger follows one program, doesn't step into closures that the standard library calls, and has
   nothing for macOS, where GDB can't be used.
-- No change of a signature and no moving of items to another module yet.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 

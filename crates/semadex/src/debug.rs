@@ -88,6 +88,8 @@ struct Program {
     client: Client,
     shared: Arc<Shared>,
     command: String,
+    /// It ran already, and goes on when debugging ends.
+    attached: bool,
 }
 
 impl Shared {
@@ -244,13 +246,13 @@ pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
         }
         "stop" => {
             close(current().take());
-            Ok(json!({"state": "stopped by you", "command": program.command}))
+            Ok(json!({"state": if program.attached { "let go; the program runs on" } else { "stopped by you" }, "command": program.command}))
         }
         _ => Err(Error::usage(format!("unknown action `{action}`"))),
     }
 }
 
-/// Ends the program at once, also while another client waits for it.
+/// Ends the program, or lets it go, at once, also while another client waits for it.
 fn close(program: Option<Arc<Program>>) {
     if let Some(p) = program {
         p.client.close();
@@ -367,22 +369,52 @@ fn debugger<'a>(ws: &'a Workspace, command: &[String], breakpoints: &[Breakpoint
     })
 }
 
+/// The adapter for a program that runs already: by the files of its breakpoints, or the only one.
+fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint]) -> Result<&'a DebuggerSpec> {
+    let mut all = ws.plugins.iter().flat_map(|p| &p.debuggers).filter(|d| d.attach.is_some());
+    let has = |d: &DebuggerSpec, b: &Breakpoint| b.file.extension().and_then(|e| e.to_str()).is_some_and(|e| d.files.is_empty() || d.files.iter().any(|f| f == e));
+    let none = |why: &str| Error::new(crate::error::Kind::NoEngine, why);
+    if !breakpoints.is_empty() {
+        return all.find(|d| breakpoints.iter().any(|b| has(d, b))).ok_or_else(|| none("programs of this language can't be debugged once they run; use `debug start`"));
+    }
+    match (all.next(), all.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(none("no installed plugin can debug a program that runs already")),
+        _ => Err(Error::usage("give a breakpoint, so that the language is known: debug attach 1234 --at main.go:12")),
+    }
+}
+
+/// What a process was started with, where the system tells.
+fn started_with(pid: u64) -> String {
+    let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let words = String::from_utf8_lossy(&words).trim_end_matches('\0').replace('\0', " ");
+    if words.is_empty() { format!("process {pid}") } else { format!("process {pid}: {}", short(&words)) }
+}
+
 fn start(ws: &Workspace, p: &Value) -> Result<Program> {
+    let pid = p["pid"].as_u64();
     let command: Vec<String> = p["command"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-    if command.is_empty() {
+    if command.is_empty() && pid.is_none() {
         return Err(Error::usage("give the command to debug, for example: debug start --at src/a.ts:12 -- node src/a.ts"));
     }
     let breakpoints = breakpoints(ws, p)?;
-    let spec = debugger(ws, &command, &breakpoints)?;
     let cwd = p["cwd"].as_str().unwrap_or("/");
+    let (spec, name) = match pid {
+        Some(_) if !command.is_empty() => return Err(Error::usage("give either a command or the pid of a program that runs already")),
+        Some(pid) => (attacher(ws, &breakpoints)?, started_with(pid)),
+        None => (debugger(ws, &command, &breakpoints)?, command.join(" ")),
+    };
     let shared = Arc::new(Shared::default());
     let to = shared.clone();
     // Inherits the daemon's log.
-    let client = Client::start(&spec.command, Path::new(cwd), Stdio::inherit(), move |name, body| to.event(name, body))?;
+    let client = Client::start(&spec.command, Path::new(cwd), pid.is_some(), Stdio::inherit(), move |name, body| to.event(name, body))?;
     let about = client.request("initialize", json!({"clientID": "semadex", "clientName": "semadex", "adapterID": spec.id, "locale": "en", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path", "supportsVariableType": true}))?;
     // Many adapters answer this only after `configurationDone`.
-    let launched = client.begin("launch", spec.launch(&command, cwd, &p["env"]));
-    let program = Program { client, shared, command: command.join(" ") };
+    let launched = match pid.and_then(|pid| spec.attach(pid, cwd)) {
+        Some(arguments) => client.begin("attach", arguments),
+        None => client.begin("launch", spec.launch(&command, cwd, &p["env"])),
+    };
+    let program = Program { client, shared, command: name, attached: pid.is_some() };
     let mut ready = program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended);
     if !ready && program.shared.state().preparing {
         ready = program.shared.wait(PREPARE, |s| s.initialized || s.ended || !s.preparing)

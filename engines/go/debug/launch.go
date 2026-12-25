@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -55,9 +56,41 @@ func launch(ctx context.Context, dir string, arguments []byte) (map[string]any, 
 		return nil, err
 	}
 	return map[string]any{
-		"mode": "exec", "program": b.out, "args": b.args, "cwd": b.cwd,
+		"mode": "exec", "program": b.out, "args": b.args, "cwd": b.cwd, "substitutePath": b.sources,
 		"outputMode": "remote", "hideSystemGoroutines": true, "stackTraceDepth": 200,
 	}, nil
+}
+
+// attach returns the attach arguments for Delve, for a process that runs already.
+func attach(ctx context.Context, arguments []byte) (map[string]any, error) {
+	var r struct {
+		Pid int    `json:"pid"`
+		Cwd string `json:"cwd"`
+	}
+	if err := json.Unmarshal(arguments, &r); err != nil {
+		return nil, err
+	}
+	if err := os.Chdir(r.Cwd); err != nil {
+		return nil, err
+	}
+	config := map[string]any{
+		"mode": "local", "processId": r.Pid, "hideSystemGoroutines": true, "stackTraceDepth": 200,
+	}
+	// Elsewhere Delve finds the program itself, and says what is wrong with it.
+	if runtime.GOOS == "linux" {
+		b := &build{ctx: ctx, cwd: r.Cwd}
+		path := fmt.Sprintf("/proc/%d/exe", r.Pid)
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("no process %d is running", r.Pid)
+		} else if err != nil {
+			return nil, fmt.Errorf("process %d belongs to someone else: %w", r.Pid, err)
+		}
+		if err := b.inspect(path, fmt.Sprintf("process %d", r.Pid)); err != nil {
+			return nil, err
+		}
+		config["substitutePath"] = b.sources
+	}
+	return config, nil
 }
 
 // A build turns a command into a program for Delve.
@@ -66,6 +99,8 @@ type build struct {
 	out  string   // the program
 	args []string // its arguments
 	cwd  string
+	// Where its sources are, if it was built with -trimpath.
+	sources []map[string]string
 }
 
 // program takes one that is built already.
@@ -77,17 +112,40 @@ func (b *build) program(name string, args []string) error {
 	if path, err = filepath.Abs(path); err != nil {
 		return err
 	}
+	b.out, b.args = path, args
+	return b.inspect(path, "`"+name+"`")
+}
+
+// inspect refuses what can't be debugged, and finds the sources.
+func (b *build) inspect(path, name string) error {
 	info, err := buildinfo.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("`%s` is not a Go program; debug `go test`, `go run` or a program that go built", name)
+		return fmt.Errorf("%s is not a Go program; debug `go test`, `go run` or a program that go built", name)
 	}
 	for _, s := range info.Settings {
-		if s.Key == "-ldflags" && regexp.MustCompile(`(^|[\s'"])-[sw]\b`).MatchString(s.Value) {
-			return fmt.Errorf("`%s` was built without debug information (-ldflags=%s); use `go run`", name, s.Value)
+		switch {
+		case s.Key == "-ldflags" && regexp.MustCompile(`(^|[\s'"])-[sw]\b`).MatchString(s.Value):
+			return fmt.Errorf("%s was built without debug information (-ldflags=%s); build it without, or use `go run`", name, s.Value)
+		case s.Key == "-trimpath" && s.Value == "true":
+			b.sources = b.modules()
 		}
 	}
-	b.out, b.args = path, args
 	return nil
+}
+
+// modules says where the modules of this project are. A program built with -trimpath knows its files
+// by the path of their module.
+func (b *build) modules() []map[string]string {
+	list := exec.CommandContext(b.ctx, "go", "list", "-m", "-f", "{{if .Main}}{{.Path}}\t{{.Dir}}{{end}}")
+	list.Dir = b.cwd
+	out, _ := list.Output()
+	var all []map[string]string
+	for line := range strings.Lines(string(out)) {
+		if path, dir, ok := strings.Cut(strings.TrimSpace(line), "\t"); ok {
+			all = append(all, map[string]string{"from": dir, "to": path})
+		}
+	}
+	return all
 }
 
 // Flags that take a value in the next argument, if not after `=`.

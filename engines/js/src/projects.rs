@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tsrs_core::arena::Region;
+use tsrs_core::{CompilerOptions, P};
 use tsrs_tsoptions::ParseConfigHost;
 use tsrs_vfs::{FS, bundled, osvfs};
 
@@ -72,6 +73,13 @@ fn read_config(config: &Path) -> Option<Config> {
     });
     let types = options.compiler_options.as_ref().and_then(|o| o.types.clone()).unwrap_or_default();
     Some(Config { files, references: references.collect(), types })
+}
+
+/// The compiler options of a config, as tsrs uses them. They live as long as the current region.
+pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>> {
+    let host = Host { fs: fs.clone(), dir: config.parent()?.to_string_lossy().into_owned() };
+    let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&config.to_string_lossy(), None, None, &host, None);
+    parsed?.parsed_config.compiler_options
 }
 
 fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
@@ -164,6 +172,17 @@ impl Projects {
             }
         }
         out.values_mut().for_each(|files| files.sort());
+        out
+    }
+
+    /// Every source file. The ones that no config includes are under the root.
+    pub fn everything(&mut self, root: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+        let mut out = self.covered(root);
+        let mut rest: Vec<PathBuf> = self.known(root).iter().filter(|(_, o)| o.is_empty()).map(|(f, _)| f.clone()).collect();
+        rest.sort();
+        if !rest.is_empty() {
+            out.insert(root.to_owned(), rest);
+        }
         out
     }
 

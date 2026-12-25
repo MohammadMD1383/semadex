@@ -21,6 +21,7 @@ command = ["{plugin}/bin/semadex-go-debug"]
 programs = ["go"]
 files = ["go"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+attach = { pid = "{pid}", cwd = "{cwd}" }
 
 # Tasks run the project's own Go. With a go.work file, `work` stands for the packages of all its
 # modules. Arguments go at the end: `semadex run test -- -run TestName -count=1`.
@@ -246,6 +247,32 @@ name = "nil"
 when = "go.mod"
 command = ["{plugin}/bin/semadex-go-nil", "./..."]
 problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
+
+# One package with the tests or benchmarks to measure: `semadex run profile -- ./store -bench Get`.
+[[task]]
+name = "profile"
+when = "go.work"
+about = "PACKAGE -bench NAME, or -run NAME: where the time goes, and what takes memory"
+command = ["sh", "-c", 'd=$(mktemp -d) && trap "rm -rf $d" EXIT && top() { go tool pprof -top -filefunctions "$@" 2>/dev/null | sed "/^File: /d;/^Build ID: /d;/^Type: /d;/^Time: /d"; } && go test -o "$d/test" -cpuprofile "$d/cpu" -memprofile "$d/mem" "$@" && echo && echo "Time" && top -nodecount 25 "$d/test" "$d/cpu" && echo && echo "Memory taken over the whole run" && top -sample_index alloc_space -nodecount 15 "$d/test" "$d/mem"', "profile"]
+show = true
+
+[[task]]
+name = "profile"
+when = "go.mod"
+about = "PACKAGE -bench NAME, or -run NAME: where the time goes, and what takes memory"
+command = ["sh", "-c", 'd=$(mktemp -d) && trap "rm -rf $d" EXIT && top() { go tool pprof -top -filefunctions "$@" 2>/dev/null | sed "/^File: /d;/^Build ID: /d;/^Type: /d;/^Time: /d"; } && go test -o "$d/test" -cpuprofile "$d/cpu" -memprofile "$d/mem" "$@" && echo && echo "Time" && top -nodecount 25 "$d/test" "$d/cpu" && echo && echo "Memory taken over the whole run" && top -sample_index alloc_space -nodecount 15 "$d/test" "$d/mem"', "profile"]
+show = true
+
+# These the engine answers itself.
+[[task]]
+name = "unused"
+engine = "go"
+about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what only other modules could use"
+
+[[task]]
+name = "affected-tests"
+engine = "go"
+about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
 
 [[task]]
 name = "vulncheck"

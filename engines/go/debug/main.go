@@ -1,6 +1,6 @@
 // Semadex-go-debug is Delve as semadex wants it: a debug adapter on stdin and stdout that takes the
 // command a person would type, such as `go test ./store -run TestGet`, builds it for debugging and
-// runs it under the debugger.
+// runs it under the debugger. It also attaches to a program that runs already.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-delve/delve/pkg/logflags"
 	"github.com/go-delve/delve/service"
@@ -29,20 +30,20 @@ func main() {
 	delve.DefaultLoadConfig.MaxVariableRecurse = 3
 	delve.DefaultLoadConfig.MaxArrayValues = 20
 
-	ours, theirs := net.Pipe()
+	near, far := net.Pipe()
 	gone := make(chan struct{})
 	server := delve.NewServer(&service.Config{
 		DisconnectChan: gone,
 		Debugger:       debugger.Config{Backend: "default", Foreground: true, CheckGoVersion: false},
 	})
-	server.RunWithClient(theirs)
+	server.RunWithClient(far)
 
 	dir, err := os.MkdirTemp("", "semadex-debug-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	p := &proxy{out: out, delve: ours, dir: dir, asked: make(map[int]*dap.EvaluateRequest)}
+	p := &proxy{out: out, delve: near, dir: dir, asked: make(map[int]*dap.EvaluateRequest), pauses: make(map[int]bool)}
 	done := make(chan struct{})
 	go func() {
 		p.answers()
@@ -57,14 +58,16 @@ func main() {
 
 // A proxy sits between the client and Delve.
 type proxy struct {
-	mu    sync.Mutex // for out and asked
-	asked map[int]*dap.EvaluateRequest
-	out   *os.File
-	delve net.Conn
-	dir   string // for what it builds
+	mu     sync.Mutex // for out, asked and pauses
+	asked  map[int]*dap.EvaluateRequest
+	pauses map[int]bool // not answered yet
+	out    *os.File
+	writes sync.Mutex // for delve
+	delve  net.Conn
+	dir    string // for what it builds
 }
 
-// requests passes on what the client asks. `launch` is translated.
+// requests passes on what the client asks. `launch` and `attach` are translated.
 func (p *proxy) requests(in *os.File) {
 	ctx, cancel := context.WithCancel(context.Background())
 	messages := make(chan []byte, 100)
@@ -89,7 +92,16 @@ func (p *proxy) requests(in *os.File) {
 			dap.Request
 			Arguments json.RawMessage `json:"arguments"`
 		}
-		if json.Unmarshal(m, &request) == nil && request.Command == "launch" {
+		if json.Unmarshal(m, &request) == nil && request.Command == "attach" {
+			config, err := attach(ctx, request.Arguments)
+			if err != nil {
+				p.refuse(request.Request, err)
+				continue
+			}
+			request.Arguments, _ = json.Marshal(config)
+			m, _ = json.Marshal(request)
+		}
+		if request.Command == "launch" {
 			p.tell(&dap.ProgressStartEvent{Event: event("progressStart"), Body: dap.ProgressStartEventBody{ProgressId: "build", Title: "Building"}})
 			config, err := launch(ctx, p.dir, request.Arguments)
 			p.tell(&dap.ProgressEndEvent{Event: event("progressEnd"), Body: dap.ProgressEndEventBody{ProgressId: "build"}})
@@ -99,6 +111,9 @@ func (p *proxy) requests(in *os.File) {
 			}
 			request.Arguments, _ = json.Marshal(config)
 			m, _ = json.Marshal(request)
+		}
+		if request.Command == "pause" {
+			p.insist(request.Seq, m)
 		}
 		var question dap.EvaluateRequest
 		if json.Unmarshal(m, &question) == nil && question.Command == "evaluate" {
@@ -111,12 +126,43 @@ func (p *proxy) requests(in *os.File) {
 			p.asked[question.Seq] = &question
 			p.mu.Unlock()
 		}
-		if dap.WriteBaseMessage(p.delve, m) != nil {
+		if p.pass(m) != nil {
 			return
 		}
 	}
 	p.delve.Close()
 }
+
+func (p *proxy) pass(m []byte) error {
+	p.writes.Lock()
+	defer p.writes.Unlock()
+	return dap.WriteBaseMessage(p.delve, m)
+}
+
+// insist repeats a `pause` that gets no answer. After it attached to a program that uses shared
+// libraries, Delve takes a pause for the wish to end a download, although none is going on, and says
+// nothing. Only a stop makes it forget that. So this sets no breakpoints, for which it stops for a
+// moment.
+func (p *proxy) insist(seq int, m []byte) {
+	p.mu.Lock()
+	p.pauses[seq] = true
+	p.mu.Unlock()
+	time.AfterFunc(300*time.Millisecond, func() {
+		p.mu.Lock()
+		waits := p.pauses[seq]
+		p.mu.Unlock()
+		if waits {
+			none := &dap.SetFunctionBreakpointsRequest{Request: dap.Request{ProtocolMessage: dap.ProtocolMessage{Seq: ours, Type: "request"}, Command: "setFunctionBreakpoints"}}
+			none.Arguments.Breakpoints = []dap.FunctionBreakpoint{}
+			if stop, err := json.Marshal(none); err == nil && p.pass(stop) == nil {
+				p.pass(m)
+			}
+		}
+	})
+}
+
+// ours is the number of requests that the client knows nothing of.
+const ours = -1
 
 func event(name string) dap.Event {
 	return dap.Event{ProtocolMessage: dap.ProtocolMessage{Type: "event"}, Event: name}
@@ -128,7 +174,7 @@ func (p *proxy) tell(m dap.Message) {
 	dap.WriteProtocolMessage(p.out, m)
 }
 
-// refuse answers a launch that failed, and ends the session.
+// refuse answers a launch or attach that failed, and ends the session.
 func (p *proxy) refuse(request dap.Request, err error) {
 	message := &dap.ErrorResponse{}
 	message.Type, message.Command, message.RequestSeq = "response", request.Command, request.Seq
@@ -150,8 +196,11 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 	p.mu.Lock()
 	question := p.asked[head.RequestSeq]
 	delete(p.asked, head.RequestSeq)
+	delete(p.pauses, head.RequestSeq)
 	p.mu.Unlock()
 	switch {
+	case head.RequestSeq == ours:
+		return nil
 	case !head.Success:
 		var failed dap.ErrorResponse
 		if json.Unmarshal(m, &failed) != nil || failed.Body.Error == nil {
@@ -161,7 +210,7 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 		if question != nil && strings.Contains(failed.Body.Error.Format, "without using 'call'") {
 			question.Arguments.Expression = "call " + question.Arguments.Expression
 			if again, err := json.Marshal(question); err == nil {
-				go dap.WriteBaseMessage(p.delve, again)
+				go p.pass(again)
 				return nil
 			}
 		}

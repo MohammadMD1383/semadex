@@ -56,6 +56,7 @@ id = "toy"
 command = ["{}"]
 programs = ["toy"]
 launch = {{ words = "{{args}}", folder = "{{cwd}}" }}
+attach = {{ process = "{{pid}}", folder = "{{cwd}}" }}
 "#,
             engine.display(),
             engine.with_file_name("toy_debugger").display()
@@ -116,6 +117,17 @@ fn queries_answer_in_text_json_and_yaml() {
     assert_eq!(p.ok(&["refs", "a.toy#one", "--yaml"]).lines().next(), Some("items:"));
     let v: Value = serde_json::from_str(&p.ok(&["search", "o", "--json", "--limit", "1"])).unwrap();
     assert_eq!((v["total"].clone(), v["items"].as_array().unwrap().len()), (json!(2), 1));
+}
+
+#[test]
+fn an_answer_says_what_it_leaves_out() {
+    let p = Project::new();
+    p.write("c.toy", "def far\nuse far\ndef farther\n");
+    for _ in 0..2 {
+        assert_eq!(p.ok(&["refs", "far"]), "c.toy\n  2:5  use far\nnote: the moon was not searched\n");
+    }
+    assert!(p.run(&["refs", "farther"]).2.contains("is not used\nnote: the moon was not searched"));
+    assert!(!p.ok(&["refs", "one"]).contains("note"));
 }
 
 #[test]
@@ -295,6 +307,20 @@ fn a_program_is_debugged() {
     assert!(missed.ends_with("ended with exit code 0\nbreakpoint a.toy:1: not reached\n"), "{missed}");
     assert_eq!(p.run(&["debug", "start", "--", "python", "x"]).0, 4);
     assert_eq!(p.run(&["debug", "start", "--at", "c.toy:99", "--", "toy", "c.toy"]).0, 3);
+}
+
+#[test]
+fn a_program_that_runs_already_is_debugged_and_let_go() {
+    let p = Project::new();
+    p.write("c.toy", "one\ntwo\nthree\n");
+    let stop = p.ok(&["debug", "attach", "42", "--at", "c.toy:2"]);
+    assert!(stop.starts_with("| ran one of 42\nstopped at c.toy:2 in main (breakpoint)\n"), "{stop}");
+    assert_eq!(p.ok(&["debug", "stop"]), "let go; the program runs on\n");
+    assert!(p.root.join("c.toy.runs-on").exists());
+    assert!(p.ok(&["debug", "start", "--at", "c.toy:2", "--", "toy", "c.toy"]).contains("c.toy:2"));
+    p.write("c.toy.runs-on", "still there");
+    p.ok(&["debug", "stop"]);
+    assert_eq!(p.read("c.toy.runs-on"), "still there");
 }
 
 #[test]

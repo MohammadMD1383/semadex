@@ -81,6 +81,13 @@ fn main() {
                 p.lines = std::fs::read_to_string(&p.path).unwrap().lines().map(str::to_owned).collect();
                 Value::Null
             }
+            // A program that runs already: always c.toy.
+            "attach" => {
+                p.path = format!("{}/c.toy", a["folder"].as_str().unwrap());
+                p.lines = std::fs::read_to_string(&p.path).unwrap().lines().map(str::to_owned).collect();
+                p.lines[0] = format!("one of {}", a["process"]);
+                Value::Null
+            }
             "setBreakpoints" => {
                 let all = a["breakpoints"].as_array().unwrap();
                 if a["source"]["path"] == p.path {
@@ -101,7 +108,12 @@ fn main() {
             "configurationDone" | "continue" => p.go(false),
             "next" => p.go(true),
             "pause" => event("stopped", json!({"reason": "pause", "threadId": 1})),
-            "disconnect" => return,
+            "disconnect" => {
+                if a["terminateDebuggee"] == false {
+                    std::fs::write(format!("{}.runs-on", p.path), "").unwrap();
+                }
+                return;
+            }
             _ => {}
         }
     }

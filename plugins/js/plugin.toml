@@ -162,3 +162,24 @@ name = "audit"
 when = "package.json"
 command = ["npm", "audit"]
 show = true
+
+# Questions about a whole project. Last, so that a script of the same name wins.
+[[task]]
+name = "unused"
+engine = "js"
+about = "[PATH..] [--entry GLOB]: exports and files that nothing uses, or only tests"
+
+[[task]]
+name = "affected-tests"
+engine = "js"
+about = "[FILE..] [--since COMMIT]: test files that can notice a change, by default what git shows as changed"
+
+[[task]]
+name = "import-cycles"
+engine = "js"
+about = "[PATH..]: files that need each other while they are loaded"
+
+[[task]]
+name = "package-api"
+engine = "js"
+about = "PACKAGE [NAME..]: what a package exports, or the full declaration of one export or `Class.member`"
