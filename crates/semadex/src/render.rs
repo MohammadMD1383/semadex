@@ -154,6 +154,7 @@ pub fn text(op: &str, v: &Value) -> String {
             };
             let _ = writeln!(o, "{} {end} in {}s", s(v, "task"), v["seconds"]);
         }
+        "debug" => debug(v, &mut o),
         "stop" => o.push_str(if v["stopped"] == Value::Bool(true) { "stopped\n" } else { "nothing was running\n" }),
         _ => return yaml(v),
     }
@@ -185,6 +186,79 @@ fn outline(v: &Value, depth: usize, o: &mut String) {
         let detail = if s(i, "detail").is_empty() { String::new() } else { format!("  {}", s(i, "detail")) };
         let _ = writeln!(o, "{}{span} {} {}{detail}", "  ".repeat(depth), s(i, "kind"), s(i, "name"));
         outline(&i["children"], depth + 1, o);
+    }
+}
+
+fn debug(v: &Value, o: &mut String) {
+    let list = |k: &str| v[k].as_array().into_iter().flatten();
+    let left = |k: &str| v[k].as_u64().unwrap_or(0);
+    if left("logsLeft") > 0 {
+        let _ = writeln!(o, "({} older logs left out)", left("logsLeft"));
+    }
+    for l in list("logs") {
+        let _ = writeln!(o, "{}  {}", place(l), s(l, "text"));
+    }
+    let output = |o: &mut String| {
+        if left("outputLeft") > 0 {
+            let _ = writeln!(o, "({} older lines of output left out)", left("outputLeft"));
+        }
+        for l in list("output") {
+            let _ = writeln!(o, "| {}", l.as_str().unwrap_or(""));
+        }
+    };
+    output(o);
+    match s(v, "state") {
+        "stopped" => {
+            let _ = writeln!(o, "stopped at {} in {} ({})", place(v), s(v, "function"), s(v, "reason"));
+            if !s(v, "text").is_empty() {
+                let _ = writeln!(o, "{}", s(v, "text"));
+            }
+            let here = v["line"].to_string();
+            for (n, l) in v["code"].as_object().into_iter().flatten() {
+                let _ = writeln!(o, "{} {n:>4}  {}", if *n == here { '>' } else { ' ' }, l.as_str().unwrap_or(""));
+            }
+            for (scope, list) in v["variables"].as_object().into_iter().flatten() {
+                let _ = writeln!(o, "{scope}:{}", if list.as_object().is_some_and(|l| l.is_empty()) { " none" } else { "" });
+                for (n, value) in list.as_object().into_iter().flatten() {
+                    let _ = writeln!(o, "  {n} = {}", value.as_str().unwrap_or("").replace('\n', "\n  "));
+                }
+            }
+            let more: Vec<&str> = list("more").filter_map(Value::as_str).collect();
+            if !more.is_empty() {
+                let _ = writeln!(o, "({} variables: show --all)", more.join(", "));
+            }
+            o.push_str("Calls:\n");
+            for f in list("stack") {
+                let _ = writeln!(o, "  {}. {}  {}", f["n"], s(f, "function"), place(f));
+            }
+            if left("hidden") > 0 {
+                let _ = writeln!(o, "  ({} more of libraries or further out)", left("hidden"));
+            }
+        }
+        "running" => o.push_str("still running; `debug wait` waits on, `debug pause` stops it\n"),
+        "ended" => {
+            let _ = writeln!(o, "ended{}", v["exit"].as_i64().map_or(String::new(), |c| format!(" with exit code {c}")));
+        }
+        "" => {
+            if v.get("value").is_some() {
+                let _ = writeln!(o, "{}", s(v, "value"));
+            }
+        }
+        other => {
+            let _ = writeln!(o, "{other}");
+        }
+    }
+    for b in list("breakpoints").chain(list("missed")) {
+        let _ = write!(o, "breakpoint {}: {}", place(b), s(b, "state"));
+        for k in ["if", "log", "problem"] {
+            if !s(b, k).is_empty() {
+                let _ = write!(o, ", {k} {}", s(b, k));
+            }
+        }
+        if let Some(n) = b["asked"].as_u64() {
+            let _ = write!(o, ", moved from line {n}, which has no code");
+        }
+        o.push('\n');
     }
 }
 

@@ -54,7 +54,7 @@ fn send(stdin: &Mutex<ChildStdin>, mut m: Value) -> std::io::Result<()> {
     w.flush()
 }
 
-fn read(r: &mut impl BufRead) -> Option<Value> {
+pub(crate) fn read(r: &mut impl BufRead) -> Option<Value> {
     let mut len = None;
     loop {
         let mut l = String::new();

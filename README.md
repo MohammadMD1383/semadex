@@ -13,6 +13,7 @@ $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ semadex rename 'User#key' keyName --apply
 $ semadex verify
+$ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test.ts
 ```
 
 - **No guessing.** An ambiguous name exits with 2 and lists the candidates, ready to paste.
@@ -36,12 +37,24 @@ scripts/build-engines.sh     # all engines, several minutes each; or one: build-
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```
 
+## Debugging
+
+`debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows
+the place, the code, the variables and the calls. The program then waits for the next command:
+`next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
+`file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
+on. At the end it says which breakpoints were never reached.
+
+Works for Node.js so far: plain JavaScript, TypeScript run directly, and compiled or bundled code
+with source maps, also in processes that the command starts, such as those of test runners. Not in
+worker threads, Deno, Bun or browsers.
+
 ## Exit codes
 
 | | |
 |---|---|
 | 0 | ok |
-| 1 | nothing found, `check` found errors, or a task failed |
+| 1 | nothing found, `check` found errors, or a task or debugged program failed |
 | 2 | ambiguous, candidates on stderr |
 | 3 | wrong usage |
 | 4 | no plugin for this file, or the engine can't do this |

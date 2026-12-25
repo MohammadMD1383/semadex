@@ -5,6 +5,7 @@
 //! are answered here, or held back until the projects they concern are loaded.
 
 mod commonjs;
+mod debug;
 mod docs;
 mod format;
 mod heritage;
@@ -305,6 +306,9 @@ fn main() {
     if std::env::args().any(|a| a == "--version") {
         println!("js-engine {} (tsrs 7.1.0, TypeScript 7.1.2)", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("debug") {
+        return debug::serve();
     }
     let (server_in, to_server) = std::io::pipe().expect("a pipe can be made");
     let (from_server, server_out) = std::io::pipe().expect("a pipe can be made");

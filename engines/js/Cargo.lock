@@ -384,6 +384,7 @@ name = "js-engine"
 version = "0.1.0"
 dependencies = [
  "ignore",
+ "libc",
  "mimalloc-safe 0.1.49",
  "oxc_allocator",
  "oxc_ast",

@@ -1,0 +1,562 @@
+//! Debugging: runs a command under the debug adapter of its language, and says at every stop what
+//! an agent would look at next: where, why, the code, the variables and the calls.
+//!
+//! One program at a time in a project. It lives in the background process, so it stays stopped
+//! between two commands.
+
+use crate::dap::Client;
+use crate::error::{Error, Result};
+use crate::plugin::DebuggerSpec;
+use crate::text;
+use crate::workspace::Workspace;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How long a command waits for the next stop, in seconds.
+const WAIT: u64 = 30;
+/// Lines of code shown before and after the one it stopped at.
+const AROUND: usize = 3;
+const MAX_FRAMES: usize = 12;
+const MAX_VALUE: usize = 1000;
+/// Lines of output kept between two reports, and values logged.
+const MAX_LINES: usize = 200;
+
+static CURRENT: Mutex<Option<Arc<Program>>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct Breakpoint {
+    file: PathBuf,
+    /// From 1.
+    line: u64,
+    condition: Option<String>,
+    log: Option<String>,
+    /// The adapter's number for it, and where it really is.
+    id: Option<u64>,
+    bound: Option<u64>,
+    why: Option<String>,
+    reached: bool,
+}
+
+struct Stop {
+    thread: u64,
+    reason: String,
+    text: String,
+}
+
+/// The newest lines, and how many older ones were let go.
+#[derive(Default)]
+struct Tail(VecDeque<Value>, usize);
+
+impl Tail {
+    fn push(&mut self, v: Value) {
+        self.0.push_back(v);
+        if self.0.len() > MAX_LINES {
+            self.0.pop_front();
+            self.1 += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    initialized: bool,
+    stops: VecDeque<Stop>,
+    code: Option<i64>,
+    ended: bool,
+    output: Tail,
+    /// Text without a line end yet.
+    partial: String,
+    logs: Tail,
+    breakpoints: Vec<Breakpoint>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+struct Program {
+    client: Client,
+    shared: Arc<Shared>,
+    command: String,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn event(&self, name: &str, p: &Value) {
+        let mut s = self.state();
+        match name {
+            "initialized" => s.initialized = true,
+            "stopped" => {
+                let reason = p["reason"].as_str().unwrap_or("stop").to_owned();
+                let text = p["text"].as_str().or(p["description"].as_str()).unwrap_or("").to_owned();
+                for id in p["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                    s.breakpoints.iter_mut().filter(|b| b.id == Some(id)).for_each(|b| b.reached = true);
+                }
+                s.stops.push_back(Stop { thread: p["threadId"].as_u64().unwrap_or(1), reason, text });
+            }
+            "continued" => {
+                let all = p["allThreadsContinued"] == json!(true);
+                s.stops.retain(|x| !all && Some(x.thread) != p["threadId"].as_u64());
+            }
+            "thread" if p["reason"] == "exited" => s.stops.retain(|x| Some(x.thread) != p["threadId"].as_u64()),
+            "breakpoint" => {
+                let id = p["breakpoint"]["id"].as_u64();
+                if let Some(b) = s.breakpoints.iter_mut().find(|b| b.id.is_some() && b.id == id) {
+                    b.bound = p["breakpoint"]["verified"].as_bool().unwrap_or(false).then(|| p["breakpoint"]["line"].as_u64().unwrap_or(b.line));
+                }
+            }
+            "output" if p["category"] != "telemetry" => {
+                let said = p["output"].as_str().unwrap_or("");
+                // What a breakpoint logs comes with its place.
+                if let (Some(path), Some(line)) = (p["source"]["path"].as_str(), p["line"].as_u64())
+                    && matches!(p["category"].as_str(), None | Some("console"))
+                {
+                    let hit = |b: &Breakpoint| b.log.is_some() && b.file == Path::new(path) && b.bound.unwrap_or(b.line) == line;
+                    s.breakpoints.iter_mut().filter(|b| hit(b)).for_each(|b| b.reached = true);
+                    s.logs.push(json!({"path": path, "line": line, "text": said.trim_end()}));
+                } else {
+                    s.partial.push_str(said);
+                    while let Some(i) = s.partial.find('\n') {
+                        let line: String = s.partial.drain(..=i).collect();
+                        s.output.push(json!(line.trim_end()));
+                    }
+                }
+            }
+            "exited" => s.code = p["exitCode"].as_i64(),
+            "terminated" => s.ended = true,
+            _ => return,
+        }
+        drop(s);
+        self.changed.notify_all();
+    }
+
+    /// Waits until something is so. False when it takes too long.
+    fn wait(&self, limit: Duration, ready: impl Fn(&State) -> bool) -> bool {
+        let begin = Instant::now();
+        let mut s = self.state();
+        while !ready(&s) {
+            let left = limit.saturating_sub(begin.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            s = self.changed.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// One debugging command.
+pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
+    let action = p["action"].as_str().unwrap_or("");
+    let current = || CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    if action == "start" {
+        // The one before ends first, so that it frees its ports.
+        close(current().take());
+        let program = Arc::new(start(ws, p)?);
+        *current() = Some(program.clone());
+        return finish(ws, p, &program);
+    }
+    let Some(program) = current().clone() else {
+        return Err(Error::not_found("nothing is being debugged; begin with `debug start`"));
+    };
+    match action {
+        "continue" | "next" | "into" | "out" => {
+            let thread = {
+                let mut s = program.shared.state();
+                s.stops.pop_front().ok_or_else(|| Error::usage("the program is running; `debug wait` or `debug pause` first"))?.thread
+            };
+            let command = match action {
+                "continue" => "continue",
+                "next" => "next",
+                "into" => "stepIn",
+                _ => "stepOut",
+            };
+            program.client.request(command, json!({"threadId": thread}))?;
+            finish(ws, p, &program)
+        }
+        "wait" => finish(ws, p, &program),
+        "pause" => {
+            if program.shared.state().stops.is_empty() {
+                let threads = program.client.request("threads", json!({}))?;
+                let id = threads["threads"].as_array().and_then(|t| t.last()).and_then(|t| t["id"].as_u64()).ok_or_else(|| Error::not_found("no thread is running"))?;
+                program.client.request("pause", json!({"threadId": id}))?;
+            }
+            finish(ws, p, &program)
+        }
+        "show" => {
+            let mut v = program.report(ws, p)?;
+            v["breakpoints"] = program.shared.state().breakpoints.iter().map(|b| b.shown(ws)).collect();
+            Ok(v)
+        }
+        "eval" => {
+            let code = p["expr"].as_str().filter(|e| !e.is_empty()).ok_or_else(|| Error::usage("`expr` is missing"))?;
+            let frame = program.frame(p)?;
+            let r = program.client.request("evaluate", json!({"expression": code, "frameId": frame["id"], "context": "repl"}))?;
+            let mut value = short(r["result"].as_str().unwrap_or(""));
+            // Adapters that show only the outside of a value.
+            if let Some(more) = r["variablesReference"].as_u64().filter(|n| *n > 0) {
+                let parts = program.variables(more)?;
+                if !parts.is_empty() {
+                    value = format!("{value} {}", Value::Object(parts));
+                }
+            }
+            Ok(json!({"value": value, "type": r["type"]}))
+        }
+        "break" | "clear" => {
+            let given = breakpoints(ws, p)?;
+            if given.is_empty() {
+                return Err(Error::usage("`at` is missing"));
+            }
+            let mut files: Vec<PathBuf> = Vec::new();
+            {
+                let mut s = program.shared.state();
+                for b in given {
+                    s.breakpoints.retain(|o| o.file != b.file || o.line != b.line);
+                    if !files.contains(&b.file) {
+                        files.push(b.file.clone());
+                    }
+                    if action == "break" {
+                        s.breakpoints.push(b);
+                    }
+                }
+            }
+            for f in files {
+                program.set(&f)?;
+            }
+            let s = program.shared.state();
+            Ok(json!({"breakpoints": s.breakpoints.iter().map(|b| b.shown(ws)).collect::<Vec<_>>()}))
+        }
+        "stop" => {
+            close(current().take());
+            Ok(json!({"state": "stopped by you", "command": program.command}))
+        }
+        _ => Err(Error::usage(format!("unknown action `{action}`"))),
+    }
+}
+
+/// Ends the program at once, also while another client waits for it.
+fn close(program: Option<Arc<Program>>) {
+    if let Some(p) = program {
+        p.client.close();
+    }
+}
+
+/// Waits for the next stop and reports it. A program that ended is forgotten.
+fn finish(ws: &Workspace, p: &Value, program: &Arc<Program>) -> Result<Value> {
+    let limit = Duration::from_secs(p["timeout"].as_u64().unwrap_or(WAIT));
+    program.shared.wait(limit, |s| !s.stops.is_empty() || s.ended);
+    let v = program.report(ws, p);
+    if program.shared.state().ended {
+        let mut c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        if c.as_ref().is_some_and(|c| Arc::ptr_eq(c, program)) {
+            c.take();
+        }
+    }
+    v
+}
+
+/// `file:12`, `file:12 if n > 3`, `file:12 log n, total`, or both.
+fn breakpoints(ws: &Workspace, p: &Value) -> Result<Vec<Breakpoint>> {
+    let cwd = Path::new(p["cwd"].as_str().unwrap_or("/"));
+    let mut out = Vec::new();
+    for given in p["at"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let (place, condition, log) = parts(given);
+        let bad = || Error::usage(format!("`{given}` is no breakpoint; write file:12, file:12 if n > 3, or file:12 log n, total"));
+        let (file, line) = place.rsplit_once(':').ok_or_else(bad)?;
+        let line: u64 = line.parse().map_err(|_| bad())?;
+        let file = ws.resolve_path(file, cwd)?;
+        let content = crate::session::read(&file)?;
+        if text::line(&content, (line as usize).wrapping_sub(1)).is_none() {
+            return Err(Error::usage(format!("{} has no line {line}", ws.shown(&file))));
+        }
+        let owned = |s: Option<&str>| s.map(str::to_owned);
+        out.push(Breakpoint { file, line, condition: owned(condition), log: owned(log), id: None, bound: None, why: None, reached: false });
+    }
+    Ok(out)
+}
+
+fn parts(given: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (rest, log) = match given.split_once(" log ") {
+        Some((r, l)) => (r, Some(l.trim())),
+        None => (given, None),
+    };
+    match rest.split_once(" if ") {
+        Some((place, c)) => (place.trim(), Some(c.trim()), log),
+        None => (rest.trim(), None, log),
+    }
+}
+
+/// `n, f(a, b)` as the message `n = {n}, f(a, b) = {f(a, b)}`. Text in quotes stays text.
+fn message(log: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let (mut depth, mut from, mut quote) = (0i32, 0, None);
+    let mut end = |part: &str| {
+        let part = part.trim();
+        let text = part.len() > 1 && part.starts_with('"') && part[1..].find('"') == Some(part.len() - 2);
+        if !part.is_empty() {
+            out.push(if text { part[1..part.len() - 1].to_owned() } else { format!("{part} = {{{part}}}") });
+        }
+    };
+    for (i, c) in log.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                end(&log[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    end(&log[from..]);
+    out.join(", ")
+}
+
+impl Breakpoint {
+    fn shown(&self, ws: &Workspace) -> Value {
+        let mut v = json!({"path": ws.shown(&self.file), "line": self.bound.unwrap_or(self.line)});
+        if self.bound.is_some_and(|b| b != self.line) {
+            v["asked"] = json!(self.line);
+        }
+        for (k, x) in [("if", &self.condition), ("log", &self.log), ("problem", &self.why)] {
+            if let Some(x) = x {
+                v[k] = json!(x);
+            }
+        }
+        v["state"] = json!(if self.reached { "reached" } else if self.bound.is_some() { "not reached" } else { "not loaded" });
+        v
+    }
+}
+
+fn short(value: &str) -> String {
+    match value.char_indices().nth(MAX_VALUE) {
+        Some((i, _)) => format!("{}…", &value[..i]),
+        None => value.to_owned(),
+    }
+}
+
+/// The adapter for a command: by the files of its breakpoints, or by its first word.
+fn debugger<'a>(ws: &'a Workspace, command: &[String], breakpoints: &[Breakpoint]) -> Result<&'a DebuggerSpec> {
+    let all = || ws.plugins.iter().flat_map(|p| &p.debuggers);
+    let extension = |b: &Breakpoint| b.file.extension().and_then(|e| e.to_str()).map(str::to_owned);
+    let program = Path::new(&command[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let by_file = breakpoints.iter().filter_map(extension).find_map(|e| all().find(|d| d.files.contains(&e)));
+    by_file.or_else(|| all().find(|d| d.programs.iter().any(|p| p == program))).ok_or_else(|| {
+        let known: Vec<&str> = all().flat_map(|d| d.programs.iter().map(String::as_str)).collect();
+        let known = if known.is_empty() { "no installed plugin has a debugger".into() } else { format!("programs known: {}", known.join(", ")) };
+        Error::new(crate::error::Kind::NoEngine, format!("no debugger for `{program}`; {known}"))
+    })
+}
+
+fn start(ws: &Workspace, p: &Value) -> Result<Program> {
+    let command: Vec<String> = p["command"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    if command.is_empty() {
+        return Err(Error::usage("give the command to debug, for example: debug start --at src/a.ts:12 -- node src/a.ts"));
+    }
+    let breakpoints = breakpoints(ws, p)?;
+    let spec = debugger(ws, &command, &breakpoints)?;
+    let cwd = p["cwd"].as_str().unwrap_or("/");
+    let shared = Arc::new(Shared::default());
+    let to = shared.clone();
+    // Inherits the daemon's log.
+    let client = Client::start(&spec.command, Path::new(cwd), Stdio::inherit(), move |name, body| to.event(name, body))?;
+    let about = client.request("initialize", json!({"clientID": "semadex", "clientName": "semadex", "adapterID": spec.id, "locale": "en", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path", "supportsVariableType": true}))?;
+    // Many adapters answer this only after `configurationDone`.
+    let launched = client.begin("launch", spec.launch(&command, cwd, &p["env"]));
+    let program = Program { client, shared, command: command.join(" ") };
+    if !program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended) || program.shared.state().ended {
+        program.client.finish(launched)?;
+        return Err(Error::internal("the debugger did not get ready"));
+    }
+    program.shared.state().breakpoints = breakpoints.clone();
+    let mut files: Vec<PathBuf> = breakpoints.into_iter().map(|b| b.file).collect();
+    files.dedup();
+    for (i, f) in files.iter().enumerate() {
+        if !files[..i].contains(f) {
+            program.set(f)?;
+        }
+    }
+    let filters = about["exceptionBreakpointFilters"].as_array().into_iter().flatten();
+    let every = p["throws"] == json!(true);
+    let wanted: Vec<&Value> = filters.filter(|f| every || f["default"] == json!(true) || f["filter"].as_str().is_some_and(|f| f.contains("uncaught"))).map(|f| &f["filter"]).collect();
+    program.client.request("setExceptionBreakpoints", json!({"filters": wanted}))?;
+    if about["supportsConfigurationDoneRequest"] == json!(true) {
+        program.client.request("configurationDone", json!({}))?;
+    }
+    program.client.finish(launched)?;
+    Ok(program)
+}
+
+impl Program {
+    /// Tells the adapter the breakpoints of a file, always all of them.
+    fn set(&self, file: &Path) -> Result<()> {
+        let mine = |b: &&mut Breakpoint| b.file == file;
+        let list: Vec<Value> = self.shared.state().breakpoints.iter_mut().filter(mine).map(|b| {
+            let mut v = json!({"line": b.line});
+            if let Some(c) = &b.condition {
+                v["condition"] = json!(c);
+            }
+            if let Some(l) = &b.log {
+                v["logMessage"] = json!(message(l));
+            }
+            v
+        }).collect();
+        let r = self.client.request("setBreakpoints", json!({"source": {"path": file}, "breakpoints": list}))?;
+        let mut s = self.shared.state();
+        for (b, r) in s.breakpoints.iter_mut().filter(mine).zip(r["breakpoints"].as_array().into_iter().flatten()) {
+            b.id = r["id"].as_u64();
+            b.bound = b.bound.or_else(|| (r["verified"] == json!(true)).then(|| r["line"].as_u64().unwrap_or(b.line)));
+            b.why = r["message"].as_str().map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    fn frames(&self) -> Result<Vec<Value>> {
+        let thread = self.shared.state().stops.front().map(|s| s.thread).ok_or_else(|| Error::usage("the program is running; `debug wait` or `debug pause` first"))?;
+        let r = self.client.request("stackTrace", json!({"threadId": thread, "startFrame": 0, "levels": 200}))?;
+        Ok(r["stackFrames"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// The call asked for: a number from the list, or the one it stopped in.
+    fn frame(&self, p: &Value) -> Result<Value> {
+        let n = p["frame"].as_u64().unwrap_or(1) as usize;
+        let mut all = self.frames()?;
+        if n == 0 || n > all.len() {
+            return Err(Error::usage(format!("there is no call {n}; the stack has {}", all.len())));
+        }
+        Ok(all.swap_remove(n - 1))
+    }
+
+    fn variables(&self, reference: u64) -> Result<Map<String, Value>> {
+        let r = self.client.request("variables", json!({"variablesReference": reference}))?;
+        let all = r["variables"].as_array().into_iter().flatten();
+        Ok(all.map(|v| (v["name"].as_str().unwrap_or("").to_owned(), json!(short(v["value"].as_str().unwrap_or(""))))).collect())
+    }
+
+    /// Where the program is and what it said since the last report.
+    fn report(&self, ws: &Workspace, p: &Value) -> Result<Value> {
+        let mut v = json!({"command": self.command});
+        let stop = {
+            let mut s = self.shared.state();
+            if s.ended && !s.partial.is_empty() {
+                let rest = std::mem::take(&mut s.partial);
+                s.output.push(json!(rest));
+            }
+            let (output, logs) = (std::mem::take(&mut s.output), std::mem::take(&mut s.logs));
+            for (name, Tail(lines, gone)) in [("output", output), ("logs", logs)] {
+                if !lines.is_empty() {
+                    v[name] = Vec::from(lines).into();
+                }
+                if gone > 0 {
+                    v[format!("{name}Left")] = json!(gone);
+                }
+            }
+            for l in v["logs"].as_array_mut().into_iter().flatten() {
+                l["path"] = json!(ws.shown(Path::new(l["path"].as_str().unwrap_or(""))));
+            }
+            if s.ended {
+                v["state"] = json!("ended");
+                v["exit"] = json!(s.code);
+                let missed: Vec<Value> = s.breakpoints.iter().filter(|b| !b.reached).map(|b| b.shown(ws)).collect();
+                if !missed.is_empty() {
+                    v["missed"] = missed.into();
+                }
+                return Ok(v);
+            }
+            let Some(stop) = s.stops.front() else {
+                v["state"] = json!("running");
+                return Ok(v);
+            };
+            (stop.reason.clone(), stop.text.clone())
+        };
+        v["state"] = json!("stopped");
+        v["reason"] = json!(stop.0);
+        if !stop.1.is_empty() {
+            v["text"] = json!(short(&stop.1));
+        }
+        let frames = self.frames()?;
+        let n = p["frame"].as_u64().unwrap_or(1).max(1) as usize;
+        let frame = frames.get(n - 1).ok_or_else(|| Error::usage(format!("there is no call {n}; the stack has {}", frames.len())))?;
+        let path = |f: &Value| f["source"]["path"].as_str().map(PathBuf::from);
+        if let Some(file) = path(frame) {
+            let line = frame["line"].as_u64().unwrap_or(1);
+            v["path"] = json!(ws.shown(&file));
+            v["line"] = json!(line);
+            v["code"] = code(&file, line as usize).into();
+        } else {
+            v["path"] = frame["source"]["name"].clone();
+            v["line"] = frame["line"].clone();
+        }
+        v["function"] = frame["name"].clone();
+        let scopes = self.client.request("scopes", json!({"frameId": frame["id"]}))?;
+        let mut others = Vec::new();
+        for (i, s) in scopes["scopes"].as_array().into_iter().flatten().enumerate() {
+            let name = s["name"].as_str().unwrap_or("");
+            if i > 0 && s["expensive"] == json!(true) && p["all"] != json!(true) {
+                others.push(json!(name));
+                continue;
+            }
+            let list = self.variables(s["variablesReference"].as_u64().unwrap_or(0))?;
+            if !list.is_empty() || i == 0 {
+                v["variables"][name] = Value::Object(list);
+            }
+        }
+        if !others.is_empty() {
+            v["more"] = others.into();
+        }
+        // The project's own calls; those of libraries are only counted.
+        let own = |f: &Value| path(f).is_some_and(|p| p.starts_with(&ws.root) && !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "vendor" | "site-packages"))));
+        let mut stack: Vec<Value> = Vec::new();
+        let mut hidden = 0;
+        for (i, f) in frames.iter().enumerate() {
+            if stack.len() >= MAX_FRAMES || (!own(f) && i > 0 && p["all"] != json!(true)) {
+                hidden += 1;
+                continue;
+            }
+            stack.push(json!({"n": i + 1, "function": f["name"], "path": path(f).map_or(f["source"]["name"].clone(), |p| json!(ws.shown(&p))), "line": f["line"]}));
+        }
+        v["stack"] = stack.into();
+        if hidden > 0 {
+            v["hidden"] = json!(hidden);
+        }
+        Ok(v)
+    }
+}
+
+/// The lines around one, by number.
+fn code(file: &Path, line: usize) -> Map<String, Value> {
+    let Ok(content) = crate::session::read(file) else { return Map::new() };
+    let from = line.saturating_sub(AROUND + 1);
+    let lines: BTreeMap<usize, &str> = content.lines().enumerate().skip(from).take(line + AROUND - from).map(|(i, l)| (i + 1, l)).collect();
+    lines.into_iter().map(|(n, l)| (n.to_string(), json!(l.trim_end()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_breakpoint_is_read() {
+        assert_eq!(parts("a.ts:12"), ("a.ts:12", None, None));
+        assert_eq!(parts("a.ts:12 if n > 3 log n"), ("a.ts:12", Some("n > 3"), Some("n")));
+        assert_eq!(parts("a b.ts:12 log f(a, b), c"), ("a b.ts:12", None, Some("f(a, b), c")));
+    }
+
+    #[test]
+    fn what_to_log_becomes_a_message() {
+        assert_eq!(message("n, f(a, b)"), "n = {n}, f(a, b) = {f(a, b)}");
+        assert_eq!(message("\"here, now\", {a: 1}.a"), "here, now, {a: 1}.a = {{a: 1}.a}");
+    }
+}
