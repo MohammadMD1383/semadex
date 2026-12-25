@@ -4,7 +4,7 @@
 mod parse;
 mod roots;
 
-pub use parse::{Export, TESTS, Wanted, When};
+pub use parse::{Export, TESTS, Wanted, When, is_mixed, script_ranges};
 use parse::{Import, Parsed, Passed};
 use crate::projects::{file_system, options_of};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -394,6 +394,51 @@ impl Graph {
             self.follow(target, wanted, through, seen, out);
         }
         through.pop();
+    }
+
+    /// The file whose exports together are the export `name`: `export * as name from "./file"`.
+    pub fn namespace(&self, file: usize, name: &str) -> Option<usize> {
+        self.namespace_of(file, name, &mut HashSet::new())
+    }
+
+    fn namespace_of(&self, file: usize, name: &str, seen: &mut HashSet<(usize, String)>) -> Option<usize> {
+        if !seen.insert((file, name.to_owned())) {
+            return None;
+        }
+        let f = &self.files[file];
+        match f.passes.iter().find(|p| p.name.as_deref() == Some(name)) {
+            Some(Pass { wanted: Wanted::All, target, .. }) => Some(*target),
+            Some(Pass { wanted: Wanted::Name(n), target, .. }) => self.namespace_of(*target, n, seen),
+            Some(_) => None,
+            None => f.passes.iter().filter(|p| p.name.is_none()).find_map(|p| self.namespace_of(p.target, name, seen)),
+        }
+    }
+
+    /// The names by which a file exports something of another file, or its own.
+    pub fn names_for(&self, file: usize, what: &(usize, Wanted)) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_names(file, what, &mut HashSet::new(), &mut out);
+        out
+    }
+
+    fn collect_names(&self, file: usize, what: &(usize, Wanted), seen: &mut HashSet<usize>, out: &mut BTreeSet<String>) {
+        if !seen.insert(file) {
+            return;
+        }
+        if let (true, Wanted::Name(n)) = (file == what.0, &what.1) {
+            out.insert(n.clone());
+        }
+        for p in &self.files[file].passes {
+            match &p.name {
+                Some(n) if p.wanted != Wanted::All => {
+                    if self.find(p.target, &p.wanted).iter().any(|f| f.file == what.0 && f.wanted == what.1) {
+                        out.insert(n.clone());
+                    }
+                }
+                Some(_) => {}
+                None => self.collect_names(p.target, what, seen, out),
+            }
+        }
     }
 
     /// The files that must be there when a file is loaded, with the line that names each.

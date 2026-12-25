@@ -181,6 +181,28 @@ fn usages_under_another_name_are_found_in_every_project() {
 }
 
 #[test]
+fn components_of_frameworks_use_exports_too() {
+    let vue = "<script setup lang=\"ts\">\nimport { fmt } from './fmt'\nimport Total from './total'\n</script>\n<template>\n  <p :title=\"fmt(1)\">{{ fmt(2) }} fmt</p>\n  <Total />\n</template>\n";
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("fmt.ts", "export function fmt(n: number) { return `${n}` }\n"),
+        ("total.ts", "export default function total() {}\n"),
+        ("a.ts", "import { fmt } from './fmt'\nfmt(1)\n"),
+        ("a.vue", vue),
+        ("all.ts", "export * as Ui from './ui'\n"),
+        ("ui.ts", "export { fmt as Fmt } from './fmt'\nexport const Other = 1\n"),
+        ("b.svelte", "<script>\nimport { Ui } from './all'\n</script>\n{Ui.Other}\n{Ui.Fmt(1)}\n"),
+    ]);
+    let found = references(&mut e, "fmt.ts", "fmt");
+    assert!(["a.ts:2", "a.vue:2", "a.vue:6", "b.svelte:5"].iter().all(|p| found.iter().any(|f| f == p)), "{found:?}");
+    assert!(!found.contains(&"b.svelte:4".to_owned()), "{found:?}");
+    let found = references(&mut e, "total.ts", "total");
+    assert!(["a.vue:3", "a.vue:7"].iter().all(|p| found.iter().any(|f| f == p)), "{found:?}");
+    let edit = e.at("textDocument/rename", "fmt.ts", "fmt", json!({"newName": "show"}));
+    assert_eq!(edit.to_string().matches("\"show\"").count(), 7, "{edit}");
+}
+
+#[test]
 fn a_changed_file_is_seen_even_if_only_the_engine_has_it_open() {
     let mut e = monorepo();
     references(&mut e, "core/src/index.ts", "label");

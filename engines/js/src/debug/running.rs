@@ -17,9 +17,9 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
         return Err(if e.raw_os_error() == Some(libc::ESRCH) { format!("no process {pid}") } else { format!("process {pid}: {e}") });
     }
     // The program's own servers are not to get a request from us.
-    let before = ports(pid);
     let asked = started_with_inspector(pid);
-    if let Some(url) = before.iter().filter(|p| asked || **p == PORT).find_map(|p| address(*p)) {
+    let listening = || ports(pid).into_iter().filter(|p| asked || *p == PORT).find_map(address);
+    if let Some(url) = listening() {
         return Ok((url, false));
     }
     // The signal ends a program that does not expect it.
@@ -33,7 +33,7 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
     unsafe { libc::kill(pid, libc::SIGUSR1) };
     let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end {
-        if let Some(url) = ports(pid).into_iter().filter(|p| !before.contains(p)).find_map(address) {
+        if let Some(url) = listening() {
             return Ok((url, true));
         }
         std::thread::sleep(Duration::from_millis(20));

@@ -7,6 +7,7 @@
 mod api;
 mod calls;
 mod commonjs;
+mod components;
 mod compat;
 mod debug;
 mod docs;
@@ -298,6 +299,11 @@ impl Engine {
         }
     }
 
+    /// Whether there are files of frameworks that hold scripts.
+    pub fn has_components(&self) -> bool {
+        self.projects.lock().unwrap().has_components(self.root())
+    }
+
     /// Who uses what, over all projects, as the disk has them.
     pub fn graph(&self) -> graph::Graph {
         let files = self.projects.lock().unwrap().everything(self.root());
@@ -312,6 +318,7 @@ impl Engine {
             siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
             outline::without_closing_tags(self, all);
             untyped::usages(self, p, all)?;
+            components::usages(self, p, all)?;
         }
         Ok(found)
     }

@@ -169,7 +169,9 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   `rename` changes all that override the same method, as TypeScript requires.
 - `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,
   `semadex run packages/a:verify` checks one package.
-- Yarn Plug'n'Play, Vue, Svelte and Astro files are not read.
+- In Vue, Svelte, Astro and MDX files `refs` and `rename` find what is imported there, in scripts and
+  in markup. Everything that needs types is missing in them: checks, members, their own functions.
+- Yarn Plug'n'Play is not supported.
 
 ## PHP
 

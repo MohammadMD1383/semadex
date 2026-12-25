@@ -47,6 +47,8 @@ pub struct Projects {
     /// Every source file, and the configs that include it.
     files: Option<HashMap<PathBuf, Vec<PathBuf>>>,
     loaded: HashSet<PathBuf>,
+    /// There are Vue files or the like.
+    components: bool,
     /// The configs that the last look at the disk gave another content.
     changed: Vec<PathBuf>,
     /// Names whose projects are all loaded.
@@ -82,8 +84,8 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
     parsed?.parsed_config.compiler_options
 }
 
-fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
-    let (mut files, mut configs) = (HashMap::new(), Vec::new());
+fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, bool) {
+    let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), false);
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
@@ -91,6 +93,8 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
             configs.push(p);
         } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.contains(&x)) {
             files.insert(p, Vec::new());
+        } else {
+            components |= crate::graph::is_mixed(&p);
         }
     }
     let mut read: HashMap<PathBuf, Config> = HashMap::new();
@@ -108,7 +112,7 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
         read.insert(c, config);
     }
     let added = uncovered::add(&mut files, &read, read_config);
-    (files, added)
+    (files, added, components)
 }
 
 fn mentions(text: &str, word: &str, whole: bool) -> bool {
@@ -122,11 +126,17 @@ fn mentions(text: &str, word: &str, whole: bool) -> bool {
 impl Projects {
     fn known(&mut self, root: &Path) -> &HashMap<PathBuf, Vec<PathBuf>> {
         self.files.get_or_insert_with(|| {
-            let (files, added) = scan(root);
+            let (files, added, components) = scan(root);
+            self.components = components;
             let before = crate::compat::replace(added.clone());
             self.changed.extend(before.changes(&added).into_iter().map(PathBuf::from));
             files
         })
+    }
+
+    pub fn has_components(&mut self, root: &Path) -> bool {
+        self.known(root);
+        self.components
     }
 
     /// Finds out about all projects, unless that is known. Gives the configs that tsrs has to read

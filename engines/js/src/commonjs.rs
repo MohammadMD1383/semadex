@@ -122,7 +122,7 @@ fn shorthand_bindings(uri: &str, source: &str) -> Vec<usize> {
     found.0
 }
 
-fn add_edit(edit: &mut Value, uri: &str, change: Value) {
+pub fn add_edit(edit: &mut Value, uri: &str, change: Value) {
     if let Some(docs) = edit["documentChanges"].as_array_mut() {
         match docs.iter_mut().find(|d| d["textDocument"]["uri"] == uri) {
             Some(d) => d["edits"].as_array_mut().expect("an edit list").push(change),
@@ -137,7 +137,8 @@ fn add_edit(edit: &mut Value, uri: &str, change: Value) {
 }
 
 pub fn rename(e: &Engine, p: &Value) -> Answer {
-    let edit = renamed(e, p).map_err(|why| crate::untyped::no_rename(e, p).unwrap_or(why))?;
+    let mut edit = renamed(e, p).map_err(|why| crate::untyped::no_rename(e, p).unwrap_or(why))?;
+    crate::components::rename(e, p, &mut edit)?;
     crate::untyped::left_alone(e, p, &edited(&edit))?;
     Ok(edit)
 }
