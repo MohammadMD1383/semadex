@@ -30,7 +30,7 @@ pub fn offered(f: &mut File, problems: &Value) -> Vec<Fix> {
 }
 
 /// The smallest node around a range.
-fn at(f: &File, range: &Range<usize>) -> Option<P<Node>> {
+pub fn at(f: &File, range: &Range<usize>) -> Option<P<Node>> {
     let mut n = f.file.as_node();
     if range.end > f.text.len() {
         return None;

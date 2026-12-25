@@ -140,7 +140,7 @@ fn same_value(f: &mut File, d: P<Node>, value: P<Node>, uses: &[P<Node>]) -> Res
 }
 
 /// `a.b.c`: looks something up and makes nothing.
-fn reads(n: P<Node>) -> bool {
+pub fn reads(n: P<Node>) -> bool {
     match n.kind() {
         Kind::PropertyAccessExpression | Kind::NonNullExpression | Kind::ParenthesizedExpression => n.expression().is_some_and(reads),
         Kind::ThisKeyword => true,
@@ -148,7 +148,7 @@ fn reads(n: P<Node>) -> bool {
     }
 }
 
-fn parentheses(f: &File, u: P<Node>, p: P<Node>, value: P<Node>) -> bool {
+pub fn parentheses(f: &File, u: P<Node>, p: P<Node>, value: P<Node>) -> bool {
     if p.kind() == Kind::ShorthandPropertyAssignment {
         return ast::get_expression_precedence(value) <= ast::OperatorPrecedence::Comma;
     }

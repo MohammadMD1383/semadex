@@ -417,9 +417,15 @@ fn quick_fixes_repair_the_error_they_belong_to() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
-/// Moves the declaration of `name` out of `file` and gives the files as they are then, after
-/// checking them all.
-fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+type Files = std::collections::BTreeMap<String, String>;
+
+fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<Files, String> {
+    across(files, file, name, "Move to another file", to)
+}
+
+/// Runs a refactoring at the first `name` in `file` and gives all files as they are then, after
+/// checking them.
+fn across(files: &[(&str, &str)], file: &str, name: &str, title: &str, new_name: &str) -> Result<Files, String> {
     let mut all = vec![("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true}}"#)];
     all.extend(files);
     let mut e = Engine::on(&all);
@@ -428,17 +434,21 @@ fn move_to(files: &[(&str, &str)], file: &str, name: &str, to: &str) -> Result<s
     let at = source.find(name).unwrap();
     let place = json!({"line": source[..at].matches('\n').count(), "character": at - source[..at].rfind('\n').map_or(0, |i| i + 1)});
     let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri(file)}, "range": {"start": place, "end": place}, "context": {"diagnostics": []}}));
-    let mut action = r.as_array().unwrap().iter().find(|a| a["title"] == "Move to another file").unwrap_or_else(|| panic!("not offered: {r}")).clone();
+    let mut action = r.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title)).unwrap_or_else(|| panic!("not offered: {r}")).clone();
     if let Some(reason) = action["disabled"]["reason"].as_str() {
         return Err(reason.into());
     }
-    action["data"]["newName"] = json!(to);
+    if action["data"].get("newName").is_some() {
+        action["data"]["newName"] = json!(new_name);
+    }
     let answer = e.answer("codeAction/resolve", action);
     if let Some(m) = answer["error"]["message"].as_str() {
         return Err(m.into());
     }
-    let mut now: std::collections::BTreeMap<String, String> = files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
-    for c in answer["result"]["edit"]["documentChanges"].as_array().unwrap() {
+    let mut now: Files = files.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    let edit = &answer["result"]["edit"];
+    let simple = edit["changes"].as_object().into_iter().flatten().map(|(uri, edits)| json!({"uri": uri, "edits": edits}));
+    for c in edit["documentChanges"].as_array().into_iter().flatten().cloned().chain(simple) {
         let uri = c["uri"].as_str().or(c["textDocument"]["uri"].as_str()).unwrap();
         let n = uri.strip_prefix(&e.uri("")).unwrap().to_owned();
         let old = now.entry(n).or_default();
@@ -494,4 +504,52 @@ fn the_old_file_keeps_exporting_what_cannot_follow() {
     assert!(refused("n = 0", "n.ts").contains("assigns `n`"));
     let cycle = [("a.ts", "const a = () => 1;\nexport const b = a();\nexport const c = () => b;\n")];
     assert!(move_to(&cycle, "a.ts", "b =", "b.ts").unwrap_err().contains("while they load"));
+}
+
+#[test]
+fn a_changed_signature_reaches_callers() {
+    let files = [
+        ("a.ts", "export interface Log { write(text: string, level: number): void }\nexport class File implements Log {\n  write(line: string, level: number) { console.log(level, line); }\n}\nexport const pad = (s: string, n: number) => s.padEnd(n);\nexport class P { constructor(public a: number, b?: string) {} }\nexport class Q extends P { constructor() { super(1); } }\nexport const each = [\"a\"].map(s => pad(s, 1));\nexport function on(f: typeof pad) { return f; }\n"),
+        ("b.ts", "import { type Log, P, pad } from \"./a\";\nexport const go = (l: Log) => { l.write(\"x\", 1); l.write(pad(\"y\", 2), 3); };\nexport const p = new P(1, \"b\");\n"),
+        ("c.ts", "import { on, pad } from \"./a\";\non(pad);\n"),
+    ];
+    let change = |name: &str, list: &str| across(&files, "a.ts", name, "Change signature", list);
+    let out = change("write", "level, tag: string = \"t\", text").unwrap();
+    assert!(out["a.ts"].starts_with("export interface Log { write(level: number, tag: string, text: string): void }"), "{out:#?}");
+    assert!(out["a.ts"].contains("  write(level: number, tag: string, line: string) {"), "{out:#?}");
+    assert!(out["b.ts"].contains("l.write(1, \"t\", \"x\"); l.write(3, \"t\", pad(\"y\", 2));"), "{out:#?}");
+    let out = change("constructor", "a, c: boolean = true").unwrap();
+    assert!(out["a.ts"].contains("constructor(public a: number, c: boolean) {}") && out["a.ts"].contains("super(1, true)"), "{out:#?}");
+    assert!(out["b.ts"].contains("new P(1, true)"), "{out:#?}");
+    assert!(change("pad", "s").unwrap_err().contains("line 5 still uses `n`"));
+    assert!(change("pad", "n, s").unwrap_err().contains("c.ts:2"));
+    let apart = [("a.ts", "type F = (a: number) => number;\nexport const twice: F = (a) => a * 2;\n")];
+    assert!(across(&apart, "a.ts", "twice", "Change signature", "a, b: number = 1").unwrap_err().contains("`F`"));
+    assert!(change("write", "text, level, x: string").unwrap_err().contains("what callers pass"));
+}
+
+#[test]
+fn only_what_nothing_uses_is_deleted() {
+    let files = [
+        ("a.ts", "export function used() {}\n\n/** Docs. */\nexport function unused(): void {\n  unused();\n}\n\nexport class A {\n  a = 1;\n\n  b() {}\n}\n"),
+        ("b.ts", "import { A, used } from \"./a\";\nused();\nnew A().b();\n"),
+    ];
+    let delete = |name: &str| across(&files, "a.ts", name, "Safe delete", "");
+    assert_eq!(delete("unused").unwrap()["a.ts"], "export function used() {}\n\nexport class A {\n  a = 1;\n\n  b() {}\n}\n");
+    assert!(delete("a = 1").unwrap()["a.ts"].contains("class A {\n  b() {}\n}"));
+    assert_eq!(delete("used").unwrap_err(), "it is used at b.ts:1, b.ts:2");
+    assert_eq!(delete("b()").unwrap_err(), "it is used at b.ts:3");
+}
+
+#[test]
+fn a_function_is_inlined_where_that_changes_nothing() {
+    let title = "Inline function";
+    let one = |code: &str| across(&[("a.ts", code)], "a.ts", "zed", title, "").map(|mut o| o.remove("a.ts").unwrap());
+    let out = one("const zed = (a: number, b: number) => a * b;\nexport const n = (x: number) => zed(x + 1, 2) ** 2;\n").unwrap();
+    assert_eq!(out, "export const n = (x: number) => ((x + 1) * 2) ** 2;\n");
+    let out = one("function zed(s: string) {\n  return console.log(s);\n}\nzed(String(1));\n").unwrap();
+    assert_eq!(out, "console.log(String(1));\n");
+    assert!(one("const zed = (a: number) => a + a;\nexport const n = zed(Math.random());\n").unwrap_err().contains("computed once"));
+    assert!(one("const zed = (a: number) => a;\nexport const n = [1].map(zed);\n").unwrap_err().contains("without calling"));
+    assert!(one("const k = 1;\nconst zed = () => k;\nexport const n = (k: string) => k + zed();\n").unwrap_err().contains("`k` means something else"));
 }

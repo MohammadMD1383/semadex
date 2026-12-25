@@ -6,6 +6,7 @@ mod extract;
 mod fixes;
 mod inline;
 mod moving;
+mod project;
 mod scope;
 mod types;
 
@@ -193,6 +194,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     }
     let mut out = inline::offered(f, &range);
     out.extend(moving::offered(f, &range));
+    out.extend(project::offered(f, &range));
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
         Ok(None) => {}
@@ -248,6 +250,9 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
     if id == moving::ID {
         return Some(moving::resolve(e, action));
+    }
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE) {
+        return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {
         let name = data["newName"].as_str();

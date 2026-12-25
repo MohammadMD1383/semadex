@@ -98,7 +98,7 @@ const TOOLS: [Tool; 12] = [
     Tool {
         name: "fixes",
         about: "Quick fixes and refactorings (extract, inline) offered at a place or for a range. With pick, shows that one as a diff, or writes it with apply.",
-        schema: || schema(json!({"at": text(RANGE), "pick": {"type": "integer", "minimum": 1}, "name": text("What to call what the picked one makes, or the file to move code to, relative to this one"), "apply": flag("Write the change")}), &["at"]),
+        schema: || schema(json!({"at": text(RANGE), "pick": {"type": "integer", "minimum": 1}, "name": text("New name, or path for a move, or parameters: b, a, c: number = 0"), "apply": flag("Write the change")}), &["at"]),
         writes: true,
     },
     Tool {
