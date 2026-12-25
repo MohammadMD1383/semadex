@@ -3,8 +3,8 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript and TypeScript work, with the gaps listed below. PHP is next,
-> then Go and Rust.
+> Early. Java, Kotlin, JavaScript, TypeScript and PHP work, with the gaps listed below. Go and
+> Rust are next.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -27,7 +27,7 @@ $ semadex verify
 
 ```sh
 cargo build --release
-scripts/build-engines.sh     # all engines, several minutes; or one: build-engines.sh js
+scripts/build-engines.sh     # all engines, several minutes each; or one: build-engines.sh js
 ```
 
 ## MCP
@@ -74,6 +74,23 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 - A file that no `tsconfig.json` includes gets syntax errors only.
 - `verify` needs a `tsconfig.json` in the project root and TypeScript installed.
 - Yarn Plug'n'Play, Vue, Svelte and Astro files are not read.
+
+## PHP
+
+PHP 7.4 to 8.6, for projects with a `composer.json`.
+
+- `check` calls something an error only if PHP refuses the code or fails on that line. What
+  depends on a value, or only contradicts a docblock, is a warning or an info.
+- `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
+- `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
+  PHP-CS-Fixer, PHP_CodeSniffer or Mago.
+
+Known gaps:
+
+- No framework support yet. Calls through a Laravel facade or container are mostly not checked,
+  and a few get false errors.
+- Values that arrive through a closure or a mock can have the wrong type.
+- Changing a signature, safe delete and overriding a method are not there yet.
 
 ## Licence
 

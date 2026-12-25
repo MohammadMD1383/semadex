@@ -11,11 +11,15 @@ build() { # folder of the engine, plugin, program
     # A new file, not an overwrite: a running engine keeps the old one.
     install -s -m 755 "engines/$1/target/release/$3" "plugins/$2/bin/$3"
 }
-[ $# -gt 0 ] || set -- java kotlin js
+[ $# -gt 0 ] || set -- java kotlin js php
 for e in "$@"; do
     case $e in
         java | kotlin) build "$e" jvm "$e-analyzer" ;;
         js) build js js js-engine ;;
+        php)
+            engines/php/fetch.sh
+            build php php semadex-php
+            ;;
         *) echo "unknown engine: $e" >&2; exit 2 ;;
     esac
 done

@@ -1,0 +1,587 @@
+//! Decides which of PHPantom's findings are certain.
+//!
+//! An agent fixes every error it is shown, so an error has to be a real one: PHP
+//! itself would refuse the code or fail on that line whatever the values are.
+//! Findings that depend on a value ("may be null") stay visible with a lower severity.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use phpantom_lsp::Backend;
+use phpantom_lsp::ci_map::CiMap;
+use phpantom_lsp::types::ClassLikeKind;
+use crate::text::message;
+use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, DiagnosticSeverity as Severity};
+
+/// What the rules need to know about the file.
+#[derive(Default)]
+pub struct FileFacts {
+    pub strict_types: bool,
+    /// Lower-case names the file asks about with `function_exists`, `class_exists` and so on.
+    pub guarded: HashSet<String>,
+    /// `extension_loaded`, or a guard whose name is not a literal: any name may be missing.
+    pub guards_anything: bool,
+    /// Another file is included, which can set any variable.
+    pub includes: bool,
+    /// How often each variable is reported as undefined.
+    unknown_variables: HashMap<String, usize>,
+    /// Full names by the offset where the file mentions them.
+    pub names: HashMap<usize, String>,
+}
+
+impl FileFacts {
+    /// Takes note of what is only certain when the whole file agrees.
+    pub fn see(&mut self, text: &str, found: &[Diagnostic]) {
+        for d in found.iter().filter(|d| matches!(&d.code, Some(Code::String(c)) if c == "unknown_variable")) {
+            *self.unknown_variables.entry(covered(text, d).to_owned()).or_default() += 1;
+        }
+    }
+}
+
+/// Sets the severity of one finding. `native` are the mismatches with types PHP enforces.
+pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic], d: &mut Diagnostic) {
+    let Some(Code::String(code)) = &d.code else { return };
+    let new = match code.as_str() {
+        "type_mismatch_argument" | "type_mismatch_return" | "type_mismatch_property" => {
+            let worst = match native.iter().find(|n| n.code == d.code && n.range.start == d.range.start) {
+                Some(n) => {
+                    d.message = n.message.clone();
+                    // `null` is also what PHPantom has for a variable that a closure or a
+                    // reference fills later.
+                    match type_mismatch(b, facts, message(n)) {
+                        Severity::Error if only_null(message(n)) && !covered(text, d).to_lowercase().ends_with("null") => Severity::Warning,
+                        s => s,
+                    }
+                }
+                // Only a docblock says so, and PHP doesn't read those.
+                None => match type_mismatch(b, facts, message(d)) {
+                    Severity::Error => Severity::Warning,
+                    s => s,
+                },
+            };
+            if worst == Severity::Error && doubtful_value(text, d) { Severity::Warning } else { worst }
+        }
+        "unknown_member" => unknown_member(b, text, d),
+        // Any other mention may set it: later in a loop, or as a by-reference argument.
+        "unknown_variable" => {
+            let name = covered(text, d);
+            if !facts.includes && facts.unknown_variables.get(name) == Some(&mentions(text, name)) { Severity::Error } else { Severity::Warning }
+        }
+        // A closure can be bound to the class it reaches into.
+        "inaccessible_member" if rebinds_this(text) => Severity::Warning,
+        "unknown_class" | "unknown_function" => {
+            let needed = code == "unknown_function" || needs_the_class(text, d);
+            let known_package = installed(b, facts, text, code == "unknown_function", d);
+            match (needed, known_package) {
+                _ if guarded(facts, text, d) => Severity::Information,
+                // A `catch` or `instanceof` for an optional package.
+                (false, false) => Severity::Information,
+                (true, true) if !facts.guards_anything && !is_facade(b, covered(text, d)) => Severity::Error,
+                _ => Severity::Warning,
+            }
+        }
+        // The function may be a closure whose signature only a docblock gives.
+        "argument_count_mismatch" if mocks(text) || calls_a_variable(text, d) || on_a_result(text, d) || called(text, d).rsplit_once("->").is_some_and(|(r, _)| untyped_property(text, r.trim_end()) || r.trim_end().ends_with("$this") && rebinds_this(text)) => Severity::Warning,
+        // A library made for several versions of another one asks which it has first.
+        "argument_count_mismatch" if text.contains("version_compare(") => Severity::Warning,
+        // `null` is what is left when PHPantom can't follow the value.
+        "unhandled_match" if message(d).ends_with("handle null") => Severity::Warning,
+        // PHPantom believes the line is never reached.
+        "scalar_member_access" if message(d).ends_with(" never") => Severity::Information,
+        // Right about the type it has, but that type often comes from a docblock.
+        "scalar_member_access" => Severity::Warning,
+        // Wrong only on the oldest PHP version the project allows.
+        "requires_newer_php" => Severity::Warning,
+        _ => return,
+    };
+    d.severity = Some(new);
+}
+
+/// Neither the class nor a known subclass has the member, and the class has no magic method.
+fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
+    // `Method A\\B::c() not found`, `Property A\\B::$c …`, `Constant A\\B::C …`
+    let mut words = message(d).split_whitespace();
+    let kind = words.next();
+    let Some((class, member)) = words.next().and_then(|m| m.rsplit_once("::")) else { return Severity::Warning };
+    // A mock has the methods of its class and those of the mocking library.
+    let test_double = ["expects()", "method()"].contains(&member) && (text.contains("PHPUnit") || text.contains("TestCase"));
+    if test_double || mocks(text) {
+        return Severity::Information;
+    }
+    // Also named in `use T { __call as other; }`, where PHPantom looks in the wrong class.
+    if member.starts_with("__") || is_facade(b, class) {
+        return Severity::Warning;
+    }
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let receiver = text[..start].trim_end().trim_end_matches("->").trim_end_matches('?').trim_end();
+    // The class of an array's element is only in docblocks, and closures get another `$this`.
+    if class.eq_ignore_ascii_case("Closure") || receiver.ends_with(']') || receiver.ends_with("$this") && rebinds_this(text) || untyped_property(text, receiver) {
+        return Severity::Warning;
+    }
+    // `method_exists($a, 'b')` and the like come before a call that depends on it.
+    let bare = member.trim_end_matches("()").trim_start_matches('$');
+    if ["method_exists", "property_exists", "is_callable"].iter().any(|f| text.contains(f)) && [format!("'{bare}'"), format!("\"{bare}\"")].iter().any(|q| text.contains(q)) {
+        return Severity::Warning;
+    }
+    let index = b.fqn_class_index().read();
+    let Some(c) = index.get(class) else { return Severity::Warning };
+    if contradicts(c, receiver) {
+        return Severity::Warning;
+    }
+    let from = b.fqn_uri_index().read().get(class).map(|u| u.to_string()).unwrap_or_default();
+    // The stubs leave out constants that depend on how PHP was built, and polyfills even more.
+    if kind == Some("Constant") && (!from.starts_with("file:") || from.contains("polyfill")) {
+        return Severity::Warning;
+    }
+    if kind == Some("Property") {
+        // PHP goes on with null, and objects can get properties at run time. What stays is a
+        // name on `$this` that nothing declares or sets.
+        let own = text[..start].trim_end().ends_with("$this->");
+        let name = member.trim_start_matches('$');
+        let set = text.match_indices(&format!("->{name}")).any(|(i, m)| {
+            let rest = text[i + m.len()..].trim_start();
+            rest.starts_with('=') && !rest.starts_with("==") || rest.starts_with('[')
+        });
+        let extended = || index.iter().any(|(n, s)| !n.eq_ignore_ascii_case(class) && s.parent_class.is_some() && descends(&index, n, class, false));
+        return if own && !set && !extended() { Severity::Error } else { Severity::Warning };
+    }
+    if c.kind != ClassLikeKind::Interface && !c.is_abstract {
+        return Severity::Error;
+    }
+    // Not every subclass in a library has been read.
+    if from.contains("/vendor/") {
+        return Severity::Warning;
+    }
+    // The object is of some subclass, and one with a magic method takes any name.
+    let magic = |c: &phpantom_lsp::ClassInfo| c.methods.iter().any(|m| m.name.eq_ignore_ascii_case("__call"));
+    if index.values().any(|s| magic(s) && descends(&index, &s.fqn(), class, false)) { Severity::Warning } else { Severity::Error }
+}
+
+/// The file has closures that run with another `$this` than the one around them.
+fn rebinds_this(text: &str) -> bool {
+    ["->call(", "bindTo(", "Closure::bind(", "macro(", "mixin(", "Artisan::command("].iter().any(|w| text.contains(w))
+}
+
+/// `$this->name` of a property this file declares without a type, so a docblock gives its class.
+fn untyped_property(text: &str, receiver: &str) -> bool {
+    let name = receiver[receiver.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1)..].trim();
+    let on_this = receiver.trim_end().strip_suffix(name).is_some_and(|r| r.trim_end_matches('?').ends_with("$this->"));
+    let word = |w: &&str| text.contains(&format!("{w} ${name};")) || text.contains(&format!("{w} ${name} ="));
+    on_this && ["public", "protected", "private", "var", "static"].iter().any(word)
+}
+
+/// Whether the receiver is a call of a method of this same class that returns something else:
+/// PHPantom keeps the class when it can't tell what a call returns.
+fn contradicts(c: &phpantom_lsp::ClassInfo, receiver: &str) -> bool {
+    let Some(open) = receiver.ends_with(')').then(|| opening(receiver)).flatten() else { return false };
+    let called = receiver[..open].trim_end();
+    let name = &called[called.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1)..];
+    let Some(m) = c.methods.iter().find(|m| m.name.eq_ignore_ascii_case(name)) else { return false };
+    let Some(returns) = m.return_type.as_ref().map(ToString::to_string) else { return true };
+    let own = c.name.to_string();
+    !returns.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).any(|w| ["static", "self", "$this", own.as_str()].contains(&w))
+}
+
+/// Where the parenthesis that ends the text was opened.
+fn opening(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    text.bytes().enumerate().rev().take(5000).find_map(|(i, c)| {
+        depth += match c {
+            b')' => 1,
+            b'(' => -1,
+            _ => 0,
+        };
+        (depth == 0).then_some(i)
+    })
+}
+
+/// How often `$name` stands in the text.
+fn mentions(text: &str, name: &str) -> usize {
+    text.match_indices(name).filter(|(i, _)| !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).count()
+}
+
+/// Libraries whose doubles answer to more than their class has.
+fn mocks(text: &str) -> bool {
+    text.contains("Mockery") || text.contains("\\Testing\\Double")
+}
+
+/// Laravel makes `DB` and its like at run time.
+fn is_facade(b: &Backend, class: &str) -> bool {
+    let name = format!("Illuminate\\Support\\Facades\\{}", class.trim_start_matches('\\'));
+    b.fqn_class_index().read().contains_key(&name) || b.fqn_uri_index().read().contains_key(&name)
+}
+
+/// The text up to the parentheses of the call whose arguments a finding is about.
+fn called<'a>(text: &'a str, d: &Diagnostic) -> &'a str {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let inside = covered(text, d);
+    // Without arguments the finding is on the parentheses.
+    let end = start + if inside.starts_with('(') { 0 } else { inside.find('(').unwrap_or(inside.len()) };
+    text[..end].trim_end()
+}
+
+/// `$f(1)` or `($this->f)(1)`, not `$a->f(1)`.
+fn calls_a_variable(text: &str, d: &Diagnostic) -> bool {
+    let called = called(text, d);
+    let name = called.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    name.ends_with('$') || called.ends_with(')')
+}
+
+/// `a()->f(1)`: what a call returns is often only in a docblock, or in a magic method's.
+fn on_a_result(text: &str, d: &Diagnostic) -> bool {
+    follows_a_call(called(text, d))
+}
+
+/// Whether the text ends as `a()->name`.
+fn follows_a_call(called: &str) -> bool {
+    let before = called.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').trim_end();
+    let Some(receiver) = before.strip_suffix("->").map(|r| r.trim_end_matches('?').trim_end()) else { return false };
+    // Not `(new A)->name`.
+    receiver.ends_with(')') && !opening(receiver).is_some_and(|i| receiver[i + 1..].trim_start().starts_with("new "))
+}
+
+/// Whether the type of what is passed or returned, or of what takes it, is a guess.
+fn doubtful_value(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let value = covered(text, d);
+    let word = |w: &str| value.trim_start_matches("static ").starts_with(w);
+    // `value(fn () => 1)`: PHPantom may take the callback for its result.
+    let callback = expected_and_given(message(d)).is_some_and(|(_, got)| got.starts_with("Closure") || got.starts_with("(Closure")) && !word("fn") && !word("function") && !word("$");
+    // The call this is an argument of.
+    let mut depth = 0;
+    let open = text[..start].bytes().enumerate().rev().take(5000).find_map(|(i, c)| {
+        depth += match c {
+            b')' | b']' | b'}' => 1,
+            b'(' | b'[' | b'{' => -1,
+            _ => 0,
+        };
+        (depth < 0).then_some(i)
+    });
+    let call = open.filter(|&i| text.as_bytes()[i] == b'(').map(|i| text[..i].trim_end());
+    // It has three signatures, and the stubs hold one.
+    callback || call.is_some_and(follows_a_call) || call.is_some_and(|c| c.ends_with("DatePeriod"))
+}
+
+/// Whether the package a missing name would come from is there at all. If not, `composer install`
+/// or an optional dependency is what is missing.
+fn installed(b: &Backend, facts: &FileFacts, text: &str, function: bool, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let name = facts.names.get(&start).map_or_else(|| covered(text, d), String::as_str).trim_start_matches('\\');
+    let Some((space, _)) = name.rsplit_once('\\') else { return true };
+    // Its whole namespace counts: parts of a library are often packages of their own.
+    let below = |n: &str| n.len() > space.len() && n.as_bytes()[space.len()] == b'\\' && n.is_char_boundary(space.len()) && n[..space.len()].eq_ignore_ascii_case(space) && !n[space.len() + 1..].contains('\\');
+    // The file's own namespace. PHP also looks there for a function that isn't imported.
+    if text.contains(&format!("namespace {space};")) || text.contains(&format!("namespace {space} {{")) {
+        return true;
+    }
+    if function {
+        return b.global_functions().read().keys().any(below) || b.autoload_function_index().read().keys().any(below);
+    }
+    let mapped = |m: &phpantom_lsp::composer::Psr4Mapping| m.prefix.trim_end_matches('\\').eq_ignore_ascii_case(space);
+    b.psr4_mappings().read().iter().any(mapped) || b.fqn_class_index().read().keys().any(below) || b.fqn_uri_index().read().keys().any(below)
+}
+
+fn guarded(facts: &FileFacts, text: &str, d: &Diagnostic) -> bool {
+    let name = covered(text, d).trim_start_matches('\\').to_lowercase();
+    let short = |n: &str| n.rsplit('\\').next().map(str::to_owned);
+    facts.guarded.iter().any(|g| *g == name || short(g) == short(&name))
+}
+
+/// The text a finding is about.
+fn covered<'a>(text: &'a str, d: &Diagnostic) -> &'a str {
+    let at = |p: &tower_lsp_server::gen_lsp_types::Position| crate::text::offset(text, p.line, p.character);
+    text.get(at(&d.range.start)..at(&d.range.end)).unwrap_or("")
+}
+
+/// Whether PHP loads the class at this place. A missing class in a type, `catch` or
+/// `instanceof` does no harm by itself.
+fn needs_the_class(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let end = crate::text::offset(text, d.range.end.line, d.range.end.character);
+    let before = text[..start].trim_end();
+    let word = |w: &str| {
+        before.len() >= w.len()
+            && before.is_char_boundary(before.len() - w.len())
+            && before[before.len() - w.len()..].eq_ignore_ascii_case(w)
+            && !before[..before.len() - w.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    let after = text[end..].trim_start();
+    word("new") || word("extends") || word("implements") || after.starts_with("::") && !after[2..].trim_start().starts_with("class")
+}
+
+fn type_mismatch(b: &Backend, facts: &FileFacts, message: &str) -> Severity {
+    let Some((want, got)) = expected_and_given(message) else { return Severity::Information };
+    let (want, got) = (kinds(want), kinds(got));
+    let (Some(want), Some(got)) = (want, got) else { return Severity::Information };
+    let mut worst = Severity::Error;
+    for g in &got {
+        for w in &want {
+            match (w, g) {
+                (Kind::Object(w), Kind::Object(g)) => match (w, g) {
+                    (Some(w), Some(g)) if unrelated(b, w, g) => {}
+                    _ => return Severity::Information,
+                },
+                // Handles became objects in PHP 8, and the two names are used for each other.
+                (Kind::Resource, Kind::Object(_)) | (Kind::Object(_), Kind::Resource) => return Severity::Information,
+                _ if w == g => return Severity::Information,
+                // PHP's own functions take it, with a deprecation notice.
+                (Kind::Bool | Kind::Int | Kind::Float | Kind::String, Kind::Null) if !facts.strict_types => worst = Severity::Warning,
+                (Kind::Float, Kind::Int) => return Severity::Information,
+                // PHP converts scalars unless the file says otherwise.
+                (Kind::Bool | Kind::Int | Kind::Float | Kind::String, Kind::Bool | Kind::Int | Kind::Float | Kind::String)
+                    if !facts.strict_types =>
+                {
+                    worst = Severity::Warning;
+                }
+                (Kind::String, Kind::Object(Some(g))) if !facts.strict_types && may_be_text(b, g) => {
+                    return Severity::Information;
+                }
+                _ => {}
+            }
+        }
+    }
+    worst
+}
+
+fn only_null(message: &str) -> bool {
+    expected_and_given(message).is_some_and(|(_, got)| got == "null")
+}
+
+/// `… expects X, got Y (Z does not satisfy X)` as `(X, Y)`.
+fn expected_and_given(message: &str) -> Option<(&str, &str)> {
+    let (_, rest) = message.split_once(" expects ")?;
+    let (want, got) = rest.split_once(", got ")?;
+    let mut depth = 0i32;
+    let end = got
+        .char_indices()
+        .find(|&(i, c)| {
+            match c {
+                '<' | '{' | '(' | '[' if depth > 0 || !got[..i].ends_with(' ') => depth += 1,
+                '>' | '}' | ')' | ']' => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && c == ' ' && got[i..].starts_with(" (")
+        })
+        .map_or(got.len(), |(i, _)| i);
+    Some((want, &got[..end]))
+}
+
+/// What PHP tells apart at run time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    Null,
+    Bool,
+    Int,
+    Float,
+    String,
+    Array,
+    Resource,
+    /// With the class name, when there is one.
+    Object(Option<String>),
+}
+
+/// The kinds a type covers. `None` when that can't be said.
+fn kinds(t: &str) -> Option<Vec<Kind>> {
+    let mut out = Vec::new();
+    for part in split_union(t) {
+        one_kind(part.trim(), &mut out)?;
+    }
+    Some(out)
+}
+
+/// Splits `A|B<C|D>` at the top level only.
+fn split_union(t: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut quote, mut out) = (0i32, 0, None, Vec::new());
+    for (i, c) in t.char_indices() {
+        match (quote, c) {
+            (Some(q), _) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '<' | '{' | '(' | '[') => depth += 1,
+            (None, '>' | '}' | ')' | ']') => depth -= 1,
+            (None, '|') if depth == 0 => {
+                out.push(&t[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&t[start..]);
+    out
+}
+
+fn one_kind(t: &str, out: &mut Vec<Kind>) -> Option<()> {
+    if let Some(inner) = t.strip_prefix('?') {
+        out.push(Kind::Null);
+        return one_kind(inner, out);
+    }
+    if t.starts_with(['\'', '"']) {
+        out.push(Kind::String);
+        return Some(());
+    }
+    if t.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        out.push(if t.contains('.') { Kind::Float } else { Kind::Int });
+        return Some(());
+    }
+    if t.ends_with(']') {
+        out.push(Kind::Array);
+        return Some(());
+    }
+    // `A&B`, a conditional type, a template with operators: not worth guessing.
+    let base = t.split(['<', '{', '(']).next().unwrap_or(t);
+    if base.is_empty() || !base.chars().all(|c| c.is_alphanumeric() || matches!(c, '\\' | '_' | '-')) || has_top_level_space_or_and(t) {
+        return None;
+    }
+    match base.to_ascii_lowercase().as_str() {
+        "null" => out.push(Kind::Null),
+        "bool" | "boolean" | "true" | "false" => out.push(Kind::Bool),
+        "int" | "integer" | "positive-int" | "negative-int" | "non-negative-int" | "non-positive-int" | "non-zero-int" => out.push(Kind::Int),
+        "float" | "double" => out.push(Kind::Float),
+        "string" => out.push(Kind::String),
+        "array" | "list" | "non-empty-array" | "non-empty-list" => out.push(Kind::Array),
+        "resource" | "open-resource" | "closed-resource" => out.push(Kind::Resource),
+        "object" => out.push(Kind::Object(None)),
+        "closure" | "static-closure" => out.push(Kind::Object(Some("Closure".into()))),
+        "iterable" => out.extend([Kind::Array, Kind::Object(None)]),
+        "callable" => out.extend([Kind::String, Kind::Array, Kind::Object(None)]),
+        "array-key" => out.extend([Kind::Int, Kind::String]),
+        "numeric" => out.extend([Kind::Int, Kind::Float, Kind::String]),
+        "scalar" => out.extend([Kind::Bool, Kind::Int, Kind::Float, Kind::String]),
+        "self" | "static" | "parent" => out.push(Kind::Object(None)),
+        "mixed" | "never" | "void" | "value-of" | "key-of" | "int-mask" | "int-mask-of" => return None,
+        // non-empty-string, class-string, numeric-string, …
+        b if b.ends_with("-string") => out.push(Kind::String),
+        b if b.contains('-') => return None,
+        // `T`, `TValue`: a template, not a class.
+        _ if !base.contains('\\') && is_template_name(base) => return None,
+        _ => out.push(Kind::Object(Some(base.trim_start_matches('\\').to_owned()))),
+    }
+    Some(())
+}
+
+fn has_top_level_space_or_and(t: &str) -> bool {
+    let mut depth = 0i32;
+    let mut end = 0;
+    for (i, c) in t.char_indices() {
+        match c {
+            '<' | '{' | '(' | '[' => depth += 1,
+            '>' | '}' | ')' | ']' => {
+                depth -= 1;
+                end = i;
+            }
+            '&' if depth == 0 => return true,
+            // `Closure(int): string` has a space after its parameters.
+            ' ' if depth == 0 && end == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_template_name(n: &str) -> bool {
+    let mut c = n.chars();
+    c.next().is_some_and(char::is_uppercase) && c.next().is_none_or(char::is_uppercase)
+}
+
+type Classes = CiMap<Arc<phpantom_lsp::ClassInfo>>;
+
+/// Whether `from` is `to` or below it, with `unknown` as the answer for a class that isn't known.
+fn descends(index: &Classes, from: &str, to: &str, unknown: bool) -> bool {
+    let (mut todo, mut seen) = (vec![from.to_owned()], HashSet::new());
+    while let Some(n) = todo.pop() {
+        if n.eq_ignore_ascii_case(to) {
+            return true;
+        }
+        if !seen.insert(n.to_lowercase()) {
+            continue;
+        }
+        let Some(c) = index.get(&n) else {
+            if unknown {
+                return true;
+            }
+            continue;
+        };
+        todo.extend(c.parent_class.iter().chain(&c.interfaces).map(|a| a.to_string()));
+    }
+    false
+}
+
+/// No object can be both: two classes without a line of descent between them.
+fn unrelated(b: &Backend, want: &str, got: &str) -> bool {
+    let index = b.fqn_class_index().read();
+    let (Some(w), Some(g)) = (index.get(want), index.get(got)) else { return false };
+    if descends(&index, got, want, true) || descends(&index, want, got, true) {
+        return false;
+    }
+    // A subclass could implement the interface; then only a class that is not meant to be
+    // extended settles it. PHP has no such mark but `final`, enums and `stdClass` in practice.
+    let concrete = |c: &phpantom_lsp::ClassInfo| c.is_final || c.kind == ClassLikeKind::Enum || c.fqn().eq_ignore_ascii_case("stdClass");
+    let class = |c: &phpantom_lsp::ClassInfo| c.kind == ClassLikeKind::Class || c.kind == ClassLikeKind::Enum;
+    class(w) && class(g) || concrete(w) || concrete(g)
+}
+
+/// Whether an object of this class may have `__toString`.
+fn may_be_text(b: &Backend, class: &str) -> bool {
+    let index = b.fqn_class_index().read();
+    let mut next = Some(class.to_owned());
+    for _ in 0..50 {
+        let Some(name) = next else { return false };
+        let Some(c) = index.get(&name) else { return true };
+        if !c.is_final && c.kind == ClassLikeKind::Interface
+            || c.methods.iter().any(|m| m.name.eq_ignore_ascii_case("__tostring"))
+            || !c.used_traits.is_empty()
+        {
+            return true;
+        }
+        next = c.parent_class.map(|p| p.to_string());
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn severity(strict_types: bool, message: &str) -> Severity {
+        let facts = FileFacts { strict_types, ..FileFacts::default() };
+        type_mismatch(&Backend::new_headless(), &facts, message)
+    }
+
+    #[test]
+    fn a_mismatch_is_an_error_only_when_no_value_fits() {
+        let s = |m| severity(true, m);
+        assert_eq!(s("Argument 1 ($a) expects int, got string"), Severity::Error);
+        assert_eq!(s("Argument 1 ($a) expects string|int, got array{0: string, 1?: int}"), Severity::Error);
+        assert_eq!(s("Return expects int, got null"), Severity::Error);
+        assert_eq!(s("Return expects int, got int|string"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects ?int, got true|int|null (true does not satisfy ?int)"), Severity::Information);
+        assert_eq!(s("Return expects list<string>, got list<int|string>"), Severity::Information);
+        assert_eq!(s("Return expects non-empty-string, got string"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects float, got int"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects resource, got CurlHandle"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects callable, got string"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects T, got string"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects A&B, got string"), Severity::Information);
+        assert_eq!(s("Argument 1 ($a) expects int, got Closure(int): string"), Severity::Error);
+    }
+
+    #[test]
+    fn scalars_are_converted_without_strict_types() {
+        assert_eq!(severity(false, "Argument 1 ($a) expects string, got int"), Severity::Warning);
+        assert_eq!(severity(false, "Argument 1 ($a) expects string, got array<int, string>"), Severity::Error);
+        assert_eq!(severity(false, "Argument 1 ($a) expects string, got null"), Severity::Warning);
+        assert_eq!(severity(false, "Argument 1 ($a) expects array, got null"), Severity::Error);
+    }
+
+    #[test]
+    fn the_explanation_is_not_part_of_the_type() {
+        assert_eq!(
+            expected_and_given("Argument 1 ($a) expects string, got string|array (array does not satisfy string)"),
+            Some(("string", "string|array"))
+        );
+        assert_eq!(expected_and_given("Return expects int, got (Closure(int): string)|null"), Some(("int", "(Closure(int): string)|null")));
+    }
+}

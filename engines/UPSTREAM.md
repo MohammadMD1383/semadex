@@ -7,6 +7,12 @@ The Java and Kotlin engines are forks. Their own licences and notices stay in th
 | `java/` | https://github.com/l0ng-ai/java-analyzer | MIT | `5c13d2be4b13834436bf31f2f65d7efb872cfc2a` (0.3.36) |
 | `kotlin/` | https://github.com/bash-spbu/kotlin-analyzer | Apache-2.0 | `3d5adb9ea55bd2d27a1b1b3c05558a26f1c0c4ae` (1.3.0) |
 
+`php/` holds no copy. It is a small program around PHPantom
+(https://github.com/PHPantom-dev/phpantom_lsp, MIT) at
+`a443d94d5aaa5d30780b1caca818008edb16124d`, which `fetch.sh` downloads and patches. Its rules
+for what PHP refuses come partly from Mago
+(https://github.com/carthage-software/mago, MIT or Apache-2.0), 1.69.1 from crates.io.
+
 Left out of the copies: editor extensions, websites, CI files and the Java fuzzing project.
 Kept: everything needed to build and test, plus the Kotlin engine's Gradle export script.
 
@@ -21,6 +27,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   so a second checkout or a worktree next door is not loaded.
 - `java/crates/java-analyzer/src/handlers.rs`: `workspace/diagnostic` lists clean files and hints too,
   so that a file that was not checked can be told from one without problems.
+- `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
+  native types from those with docblocks, a cache for the calls of a long method, and a project's
+  own function winning over one of an extension that is not part of PHP (`defer` of Swoole).
+  Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
 - `java/crates/java-analyzer/src/gaps.rs`, `java/crates/project-model/src/{lib,gradle,maven}.rs`: a class that isn't

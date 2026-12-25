@@ -1,0 +1,20 @@
+name: PHP engine
+on:
+  push:
+    branches: [main]
+    paths: ["engines/php/**", "plugins/php/**", ".github/workflows/php-engine.yml"]
+  pull_request:
+    paths: ["engines/php/**", "plugins/php/**", ".github/workflows/php-engine.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: engines/php/fetch.sh
+      - run: cargo test --locked
+        working-directory: engines/php
+      - run: cargo clippy --locked --all-targets -p semadex-php -- -D warnings
+        working-directory: engines/php
