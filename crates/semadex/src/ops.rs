@@ -674,7 +674,7 @@ impl Call<'_> {
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
             if files.len() >= WHOLE_PROJECT && !whole.iter().any(|(w, _)| Arc::ptr_eq(w, &s)) {
-                whole.push((s.clone(), s.all_diagnostics()?));
+                whole.push((s.clone(), s.all_diagnostics(&files)?));
             }
             let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
             // A file the report leaves out was not checked, which is not the same as clean.

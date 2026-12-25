@@ -247,6 +247,29 @@ fn files_outside_every_config_get_syntax_errors_only() {
 }
 
 #[test]
+fn a_whole_project_is_checked_in_one_request() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}, "include": ["src"]}"#),
+        ("src/good.ts", "export const n = 1;\n"),
+        ("src/bad.ts", "import { n } from './good';\nexport const s: string = n;\n"),
+        ("outside.ts", "const s: string = 1;\n"),
+    ]);
+    let mut found = |params: Value| {
+        let r = e.ask("workspace/diagnostic", params);
+        let one = |f: &Value| {
+            let errors = f["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1).count();
+            (f["uri"].as_str().unwrap().rsplit('/').next().unwrap().to_owned(), errors)
+        };
+        let mut all: Vec<_> = r["items"].as_array().unwrap().iter().map(one).collect();
+        all.sort();
+        all
+    };
+    // The file outside of every project is missing, so nobody takes it for clean.
+    assert_eq!(found(json!({"previousResultIds": []})), [("bad.ts".to_owned(), 1), ("good.ts".to_owned(), 0)]);
+    assert_eq!(found(json!({"previousResultIds": [], "files": []})), []);
+}
+
+#[test]
 fn commonjs_exports_are_followed_into_other_files() {
     let mut e = Engine::on(&[
         ("lib.js", "exports.one = () => 1\n"),
