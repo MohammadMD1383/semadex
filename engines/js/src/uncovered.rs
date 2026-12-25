@@ -1,0 +1,123 @@
+//! Tests and scripts that no tsconfig.json includes. tsrs would check each alone with default
+//! options. They get a config of semadex's own that is on no disk: one that extends the config
+//! beside tsconfig.json that includes them, such as tsconfig.spec.json, or else tsconfig.json.
+//! tsconfig.json then references it, which is how tsrs finds it.
+
+use crate::projects::Config;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Of a config whose files are included nowhere.
+const GUESSED: &str = "tsconfig.semadex.json";
+/// More are not a project's tests and scripts.
+const MANY: usize = 3000;
+
+/// The configs that are on no disk.
+#[derive(Default, Clone, PartialEq)]
+pub struct Added {
+    pub texts: BTreeMap<String, String>,
+    /// What each config on the disk references more than it says.
+    pub references: BTreeMap<String, Vec<String>>,
+}
+
+impl Added {
+    /// Every config that is not the same in `other`.
+    pub fn changes<'a>(&'a self, other: &'a Added) -> BTreeSet<&'a String> {
+        let texts = self.texts.keys().chain(other.texts.keys()).filter(|k| self.texts.get(*k) != other.texts.get(*k));
+        let references = self.references.keys().chain(other.references.keys());
+        texts.chain(references.filter(|k| self.references.get(*k) != other.references.get(*k))).collect()
+    }
+}
+
+/// Whether the options of the files in this config are only the nearest ones.
+pub fn is_guessed(config: &Path) -> bool {
+    config.ends_with(GUESSED)
+}
+
+/// Whether a problem is one with any options: a name, a member or a file that isn't there. Not the
+/// names that test frameworks bring along.
+pub fn is_certain(problem: &Value) -> bool {
+    const GLOBALS: [&str; 11] = ["expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
+    let message = problem["message"].as_str().unwrap_or("");
+    match problem["code"].as_i64() {
+        Some(2304 | 2552) => !GLOBALS.iter().any(|g| message.contains(&format!("'{g}'"))),
+        Some(2305 | 2551 | 2554 | 2555 | 2614 | 2724) => true,
+        // A package can be missing on purpose.
+        Some(2307) => message.contains("'."),
+        Some(_) => false,
+        // A warning of the engine's own.
+        None => true,
+    }
+}
+
+fn is_typescript(file: &Path) -> bool {
+    let name = file.to_string_lossy();
+    [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| name.ends_with(e)) && !is_declarations(file)
+}
+
+fn is_declarations(file: &Path) -> bool {
+    let name = file.to_string_lossy();
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e)) && !name.contains("/node_modules/")
+}
+
+/// Gives the files without an owner one.
+pub fn add(files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, read: impl Fn(&Path) -> Option<Config>) -> Added {
+    let mut groups: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    for (f, _) in files.iter().filter(|(f, owners)| owners.is_empty() && is_typescript(f)) {
+        if let Some(c) = f.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|c| configs.contains_key(c)) {
+            groups.entry(c).or_default().insert(f.clone());
+        }
+    }
+    let mut added = Added::default();
+    for (main, mut rest) in groups {
+        let mut own = |base: &Path, name: String, included: BTreeSet<PathBuf>, declarations: &[PathBuf], more: Value| {
+            let path = main.with_file_name(name);
+            for f in &included {
+                files.entry(f.clone()).or_default().push(path.clone());
+            }
+            let all: BTreeSet<&PathBuf> = included.iter().chain(declarations.iter().filter(|d| is_declarations(d))).collect();
+            let mut text = json!({"extends": base, "files": all, "include": [], "exclude": [], "compilerOptions": {"composite": false, "noEmit": true, "rootDir": "/"}});
+            if let Some(more) = more.as_object() {
+                text["compilerOptions"].as_object_mut().expect("just made").extend(more.clone());
+            }
+            let path = path.to_string_lossy().into_owned();
+            added.texts.insert(path.clone(), text.to_string());
+            added.references.entry(main.to_string_lossy().into_owned()).or_default().push(path);
+        };
+        for beside in beside(&main).into_iter().filter(|b| !configs.contains_key(b)) {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(config) = read(&beside) else { continue };
+            let included: BTreeSet<PathBuf> = config.files.iter().filter(|f| rest.contains(*f)).cloned().collect();
+            if !included.is_empty() {
+                rest.retain(|f| !included.contains(f));
+                let name = beside.file_name().unwrap_or_default().to_string_lossy().replacen("tsconfig", "tsconfig.semadex", 1);
+                own(&beside, name, included, &config.files, json!({}));
+            }
+        }
+        if !rest.is_empty() && rest.len() <= MANY {
+            // One that only references others says nothing about how files are written.
+            let referenced = configs[&main].references.iter().filter(|_| configs[&main].files.is_empty()).filter(|r| r.parent() == main.parent());
+            let base = referenced.max_by_key(|r| configs.get(*r).map_or(0, |c| c.files.len())).unwrap_or(&main);
+            let Some(config) = configs.get(base) else { continue };
+            let types: BTreeSet<&str> = config.types.iter().map(String::as_str).chain(["*"]).collect();
+            own(base, GUESSED.to_owned(), rest, &config.files, json!({"types": types}));
+        }
+    }
+    added
+}
+
+/// The other configs in the folder of `main`, those for tests first. Without those that only hold
+/// options for others.
+fn beside(main: &Path) -> Vec<PathBuf> {
+    let entries = main.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
+    let names = entries.filter_map(|e| e.file_name().into_string().ok());
+    let mut names: Vec<String> = names
+        .filter(|n| n.starts_with("tsconfig.") && n.ends_with(".json") && n != "tsconfig.json")
+        .filter(|n| !["base", "common", "shared", "options"].iter().any(|w| n.contains(w)))
+        .collect();
+    names.sort_by_key(|n| (!["spec", "test"].iter().any(|w| n.contains(w)), n.clone()));
+    names.into_iter().map(|n| main.with_file_name(n)).collect()
+}

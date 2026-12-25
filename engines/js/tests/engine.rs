@@ -231,7 +231,7 @@ fn types_know_their_direct_parents_and_children() {
 }
 
 #[test]
-fn files_outside_every_config_get_syntax_errors_only() {
+fn files_outside_every_config_get_certain_errors_only() {
     let mut e = monorepo();
     let mut errors = |file: &str| {
         e.open(file);
@@ -288,6 +288,58 @@ fn components_are_called_by_what_shows_them() {
     assert_eq!([kind("Props"), kind("mark"), kind("Card"), kind("View")], [101, 12, 13, 5]);
 }
 
+/// `line code` of the errors in a file.
+fn errors(e: &mut Engine, file: &str) -> Vec<String> {
+    e.open(file);
+    let uri = e.uri(file);
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let errors = r["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1);
+    errors.map(|d| format!("{} {}", d["range"]["start"]["line"].as_i64().unwrap() + 1, d["code"])).collect()
+}
+
+#[test]
+fn a_project_is_read_as_its_own_typescript_does() {
+    let files = |version: &'static str| {
+        [
+            ("package.json", version),
+            ("base.json", r#"{"compilerOptions": {"baseUrl": "./src", "paths": {"@/*": ["lib/*"]}}}"#),
+            ("tsconfig.json", r#"{"extends": "./base.json", "compilerOptions": {"moduleResolution": "node"}, "include": ["src"]}"#),
+            ("node_modules/@types/tool/index.d.ts", "declare const tool: string;\n"),
+            ("node_modules/deep/package.json", r#"{"name": "deep", "version": "1.0.0", "exports": {".": "./index.js"}}"#),
+            ("node_modules/deep/inner.d.ts", "export const inner: number;\n"),
+            ("src/lib/a.ts", "export const a = 1;\nexport function f(x) { return x; }\n"),
+            ("src/b.ts", "import { a } from 'lib/a';\nimport { f } from '@/a';\nimport { inner } from 'deep/inner';\nexport const s: string = f(a) + tool + inner;\nlet n: number = null;\n"),
+        ]
+    };
+    let mut e = Engine::on(&files(r#"{"devDependencies": {"typescript": "^5.4.0"}}"#));
+    assert_eq!(errors(&mut e, "src/b.ts"), Vec::<String>::new());
+    assert_eq!(errors(&mut e, "src/lib/a.ts"), Vec::<String>::new());
+    assert_eq!(references(&mut e, "src/lib/a.ts", "a = 1"), ["src/b.ts:4"]);
+    let mut e = Engine::on(&files(r#"{"devDependencies": {"typescript": "~6.0.3"}}"#));
+    assert_eq!(errors(&mut e, "src/b.ts"), ["4 2304", "5 2322"], "strict, and no types unless asked for");
+}
+
+#[test]
+fn tests_get_the_config_beside_the_one_that_leaves_them_out() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "paths": {"@/*": ["./src/*"]}}, "exclude": ["**/*.spec.ts", "scripts", "*.ts"]}"#),
+        ("tsconfig.spec.json", r#"{"extends": "./tsconfig.json", "include": ["**/*.spec.ts"], "exclude": []}"#),
+        ("src/a.ts", "export const a = 1;\nexport const wrong: string = a;\n"),
+        ("src/a.spec.ts", "import { a } from '@/a';\nconst s: string = a;\n"),
+        ("scripts/b.ts", "import { a } from '@/a';\nimport { c } from '@/a';\nconst s: string = a;\nmissing();\nexpect(s);\n"),
+    ]);
+    assert_eq!(errors(&mut e, "src/a.spec.ts"), ["2 2322"]);
+    assert_eq!(errors(&mut e, "src/a.ts"), ["2 2322"], "the file still belongs to its own project");
+    assert_eq!(errors(&mut e, "scripts/b.ts"), ["2 2305", "4 2304"], "what is wrong with any options");
+    assert_eq!(references(&mut e, "src/a.ts", "a = 1"), ["scripts/b.ts:3", "src/a.spec.ts:2", "src/a.ts:2"]);
+
+    // A file that comes later gets there as well.
+    std::fs::write(e.root.join("src/late.spec.ts"), "import { a } from '@/a';\nconst s: string = a;\n").unwrap();
+    let uri = e.uri("src/late.spec.ts");
+    e.send(json!({"method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 1}]}}));
+    assert_eq!(errors(&mut e, "src/late.spec.ts"), ["2 2322"]);
+}
+
 #[test]
 fn a_whole_project_is_checked_in_one_request() {
     let mut e = Engine::on(&[
@@ -306,8 +358,8 @@ fn a_whole_project_is_checked_in_one_request() {
         all.sort();
         all
     };
-    // The file outside of every project is missing, so nobody takes it for clean.
-    assert_eq!(found(json!({"previousResultIds": []})), [("bad.ts".to_owned(), 1), ("good.ts".to_owned(), 0)]);
+    // Of the file outside of every project only the syntax is looked at.
+    assert_eq!(found(json!({"previousResultIds": []})), [("bad.ts".to_owned(), 1), ("good.ts".to_owned(), 0), ("outside.ts".to_owned(), 0)]);
     assert_eq!(found(json!({"previousResultIds": [], "files": []})), []);
 }
 

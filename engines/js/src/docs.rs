@@ -73,7 +73,7 @@ impl Docs {
         }
     }
 
-    /// Opens a file for as long as the engine runs. Returns what to tell tsrs, `None` if nothing.
+    /// Opens a file until `release`. Returns what to tell tsrs, `None` if nothing.
     pub fn keep_open(&mut self, uri: &str, file: &Path) -> Option<Value> {
         if let Some(d) = self.0.get_mut(uri) {
             d.kept = true;
@@ -84,6 +84,17 @@ impl Docs {
             "textDocument": {"uri": uri, "languageId": language(file), "version": 1, "text": text}}});
         self.0.insert(uri.to_owned(), Doc { version: 1, text, kept: true, core: false });
         Some(open)
+    }
+
+    /// Closes a file that the engine kept open, unless the core has it open too.
+    pub fn release(&mut self, uri: &str) -> Option<Value> {
+        let d = self.0.get_mut(uri)?;
+        d.kept = false;
+        if d.core {
+            return None;
+        }
+        self.0.remove(uri);
+        Some(json!({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}}))
     }
 
     /// Brings kept files up to date with the disk after `didChangeWatchedFiles`.
