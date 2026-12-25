@@ -24,7 +24,7 @@ enum ErasedType {
     /// A non-null `Int`, `Long`, …: the JVM's `int`, `long`, which a boxed
     /// `Long` (nullable, a Java `Long`, a type argument from Java) isn't —
     /// AssertJ's `isGreaterThan(long)` beside `isGreaterThan(ACTUAL)`.
-    Primitive(ItemLocation),
+    Primitive(QualifiedName),
     OwnTypeParameter(u32),
     TypeParameter(TypeParameterId),
     Function {
@@ -308,9 +308,13 @@ impl Types<'_> {
         const PRIMITIVES: [&str; 8] = [
             "Int", "Long", "Short", "Byte", "Double", "Float", "Boolean", "Char",
         ];
-        PRIMITIVES.iter().any(
-            |name| matches!(self.builtin(name), Ty::Class(primitive) if primitive.class == class),
-        )
+        // semadex: by name and not as this file's `Int`, because the modules of a multiplatform
+        // project each have their own standard library.
+        let tree = item_tree(self.db, class.container);
+        let item = tree.item(class.item);
+        item.parent.is_none()
+            && PRIMITIVES.contains(&item.name.as_str())
+            && tree.package.to_string() == "kotlin"
     }
 
     pub(super) fn same_signature(&self, nearer: &Member, farther: &Member) -> bool {
@@ -336,7 +340,9 @@ impl Types<'_> {
                 _ => false,
             };
             match (primitive, &ty) {
-                (true, Ty::Class(class)) => Some(ErasedType::Primitive(class.class)),
+                (true, Ty::Class(class)) => {
+                    Some(ErasedType::Primitive(self.qualified_name(class.class)))
+                }
                 // Common code sees an `expect` class, a platform its `actual`
                 // — maybe a type alias to another class: not compared.
                 (false, Ty::Class(class)) if self.is_multiplatform_class(class.class) => None,

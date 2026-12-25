@@ -143,6 +143,45 @@ pub struct LoadedProject {
     requested_jdk: Option<u32>,
     /// 各组工作区根用的 JDK（见 [`assign_platforms`]）
     pub platforms: PlatformPlan,
+    /// semadex: a build file is there and couldn't be read, so the source roots are guessed and
+    /// no library is known.
+    pub guessed: bool,
+    /// semadex: modules whose generated sources aren't there yet.
+    pub ungenerated: Vec<base_db::ModuleId>,
+}
+
+impl LoadedProject {
+    /// semadex: modules that miss classes: generated ones, those of a dependency that was not
+    /// found anywhere, and all of these a module they depend on misses.
+    pub fn incomplete_modules(&self) -> FxHashSet<base_db::ModuleId> {
+        let is_here = |dep: &UnresolvedDep| {
+            self.coordinates
+                .iter()
+                .any(|(_, group, artifact)| *group == dep.group && *artifact == dep.artifact)
+        };
+        let missing = self.unresolved.iter().filter(|dep| !is_here(dep));
+        let mut incomplete: FxHashSet<base_db::ModuleId> = missing
+            .map(|dep| dep.module)
+            .chain(self.ungenerated.iter().copied())
+            .collect();
+        loop {
+            let before = incomplete.len();
+            for (index, module) in self.graph.modules.iter().enumerate() {
+                let misses = module.dependencies.iter().any(|dep| match dep.target {
+                    DependencyTarget::Module(on) | DependencyTarget::ModuleTests(on) => {
+                        incomplete.contains(&on)
+                    }
+                    DependencyTarget::Library(_) => false,
+                });
+                if misses {
+                    incomplete.insert(base_db::ModuleId(index as u32));
+                }
+            }
+            if incomplete.len() == before {
+                return incomplete;
+            }
+        }
+    }
 }
 
 /// 没有显式配置 JDK 时按什么版本挑：Maven toolchain 写了版本就用它，否则取各模块语言级别
@@ -630,6 +669,7 @@ fn load_root(
 
     let pom = root.join("pom.xml");
     let mut unresolved = Vec::new();
+    let mut ungenerated = Vec::new();
     let mut coordinates = Vec::new();
     let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
@@ -642,7 +682,10 @@ fn load_root(
         match maven {
             Some(import) => {
                 messages.extend(import.messages);
-                for module in &import.modules {
+                for (index, module) in import.modules.iter().enumerate() {
+                    if maven::is_ungenerated(&module.root) {
+                        ungenerated.push(base_db::ModuleId(index as u32));
+                    }
                     build_files.push(module.root.join("pom.xml"));
                 }
                 unresolved = import.unresolved;
@@ -661,7 +704,7 @@ fn load_root(
                     "Cannot parse {}",
                     pom.display()
                 ));
-                build_files.push(pom);
+                build_files.push(pom.clone());
                 (ProjectKind::Plain, plain_graph(root))
             }
         }
@@ -672,6 +715,7 @@ fn load_root(
                 messages.extend(import.messages);
                 unresolved = import.unresolved;
                 coordinates = import.coordinates;
+                ungenerated = import.ungenerated;
                 let graph = ProjectGraph {
                     modules: import.modules,
                     libraries: import.libraries,
@@ -692,6 +736,8 @@ fn load_root(
         (ProjectKind::Plain, plain_graph(root))
     };
 
+    let guessed = kind == ProjectKind::Plain && (pom.is_file() || gradle::is_gradle_root(root));
+
     // 没有显式配置时按工程要求的版本重新挑
     let requested_jdk = if configured {
         None
@@ -710,6 +756,17 @@ fn load_root(
         );
     }
 
+    if !ungenerated.is_empty() {
+        let missing = ungenerated.iter().map(|module| {
+            let module = &graph.modules[module.0 as usize];
+            module.name.clone()
+        });
+        let missing = missing.collect::<Vec<_>>().join(", ");
+        messages.push(base_db::tr!(
+            "{missing}：构建生成的源码还不存在，找不到的类不报错。运行一次构建即可补全",
+            "{missing}: sources the build generates aren't there yet, so classes that can't be found are not reported. Run the build once to get them"
+        ));
+    }
     build_files.sort();
     build_files.dedup();
     LoadedProject {
@@ -722,6 +779,8 @@ fn load_root(
         versions,
         requested_jdk,
         platforms: PlatformPlan::default(),
+        guessed,
+        ungenerated,
     }
 }
 
@@ -1322,6 +1381,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             versions: FxHashMap::default(),
             requested_jdk: None,
             platforms: PlatformPlan::default(),
+            guessed: false,
+            ungenerated: Vec::new(),
         };
         return (empty, Vec::new());
     };
@@ -1352,6 +1413,9 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
                 merged.unresolved.push(dep);
             }
         }
+        for module in project.ungenerated {
+            merged.ungenerated.extend(renumber(module, &merged.graph));
+        }
         for (module, group, artifact) in project.coordinates {
             if let Some(module) = renumber(module, &merged.graph) {
                 merged.coordinates.push((module, group, artifact));
@@ -1362,6 +1426,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
                 merged.messages.push(message);
             }
         }
+        merged.guessed |= project.guessed;
         merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);

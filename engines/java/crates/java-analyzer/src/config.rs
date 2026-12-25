@@ -36,6 +36,9 @@ pub struct UserConfig {
     /// 格式化的代码风格，键和 `.editorconfig` 里的相同（`indent_size`、`ij_java_brace_style`……），
     /// 值可以是字符串、数字或布尔值。覆盖编辑器传来的缩进设置，工程里的 `.editorconfig` 又覆盖它
     pub format: serde_json::Map<String, serde_json::Value>,
+    /// semadex: the folder the Kotlin engine writes the workspace's Kotlin files to as Java
+    /// (`semadex/javaStubs`), read as source roots of their modules.
+    pub kotlin_stubs: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

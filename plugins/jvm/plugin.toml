@@ -11,7 +11,9 @@ roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle
 watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
 exclude = ['/src/[^/]+/resources/']
 # Without this, projects of more than 3,000 files are left out of whole-project checks.
-initialization-options = { diagnostics = { workspace = true } }
+initialization-options = { diagnostics = { workspace = true }, kotlinStubs = "{stubs}" }
+# Java sees the project's Kotlin classes through what the Kotlin engine writes down for it.
+stubs = { from = "kotlin", request = "semadex/javaStubs", files = ["kt"] }
 
 [[engine]]
 id = "kotlin"

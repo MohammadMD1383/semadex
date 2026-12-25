@@ -2184,3 +2184,68 @@ package x
     assert_eq!(found_in(vec![0, 1]), ["/nowhere/late.jar"]);
     let _ = std::fs::remove_dir_all(&store);
 }
+
+#[test]
+fn functions_of_one_name_in_several_libraries_are_overloads() {
+    use base_db::{ArchiveKind, ArchiveStamp, IndexedLibrary, IndexedPackage, LibrarySource};
+
+    use crate::library_tree_store::KeptTree;
+    use crate::{ItemContainer, def_map::visible_top_level};
+
+    let declares = Fixture::parse("\n//- /src/lib/Make.kt\npackage lib\nfun make() {}\n");
+    let database = &declares.database;
+    let tree = (*file_item_tree(database, database.all_files()[0])).clone();
+    let store = std::env::temp_dir().join(format!("kotlin-analyzer-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    let stamp = ArchiveStamp {
+        modified: None,
+        length: 1,
+    };
+    let name = intern::Name::new("make");
+    // An older version of `one.jar` has the same facade class.
+    let libraries = [
+        ("one", "lib/OneKt"),
+        ("two", "lib/TwoKt"),
+        ("old", "lib/OneKt"),
+    ];
+    let sources = libraries.map(|(archive, facade)| {
+        let source = LibrarySource {
+            archive: std::path::PathBuf::from(format!("/nowhere/{archive}.jar")),
+            kind: ArchiveKind::Jar,
+            sources: None,
+        };
+        let mut tree = tree.clone();
+        let item = tree.named(None, name)[0];
+        tree.compiled_classes = Box::new([(item, facade.into())]);
+        KeptTree::new(&store, &source, stamp, &Path::parse("lib")).write(&tree);
+        let indexed = IndexedLibrary {
+            packages: vec![IndexedPackage {
+                package: Path::parse("lib"),
+                names: vec![name],
+                entries: Vec::new(),
+                module: None,
+            }],
+            stamp,
+        };
+        (source, indexed)
+    });
+    let mut parsed = Fixture::parse("\n//- /app/x/Use.kt\npackage x\n");
+    parsed.database.set_library_tree_store(Some(store.clone()));
+    parsed
+        .database
+        .set_libraries(sources.to_vec(), vec![vec![0, 1, 2]], None);
+    let db = &parsed.database;
+    let found = visible_top_level(db, db.all_files()[0], &Path::parse("lib"), name);
+    let archives: Vec<String> = found
+        .iter()
+        .map(|location| match location.container {
+            ItemContainer::Library(package) => {
+                let source = package.library(db).source(db);
+                source.archive.display().to_string()
+            }
+            ItemContainer::File(_) => "a file".to_owned(),
+        })
+        .collect();
+    assert_eq!(archives, ["/nowhere/one.jar", "/nowhere/two.jar"]);
+    let _ = std::fs::remove_dir_all(&store);
+}

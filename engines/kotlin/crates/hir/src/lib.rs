@@ -19,7 +19,7 @@ pub use hir_def::expect_actual::{
 pub use hir_def::item_tree::OptInLevel;
 pub use hir_def::item_tree::{
     ClassKind, Import, ImportTarget, Item, ItemId, ItemKind, ItemRanges, ItemSourceMap, ItemTree,
-    Modifiers, Parameter, Signature, TypeArgument, TypeRef, Visibility,
+    Modifiers, Parameter, Signature, TypeArgument, TypeRef, TypeSegment, Variance, Visibility,
 };
 pub use hir_def::item_tree::{Deprecation, DeprecationLevel};
 pub use hir_def::library::{
@@ -51,7 +51,10 @@ pub use hir_ty::opt_in::{OptInUse, opt_in_uses};
 pub use hir_ty::overrides::{
     direct_subclasses, implementations, overridden_directly, override_family,
 };
-pub use hir_ty::ty::ClassType;
+// semadex: what the Java stubs are written from.
+pub use hir_ty::members::class_substitution;
+pub use hir_ty::signature::{Callable, CallableSignature, ParameterSignature};
+pub use hir_ty::ty::{ClassType, FunctionType, Substitution, TypeParameterId};
 pub use hir_ty::type_references::{TypeReference, type_references};
 pub use hir_ty::{
     Nullability, Ty, TypePart, display as display_type, display_parts as display_type_parts,
@@ -71,6 +74,17 @@ pub fn compiler_options(db: &dyn SourceDatabase, file: SourceFile) -> CompilerOp
             .clone(),
         None => CompilerOptions::default(),
     }
+}
+
+/// semadex: `type_ref`, written in the signature of `declaration`, as a type.
+pub fn written_type(
+    db: &dyn SourceDatabase,
+    from: SourceFile,
+    declaration: ItemLocation,
+    type_ref: &TypeRef,
+) -> Ty {
+    let scope = hir_ty::TypeScope::of_declaration(db, from, declaration);
+    hir_ty::lower_type(db, scope, type_ref)
 }
 
 pub fn type_ref_text(type_ref: &TypeRef) -> String {

@@ -1015,7 +1015,13 @@ impl Inferrer<'_> {
     /// `x = value` makes a local `var` what was assigned: `var t: T? =
     /// null; t = load()` is a `T` after it. A value of a type that doesn't
     /// fit, or isn't known, leaves it its declared type.
+    ///
+    /// semadex: and so is a stable property (`this.t = load()` in an `init`).
     fn narrow_assigned(&mut self, target: SyntaxNode<'_>, assigned: &Ty) {
+        if let Some(property) = self.assigned_property(target) {
+            self.assign(property, assigned);
+            return;
+        }
         let children: Vec<SyntaxNode<'_>> = named_children(target).collect();
         let [name] = children[..] else {
             return;

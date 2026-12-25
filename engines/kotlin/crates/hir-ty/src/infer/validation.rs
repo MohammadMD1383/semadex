@@ -178,8 +178,9 @@ fn reassigned(facts: &BodyFacts<'_, '_>, target: SyntaxNode<'_>) -> Option<TextR
 /// T` given one later): neither an initializer nor a delegate.
 fn declared_without_value(facts: &BodyFacts<'_, '_>, name: TextRange) -> bool {
     let root = facts.parse.root();
+    // semadex: named, because a name such as `open` has the keyword as a node of its own in it.
     let property = root
-        .descendant_for_byte_range(name.start as usize, name.end as usize)
+        .named_descendant_for_byte_range(name.start as usize, name.end as usize)
         .and_then(|name| name.parent())
         .filter(|declaration| declaration.kind() == "variable_declaration")
         .and_then(|declaration| declaration.parent())
