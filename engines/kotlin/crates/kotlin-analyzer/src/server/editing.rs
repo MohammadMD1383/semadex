@@ -397,6 +397,7 @@ pub(super) fn workspace_edit(
     change: ide::SourceChange,
 ) -> ide::Cancellable<lsp_types::WorkspaceEdit> {
     let mut document_edits = Vec::new();
+    let created = change.created;
     for (file, edits) in change.edits {
         let (Some(text), Some(uri)) = (
             snapshot.analysis.file_text(file)?,
@@ -419,6 +420,38 @@ pub(super) fn workspace_edit(
                     })
                 })
                 .collect(),
+        });
+    }
+    // semadex: files that a refactoring creates.
+    if !created.is_empty() {
+        use lsp_types::{DocumentChangeOperation as Operation, ResourceOp};
+        let mut operations: Vec<Operation> =
+            document_edits.into_iter().map(Operation::Edit).collect();
+        for (path, new_text) in created {
+            let Some(uri) = convert::uri_of(&path) else {
+                continue;
+            };
+            operations.push(Operation::Op(ResourceOp::Create(lsp_types::CreateFile {
+                uri: uri.clone(),
+                options: None,
+                annotation_id: None,
+            })));
+            let start = lsp_types::Position::new(0, 0);
+            let range = lsp_types::Range::new(start, start);
+            operations.push(Operation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri,
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range,
+                    new_text,
+                })],
+            }));
+        }
+        return Ok(lsp_types::WorkspaceEdit {
+            document_changes: Some(lsp_types::DocumentChanges::Operations(operations)),
+            ..lsp_types::WorkspaceEdit::default()
         });
     }
     Ok(lsp_types::WorkspaceEdit {

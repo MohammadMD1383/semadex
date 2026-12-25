@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// AT is file:line:name, file:line:column, or a symbol: Type, Type#member, pkg.Type, file#name.
 ///
 /// Exit codes: 0 ok, 1 nothing found or problems found, 2 ambiguous, 3 usage, 4 no plugin for this, 5 file error,
-/// 6 internal error.
+/// 6 internal error, 7 no answer in time (--within).
 #[derive(Parser)]
 #[command(version, max_term_width = 100)]
 struct Cli {
@@ -25,6 +25,9 @@ struct Cli {
     /// Longest list to print, 0 for no limit
     #[arg(long, global = true, default_value_t = ops::DEFAULT_LIMIT)]
     limit: usize,
+    /// Seconds to wait at most, such as while an engine loads a large project; it goes on loading
+    #[arg(long, global = true, value_name = "SECONDS")]
+    within: Option<u64>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -387,7 +390,7 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         return Ok(0);
     }
     let (op, params) = request(cli.command);
-    let params = with(params, json!({"cwd": cwd, "limit": cli.limit}));
+    let params = with(params, json!({"cwd": cwd, "limit": cli.limit, "within": cli.within}));
     let v = daemon::call(&daemon::root_for(&cwd)?, op, &params)?;
     show(op, &v);
     let failed = match op {

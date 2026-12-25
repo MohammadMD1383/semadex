@@ -1,0 +1,904 @@
+//! semadex: refactorings and conversions of Kotlin code, for `textDocument/codeAction`.
+//!
+//! An assist looks at the selected code and says what it would do, or why it can't. It is made
+//! again with the name that was chosen when it is resolved.
+
+mod convert;
+mod extract;
+mod inline;
+mod members;
+mod quickfix;
+mod relocate;
+mod signature;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use hir::{
+    FileId, InferenceResult, ItemLocation, Language, Local, LocalId, Reference, RootDatabase,
+    SourceDatabase, SourceFile, Ty,
+};
+use syntax::{Parse, SyntaxNode, TextRange};
+
+use crate::diagnostics::TextEdit;
+use crate::diagnostics::imports::ImportPlacement;
+use crate::references::SourceChange;
+
+/// What can be done with the selected code.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Assist {
+    /// To ask for its change.
+    pub id: &'static str,
+    pub title: String,
+    /// As LSP names it, such as `refactor.extract`.
+    pub kind: &'static str,
+    /// The name it gives to something new, which can be another one.
+    pub new_name: Option<String>,
+    /// Why it can't be done here.
+    pub disabled: Option<String>,
+}
+
+/// An assist with what it changes.
+struct Offer {
+    assist: Assist,
+    change: SourceChange,
+}
+
+type Change = Result<SourceChange, String>;
+
+impl Offer {
+    fn new(id: &'static str, title: &str, kind: &'static str, change: Change) -> Offer {
+        // A type that isn't known has no way to be written.
+        let change = change.and_then(|change| {
+            let mut edits = change.edits.iter().flat_map(|(_, edits)| edits);
+            match edits.any(|edit| edit.new_text.contains("{error}")) {
+                true => Err("a type it has to write isn't known".to_owned()),
+                false => Ok(change),
+            }
+        });
+        let (change, disabled) = match change {
+            Ok(change) => (change, None),
+            Err(why) => (SourceChange::default(), Some(why)),
+        };
+        Offer {
+            assist: Assist {
+                id,
+                title: title.to_owned(),
+                kind,
+                new_name: None,
+                disabled,
+            },
+            change,
+        }
+    }
+
+    fn named(mut self, name: &str) -> Offer {
+        self.assist.new_name = Some(name.to_owned());
+        self
+    }
+}
+
+/// The selected code, and everything to answer questions about it.
+struct Context<'db> {
+    db: &'db RootDatabase,
+    source: SourceFile,
+    parse: Arc<Parse>,
+    inference: Arc<InferenceResult>,
+    /// Without the space around it.
+    range: TextRange,
+    /// The name that was chosen.
+    name: Option<String>,
+    /// Whether the change is wanted, not only what there is to choose from.
+    chosen: bool,
+}
+
+type Make = fn(&Context<'_>) -> Vec<Offer>;
+
+/// What makes offers, with how their ids start.
+const ASSISTS: [(&[&str], Make); 9] = [
+    (&["fix.", "create."], quickfix::offers),
+    (&["implement", "override"], members::offers),
+    (&["extract.variable"], |c| {
+        extract::variable(c).into_iter().collect()
+    }),
+    (&["extract.constant"], |c| {
+        extract::constant(c).into_iter().collect()
+    }),
+    (&["extract.function"], |c| {
+        extract::function(c).into_iter().collect()
+    }),
+    (&["inline"], |c| inline::inline(c).into_iter().collect()),
+    (&["signature"], |c| {
+        signature::change(c).into_iter().collect()
+    }),
+    (&["delete"], |c| signature::delete(c).into_iter().collect()),
+    (&[""], convert::offers),
+];
+
+/// What can be done with the code in `range` of `file`.
+pub(crate) fn assists(db: &RootDatabase, file: FileId, range: TextRange) -> Vec<Assist> {
+    let Some(context) = Context::new(db, file, range, None) else {
+        return Vec::new();
+    };
+    let offers = ASSISTS.iter().flat_map(|(_, make)| make(&context));
+    offers.map(|offer| offer.assist).collect()
+}
+
+/// The change of the assist `id`, with the name that was chosen.
+pub(crate) fn resolve(
+    db: &RootDatabase,
+    file: FileId,
+    range: TextRange,
+    id: &str,
+    name: Option<&str>,
+) -> Change {
+    let context = Context::new(db, file, range, name.map(str::to_owned));
+    let mut context = context.ok_or("not a Kotlin file of the project without syntax errors")?;
+    context.chosen = true;
+    let mut makers = ASSISTS.iter();
+    let maker = makers.find(|(ids, _)| ids.iter().any(|start| id.starts_with(start)));
+    let offers = maker.map_or_else(Vec::new, |(_, make)| make(&context));
+    let offer = offers.into_iter().find(|offer| offer.assist.id == id);
+    let offer = offer.ok_or("the code has changed; ask for the fixes again")?;
+    match offer.assist.disabled {
+        Some(why) => Err(why),
+        None => Ok(offer.change),
+    }
+}
+
+impl<'db> Context<'db> {
+    fn new(
+        db: &'db RootDatabase,
+        file: FileId,
+        range: TextRange,
+        name: Option<String>,
+    ) -> Option<Context<'db>> {
+        let source = db.source_file(file)?;
+        let parse = hir::parse(db, source);
+        if source.language(db) != Language::Kotlin || !parse.errors().is_empty() {
+            return None;
+        }
+        let text = parse.text().get(range.as_range())?;
+        let start = range.start as usize + (text.len() - text.trim_start().len());
+        let end = (range.end as usize - (text.len() - text.trim_end().len())).max(start);
+        let start = if text.trim().is_empty() {
+            range.start as usize
+        } else {
+            start
+        };
+        Some(Context {
+            db,
+            source,
+            inference: hir::infer_file(db, source),
+            range: TextRange::new(start, end.max(start)),
+            parse,
+            name,
+            chosen: false,
+        })
+    }
+
+    fn text(&self, node: SyntaxNode<'_>) -> &str {
+        self.parse.text_of(node)
+    }
+
+    /// The outermost node that is exactly the selected code.
+    fn selected(&self) -> Option<SyntaxNode<'_>> {
+        let (start, end) = (self.range.start as usize, self.range.end as usize);
+        let mut node = self
+            .parse
+            .root()
+            .named_descendant_for_byte_range(start, end)?;
+        if TextRange::of(node) != self.range {
+            return None;
+        }
+        while let Some(parent) = node.parent().filter(|p| TextRange::of(*p) == self.range) {
+            node = parent;
+        }
+        Some(node)
+    }
+
+    fn file(&self) -> FileId {
+        self.source.file_id(self.db)
+    }
+
+    fn change(&self, edits: Vec<TextEdit>) -> SourceChange {
+        SourceChange {
+            edits: vec![(self.file(), edits)],
+            created: Vec::new(),
+        }
+    }
+
+    /// The chosen name if it can be one.
+    fn name_or(&self, suggested: &str) -> Result<String, String> {
+        let Some(name) = &self.name else {
+            return Ok(suggested.to_owned());
+        };
+        match syntax::names::is_plain_identifier(name) {
+            true => Ok(name.clone()),
+            false => Err(format!("`{name}` isn't a valid Kotlin name")),
+        }
+    }
+
+    /// The node of a name.
+    fn node_at(&self, range: TextRange) -> Option<SyntaxNode<'_>> {
+        let (start, end) = (range.start as usize, range.end as usize);
+        self.parse
+            .root()
+            .named_descendant_for_byte_range(start, end)
+    }
+
+    /// The name the selection is about: the one there, or that of the declaration that is
+    /// selected or starts in its line.
+    fn target_name(&self) -> Option<SyntaxNode<'_>> {
+        let start = self.range.start as usize;
+        let end = (self.range.end as usize)
+            .max(start + 1)
+            .min(self.parse.text().len());
+        let there = self
+            .parse
+            .root()
+            .named_descendant_for_byte_range(start, end)?;
+        let is_word = |n: SyntaxNode<'_>| is_name(n) || n.kind() == "type_identifier";
+        if is_word(there) {
+            return Some(there);
+        }
+        let first = self
+            .parse
+            .root()
+            .named_descendant_for_byte_range(start, start + 1)?;
+        let mut around = ancestors(first).filter(|n| n.start_byte() == start);
+        let declaration = around.find(|n| n.kind().ends_with("_declaration"))?;
+        if declaration.end_byte() < self.range.end as usize {
+            return None;
+        }
+        let variable =
+            syntax::named_children(declaration).find(|n| n.kind() == "variable_declaration");
+        syntax::named_children(variable.unwrap_or(declaration)).find(|n| is_word(*n))
+    }
+
+    /// The type of an expression, with the smart casts there.
+    fn type_of(&self, expression: SyntaxNode<'_>) -> Option<Ty> {
+        let range = TextRange::of(expression).as_range();
+        let text = self.parse.text();
+        let before = &text[..range.start];
+        let probe = format!("{before}({}).{}", &text[range.clone()], hir::PLACEHOLDER);
+        let offset = probe.len() - hir::PLACEHOLDER.len();
+        let probed = format!("{probe}{}", &text[range.end..]);
+        let scope =
+            hir::completion_scope(self.db, self.source, probed.into(), offset as u32, false)?;
+        match scope.qualifier? {
+            hir::Qualifier::Value(ty) if !ty.has_unknown_part() && !ty.is_error() => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// What is visible at a name: the locals with their smart casts, and the receivers.
+    fn scope_at(&self, name: SyntaxNode<'_>) -> Option<hir::CompletionScope> {
+        let text = self.parse.shared_text().clone();
+        hir::completion_scope(self.db, self.source, text, name.start_byte() as u32, false)
+    }
+
+    /// A type as it is written in this file, and what has to be imported for it.
+    fn written(&self, ty: &Ty) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut imports = Vec::new();
+        for part in hir::display_type_parts(self.db, ty) {
+            text.push_str(&part.text);
+            if let Some(import) = part.class.and_then(|class| self.import_of(class)) {
+                imports.push(import);
+            }
+        }
+        // `T!`, a type of Java, can't be written.
+        (text.replace('!', ""), imports)
+    }
+
+    /// What to import to name a top-level declaration here, unless that is possible already.
+    fn import_of(&self, declaration: ItemLocation) -> Option<String> {
+        let tree = hir::item_tree(self.db, declaration.container);
+        let mut item = declaration.item;
+        while let Some(parent) = tree.item(item).parent {
+            item = parent;
+        }
+        let name = tree.item(item).name;
+        let path = hir::Path::new([name]);
+        let there = hir::resolve_type_path(self.db, self.source, &path, self.range.start as usize);
+        let outer = ItemLocation {
+            item,
+            ..declaration
+        };
+        let known = match there {
+            hir::Resolution::Declaration(found) => found == outer,
+            _ => false,
+        };
+        let package = tree.package.to_string();
+        (!known && !package.is_empty()).then(|| format!("{package}.{name}"))
+    }
+
+    fn import_edits(&self, mut imports: Vec<String>) -> Vec<TextEdit> {
+        imports.sort();
+        imports.dedup();
+        if imports.is_empty() {
+            return Vec::new();
+        }
+        vec![ImportPlacement::of(&self.parse).edit_all(&imports)]
+    }
+
+    /// The local that a name in a body means.
+    fn local(&self, name: SyntaxNode<'_>) -> Option<(LocalId, &Local)> {
+        match self.inference.name_at(name.start_byte() as u32)?.reference {
+            Reference::Local(id) => Some((id, self.inference.local(id))),
+            _ => None,
+        }
+    }
+
+    fn declaration(&self, name: SyntaxNode<'_>) -> Option<ItemLocation> {
+        match self.inference.name_at(name.start_byte() as u32)?.reference {
+            Reference::Declaration(location) => Some(location),
+            _ => None,
+        }
+    }
+
+    /// The space a line starts with.
+    fn indent(&self, offset: usize) -> &str {
+        let text = self.parse.text();
+        let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let line = &text[start..];
+        &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+    }
+}
+
+fn insert(at: usize, text: impl Into<String>) -> TextEdit {
+    TextEdit {
+        range: TextRange::new(at, at),
+        new_text: text.into(),
+    }
+}
+
+fn replace(node: SyntaxNode<'_>, text: impl Into<String>) -> TextEdit {
+    TextEdit {
+        range: TextRange::of(node),
+        new_text: text.into(),
+    }
+}
+
+/// The node and what it is in, from the inside out.
+fn ancestors(node: SyntaxNode<'_>) -> impl Iterator<Item = SyntaxNode<'_>> {
+    std::iter::successors(Some(node), |node| node.parent())
+}
+
+fn is_name(node: SyntaxNode<'_>) -> bool {
+    matches!(node.kind(), "simple_identifier" | "interpolated_identifier")
+}
+
+/// Whether an assignment writes this variable, not only something in its value.
+fn is_reassigned(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
+    node.next_named_sibling().is_none()
+        && crate::references::is_written(&context.parse, TextRange::of(node))
+}
+
+/// Whether the node gives a value where it is.
+fn is_expression(node: SyntaxNode<'_>) -> bool {
+    let kind = node.kind();
+    let parent = node.parent().map_or("", |p| p.kind());
+    match kind {
+        "simple_identifier" => {
+            let first = node.prev_named_sibling().is_none();
+            match parent {
+                "navigation_suffix"
+                | "variable_declaration"
+                | "parameter"
+                | "class_parameter"
+                | "function_declaration"
+                | "identifier"
+                | "callable_reference"
+                | "import_header"
+                | "directly_assignable_expression"
+                | "catch_block"
+                | "enum_entry" => false,
+                // The name of a named argument.
+                "value_argument" => {
+                    !syntax::has_token(node.parent().unwrap_or(node), "=") || !first
+                }
+                "call_expression" => false,
+                _ => true,
+            }
+        }
+        "jump_expression" | "directly_assignable_expression" => false,
+        "interpolated_expression" => false,
+        "parenthesized_expression"
+        | "string_literal"
+        | "integer_literal"
+        | "long_literal"
+        | "hex_literal"
+        | "bin_literal"
+        | "unsigned_literal"
+        | "real_literal"
+        | "boolean_literal"
+        | "character_literal"
+        | "null_literal"
+        | "lambda_literal"
+        | "object_literal"
+        | "callable_reference"
+        | "collection_literal"
+        | "anonymous_function" => true,
+        _ => {
+            // `x.name` of `x.name()` is no value.
+            let is_called = parent == "call_expression" && node.prev_named_sibling().is_none();
+            kind.ends_with("_expression")
+                && parent != "directly_assignable_expression"
+                && !(is_called && kind == "navigation_expression")
+        }
+    }
+}
+
+/// An `override` of something that isn't found, as the class above comes from a missing library.
+fn overrides_unknown(context: &Context<'_>, item: hir::ItemId) -> Result<(), String> {
+    let tree = hir::file_item_tree(context.db, context.source);
+    let location = hir::ItemLocation::in_file(context.source, item);
+    let says_so = tree.item(item).modifiers.contains(hir::Modifiers::OVERRIDE);
+    if says_so && hir::overridden_directly(context.db, location).is_empty() {
+        return Err("it overrides something that isn't found".to_owned());
+    }
+    Ok(())
+}
+
+/// More members at the end of a class body.
+fn at_end(context: &Context<'_>, body: SyntaxNode<'_>, code: &str, indent: &str) -> TextEdit {
+    let close = body.end_byte() - 1;
+    let before = context.parse.text()[..close].trim_end();
+    // The entries of an enum end with a `;` when there is more.
+    let last = syntax::named_children(body).last();
+    let ends_entries = body.kind() == "enum_class_body"
+        && last.is_none_or(|n| n.kind() == "enum_entry")
+        && !before.ends_with(';');
+    let gap = match (ends_entries, before.ends_with('{')) {
+        (true, _) => ";\n\n",
+        (false, true) => "\n",
+        (false, false) => "\n\n",
+    };
+    TextEdit {
+        range: TextRange::new(before.len(), close),
+        new_text: format!("{gap}{code}\n{indent}"),
+    }
+}
+
+fn syntax_has(node: SyntaxNode<'_>, kind: &str) -> bool {
+    syntax::descendants(node).any(|n| n.kind() == kind)
+}
+
+/// The names in a piece of code, those of declarations and arguments included.
+fn names(node: SyntaxNode<'_>) -> impl Iterator<Item = SyntaxNode<'_>> {
+    syntax::descendants(node).filter(|n| is_name(*n))
+}
+
+/// Whether a name is the start of a chain and not what comes after a dot.
+fn is_unqualified(name: SyntaxNode<'_>) -> bool {
+    name.parent()
+        .is_none_or(|p| p.kind() != "navigation_suffix")
+}
+
+/// `orderTotal` for `order.getOrderTotal()`, or a name after the kind of value.
+fn suggested_name(context: &Context<'_>, expression: SyntaxNode<'_>) -> String {
+    let mut node = expression;
+    let word = loop {
+        let last = syntax::named_children(node).last();
+        match (node.kind(), last) {
+            ("call_expression", _)
+            | ("postfix_expression", _)
+            | ("as_expression", _)
+            | ("indexing_expression", _) => match syntax::named_children(node).next() {
+                Some(first) => node = first,
+                None => break "",
+            },
+            (
+                "navigation_expression" | "navigation_suffix" | "parenthesized_expression",
+                Some(l),
+            ) => {
+                node = l;
+            }
+            ("simple_identifier", _) => break context.text(node),
+            ("string_literal", _) => break "text",
+            ("integer_literal" | "real_literal" | "long_literal", _) => break "number",
+            ("equality_expression" | "comparison_expression" | "check_expression", _)
+            | ("conjunction_expression" | "disjunction_expression" | "prefix_expression", _) => {
+                break "condition";
+            }
+            ("lambda_literal", _) => break "block",
+            ("collection_literal", _) => break "items",
+            _ => break "",
+        }
+    };
+    let word = ["get", "to", "as", "create", "build", "find", "load"]
+        .iter()
+        .find_map(|p| {
+            word.strip_prefix(p)
+                .filter(|r| r.starts_with(char::is_uppercase))
+        })
+        .unwrap_or(word);
+    let mut letters = word.trim_matches('`').chars();
+    let name = match letters.next() {
+        Some(first) => first.to_lowercase().chain(letters).collect(),
+        None => "value".to_owned(),
+    };
+    let name = match syntax::names::is_plain_identifier(&name) {
+        true => name,
+        false => "value".to_owned(),
+    };
+    // Nothing in the declaration around it may have that name already.
+    let around = ancestors(expression)
+        .filter(|n| n.kind().ends_with("_declaration"))
+        .last();
+    let around = around.unwrap_or(context.parse.root());
+    let free = names(around).filter(|n| is_unqualified(*n));
+    let taken: Vec<&str> = free.map(|n| context.text(n)).collect();
+    unique(&name, |name| taken.contains(&name))
+}
+
+fn unique(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_owned();
+    }
+    let numbered = (2..).map(|n| format!("{name}{n}"));
+    numbered.into_iter().find(|n| !taken(n)).unwrap_or_default()
+}
+
+/// `code` with the indentation `to` instead of `from`. `start` is where the code starts in its
+/// file; the lines in `literal` stay as they are, because they are text.
+fn reindented(code: &str, start: usize, from: &str, to: &str, literal: &[TextRange]) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut at = start;
+    for (i, line) in code.split_inclusive('\n').enumerate() {
+        let is_text = literal
+            .iter()
+            .any(|r| (r.start as usize) < at && at < r.end as usize);
+        match line.strip_prefix(from) {
+            Some(rest) if i > 0 && !is_text && !line.trim().is_empty() => {
+                out.push_str(to);
+                out.push_str(rest);
+            }
+            _ => out.push_str(line),
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// The strings of a piece of code that go over several lines.
+fn long_strings(context: &Context<'_>, node: SyntaxNode<'_>) -> Vec<TextRange> {
+    syntax::descendants(node)
+        .filter(|n| n.kind() == "string_literal" && context.text(*n).contains('\n'))
+        .map(TextRange::of)
+        .collect()
+}
+
+/// The lines that `range` is in, when nothing else is in them, with the last line break.
+fn whole_lines(text: &str, range: TextRange) -> TextRange {
+    let (start, end) = (range.start as usize, range.end as usize);
+    let line = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let next = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
+    match text[line..start].trim().is_empty() && text[end..next].trim().is_empty() {
+        true => TextRange::new(line, next),
+        false => range,
+    }
+}
+
+/// Changes to several files.
+struct Changes<'a, 'db> {
+    /// Where the change starts from.
+    from: &'a Context<'db>,
+    contexts: Vec<(FileId, std::rc::Rc<Context<'db>>)>,
+    edits: Vec<(FileId, Vec<TextEdit>)>,
+    imports: Vec<(FileId, Vec<String>)>,
+    created: Vec<(std::path::PathBuf, String)>,
+    /// The code that a file has the imports for, by where it starts.
+    imported: Vec<(FileId, usize)>,
+}
+
+impl<'a, 'db> Changes<'a, 'db> {
+    fn new(from: &'a Context<'db>) -> Changes<'a, 'db> {
+        Changes {
+            from,
+            contexts: Vec::new(),
+            edits: Vec::new(),
+            imports: Vec::new(),
+            created: Vec::new(),
+            imported: Vec::new(),
+        }
+    }
+
+    fn context(&mut self, file: FileId) -> Result<std::rc::Rc<Context<'db>>, String> {
+        if let Some((_, known)) = self.contexts.iter().find(|(f, _)| *f == file) {
+            return Ok(known.clone());
+        }
+        let range = TextRange::new(0, 0);
+        let context = Context::new(self.from.db, file, range, None);
+        let context = context.ok_or_else(|| {
+            let source = self.from.db.source_file(file);
+            let package = source.map(|source| {
+                let tree = hir::file_item_tree(self.from.db, source);
+                tree.package.to_string()
+            });
+            format!(
+                "a file of `{}` uses it and has code that isn't understood",
+                package.unwrap_or_default()
+            )
+        })?;
+        self.contexts.push((file, std::rc::Rc::new(context)));
+        Ok(self.contexts[self.contexts.len() - 1].1.clone())
+    }
+
+    fn edit(&mut self, file: FileId, edit: TextEdit) {
+        match self.edits.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, edits)) => edits.push(edit),
+            None => self.edits.push((file, vec![edit])),
+        }
+    }
+
+    fn remove_line(&mut self, file: FileId, range: TextRange) -> Result<(), String> {
+        let context = self.context(file)?;
+        let text = context.parse.text();
+        let start = text[..range.start as usize]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        let end = text[start..]
+            .find('\n')
+            .map_or(text.len(), |i| start + i + 1);
+        let range = TextRange::new(start, end);
+        let new_text = String::new();
+        self.edit(file, TextEdit { range, new_text });
+        Ok(())
+    }
+
+    /// Lets `file` use the names of `code`, which is moved there from `owner`.
+    fn import_for(
+        &mut self,
+        owner: &Context<'_>,
+        code: SyntaxNode<'_>,
+        file: FileId,
+    ) -> Result<(), String> {
+        // Once is enough for all the uses in a file.
+        let done = (file, code.start_byte());
+        if self.imported.contains(&done) {
+            return Ok(());
+        }
+        self.imported.push(done);
+        let there = self.context(file)?;
+        let package = hir::file_item_tree(there.db, there.source)
+            .package
+            .to_string();
+        let known = imports_in(&there);
+        let carried = carried_imports(owner, code);
+        for declaration in names_of_others(owner, code)? {
+            let name = hir::item_tree(owner.db, declaration.container)
+                .item(declaration.item)
+                .name;
+            if carried.iter().any(|(word, _)| *word == name.to_string()) {
+                continue;
+            }
+            if let Some(import) = there.import_of(declaration) {
+                self.import(file, import);
+            }
+        }
+        for (_, import) in carried {
+            if !known.iter().any(|(_, k)| *k == import) && !is_directly_in(&import, &package) {
+                self.import(file, import);
+            }
+        }
+        Ok(())
+    }
+
+    /// What a new file of `package` imports for `code`.
+    fn imports_of(
+        &self,
+        owner: &Context<'_>,
+        code: SyntaxNode<'_>,
+        package: &str,
+    ) -> Result<Vec<String>, String> {
+        let carried = carried_imports(owner, code);
+        let mut out = Vec::new();
+        for declaration in names_of_others(owner, code)? {
+            let tree = hir::item_tree(owner.db, declaration.container);
+            let name = tree.item(declaration.item).name.to_string();
+            let from = tree.package.to_string();
+            let implied = hir::DEFAULT_IMPORT_PACKAGES.contains(&from.as_str())
+                || hir::PLATFORM_DEFAULT_IMPORT_PACKAGES.contains(&from.as_str());
+            let is_carried = carried.iter().any(|(word, _)| *word == name);
+            if from != package && !from.is_empty() && !implied && !is_carried {
+                out.push(format!("{from}.{name}"));
+            }
+        }
+        let carried = carried.into_iter().map(|(_, import)| import);
+        out.extend(carried.filter(|import| !is_directly_in(import, package)));
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn import(&mut self, file: FileId, import: String) {
+        match self.imports.iter_mut().find(|(f, _)| *f == file) {
+            Some((_, imports)) => imports.push(import),
+            None => self.imports.push((file, vec![import])),
+        }
+    }
+
+    fn create(&mut self, path: &std::path::Path, text: String) {
+        self.created.push((path.to_owned(), text));
+    }
+
+    fn finish(mut self) -> SourceChange {
+        for (file, imports) in std::mem::take(&mut self.imports) {
+            if let Ok(context) = self.context(file) {
+                for edit in context.import_edits(imports) {
+                    self.edit(file, edit);
+                }
+            }
+        }
+        let (edits, created) = (self.edits, self.created);
+        SourceChange { edits, created }
+    }
+}
+
+/// Where a declaration starts, with the comments that belong to it.
+fn first_byte(context: &Context<'_>, node: SyntaxNode<'_>) -> usize {
+    let text = context.parse.text();
+    let mut start = node;
+    while let Some(before) = start
+        .prev_sibling()
+        .filter(|n| n.kind().ends_with("_comment"))
+    {
+        if text[before.end_byte()..start.start_byte()]
+            .matches('\n')
+            .count()
+            != 1
+        {
+            break;
+        }
+        start = before;
+    }
+    start.start_byte()
+}
+
+/// What a file imports by name: the name it has there, and the import.
+fn imports_in(context: &Context<'_>) -> Vec<(String, String)> {
+    let headers = syntax::descendants(context.parse.root()).filter(|n| n.kind() == "import_header");
+    let mut out = Vec::new();
+    for header in headers {
+        let import = context.text(header).trim_start_matches("import").trim();
+        let import = import
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(';')
+            .trim();
+        let import = import.replace('`', "");
+        let name = import.rsplit([' ', '.']).next().unwrap_or("").to_owned();
+        if name != "*" {
+            out.push((name, import));
+        }
+    }
+    out
+}
+
+/// The imports of `owner` that `code` needs.
+fn carried_imports(owner: &Context<'_>, code: SyntaxNode<'_>) -> Vec<(String, String)> {
+    let is_word = |n: &SyntaxNode<'_>| is_name(*n) || n.kind() == "type_identifier";
+    let words = syntax::descendants(code).filter(is_word);
+    let words: Vec<&str> = words.map(|n| owner.text(n).trim_matches('`')).collect();
+    let mut out = imports_in(owner);
+    out.retain(|(name, _)| words.contains(&name.as_str()));
+    out
+}
+
+fn is_directly_in(import: &str, package: &str) -> bool {
+    !import.contains(" as ") && import.rsplit_once('.').map_or("", |(from, _)| from) == package
+}
+
+/// The top-level declarations that `code` names and that are not in it.
+fn names_of_others(owner: &Context<'_>, code: SyntaxNode<'_>) -> Result<Vec<ItemLocation>, String> {
+    let map = hir::file_item_source_map(owner.db, owner.source);
+    let mut out: Vec<ItemLocation> = Vec::new();
+    for name in syntax::descendants(code) {
+        let declaration = match name.kind() {
+            // Only the first part of a path is looked up.
+            "type_identifier" if name.prev_named_sibling().is_none() => {
+                let path = hir::Path::new([hir::Name::new(owner.text(name))]);
+                match hir::resolve_type_path(owner.db, owner.source, &path, name.start_byte()) {
+                    hir::Resolution::Declaration(found) => Some(found),
+                    _ => None,
+                }
+            }
+            _ if is_name(name) => owner.declaration(name),
+            _ => None,
+        };
+        let Some(mut declaration) = declaration else {
+            continue;
+        };
+        let tree = hir::item_tree(owner.db, declaration.container);
+        // A constructor is called by the name of its class.
+        if let (hir::ItemKind::Constructor, Some(class)) = (
+            tree.item(declaration.item).kind,
+            tree.item(declaration.item).parent,
+        ) {
+            declaration.item = class;
+        }
+        let item = tree.item(declaration.item);
+        let own = declaration.file() == Some(owner.source);
+        if own && TextRange::of(code).contains_range(map.ranges(declaration.item).range) {
+            continue;
+        }
+        if item.visibility == hir::Visibility::Private {
+            let name = item.name;
+            return Err(format!(
+                "it uses `{name}`, which is private to its file or class"
+            ));
+        }
+        if item.parent.is_none() && !out.contains(&declaration) {
+            out.push(declaration);
+        }
+    }
+    Ok(out)
+}
+
+/// The name of a file for the declaration that is selected, when it can be moved to another.
+pub(crate) fn movable(db: &RootDatabase, file: FileId, range: TextRange) -> Option<String> {
+    let context = Context::new(db, file, range, None)?;
+    let (_, location) = relocate::declaration(&context)?;
+    let tree = hir::file_item_tree(db, context.source);
+    let name = tree.item(location.item).name.to_string();
+    let first = name.chars().next()?;
+    let rest = &name[first.len_utf8()..];
+    Some(format!("{}{rest}.kt", first.to_uppercase()))
+}
+
+/// The declaration that is selected moved to the file at `path`; `to` when that is there already.
+pub(crate) fn relocated(
+    db: &RootDatabase,
+    file: FileId,
+    range: TextRange,
+    from: &std::path::Path,
+    path: &std::path::Path,
+    to: Option<FileId>,
+) -> Change {
+    let context = Context::new(db, file, range, None);
+    let context = context.ok_or("not a Kotlin file of the project without syntax errors")?;
+    relocate::relocate(&context, from, path, to)
+}
+
+fn has_word(text: &str, name: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name)
+        .any(|(i, _)| !text[..i].ends_with(is_word) && !text[i + name.len()..].starts_with(is_word))
+}
+
+/// Fails when Java code may use a declaration of the file, as only Kotlin code is changed.
+fn not_in_java(context: &Context<'_>, item: hir::ItemId) -> Result<(), String> {
+    let tree = hir::file_item_tree(context.db, context.source);
+    let mut above = Some(item);
+    while let Some(id) = above {
+        if tree.item(id).visibility == hir::Visibility::Private {
+            return Ok(());
+        }
+        above = tree.item(id).parent;
+    }
+    let name = tree.item(item).name.to_string();
+    let mut words = vec![name.clone()];
+    if let hir::ItemKind::Property { .. } = tree.item(item).kind {
+        let mut rest = name.chars();
+        let first = rest.next().map(|c| c.to_ascii_uppercase());
+        let capital: String = first.into_iter().chain(rest).collect();
+        words.extend(["get", "set"].map(|start| format!("{start}{capital}")));
+    }
+    let package = tree.package.to_string();
+    let uses = |file: hir::SourceFile| {
+        let text = file.text(context.db);
+        file.language(context.db) == hir::Language::Java
+            && words.iter().any(|word| has_word(text, word))
+            && (text.contains(&package)
+                || hir::file_item_tree(context.db, file).package == tree.package)
+    };
+    match context.db.all_files().into_iter().any(uses) {
+        true => Err(format!("Java code may use `{name}`, and isn't changed")),
+        false => Ok(()),
+    }
+}

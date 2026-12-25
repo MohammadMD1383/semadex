@@ -202,7 +202,13 @@ fn call(home: &Path, params: &Value) -> Result<Value, String> {
                 }
             },
         };
-        let v = daemon::call(&daemon::root_for(&project)?, op, &args)?;
+        // Clients give up after a minute or so without a word on why. Tasks and programs take
+        // the time they need.
+        let mut limited = args.clone();
+        if !matches!(op, "run" | "debug") && args["apply"] != json!(true) {
+            limited["within"] = json!(50);
+        }
+        let v = daemon::call(&daemon::root_for(&project)?, op, &limited)?;
         Ok(render::text(op, &v))
     };
     Ok(match run() {

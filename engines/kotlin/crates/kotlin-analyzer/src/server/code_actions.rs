@@ -44,6 +44,7 @@ impl CodeActionSupport {
 pub(super) fn kinds() -> Vec<CodeActionKind> {
     vec![
         CodeActionKind::QUICKFIX,
+        CodeActionKind::REFACTOR,
         CodeActionKind::SOURCE,
         CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
         CodeActionKind::SOURCE_FIX_ALL,
@@ -153,6 +154,9 @@ pub(super) fn code_actions(
         actions.extend(diagnostic_fixes(snapshot, &params)?);
     }
     let file = snapshot.request_file.filter(|_| snapshot.loaded);
+    if let Some(file) = file.filter(|_| snapshot.code_actions.resolves_edits) {
+        actions.extend(assists(snapshot, file, &params, &wanted)?);
+    }
     if let Some(file) = file {
         for source in SourceAction::ALL {
             if wanted.includes(&source.kind()) {
@@ -168,7 +172,8 @@ pub(super) fn code_actions(
         ));
     }
     // A source action, offered anywhere: the way Zed runs a command.
-    if wanted.includes(&CodeActionKind::SOURCE) {
+    // semadex: not to an agent, for which semadex resolves edits.
+    if wanted.includes(&CodeActionKind::SOURCE) && !snapshot.code_actions.resolves_edits {
         actions.push(command_action(
             "Invalidate caches and restart kotlin-analyzer",
             Some(CodeActionKind::SOURCE),
@@ -228,8 +233,128 @@ fn source_action(
     Ok(Some(CodeActionOrCommand::CodeAction(action)))
 }
 
+/// semadex: the refactorings of the selected code. Those that can't be done say why.
+fn assists(
+    snapshot: &Snapshot,
+    file: FileId,
+    params: &lsp_types::CodeActionParams,
+    wanted: &Wanted,
+) -> Cancellable<Vec<CodeActionOrCommand>> {
+    let Some(range) = selected(snapshot, file, params.range)? else {
+        return Ok(Vec::new());
+    };
+    let mut actions = Vec::new();
+    let mut offered = snapshot.analysis.assists(file, range)?;
+    if let Some(name) = snapshot.analysis.movable(file, range)? {
+        offered.push(ide::Assist {
+            id: MOVE,
+            title: "Move to another file".to_owned(),
+            kind: "refactor.move",
+            new_name: Some(name),
+            disabled: None,
+        });
+    }
+    for assist in offered {
+        let kind = CodeActionKind::from(assist.kind);
+        let hidden = assist.disabled.is_some() && !snapshot.code_actions.shows_disabled;
+        if hidden || !wanted.includes(&kind) {
+            continue;
+        }
+        let mut data = json!({
+            "textDocument": { "uri": params.text_document.uri },
+            "range": params.range,
+            "assist": assist.id,
+        });
+        if let Some(name) = assist.new_name {
+            data["newName"] = json!(name);
+        }
+        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: assist.title,
+            kind: Some(kind),
+            data: Some(data),
+            disabled: assist
+                .disabled
+                .map(|reason| lsp_types::CodeActionDisabled { reason }),
+            ..CodeAction::default()
+        }));
+    }
+    Ok(actions)
+}
+
+fn selected(
+    snapshot: &Snapshot,
+    file: FileId,
+    range: lsp_types::Range,
+) -> Cancellable<Option<syntax::TextRange>> {
+    let text = snapshot.analysis.file_text(file)?;
+    Ok(text.map(|text| {
+        let offset = |position| convert::offset(&text, position, snapshot.encoding);
+        syntax::TextRange::new(offset(range.start), offset(range.end))
+    }))
+}
+
+const MOVE: &str = "move";
+
+/// semadex: a path as someone writes it who works on `from`: a name is in the same folder,
+/// and `src/main/kotlin/a/B.kt` is below the folder that has a `src`.
+fn path_near(from: &std::path::Path, written: &str) -> std::path::PathBuf {
+    let folder = from.parent().unwrap_or(from);
+    let written = std::path::Path::new(written);
+    let mut parts = written.components();
+    let first = parts.next();
+    let base = first.filter(|_| parts.next().is_some()).and_then(|first| {
+        let mut above = folder.ancestors().skip(1);
+        above.find(|above| above.join(first).is_dir())
+    });
+    base.unwrap_or(folder).join(written)
+}
+
+/// semadex: the change of a refactoring; `disabled` when the chosen name can't be used.
+fn resolve_assist(snapshot: &Snapshot, action: &mut CodeAction, id: &str) -> Cancellable<()> {
+    let data = action.data.clone().unwrap_or_default();
+    let range = serde_json::from_value(data["range"].clone()).ok();
+    let file = snapshot.request_file.filter(|_| snapshot.loaded);
+    let (Some(range), Some(file)) = (range, file) else {
+        return Ok(());
+    };
+    let Some(range) = selected(snapshot, file, range)? else {
+        return Ok(());
+    };
+    let name = data["newName"].as_str();
+    let change = match (id == MOVE, name) {
+        (true, Some(name)) => {
+            let Some(from) = snapshot.paths.get(file.index()) else {
+                return Ok(());
+            };
+            let path = path_near(from, name);
+            let to = snapshot.paths.iter().position(|known| *known == path);
+            // Files that are gone keep their place among the paths.
+            let to = to.map(FileId::from_index).filter(|_| path.is_file());
+            if to.is_none() && path.exists() {
+                Err(format!("`{}` is no file of the project", path.display()))
+            } else {
+                snapshot.analysis.relocated(file, range, from, &path, to)?
+            }
+        }
+        _ => snapshot.analysis.resolve_assist(file, range, id, name)?,
+    };
+    match change {
+        Ok(change) => action.edit = Some(super::editing::workspace_edit(snapshot, change)?),
+        Err(reason) => action.disabled = Some(lsp_types::CodeActionDisabled { reason }),
+    }
+    Ok(())
+}
+
 /// `codeAction/resolve`: a source action with its edit.
 pub(super) fn resolve(snapshot: &Snapshot, mut action: CodeAction) -> Cancellable<Value> {
+    let assist = action
+        .data
+        .as_ref()
+        .and_then(|data| data["assist"].as_str());
+    if let Some(id) = assist.map(str::to_owned) {
+        resolve_assist(snapshot, &mut action, &id)?;
+        return Ok(serde_json::to_value(action).unwrap_or_default());
+    }
     let source = action
         .data
         .as_ref()

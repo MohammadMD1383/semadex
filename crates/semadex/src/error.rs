@@ -14,6 +14,8 @@ pub enum Kind {
     NoEngine,
     /// A file could not be read or written.
     Io,
+    /// No answer in the time that `--within` gives.
+    Late,
     /// An engine failed, or semadex itself did.
     Internal,
 }
@@ -27,6 +29,7 @@ impl Kind {
             Kind::NoEngine => 4,
             Kind::Io => 5,
             Kind::Internal => 6,
+            Kind::Late => 7,
         }
     }
 
@@ -38,11 +41,12 @@ impl Kind {
             Kind::NoEngine => "no-engine",
             Kind::Io => "io",
             Kind::Internal => "internal",
+            Kind::Late => "late",
         }
     }
 
     fn parse(name: &str) -> Kind {
-        [Kind::NotFound, Kind::Ambiguous, Kind::Usage, Kind::NoEngine, Kind::Io]
+        [Kind::NotFound, Kind::Ambiguous, Kind::Usage, Kind::NoEngine, Kind::Io, Kind::Late]
             .into_iter()
             .find(|k| k.name() == name)
             .unwrap_or(Kind::Internal)

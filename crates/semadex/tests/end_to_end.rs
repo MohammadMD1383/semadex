@@ -265,6 +265,16 @@ fn an_engine_does_a_task_of_its_own() {
 }
 
 #[test]
+fn a_wait_can_be_limited() {
+    let p = Project::new();
+    let (code, _, err) = p.run(&["run", "ask", "--within", "1", "--", "slowly"]);
+    assert_eq!(code, 7);
+    assert!(err.contains("ask again later"), "{err}");
+    // The engine was not stopped by that.
+    assert_eq!(p.ok(&["run", "ask", "--within", "20", "--", "a"]), "a\n");
+}
+
+#[test]
 fn a_program_is_debugged() {
     let p = Project::new();
     p.write("c.toy", "one\ntwo\nthree\nfour\n");

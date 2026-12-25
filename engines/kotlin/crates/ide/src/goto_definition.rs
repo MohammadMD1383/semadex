@@ -203,7 +203,7 @@ fn identifier_at(root: SyntaxNode<'_>, offset: usize) -> Option<SyntaxNode<'_>> 
     let is_identifier = |node: &SyntaxNode<'_>| {
         matches!(
             node.kind(),
-            "simple_identifier" | "type_identifier" | "identifier"
+            "simple_identifier" | "interpolated_identifier" | "type_identifier" | "identifier"
         )
     };
     // The character after the cursor, then the one before it: an empty

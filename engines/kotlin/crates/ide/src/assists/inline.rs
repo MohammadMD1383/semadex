@@ -1,0 +1,713 @@
+//! semadex: a variable, property or function replaced by what it is, everywhere.
+
+use hir::{FileId, ItemKind, ItemLocation, LocalKind, Modifiers};
+use syntax::ast::AstNode;
+use syntax::ast::kotlin::{FunctionValueParameters, PropertyDeclaration};
+use syntax::{SyntaxNode, TextRange};
+
+use super::{
+    Change, Changes, Context, Offer, ancestors, first_byte, insert, is_name, is_unqualified,
+    long_strings, names, not_in_java, overrides_unknown, reindented, replace, whole_lines,
+};
+use crate::diagnostics::TextEdit;
+use crate::references::{FileRange, SourceChange, is_written, references};
+
+const KIND: &str = "refactor.inline";
+
+/// With more uses than this, whether each can be replaced is only found out when that is chosen.
+const MANY: usize = 30;
+
+pub(super) fn inline(context: &Context<'_>) -> Option<Offer> {
+    let name = context.target_name()?;
+    let (declared, file, title) = declared_at(context, name)?;
+    // Another file is read as its own.
+    let there = match file == context.file() {
+        true => None,
+        false => Some(Context {
+            chosen: context.chosen,
+            ..Context::new(context.db, file, declared, None)?
+        }),
+    };
+    let there = there.as_ref().unwrap_or(context);
+    let node = there.node_at(declared)?;
+    let declaration = ancestors(node).find(|n| {
+        matches!(
+            n.kind(),
+            "property_declaration" | "function_declaration" | "parameter"
+        ) || matches!(
+            n.kind(),
+            "class_parameter" | "class_declaration" | "object_declaration"
+        )
+    })?;
+    let change = || match declaration.kind() {
+        "property_declaration" => property(there, declaration, node),
+        "function_declaration" => function(there, declaration, node),
+        _ => Err("a parameter gets its value from the callers".to_owned()),
+    };
+    match declaration.kind() {
+        "property_declaration" | "function_declaration" => {}
+        _ => return None,
+    }
+    Some(Offer::new("inline", title, KIND, change()))
+}
+
+/// Where what a name means is declared.
+fn declared_at(
+    context: &Context<'_>,
+    name: SyntaxNode<'_>,
+) -> Option<(TextRange, FileId, &'static str)> {
+    use crate::goto_definition::{NameTarget, name_at};
+    match name_at(context.db, context.file(), name.start_byte())?.target {
+        NameTarget::Local { local, .. } => match local.kind {
+            LocalKind::Value | LocalKind::Variable => {
+                Some((local.name_range, context.file(), "Inline the variable"))
+            }
+            LocalKind::Function => Some((local.name_range, context.file(), "Inline the function")),
+            _ => None,
+        },
+        NameTarget::Declarations(all) => {
+            let [only] = all[..] else { return None };
+            let file = only.file()?;
+            if file.language(context.db) != hir::Language::Kotlin {
+                return None;
+            }
+            let title = match hir::item_tree(context.db, only.container)
+                .item(only.item)
+                .kind
+            {
+                ItemKind::Property { .. } => "Inline the property",
+                ItemKind::Function => "Inline the function",
+                _ => return None,
+            };
+            let range = hir::file_item_source_map(context.db, file)
+                .ranges(only.item)
+                .name_range;
+            Some((range, file.file_id(context.db), title))
+        }
+    }
+}
+
+/// Whether code gives the same value without parentheses wherever it is put.
+fn is_atom(node: SyntaxNode<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "simple_identifier"
+            | "call_expression"
+            | "navigation_expression"
+            | "this_expression"
+            | "parenthesized_expression"
+            | "indexing_expression"
+            | "callable_reference"
+    ) || node.kind().ends_with("_literal")
+}
+
+/// Whether code in place of `node` has to be in parentheses if it isn't an atom.
+fn joins(node: SyntaxNode<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        let is_receiver = parent.kind() == "navigation_expression";
+        let kind = parent.kind();
+        is_receiver
+            || matches!(
+                kind,
+                "call_expression" | "indexing_expression" | "spread_expression"
+            )
+            || (kind.ends_with("_expression")
+                && !matches!(
+                    kind,
+                    "parenthesized_expression"
+                        | "interpolated_expression"
+                        | "jump_expression"
+                        | "if_expression"
+                        | "when_expression"
+                        | "try_expression"
+                ))
+    })
+}
+
+/// The edit that puts `code` where a name is used, which can be in a text.
+fn put(name: SyntaxNode<'_>, code: &str, atom: bool) -> TextEdit {
+    if name.kind() == "interpolated_identifier" {
+        let start = name
+            .prev_sibling()
+            .map_or(name.start_byte(), |dollar| dollar.start_byte());
+        let range = TextRange::new(start, name.end_byte());
+        return TextEdit {
+            range,
+            new_text: format!("${{{code}}}"),
+        };
+    }
+    match atom || !joins(name) {
+        true => replace(name, code),
+        false => replace(name, format!("({code})")),
+    }
+}
+
+/// Whether evaluating it again, or somewhere else, can give something else or do something.
+pub(super) fn has_effects(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
+    syntax::descendants(node).any(|n| match n.kind() {
+        "call_expression" | "object_literal" | "assignment" | "infix_expression" => true,
+        "postfix_expression" | "prefix_expression" => {
+            context.text(n).contains("++") || context.text(n).contains("--")
+        }
+        _ => false,
+    })
+}
+
+fn uses(context: &Context<'_>, name: SyntaxNode<'_>) -> Vec<FileRange> {
+    references(context.db, context.file(), name.start_byte(), false)
+}
+
+fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode<'_>) -> Change {
+    let property = PropertyDeclaration::cast(declaration).ok_or("it isn't a property")?;
+    let variable = property.variable().ok_or("it takes a value apart")?;
+    if property.is_delegated() || !property.accessors().is_empty() {
+        return Err("it has code of its own: a getter, a setter or a delegate".to_owned());
+    }
+    let modifiers = property
+        .modifiers()
+        .map_or("", |m| context.text(m.syntax()));
+    if ["override", "open", "abstract", "expect", "actual"]
+        .iter()
+        .any(|w| modifiers.contains(w))
+    {
+        return Err("other declarations override it or are overridden by it".to_owned());
+    }
+    let map = hir::file_item_source_map(context.db, context.source);
+    if let Some(item) = map.item_at(TextRange::of(declaration)) {
+        not_in_java(context, item)?;
+    }
+    let value = syntax::next_named_sibling(variable.syntax()).ok_or("it has no value")?;
+    let uses = uses(context, name);
+    if uses.len() > MANY && !context.chosen {
+        return Ok(SourceChange::default());
+    }
+    let mut changes = Changes::new(context);
+    let own = context.file();
+    let effects = has_effects(context, value);
+    if effects && uses.len() > 1 {
+        let n = uses.len();
+        return Err(format!(
+            "its value is computed by a call, which would then happen {n} times"
+        ));
+    }
+    if uses.is_empty() && effects {
+        return Err("nothing uses it, but computing its value may do something".to_owned());
+    }
+    // A value read from a variable is another one after an assignment to that.
+    for part in names(value) {
+        let Some((id, local)) = context.local(part) else {
+            continue;
+        };
+        let root = context.parse.root();
+        let changed = local.kind == LocalKind::Variable
+            && names(root).any(|n| {
+                n.start_byte() > declaration.end_byte()
+                    && context.local(n).is_some_and(|(used, _)| used == id)
+                    && is_written(&context.parse, TextRange::of(n))
+            });
+        if changed {
+            return Err(format!(
+                "its value comes from `{}`, which changes later",
+                local.name
+            ));
+        }
+    }
+    // Only what is read from a plain name is known to be the same the next time.
+    let is_plain = names(value).count() <= 1 && names(value).all(is_unqualified);
+    if uses.len() > 1
+        && !is_plain
+        && context
+            .type_of(value)
+            .is_none_or(|ty| context.written(&ty).0.ends_with('?'))
+    {
+        return Err(
+            "it is compared with `null` or could be, which holds for a variable only".to_owned(),
+        );
+    }
+    let code = context.text(value);
+    for used in &uses {
+        let there = changes.context(used.file)?;
+        let node = there
+            .node_at(used.range)
+            .ok_or("a use of it wasn't found")?;
+        if ancestors(node).any(|n| n.kind() == "import_header") {
+            changes.remove_line(used.file, used.range)?;
+            continue;
+        }
+        if is_written(&there.parse, used.range) {
+            return Err("it is assigned again".to_owned());
+        }
+        if node
+            .parent()
+            .is_some_and(|p| p.kind() == "callable_reference")
+        {
+            return Err("a reference with `::` needs it".to_owned());
+        }
+        if !same_this(context, value, &there, node) {
+            return Err("its value uses `this`, which is another object at a use".to_owned());
+        }
+        let edit = put(node, code, is_atom(value));
+        // `x.name` goes as a whole: the value doesn't need the object any more.
+        let edit = match is_unqualified(node) {
+            true => edit,
+            false => {
+                let chain = node
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .ok_or("a use isn't readable")?;
+                let object = syntax::named_children(chain)
+                    .next()
+                    .map_or("", |n| there.text(n));
+                if object != "this" && names(value).any(|n| context.declaration(n).is_some()) {
+                    return Err("its value uses members of an object it is read from".to_owned());
+                }
+                replace(
+                    chain,
+                    if is_atom(value) {
+                        code.to_owned()
+                    } else {
+                        format!("({code})")
+                    },
+                )
+            }
+        };
+        if used.file != own {
+            changes.import_for(context, value, used.file)?;
+        }
+        changes.edit(used.file, edit);
+    }
+    changes.edit(own, removed(context, declaration));
+    Ok(changes.finish())
+}
+
+/// Whether a `this` in the code means the same object where it goes.
+fn same_this(
+    context: &Context<'_>,
+    code: SyntaxNode<'_>,
+    there: &Context<'_>,
+    place: SyntaxNode<'_>,
+) -> bool {
+    let innermost = |context: &Context<'_>, node: SyntaxNode<'_>| {
+        let scope = context.scope_at(node).unwrap_or_default();
+        let class = scope.receivers.first().and_then(|ty| ty.class());
+        class.map(|class| class.class)
+    };
+    let mut parts = syntax::descendants(code);
+    let this = parts.find(|n| n.kind() == "this_expression" && context.text(*n) == "this");
+    this.is_none_or(|this| innermost(context, this) == innermost(there, place))
+}
+
+/// The edit that takes a declaration away, with its comments and the empty line before.
+pub(super) fn removed(context: &Context<'_>, declaration: SyntaxNode<'_>) -> TextEdit {
+    let text = context.parse.text();
+    let start = first_byte(context, declaration);
+    let mut range = whole_lines(text, TextRange::new(start, declaration.end_byte()));
+    let before = &text[..range.start as usize];
+    let after = &text[range.end as usize..];
+    let is_first = before.trim_end().ends_with('{') || before.trim().is_empty();
+    if before.ends_with("\n\n")
+        && (after.starts_with('\n') || after.trim_start().starts_with('}') || after.is_empty())
+    {
+        range.start -= 1;
+    } else if is_first && after.starts_with('\n') {
+        range.end += 1;
+    }
+    TextEdit {
+        range,
+        new_text: String::new(),
+    }
+}
+
+/// A function as what it does: statements, and the value it returns.
+struct Body<'tree> {
+    statements: Vec<SyntaxNode<'tree>>,
+    value: Option<SyntaxNode<'tree>>,
+}
+
+fn body<'tree>(context: &Context<'_>, function: SyntaxNode<'tree>) -> Result<Body<'tree>, String> {
+    let body = syntax::named_children(function).find(|n| n.kind() == "function_body");
+    let body = body.ok_or("it has no body")?;
+    if syntax::has_token(body, "=") {
+        let value = syntax::named_children(body).last();
+        return Ok(Body {
+            statements: Vec::new(),
+            value,
+        });
+    }
+    let block = syntax::named_children(body).find(|n| n.kind() == "statements");
+    let mut statements: Vec<_> = block.map_or(Vec::new(), |b| syntax::named_children(b).collect());
+    let is_return = |n: &SyntaxNode<'_>| {
+        n.kind() == "jump_expression" && context.text(*n).starts_with("return")
+    };
+    let mut value = None;
+    if let Some(last) = statements.last().copied().filter(|n| is_return(n)) {
+        statements.pop();
+        value = syntax::named_children(last).next();
+    }
+    let mut left = statements.iter().copied().chain(value);
+    if left.any(|n| syntax::descendants(n).any(|n| is_return(&n))) {
+        return Err("it returns in the middle".to_owned());
+    }
+    Ok(Body { statements, value })
+}
+
+fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode<'_>) -> Change {
+    let map = hir::file_item_source_map(context.db, context.source);
+    let tree = hir::file_item_tree(context.db, context.source);
+    let item = map.item_at(TextRange::of(declaration));
+    let location = item.map(|item| ItemLocation::in_file(context.source, item));
+    if let Some(location) = location {
+        not_in_java(context, location.item)?;
+        overrides_unknown(context, location.item)?;
+        let modifiers = tree.item(location.item).modifiers;
+        let bound = [
+            Modifiers::EXPECT,
+            Modifiers::ACTUAL,
+            Modifiers::OPERATOR,
+            Modifiers::INFIX,
+        ];
+        let family = hir::override_family(context.db, location).len();
+        if family > 1 || bound.iter().any(|m| modifiers.contains(*m)) {
+            return Err(
+                "it is more than one function: overridden, `expect`, `operator` or `infix`"
+                    .to_owned(),
+            );
+        }
+    }
+    let body = body(context, declaration)?;
+    if body.statements.is_empty() && body.value.is_none() {
+        return Err("it does nothing; delete it instead".to_owned());
+    }
+    let own = context.file();
+    let own_range = TextRange::of(declaration);
+    let uses = uses(context, name);
+    if uses
+        .iter()
+        .any(|u| u.file == own && own_range.contains_range(u.range))
+    {
+        return Err("it calls itself".to_owned());
+    }
+    if uses.is_empty() {
+        return Err("nothing uses it".to_owned());
+    }
+    if uses.len() > MANY && !context.chosen {
+        return Ok(SourceChange::default());
+    }
+    let parameters = syntax::named_children(declaration)
+        .find_map(FunctionValueParameters::cast)
+        .ok_or("its parameters aren't readable")?;
+    let mut changes = Changes::new(context);
+    for used in &uses {
+        let there = changes.context(used.file)?;
+        let node = there
+            .node_at(used.range)
+            .ok_or("a use of it wasn't found")?;
+        if ancestors(node).any(|n| n.kind() == "import_header") {
+            changes.remove_line(used.file, used.range)?;
+            continue;
+        }
+        for part in body.statements.iter().copied().chain(body.value) {
+            if used.file != own {
+                changes.import_for(context, part, used.file)?;
+            }
+        }
+        let edits = call(context, &there, &body, parameters, node)?;
+        edits
+            .into_iter()
+            .for_each(|edit| changes.edit(used.file, edit));
+    }
+    changes.edit(own, removed(context, declaration));
+    Ok(changes.finish())
+}
+
+/// One call replaced by what the function does.
+fn call(
+    context: &Context<'_>,
+    there: &Context<'_>,
+    body: &Body<'_>,
+    parameters: FunctionValueParameters<'_>,
+    name: SyntaxNode<'_>,
+) -> Result<Vec<TextEdit>, String> {
+    let line = there.parse.text()[..name.start_byte()]
+        .matches('\n')
+        .count()
+        + 1;
+    let at = |why: &str| format!("the use in line {line} {why}");
+    let (callee, object) = match name.parent().filter(|p| p.kind() == "navigation_suffix") {
+        None => (name, None),
+        Some(suffix) => {
+            let chain = suffix.parent().ok_or_else(|| at("isn't readable"))?;
+            if there.text(suffix).starts_with("?.") {
+                return Err(at("is a call with `?.`"));
+            }
+            (chain, syntax::named_children(chain).next())
+        }
+    };
+    let call = callee.parent().filter(|p| p.kind() == "call_expression");
+    let call = call.filter(|c| syntax::named_children(*c).next() == Some(callee));
+    let call = call.ok_or_else(|| at("is no call"))?;
+    let suffix = syntax::named_children(call)
+        .last()
+        .ok_or_else(|| at("isn't readable"))?;
+
+    // What each parameter is there.
+    let entries = parameters.entries();
+    if entries.iter().any(|e| e.vararg) {
+        return Err("it takes any number of arguments".to_owned());
+    }
+    let mut values: Vec<Option<(String, bool, bool)>> = vec![None; entries.len()];
+    let known = |name: &str| {
+        let mut all = entries.iter();
+        all.position(|e| e.parameter.name().is_some_and(|n| context.text(n) == name))
+    };
+    let mut position = 0;
+    for part in syntax::named_children(suffix) {
+        match part.kind() {
+            "value_arguments" => {
+                for argument in
+                    syntax::named_children(part).filter(|n| n.kind() == "value_argument")
+                {
+                    let mut children = syntax::named_children(argument);
+                    let first = children.next().ok_or_else(|| at("isn't readable"))?;
+                    let (index, value) = match syntax::has_token(argument, "=") {
+                        true => (known(there.text(first)), children.last().unwrap_or(first)),
+                        false => (Some(position), first),
+                    };
+                    position += 1;
+                    let slot = index
+                        .and_then(|i| values.get_mut(i))
+                        .ok_or_else(|| at("has other arguments"))?;
+                    *slot = Some((
+                        there.text(value).to_owned(),
+                        is_atom(value),
+                        has_effects(there, value),
+                    ));
+                }
+            }
+            "annotated_lambda" => {
+                let slot = values.last_mut().ok_or_else(|| at("has other arguments"))?;
+                *slot = Some((there.text(part).to_owned(), true, false));
+            }
+            _ => {}
+        }
+    }
+    for (slot, entry) in values
+        .iter_mut()
+        .zip(&entries)
+        .filter(|(slot, _)| slot.is_none())
+    {
+        let default = entry
+            .has_default
+            .then(|| syntax::next_named_sibling(entry.parameter.syntax()));
+        let default = default
+            .flatten()
+            .ok_or_else(|| at("leaves an argument out"))?;
+        *slot = Some((
+            context.text(default).to_owned(),
+            is_atom(default),
+            has_effects(context, default),
+        ));
+    }
+
+    // Statements need a place of their own.
+    let statement = ancestors(call).find(|n| n.parent().is_some_and(|p| p.kind() == "statements"));
+    let is_alone = statement == Some(call);
+    let direct = statement.filter(|s| {
+        let owner = call.parent();
+        is_alone
+            || (owner == Some(*s)
+                && matches!(
+                    s.kind(),
+                    "property_declaration" | "assignment" | "jump_expression"
+                ))
+    });
+    let mut before: Vec<String> = Vec::new();
+    let parts: Vec<SyntaxNode<'_>> = body.statements.iter().copied().chain(body.value).collect();
+    // Names mean members of the object first.
+    let objects = parts.iter().flat_map(|p| syntax::descendants(*p));
+    let makes_object = objects.filter(|n| n.kind() == "object_literal").count() > 0;
+    if makes_object && !(entries.is_empty() && object.is_none()) {
+        return Err("it makes an object, in which names would mean something else".to_owned());
+    }
+    let mut codes: Vec<(TextRange, String)> = Vec::new();
+    for (entry, value) in entries.iter().zip(values.into_iter().flatten()) {
+        let (code, atom, effects) = value;
+        let parameter = entry
+            .parameter
+            .name()
+            .ok_or("its parameters aren't readable")?;
+        let id = context
+            .inference
+            .local_declared_at(parameter.start_byte() as u32);
+        let found: Vec<SyntaxNode<'_>> = parts
+            .iter()
+            .flat_map(|p| names(*p))
+            .filter(|n| id.is_some() && context.local(*n).map(|(id, _)| id) == id)
+            .collect();
+        // Code in a lambda or an object runs later, or more than once.
+        let is_later = found.iter().any(|n| {
+            ancestors(*n)
+                .take_while(|above| !parts.contains(above))
+                .any(|above| {
+                    let kind = above.kind();
+                    matches!(
+                        kind,
+                        "lambda_literal" | "anonymous_function" | "object_literal"
+                    ) || kind.ends_with("_declaration")
+                })
+                || matches!(
+                    parts.iter().find(|p| TextRange::of(**p).contains_range(TextRange::of(*n))),
+                    Some(p) if p.kind() == "object_literal"
+                )
+        });
+        if effects && is_later && direct.is_none() {
+            let name = context.text(parameter);
+            return Err(at(&format!(
+                "passes something to compute for `{name}`, which would be computed later"
+            )));
+        }
+        let simple = atom && !effects;
+        if simple || (found.len() == 1 && !(effects && is_later)) || (found.is_empty() && !effects)
+        {
+            for n in found {
+                let edit = put(n, &code, atom);
+                codes.push((edit.range, edit.new_text));
+            }
+            continue;
+        }
+        if direct.is_none() {
+            let name = context.text(parameter);
+            return Err(at(&format!(
+                "passes something to compute for `{name}`, which is used {} times",
+                found.len()
+            )));
+        }
+        before.push(format!("val {} = {code}", context.text(parameter)));
+    }
+
+    // The object it is called on is the one its members are of.
+    let object = object.map(|o| {
+        (
+            there.text(o),
+            matches!(o.kind(), "simple_identifier" | "this_expression"),
+        )
+    });
+    let this = object.is_none_or(|(text, _)| text == "this");
+    if this && !parts.iter().all(|p| same_this(context, *p, there, name)) {
+        return Err(at("is where `this` is another object"));
+    }
+    if let Some((object, simple)) = object.filter(|(text, _)| *text != "this") {
+        let mut count = 0;
+        for n in parts.iter().flat_map(|p| syntax::descendants(*p)) {
+            if n.kind() == "this_expression" {
+                codes.push((TextRange::of(n), object.to_owned()));
+                count += 1;
+                continue;
+            }
+            if !is_name(n) || !is_unqualified(n) {
+                continue;
+            }
+            let Some(d) = context.declaration(n) else {
+                continue;
+            };
+            let tree = hir::item_tree(context.db, d.container);
+            let item = tree.item(d.item);
+            let is_member =
+                item.parent.is_some_and(|p| {
+                    use hir::ClassKind::{CompanionObject, Object};
+                    !matches!(tree.item(p).kind, ItemKind::Class(Object | CompanionObject))
+                }) && matches!(item.kind, ItemKind::Function | ItemKind::Property { .. });
+            let extends = matches!(
+                &item.signature,
+                hir::Signature::Function {
+                    receiver: Some(_),
+                    ..
+                } | hir::Signature::Property {
+                    receiver: Some(_),
+                    ..
+                }
+            );
+            if is_member || extends {
+                count += 1;
+                let text = context.text(n);
+                if n.kind() == "interpolated_identifier" {
+                    let edit = put(n, &format!("{object}.{text}"), true);
+                    codes.push((edit.range, edit.new_text));
+                } else {
+                    codes.push((TextRange::of(n), format!("{object}.{text}")));
+                }
+            }
+        }
+        if !simple && count != 1 {
+            return Err(at(&format!(
+                "is on `{object}`, which would be computed {count} times"
+            )));
+        }
+    }
+
+    let rewritten = |node: SyntaxNode<'_>| {
+        let range = TextRange::of(node);
+        let mut code = context.text(node).to_owned();
+        let mut inside: Vec<_> = codes
+            .iter()
+            .filter(|(r, _)| range.contains_range(*r))
+            .collect();
+        inside.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+        for (r, text) in inside {
+            let at = (r.start - range.start) as usize..(r.end - range.start) as usize;
+            code.replace_range(at, text);
+        }
+        code
+    };
+    if body.statements.is_empty() && before.is_empty() {
+        let value = body.value.ok_or("it has no body")?;
+        let code = rewritten(value);
+        return Ok(vec![match is_atom(value) || !joins(call) {
+            true => replace(call, code),
+            false => replace(call, format!("({code})")),
+        }]);
+    }
+    let statement = direct
+        .ok_or_else(|| at("is in the middle of an expression, and the function has statements"))?;
+    // What the statements declare must be new there.
+    let member = ancestors(statement)
+        .find(|n| n.kind() == "function_declaration")
+        .unwrap_or(statement);
+    let here: Vec<&str> = names(member)
+        .filter(|n| is_unqualified(*n))
+        .map(|n| there.text(n))
+        .collect();
+    let declared = body.statements.iter().flat_map(|s| syntax::descendants(*s));
+    let declared = declared.filter(|n| n.kind() == "variable_declaration");
+    let mut declared = declared.filter_map(|n| syntax::named_children(n).find(|n| is_name(*n)));
+    if let Some(taken) = declared.find(|n| here.contains(&context.text(*n))) {
+        return Err(at(&format!(
+            "is where `{}` has another meaning",
+            context.text(taken)
+        )));
+    }
+    let indent = there.indent(statement.start_byte());
+    let mut lines = before;
+    for s in &body.statements {
+        let from = context.indent(s.start_byte());
+        let literal = long_strings(context, *s);
+        lines.push(reindented(
+            &rewritten(*s),
+            s.start_byte(),
+            from,
+            indent,
+            &literal,
+        ));
+    }
+    let text = lines.join(&format!("\n{indent}"));
+    Ok(match body.value {
+        None if is_alone => vec![replace(call, text)],
+        None => return Err(at("takes a value that the function doesn't give")),
+        // Nobody wanted the value, and computing it may do something.
+        Some(value) if is_alone && !has_effects(context, value) => vec![replace(call, text)],
+        Some(value) => vec![
+            insert(statement.start_byte(), format!("{text}\n{indent}")),
+            replace(call, rewritten(value)),
+        ],
+    })
+}
