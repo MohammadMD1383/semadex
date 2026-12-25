@@ -2,11 +2,14 @@
 //! against it, and it shows what a language plugin has to speak: LSP over stdin and stdout.
 //!
 //! In a `.toy` file `def name` declares a name, `use name` uses one, and names are global.
+//!
+//! Started with an argument it serves files of that extension instead, a second language whose
+//! names the first can use: it answers `toy/stubs` with its files written down as `.toy` files.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn send(m: Value) {
     let body = m.to_string();
@@ -65,6 +68,8 @@ impl Files {
         let of = |(uri, text): (&String, &String)| {
             let word = |(line, l): (usize, &str)| {
                 let (verb, name) = l.split_once(' ')?;
+                // A stub's line says after the name where it comes from.
+                let name = name.split(' ').next()?;
                 let (uri, name) = (uri.clone(), name.to_owned());
                 matches!(verb, "def" | "use").then_some(Word { uri, line, name, declares: verb == "def" })
             };
@@ -84,7 +89,23 @@ fn problems(words: &[Word], uri: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Writes every file down for the other language, see "Stubs" in docs/plugins.md.
+fn write_stubs(files: &Files, dir: &Path) -> Value {
+    let mut changed = Vec::new();
+    for uri in files.0.keys() {
+        let mut text = format!("//@ {uri}\n");
+        for w in files.words().iter().filter(|w| w.uri == *uri && w.declares) {
+            text += &format!("def {} //@ {}:4\n", w.name, w.line);
+        }
+        let stub = dir.join(Path::new(uri).with_extension("toy").file_name().unwrap());
+        std::fs::write(&stub, text).unwrap();
+        changed.push(stub);
+    }
+    json!({"loaded": true, "created": [], "changed": changed, "deleted": []})
+}
+
 fn main() {
+    let extension = std::env::args().nth(1).unwrap_or("toy".to_owned());
     let mut files = Files::default();
     while let Some(m) = receive() {
         let p = &m["params"];
@@ -96,9 +117,10 @@ fn main() {
         let result = match m["method"].as_str().unwrap_or("") {
             "initialize" => {
                 let root = PathBuf::from(p["rootUri"].as_str().unwrap().trim_start_matches("file://"));
-                for f in std::fs::read_dir(root).unwrap().flatten().map(|f| f.path()) {
-                    if f.extension().is_some_and(|e| e == "toy") {
-                        files.load(&format!("file://{}", f.display()));
+                let stubs = p["initializationOptions"]["stubs"].as_str().map(PathBuf::from);
+                for f in [Some(root), stubs].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
+                    if f.path().extension().is_some_and(|e| *e == *extension) {
+                        files.load(&format!("file://{}", f.path().display()));
                     }
                 }
                 json!({"capabilities": {
@@ -120,6 +142,7 @@ fn main() {
                 }
                 continue;
             }
+            "toy/stubs" => write_stubs(&files, Path::new(p["dir"].as_str().unwrap())),
             "textDocument/documentSymbol" => words.iter().filter(|w| w.uri == uri && w.declares).map(symbol).collect(),
             "workspace/symbol" => {
                 let q = p["query"].as_str().unwrap();

@@ -388,7 +388,19 @@ impl Uses<'_, '_> {
                 && declarations
                     .iter()
                     .all(|declaration| self.deprecations.of(*declaration).is_some());
-            if all_deprecated {
+            // semadex: the compiler says it where a function is used, not where it's imported.
+            let is_error = |declaration: &ItemLocation| {
+                let is_class = matches!(
+                    item_tree(self.db, declaration.container)
+                        .item(declaration.item)
+                        .kind,
+                    ItemKind::Class(_) | ItemKind::TypeAlias
+                );
+                let level = self.deprecations.of(*declaration).map(|(_, level)| level);
+                !is_class && level.is_some_and(|level| level != DeprecationLevel::Warning)
+            };
+            let is_silent = declarations.iter().any(is_error);
+            if all_deprecated && !is_silent {
                 self.add(TextRange::of(last), declarations[0]);
             }
         }

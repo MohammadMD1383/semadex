@@ -41,6 +41,7 @@ load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
 initialization-options = { staticcheck = true }
 env = { GOFLAGS = "-mod=readonly" }
+stubs = { from = "other-engine", request = "x/stubs", files = ["ext"] }   # see Stubs
 
 [[task]]                # any number
 name = "test"                             # build, test, lint, format, verify, or your own
@@ -127,6 +128,23 @@ several projects should be checked in each, with duplicates merged by the engine
 
 `window/showMessage` with type error or warning reaches the user as a note on `check` and
 `status`. Use it when the project could not be read completely.
+
+## Stubs
+
+Two languages that compile to the same thing, as Java and Kotlin do, use each other's code. To
+let engine A see the files of engine B, B writes them down in A's language, without bodies:
+
+- A's `[[engine]]` has `stubs = { from = "b", request = "b/stubs", files = ["ext"] }`, where
+  `files` are B's file extensions. `{stubs}` in A's `initialization-options` is the folder the
+  stubs are in; A reads it as more source, and reports no problems of the files there.
+- The core sends B the request with `{"dir": folder}` when a file changed. B brings the folder up
+  to date and answers `{"loaded": bool, "created": [path], "changed": [path], "deleted": [path]}`.
+  B is only started when there are files with those extensions, and not for stubs it made before.
+- The first line of a stub is `//@ file:///path/of/the/source`. The line of a declaration ends
+  with ` //@ line:character`, the place of its name in the source, counted from 0 in UTF-16.
+
+With that the core leads from a stub to the source, asks both engines for usages, implementations
+and callers, and renames in both languages. `crates/semadex/examples/toy_engine.rs` does it.
 
 ## Not there yet
 

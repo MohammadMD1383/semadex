@@ -110,8 +110,11 @@ impl Inferrer<'_> {
     /// it's not known whether it does, nothing is judged of it (`s =
     /// shapes.first()` with the list's type unknown).
     pub(super) fn assign_local(&mut self, local: super::LocalId, assigned: &Ty) {
-        let subject = Narrowed::Local(local);
-        let declared = self.local_declared_type(local);
+        self.assign(Narrowed::Local(local), assigned);
+    }
+
+    pub(super) fn assign(&mut self, subject: Narrowed, assigned: &Ty) {
+        let declared = self.declared_type_of(subject);
         if matches!(assigned, Ty::Nothing { .. }) {
             self.forget(subject);
         } else if !assigned.is_unknown() && self.types.fits(assigned, &declared) == Fit::Yes {

@@ -85,7 +85,7 @@ impl Workspace {
             .to_owned()
     }
 
-    fn specs(&self) -> impl Iterator<Item = &EngineSpec> {
+    pub(crate) fn specs(&self) -> impl Iterator<Item = &EngineSpec> {
         self.plugins.iter().flat_map(|p| &p.engines)
     }
 
@@ -110,11 +110,13 @@ impl Workspace {
         Ok(s)
     }
 
-    fn session(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
-        let running = || {
-            let all = self.sessions.lock().unwrap();
-            all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.client.alive()).cloned()
-        };
+    pub(crate) fn running(&self, spec: &EngineSpec, root: &Path) -> Option<Arc<Session>> {
+        let all = self.sessions.lock().unwrap();
+        all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.client.alive()).cloned()
+    }
+
+    pub(crate) fn session(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
+        let running = || self.running(spec, root);
         let s = match running() {
             Some(s) => s,
             None => {
@@ -136,6 +138,8 @@ impl Workspace {
                 }
             }
         };
+        // Started before its stubs are written, so the two engines load side by side.
+        self.refresh_stubs(&s);
         s.sync()?;
         Ok(s)
     }
@@ -364,6 +368,10 @@ impl Workspace {
     /// False when the name is not where the engine says.
     fn add_hit(&self, hits: &mut Vec<Hit>, uri: Option<&str>, start: &Value, name: &str) -> bool {
         let Some(path) = uri.and_then(text::path_of) else { return false };
+        // The other engine knows the declaration itself.
+        if self.is_stub(&path) {
+            return true;
+        }
         let Ok(content) = session::read(&path) else { return false };
         let first = start["line"].as_u64().unwrap_or(0) as usize;
         let other = name.strip_prefix('$').map_or_else(|| format!("${name}"), str::to_owned);

@@ -51,9 +51,24 @@ pub struct EngineSpec {
     pub initialization_options: Option<toml::Value>,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Another engine's files, written down in this engine's language.
+    #[serde(default)]
+    pub stubs: Option<StubSpec>,
     /// How long loading a project may take, in seconds.
     #[serde(default = "default_load_timeout")]
     pub load_timeout: u64,
+}
+
+/// Where an engine that can't read a language it lives with gets to know it from.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct StubSpec {
+    /// Id of the engine that writes the stubs.
+    pub from: String,
+    /// The request it answers by writing them.
+    pub request: String,
+    /// Extensions of the files stubs are made of. Without any in the project, none are asked for.
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -86,6 +101,23 @@ impl EngineSpec {
     pub fn language_of(&self, path: &Path) -> Option<&str> {
         let ext = path.extension()?.to_str()?;
         self.languages.get(ext).map(String::as_str)
+    }
+
+    /// The manifest's options with `{stubs}` filled in.
+    pub fn with_stubs(&self, dir: &Path) -> EngineSpec {
+        fn fill(v: &mut toml::Value, dir: &str) {
+            match v {
+                toml::Value::String(s) => *s = s.replace("{stubs}", dir),
+                toml::Value::Array(a) => a.iter_mut().for_each(|v| fill(v, dir)),
+                toml::Value::Table(t) => t.iter_mut().for_each(|(_, v)| fill(v, dir)),
+                _ => {}
+            }
+        }
+        let mut spec = self.clone();
+        if let Some(o) = &mut spec.initialization_options {
+            fill(o, &dir.display().to_string());
+        }
+        spec
     }
 
     pub fn watches(&self, path: &Path) -> bool {

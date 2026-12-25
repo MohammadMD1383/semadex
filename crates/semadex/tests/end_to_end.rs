@@ -59,7 +59,7 @@ problems = ['^(?P<file>\S+):(?P<line>\d+): (?P<message>.+)$']
         let base = self.dir.path();
         c.args(args).current_dir(&self.root);
         c.env("SEMADEX_PLUGIN_PATH", base.join("plugins")).env("XDG_RUNTIME_DIR", base.join("run"));
-        c.env("XDG_DATA_HOME", base.join("none"));
+        c.env("XDG_DATA_HOME", base.join("none")).env("XDG_CACHE_HOME", base.join("cache"));
         c
     }
 
@@ -225,4 +225,32 @@ fn mcp_offers_the_same_answers() {
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[2]["result"]["content"][0]["text"], "a.toy:1:5  def one");
     assert_eq!(replies[3]["result"]["isError"], true);
+}
+
+/// Adds a second language, `.tic`, whose names the first one can use.
+fn with_two_languages() -> Project {
+    let p = Project::new();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let engine = text.lines().find(|l| l.starts_with("command")).unwrap().trim_end_matches(']');
+    let stubs = "initialization-options = { stubs = \"{stubs}\" }\nstubs = { from = \"tic\", request = \"toy/stubs\", files = [\"tic\"] }";
+    let text = text.replacen("roots =", &format!("{stubs}\nroots ="), 1);
+    let tic = format!("[[engine]]\nid = \"tic\"\n{engine}, \"tic\"]\nlanguages = {{ tic = \"tic\" }}\nroots = [\"toy.root\"]\n");
+    std::fs::write(&manifest, text + &tic).unwrap();
+    p.write("c.tic", "def three\ndef four\nuse three\n");
+    p.write("d.toy", "use three\n");
+    p
+}
+
+#[test]
+fn two_languages_see_each_other() {
+    let p = with_two_languages();
+    assert!(p.ok(&["check", "d.toy"]).starts_with("0 errors"));
+    assert_eq!(p.ok(&["def", "d.toy:1:three"]), "c.tic:1:5  def three\n");
+    assert_eq!(p.ok(&["refs", "c.tic:1:three"]), "c.tic\n  3:5  use three\nd.toy\n  1:5  use three\n");
+    p.ok(&["rename", "c.tic:1:three", "tree", "--apply"]);
+    assert_eq!((p.read("c.tic"), p.read("d.toy")), ("def tree\ndef four\nuse tree\n".into(), "use tree\n".into()));
+    // What the other language no longer has is an error in this one.
+    p.write("c.tic", "def four\n");
+    assert!(p.run(&["check", "d.toy"]).1.contains("`tree` is not declared"));
 }

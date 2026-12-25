@@ -21,3 +21,21 @@ List every change to engine code here, so upstream fixes can still be merged.
   so a second checkout or a worktree next door is not loaded.
 - `java/crates/java-analyzer/src/handlers.rs`: `workspace/diagnostic` lists clean files and hints too,
   so that a file that was not checked can be told from one without problems.
+- `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
+  `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
+- `java/crates/java-analyzer/src/gaps.rs`, `java/crates/project-model/src/{lib,gradle,maven}.rs`: a class that isn't
+  found is no error where classes are known to be missing: a build that couldn't be read, a
+  dependency that couldn't be downloaded, sources not generated yet, a file outside the build.
+- `java/crates/project-model/src/gradle.rs`: a Gradle source set other than `main` and `test` is a module of its
+  own, and the class path of its compile task counts too.
+- `kotlin/crates/ide/src/java_stubs.rs`, `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs`, `kotlin/crates/hir/src/lib.rs`: the request
+  `semadex/javaStubs`, which writes Kotlin files down as Java declarations.
+- `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
+  across the modules of a multiplatform project.
+- `kotlin/crates/hir-ty/src/infer/{expressions,flow,property_paths}.rs`: `this.x = value` smart-casts `x`.
+- `kotlin/crates/hir-ty/src/infer/validation.rs`: a `val` whose name is a soft keyword may be assigned later.
+- `kotlin/crates/hir-ty/src/deprecation.rs`: importing a function deprecated as an error is no error.
+- `kotlin/crates/hir-def/src/def_map.rs`: functions of one name from several libraries are all overloads.
+- `kotlin/crates/syntax/src/lib.rs`: a statement may start with `(name) infix`.
+- `kotlin/crates/hir-ty/src/infer/{call,declarations,type_mismatches,type_operations}.rs`: the class a generic
+  call gives is judged, and a call is an error when every overload surely rejects an argument.

@@ -1191,7 +1191,6 @@ class Quiet {
         expect![[r#"
             [deprecation] 2: `Old` is deprecated. Use Fresh. Replace with `Fresh`.
             [deprecation] 7: `OldAlias` is deprecated. Use Fresh.
-            [deprecation-error] 10: `removed` is deprecated. Gone.
             [deprecation] 11: `Old` is deprecated. Use Fresh. Replace with `Fresh`.
             [deprecation] 11: `OldAlias` is deprecated. Use Fresh.
             [deprecation] 12: `stop` is deprecated.
@@ -5440,5 +5439,94 @@ fun outside(store: Store): Int {
             [unresolved-reference] 45: Unresolved reference `add`
             [unresolved-reference] 49: Unresolved reference `add`
             [return-type-mismatch] 50: Return type mismatch: expected `Int`, actual `Number`"#]],
+    );
+}
+
+#[test]
+fn what_a_constructor_assigns_smart_casts_the_property() {
+    check_diagnostics(
+        r#"
+//- /app/b/Use.kt
+package b
+interface Lock
+@OptIn(kotlin.contracts.ExperimentalContracts::class)
+inline fun <T> Lock.withLock(action: () -> T): T {
+    contract { callsInPlace(action, InvocationKind.EXACTLY_ONCE) }
+    return action()
+}
+fun load(): String = ""
+fun loadOrNull(): String? = ""
+fun take(text: String) {}
+class Client {
+    val name: String?
+    val other: String?
+    init {
+        this.name = load()
+        take(name)
+        this.other = loadOrNull()
+        take(other)
+    }
+}
+fun assigned(lock: Lock): Boolean {
+    val open: Boolean
+    lock.withLock {
+        open = true
+        load()
+    }
+    val closed: Boolean
+    lock.withLock {
+        closed = true
+    }
+    return open
+}
+"#,
+        crate::DiagnosticsConfig {
+            only: vec![crate::Check::ValReassignment, crate::Check::TypeMismatch],
+            ..crate::DiagnosticsConfig::default()
+        },
+        expect!["[type-mismatch] 18: Argument type mismatch: expected `String`, actual `String?`"],
+    );
+}
+
+#[test]
+fn a_generic_calls_class_and_every_overload_are_judged() {
+    check_diagnostics(
+        r#"
+//- /app/b/Use.kt
+package b
+class Span
+class Box<T>(val value: T)
+fun <T> boxOf(value: T): Box<T> = Box(value)
+fun <T> boxOf(vararg values: T): Box<T> = Box(values[0])
+fun <T> same(value: T): T = value
+class Text {
+    fun part(from: Int): Text = this
+    fun part(range: Span): Text = this
+    fun trim(vararg chars: Char): Text = this
+    fun trim(block: (Char) -> Boolean): Text = this
+}
+val count: Int = boxOf(1)
+val fine: Box<Any> = boxOf(1)
+val any: Any = boxOf(1)
+val inferred: Int = same(1)
+fun use(text: Text, unknown: Missing) {
+    text.part(boxOf(1))
+    text.part(same(1))
+    text.part("a")
+    text.part(1)
+    text.part(unknown)
+    text.trim(1, 2, 3)
+    text.trim('a', 'b')
+    text.trim { it == 'a' }
+}
+"#,
+        crate::DiagnosticsConfig {
+            only: vec![crate::Check::ArgumentMismatch, crate::Check::TypeMismatch],
+            ..crate::DiagnosticsConfig::default()
+        },
+        expect![[r#"
+            [type-mismatch] 13: Initializer type mismatch: expected `Int`, actual `Box<Int>`
+            [argument-mismatch] 18: None of the 2 `part` overloads takes these arguments
+            [argument-mismatch] 20: None of the 2 `part` overloads takes these arguments"#]],
     );
 }

@@ -440,6 +440,7 @@ dependencies = [
  "intern",
  "rayon",
  "rustc-hash",
+ "salsa",
  "syntax",
  "vfs",
 ]

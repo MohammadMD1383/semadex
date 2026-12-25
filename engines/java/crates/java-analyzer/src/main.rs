@@ -8,8 +8,10 @@
 
 mod cli;
 mod config;
+mod gaps;
 mod global_state;
 mod handlers;
+mod kotlin_stubs;
 mod library_files;
 mod library_snapshot;
 mod library_usages;

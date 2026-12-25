@@ -75,7 +75,7 @@ pub fn parse(text: Arc<str>, language: Language) -> Parse {
         .set_language(&language.grammar())
         .expect("the bundled grammar matches the tree-sitter version");
     let parsed_text = match language {
-        Language::Kotlin => soft_keywords_as_names(&text),
+        Language::Kotlin => without_leading_parentheses(soft_keywords_as_names(&text)),
         Language::Java => std::borrow::Cow::Borrowed(&*text),
     };
     let tree = parser
@@ -116,6 +116,37 @@ fn soft_keywords_as_names(text: &str) -> std::borrow::Cow<'_, str> {
         Some(text) => std::borrow::Cow::Owned(text),
         None => std::borrow::Cow::Borrowed(text),
     }
+}
+
+/// semadex: `text` with spaces for the parentheses of `(name) infix …` where a statement
+/// starts, which the grammar takes for a destructuring declaration.
+fn without_leading_parentheses(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let is_name_char = |char: char| char.is_alphanumeric() || char == '_';
+    let mut found = Vec::new();
+    for (open, _) in text.match_indices('(') {
+        let before = text[..open].trim_end_matches([' ', '\t']);
+        if !before.is_empty() && !before.ends_with(['\n', '{', ';']) {
+            continue;
+        }
+        let inside = &text[open + 1..];
+        let length = inside.find(|char| !is_name_char(char)).unwrap_or(0);
+        let Some(after) = inside[length..].strip_prefix(')') else {
+            continue;
+        };
+        let next = after.trim_start_matches([' ', '\t']).chars().next();
+        let is_infix = next.is_some_and(|next| next.is_alphabetic() || next == '`');
+        if length > 0 && is_infix {
+            found.extend([open, open + 1 + length]);
+        }
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, " ");
+    }
+    std::borrow::Cow::Owned(replaced)
 }
 
 impl Parse {
@@ -382,6 +413,15 @@ mod tests {
         let body = find("class_body");
         let kinds: Vec<&str> = named_children(body).map(|child| child.kind()).collect();
         assert_eq!(kinds, ["property_declaration", "getter"]);
+    }
+
+    #[test]
+    fn a_statement_may_start_with_a_name_in_parentheses() {
+        let source = "fun f() {\n    (x) shouldBe y\n    a.each { (one, two) -> one }\n}\n";
+        let parsed = parse(source.into(), Language::Kotlin);
+        assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+        assert!(parsed.debug_tree().contains("infix_expression"));
+        assert_eq!(parsed.text(), source);
     }
 
     #[test]

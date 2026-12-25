@@ -98,6 +98,8 @@ pub struct Snapshot {
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
     pub signatures: Arc<RwLock<Signatures>>,
+    /// semadex: where the class path isn't known completely.
+    pub gaps: Arc<crate::gaps::Gaps>,
 }
 
 /// 打开的文件里签名被改过的声明（见 [`ide::SignatureTracker`]）。
@@ -267,6 +269,8 @@ pub struct GlobalState {
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
     build_files: Vec<PathBuf>,
+    /// semadex: where the class path isn't known completely.
+    gaps: Arc<crate::gaps::Gaps>,
     /// 编辑器里打开着的文件及其版本号
     open_files: FxHashMap<FileId, i32>,
     /// 刚在编辑器里打开、还没告诉分析层的 Java 文件（见 [`ide::Change::opened`]）
@@ -356,6 +360,7 @@ impl GlobalState {
             class_path: Arc::new(base_db::ClassPaths::default()),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
+            gaps: Arc::default(),
             open_files: FxHashMap::default(),
             pending_opens: Vec::new(),
             duplicate_spellings: FxHashSet::default(),
@@ -421,6 +426,7 @@ impl GlobalState {
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
             signatures: self.signatures.clone(),
+            gaps: self.gaps.clone(),
         }
     }
 
@@ -2378,6 +2384,7 @@ impl GlobalState {
         load_config.apply_project_model_settings();
         let options = load_config.load_options();
         let fallback_encoding = load_config.fallback_encoding();
+        let kotlin_stubs = load_config.user.kotlin_stubs.clone();
         let load_lang = self
             .engine_client
             .and_then(|client| self.client_langs.get(&client).copied())
@@ -2387,7 +2394,10 @@ impl GlobalState {
             .name("ja-project-load".to_owned())
             .spawn(move || {
                 base_db::set_lang(load_lang);
-                let project = project_model::load_window_projects(&windows, &options);
+                let mut project = project_model::load_window_projects(&windows, &options);
+                if let Some(stubs) = &kotlin_stubs {
+                    crate::kotlin_stubs::add_source_roots(&mut project.graph, stubs);
+                }
                 let class_path =
                     project_model::build_class_paths(&project.graph, &project.platforms);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
@@ -2610,6 +2620,7 @@ impl GlobalState {
         );
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
             .with_fallback(fallback_encoding);
+        let gaps = crate::gaps::Gaps::of(&project);
         let mut graph = project.graph;
         self.attach_sources_to_libraries(&mut graph);
         self.base_project = Arc::new(graph);
@@ -2630,6 +2641,7 @@ impl GlobalState {
                 library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
             self.managed_fingerprint = Some(self.class_path.fingerprint_of(&managed));
         }
+        self.gaps = Arc::new(gaps);
         self.build_files = project.build_files;
         self.libraries.clear();
 
