@@ -299,14 +299,17 @@ fn from_mocha(v: &Value) -> Results {
 /// Node's own reporters leave out the file or the message, so it gets one of ours.
 const NODE_REPORTER: &str = r#"
 export default async function* (source) {
-  const names = [];
+  const names = [], printed = {};
   for await (const { type, data } of source) {
+    if (type === "test:stderr") printed[data.file] = (printed[data.file] ?? "") + data.message;
     if (type === "test:start") names.length = data.nesting, names.push(data.name);
     if ((type !== "test:pass" && type !== "test:fail") || data.details?.type === "suite") continue;
     const e = data.details?.error?.cause ?? data.details?.error;
     yield JSON.stringify({
       ok: type === "test:pass", skipped: data.skip !== undefined || data.todo !== undefined, file: data.file,
-      names: [...names.slice(0, data.nesting), data.name], error: e && String(e.stack ?? e.message ?? e),
+      names: [...names.slice(0, data.nesting), data.name],
+      // A file that did not load only says so there.
+      error: e && (e === "test failed" && printed[data.file] || String(e.stack ?? e.message ?? e)),
     }) + "\n";
   }
 }

@@ -1221,6 +1221,7 @@ fn failed_tests_are_told_by_name_place_and_message() {
         ("package.json", r#"{"scripts": {"test": "node --test test/"}}"#),
         ("add.js", "exports.add = (a, b) => {\n  if (typeof a !== \"number\") throw new TypeError(\"no number\");\n  return a + b + 1;\n};\n"),
         ("test/add.test.js", test),
+        ("test/bad.test.js", "require(\"./missing\");\n"),
     ]);
     let mut failed = |args: &[&str]| {
         let mut v = e.ask("semadex/task", json!({"task": "tests", "args": args, "cwd": e.root}));
@@ -1233,6 +1234,8 @@ fn failed_tests_are_told_by_name_place_and_message() {
     assert!(v["failed"][0]["message"].as_str().unwrap().contains("wrong sum"), "{v}");
     let v = failed(&["test/add.test.js:7"]);
     assert_eq!(names(&v["failed"], "name"), ["add > adds text"]);
+    let v = failed(&["test/bad.test.js"]);
+    assert!(v["failed"][0]["message"].as_str().unwrap().contains("Cannot find module './missing'"), "{v}");
     let r = e.answer("semadex/task", json!({"task": "tests", "args": ["add.js"], "cwd": e.root}));
     assert!(r["error"]["message"].as_str().unwrap().contains("affected-tests add.js"), "{r}");
 }
