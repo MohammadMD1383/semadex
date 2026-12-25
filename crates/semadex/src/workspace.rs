@@ -265,10 +265,18 @@ impl Workspace {
         out
     }
 
+    /// Whether the root holds a project of an engine.
+    pub fn has_project_of(&self, engine: &str) -> bool {
+        self.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.root.join(r).exists()))
+    }
+
     /// `test`, or `packages/a:test` for the one of a folder.
     pub fn task(&self, name: &str) -> Result<TaskSpec> {
         let mut all = self.tasks();
-        if let Some(i) = all.iter().position(|t| t.name == name) {
+        // Of the engines that have one of this name, the one with a project here.
+        let here = |t: &TaskSpec| t.engine.as_deref().is_none_or(|e| self.has_project_of(e));
+        let named = |t: &TaskSpec| t.name == name;
+        if let Some(i) = all.iter().position(|t| named(t) && here(t)).or_else(|| all.iter().position(named)) {
             return Ok(all.swap_remove(i));
         }
         let inside = name.split_once(':').map(|(d, n)| (self.root.join(d), n)).filter(|(d, _)| d.is_dir());
