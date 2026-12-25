@@ -3,8 +3,8 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript, TypeScript and PHP work, with the gaps listed below. Go and
-> Rust are next.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP and Go work, with the gaps
+> listed below. Rust is next.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -115,6 +115,28 @@ Known gaps:
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
+
+## Go
+
+Needs Go 1.26 or newer on the path. The project itself may be for any version of Go.
+
+- `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
+  it found every one of 1,755 planted compile errors.
+- The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
+  remembered; later ones take a second or two.
+- `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
+  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+- `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
+  interface or type, constructor, inline everywhere, move to another package. The result is compiled before it is shown; a
+  refactoring that would break the project is refused with the error.
+
+Known gaps:
+
+- Files left out of the build by a tag get syntax errors only. Start semadex with
+  `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
+- Changing a signature refuses where it can't be sure, for example when the result is used inside a
+  larger expression. The message names the place.
+- cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
 
 ## Licence
 

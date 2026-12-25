@@ -76,7 +76,10 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	s.reportLoadError(ctx, snapshot)
 	if len(mps) == 0 {
 		orphans, err := s.session.OrphanedFileDiagnostics(ctx)
-		return orphans[uri], err
+		if err != nil || !hasConstraint(ctx, snapshot, fh) {
+			return orphans[uri], err
+		}
+		return outsideBuild(ctx, snapshot, fh, nil, false)
 	}
 	types, err := snapshot.PackageDiagnostics(ctx, mps[0].ID)
 	if err != nil {
@@ -92,7 +95,8 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	}
 	ds := advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
 	if metadata.IsCommandLineArguments(mps[0].ID) {
-		return outsideBuild(ctx, snapshot, fh, ds)
+		alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
+		return outsideBuild(ctx, snapshot, fh, ds, alone)
 	}
 	return ds, nil
 }
@@ -106,29 +110,45 @@ func advice(ctx context.Context, snapshot *cache.Snapshot, uri protocol.Document
 	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return !isError(d) })
 }
 
-// outsideBuild says that a file belongs to no package of the build, mostly because of a build tag.
-// It was checked on its own then, so names from its neighbours are unknown. As errors that follow
-// from that are false, none are reported if a name is unknown.
-func outsideBuild(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, ds []*cache.Diagnostic) ([]*cache.Diagnostic, error) {
-	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Header)
-	if err != nil {
-		return nil, err
-	}
-	alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
-	if !alone {
-		ds = onlySyntax(ds)
-	}
-	why := "a build constraint"
+// buildConstraint returns the //go:build line of a file, or "".
+func buildConstraint(pgf *parsego.File) string {
 	for _, g := range pgf.File.Comments {
 		for _, c := range g.List {
 			if strings.HasPrefix(c.Text, "//go:build ") && c.Pos() < pgf.File.Package {
-				why = "`" + c.Text + "`"
+				return c.Text
 			}
 		}
 	}
-	msg := "not in the build because of " + why
+	return ""
+}
+
+func hasConstraint(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle) bool {
+	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Header)
+	return err == nil && buildConstraint(pgf) != ""
+}
+
+// outsideBuild says that a file belongs to no package of the build, mostly because of a build tag.
+// Without its neighbours, or if ds shows that it needs them, only its syntax can be judged.
+func outsideBuild(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, ds []*cache.Diagnostic, alone bool) ([]*cache.Diagnostic, error) {
+	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Full)
+	if err != nil {
+		return nil, err
+	}
+	msg := "not in the build"
+	if c := buildConstraint(pgf); c != "" {
+		msg += " because of `" + c + "`"
+	}
 	if !alone {
 		msg += ", so only its syntax was checked; to check it, start semadex with GOFLAGS=-tags=... set"
+		ds = nil
+		for _, e := range pgf.ParseErr {
+			pos := pgf.Tok.Pos(min(max(e.Pos.Offset, 0), pgf.Tok.Size()))
+			rng, err := pgf.PosRange(pos, pos)
+			if err != nil {
+				return nil, err
+			}
+			ds = append(ds, &cache.Diagnostic{URI: fh.URI(), Range: rng, Severity: protocol.SeverityError, Source: cache.ParseError, Message: e.Msg})
+		}
 	}
 	rng, err := pgf.NodeRange(pgf.File.Name)
 	if err != nil {

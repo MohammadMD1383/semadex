@@ -6,12 +6,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -595,4 +598,114 @@ func (f *changeFile) identAt(rng protocol.Range) (inspector.Cursor, *ast.Ident, 
 	}
 	id, ok := cur.Node().(*ast.Ident)
 	return cur, id, ok
+}
+
+// SemadexVerify refuses edits after which the project would not compile where it did before. It
+// checks the packages of the changed files and those that import them.
+func SemadexVerify(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) error {
+	contents := make(map[protocol.DocumentURI][]byte)
+	for _, ch := range changes {
+		switch {
+		case ch.CreateFile != nil:
+			contents[ch.CreateFile.URI] = nil
+		case ch.TextDocumentEdit != nil:
+			uri := ch.TextDocumentEdit.TextDocument.URI
+			src, created := contents[uri]
+			if !created {
+				fh, err := snapshot.ReadFile(ctx, uri)
+				if err != nil {
+					return err
+				}
+				if src, err = fh.Content(); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+			after, _, err := protocol.ApplyEdits(protocol.NewMapper(uri, src), protocol.AsTextEdits(ch.TextDocumentEdit.Edits))
+			if err != nil {
+				return err
+			}
+			contents[uri] = after
+		default:
+			return nil // files that move or go
+		}
+	}
+	preview, release := snapshot.SemadexPreview(ctx, contents)
+	defer release()
+	after, err := compileErrors(ctx, preview, contents)
+	if err != nil || len(after) == 0 {
+		return err
+	}
+	before, err := compileErrors(ctx, snapshot, contents)
+	if err != nil {
+		return err
+	}
+	known := make(map[string]int)
+	for _, d := range before {
+		known[d.Message]++
+	}
+	for _, d := range after {
+		if known[d.Message]--; known[d.Message] >= 0 {
+			continue
+		}
+		c := newChangeSet(ctx, snapshot)
+		line := ""
+		if fh, err := preview.ReadFile(ctx, d.URI); err == nil {
+			if src, err := fh.Content(); err == nil {
+				if lines := strings.Split(string(src), "\n"); int(d.Range.Start.Line) < len(lines) {
+					line = ", where it would say `" + strings.TrimSpace(lines[d.Range.Start.Line]) + "`"
+				}
+			}
+		}
+		return fmt.Errorf("the result would not compile: %s (%s%s)", d.Message, c.show(d.URI), line)
+	}
+	return nil
+}
+
+// compileErrors returns the errors in the packages that hold the files or import such a package.
+func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[protocol.DocumentURI][]byte) ([]*cache.Diagnostic, error) {
+	const most = 60 // packages; the changed ones come first
+	var ids []metadata.PackageID
+	seen := make(map[metadata.PackageID]bool)
+	add := func(mp *metadata.Package) {
+		if !seen[mp.ID] && !mp.IsIntermediateTestVariant() && len(ids) < most {
+			seen[mp.ID] = true
+			ids = append(ids, mp.ID)
+		}
+	}
+	var changed []*metadata.Package
+	for _, uri := range slices.Sorted(maps.Keys(files)) {
+		mps, err := snapshot.MetadataForFile(ctx, uri, false)
+		if err != nil {
+			return nil, err
+		}
+		changed = append(changed, mps...)
+	}
+	for _, mp := range changed {
+		add(mp)
+	}
+	for _, mp := range changed {
+		rdeps, err := snapshot.ReverseDependencies(ctx, mp.ID, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range slices.Sorted(maps.Keys(rdeps)) {
+			add(rdeps[id])
+		}
+	}
+	found, err := snapshot.PackageDiagnostics(ctx, ids...)
+	if err != nil {
+		return nil, err
+	}
+	var out []*cache.Diagnostic
+	at := make(map[protocol.Location]bool) // a file can be in several packages
+	for _, uri := range slices.Sorted(maps.Keys(found)) {
+		for _, d := range found[uri] {
+			loc := protocol.Location{URI: d.URI, Range: d.Range}
+			if d.Severity == protocol.SeverityError && !at[loc] {
+				at[loc] = true
+				out = append(out, d)
+			}
+		}
+	}
+	return out, nil
 }

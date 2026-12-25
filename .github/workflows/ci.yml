@@ -23,3 +23,14 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+  go-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+      - run: scripts/build-engines.sh go
+      - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex
+        working-directory: engines/go/target/gopls

@@ -542,7 +542,11 @@ func (c *changeSet) delete(f *changeFile, cur inspector.Cursor, id *ast.Ident) (
 			if err != nil {
 				return nil, err
 			}
-			if len(impl) > 0 {
+			promoted, err := c.promoted(loc)
+			if err != nil {
+				return nil, err
+			}
+			if impl = append(impl, promoted...); len(impl) > 0 {
 				return nil, fmt.Errorf("`%s` implements an interface method, at %s:%d", id.Name, c.show(impl[0].URI), impl[0].Range.Start.Line+1)
 			}
 		}
@@ -1399,5 +1403,5 @@ func SemadexIsNil(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle,
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(string(pgf.Src[pgf.Tok.Offset(start):pgf.Tok.Offset(end)])) == "nil"
+	return strings.Trim(string(pgf.Src[pgf.Tok.Offset(start):pgf.Tok.Offset(end)]), " \t\n:,;") == "nil"
 }

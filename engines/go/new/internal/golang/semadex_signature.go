@@ -319,7 +319,11 @@ func (c *changeSet) family(d *funcDecl) ([]*funcDecl, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, loc := range found {
+		promoted, err := c.promoted(todo[0])
+		if err != nil {
+			return nil, err
+		}
+		for _, loc := range append(found, promoted...) {
 			if seen[loc] {
 				continue
 			}
@@ -340,6 +344,131 @@ func (c *changeSet) family(d *funcDecl) ([]*funcDecl, error) {
 		}
 	}
 	return out, nil
+}
+
+// promoted returns the interface methods that a method implements only for types that embed its
+// receiver. Implementation doesn't know about those.
+func (c *changeSet) promoted(method protocol.Location) ([]protocol.Location, error) {
+	f, err := c.file(method.URI)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := funcDeclAt(f, method.Range)
+	if !ok {
+		return nil, nil
+	}
+	recv := receiverType(d.obj)
+	if recv == nil {
+		return nil, nil
+	}
+	first, err := ObjectLocation(c.ctx, f.pkg.FileSet(), c.snapshot, recv.Origin().Obj())
+	if err != nil {
+		return nil, nil // an interface without a name
+	}
+	var out []protocol.Location
+	seen := map[protocol.Location]bool{first: true}
+	for todo := []protocol.Location{first}; len(todo) > 0; todo = todo[1:] {
+		fh, err := c.snapshot.ReadFile(c.ctx, todo[0].URI)
+		if err != nil {
+			return nil, err
+		}
+		refs, err := References(c.ctx, c.snapshot, fh, todo[0].Range, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, ref := range refs {
+			loc, err := c.embeds(ref, method, d.name.Name)
+			if err != nil {
+				return nil, err
+			}
+			if loc == (protocol.Location{}) || seen[loc] {
+				continue
+			}
+			seen[loc] = true
+			todo = append(todo, loc)
+			fh, err := c.snapshot.ReadFile(c.ctx, loc.URI)
+			if err != nil {
+				return nil, err
+			}
+			interfaces, err := Implementation(c.ctx, c.snapshot, fh, loc.Range)
+			if err != nil {
+				return nil, err
+			}
+			for _, i := range interfaces {
+				g, err := c.file(i.URI)
+				if err != nil {
+					return nil, err
+				}
+				_, id, ok := g.identAt(i.Range)
+				if !ok {
+					continue
+				}
+				tn, ok := g.pkg.TypesInfo().Defs[id].(*types.TypeName)
+				if !ok {
+					continue
+				}
+				m, _, _ := types.LookupFieldOrMethod(tn.Type(), false, d.obj.Pkg(), d.name.Name)
+				if m == nil {
+					continue
+				}
+				at, err := ObjectLocation(c.ctx, g.pkg.FileSet(), c.snapshot, m)
+				if err != nil {
+					return nil, err
+				}
+				if at != method && !slices.Contains(out, at) {
+					out = append(out, at)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// embeds returns the name of the struct type that ref embeds a type in, if the struct gets the
+// method from it.
+func (c *changeSet) embeds(ref, method protocol.Location, name string) (none protocol.Location, err error) {
+	f, err := c.file(ref.URI)
+	if err != nil {
+		return none, err
+	}
+	cur, _, ok := f.identAt(ref.Range)
+	if !ok {
+		return none, nil
+	}
+	for {
+		switch p := cur.Parent().Node().(type) {
+		case *ast.StarExpr, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr:
+			cur = cur.Parent()
+			continue
+		case *ast.Field:
+			if len(p.Names) > 0 || p.Type != cur.Node() {
+				return none, nil
+			}
+		default:
+			return none, nil
+		}
+		break
+	}
+	// TypeSpec > StructType > FieldList > Field
+	spec, ok := cur.Parent().Parent().Parent().Parent().Node().(*ast.TypeSpec)
+	if !ok {
+		return none, nil
+	}
+	if _, ok := spec.Type.(*ast.StructType); !ok {
+		return none, nil
+	}
+	tn, ok := f.pkg.TypesInfo().Defs[spec.Name].(*types.TypeName)
+	if !ok {
+		return none, nil
+	}
+	m, _, _ := types.LookupFieldOrMethod(types.NewPointer(tn.Type()), false, tn.Pkg(), name)
+	if m == nil {
+		return none, nil
+	}
+	if at, err := ObjectLocation(c.ctx, f.pkg.FileSet(), c.snapshot, m); err != nil || at != method {
+		return none, err
+	}
+	return f.pgf.NodeLocation(spec.Name)
 }
 
 // uses returns where the functions are used, declarations left out.

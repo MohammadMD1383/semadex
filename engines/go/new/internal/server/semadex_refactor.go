@@ -135,6 +135,9 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 		if len(changes) == 0 {
 			return refuse(fmt.Errorf("this changes nothing"))
 		}
+		if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
+			return refuse(err)
+		}
 		ca.Data, ca.Edit = nil, protocol.NewWorkspaceEdit(changes...)
 		return true, nil
 	}
@@ -167,6 +170,9 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 			}
 		}
 		if edit.DocumentChanges, err = golang.SemadexRepair(ctx, snapshot, edit.DocumentChanges); err != nil {
+			return refuse(err)
+		}
+		if err := golang.SemadexVerify(ctx, snapshot, edit.DocumentChanges); err != nil {
 			return refuse(err)
 		}
 		break

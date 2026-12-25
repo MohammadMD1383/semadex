@@ -179,6 +179,54 @@ index 29217d2..131b1b0 100644
  		req.addApplyFixAction("Extract method", fixExtractMethod, req.loc)
  	}
  	return nil
+diff --git a/internal/golang/implementation.go b/internal/golang/implementation.go
+index c6487cd..88267f6 100644
+--- a/internal/golang/implementation.go
++++ b/internal/golang/implementation.go
+@@ -69,6 +69,11 @@ func Implementation(ctx context.Context, snapshot *cache.Snapshot, f file.Handle
+ }
+ 
+ func implementations(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) ([]protocol.Location, error) {
++	// Packages that need loading again would be missed below (semadex).
++	if _, err := snapshot.WorkspaceMetadata(ctx); err != nil {
++		return nil, err
++	}
++
+ 	// Type check the current package.
+ 	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
+ 	if err != nil {
+diff --git a/internal/golang/references.go b/internal/golang/references.go
+index bc0a2e4..8f30550 100644
+--- a/internal/golang/references.go
++++ b/internal/golang/references.go
+@@ -69,6 +69,11 @@ type reference struct {
+ // definitions before uses) to the object denoted by the identifier at
+ // the given file/position, searching the entire workspace.
+ func references(ctx context.Context, snapshot *cache.Snapshot, f file.Handle, rng protocol.Range, includeDeclaration bool) ([]reference, error) {
++	// Packages that need loading again would be missed below (semadex).
++	if _, err := snapshot.WorkspaceMetadata(ctx); err != nil {
++		return nil, err
++	}
++
+ 	ctx, done := event.Start(ctx, "golang.references")
+ 	defer done()
+ 
+diff --git a/internal/golang/rename.go b/internal/golang/rename.go
+index 84e95b5..dfab3e0 100644
+--- a/internal/golang/rename.go
++++ b/internal/golang/rename.go
+@@ -817,6 +817,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
+ // selectors used only in an ITV, but life is short. Also sin must be
+ // punished.)
+ func typeCheckReverseDependencies(ctx context.Context, snapshot *cache.Snapshot, declURI protocol.DocumentURI, transitive bool) ([]*cache.Package, error) {
++	// Packages that need loading again would be missed below (semadex).
++	if _, err := snapshot.WorkspaceMetadata(ctx); err != nil {
++		return nil, err
++	}
++
+ 	variants, err := snapshot.MetadataForFile(ctx, declURI, false)
+ 	if err != nil {
+ 		return nil, err
 diff --git a/internal/golang/symbols.go b/internal/golang/symbols.go
 index b4bc7e2..0c0f39c 100644
 --- a/internal/golang/symbols.go
