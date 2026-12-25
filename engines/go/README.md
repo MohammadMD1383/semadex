@@ -46,7 +46,8 @@ A new gopls version: change `version` in `build.sh`, and mend the patch where it
 `debug/` is a second program around [Delve](https://github.com/go-delve/delve), used as a library. It
 takes the command a person would type, builds it without optimizations, and speaks the Debug Adapter
 Protocol on stdin and stdout. Compared with `dlv dap` it shows values a few levels deep, calls
-functions and assigns without a special word, and after a panic starts the stack where it happened.
+functions and assigns without a special word, after a panic starts the stack where it happened, and
+finds the sources of programs built with `-trimpath`. A program it attached to runs on afterwards.
 
 ## Nil checks
 

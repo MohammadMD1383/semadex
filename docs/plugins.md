@@ -96,6 +96,7 @@ command = ["{plugin}/bin/dlv", "dap"]
 programs = ["go", "dlv"]                  # first words of commands it can debug
 files = ["go"]                            # or: extensions of the files with breakpoints; tried first
 launch = { mode = "exec", program = "{program}", args = "{args}", cwd = "{cwd}", env = "{env}" }
+attach = { mode = "local", processId = "{pid}" }   # optional: programs that run already
 ```
 
 `launch` holds the arguments of the `launch` request. In it `{command}` is the command to debug as a
@@ -104,7 +105,11 @@ the first word, and `{cwd}` the folder. The adapter starts the program and ends 
 it started, on `disconnect` and when its stdin closes. If it has to build the program first, it sends
 `progressStart` and `progressEnd` around that, and the core waits longer for `initialized`.
 
-The core sends `initialize`, `launch`, `setBreakpoints` for each file after the event `initialized`,
+`attach` holds the arguments of the `attach` request in the same way, with `{pid}`, a number, and
+`{cwd}`. When such a session ends, `disconnect` says `terminateDebuggee: false`, and the adapter
+takes its breakpoints out and lets the program go on. The same when its stdin closes.
+
+The core sends `initialize`, `launch` or `attach`, `setBreakpoints` for each file after the event `initialized`,
 `setExceptionBreakpoints` with the filters that are on by default or named `uncaught`,
 `configurationDone`, and then `continue`, `next`, `stepIn`, `stepOut`, `pause`, `threads`,
 `stackTrace`, `scopes`, `variables` and `evaluate` as the user asks. It relies on these:

@@ -234,6 +234,19 @@ enum Debug {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Debug a program that runs already; `debug stop` lets it go on
+    Attach {
+        /// Number of the process
+        pid: u32,
+        /// As for start
+        #[arg(long)]
+        at: Vec<String>,
+        /// Also stop at exceptions that are caught
+        #[arg(long)]
+        throws: bool,
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Go on to the next breakpoint
     Continue(Wait),
     /// Run this line
@@ -265,7 +278,7 @@ enum Debug {
     Break { at: Vec<String> },
     /// Remove breakpoints
     Clear { at: Vec<String> },
-    /// End the program
+    /// End the program, or let it go if it was attached to
     Stop,
 }
 
@@ -287,6 +300,7 @@ impl Debug {
         let go = |action: &str, w: Wait| json!({"action": action, "timeout": w.timeout});
         match self {
             Debug::Start { at, throws, wait, command } => json!({"action": "start", "at": at, "throws": throws, "timeout": wait.timeout, "command": command}),
+            Debug::Attach { pid, at, throws, wait } => json!({"action": "start", "pid": pid, "at": at, "throws": throws, "timeout": wait.timeout}),
             Debug::Continue(w) => go("continue", w),
             Debug::Next(w) => go("next", w),
             Debug::Into(w) => go("into", w),

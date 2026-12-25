@@ -143,14 +143,14 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "debug",
-        about: "Run a program and stop in it. start runs command until a breakpoint (at), an uncaught exception or its end; then next, into, out, continue; eval expr; show another frame. Each stop shows code, variables and calls.",
+        about: "Run a program and stop in it. start runs command to a breakpoint (at), uncaught exception or its end; then next, into, out, continue, eval expr, show another frame. Each stop shows code, variables, calls.",
         schema: || {
             let list = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
             schema(
                 json!({"action": choice(&["start", "continue", "next", "into", "out", "pause", "wait", "show", "eval", "break", "clear", "stop"]),
-                    "command": list("Program and arguments"), "at": list("file:12, file:12 if n > 3, or file:12 log n, total to print values and go on"),
-                    "expr": text("For eval"), "frame": {"type": "integer"}, "all": flag("show library variables and calls too"),
-                    "throws": flag("Stop at caught exceptions too"), "timeout": {"type": "integer", "description": "Seconds to wait, default 30"}}),
+                    "command": list("Program and arguments"), "pid": {"type": "integer", "description": "Or attach to it"}, "at": list("file:12, file:12 if n > 3, or file:12 log n, m to print"),
+                    "expr": text("For eval"), "frame": {"type": "integer"}, "all": flag("Library variables and calls too"),
+                    "throws": flag("At caught exceptions too"), "timeout": {"type": "integer", "description": "Seconds, default 30"}}),
                 &["action"],
             )
         },
@@ -158,7 +158,7 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "status",
-        about: "Installed plugins, running engines and their memory.",
+        about: "Plugins, running engines, their memory.",
         schema: || schema(json!({}), &[]),
         writes: false,
     },
