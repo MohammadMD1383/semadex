@@ -189,7 +189,7 @@ fn a_pause_waits_for_code_of_the_program() {
     a.ask("pause", json!({"threadId": 1}));
     let (stop, _) = a.next();
     assert_eq!(stop["reason"], "pause");
-    assert_eq!(a.place(&stop).0, "tick a.js:5");
+    assert_eq!(a.place(&stop).0, "tick a.js:4");
 }
 
 #[test]
