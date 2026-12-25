@@ -1,0 +1,203 @@
+//! One running engine on one project root, and what it has been told about the files.
+//!
+//! Agents edit files with their own tools, so the disk is the truth. Before every query
+//! `sync` looks for changes and tells the engine about them.
+
+use crate::error::{Error, Result};
+use crate::lsp::Client;
+use crate::plugin::EngineSpec;
+use crate::text;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Documents kept open in an engine. Older ones are closed to free its memory.
+const MAX_OPEN: usize = 32;
+
+type Stamp = (i64, i64, u64, u64);
+
+struct Doc {
+    version: i64,
+    text: String,
+    used: Instant,
+}
+
+#[derive(Default)]
+struct Files {
+    seen: HashMap<PathBuf, Stamp>,
+    open: HashMap<PathBuf, Doc>,
+}
+
+pub struct Session {
+    pub spec: EngineSpec,
+    pub root: PathBuf,
+    pub client: Client,
+    files: Mutex<Files>,
+    pub used: Mutex<Instant>,
+}
+
+/// Every file under `root` that git would show and `keep` accepts.
+pub fn walk(root: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .filter_entry(|e| {
+            !(e.file_type().is_some_and(|t| t.is_dir())
+                && matches!(e.file_name().to_str(), Some("node_modules" | "target" | "build" | "out" | ".gradle"))
+                && e.depth() > 0
+                && !is_source_dir(e.path()))
+        })
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && keep(e.path()))
+        .map(ignore::DirEntry::into_path)
+        .collect()
+}
+
+/// `src/main/java/com/acme/build` is a package, not build output.
+fn is_source_dir(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == "src")
+}
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
+}
+
+pub fn read(p: &Path) -> Result<String> {
+    std::fs::read_to_string(p).map_err(|e| Error::io(p.display(), e))
+}
+
+impl Session {
+    pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
+        // Stamped first: a change made while the engine loads is then reported to it.
+        let seen = walk(root, |p| spec.watches(p)).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+        let client = Client::start(spec, root, log)?;
+        Ok(Session {
+            spec: spec.clone(),
+            root: root.to_owned(),
+            client,
+            files: Mutex::new(Files { seen, open: HashMap::new() }),
+            used: Mutex::new(Instant::now()),
+        })
+    }
+
+    /// Tells the engine what changed on disk, then waits until it has caught up.
+    pub fn sync(&self) -> Result<()> {
+        *self.used.lock().unwrap() = Instant::now();
+        let mut f = self.files.lock().unwrap();
+        let now: HashMap<PathBuf, Stamp> =
+            walk(&self.root, |p| self.spec.watches(p)).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+        let mut changes = Vec::new();
+        for (p, s) in &now {
+            match f.seen.get(p) {
+                None => changes.push((p.clone(), 1)),
+                Some(old) if old != s => changes.push((p.clone(), 2)),
+                _ => {}
+            }
+        }
+        changes.extend(f.seen.keys().filter(|p| !now.contains_key(*p)).map(|p| (p.clone(), 3)));
+        changes.sort();
+        f.seen = now;
+        for (p, kind) in &changes {
+            if *kind == 3 && f.open.remove(p).is_some() {
+                self.client.notify("textDocument/didClose", json!({"textDocument": {"uri": text::uri(p)}}))?;
+            } else if f.open.contains_key(p) {
+                self.refresh(&mut f, p)?;
+            }
+        }
+        if !changes.is_empty() {
+            let list: Vec<Value> = changes.iter().map(|(p, k)| json!({"uri": text::uri(p), "type": k})).collect();
+            self.client.notify("workspace/didChangeWatchedFiles", json!({"changes": list}))?;
+        }
+        drop(f);
+        self.client.wait_ready(Duration::from_secs(self.spec.load_timeout))
+    }
+
+    fn refresh(&self, f: &mut Files, p: &Path) -> Result<()> {
+        let new = read(p)?;
+        let doc = f.open.get_mut(p).expect("only called for open files");
+        doc.used = Instant::now();
+        if doc.text == new {
+            return Ok(());
+        }
+        doc.version += 1;
+        doc.text = new;
+        self.client.notify(
+            "textDocument/didChange",
+            json!({"textDocument": {"uri": text::uri(p), "version": doc.version}, "contentChanges": [{"text": doc.text}]}),
+        )
+    }
+
+    /// Opens a file in the engine and returns its text.
+    pub fn open(&self, p: &Path) -> Result<String> {
+        let mut f = self.files.lock().unwrap();
+        if f.open.contains_key(p) {
+            self.refresh(&mut f, p)?;
+            return Ok(f.open[p].text.clone());
+        }
+        let content = read(p)?;
+        let lang = self.spec.language_of(p).unwrap_or("plaintext");
+        self.client.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": text::uri(p), "languageId": lang, "version": 1, "text": content}}),
+        )?;
+        f.open.insert(p.to_owned(), Doc { version: 1, text: content.clone(), used: Instant::now() });
+        while f.open.len() > MAX_OPEN {
+            let oldest = f.open.iter().min_by_key(|(_, d)| d.used).map(|(p, _)| p.clone()).unwrap();
+            f.open.remove(&oldest);
+            self.client.notify("textDocument/didClose", json!({"textDocument": {"uri": text::uri(&oldest)}}))?;
+        }
+        Ok(content)
+    }
+
+    /// Runs `ask` while the engine sees `draft` in place of the file on disk.
+    pub fn with_draft<T>(&self, p: &Path, draft: &str, ask: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.open(p)?;
+        // Held throughout, so no other query sees the draft.
+        let mut f = self.files.lock().unwrap();
+        let Some(doc) = f.open.get_mut(p) else { return Err(Error::internal("the file was closed meanwhile")) };
+        let mut show = |t: &str| {
+            doc.version += 1;
+            self.client.notify(
+                "textDocument/didChange",
+                json!({"textDocument": {"uri": text::uri(p), "version": doc.version}, "contentChanges": [{"text": t}]}),
+            )
+        };
+        show(draft)?;
+        let answer = ask();
+        let original = read(p)?;
+        show(&original)?;
+        doc.text = original;
+        answer
+    }
+
+    pub fn query(&self, method: &str, params: Value) -> Result<Value> {
+        self.client.request(method, params)
+    }
+
+    pub fn diagnostics(&self, p: &Path) -> Result<Vec<Value>> {
+        let uri = text::uri(p);
+        let list = if self.client.supports("diagnosticProvider") {
+            self.open(p)?;
+            self.query("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))?["items"].take()
+        } else {
+            // Close and open again: the push that follows is about the text we just sent.
+            let seen = self.client.push_count(&uri);
+            if self.files.lock().unwrap().open.remove(p).is_some() {
+                self.client.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}))?;
+                let _ = self.client.wait_pushed(&uri, seen, Duration::from_millis(300));
+            }
+            let seen = self.client.push_count(&uri);
+            self.open(p)?;
+            self.client.wait_pushed(&uri, seen, Duration::from_secs(30))?
+        };
+        Ok(match list {
+            Value::Array(a) => a,
+            _ => Vec::new(),
+        })
+    }
+}
+

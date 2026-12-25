@@ -1,0 +1,198 @@
+//! The real program, daemon included, on the toy engine from `examples/`.
+
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+struct Project {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Project {
+    fn new() -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let engine = Path::new(env!("CARGO_BIN_EXE_semadex")).parent().unwrap().join("examples/toy_engine");
+        assert!(engine.exists(), "`cargo test` builds {}", engine.display());
+        let plugin = base.join("plugins/toy");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::create_dir_all(base.join("run")).unwrap();
+        let manifest = format!(
+            r#"schema = 1
+id = "toy"
+name = "Toy"
+version = "1"
+[[engine]]
+id = "toy"
+command = ["{}"]
+languages = {{ toy = "toy" }}
+roots = ["toy.root"]
+[[task]]
+name = "verify"
+command = ["sh", "-c", "echo a.toy:2: bad; exit 3"]
+problems = ['^(?P<file>\S+):(?P<line>\d+): (?P<message>.+)$']
+"#,
+            engine.display()
+        );
+        std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let p = Project { dir, root };
+        p.write("toy.root", "");
+        p.write("a.toy", "def one\nuse two\n");
+        p.write("b.toy", "def two\nuse one\n");
+        p
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.root.join(name), text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.root.join(name)).unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_semadex"));
+        let base = self.dir.path();
+        c.args(args).current_dir(&self.root);
+        c.env("SEMADEX_PLUGIN_PATH", base.join("plugins")).env("XDG_RUNTIME_DIR", base.join("run"));
+        c.env("XDG_DATA_HOME", base.join("none"));
+        c
+    }
+
+    /// Exit code, stdout and stderr.
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let o = self.command(args).output().unwrap();
+        let s = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (o.status.code().unwrap(), s(o.stdout), s(o.stderr))
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let (code, out, err) = self.run(args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        out
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = self.command(&["stop"]).output();
+    }
+}
+
+#[test]
+fn queries_answer_in_text_json_and_yaml() {
+    let p = Project::new();
+    assert_eq!(p.ok(&["outline", "a.toy"]), "1 function one\n");
+    assert_eq!(p.ok(&["def", "a.toy:2:two"]), "b.toy:1:5  def two\n");
+    assert_eq!(p.ok(&["refs", "one"]), "b.toy\n  2:5  use one\n");
+    assert_eq!(p.ok(&["refs", "a.toy#one", "--yaml"]).lines().next(), Some("items:"));
+    let v: Value = serde_json::from_str(&p.ok(&["search", "o", "--json", "--limit", "1"])).unwrap();
+    assert_eq!((v["total"].clone(), v["items"].as_array().unwrap().len()), (json!(2), 1));
+}
+
+#[test]
+fn exit_codes_are_the_contract() {
+    let p = Project::new();
+    p.write("c.toy", "def two\n");
+    p.write("x.other", "");
+    assert_eq!(p.run(&["def", "nothing"]).0, 1);
+    let (code, _, err) = p.run(&["def", "two"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("  b.toy:1:two\n  c.toy:1:two\n"), "{err}");
+    assert_eq!(p.run(&["frobnicate"]).0, 3);
+    assert_eq!(p.run(&["def", "a.toy:9:x"]).0, 3);
+    assert_eq!(p.run(&["outline", "x.other"]).0, 4);
+    assert_eq!(p.run(&["doc", "one"]).0, 4);
+}
+
+#[test]
+fn edits_made_by_other_tools_are_seen_at_once() {
+    let p = Project::new();
+    assert_eq!(p.run(&["check", "--all"]).0, 0);
+    p.write("b.toy", "def three\n");
+    let (code, out, _) = p.run(&["check", "--all"]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n1 errors in 2 files"), "{out}");
+    assert_eq!(p.run(&["check", "--all", "--fail-on", "warning"]).0, 1);
+    p.write("new.toy", "def two\n");
+    assert_eq!(p.run(&["check", "a.toy"]).0, 0);
+    std::fs::remove_file(p.root.join("new.toy")).unwrap();
+    assert_eq!(p.run(&["check", "a.toy"]).0, 1);
+}
+
+#[test]
+fn a_rename_is_shown_first_and_written_on_request() {
+    let p = Project::new();
+    let out = p.ok(&["rename", "one", "uno"]);
+    assert!(out.contains("-def one\n+def uno\n") && out.contains("-use one\n+use uno\n"), "{out}");
+    assert_eq!(p.read("a.toy"), "def one\nuse two\n");
+    p.ok(&["rename", "one", "uno", "--apply"]);
+    assert_eq!(p.read("b.toy"), "def two\nuse uno\n");
+    assert_eq!(p.ok(&["refs", "uno"]), "b.toy\n  2:5  use uno\n");
+}
+
+#[test]
+fn completing_a_draft_leaves_no_trace() {
+    let p = Project::new();
+    assert_eq!(p.ok(&["complete", "a.toy:1:1", "--expr", "def draft\nuse dr"]), "function draft\n");
+    assert_eq!(p.run(&["def", "draft"]).0, 1);
+    assert_eq!(p.read("a.toy"), "def one\nuse two\n");
+}
+
+#[test]
+fn a_task_reports_its_problems() {
+    let p = Project::new();
+    let (code, out, _) = p.run(&["verify"]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("a.toy:2: error: bad\nverify failed with exit code 3"), "{out}");
+}
+
+#[test]
+fn a_killed_engine_is_started_again() {
+    let p = Project::new();
+    p.ok(&["def", "one"]);
+    let v: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let pid = v["engines"][0]["pid"].to_string();
+    assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    p.ok(&["def", "one"]);
+}
+
+#[test]
+fn many_first_queries_share_one_daemon() {
+    let p = Project::new();
+    let all: Vec<_> = (0..8).map(|_| p.command(&["status", "--json"]).stdout(Stdio::piped()).spawn().unwrap()).collect();
+    let pids: std::collections::BTreeSet<String> = all
+        .into_iter()
+        .map(|c| serde_json::from_slice::<Value>(&c.wait_with_output().unwrap().stdout).unwrap()["pid"].to_string())
+        .collect();
+    assert_eq!(pids.len(), 1);
+}
+
+#[test]
+fn mcp_offers_the_same_answers() {
+    let p = Project::new();
+    let mut c = p.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = c.stdin.take().unwrap();
+    for m in [
+        json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json!({"method": "notifications/initialized"}),
+        json!({"id": 2, "method": "tools/list"}),
+        json!({"id": 3, "method": "tools/call", "params": {"name": "inspect", "arguments": {"at": "one", "what": "def"}}}),
+        json!({"id": 4, "method": "tools/call", "params": {"name": "inspect", "arguments": {"at": "one", "what": "stop"}}}),
+    ] {
+        writeln!(input, "{m}").unwrap();
+    }
+    drop(input);
+    let out = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+    let mut replies: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[2]["result"]["content"][0]["text"], "a.toy:1:5  def one");
+    assert_eq!(replies[3]["result"]["isError"], true);
+}

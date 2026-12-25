@@ -1,0 +1,12 @@
+pub mod daemon;
+pub mod edits;
+pub mod error;
+pub mod lsp;
+pub mod mcp;
+pub mod ops;
+pub mod plugin;
+pub mod render;
+pub mod session;
+pub mod tasks;
+pub mod text;
+pub mod workspace;

@@ -1,0 +1,791 @@
+//! What semadex can do. Every operation takes JSON and returns JSON; the CLI and the MCP
+//! server are two ways to call them.
+
+use crate::edits::Plan;
+use crate::error::{Error, Kind, Result};
+use crate::plugin::{Coverage, TaskSpec};
+use crate::session::{self, Session};
+use crate::text;
+use crate::workspace::{Place, Workspace, bare};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub const DEFAULT_LIMIT: usize = 50;
+
+pub struct Call<'a> {
+    pub ws: &'a Workspace,
+    pub params: &'a Value,
+}
+
+pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
+    let c = Call { ws, params };
+    // A draft is visible to the whole engine, so nothing else may run while one is shown.
+    let drafting = op == "complete" && params["expr"].is_string();
+    let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
+    let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
+    match op {
+        "outline" => c.outline(),
+        "search" => c.search(),
+        "def" => c.locations("textDocument/definition", "definitionProvider"),
+        "typedef" => c.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
+        "impl" => c.locations("textDocument/implementation", "implementationProvider"),
+        "refs" => c.refs(),
+        "doc" => c.doc(),
+        "body" => c.body(),
+        "complete" => c.complete(),
+        "signature" => c.signature(),
+        "callers" => c.hierarchy("callHierarchy", "incomingCalls", "from"),
+        "callees" => c.hierarchy("callHierarchy", "outgoingCalls", "to"),
+        "supers" => c.hierarchy("typeHierarchy", "supertypes", ""),
+        "subs" => c.hierarchy("typeHierarchy", "subtypes", ""),
+        "check" => c.check(),
+        "fixes" => c.fixes(),
+        "rename" => c.rename(),
+        "format" => c.format(),
+        "imports" => c.imports(),
+        "tasks" => Ok(c.tasks()),
+        "run" => c.run_task(),
+        "status" => Ok(c.status()),
+        _ => Err(Error::usage(format!("unknown operation `{op}`"))),
+    }
+}
+
+/// 1-based line of an LSP position.
+fn line_of(pos: &Value) -> u64 {
+    pos["line"].as_u64().unwrap_or(0) + 1
+}
+
+const KINDS: [&str; 26] = [
+    "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum",
+    "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key",
+    "null", "enum-member", "struct", "event", "operator", "type-parameter",
+];
+
+const COMPLETION_KINDS: [&str; 25] = [
+    "text", "method", "function", "constructor", "field", "variable", "class", "interface", "module", "property",
+    "unit", "value", "enum", "keyword", "snippet", "color", "file", "reference", "folder", "enum-member",
+    "constant", "struct", "event", "operator", "type-parameter",
+];
+
+fn kind_name(names: &[&'static str], v: &Value) -> &'static str {
+    v.as_u64().and_then(|k| names.get((k as usize).wrapping_sub(1))).copied().unwrap_or("symbol")
+}
+
+/// Text of the forms LSP allows for documentation.
+fn markup(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(markup).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n"),
+        Value::Object(o) => o.get("value").and_then(Value::as_str).unwrap_or("").to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Leaves out the rules and blank lines engines put between the parts of a hover.
+fn plain(t: &str) -> String {
+    let mut out: Vec<&str> = t.lines().map(str::trim_end).filter(|l| *l != "---").collect();
+    out.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    out.join("\n").trim().to_owned()
+}
+
+/// Drops nulls and empty strings, so answers carry only what is known.
+fn tidy(v: Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.into_iter().filter(|(_, v)| !v.is_null() && v.as_str() != Some("")).collect::<Map<_, _>>(),
+        ),
+        v => v,
+    }
+}
+
+/// Source lines of files, read once.
+#[derive(Default)]
+struct Lines(BTreeMap<PathBuf, Option<String>>);
+
+impl Lines {
+    fn get(&mut self, p: &Path, line0: usize) -> Option<&str> {
+        self.0.entry(p.to_owned()).or_insert_with(|| session::read(p).ok()).as_deref().and_then(|t| text::line(t, line0))
+    }
+}
+
+impl Call<'_> {
+    fn str(&self, key: &str) -> Option<&str> {
+        self.params[key].as_str()
+    }
+
+    fn need(&self, key: &str) -> Result<&str> {
+        self.str(key).filter(|s| !s.is_empty()).ok_or_else(|| Error::usage(format!("`{key}` is missing")))
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.params[key].as_bool().unwrap_or(false)
+    }
+
+    fn cwd(&self) -> &Path {
+        self.str("cwd").map_or(&self.ws.root, Path::new)
+    }
+
+    /// Cuts a list to the limit and says how many there were.
+    fn page(&self, mut items: Vec<Value>) -> Result<Value> {
+        let total = items.len();
+        let limit = self.params["limit"].as_u64().map_or(DEFAULT_LIMIT, |n| n as usize);
+        if limit > 0 {
+            items.truncate(limit);
+        }
+        Ok(json!({"items": items, "total": total}))
+    }
+
+    fn paths(&self) -> Result<Vec<PathBuf>> {
+        let given = self.params["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        let mut out = Vec::new();
+        for g in given {
+            let dir = [self.cwd().join(g), self.ws.root.join(g)].into_iter().find_map(|d| d.canonicalize().ok().filter(|d| d.is_dir()));
+            match dir {
+                Some(d) => out.extend(self.ws.source_files().into_iter().filter(|f| f.starts_with(&d))),
+                None => out.push(self.ws.resolve_path(g, self.cwd())?),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves `at` and opens its file in the right engine.
+    fn at(&self) -> Result<(Arc<Session>, Place, Value)> {
+        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let s = self.ws.session_for(&place.path)?;
+        s.open(&place.path)?;
+        let p = json!({"textDocument": {"uri": text::uri(&place.path)}, "position": text::position(place.line, place.character)});
+        Ok((s, place, p))
+    }
+
+    fn require(&self, s: &Session, provider: &str) -> Result<()> {
+        if s.client.supports(provider) {
+            return Ok(());
+        }
+        Err(Error::new(Kind::NoEngine, format!("the {} engine does not offer this yet", s.spec.id)))
+    }
+
+    fn location(&self, uri: &Value, range: &Value, lines: &mut Lines) -> Value {
+        let start = &range["start"];
+        let (line, ch) = (line_of(start), start["character"].as_u64().unwrap_or(0) as usize);
+        let uri = uri.as_str().unwrap_or("");
+        let Some(p) = text::path_of(uri) else {
+            return json!({"path": uri, "line": line, "col": ch + 1});
+        };
+        let l = lines.get(&p, line as usize - 1).unwrap_or("");
+        json!({"path": self.ws.shown(&p), "line": line, "col": text::from_utf16(l, ch), "text": l.trim()})
+    }
+
+    fn location_list(&self, answer: &Value) -> Vec<Value> {
+        let mut lines = Lines::default();
+        let one = [answer.clone()];
+        let list = match answer {
+            Value::Array(a) => a.as_slice(),
+            Value::Null => &[],
+            _ => &one,
+        };
+        let mut out: Vec<Value> = list
+            .iter()
+            .map(|l| match l.get("targetUri") {
+                Some(u) => self.location(u, &l["targetSelectionRange"], &mut lines),
+                None => self.location(&l["uri"], &l["range"], &mut lines),
+            })
+            .collect();
+        sort_locations(&mut out);
+        out
+    }
+
+    fn outline(&self) -> Result<Value> {
+        let path = self.ws.resolve_path(self.need("path")?, self.cwd())?;
+        let s = self.ws.session_for(&path)?;
+        self.require(&s, "documentSymbolProvider")?;
+        s.open(&path)?;
+        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&path)}}))?;
+        fn convert(v: &Value) -> Vec<Value> {
+            let mut out: Vec<Value> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    let range = s.get("range").unwrap_or(&s["location"]["range"]);
+                    let start = s.get("selectionRange").unwrap_or(range);
+                    let mut o = tidy(json!({
+                        "name": s["name"], "kind": kind_name(&KINDS, &s["kind"]), "detail": s["detail"],
+                        "line": line_of(&start["start"]), "end": line_of(&range["end"]),
+                    }));
+                    let inner = convert(&s["children"]);
+                    if !inner.is_empty() {
+                        o["children"] = json!(inner);
+                    }
+                    o
+                })
+                .collect();
+            out.sort_by_key(|o| o["line"].as_u64());
+            out
+        }
+        let symbols = convert(&tree);
+        if symbols.is_empty() {
+            return Err(Error::not_found(format!("{} declares nothing", self.ws.shown(&path))));
+        }
+        Ok(json!({"path": self.ws.shown(&path), "symbols": symbols}))
+    }
+
+    fn search(&self) -> Result<Value> {
+        let query = self.need("query")?;
+        let kind = self.str("kind");
+        if let Some(k) = kind.filter(|k| !KINDS.contains(k)) {
+            return Err(Error::usage(format!("unknown kind `{k}`; use one of {}", KINDS.join(", "))));
+        }
+        let mut lines = Lines::default();
+        let mut items = Vec::new();
+        for s in self.ws.all_sessions()? {
+            if !s.client.supports("workspaceSymbolProvider") {
+                continue;
+            }
+            for sym in s.query("workspace/symbol", json!({"query": query}))?.as_array().into_iter().flatten() {
+                let k = kind_name(&KINDS, &sym["kind"]);
+                if kind.is_some_and(|want| want != k) {
+                    continue;
+                }
+                let mut o = self.location(&sym["location"]["uri"], &sym["location"]["range"], &mut lines);
+                o["name"] = sym["name"].clone();
+                o["kind"] = json!(k);
+                o["container"] = sym["containerName"].clone();
+                items.push(tidy(o));
+            }
+        }
+        // Libraries answer only when the project has nothing, or when asked for.
+        let own = |v: &Value| !v["path"].as_str().unwrap_or("/").starts_with('/') && !v["path"].as_str().unwrap_or("").contains("://");
+        if !self.flag("libraries") && items.iter().any(own) {
+            items.retain(own);
+        }
+        // Exact names first, then prefixes, then the rest.
+        let rank = |v: &Value| {
+            let n = bare(v["name"].as_str().unwrap_or(""));
+            if n == query { 0 } else if n.to_lowercase().starts_with(&query.to_lowercase()) { 1 } else { 2 }
+        };
+        sort_locations(&mut items);
+        items.sort_by_key(|v| (rank(v), !own(v), v["name"].as_str().unwrap_or("").len()));
+        some(items, || format!("nothing matches `{query}`")).and_then(|i| self.page(i))
+    }
+
+    fn locations(&self, method: &str, provider: &str) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        self.require(&s, provider)?;
+        let items = self.location_list(&s.query(method, p)?);
+        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+    }
+
+    fn refs(&self) -> Result<Value> {
+        let (s, _, mut p) = self.at()?;
+        self.require(&s, "referencesProvider")?;
+        p["context"] = json!({"includeDeclaration": self.flag("declaration")});
+        let items = self.location_list(&s.query("textDocument/references", p)?);
+        some(items, || format!("`{}` is not used", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+    }
+
+    fn doc(&self) -> Result<Value> {
+        let (s, place, p) = self.at()?;
+        self.require(&s, "hoverProvider")?;
+        let t = markup(&s.query("textDocument/hover", p)?["contents"]);
+        if t.trim().is_empty() {
+            return Err(Error::not_found("there is no symbol at this place"));
+        }
+        Ok(json!({"path": self.ws.shown(&place.path), "line": place.line + 1, "doc": plain(&t)}))
+    }
+
+    /// The source of the declaration at a place, or of the one its name refers to.
+    fn body(&self) -> Result<Value> {
+        let (s, mut place, p) = self.at()?;
+        if s.client.supports("definitionProvider") {
+            let d = s.query("textDocument/definition", p)?;
+            let first = if d.is_array() { d[0].clone() } else { d };
+            let (uri, range) = (first.get("targetUri").unwrap_or(&first["uri"]), first.get("targetSelectionRange").unwrap_or(&first["range"]));
+            if let Some(path) = uri.as_str().and_then(text::path_of) {
+                let start = &range["start"];
+                place = Place {
+                    path,
+                    line: line_of(start) as usize - 1,
+                    character: start["character"].as_u64().unwrap_or(0) as usize,
+                };
+            }
+        }
+        let s = self.ws.session_for(&place.path)?;
+        let content = s.open(&place.path)?;
+        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&place.path)}}))?;
+        let here = (place.line as u64, place.character as u64);
+        let range = innermost(&tree, here).ok_or_else(|| Error::not_found("no declaration at this place"))?;
+        let (from, to) = (line_of(&range["start"]) as usize, line_of(&range["end"]) as usize);
+        let code: Vec<&str> = content.lines().skip(from - 1).take(to + 1 - from).collect();
+        Ok(json!({"path": self.ws.shown(&place.path), "line": from, "end": to, "code": code.join("\n")}))
+    }
+
+    fn complete(&self) -> Result<Value> {
+        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let s = self.ws.session_for(&place.path)?;
+        self.require(&s, "completionProvider")?;
+        let uri = text::uri(&place.path);
+        let ask = |line: usize, character: usize| {
+            s.query("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": text::position(line, character), "context": {"triggerKind": 1}}))
+        };
+        let (answer, typed) = match self.str("expr") {
+            // Completes text that is not in the file, as if typed on a line of its own.
+            Some(expr) => {
+                let content = s.open(&place.path)?;
+                let at = text::offset(&content, &text::position(place.line, 0));
+                let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
+                let row = place.line + expr.matches('\n').count();
+                let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
+                (s.with_draft(&place.path, &draft, || ask(row, col))?, trailing_word(expr))
+            }
+            None => {
+                let content = s.open(&place.path)?;
+                let l = text::line(&content, place.line).unwrap_or("");
+                let col = text::from_utf16(l, place.character) - 1;
+                let before: String = l.chars().take(col).collect();
+                (ask(place.line, place.character)?, trailing_word(&before))
+            }
+        };
+        let list = if answer.is_array() { &answer } else { &answer["items"] };
+        let mut list: Vec<&Value> = list.as_array().into_iter().flatten().collect();
+        list.retain(|i| {
+            let f = i["filterText"].as_str().or(i["label"].as_str()).unwrap_or("");
+            typed.is_empty() || f.to_lowercase().starts_with(&typed.to_lowercase())
+        });
+        list.sort_by_key(|i| i["sortText"].as_str().or(i["label"].as_str()).unwrap_or("").to_owned());
+        let items = list
+            .into_iter()
+            .map(|i| {
+                let more = [&i["labelDetails"]["detail"], &i["labelDetails"]["description"]];
+                let more: Vec<&str> = more.iter().filter_map(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).collect();
+                let detail = i["detail"].as_str().map(str::to_owned).unwrap_or_else(|| more.join(" "));
+                tidy(json!({"name": i["label"], "kind": kind_name(&COMPLETION_KINDS, &i["kind"]), "detail": detail,
+                    "deprecated": (i["deprecated"] == json!(true)).then_some(true)}))
+            })
+            .collect();
+        some(items, || "nothing to complete here".into()).and_then(|i| self.page(i))
+    }
+
+    fn signature(&self) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        self.require(&s, "signatureHelpProvider")?;
+        let r = s.query("textDocument/signatureHelp", p)?;
+        let active = r["activeSignature"].as_u64();
+        let param = r["activeParameter"].as_u64();
+        let items: Vec<Value> = r["signatures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, g)| {
+                tidy(json!({"signature": g["label"], "doc": markup(&g["documentation"]),
+                    "active": (active == Some(i as u64)).then_some(true)}))
+            })
+            .collect();
+        let items = some(items, || "this place is not inside a call's arguments".into())?;
+        let mut v = self.page(items)?;
+        if let Some(p) = param {
+            v["parameter"] = json!(p + 1);
+        }
+        Ok(v)
+    }
+
+    fn hierarchy(&self, family: &str, step: &str, side: &str) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        self.require(&s, &format!("{family}Provider"))?;
+        let prepare = format!("textDocument/prepare{}{}", family[..1].to_uppercase(), &family[1..]);
+        let start = s.query(&prepare, p)?;
+        let mut lines = Lines::default();
+        let mut items = Vec::new();
+        for item in start.as_array().into_iter().flatten() {
+            for r in s.query(&format!("{family}/{step}"), json!({"item": item}))?.as_array().into_iter().flatten() {
+                let it = if side.is_empty() { r } else { &r[side] };
+                let mut o = self.location(&it["uri"], &it["selectionRange"], &mut lines);
+                o["name"] = it["name"].clone();
+                o["kind"] = json!(kind_name(&KINDS, &it["kind"]));
+                o["detail"] = it["detail"].clone();
+                let sites: Vec<u64> = r["fromRanges"].as_array().into_iter().flatten().map(|f| line_of(&f["start"])).collect();
+                if !sites.is_empty() {
+                    o["calls"] = json!(sites);
+                }
+                items.push(tidy(o));
+            }
+        }
+        sort_locations(&mut items);
+        some(items, || format!("no {} of `{}`", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+    }
+
+    /// Files named by the call, those git says changed, or all of them.
+    fn chosen_files(&self) -> Result<Vec<PathBuf>> {
+        if self.flag("changed") {
+            return self.changed_files();
+        }
+        let named = self.paths()?;
+        if !named.is_empty() {
+            return Ok(named);
+        }
+        if self.flag("all") {
+            return Ok(self.ws.source_files());
+        }
+        Err(Error::usage("name files or folders, or pass --changed or --all"))
+    }
+
+    fn changed_files(&self) -> Result<Vec<PathBuf>> {
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&self.ws.root).args(args).output();
+            let o = o.map_err(|e| Error::io("git", e))?;
+            if !o.status.success() {
+                return Err(Error::usage(format!("git: {}", String::from_utf8_lossy(&o.stderr).trim())));
+            }
+            Ok(String::from_utf8_lossy(&o.stdout).split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())
+        };
+        let base = self.str("base").unwrap_or("HEAD");
+        if base.starts_with('-') {
+            return Err(Error::usage(format!("`{base}` is not a git revision")));
+        }
+        let mut names = git(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
+        names.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        let ours = self.ws.source_files();
+        Ok(names.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
+    }
+
+    fn check(&self) -> Result<Value> {
+        let files = self.chosen_files()?;
+        let floor = severity_rank(self.str("severity").unwrap_or("warning"))?;
+        let mut synced = Vec::new();
+        let mut items = Vec::new();
+        let mut unchecked = Vec::new();
+        let mut checked = 0;
+        let mut complete = true;
+        for f in &files {
+            let s = match self.ws.session_for_known(f, &mut synced) {
+                Ok(s) => s,
+                Err(e) if e.kind == Kind::NoEngine => {
+                    unchecked.push(json!(self.ws.shown(f)));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            complete &= s.spec.check == Coverage::Complete;
+            checked += 1;
+            items.extend(self.problems(&s, f)?.into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+        }
+        items.sort_by_key(|p| severity_rank(p["severity"].as_str().unwrap_or("")).unwrap_or(9));
+        let errors = items.iter().filter(|p| p["severity"] == "error").count();
+        // Sorted by severity, so the first is the worst. 0 is an error.
+        let worst = items.first().and_then(|p| severity_rank(p["severity"].as_str()?).ok());
+        let mut v = self.page(items)?;
+        v["worst"] = json!(worst);
+        v["errors"] = json!(errors);
+        v["files"] = json!(checked);
+        v["complete"] = json!(complete);
+        // A half-read project makes for wrong errors, so say it here.
+        let notices: Vec<String> = synced.iter().flat_map(|s| s.client.notices()).collect();
+        if !notices.is_empty() {
+            v["notices"] = json!(notices);
+        }
+        if !unchecked.is_empty() {
+            v["unchecked"] = json!(unchecked);
+        }
+        Ok(v)
+    }
+
+    fn problems(&self, s: &Session, f: &Path) -> Result<Vec<Value>> {
+        let mut lines = Lines::default();
+        let uri = json!(text::uri(f));
+        let found = s.diagnostics(f)?;
+        let mut out: Vec<Value> = found
+            .iter()
+            .map(|d| {
+                let mut o = self.location(&uri, &d["range"], &mut lines);
+                o["severity"] = json!(match d["severity"].as_u64() {
+                    Some(2) => "warning",
+                    Some(3) => "info",
+                    Some(4) => "hint",
+                    _ => "error",
+                });
+                o["code"] = match &d["code"] {
+                    Value::Number(n) => json!(n.to_string()),
+                    c => c.clone(),
+                };
+                o["message"] = d["message"].clone();
+                o["source"] = d["source"].clone();
+                let related: Vec<Value> = d["relatedInformation"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| {
+                        let mut l = self.location(&r["location"]["uri"], &r["location"]["range"], &mut Lines::default());
+                        l["message"] = r["message"].clone();
+                        l
+                    })
+                    .collect();
+                if !related.is_empty() {
+                    o["related"] = json!(related);
+                }
+                tidy(o)
+            })
+            .collect();
+        sort_locations(&mut out);
+        Ok(out)
+    }
+
+    /// Code actions offered for a line, or one of them applied.
+    fn fixes(&self) -> Result<Value> {
+        let given = self.need("at")?;
+        // `file:line` is enough: fixes belong to a line.
+        let place = match given.rsplit_once(':').and_then(|(f, l)| Some((f, l.parse::<usize>().ok()?))) {
+            Some((f, l)) if !f.rsplit_once(':').is_some_and(|(_, n)| n.parse::<usize>().is_ok()) => {
+                Place { path: self.ws.resolve_path(f, self.cwd())?, line: l.max(1) - 1, character: 0 }
+            }
+            _ => self.ws.locate(given, self.cwd())?,
+        };
+        let s = self.ws.session_for(&place.path)?;
+        self.require(&s, "codeActionProvider")?;
+        let content = s.open(&place.path)?;
+        let len = text::line(&content, place.line).unwrap_or("").encode_utf16().count();
+        let row = place.line as u64;
+        let near: Vec<Value> = s
+            .diagnostics(&place.path)?
+            .into_iter()
+            .filter(|d| line_of(&d["range"]["start"]) <= row + 1 && line_of(&d["range"]["end"]) > row)
+            .collect();
+        // Asked per problem at its own range, plus once for the place itself.
+        let mut asks: Vec<(Value, Vec<Value>)> = near.iter().map(|d| (d["range"].clone(), vec![d.clone()])).collect();
+        let to = if place.character == 0 { len } else { place.character };
+        asks.push((json!({"start": text::position(place.line, place.character), "end": text::position(place.line, to)}), near));
+        let mut actions: Vec<Value> = Vec::new();
+        for (range, diagnostics) in asks {
+            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&place.path)}, "range": range, "context": {"diagnostics": diagnostics}}))?;
+            for a in r.as_array().into_iter().flatten() {
+                if a.get("disabled").is_none() && !actions.iter().any(|b| b["title"] == a["title"]) {
+                    actions.push(a.clone());
+                }
+            }
+        }
+        let quick = |a: &Value| !a["kind"].as_str().unwrap_or("").starts_with("quickfix");
+        actions.sort_by_key(quick);
+        let actions = some(actions, || "no fixes offered here".into())?;
+        let Some(n) = self.params["pick"].as_u64() else {
+            let items = actions.iter().enumerate().map(|(i, a)| tidy(json!({"n": i + 1, "title": a["title"], "kind": a["kind"]}))).collect();
+            return self.page(items);
+        };
+        let mut a = actions
+            .get((n as usize).wrapping_sub(1))
+            .cloned()
+            .ok_or_else(|| Error::usage(format!("there is no fix {n}; {} are offered", actions.len())))?;
+        if a.get("edit").is_none() {
+            a = s.query("codeAction/resolve", a)?;
+        }
+        if a.get("edit").is_none() {
+            return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
+        }
+        self.finish(Plan::from_workspace_edit(&a["edit"])?)
+    }
+
+    /// Shows a plan as a diff, and writes it when the call says so.
+    fn finish(&self, plan: Plan) -> Result<Value> {
+        if plan.is_empty() {
+            return Ok(json!({"files": [], "applied": false, "diff": ""}));
+        }
+        let apply = self.flag("apply");
+        if apply {
+            plan.apply(&self.ws.root)?;
+        }
+        let files: Vec<String> = plan.paths().map(|p| self.ws.shown(p)).collect();
+        Ok(json!({"files": files, "applied": apply, "diff": plan.diff(&self.ws.root)}))
+    }
+
+    fn rename(&self) -> Result<Value> {
+        let to = self.need("to")?.to_owned();
+        let (s, _, mut p) = self.at()?;
+        self.require(&s, "renameProvider")?;
+        if s.client.capabilities["renameProvider"]["prepareProvider"] == json!(true)
+            && s.query("textDocument/prepareRename", p.clone())?.is_null()
+        {
+            return Err(Error::usage("this can't be renamed"));
+        }
+        p["newName"] = json!(to);
+        self.finish(Plan::from_workspace_edit(&s.query("textDocument/rename", p)?)?)
+    }
+
+    fn format(&self) -> Result<Value> {
+        let mut synced = Vec::new();
+        let mut plan = Plan::default();
+        for f in self.chosen_files()? {
+            let s = self.ws.session_for_known(&f, &mut synced)?;
+            self.require(&s, "documentFormattingProvider")?;
+            let content = s.open(&f)?;
+            let options = indentation(&content);
+            let e = s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(&f)}, "options": options}))?;
+            plan.edit(&f, e.as_array().map_or(&[], Vec::as_slice))?;
+        }
+        plan.drop_unchanged();
+        self.finish(plan)
+    }
+
+    fn imports(&self) -> Result<Value> {
+        let mut synced = Vec::new();
+        let mut plan = Plan::default();
+        for f in self.chosen_files()? {
+            let s = self.ws.session_for_known(&f, &mut synced)?;
+            self.require(&s, "codeActionProvider")?;
+            let content = s.open(&f)?;
+            let end = text::position(content.matches('\n').count(), 0);
+            let r = s.query("textDocument/codeAction", json!({"textDocument": {"uri": text::uri(&f)}, "range": {"start": text::position(0, 0), "end": end},
+                "context": {"diagnostics": [], "only": ["source.organizeImports"]}}))?;
+            let organize = |a: &&Value| a["kind"].as_str().is_some_and(|k| k.starts_with("source.organizeImports"));
+            let Some(mut a) = r.as_array().and_then(|l| l.iter().find(organize)).cloned() else { continue };
+            if a.get("edit").is_none() {
+                a = s.query("codeAction/resolve", a)?;
+            }
+            plan.merge(Plan::from_workspace_edit(&a["edit"])?);
+        }
+        plan.drop_unchanged();
+        self.finish(plan)
+    }
+
+    fn tasks(&self) -> Value {
+        let items: Vec<Value> = self.ws.tasks().iter().map(|t| json!({"name": t.name, "command": t.command.join(" ")})).collect();
+        json!({"total": items.len(), "items": items})
+    }
+
+    fn run_task(&self) -> Result<Value> {
+        let name = self.need("task")?;
+        let all = self.ws.tasks();
+        let found: Vec<&&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
+        let t = match found.as_slice() {
+            [] => {
+                let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+                let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
+                return Err(Error::not_found(format!("no task `{name}`; tasks here: {have}")));
+            }
+            [t, ..] => t,
+        };
+        let extra = self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
+        crate::tasks::run(self.ws, t, extra.collect())
+    }
+
+    fn status(&self) -> Value {
+        let engines: Vec<Value> = self
+            .ws
+            .sessions()
+            .iter()
+            .map(|s| {
+                let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory_mb(s.client.pid()),
+                    "check": if s.spec.check == Coverage::Complete { "complete" } else { "certain" }});
+                let notices = s.client.notices();
+                if !notices.is_empty() {
+                    o["notices"] = json!(notices);
+                }
+                o
+            })
+            .collect();
+        let plugins: Vec<Value> = self
+            .ws
+            .plugins
+            .iter()
+            .map(|p| {
+                let ext: Vec<&String> = p.engines.iter().flat_map(|e| e.languages.keys()).collect();
+                let missing: Vec<&String> = p.engines.iter().map(|e| &e.command[0]).filter(|c| c.contains('/') && !Path::new(c).exists()).collect();
+                let mut o = json!({"id": p.id, "version": p.version, "files": ext, "dir": p.dir});
+                if !missing.is_empty() {
+                    o["missing"] = json!(missing);
+                }
+                o
+            })
+            .collect();
+        json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
+            "memory_mb": memory_mb(std::process::id()), "engines": engines, "plugins": plugins, "problems": self.ws.plugin_problems})
+    }
+}
+
+fn step_name(step: &str) -> &'static str {
+    match step {
+        "incomingCalls" => "callers",
+        "outgoingCalls" => "calls out",
+        "supertypes" => "supertypes",
+        _ => "subtypes",
+    }
+}
+
+fn memory_mb(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<u64>().ok()))
+        .unwrap_or(0)
+        / 1024
+}
+
+fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {
+    if items.is_empty() { Err(Error::not_found(none())) } else { Ok(items) }
+}
+
+pub fn severity_rank(s: &str) -> Result<usize> {
+    ["error", "warning", "info", "hint"]
+        .iter()
+        .position(|x| *x == s)
+        .ok_or_else(|| Error::usage(format!("unknown severity `{s}`; use error, warning, info or hint")))
+}
+
+fn sort_locations(v: &mut Vec<Value>) {
+    let key = |x: &Value| (x["path"].as_str().unwrap_or("").to_owned(), x["line"].as_u64(), x["col"].as_u64());
+    v.sort_by_key(key);
+    v.dedup();
+}
+
+fn trailing_word(s: &str) -> String {
+    let n = s.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).count();
+    s.chars().skip(s.chars().count() - n).collect()
+}
+
+/// The range of the smallest declaration around a position.
+fn innermost(tree: &Value, at: (u64, u64)) -> Option<Value> {
+    let pos = |p: &Value| (p["line"].as_u64().unwrap_or(0), p["character"].as_u64().unwrap_or(0));
+    for s in tree.as_array()? {
+        let r = s.get("range").unwrap_or(&s["location"]["range"]);
+        if pos(&r["start"]) <= at && at <= pos(&r["end"]) {
+            return innermost(&s["children"], at).or_else(|| Some(r.clone()));
+        }
+    }
+    None
+}
+
+/// Formatting options read off the file itself.
+fn indentation(content: &str) -> Value {
+    let tabs = content.lines().filter(|l| l.starts_with('\t')).count();
+    let spaces: Vec<usize> = content
+        .lines()
+        .map(|l| l.len() - l.trim_start_matches(' ').len())
+        .filter(|n| *n > 1)
+        .collect();
+    let size = spaces.iter().copied().min().filter(|n| matches!(n, 2 | 4 | 8)).unwrap_or(4);
+    json!({"tabSize": size, "insertSpaces": tabs <= spaces.len()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_smallest_declaration_wins() {
+        let r = |a, b| json!({"start": {"line": a, "character": 0}, "end": {"line": b, "character": 1}});
+        let t = json!([{"range": r(0, 9), "children": [{"range": r(2, 4)}]}]);
+        assert_eq!(innermost(&t, (3, 0)), Some(r(2, 4)));
+        assert_eq!(innermost(&t, (5, 0)), Some(r(0, 9)));
+        assert_eq!(innermost(&t, (12, 0)), None);
+    }
+
+    #[test]
+    fn indentation_is_read_from_the_file() {
+        assert_eq!(indentation("a\n  b\n    c\n"), json!({"tabSize": 2, "insertSpaces": true}));
+        assert_eq!(indentation("a\n\tb\n"), json!({"tabSize": 4, "insertSpaces": false}));
+    }
+
+    #[test]
+    fn the_word_being_typed() {
+        assert_eq!(trailing_word("user.getNa"), "getNa");
+        assert_eq!(trailing_word("user."), "");
+    }
+}
