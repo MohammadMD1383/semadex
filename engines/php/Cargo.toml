@@ -27,7 +27,7 @@ mago-semantics = "=1.69.1"
 mago-span = "=1.69.1"
 mago-syntax = "=1.69.1"
 
-tokio = { version = "1", features = ["io-std", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-std", "rt-multi-thread", "sync"] }
 tower-service = "0.3"
 
 [dev-dependencies]

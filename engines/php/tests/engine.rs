@@ -35,7 +35,8 @@ impl Engine {
         let mut e = Engine { child, to, from, root, next: 0 };
         let uri = e.uri("");
         e.ask("initialize", json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
-            "capabilities": {"window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {}, "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
+            "capabilities": {"window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
+                "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": []}}, "dataSupport": true, "resolveSupport": {"properties": ["edit"]}}, "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
         e.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
         e
     }
@@ -51,6 +52,10 @@ impl Engine {
     }
 
     fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.try_ask(method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    fn try_ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
         let id = self.next;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
@@ -70,8 +75,10 @@ impl Engine {
             self.from.read_exact(&mut body).unwrap();
             let v: Value = serde_json::from_slice(&body).unwrap();
             if v["id"] == json!(id) && v.get("method").is_none() {
-                assert!(v.get("error").is_none(), "{v}");
-                return v["result"].clone();
+                return match v["error"]["message"].as_str() {
+                    Some(e) => Err(e.to_owned()),
+                    None => Ok(v["result"].clone()),
+                };
             }
             // The engine asks for settings and for progress tokens.
             if v.get("method").is_some() && v.get("id").is_some() {
@@ -333,4 +340,77 @@ fn hover_works_on_declarations_too() {
     let uri = e.uri("src/Fine.php");
     let r = e.ask("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": 22}}));
     assert_eq!(r["contents"]["value"], "```php\npublic function maybe(int|string $v): string\n```");
+}
+
+/// The edits of a refactoring, as `line: new text`, or why it is refused.
+fn refactor(e: &mut Engine, path: &str, at: (u32, u32), title: &str, name: Option<&str>) -> Result<Vec<String>, String> {
+    let uri = e.uri(path);
+    let at = json!({"line": at.0, "character": at.1});
+    let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}));
+    let mut action = offered.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title)).unwrap_or_else(|| panic!("{offered:#}")).clone();
+    if let Some(name) = name {
+        action["data"]["newName"] = json!(name);
+    }
+    if action.get("edit").is_none() {
+        action = e.try_ask("codeAction/resolve", action)?;
+    }
+    let mut out = Vec::new();
+    for (file, edits) in action["edit"]["changes"].as_object().into_iter().flatten() {
+        for t in edits.as_array().unwrap() {
+            out.push(format!("{}:{}: {}", file.rsplit('/').next().unwrap(), t["range"]["start"]["line"].as_u64().unwrap() + 1, t["newText"].as_str().unwrap().trim()));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+const SHAPES: &str = "<?php
+namespace App;
+class Shape {
+    public function area(int $w, int $h = 1): int { return $w * $h; }
+    public function spare(): void {}
+    public function named(): void {}
+    public function loose(int $a): int { return $a; }
+}
+class Square extends Shape {
+    public function area(int $w, int $h = 1): int { return $w; }
+}
+";
+const USES: &str = "<?php
+namespace App;
+function use_shapes(Square $s, $any): void {
+    $s->area(2, 3);
+    $s->AREA(4);
+    $s->loose(1);
+    $any->loose(1);
+    call_user_func([$s, 'named']);
+    new class extends Shape {
+        public function area(int $w, int $h = 1): int { return 0; }
+    };
+}
+";
+
+#[test]
+fn refactorings_change_every_usage_or_none() {
+    let mut e = Engine::new("refactor", &[COMPOSER, ("src/Shape.php", SHAPES), ("src/uses.php", USES)]);
+    e.open("src/Shape.php");
+    // Waits until the project is read.
+    e.check_all();
+    let area = refactor(&mut e, "src/Shape.php", (3, 22), "Change signature", Some("bool $round = true, $w, $h"));
+    let list = "bool $round, int $w, int $h = 1";
+    let want = [
+        format!("Shape.php:10: {list}"),
+        format!("Shape.php:4: {list}"),
+        format!("uses.php:10: {list}"),
+        "uses.php:4: true, 2, 3".into(),
+        "uses.php:5: true, 4".into(),
+    ];
+    assert_eq!(area.unwrap(), want);
+    let loose = refactor(&mut e, "src/Shape.php", (6, 22), "Change signature", Some("int $a, int $b = 0")).unwrap_err();
+    assert!(loose.contains("src/uses.php:7 may call it"), "{loose}");
+    assert_eq!(refactor(&mut e, "src/Shape.php", (4, 22), "Safe delete", None).unwrap(), ["Shape.php:5: "]);
+    let named = refactor(&mut e, "src/Shape.php", (5, 22), "Safe delete", None).unwrap_err();
+    assert!(named.contains("src/uses.php:8"), "{named}");
+    let over = refactor(&mut e, "src/Shape.php", (8, 8), "Override 'spare'", None).unwrap();
+    assert!(over[0].contains("public function spare(): void") && over[0].contains("parent::spare();"), "{over:?}");
 }
