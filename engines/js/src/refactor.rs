@@ -1,0 +1,283 @@
+//! Refactorings, which TypeScript 7 does not have. They read the syntax tree and the types of the
+//! running tsrs session, and build their edits from the source text, so that comments and layout
+//! stay as they were.
+
+mod extract;
+mod inline;
+mod scope;
+
+use crate::{Answer, Engine, failure, text};
+use scope::Selection;
+use serde_json::{Value, json};
+use std::ops::Range;
+use std::sync::Arc;
+use tsrs_ast::{Kind, Node, SourceFile, SymbolFlags};
+use tsrs_checker::Checker;
+use tsrs_core::{P, TextPos};
+use tsrs_core::context::Context;
+
+/// Why a refactoring can't be done here. Shown to the user.
+type Refusal = String;
+
+struct Edit {
+    at: Range<usize>,
+    text: String,
+}
+
+struct Refactoring {
+    title: String,
+    kind: &'static str,
+    /// Tells it from the others offered at the same place.
+    id: String,
+    /// The name it introduces, which the user may want to choose.
+    new_name: Option<String>,
+    outcome: Result<Vec<Edit>, Refusal>,
+}
+
+/// One file and what is needed to read and change it.
+struct File<'a> {
+    file: P<SourceFile>,
+    text: &'static str,
+    checker: &'a mut Checker,
+    js: bool,
+    /// One level of indentation.
+    unit: String,
+    semi: &'static str,
+}
+
+impl File<'_> {
+    /// Where a node starts, after the space and comments before it.
+    fn start(&self, n: P<Node>) -> usize {
+        tsrs_astnav::get_start_of_node(n, self.file, false) as usize
+    }
+
+    fn end(&self, n: P<Node>) -> usize {
+        offset(n.end())
+    }
+
+    fn slice(&self, n: P<Node>) -> &'static str {
+        &self.text[self.start(n)..self.end(n)]
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        self.text[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self, at: usize) -> usize {
+        let end = self.text[at..].find('\n').map_or(self.text.len(), |i| at + i);
+        if self.text[at..end].ends_with('\r') { end - 1 } else { end }
+    }
+
+    fn line(&self, at: usize) -> usize {
+        self.text[..at].matches('\n').count() + 1
+    }
+
+    /// The white space that begins the line of an offset.
+    fn indent(&self, at: usize) -> &'static str {
+        let line = &self.text[self.line_start(at)..];
+        &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+    }
+
+    /// Moves code to another indentation. The first line is taken to stand at `from` already.
+    /// Lines inside template literals are text and stay.
+    fn reindent(&self, code: &str, literal_lines: &[usize], from: &str, to: &str) -> String {
+        let mut out = String::with_capacity(code.len());
+        let mut at = 0;
+        for (i, line) in code.split_inclusive('\n').enumerate() {
+            if i > 0 && !literal_lines.contains(&at) && !line.trim().is_empty() {
+                out += to;
+                out += line.strip_prefix(from).unwrap_or_else(|| line.trim_start_matches([' ', '\t']));
+            } else {
+                out += line;
+            }
+            at += line.len();
+        }
+        out
+    }
+
+    /// Offsets of the lines in `range` that begin inside a template literal, counted from its start.
+    fn literal_lines(&self, nodes: &[P<Node>], range: &Range<usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &n in nodes {
+            scope::walk(n, &mut |n| {
+                let literal = matches!(
+                    n.kind(),
+                    Kind::NoSubstitutionTemplateLiteral | Kind::TemplateHead | Kind::TemplateMiddle | Kind::TemplateTail
+                );
+                if literal {
+                    let (s, e) = (self.start(n), self.end(n));
+                    out.extend(self.text[s..e].match_indices('\n').map(|(i, _)| s + i + 1).filter(|i| range.contains(i)).map(|i| i - range.start));
+                }
+                true
+            });
+        }
+        out
+    }
+
+    /// Code of some nodes, moved to another indentation.
+    fn moved(&self, nodes: &[P<Node>], range: Range<usize>, to: &str) -> String {
+        let literal = self.literal_lines(nodes, &range);
+        self.reindent(&self.text[range.clone()], &literal, self.indent(range.start), to)
+    }
+
+    /// Without semicolons a line that begins with one of these goes on from the line above.
+    fn semicolon_before(&self, n: P<Node>, code: &str) -> &'static str {
+        let start = self.start(n);
+        let begins = tsrs_ast::find_ancestor(n, |n| n.kind() == Kind::ExpressionStatement).is_some_and(|s| self.start(s) == start);
+        let before = self.text[..start].trim_end();
+        let open = !before.is_empty() && !before.ends_with([';', '{']);
+        if begins && open && code.starts_with(['(', '[', '`', '/', '+', '-']) { ";" } else { "" }
+    }
+
+    fn name_is_known(&mut self, name: &str, at: P<Node>) -> bool {
+        self.checker.resolve_name_exported(name, at, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace | SymbolFlags::Alias, false).is_some()
+    }
+
+    fn name_is_free(&mut self, name: &str, at: &[P<Node>]) -> bool {
+        at.iter().all(|&n| self.checker.resolve_name_exported(name, n, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Alias, true).is_none())
+    }
+}
+
+fn offset(p: TextPos) -> usize {
+    p.expect_source("a node of the file") as usize
+}
+
+fn indentation(source: &str) -> String {
+    let mut spaces = usize::MAX;
+    for l in source.lines().filter(|l| !l.trim_start().starts_with('*')) {
+        if l.starts_with('\t') {
+            return "\t".into();
+        }
+        let n = l.len() - l.trim_start_matches(' ').len();
+        if n > 1 && n < l.len() {
+            spaces = spaces.min(n);
+        }
+    }
+    " ".repeat(if spaces > 8 { 4 } else { spaces })
+}
+
+fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
+    let (mut with, mut without) = (0, 0);
+    scope::walk(file.as_node(), &mut |n| {
+        if matches!(n.kind(), Kind::VariableStatement | Kind::ExpressionStatement | Kind::ReturnStatement | Kind::ImportDeclaration) {
+            if source[..offset(n.end())].ends_with(';') { with += 1 } else { without += 1 }
+        }
+        with + without < 200
+    });
+    if without > with { "" } else { ";" }
+}
+
+/// Runs `f` on a file in its project, with the types at hand.
+fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
+    // Answered in order, so tsrs has seen every edit sent before, and has loaded the project.
+    e.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}}))?;
+    let server = e.tsrs.get().ok_or_else(|| failure("not started"))?;
+    let context = Context::background();
+    let uri = tsrs_lsproto::DocumentUri::from(uri);
+    let service = server.session().get_language_service(&context, &uri).map_err(|e| failure(format!("{e:?}")))?;
+    let program = service.get_program();
+    let file = program.get_source_file(&uri.file_name()).ok_or_else(|| failure("the file is in no project"))?;
+    let mut checker = program.get_type_checker_for_file(&context, file);
+    let source = file.text();
+    let mut file = File { file, text: source, js: file.is_js(), checker: &mut checker, unit: indentation(source), semi: semicolon(file, source) };
+    Ok(f(&mut file))
+}
+
+fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring> {
+    let mut out = inline::offered(f, &range);
+    match Selection::of(f, range.clone()) {
+        Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
+        Ok(None) => {}
+        Err(reason) => out.push(Refactoring {
+            title: "Extract".into(),
+            kind: "refactor.extract",
+            id: String::new(),
+            new_name: None,
+            outcome: Err(reason),
+        }),
+    }
+    out
+}
+
+/// What tsrs offers, and the refactorings possible in the range.
+pub fn offer(e: &Engine, p: &Value) -> Answer {
+    let mut out = match e.ask("textDocument/codeAction", p.clone())? {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    let wanted = p["context"]["only"].as_array();
+    if wanted.is_some_and(|w| !w.iter().filter_map(Value::as_str).any(|k| k.starts_with("refactor"))) {
+        return Ok(out.into());
+    }
+    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let found = with_file(e, uri, |f| all(f, bytes(f.text, &p["range"]), None))?;
+    for r in found {
+        let mut action = json!({"title": r.title, "kind": r.kind});
+        match r.outcome {
+            Ok(_) => {
+                action["data"] = json!({"refactoring": r.id, "uri": uri, "range": p["range"]});
+                if let Some(n) = r.new_name {
+                    action["data"]["newName"] = json!(n);
+                }
+            }
+            Err(reason) => action["disabled"] = json!({"reason": reason}),
+        }
+        out.push(action);
+    }
+    Ok(out.into())
+}
+
+/// The edit of a refactoring offered before. `None` when the action is one of tsrs.
+pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
+    let data = &action["data"];
+    let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
+    Some(with_file(e, uri, |f| {
+        let name = data["newName"].as_str();
+        if let Some(n) = name.filter(|n| !is_identifier(n)) {
+            return Err(failure(format!("`{n}` can't be a name")));
+        }
+        let r = all(f, bytes(f.text, &data["range"]), name).into_iter().find(|r| r.id == id);
+        let edits = r.ok_or_else(|| failure("the code has changed since this was offered"))?.outcome.map_err(failure)?;
+        let crlf = f.text.contains("\r\n");
+        let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
+        let edits: Vec<Value> = edits.into_iter().map(|e| json!({"range": text::range(f.text, e.at.start, e.at.end), "newText": lines(e.text)})).collect();
+        let mut action = action.clone();
+        action["edit"] = json!({"changes": {uri: edits}});
+        Ok(action)
+    })
+    .and_then(|r| r))
+}
+
+fn bytes(source: &str, range: &Value) -> Range<usize> {
+    text::offset(source, &range["start"])..text::offset(source, &range["end"])
+}
+
+fn is_identifier(n: &str) -> bool {
+    !n.is_empty()
+        && n.chars().all(text::is_name_char)
+        && !n.starts_with(|c: char| c.is_numeric())
+        && !tsrs_ast::is_non_contextual_keyword(tsrs_scanner::string_to_token(n))
+}
+
+pub type Tsrs = Arc<tsrs_lsp::Server>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indentation_is_read_from_the_file() {
+        assert_eq!(indentation("a {\n    b {\n        c\n"), "    ");
+        assert_eq!(indentation("/**\n * x\n */\na {\n  b\n}"), "  ");
+        assert_eq!(indentation("a {\n\tb\n}"), "\t");
+        assert_eq!(indentation("a"), "    ");
+    }
+
+    #[test]
+    fn keywords_are_no_names() {
+        assert!(is_identifier("total") && is_identifier("$a1") && is_identifier("type"));
+        for n in ["", "1a", "a-b", "return", "class"] {
+            assert!(!is_identifier(n), "{n}");
+        }
+    }
+}

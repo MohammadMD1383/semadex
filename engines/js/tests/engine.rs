@@ -230,3 +230,109 @@ fn a_configured_formatter_is_used_or_asked_for() {
     let r = e.at("textDocument/formatting", "x.ts", "a", json!({"options": {"tabSize": 2, "insertSpaces": true}}));
     assert_eq!(r[0]["newText"], "LET A\n");
 }
+
+/// Puts the edits of the refactoring whose title begins with `title` into the text. What to
+/// refactor stands between `«` and `»`, and new code is called `fresh`. A refusal is an error.
+fn refactor(file: &str, marked: &str, title: &str) -> Result<String, String> {
+    let source = marked.replace(['«', '»'], "");
+    let place = |mark: char| {
+        let before = marked[..marked.find(mark).unwrap()].replace('«', "");
+        json!({"line": before.matches('\n').count(), "character": before.rsplit('\n').next().unwrap().chars().count()})
+    };
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "allowJs": true, "jsx": "preserve", "target": "esnext"}}"#),
+        ("lib.ts", "export interface Options { kind: \"a\" | \"b\" }\nexport function run(o: Options): Options { return o; }\n"),
+        (file, &source),
+    ]);
+    e.open(file);
+    let errors = |e: &mut Engine| {
+        let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri(file)}}));
+        r["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(errors(&mut e), Vec::<Value>::new(), "the test's own code");
+    let range = json!({"start": place('«'), "end": place('»')});
+    let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri(file)}, "range": range, "context": {"diagnostics": []}}));
+    let found = r.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title));
+    let mut action = found.unwrap_or_else(|| panic!("no {title} in {r}")).clone();
+    if let Some(reason) = action["disabled"]["reason"].as_str() {
+        return Err(reason.into());
+    }
+    if action["data"].get("newName").is_some() {
+        action["data"]["newName"] = json!("fresh");
+    }
+    let edit = e.ask("codeAction/resolve", action)["edit"]["changes"][e.uri(file)].take();
+    let offset = |p: &Value| {
+        let line: usize = source.split_inclusive('\n').take(p["line"].as_u64().unwrap() as usize).map(str::len).sum();
+        line + p["character"].as_u64().unwrap() as usize
+    };
+    let mut edits: Vec<_> = edit.as_array().unwrap().iter().map(|t| (offset(&t["range"]["start"]), offset(&t["range"]["end"]), t["newText"].as_str().unwrap())).collect();
+    edits.sort();
+    let mut out = source.clone();
+    for (start, end, new) in edits.into_iter().rev() {
+        out.replace_range(start..end, new);
+    }
+    let uri = e.uri(file);
+    e.send(json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": out}]}}));
+    assert_eq!(errors(&mut e), Vec::<Value>::new(), "{out}");
+    Ok(out)
+}
+
+#[test]
+fn a_constant_goes_where_its_value_stays_the_same() {
+    let near = "Extract to constant in enclosing";
+    let out = refactor("a.ts", "export function f(a: number[]) {\n  // Sum.\n  return «a.length * 2» + 1;\n}\n", near).unwrap();
+    assert_eq!(out, "export function f(a: number[]) {\n  const fresh = a.length * 2;\n  // Sum.\n  return fresh + 1;\n}\n");
+    let out = refactor("a.ts", "export const f = (a: number[]) => a.map(x => «x * 2» + 1);\n", near).unwrap();
+    assert_eq!(out, "export const f = (a: number[]) => a.map(x => {\n    const fresh = x * 2;\n    return fresh + 1;\n});\n");
+    // Alone, `kind` would be a `string`.
+    let out = refactor("a.ts", "import { run } from \"./lib\";\nrun(«{ kind: \"a\" }»);\n", near).unwrap();
+    assert_eq!(out, "import { run } from \"./lib\";\nimport type { Options } from \"./lib\";\nconst fresh: Options = { kind: \"a\" };\nrun(fresh);\n");
+    let refused = |code: &str| refactor("a.ts", code, near).unwrap_err();
+    assert!(refused("declare const a: { b: string } | null;\nexport const n = a && «a.b.length»;\n").contains("only sometimes"));
+    assert!(refused("declare let i: number;\nwhile («i + 1» < 9) i++;\n").contains("again each time"));
+    assert!(refused("declare const a: { f(): number };\nexport const n = «a.f»();\n").contains("`this`"));
+}
+
+#[test]
+fn a_function_gets_what_it_needs_and_gives_back_what_is_needed() {
+    let module = "Extract to function in module";
+    let out = refactor(
+        "a.ts",
+        "export function f<T>(items: T[], limit: number) {\n  let n = 0;\n«  const first = items[0];\n  // Count.\n  for (const _ of items) n++;\n»  return [first, n < limit];\n}\n",
+        module,
+    );
+    let expected = "export function f<T>(items: T[], limit: number) {\n  let n = 0;\n  const { n: newN, first } = fresh<T>(n, items);\n  n = newN;\n  return [first, n < limit];\n}\n\nfunction fresh<T>(n: number, items: T[]) {\n  const first = items[0];\n  // Count.\n  for (const _ of items) n++;\n  return { n, first };\n}\n";
+    // Which of the two comes first is of no matter.
+    assert_eq!(out.unwrap().replace("(items, n)", "(n, items)").replace("items: T[], n: number)", "n: number, items: T[])"), expected);
+    let out = refactor("a.js", "async function f(u) {\n«    const r = await u();\n    return r.x;»\n}\nf(null);\n", module).unwrap();
+    assert_eq!(out, "async function f(u) {\n    return await fresh(u);\n}\n\nasync function fresh(u) {\n    const r = await u();\n    return r.x;\n}\nf(null);\n");
+    let out = refactor("a.ts", "export class A {\n  #n = 1;\n  get(by: number) {\n    return «this.#n * by»;\n  }\n}\n", "Extract to method").unwrap();
+    assert_eq!(out, "export class A {\n  #n = 1;\n  get(by: number) {\n    return this.fresh(by);\n  }\n\n  private fresh(by: number) {\n    return this.#n * by;\n  }\n}\n");
+}
+
+#[test]
+fn a_function_is_refused_where_the_program_would_change() {
+    let refused = |code: &str| refactor("a.ts", code, "Extract to function in module").unwrap_err();
+    let state = "export function f(g: () => void) {\n  let n = 0;\n  try {\n«    n = 1;\n    g();\n»  } catch {\n    return n;\n  }\n}\n";
+    assert!(refused(state).contains("before an error"));
+    assert!(refused("export function f(a: number) {\n«  if (a) return 1;\n»  return a + 2;\n}\n").contains("only sometimes"));
+    assert!(refused("export function f(a: number[]) {\n  for (const x of a) {\n«    if (x) continue;\n»    a.pop();\n  }\n}\n").contains("outside the range"));
+    assert!(refused("export function f(a: { b?: string }) {\n«  if (!a.b) throw new Error();\n»  return a.b.length;\n}\n").contains("relies on"));
+    // `n` lives on between two calls.
+    let out = refactor("a.ts", "export function f() {\n  let n = 0;\n  return () => {\n«    n = n + 1;\n    console.log(n);\n»  };\n}\n", "Extract to function in module").unwrap();
+    assert!(out.contains("    n = fresh(n);\n"), "{out}");
+}
+
+#[test]
+fn a_variable_is_inlined_with_the_parentheses_it_needs() {
+    let inline = "Inline variable";
+    let out = refactor("a.ts", "export function f(a: number, b: number) {\n  const s«» = a + b;\n  return { s, t: s * 2 };\n}\n", inline).unwrap();
+    assert_eq!(out, "export function f(a: number, b: number) {\n  return { s: a + b, t: (a + b) * 2 };\n}\n");
+    // Without semicolons `g()\n(...)` would be a call.
+    let out = refactor("a.ts", "declare const g: () => void\nconst h«» = () => {}\ng()\nh()\n", inline).unwrap();
+    assert_eq!(out, "declare const g: () => void\ng()\n;(() => {})()\n");
+    let refused = |code: &str| refactor("a.ts", code, inline).unwrap_err();
+    assert!(refused("let i = 0;\nconst j«» = i + 1;\ni++;\nconsole.log(j);\n").contains("depends on `i`"));
+    assert!(refused("const l«»: number[] = [];\nl.push(1);\nconsole.log(l);\n").contains("anew each time"));
+    assert!(refused("const a = 1;\nconst b«» = a + 1;\nexport function f(a: string) { return a + b; }\n").contains("means something else"));
+}

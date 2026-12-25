@@ -103,7 +103,7 @@ fn main() {
                 }
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": true,
-                    "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
+                    "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true}}})
             }
             "textDocument/didOpen" => {
@@ -133,6 +133,17 @@ fn main() {
                     changes.entry(&w.uri).or_default().push(json!({"range": w.range(), "newText": p["newName"]}));
                 }
                 json!({"changes": changes})
+            }
+            // Extracts the lines of a range, whatever that may mean here.
+            "textDocument/codeAction" if p["range"]["start"] != p["range"]["end"] && p["context"]["only"].is_null() => json!([
+                {"title": "Extract", "kind": "refactor.extract", "data": {"uri": uri, "range": p["range"], "newName": "part"}},
+                {"title": "Inline", "kind": "refactor.inline", "disabled": {"reason": "nothing is declared here"}},
+            ]),
+            "codeAction/resolve" => {
+                let (mut action, d) = (p.clone(), &p["data"]);
+                let edit = json!([{"range": d["range"], "newText": format!("def {}", d["newName"].as_str().unwrap())}]);
+                action["edit"] = json!({"changes": {d["uri"].as_str().unwrap(): edit}});
+                action
             }
             "textDocument/completion" => words.iter().filter(|w| w.declares).map(|w| json!({"label": w.name, "kind": 3})).collect(),
             "textDocument/diagnostic" => json!({"kind": "full", "items": problems(&words, &uri)}),

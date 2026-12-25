@@ -31,5 +31,7 @@ Our own program around libraries from crates.io, pinned to exact versions in its
   program; tsrs's `NOTICE` lists their authors.
 - [oxc](https://github.com/oxc-project/oxc) 0.164.0, MIT.
 
-tsrs keeps no stable Rust interface. The engine only starts its language server and reads
-tsconfig files with it, so an update should touch `main.rs` and `projects.rs` at most.
+tsrs keeps no stable Rust interface. The engine starts its language server
+(`main.rs`), reads tsconfig files with it (`projects.rs`), and reads its syntax trees and types
+for the refactorings (`refactor.rs` and `refactor/`). An update can touch these. Many accessors of
+tsrs's nodes panic on a node of another kind, so check the kind first.

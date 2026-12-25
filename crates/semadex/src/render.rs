@@ -108,7 +108,10 @@ pub fn text(op: &str, v: &Value) -> String {
         }
         "fixes" if v.get("items").is_some() => {
             for i in items(v) {
-                let _ = writeln!(o, "{}  {}", i["n"], s(i, "title"));
+                let _ = match i["refused"].as_str() {
+                    Some(why) => writeln!(o, "-  {}: {why}", s(i, "title")),
+                    None => writeln!(o, "{}  {}", i["n"], s(i, "title")),
+                };
             }
         }
         "fixes" | "rename" | "format" | "imports" => {

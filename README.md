@@ -64,8 +64,10 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 
 ## Known gaps in JavaScript and TypeScript
 
-- No refactorings besides rename, and few quick fixes: missing imports, type annotations and
-  interface members. TypeScript 7 has no others.
+- Refactorings so far: rename, extract to a constant, function or method, and inline a variable.
+  They refuse what would change the program. In rare cases, mostly where a type was inferred from
+  its surroundings, the result needs a type annotation; `check` shows where.
+- Few quick fixes: missing imports, type annotations and interface members.
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.

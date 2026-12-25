@@ -9,11 +9,13 @@ mod docs;
 mod format;
 mod heritage;
 mod projects;
+mod refactor;
 mod text;
 
 use docs::Docs;
 use projects::Projects;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, PipeWriter, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +47,8 @@ pub struct Engine {
     /// The id of `initialize`, whose answer gets our capabilities added.
     initialize: OnceLock<Value>,
     root: OnceLock<PathBuf>,
+    /// The server itself, for what it can't be asked in messages.
+    tsrs: OnceLock<refactor::Tsrs>,
     docs: Mutex<Docs>,
     projects: Mutex<Projects>,
 }
@@ -174,11 +178,16 @@ impl Engine {
             | "typeHierarchy/supertypes"
             | "typeHierarchy/subtypes"
             | "textDocument/diagnostic"
+            | "textDocument/codeAction"
+            | "codeAction/resolve"
             | "textDocument/formatting" => {
                 let e = self.clone();
                 let run = move || {
                     let method = m["method"].as_str().unwrap_or("");
-                    if let Some(answer) = e.answer(method, &m["params"]) {
+                    // A bug must not leave the core waiting for an answer.
+                    let answer = catch_unwind(AssertUnwindSafe(|| e.answer(method, &m["params"])));
+                    let answer = answer.unwrap_or_else(|_| Some(Err(failure(format!("the engine failed on {method}; its log says where")))));
+                    if let Some(answer) = answer {
                         let mut reply = json!({"jsonrpc": "2.0", "id": m["id"]});
                         match answer {
                             Ok(v) => reply["result"] = v,
@@ -221,6 +230,8 @@ impl Engine {
             "textDocument/prepareTypeHierarchy" => Some(heritage::prepare(self, p)),
             "typeHierarchy/supertypes" => Some(heritage::supertypes(self, &p["item"])),
             "typeHierarchy/subtypes" => Some(heritage::subtypes(self, &p["item"])),
+            "textDocument/codeAction" => Some(refactor::offer(self, p)),
+            "codeAction/resolve" => refactor::resolve(self, p),
             "textDocument/diagnostic" => Some(self.diagnostics(p)),
             "textDocument/formatting" => format::with_project_tool(self, p["textDocument"]["uri"].as_str()?),
             _ => None,
@@ -301,10 +312,11 @@ fn main() {
         next: AtomicI64::new(1),
         initialize: OnceLock::new(),
         root: OnceLock::new(),
+        tsrs: OnceLock::new(),
         docs: Default::default(),
         projects: Default::default(),
     });
-    let e = engine.clone();
+    let (e, for_server) = (engine.clone(), engine.clone());
     std::thread::spawn(move || {
         let mut r = BufReader::new(from_server);
         while let Some(m) = read(&mut r) {
@@ -334,6 +346,7 @@ fn main() {
         progress_delay: Duration::from_millis(250),
         set_parent_process_id: None,
     });
+    let _ = for_server.tsrs.set(server.clone());
     let run = move || server.run(&tsrs_core::context::Context::background()).err().map(|e| eprintln!("{e}"));
     let failed = std::thread::Builder::new().stack_size(STACK).spawn(run).expect("a thread can start").join();
     std::process::exit(if matches!(failed, Ok(None)) { 0 } else { 1 });

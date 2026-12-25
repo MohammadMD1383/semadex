@@ -150,6 +150,17 @@ fn a_rename_is_shown_first_and_written_on_request() {
 }
 
 #[test]
+fn a_refactoring_takes_a_range_and_a_name() {
+    let p = Project::new();
+    assert_eq!(p.ok(&["fixes", "a.toy:1-2"]), "1  Extract\n-  Inline: nothing is declared here\n");
+    let out = p.ok(&["fixes", "a.toy:1:def one", "--pick", "1", "--name", "whole"]);
+    assert!(out.contains("-def one\n+def whole\n"), "{out}");
+    p.ok(&["fixes", "a.toy:1:1-2:8", "--pick", "1", "--apply"]);
+    assert_eq!(p.read("a.toy"), "def part\n");
+    assert_eq!(p.run(&["fixes", "b.toy:2-1"]).0, 3);
+}
+
+#[test]
 fn completing_a_draft_leaves_no_trace() {
     let p = Project::new();
     assert_eq!(p.ok(&["complete", "a.toy:1:1", "--expr", "def draft\nuse dr"]), "function draft\n");
