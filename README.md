@@ -56,7 +56,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached.
 
-Works for Node.js so far: plain JavaScript, TypeScript run directly, and compiled or bundled code
+Works for PHP (see below) and Node.js: plain JavaScript, TypeScript run directly, and compiled or bundled code
 with source maps, also in processes that the command starts, such as those of test runners. Not in
 worker threads, Deno, Bun or browsers.
 
@@ -142,6 +142,9 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
+  `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
+  catches. `debug pause` needs Linux and Xdebug 3.5.
 
 Known gaps:
 
