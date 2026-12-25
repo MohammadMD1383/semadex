@@ -239,13 +239,13 @@ problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))
 name = "nil"
 when = "go.work"
 command = ["{plugin}/bin/semadex-go-nil", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
 
 [[task]]
 name = "nil"
 when = "go.mod"
 command = ["{plugin}/bin/semadex-go-nil", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
 
 [[task]]
 name = "vulncheck"

@@ -60,10 +60,17 @@ func vet(packages []string) error {
 	failed := cmd.Run()
 	files, err := sources(packages)
 	if err != nil {
+		fmt.Fprint(os.Stderr, out.String())
 		return err
 	}
+	// Findings are possible, not certain, so they alone don't fail.
+	only := true
 	for _, line := range tidy(strings.Split(strings.TrimSpace(out.String()), "\n"), files) {
+		only = only && head.MatchString(line)
 		fmt.Fprintln(os.Stderr, line)
+	}
+	if _, exited := failed.(*exec.ExitError); exited && only && out.Len() > 0 {
+		return nil
 	}
 	return failed
 }
@@ -99,7 +106,7 @@ func sources(packages []string) (map[string]string, error) {
 var (
 	place    = regexp.MustCompile(`([^\s/:` + "`" + `"]+/[^\s/:]+\.go):(\d+)(:\d+)?`)
 	assigned = regexp.MustCompile("to `[^`]+` at (\\S+?);?(?: |$)")
-	head     = regexp.MustCompile(`^(\S+\.go):(\d+)(:\d+)?: (possible nil: .*)$`)
+	head     = regexp.MustCompile(`^(\S+\.go):(\d+)(:\d+)?: (warning: possible nil: .*)$`)
 )
 
 // tidy gives the places in findings their path from here. NilAway knows two parts of it, and go
@@ -178,7 +185,7 @@ func only(run func(*analysis.Pass) (any, error)) func(*analysis.Pass) (any, erro
 			}
 			seen[place] = true
 			text = strings.TrimPrefix(strings.TrimSpace(text), "- ")
-			d.Message = "possible nil: " + strings.ReplaceAll(step.ReplaceAllString(text, "; then "), " via the assignment(s):; then ", " via ")
+			d.Message = "warning: possible nil: " + strings.ReplaceAll(step.ReplaceAllString(text, "; then "), " via the assignment(s):; then ", " via ")
 			pass.Report(d)
 		}
 		return run(&quiet)

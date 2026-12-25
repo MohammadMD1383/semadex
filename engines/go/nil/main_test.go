@@ -28,8 +28,8 @@ func TestNil(t *testing.T) {
 	cmd := exec.Command(program, "./...")
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Error("no exit code")
+	if err != nil {
+		t.Error(err)
 	}
 	var found []string
 	for line := range strings.Lines(string(out)) {
@@ -37,7 +37,15 @@ func TestNil(t *testing.T) {
 			found = append(found, line)
 		}
 	}
-	if len(found) != 1 || !strings.HasPrefix(found[0], "use/use.go:5:28: possible nil: ") || !strings.Contains(found[0], "store/store.go:9:9: literal `nil` returned") {
+	if len(found) != 1 || !strings.HasPrefix(found[0], "use/use.go:5:28: warning: possible nil: ") || !strings.Contains(found[0], "store/store.go:9:9: literal `nil` returned") {
 		t.Errorf("%s", out)
+	}
+
+	// Code that doesn't compile fails.
+	os.WriteFile(filepath.Join(dir, "use/more.go"), []byte("package use\n\nvar x int = \"\"\n"), 0o644)
+	cmd = exec.Command(program, "./...")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "use/more.go:3:13: ") {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
