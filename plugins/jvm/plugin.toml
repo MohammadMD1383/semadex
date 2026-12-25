@@ -10,6 +10,8 @@ languages = { java = "java" }
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
 exclude = ['/src/[^/]+/resources/']
+# Without this, projects of more than 3,000 files are left out of whole-project checks.
+initialization-options = { diagnostics = { workspace = true } }
 
 [[engine]]
 id = "kotlin"

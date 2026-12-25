@@ -74,6 +74,16 @@ impl Files {
     }
 }
 
+/// Names of one file that nothing declares.
+fn problems(words: &[Word], uri: &str) -> Vec<Value> {
+    let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
+    words
+        .iter()
+        .filter(|w| w.uri == uri && !w.declares && !known(&w.name))
+        .map(|w| json!({"range": w.range(), "severity": 1, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
+        .collect()
+}
+
 fn main() {
     let mut files = Files::default();
     while let Some(m) = receive() {
@@ -94,7 +104,7 @@ fn main() {
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": true,
                     "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
-                    "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": false}}})
+                    "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true}}})
             }
             "textDocument/didOpen" => {
                 files.0.insert(uri, p["textDocument"]["text"].as_str().unwrap().to_owned());
@@ -125,13 +135,12 @@ fn main() {
                 json!({"changes": changes})
             }
             "textDocument/completion" => words.iter().filter(|w| w.declares).map(|w| json!({"label": w.name, "kind": 3})).collect(),
-            "textDocument/diagnostic" => {
-                let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
-                let unknown = words.iter().filter(|w| w.uri == uri && !w.declares && !known(&w.name));
-                let items: Vec<Value> = unknown
-                    .map(|w| json!({"range": w.range(), "severity": 1, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
-                    .collect();
-                json!({"kind": "full", "items": items})
+            "textDocument/diagnostic" => json!({"kind": "full", "items": problems(&words, &uri)}),
+            "workspace/diagnostic" => {
+                let report = |uri: &String| json!({"uri": uri, "version": null, "kind": "full", "items": problems(&words, uri)});
+                // The core has to ask about this file by itself.
+                let listed = |uri: &&String| !uri.ends_with("/unlisted.toy");
+                json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>()})
             }
             "exit" => return,
             _ => Value::Null,

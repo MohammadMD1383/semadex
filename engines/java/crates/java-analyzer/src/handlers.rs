@@ -763,12 +763,9 @@ pub fn workspace_diagnostic(
             .analysis
             .diagnostics(file_id, &config)?
             .into_iter()
-            .filter(|d| d.severity != ide::Severity::Hint)
             .collect();
-        // 没有问题、上次也没报过的文件不必出现在结果里
-        if diagnostics.is_empty() && !previous.contains_key(&url) {
-            continue;
-        }
+        // semadex: clean files are listed too, and hints are kept. The core takes a file that is
+        // missing here as not checked.
         let doc = snap.doc(file_id)?;
         let lsp_items: Vec<lsp::Diagnostic> = diagnostics
             .iter()

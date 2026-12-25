@@ -784,9 +784,9 @@ fn workspace_diagnostics_cover_closed_files() {
         .unwrap_or_else(|| panic!("没有打开的文件也要有诊断: {report}"));
     assert_eq!(entry["kind"], "full");
     assert!(!entry["items"].as_array().unwrap().is_empty(), "{entry}");
-    // 没有问题的文件不出现
+    // semadex: clean files are listed too, so a missing one means "not checked"
     assert!(
-        !items
+        items
             .iter()
             .any(|i| i["uri"] == project.url("src/app/Main.java").as_str()),
         "{report}"

@@ -42,6 +42,7 @@ pub struct Client {
     next: AtomicI64,
     pub capabilities: Value,
     name: String,
+    started: Instant,
 }
 
 fn send(stdin: &Mutex<ChildStdin>, mut m: Value) -> std::io::Result<()> {
@@ -173,6 +174,7 @@ impl Client {
             next: AtomicI64::new(1),
             capabilities: Value::Null,
             name: spec.id.clone(),
+            started: Instant::now(),
         };
         let uri = crate::text::uri(root);
         let mut params = json!({
@@ -188,6 +190,7 @@ impl Client {
         }
         c.capabilities = c.request("initialize", params)?["capabilities"].take();
         c.notify("initialized", json!({}))?;
+        c.started = Instant::now();
         Ok(c)
     }
 
@@ -213,8 +216,12 @@ impl Client {
 
     /// Sends a request and waits. Asks again when the engine says its data moved underneath.
     pub fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_within(method, params, REQUEST_TIMEOUT)
+    }
+
+    pub fn request_within(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
         for attempt in 0..6u64 {
-            match self.once(method, &params)? {
+            match self.once(method, &params, limit)? {
                 Ok(v) => return Ok(v),
                 Err(e) if matches!(e["code"].as_i64(), Some(-32802..=-32800)) && attempt < 5 => {
                     std::thread::sleep(Duration::from_millis(50 << attempt));
@@ -230,20 +237,20 @@ impl Client {
         unreachable!("the last attempt returns")
     }
 
-    fn once(&self, method: &str, params: &Value) -> Result<std::result::Result<Value, Value>> {
+    fn once(&self, method: &str, params: &Value, limit: Duration) -> Result<std::result::Result<Value, Value>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
         self.shared.pending.lock().unwrap().insert(id, tx);
         if !self.alive() || send(&self.shared.stdin, json!({"id": id, "method": method, "params": params})).is_err() {
             return Err(self.gone());
         }
-        rx.recv_timeout(REQUEST_TIMEOUT).map_err(|e| {
+        rx.recv_timeout(limit).map_err(|e| {
             self.shared.pending.lock().unwrap().remove(&id);
             if e == std::sync::mpsc::RecvTimeoutError::Disconnected {
                 return self.gone();
             }
             let _ = self.notify("$/cancelRequest", json!({"id": id}));
-            Error::internal(format!("engine `{}` did not answer {method} in {}s", self.name, REQUEST_TIMEOUT.as_secs()))
+            Error::internal(format!("engine `{}` did not answer {method} in {}s", self.name, limit.as_secs()))
         })
     }
 
@@ -255,7 +262,7 @@ impl Client {
             if !self.alive() {
                 return Err(self.gone());
             }
-            let quiet = inc.last_progress.unwrap_or(begin).elapsed();
+            let quiet = inc.last_progress.unwrap_or(self.started).elapsed();
             if inc.busy.is_empty() && quiet >= SETTLE {
                 return Ok(());
             }
