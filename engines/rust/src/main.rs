@@ -9,6 +9,7 @@
 mod analyzer;
 mod cargo;
 mod child;
+mod debug;
 
 mod nested;
 mod text;
@@ -69,6 +70,9 @@ struct Engine {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("debug") {
+        return debug::main();
+    }
     // `rust-engine --version` and the like would otherwise wait for input.
     if std::env::args().len() > 1 {
         println!("rust-engine {} for semadex; it speaks LSP on stdin and stdout", env!("CARGO_PKG_VERSION"));
