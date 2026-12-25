@@ -729,7 +729,7 @@ fn an_import_is_changed_in_a_file_of_two_projects() {
 /// Runs a refactoring at the first `name` in `file` and gives all files as they are then, after
 /// checking them.
 fn across(files: &[(&str, &str)], file: &str, name: &str, title: &str, new_name: &str) -> Result<Files, String> {
-    let mut all = vec![("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true}}"#)];
+    let mut all = vec![("tsconfig.json", r#"{"compilerOptions": {"strict": true, "jsx": "preserve", "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true}}"#)];
     all.extend(files);
     let mut e = Engine::on(&all);
     e.open(file);
@@ -788,6 +788,55 @@ fn moved_code_takes_its_imports_along_and_importers_follow() {
     // Into a file that is there and imports it.
     let out = move_to(&files, "src/a.ts", "add", "use.ts").unwrap();
     assert_eq!(out["src/use.ts"], "import { twice } from \"./a\";\nimport { x, type T } from \"./x\";\nimport { base } from \"./a\";\nexport const n = add(1) + twice();\n\n/** Adds. */\nexport function add(t: T): number {\n  return t + x + base;\n}\n");
+}
+
+#[test]
+fn a_name_is_imported_as_other_files_import_it() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("package.json", r#"{"name": "root"}"#),
+        ("app/package.json", r#"{"name": "app", "dependencies": {"ui": "1"}}"#),
+        // The package here and its types above it.
+        ("app/node_modules/ui/package.json", r#"{"name": "ui", "version": "1.0.0", "main": "index.js"}"#),
+        ("app/node_modules/ui/index.js", "exports.useRef = () => {};\n"),
+        ("node_modules/@types/ui/package.json", r#"{"name": "@types/ui", "version": "1.0.0", "types": "index.d.ts"}"#),
+        ("node_modules/@types/ui/index.d.ts", "export function useRef(): void;\nexport function other(): void;\n"),
+        ("app/a.ts", "export const Tip = 1;\nexport interface Shape { a: number }\n"),
+        ("app/b.ts", "export const Tip = 2;\n"),
+        ("app/one.ts", "import { useRef } from \"ui\";\nimport { Tip } from \"./b\";\nimport type { Shape } from \"./a\";\nexport const s: Shape = { a: Tip };\nuseRef();\n"),
+        ("app/new.ts", "import { other } from \"ui\";\nother();\nuseRef();\nexport const t = Tip;\nexport let s: Shape;\n"),
+    ]);
+    e.open("app/new.ts");
+    let uri = e.uri("app/new.ts");
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let mut first = |name: &str| {
+        let is = |d: &&Value| d["message"].as_str().unwrap().contains(&format!("'{name}'"));
+        let d = found["items"].as_array().unwrap().iter().find(is).unwrap();
+        let context = json!({"diagnostics": [d], "only": ["quickfix"]});
+        let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": context}));
+        (r[0]["title"].as_str().unwrap_or("").to_owned(), r[0]["edit"].to_string())
+    };
+    let (title, edit) = first("useRef");
+    assert!(title.ends_with("import from \"ui\"") && edit.contains(", useRef"), "{title} {edit}");
+    assert!(first("Tip").0.ends_with("import from \"./b\""));
+    let (title, edit) = first("Shape");
+    assert!(title.ends_with("import from \"./a\"") && edit.contains("Shape"), "{title} {edit}");
+}
+
+#[test]
+fn a_moved_component_takes_its_properties_along() {
+    let files = [
+        ("types.d.ts", "declare module 'react' { const React: { memo<T>(f: T): T }; export default React; export const useState: () => void; }\n\
+            declare namespace JSX { interface Element {} interface IntrinsicElements { b: {} } }\n"),
+        ("a.tsx", "import React from \"react\";\nimport \"./types.d.ts\";\n\nconst Item = () => <b/>;\nexport const Menu = () => <b/>;\n\nconst other = React.memo(1);\nMenu.Item = Item;\nexport { other };\n"),
+        ("b.tsx", "import React, { useState } from \"react\";\nexport const b = React.memo(useState);\n"),
+        ("c.ts", "export const c = 1;\n"),
+        ("use.tsx", "import { Menu } from \"./a\";\nexport const use = [<Menu/>, Menu.Item];\n"),
+    ];
+    let out = move_to(&files, "a.tsx", "Menu", "b").unwrap();
+    assert_eq!(out["b.tsx"], "import React, { useState } from \"react\";\nimport { Item } from \"./a\";\nexport const b = React.memo(useState);\n\nexport const Menu = () => <b/>;\n\nMenu.Item = Item;\n");
+    assert_eq!(out["a.tsx"], "import React from \"react\";\nimport \"./types.d.ts\";\n\nexport const Item = () => <b/>;\n\nconst other = React.memo(1);\nexport { other };\n");
+    assert!(move_to(&files, "a.tsx", "Menu", "c.ts").unwrap_err().contains("needs a `.tsx` file"));
 }
 
 #[test]

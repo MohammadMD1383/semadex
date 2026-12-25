@@ -6,6 +6,7 @@ mod convert;
 mod exports;
 mod extract;
 mod fixes;
+mod imports;
 mod inline;
 mod lint;
 mod moving;
@@ -236,10 +237,12 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
     let wanted = |kind: &str| only.is_none_or(|w| w.iter().filter_map(Value::as_str).any(|k| k.starts_with(kind)));
     let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
     if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
-        out.extend(with_file(e, uri, |f| {
+        let more = with_file(e, uri, |f| {
+            imports::first(f, uri, &p["context"]["diagnostics"], &mut out);
             let found = fixes::offered(f, &p["context"]["diagnostics"]);
             found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": changes(f, uri, x.edits)})).collect::<Vec<_>>()
-        })?);
+        })?;
+        out.extend(more);
     }
     if !wanted("refactor") {
         return Ok(out.into());
