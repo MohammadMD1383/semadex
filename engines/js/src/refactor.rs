@@ -196,6 +196,8 @@ pub fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Re
 }
 
 fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring> {
+    // The type of `x => [x]` as an argument is another one until the call around it was checked.
+    f.checker.get_diagnostics_exported(&Context::background(), f.file);
     if let Some(out) = types::offered(f, &range, name) {
         return out;
     }

@@ -90,7 +90,11 @@ impl Engine {
     fn open(&mut self, file: &str) {
         let text = std::fs::read_to_string(self.root.join(file)).unwrap();
         let uri = self.uri(file);
-        let language = if file.ends_with(".js") { "javascript" } else { "typescript" };
+        let language = match file.rsplit('.').next().unwrap() {
+            "js" => "javascript",
+            "tsx" => "typescriptreact",
+            _ => "typescript",
+        };
         self.send(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": language, "version": 1, "text": text}}}));
     }
 
@@ -406,6 +410,50 @@ fn a_constant_goes_where_its_value_stays_the_same() {
     assert!(refused("declare const a: { b: string } | null;\nexport const n = a && «a.b.length»;\n").contains("only sometimes"));
     assert!(refused("declare let i: number;\nwhile («i + 1» < 9) i++;\n").contains("again each time"));
     assert!(refused("declare const a: { f(): number };\nexport const n = «a.f»();\n").contains("`this`"));
+}
+
+#[test]
+fn components_keep_what_typescript_knows_of_them() {
+    let refused = |code: &str, title: &str| refactor("a.ts", code, title).unwrap_err();
+    let menu = "const Menu = «() => 1»;\nMenu.Item = 2;\nconsole.log(Menu.Item);\n";
+    assert!(refused(menu, "Extract to constant in enclosing").contains("gets properties on line 2"));
+    let menu = "«const Menu = () => 1;»\nMenu.Item = 2;\nconsole.log(Menu.Item);\n";
+    assert!(refused(menu, "Extract to function in module").contains("gets properties on line 2"));
+    let alias = "export function f(a: string | undefined, b: boolean) {\n  const ok = b && !!a;\n  return «ok ? a.length : 0»;\n}\n";
+    assert!(refused(alias, "Extract to function in module").contains("through `ok`"));
+
+    let tag = "declare namespace JSX { interface Element {} }\ndeclare const A: { B: () => JSX.Element };\nexport const b = <«A.B»/>;\n";
+    assert!(refactor("a.tsx", tag, "Extract to constant in enclosing").unwrap_err().contains("tag"));
+    let pairs = "declare const all: string[];\nexport const m: Map<string, number> = new Map(«all.map((a) => [a, a.length])»);\n";
+    assert!(refactor("a.ts", pairs, "Extract to constant in enclosing").unwrap().contains("const fresh: [string, number][] = "));
+
+    let react = "export = React;\nexport as namespace React;\ndeclare namespace React {\n  interface KeyboardEvent<T> { key: string; of: T }\n  \
+        function on(f: (e: KeyboardEvent<Element> | globalThis.KeyboardEvent) => void): void;\n  \
+        namespace JSX { interface Element { type: any } interface IntrinsicElements { b: {} } }\n}\n";
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "jsx": "react-jsx", "esModuleInterop": true, "types": []}}"#),
+        ("node_modules/react/package.json", r#"{"name": "react", "version": "19.0.0", "types": "index.d.ts"}"#),
+        ("node_modules/react/index.d.ts", react),
+        ("node_modules/react/jsx-runtime.d.ts", "import * as React from './';\nexport namespace JSX {\n  interface Element extends React.JSX.Element {}\n  interface IntrinsicElements extends React.JSX.IntrinsicElements {}\n}\n"),
+        ("with.tsx", "import React from 'react';\nexport const A = () => <b/>;\nReact.on((e) => { console.log(e.key); });\n"),
+        ("without.tsx", "import { on } from 'react';\nexport const A = () => <b/>;\nexport const o = on;\n"),
+    ]);
+    let mut change = |file: &str, line: u32, from: u32, to: u32, title: &str| {
+        e.open(file);
+        let uri = e.uri(file);
+        let range = json!({"start": {"line": line, "character": from}, "end": {"line": line, "character": to}});
+        let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}));
+        let found = r.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title)).cloned();
+        let found = found.unwrap_or_else(|| panic!("{title} is not offered: {r}"));
+        assert!(found.get("disabled").is_none(), "{found}");
+        e.ask("codeAction/resolve", found)["edit"].to_string()
+    };
+    assert!(change("with.tsx", 1, 20, 20, "Write out the return type").contains(": React.JSX.Element"));
+    let edit = change("without.tsx", 1, 20, 20, "Write out the return type");
+    assert!(edit.contains(": JSX.Element") && edit.contains("import type { JSX } from 'react'"), "{edit}");
+    // The other `KeyboardEvent` is the one of the DOM.
+    let edit = change("with.tsx", 2, 30, 35, "Extract to function in module");
+    assert!(edit.contains("React.KeyboardEvent<Element>") && !edit.contains("import type"), "{edit}");
 }
 
 #[test]

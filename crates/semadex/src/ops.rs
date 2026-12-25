@@ -69,6 +69,9 @@ fn line_of(pos: &Value) -> u64 {
     pos["line"].as_u64().unwrap_or(0) + 1
 }
 
+/// From here on an outline leaves out what functions have inside.
+const OUTLINE_LIMIT: usize = 100;
+
 const KINDS: [&str; 26] = [
     "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum",
     "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key",
@@ -234,7 +237,7 @@ impl Call<'_> {
         let given = self.need("path")?;
         let (path, at) = match self.ws.resolve_path(given, self.cwd()) {
             Ok(p) => (p, None),
-            Err(e) if given.contains('/') => return Err(e),
+            Err(e) if given.contains('/') && !given.contains('#') => return Err(e),
             Err(e) => {
                 let place = self.ws.locate(given, self.cwd()).map_err(|l| if l.kind == Kind::NotFound { e } else { l })?;
                 (place.path.clone(), Some(place))
@@ -288,9 +291,33 @@ impl Call<'_> {
             out.sort_by_key(|o| o["line"].as_u64());
             out
         }
-        let symbols = convert(&tree);
+        let mut symbols = convert(&tree);
         if symbols.is_empty() {
             return Err(Error::not_found(format!("{} declares nothing", self.ws.shown(path))));
+        }
+        // What functions and values have inside is the first to go. Members of types always stay.
+        fn count(v: &[Value]) -> usize {
+            v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| count(c))).sum()
+        }
+        fn fold(v: &mut Value) {
+            let holds_members =
+                ["class", "interface", "enum", "struct", "object", "module", "namespace", "package", "type", "file"];
+            let open = holds_members.contains(&v["kind"].as_str().unwrap_or(""));
+            if let Some(inner) = v.get_mut("children").and_then(Value::as_array_mut) {
+                if open {
+                    inner.iter_mut().for_each(fold);
+                } else {
+                    v["inside"] = json!(count(inner));
+                    v.as_object_mut().map(|o| o.remove("children"));
+                }
+            }
+        }
+        if count(&symbols) > self.limit().max(OUTLINE_LIMIT) {
+            match (at, &mut symbols[..]) {
+                // Asked for by name, so what it has inside is the answer.
+                (Some(_), [one]) => one["children"].as_array_mut().into_iter().flatten().for_each(fold),
+                (_, all) => all.iter_mut().for_each(fold),
+            }
         }
         Ok(json!({"path": self.ws.shown(path), "symbols": symbols}))
     }

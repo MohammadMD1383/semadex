@@ -332,6 +332,19 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
 }
 
 #[test]
+fn a_long_outline_counts_what_functions_have_inside() {
+    let p = Project::new();
+    let text = |n: usize| "def big\n".to_owned() + &(1..n).map(|i| format!("def f{i}\n")).collect::<String>();
+    p.write("short.toy", &text(3));
+    assert_eq!(p.ok(&["outline", "short.toy"]).lines().count(), 3 + 2);
+    p.write("long.toy", &text(80));
+    let out = p.ok(&["outline", "long.toy"]);
+    assert_eq!((out.lines().next(), out.lines().count()), (Some("1 function big  (+79 inside)"), 80));
+    assert_eq!(p.ok(&["outline", "long.toy", "--limit", "0"]).lines().count(), 80 + 79);
+    assert_eq!(p.ok(&["outline", "./long.toy#big"]).lines().count(), 1 + 79);
+}
+
+#[test]
 fn many_first_queries_share_one_daemon() {
     let p = Project::new();
     let all: Vec<_> = (0..8).map(|_| p.command(&["status", "--json"]).stdout(Stdio::piped()).spawn().unwrap()).collect();
