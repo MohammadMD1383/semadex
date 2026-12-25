@@ -3,8 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP and Rust work, with the gaps listed below.
-> Go is next.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -62,7 +61,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP**, see below.
+- **PHP** and **Go**, see below.
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, such as those of test runners. Not in worker
   threads, Deno, Bun or browsers.
@@ -159,6 +158,35 @@ Known gaps:
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
 - Values that arrive through a closure or a mock can have the wrong type.
+
+## Go
+
+Needs Go 1.26 or newer on the path. The project itself may be for any version of Go.
+
+- `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
+  it found every one of 1,755 planted compile errors.
+- The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
+  remembered; later ones take a second or two.
+- `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
+  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+- `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
+  each took. It doesn't see every guard, so take the list as places to look at. The first run in a
+  project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+- `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
+  interface or type, constructor, inline everywhere, move to another package, handle an ignored
+  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  shown; a refactoring that would break the project is refused with the error.
+
+Known gaps:
+
+- Files left out of the build by a tag get syntax errors only. Start semadex with
+  `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
+- Changing a signature refuses where it can't be sure, for example when the result is used inside a
+  larger expression. The message names the place.
+- The debugger runs `go test` of one package, `go run`, and programs that are built already.
+  `eval` can call only functions that the program uses itself, and not on values that live on the
+  stack. It has been tried on Linux only.
+- cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
 
 ## Rust
 
