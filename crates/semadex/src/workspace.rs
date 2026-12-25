@@ -1,11 +1,13 @@
 //! A project folder: which engines apply to it, and how names and positions are resolved.
 
 use crate::error::{Error, Kind, Result};
+use crate::memory::Use;
 use crate::plugin::{EngineSpec, Plugin, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -70,6 +72,28 @@ impl Workspace {
         drop(stop);
     }
 
+    /// Stops engines while all of them together use more than `limit` MB.
+    pub fn save_memory(&self, limit: u64) {
+        let mut all = self.sessions.lock().unwrap();
+        loop {
+            let used: Vec<Use> = all
+                .iter()
+                .map(|s| {
+                    // More than one owner means a query is running on it.
+                    let busy = Arc::strong_count(s) > 1;
+                    let mb = crate::memory::of_tree(s.client.pid());
+                    if !busy {
+                        let _ = s.loaded_mb.compare_exchange(0, mb, Relaxed, Relaxed);
+                    }
+                    Use { mb, loaded_mb: s.loaded_mb.load(Relaxed), idle_secs: s.used.lock().unwrap().elapsed().as_secs(), busy }
+                })
+                .collect();
+            let Some(i) = crate::memory::to_stop(&used, limit) else { return };
+            let s = all.remove(i);
+            eprintln!("stopped the engine `{}`, which used {} MB: the limit for all is {limit} MB", s.spec.id, used[i].mb);
+        }
+    }
+
     pub fn shown(&self, p: &Path) -> String {
         p.strip_prefix(&self.root).unwrap_or(p).display().to_string()
     }
@@ -102,7 +126,10 @@ impl Workspace {
         let spec = self.specs().find(|e| e.language_of(file).is_some()).ok_or_else(|| {
             Error::new(
                 Kind::NoEngine,
-                format!("no installed plugin handles {}; `semadex status` lists what is installed", self.shown(file)),
+                match crate::install::plugin_for(file) {
+                    Some(id) => format!("no installed plugin handles {}; `semadex plugin install {id}` gets one", self.shown(file)),
+                    None => format!("no installed plugin handles {}; `semadex plugin list` lists them", self.shown(file)),
+                },
             )
         })?;
         self.session(spec, &self.engine_root(spec, file))

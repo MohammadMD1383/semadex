@@ -24,6 +24,17 @@ $ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test
 `semadex --help` lists every command. A place is `file:line:name`, `file:line:column`, or a symbol:
 `Type`, `Type#member`, `pkg.Type`, `file#name`.
 
+## Install
+
+```sh
+curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/install.sh | sh -s -- jvm js
+```
+
+This puts the program in `~/.local/bin` and adds the plugins named. Languages come and go with
+`semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
+takes the address or path of an archive or folder. Linux on x86-64 and ARM64. No release has been
+published yet, so for now build it:
+
 ## Build
 
 ```sh
@@ -65,6 +76,9 @@ worker threads, Deno, Bun or browsers.
 
 The first query in a project starts a background process that keeps the language engines warm;
 later ones take milliseconds. Engines stop after 5 idle minutes and the process after 15.
+Together the engines of a project may use half of the machine's memory, or `SEMADEX_MEMORY_MB`.
+Above that, one that has grown since it loaded the project or that was unused for longest stops,
+and starts again when it is needed. `semadex status` shows what each uses.
 Languages are plugins: a manifest and a native engine that speaks LSP. See
 [docs/plugins.md](docs/plugins.md).
 

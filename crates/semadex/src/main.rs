@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use semadex::error::{Error, Result};
-use semadex::{daemon, mcp, ops, render};
+use semadex::{daemon, install, mcp, ops, render};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -168,6 +168,9 @@ enum Cmd {
     /// stopped until the next command. It also stops where an exception is not caught.
     #[command(subcommand)]
     Debug(Debug),
+    /// Add and remove languages
+    #[command(subcommand)]
+    Plugin(Plugin),
     /// Plugins, running engines and their memory
     Status,
     /// Stop the background process of this project
@@ -235,6 +238,19 @@ enum Debug {
     Stop,
 }
 
+#[derive(Subcommand)]
+enum Plugin {
+    /// What is installed, and what else there is
+    List,
+    /// Install or update: jvm, js, php, go, rust; or the address or path of an archive or folder
+    Install {
+        #[arg(required = true)]
+        sources: Vec<String>,
+    },
+    /// Delete an installed plugin
+    Remove { id: String },
+}
+
 impl Debug {
     fn json(self) -> Value {
         let go = |action: &str, w: Wait| json!({"action": action, "timeout": w.timeout});
@@ -296,7 +312,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Debug(d) => ("debug", d.json()),
         Cmd::Status => ("status", json!({})),
         Cmd::Stop => ("stop", json!({})),
-        Cmd::Mcp | Cmd::Daemon { .. } => unreachable!("handled before"),
+        Cmd::Mcp | Cmd::Daemon { .. } | Cmd::Plugin(_) => unreachable!("handled before"),
     }
 }
 
@@ -313,16 +329,31 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         Cmd::Check { fail_on, .. } => Some(ops::severity_rank(fail_on)?),
         _ => None,
     };
+    let show = |op: &str, v: &Value| {
+        print(&if cli.json {
+            v.to_string() + "\n"
+        } else if cli.yaml {
+            render::yaml(v)
+        } else {
+            render::text(op, v)
+        })
+    };
+    if let Cmd::Plugin(p) = cli.command {
+        match p {
+            Plugin::List => show("plugins", &install::list()),
+            Plugin::Install { sources } => {
+                for s in &sources {
+                    show("installed", &install::install(s, &cwd)?);
+                }
+            }
+            Plugin::Remove { id } => show("removed", &install::remove(&id)?),
+        }
+        return Ok(0);
+    }
     let (op, params) = request(cli.command);
     let params = with(params, json!({"cwd": cwd, "limit": cli.limit}));
     let v = daemon::call(&daemon::root_for(&cwd)?, op, &params)?;
-    print(&if cli.json {
-        v.to_string() + "\n"
-    } else if cli.yaml {
-        render::yaml(&v)
-    } else {
-        render::text(op, &v)
-    });
+    show(op, &v);
     let failed = match op {
         "check" => fail_on.is_some_and(|f| v["worst"].as_u64().is_some_and(|w| w as usize <= f)),
         "run" => v["ok"] != json!(true),
