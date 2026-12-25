@@ -44,6 +44,10 @@ scripts/build-engines.sh     # all engines, several minutes each; or one: build-
 
 ## MCP
 
+`semadex setup claude-code` connects this project to the agent, `--user` all of your projects. Also codex,
+cursor, copilot, opencode, kilo, cline, antigravity, windsurf and aider-desk; without a name it says which
+have it. By hand:
+
 ```json
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```

@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use semadex::error::{Error, Result};
-use semadex::{daemon, install, mcp, ops, render};
+use semadex::{daemon, install, mcp, ops, render, setup};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -185,6 +185,20 @@ enum Cmd {
     /// Add and remove languages
     #[command(subcommand)]
     Plugin(Plugin),
+    /// Connect semadex to an agent, or say which agents of this project have it
+    ///
+    /// Writes an entry for the MCP server into the agent's own configuration: claude-code, codex,
+    /// cursor, copilot, opencode, kilo, cline, antigravity, windsurf, aider-desk. Restart the agent
+    /// afterwards.
+    Setup {
+        agents: Vec<String>,
+        /// For all projects of this user instead of this project
+        #[arg(long)]
+        user: bool,
+        /// Take the entry out again
+        #[arg(long, requires = "agents")]
+        remove: bool,
+    },
     /// Plugins, running engines and their memory
     Status,
     /// Stop the background process of this project
@@ -327,7 +341,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Debug(d) => ("debug", d.json()),
         Cmd::Status => ("status", json!({})),
         Cmd::Stop => ("stop", json!({})),
-        Cmd::Mcp | Cmd::Daemon { .. } | Cmd::Plugin(_) => unreachable!("handled before"),
+        Cmd::Mcp | Cmd::Daemon { .. } | Cmd::Plugin(_) | Cmd::Setup { .. } => unreachable!("handled before"),
     }
 }
 
@@ -353,6 +367,10 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
             render::text(op, v)
         })
     };
+    if let Cmd::Setup { agents, user, remove } = &cli.command {
+        show("setup", &setup::run(&daemon::root_for(&cwd)?, agents, *user, *remove)?);
+        return Ok(0);
+    }
     if let Cmd::Plugin(p) = cli.command {
         match p {
             Plugin::List => show("plugins", &install::list()),
