@@ -58,7 +58,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, and `debug stop` lets that one go on.
+program that runs already, so far for Go and Node.js, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -68,8 +68,9 @@ Works for:
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
 - **PHP** and **Go**, see below.
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
-  maps, also in processes that the command starts, such as those of test runners. Not in worker
-  threads, Deno, Bun or browsers.
+  maps, also in processes that the command starts, and in worker threads, such as those of test
+  runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
+  afterwards; worker threads that run already are not seen. Not for Deno, Bun or browsers.
 
 ## Exit codes
 

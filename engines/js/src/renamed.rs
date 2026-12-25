@@ -91,8 +91,10 @@ fn modules_of(file: &Path, root: &Path) -> Vec<String> {
     out
 }
 
+type Texts<'a> = dyn Fn(&dyn Fn(&str) -> bool) -> Vec<(PathBuf, String)> + 'a;
+
 /// `texts` gives the files that satisfy a condition, with what is in them.
-pub fn others(root: &Path, word: &str, texts: &dyn Fn(&dyn Fn(&str) -> bool) -> Vec<(PathBuf, String)>) -> Others {
+pub fn others(root: &Path, word: &str, texts: &Texts) -> Others {
     let mut out = Others::default();
     let (mut names, mut at) = (vec![word.to_owned()], 0);
     while at < names.len() && names.len() < LIMIT {
