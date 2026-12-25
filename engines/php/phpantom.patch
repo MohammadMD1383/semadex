@@ -43,6 +43,1946 @@ index 9927ce0..4eb5fca 100644
      offer(REWRITE, Backend::collect_generate_constructor_actions),
      offer(REFACTOR, Backend::collect_generate_getter_setter_actions),
      offer(REFACTOR, Backend::collect_generate_property_hook_actions),
+diff --git a/src/code_actions/extract_constant.rs b/src/code_actions/extract_constant.rs
+index af51621..d0a35eb 100644
+--- a/src/code_actions/extract_constant.rs
++++ b/src/code_actions/extract_constant.rs
+@@ -603,7 +603,9 @@ impl Backend {
+         let class_info = find_class_body_info(content, start_offset as u32)?;
+ 
+         let base_name = generate_constant_name(trimmed);
+-        let const_name = deduplicate_constant_name(&base_name, &class_info.existing_constants);
++        let const_name = crate::code_actions::semadex::named(&base_name, |name| {
++            deduplicate_constant_name(name, &class_info.existing_constants)
++        })?;
+ 
+         let visibility = class_info.context_visibility;
+         let indent = detect_member_indent(content, class_info.body_start);
+diff --git a/src/code_actions/extract_function/codegen.rs b/src/code_actions/extract_function/codegen.rs
+index 7c56ca5..ab71a18 100644
+--- a/src/code_actions/extract_function/codegen.rs
++++ b/src/code_actions/extract_function/codegen.rs
+@@ -31,6 +31,39 @@ pub(crate) struct ExtractionInfo {
+     /// Pre-computed PHPDoc block (including `/**` … `*/\n`) to prepend
+     /// before the function definition, or empty if no enrichment needed.
+     pub(crate) docblock: String,
++    /// Names the call site has to be careful with.
++    pub(crate) care: Care,
++}
++
++/// Names the generated code has to be careful with.
++#[derive(Debug, Default)]
++pub(crate) struct Care {
++    /// Parameters some path leaves without a value.  Reading one plainly
++    /// warns, which the original code may have avoided with `isset()`.
++    pub(crate) maybe_unset_before: Vec<String>,
++    /// The same for the variables the extracted function returns.
++    pub(crate) maybe_unset_after: Vec<String>,
++    /// A variable the enclosing function doesn't use, for an early result.
++    pub(crate) result: Option<String>,
++}
++
++/// `name` as an expression that reads it without a warning.
++fn read(name: &str, maybe_unset: &[String]) -> String {
++    if maybe_unset.iter().any(|unset| unset == name) {
++        format!("{name} ?? null")
++    } else {
++        name.to_string()
++    }
++}
++
++/// `ty`, which a docblock or the type engine gave, for a `@param` or
++/// `@return` that has no native type beside it.  `None` when it says
++/// nothing, or too much (`0`, for a counter that starts there).
++fn told_type(ty: &PhpType) -> Option<&PhpType> {
++    let one_value = ty.is_int_literal()
++        || ty.is_string_literal()
++        || matches!(ty.to_string().as_str(), "true" | "false");
++    (!ty.is_empty() && !ty.is_mixed() && !ty.is_null() && !one_value).then_some(ty)
+ }
+ 
+ /// Build a PHPDoc block for the extracted function when types need enrichment.
+@@ -74,17 +107,20 @@ pub(crate) fn build_docblock_for_extraction(
+         }
+         // Prefer the raw resolved type when it carries concrete generics.
+         if raw.has_type_structure() {
++            // `0`, for a variable that starts there, says too much.
++            if raw.is_int_literal() || raw.is_string_literal() {
++                continue;
++            }
+             tags.push(format!("@param {} {}", shorten(raw), name));
+             continue;
+         }
+-        let type_for_enrichment = if has_native_hint { type_hint } else { raw };
+-        if let Some(enriched) = enrichment_plain(
+-            Some(type_for_enrichment),
+-            class_loader,
+-            use_map,
+-            file_namespace,
+-        ) {
++        let known = if raw.is_empty() { type_hint } else { raw };
++        if let Some(enriched) =
++            enrichment_plain(Some(known), class_loader, use_map, file_namespace)
++        {
+             tags.push(format!("@param {} {}", enriched, name));
++        } else if !has_native_hint && let Some(ty) = told_type(raw) {
++            tags.push(format!("@param {} {}", shorten(ty), name));
+         }
+     }
+ 
+@@ -102,6 +138,8 @@ pub(crate) fn build_docblock_for_extraction(
+                 enrichment_plain(Some(hint), class_loader, use_map, file_namespace)
+             {
+                 tags.push(format!("@return {}", enriched));
++            } else if return_type_hint.is_empty() && let Some(ty) = told_type(raw_return_type) {
++                tags.push(format!("@return {}", shorten(ty)));
+             }
+         }
+     }
+@@ -234,7 +272,7 @@ pub(crate) fn build_extracted_definition(info: &ExtractionInfo) -> String {
+ 
+     // Add return/sentinel after the body based on the strategy.
+     match &info.return_strategy {
+-        ReturnStrategy::TrailingReturn => {
++        ReturnStrategy::TrailingReturn | ReturnStrategy::TrailingVoid => {
+             // Body already ends with `return` — nothing to add.
+         }
+         ReturnStrategy::VoidGuards => {
+@@ -275,7 +313,7 @@ pub(crate) fn build_extracted_definition(info: &ExtractionInfo) -> String {
+             if info.returns.len() == 1 {
+                 out.push_str(&info.body_indent);
+                 out.push_str("return ");
+-                out.push_str(&info.returns[0].0);
++                out.push_str(&read(&info.returns[0].0, &info.care.maybe_unset_after));
+                 out.push_str(";\n");
+             }
+         }
+@@ -284,12 +322,13 @@ pub(crate) fn build_extracted_definition(info: &ExtractionInfo) -> String {
+             if info.returns.len() == 1 {
+                 out.push_str(&info.body_indent);
+                 out.push_str("return ");
+-                out.push_str(&info.returns[0].0);
++                out.push_str(&read(&info.returns[0].0, &info.care.maybe_unset_after));
+                 out.push_str(";\n");
+             } else if info.returns.len() > 1 {
+                 out.push_str(&info.body_indent);
+                 out.push_str("return [");
+-                let names: Vec<&str> = info.returns.iter().map(|(n, _)| n.as_str()).collect();
++                let names: Vec<String> =
++                    info.returns.iter().map(|(n, _)| read(n, &info.care.maybe_unset_after)).collect();
+                 out.push_str(&names.join(", "));
+                 out.push_str("];\n");
+             }
+@@ -367,6 +406,7 @@ pub(crate) fn build_return_type(info: &ExtractionInfo) -> String {
+             }
+             String::new()
+         }
++        ReturnStrategy::TrailingVoid => "void".to_string(),
+         ReturnStrategy::VoidGuards | ReturnStrategy::UniformGuards(_) => {
+             // Guard strategies use bool: true = continue, false = exit.
+             "bool".to_string()
+@@ -380,7 +420,7 @@ pub(crate) fn build_return_type(info: &ExtractionInfo) -> String {
+                 && !cleaned.is_mixed()
+                 && !matches!(cleaned.kind(), TypeKind::Nullable(_))
+             {
+-                return PhpType::nullable(cleaned).to_string();
++                return or_null(cleaned);
+             }
+             // Can't determine a useful nullable type.
+             String::new()
+@@ -394,7 +434,7 @@ pub(crate) fn build_return_type(info: &ExtractionInfo) -> String {
+                         && !cleaned.is_mixed()
+                         && !matches!(cleaned.kind(), TypeKind::Nullable(_))
+                     {
+-                        return PhpType::nullable(cleaned).to_string();
++                        return or_null(cleaned);
+                     }
+                     // Already nullable or mixed — use as-is.
+                     return cleaned.to_string();
+@@ -421,11 +461,21 @@ pub(crate) fn build_return_type(info: &ExtractionInfo) -> String {
+     }
+ }
+ 
++/// `ty` with null added, as a native type.
++fn or_null(ty: PhpType) -> String {
++    match ty.kind() {
++        TypeKind::Union(members) if members.iter().any(|m| m.is_null()) => ty.to_string(),
++        TypeKind::Union(_) => format!("{ty}|null"),
++        TypeKind::Intersection(_) => String::new(),
++        _ => PhpType::nullable(ty).to_string(),
++    }
++}
++
+ /// Build the call-site text that replaces the selected statements.
+ pub(crate) fn build_call_site(info: &ExtractionInfo, call_indent: &str) -> String {
+     let mut out = String::new();
+ 
+-    let args: Vec<&str> = info.params.iter().map(|(n, _)| n.as_str()).collect();
++    let args: Vec<String> = info.params.iter().map(|(n, _)| read(n, &info.care.maybe_unset_before)).collect();
+     let arg_list = args.join(", ");
+ 
+     // Build the function/method call expression.
+@@ -451,6 +501,13 @@ pub(crate) fn build_call_site(info: &ExtractionInfo, call_indent: &str) -> Strin
+             out.push_str(&call_expr);
+             out.push_str(";\n");
+         }
++        ReturnStrategy::TrailingVoid => {
++            out.push_str(call_indent);
++            out.push_str(&call_expr);
++            out.push_str(";\n");
++            out.push_str(call_indent);
++            out.push_str("return;\n");
++        }
+         ReturnStrategy::VoidGuards => {
+             // Extracted function returns bool (true = continue).
+             // Call site: `if (!extracted(…)) return;`
+@@ -476,11 +533,13 @@ pub(crate) fn build_call_site(info: &ExtractionInfo, call_indent: &str) -> Strin
+             //   $result = extracted(…);
+             //   if ($result !== null) return $result;
+             out.push_str(call_indent);
+-            out.push_str("$result = ");
++            let result = info.care.result.as_deref().unwrap_or("$result");
++            out.push_str(result);
++            out.push_str(" = ");
+             out.push_str(&call_expr);
+             out.push_str(";\n");
+             out.push_str(call_indent);
+-            out.push_str("if ($result !== null) return $result;\n");
++            out.push_str(&format!("if ({result} !== null) return {result};\n"));
+         }
+         ReturnStrategy::NullGuardWithValue(void_guards) => {
+             // Guards return null (or were void), the function also
+diff --git a/src/code_actions/extract_function/context.rs b/src/code_actions/extract_function/context.rs
+index 04a8a4c..f7ceef2 100644
+--- a/src/code_actions/extract_function/context.rs
++++ b/src/code_actions/extract_function/context.rs
+@@ -87,6 +87,27 @@ impl<'ast, 'arena> Walker<'ast, 'arena, bool> for ScopeBound {
+         *bound = true;
+     }
+ 
++    fn walk_in_magic_constant(&self, name: &'ast MagicConstant<'arena>, bound: &mut bool) {
++        *bound |= matches!(
++            name,
++            MagicConstant::Function(_) | MagicConstant::Method(_)
++        );
++    }
++
++    fn walk_in_function_call(&self, call: &'ast FunctionCall<'arena>, bound: &mut bool) {
++        if let Expression::Identifier(name) = call.function {
++            let name = name.last_segment().to_ascii_lowercase();
++            *bound |= [
++                &b"func_get_args"[..],
++                b"func_get_arg",
++                b"func_num_args",
++                b"get_defined_vars",
++                b"extract",
++            ]
++            .contains(&name.as_slice());
++        }
++    }
++
+     fn walk_in_assignment(&self, assignment: &'ast Assignment<'arena>, bound: &mut bool) {
+         if assignment.rhs.is_reference() {
+             *bound = true;
+diff --git a/src/code_actions/extract_function/facts.rs b/src/code_actions/extract_function/facts.rs
+new file mode 100644
+index 0000000..3f49422
+--- /dev/null
++++ b/src/code_actions/extract_function/facts.rs
+@@ -0,0 +1,1019 @@
++//! What the source itself proves about the variables an extracted function
++//! takes and returns.
++//!
++//! The type engine also believes docblocks and narrows by control flow,
++//! which is right for a tooltip but not for a parameter's native type: PHP
++//! throws when a value doesn't fit one.  A type gets here only when every
++//! write of the variable in its function was written with a type PHP
++//! enforces or can't produce anything else.
++
++use std::collections::{HashMap, HashSet};
++
++use super::*;
++use crate::scope_collector::{
++    AccessKind, AccessRole, ByRefCallKind, ByRefResolver, RangeClassification, VarAccess,
++};
++use crate::diagnostics::undefined_variables::ByRefSite;
++
++/// The types a value can have, as the source spells them.  Never empty.
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct Proven(Vec<String>);
++
++impl Proven {
++    fn one(name: &str) -> Self {
++        Proven(vec![name.to_string()])
++    }
++
++    /// The type a native hint declares.
++    fn hint(content: &str, hint: &Hint<'_>) -> Option<Self> {
++        let span = hint.span();
++        let text = content[span.start.offset as usize..span.end.offset as usize].trim();
++        let mut names: Vec<String> = match text.strip_prefix('?') {
++            Some(inner) => vec![inner.trim().to_string(), "null".to_string()],
++            None if text.contains('(') => vec![text.to_string()],
++            None => text.split('|').map(|name| name.trim().to_string()).collect(),
++        };
++        for name in &mut names {
++            match name.to_ascii_lowercase().as_str() {
++                "void" | "never" => return None,
++                // Not a parameter type.
++                "static" => *name = "self".to_string(),
++                _ => {}
++            }
++        }
++        Some(Proven(names))
++    }
++
++    fn or(mut self, other: Self) -> Self {
++        for name in other.0 {
++            if !self.0.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
++                self.0.push(name);
++            }
++        }
++        self
++    }
++
++    fn is(&self, name: &str) -> bool {
++        self.0.len() == 1 && self.0[0].eq_ignore_ascii_case(name)
++    }
++
++    pub(crate) fn never_null(&self) -> bool {
++        !self.0.iter().any(|name| {
++            let name = name.to_ascii_lowercase();
++            name == "null" || name == "mixed" || name.contains("|null") || name.contains("null|")
++        })
++    }
++
++    /// The native type to declare.  `written` tells that some declaration
++    /// already spells this type, so the project's PHP version knows it.
++    fn native(&self, written: bool) -> Option<PhpType> {
++        let text = match self.0.as_slice() {
++            [only] if only.eq_ignore_ascii_case("null") => return None,
++            [only] => only.clone(),
++            [a, b] if b.eq_ignore_ascii_case("null") => format!("?{a}"),
++            [a, b] if a.eq_ignore_ascii_case("null") => format!("?{b}"),
++            names if written => names.join("|"),
++            _ => return None,
++        };
++        Some(PhpType::parse(&text))
++    }
++}
++
++/// What is proven about one variable at one place.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct VarFacts {
++    /// Every type it can have there.
++    pub(crate) proven: Option<Proven>,
++    /// The same as a native type, when it can be declared.
++    pub(crate) native: Option<PhpType>,
++    /// Whether some path reaches the place without giving it a value.
++    pub(crate) maybe_unset: bool,
++}
++
++/// What is proven about a selection.
++#[derive(Debug, Default)]
++pub(crate) struct Facts {
++    /// The variables as the selection starts.
++    pub(crate) before: HashMap<String, VarFacts>,
++    /// The variables as it ends.
++    pub(crate) after: HashMap<String, VarFacts>,
++    /// Whether no value that a `return` in the selection gives is null.
++    pub(crate) returns_never_null: bool,
++    /// Whether every `return` in the selection is a bare `return;`.
++    pub(crate) returns_nothing: bool,
++    /// Whether the function is a generator, whose declared return type
++    /// says nothing about its `return`s.
++    pub(crate) in_generator: bool,
++    /// Whether `$this` doesn't exist where the selection is.
++    pub(crate) is_static: bool,
++}
++
++/// Where a variable gets a value.
++enum Source {
++    Proven(Proven),
++    /// The type stays what it was, if it was this one.
++    Keeps(&'static str),
++}
++
++/// The function, method or closure a selection is made in.
++struct Body<'a> {
++    parameters: &'a FunctionLikeParameterList<'a>,
++    statements: &'a [Statement<'a>],
++    members: Option<&'a Sequence<'a, ClassLikeMember<'a>>>,
++    content: &'a str,
++}
++
++impl Backend {
++    /// The scope map of the function around `offset`, in which an argument
++    /// passed by reference is a write.
++    pub(crate) fn extraction_scope_map(&self, uri: &str, content: &str, offset: u32) -> ScopeMap {
++        let ctx = self.file_context_at(uri, offset);
++        let symbol_map = self.symbol_map_for(uri).unwrap_or_default();
++        let site = ByRefSite {
++            file_ctx: &ctx,
++            at: offset,
++            content,
++            symbol_map: &symbol_map,
++        };
++        let resolver: ByRefResolver<'_> = &|call: &ByRefCallKind<'_>, enclosing| {
++            self.resolve_call_parameters(call, enclosing, &site)
++        };
++        crate::parser::with_parsed_program(content, "extract_function", |program, content| {
++            let mut map = crate::scope_collector::build_scope_map_for_offset_with_resolver(
++                program.statements.as_slice(),
++                offset,
++                content.len() as u32,
++                Some(resolver),
++            );
++            let changed = changed_in_place(program);
++            map.accesses.extend(hidden_reads(program));
++            for used in &map.dynamic_scope_accesses {
++                map.accesses.extend(used.name.clone().map(|name| read_at(name, used.offset)));
++            }
++            map.accesses.sort_by_key(|access| access.offset);
++            for access in &mut map.accesses {
++                if access.kind == AccessKind::Read && changed.contains(&access.offset) {
++                    access.kind = AccessKind::ReadWrite;
++                }
++            }
++            map
++        })
++    }
++}
++
++/// The offsets of the variables that `$x['a'] .= …`, `$x['a']++` and
++/// `foreach ($x as &$item)` change, which reads as a use of `$x`.
++fn changed_in_place(program: &Program<'_>) -> HashSet<u32> {
++    let mut offsets = HashSet::new();
++    let mut add = |expr: &Expression<'_>| {
++        if let Some((var, _)) = written_variable(expr) {
++            offsets.insert(var.span().start.offset);
++        }
++    };
++    crate::parser::walk_nodes(Node::Program(program), |node| {
++        match node {
++            Node::Assignment(assignment) if !assignment.operator.is_assign() => {
++                add(assignment.lhs)
++            }
++            Node::UnaryPostfix(step) => add(step.operand),
++            Node::UnaryPrefix(step)
++                if matches!(
++                    step.operator,
++                    UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_)
++                ) =>
++            {
++                add(step.operand)
++            }
++            Node::Foreach(each) if each.target.value().is_reference() => add(each.expression),
++            _ => {}
++        }
++        true
++    });
++    offsets
++}
++
++fn read_at(name: String, offset: u32) -> VarAccess {
++    VarAccess {
++        name,
++        offset,
++        kind: AccessKind::Read,
++        role: AccessRole::Expression,
++    }
++}
++
++/// What the arrow functions of `program` read from the function around
++/// them, as a read where they start.
++fn hidden_reads(program: &Program<'_>) -> Vec<VarAccess> {
++    let mut reads = Vec::new();
++    crate::parser::walk_nodes(Node::Program(program), |node| {
++        if let Node::ArrowFunction(arrow) = node {
++            let at = arrow.span().start.offset;
++            reads.extend(free_variables(arrow).into_iter().map(|name| read_at(name, at)));
++        }
++        true
++    });
++    reads
++}
++
++fn free_variables(arrow: &ArrowFunction<'_>) -> HashSet<String> {
++    let mut names = HashSet::new();
++    crate::parser::walk_nodes(Node::Expression(arrow.expression), |node| match node {
++        Node::ArrowFunction(inner) => {
++            names.extend(free_variables(inner));
++            false
++        }
++        Node::Closure(closure) => {
++            if let Some(clause) = &closure.use_clause {
++                names.extend(
++                    clause
++                        .variables
++                        .iter()
++                        .map(|used| bytes_to_str(used.variable.name).to_string()),
++                );
++            }
++            false
++        }
++        Node::AnonymousClass(_) => false,
++        Node::DirectVariable(var) => {
++            names.insert(bytes_to_str(var.name).to_string());
++            true
++        }
++        _ => true,
++    });
++    for parameter in arrow.parameter_list.parameters.iter() {
++        names.remove(bytes_to_str(parameter.variable.name));
++    }
++    names.remove("$this");
++    names
++}
++
++/// Correct which variables the selection `[start, end)` takes and gives.
++///
++/// [`ScopeMap::classify_range`] goes by the order of the source, in which
++/// `$x = f($x)` writes first and a write in a branch counts as one that
++/// always runs.  What matters is whether a read can see the value from
++/// before the selection.
++pub(crate) fn refine_classification(
++    content: &str,
++    scope_map: &ScopeMap,
++    start: u32,
++    end: u32,
++    classification: &mut RangeClassification,
++) {
++    let Some(frame) = scope_map.enclosing_frame_for_range(start, end) else {
++        return;
++    };
++    let loop_start = scope_map
++        .loops
++        .iter()
++        .filter(|l| l.start >= frame.start && l.start <= start && end <= l.end)
++        .map(|l| l.start)
++        .min();
++    let mut names: Vec<String> = [
++        &classification.parameters,
++        &classification.return_values,
++        &classification.locals,
++    ]
++    .into_iter()
++    .flatten()
++    .cloned()
++    .collect();
++    names.sort();
++    names.dedup();
++    // Every function sees these, and none can have them as a parameter.
++    let global = |name: &String| crate::scope_collector::AUTO_GLOBALS.contains(&name.as_str());
++    classification.parameters.retain(|name| !global(name));
++    classification.return_values.retain(|name| !global(name));
++    names.retain(|name| !global(name));
++    crate::parser::with_parsed_program(content, "extract_function", |program, _| {
++        let scope = find_selection_statements(&program.statements, start, end);
++        for name in names {
++            let accesses = scope_map.accesses_in_frame(&name, frame);
++            let inside = |offset: u32| (start..end).contains(&offset);
++            let writes: Vec<u32> = accesses
++                .iter()
++                .filter(|a| a.kind != AccessKind::Read && inside(a.offset))
++                .map(|a| a.offset)
++                .collect();
++            if writes.is_empty() {
++                continue;
++            }
++            let assigned = |at: u32| {
++                let mut selected = scope
++                    .statements
++                    .iter()
++                    .copied()
++                    .filter(|stmt| stmt.span().start.offset >= start);
++                assigned_in(&mut selected, &writes, at)
++            };
++            let reads_old = accesses
++                .iter()
++                .any(|a| a.kind != AccessKind::Write && inside(a.offset) && !assigned(a.offset));
++            if reads_old && loop_start.is_some() && !classification.return_values.contains(&name) {
++                classification.return_values.push(name.clone());
++            }
++            let returned = classification.return_values.contains(&name);
++            let has_old = frame.parameters.contains(&name)
++                || accesses.iter().any(|a| {
++                    a.kind != AccessKind::Read
++                        && (a.offset < start || (loop_start.is_some_and(|l| a.offset >= l)))
++                });
++            let takes = has_old && (reads_old || (returned && !assigned(end)));
++            classification.parameters.retain(|known| *known != name);
++            if takes {
++                classification.parameters.push(name);
++            }
++        }
++    });
++    classification.parameters.sort();
++    classification.return_values.sort();
++}
++
++/// Why the selection can't leave the scope of its function: something in it,
++/// or after it, reaches variables without naming them, or a closure made
++/// in it changes one later.
++pub(crate) fn shared_scope(
++    content: &str,
++    scope_map: &ScopeMap,
++    start: u32,
++    end: u32,
++    classification: &RangeClassification,
++) -> Option<&'static str> {
++    const UNNAMED: &str = "its variables are also used without their names (`include`, `extract()`, `compact($names)`)";
++    let frame = scope_map.enclosing_frame_for_range(start, end)?;
++    let sets_some = !classification.locals.is_empty();
++    // Before the selection counts too: a loop can come back to it.
++    let matters = |offset: u32| {
++        scope_map.frame_owns(frame, offset) && ((start..end).contains(&offset) || sets_some)
++    };
++    if scope_map
++        .dynamic_scope_accesses
++        .iter()
++        .any(|used| used.name.is_none() && matters(used.offset))
++    {
++        return Some(UNNAMED);
++    }
++    crate::parser::with_parsed_program(content, "extract_function", |program, _| {
++        let mut reason = None;
++        let mut passed = HashSet::new();
++        crate::parser::walk_nodes(Node::Program(program), |node| {
++            match node {
++                Node::Construct(
++                    Construct::Include(_)
++                    | Construct::IncludeOnce(_)
++                    | Construct::Require(_)
++                    | Construct::RequireOnce(_),
++                ) if matters(node.span().start.offset) => reason = Some(UNNAMED),
++                Node::Argument(argument) => {
++                    passed.insert(argument.value().span().start.offset);
++                }
++                Node::Closure(closure)
++                    if (start..end).contains(&closure.span().start.offset)
++                        && !passed.contains(&closure.span().start.offset) =>
++                {
++                    let shared = closure.use_clause.iter().any(|clause| {
++                        clause.variables.iter().any(|used| {
++                            let name = bytes_to_str(used.variable.name);
++                            used.ampersand.is_some()
++                                && !classification.locals.iter().any(|local| local == name)
++                        })
++                    });
++                    if shared {
++                        reason = Some("a closure in it changes a variable by reference");
++                    }
++                }
++                _ => {}
++            }
++            true
++        });
++        reason
++    })
++}
++
++/// Gather what the source proves about the selection `[start, end)`.
++pub(crate) fn selection_facts(
++    content: &str,
++    scope_map: &ScopeMap,
++    start: u32,
++    end: u32,
++    names: &[&String],
++) -> Facts {
++    crate::parser::with_parsed_program(content, "extract_function", |program, content| {
++        let scope = find_selection_statements(&program.statements, start, end);
++        let cursor = find_cursor_context(&program.statements, start);
++        let (members, in_static) = match &cursor {
++            CursorContext::InClassLike {
++                all_members,
++                member: MemberContext::Method(method, true),
++                ..
++            } => (
++                Some(*all_members),
++                method.modifiers.iter().any(|m| m.is_static()),
++            ),
++            _ => (None, false),
++        };
++        let (parameters, block) = match (scope.closure, &cursor) {
++            (Some(closure), _) => (&closure.parameter_list, &closure.body),
++            (
++                None,
++                CursorContext::InClassLike {
++                    member: MemberContext::Method(method, true),
++                    ..
++                },
++            ) => match &method.body {
++                MethodBody::Concrete(block) => (&method.parameter_list, block),
++                _ => return Facts::default(),
++            },
++            (None, CursorContext::InFunction(function, true)) => {
++                (&function.parameter_list, &function.body)
++            }
++            _ => return Facts::default(),
++        };
++        let body = Body {
++            parameters,
++            statements: block.statements.as_slice(),
++            members,
++            content,
++        };
++        let sources = body.sources();
++        let selected: Vec<&Statement<'_>> = scope
++            .statements
++            .iter()
++            .filter(|stmt| stmt.span().start.offset >= start && stmt.span().end.offset <= end)
++            .copied()
++            .collect();
++        let returns = collect_returned(&selected);
++        let facts = |at: u32| {
++            names
++                .iter()
++                .map(|name| {
++                    let name = if name.starts_with('$') {
++                        name.to_string()
++                    } else {
++                        format!("${name}")
++                    };
++                    let facts = body.facts(&name, at, scope_map, &sources, (start, end));
++                    (name, facts)
++                })
++                .collect()
++        };
++        Facts {
++            before: facts(start),
++            after: facts(end),
++            returns_never_null: returns.iter().all(|value| {
++                value.is_some_and(|value| {
++                    body.value(value, 0).is_some_and(|proven| proven.never_null())
++                })
++            }),
++            returns_nothing: !returns.is_empty() && returns.iter().all(|value| value.is_none()),
++            in_generator: has_yield(body.statements),
++            is_static: in_static || in_static_closure(program, start, end),
++        }
++    })
++}
++
++/// The values the `return`s of `statements` give, those in nested functions
++/// aside.
++fn collect_returned<'a>(statements: &[&'a Statement<'a>]) -> Vec<Option<&'a Expression<'a>>> {
++    let mut found = Vec::new();
++    for stmt in statements {
++        own_nodes(Node::Statement(stmt), |node| {
++            if let Node::Return(ret) = node {
++                found.push(ret.value);
++            }
++            true
++        });
++    }
++    found
++}
++
++/// Visit the nodes under `root` that run in the same function.
++fn own_nodes<'ast, 'arena>(
++    root: Node<'ast, 'arena>,
++    mut visit: impl FnMut(Node<'ast, 'arena>) -> bool,
++) {
++    crate::parser::walk_nodes(root, |node| match node {
++        Node::Function(_)
++        | Node::Closure(_)
++        | Node::ArrowFunction(_)
++        | Node::AnonymousClass(_)
++        | Node::Class(_)
++        | Node::Interface(_)
++        | Node::Trait(_)
++        | Node::Enum(_) => false,
++        _ => visit(node),
++    });
++}
++
++fn has_yield(statements: &[Statement<'_>]) -> bool {
++    let mut found = false;
++    for stmt in statements {
++        own_nodes(Node::Statement(stmt), |node| {
++            found |= matches!(node, Node::Yield(_));
++            !found
++        });
++    }
++    found
++}
++
++fn in_static_closure(program: &Program<'_>, start: u32, end: u32) -> bool {
++    let mut found = false;
++    crate::parser::walk_nodes(Node::Program(program), |node| {
++        let span = node.span();
++        if span.end.offset < end || span.start.offset > start {
++            return false;
++        }
++        if let Node::Closure(closure) = node {
++            found |= closure.r#static.is_some();
++        }
++        true
++    });
++    found
++}
++
++/// The variable `expr` is, or whose element it is, and whether it is an
++/// element.
++fn written_variable<'a>(expr: &'a Expression<'a>) -> Option<(&'a DirectVariable<'a>, bool)> {
++    let mut expr = expr.unparenthesized();
++    let mut element = false;
++    loop {
++        expr = match expr {
++            Expression::Variable(Variable::Direct(var)) => return Some((var, element)),
++            Expression::ArrayAccess(access) => access.array.unparenthesized(),
++            Expression::ArrayAppend(append) => append.array.unparenthesized(),
++            _ => return None,
++        };
++        element = true;
++    }
++}
++
++impl Body<'_> {
++    /// What each write in the body gives, by the offset of the variable.
++    /// A write that is missing here can give anything.
++    fn sources(&self) -> HashMap<u32, Source> {
++        let mut sources = HashMap::new();
++        for stmt in self.statements {
++            own_nodes(Node::Statement(stmt), |node| {
++                if let Node::TryCatchClause(clause) = node
++                    && let Some(var) = &clause.variable
++                    && let Some(proven) = Proven::hint(self.content, &clause.hint)
++                {
++                    sources.insert(var.span().start.offset, Source::Proven(proven));
++                }
++                true
++            });
++        }
++        let mut add = |expr: &Expression<'_>, whole: Option<Source>| {
++            let Some((var, element)) = written_variable(expr) else {
++                return;
++            };
++            let source = if element {
++                Some(Source::Keeps("array"))
++            } else {
++                whole
++            };
++            if let Some(source) = source {
++                sources.insert(var.span().start.offset, source);
++            }
++        };
++        for stmt in self.statements {
++            own_nodes(Node::Statement(stmt), |node| {
++                match node {
++                    Node::Assignment(assignment) => {
++                        let whole = match assignment.operator {
++                            AssignmentOperator::Assign(_) => {
++                                self.value(assignment.rhs, 0).map(Source::Proven)
++                            }
++                            AssignmentOperator::Concat(_) => {
++                                Some(Source::Proven(Proven::one("string")))
++                            }
++                            _ => None,
++                        };
++                        add(assignment.lhs, whole);
++                    }
++                    Node::Foreach(each) if each.target.value().is_reference() => {
++                        add(each.expression, Some(Source::Keeps("array")))
++                    }
++                    Node::UnaryPostfix(step) => add(step.operand, Some(Source::Keeps("int"))),
++                    Node::UnaryPrefix(step)
++                        if matches!(
++                            step.operator,
++                            UnaryPrefixOperator::PreIncrement(_)
++                                | UnaryPrefixOperator::PreDecrement(_)
++                        ) =>
++                    {
++                        add(step.operand, Some(Source::Keeps("int")))
++                    }
++                    _ => {}
++                }
++                true
++            });
++        }
++        sources
++    }
++
++    fn facts(
++        &self,
++        name: &str,
++        at: u32,
++        scope_map: &ScopeMap,
++        sources: &HashMap<u32, Source>,
++        selection: (u32, u32),
++    ) -> VarFacts {
++        let Some(frame) = scope_map.enclosing_frame_for_range(selection.0, selection.1) else {
++            return VarFacts::default();
++        };
++        let parameter = self
++            .parameters
++            .parameters
++            .iter()
++            .find(|p| p.variable.name == name.as_bytes());
++        let accesses = scope_map.accesses_in_frame(name, frame);
++        let writes: Vec<u32> = accesses
++            .iter()
++            .filter(|a| a.kind != AccessKind::Read && a.role != AccessRole::Parameter)
++            .map(|a| a.offset)
++            .collect();
++        let captured = accesses
++            .iter()
++            .any(|a| a.role == AccessRole::ClosureCapture);
++        let unset = self.unsets(name);
++        let maybe_unset = !writes.is_empty()
++            && (unset
++                || !(parameter.is_some() || captured || assigned_at(self.statements, &writes, at)));
++
++        let mut declared = false;
++        let proven = (|| {
++            if maybe_unset || captured || scope_map.is_reference_bound(name, frame) {
++                return None;
++            }
++            let mut proven = None;
++            if let Some(parameter) = parameter {
++                proven = Some(self.parameter(parameter)?);
++                declared = true;
++            }
++            let mut kept = Vec::new();
++            for write in &writes {
++                match sources.get(write)? {
++                    Source::Proven(source) => {
++                        declared &= proven.as_ref() == Some(source);
++                        proven = Some(match proven {
++                            Some(known) => known.or(source.clone()),
++                            None => source.clone(),
++                        });
++                    }
++                    Source::Keeps(kind) => kept.push(*kind),
++                }
++            }
++            let proven: Proven = proven?;
++            kept.iter().all(|kind| proven.is(kind)).then_some(proven)
++        })();
++        VarFacts {
++            native: proven.as_ref().and_then(|p: &Proven| p.native(declared)),
++            proven,
++            maybe_unset,
++        }
++    }
++
++    fn unsets(&self, name: &str) -> bool {
++        let mut found = false;
++        for stmt in self.statements {
++            own_nodes(Node::Statement(stmt), |node| {
++                if let Node::Unset(unset) = node {
++                    found |= unset.values.iter().any(|value| {
++                        matches!(value, Expression::Variable(Variable::Direct(var))
++                            if var.name == name.as_bytes())
++                    });
++                }
++                !found
++            });
++        }
++        found
++    }
++
++    fn parameter(&self, parameter: &FunctionLikeParameter<'_>) -> Option<Proven> {
++        if parameter.ellipsis.is_some() {
++            return Some(Proven::one("array"));
++        }
++        let declared = Proven::hint(self.content, parameter.hint.as_ref()?)?;
++        let null_default = parameter
++            .default_value
++            .as_ref()
++            .is_some_and(|default| matches!(default.value, Expression::Literal(Literal::Null(_))));
++        Some(if null_default && !declared.is("mixed") {
++            declared.or(Proven::one("null"))
++        } else {
++            declared
++        })
++    }
++
++    /// Every type the value of `expr` can have.
++    fn value(&self, expr: &Expression<'_>, depth: usize) -> Option<Proven> {
++        if depth > 20 {
++            return None;
++        }
++        let of = |expr| self.value(expr, depth + 1);
++        let name = match expr {
++            Expression::Parenthesized(inner) => return of(inner.expression),
++            Expression::Assignment(a) if a.operator.is_assign() => return of(a.rhs),
++            Expression::Conditional(c) => return Some(of(c.then?)?.or(of(c.r#else)?)),
++            Expression::Literal(literal) => match literal {
++                Literal::String(_) => "string",
++                Literal::Integer(_) => "int",
++                Literal::Float(_) => "float",
++                Literal::True(_) | Literal::False(_) => "bool",
++                Literal::Null(_) => "null",
++            },
++            Expression::CompositeString(
++                CompositeString::Interpolated(_) | CompositeString::Document(_),
++            ) => "string",
++            Expression::Array(_) | Expression::LegacyArray(_) => "array",
++            Expression::Closure(_)
++            | Expression::ArrowFunction(_)
++            | Expression::PartialApplication(_) => "\\Closure",
++            Expression::Construct(Construct::Isset(_) | Construct::Empty(_)) => "bool",
++            Expression::Binary(binary) => match binary.operator {
++                BinaryOperator::StringConcat(_) => "string",
++                BinaryOperator::Spaceship(_) => "int",
++                BinaryOperator::Instanceof(_) => "bool",
++                ref op if op.is_comparison() || op.is_logical() => "bool",
++                _ => return None,
++            },
++            Expression::UnaryPrefix(prefix) => match prefix.operator {
++                UnaryPrefixOperator::Not(_)
++                | UnaryPrefixOperator::BoolCast(..)
++                | UnaryPrefixOperator::BooleanCast(..) => "bool",
++                UnaryPrefixOperator::IntCast(..) | UnaryPrefixOperator::IntegerCast(..) => "int",
++                UnaryPrefixOperator::FloatCast(..)
++                | UnaryPrefixOperator::DoubleCast(..)
++                | UnaryPrefixOperator::RealCast(..) => "float",
++                UnaryPrefixOperator::StringCast(..) | UnaryPrefixOperator::BinaryCast(..) => {
++                    "string"
++                }
++                UnaryPrefixOperator::ArrayCast(..) => "array",
++                UnaryPrefixOperator::Negation(_) | UnaryPrefixOperator::Plus(_) => {
++                    match prefix.operand {
++                        Expression::Literal(Literal::Integer(_)) => "int",
++                        Expression::Literal(Literal::Float(_)) => "float",
++                        _ => return None,
++                    }
++                }
++                _ => return None,
++            },
++            Expression::Instantiation(new) => match new.class {
++                Expression::Identifier(class) => bytes_to_str(class.value()),
++                Expression::Self_(_) | Expression::Static(_) => "self",
++                Expression::Parent(_) => "parent",
++                _ => return None,
++            },
++            Expression::Call(Call::Method(call)) if is_this(call.object) => {
++                return self.returned_by(&call.method);
++            }
++            Expression::Call(Call::StaticMethod(call))
++                if matches!(call.class, Expression::Self_(_) | Expression::Static(_)) =>
++            {
++                return self.returned_by(&call.method);
++            }
++            Expression::Access(Access::Property(access)) if is_this(access.object) => {
++                return self.property(&access.property);
++            }
++            _ => return None,
++        };
++        Some(Proven::one(name))
++    }
++
++    /// What a method of the same class declares to return.
++    fn returned_by(&self, selector: &ClassLikeMemberSelector<'_>) -> Option<Proven> {
++        let ClassLikeMemberSelector::Identifier(name) = selector else {
++            return None;
++        };
++        self.members?.iter().find_map(|member| match member {
++            ClassLikeMember::Method(method)
++                if method.name.value.eq_ignore_ascii_case(name.value) =>
++            {
++                Proven::hint(self.content, &method.return_type_hint.as_ref()?.hint)
++            }
++            _ => None,
++        })
++    }
++
++    /// The declared type of a property of the same class.
++    fn property(&self, selector: &ClassLikeMemberSelector<'_>) -> Option<Proven> {
++        let ClassLikeMemberSelector::Identifier(name) = selector else {
++            return None;
++        };
++        let named = |var: &DirectVariable<'_>| var.name.strip_prefix(b"$") == Some(name.value);
++        self.members?.iter().find_map(|member| match member {
++            ClassLikeMember::Property(property)
++                if property.variables().into_iter().any(named) =>
++            {
++                Proven::hint(self.content, property.hint()?)
++            }
++            ClassLikeMember::Method(method) => method
++                .parameter_list
++                .parameters
++                .iter()
++                .find(|p| p.is_promoted_property() && named(&p.variable))
++                .and_then(|p| self.parameter(p)),
++            _ => None,
++        })
++    }
++}
++
++fn is_this(expr: &Expression<'_>) -> bool {
++    matches!(expr, Expression::Variable(Variable::Direct(var)) if var.name == b"$this")
++}
++
++// ─── Definite assignment ────────────────────────────────────────────────────
++
++/// Whether every path from the start of `statements` to `at` passes one of
++/// `writes`.
++fn assigned_at(statements: &[Statement<'_>], writes: &[u32], at: u32) -> bool {
++    assigned_in(&mut statements.iter(), writes, at)
++}
++
++fn assigned_in<'a>(
++    statements: &mut dyn Iterator<Item = &'a Statement<'a>>,
++    writes: &[u32],
++    at: u32,
++) -> bool {
++    for stmt in statements {
++        let span = stmt.span();
++        if span.end.offset <= at {
++            if always_writes(stmt, writes) {
++                return true;
++            }
++            continue;
++        }
++        if span.start.offset >= at {
++            return false;
++        }
++        // `at` is inside this statement: in one of its lists, behind its
++        // header.
++        let writes_in = |expr: &Expression<'_>| writes_always(Node::Expression(expr), writes);
++        let bound = |expr: &Expression<'_>| {
++            let span = expr.span();
++            writes
++                .iter()
++                .any(|w| (span.start.offset..span.end.offset).contains(w))
++        };
++        let header = match stmt {
++            Statement::If(s) => writes_in(s.condition),
++            Statement::While(s) => writes_in(s.condition),
++            Statement::Switch(s) => writes_in(s.expression),
++            Statement::For(s) => s
++                .initializations
++                .iter()
++                .chain(s.conditions.iter().last())
++                .any(|expr| writes_in(expr)),
++            Statement::Foreach(s) => {
++                writes_in(s.expression)
++                    || bound(s.target.value())
++                    || s.target.key().is_some_and(bound)
++            }
++            Statement::Try(s) => s.catch_clauses.iter().any(|clause| {
++                let span = clause.span();
++                span.start.offset <= at
++                    && at <= span.end.offset
++                    && clause
++                        .variable
++                        .as_ref()
++                        .is_some_and(|var| writes.contains(&var.span().start.offset))
++            }),
++            _ => false,
++        };
++        if header {
++            return true;
++        }
++        let inner = crate::parser::try_for_each_nested_statement_list(stmt, |list| {
++            match (list.first(), list.last()) {
++                (Some(first), Some(last))
++                    if first.span().start.offset <= at && at <= last.span().end.offset =>
++                {
++                    std::ops::ControlFlow::Break(assigned_at(list, writes, at))
++                }
++                _ => std::ops::ControlFlow::Continue(()),
++            }
++        });
++        return inner.break_value().unwrap_or(false);
++    }
++    false
++}
++
++/// Whether running `node` always runs one of `writes`.
++fn writes_always(node: Node<'_, '_>, writes: &[u32]) -> bool {
++    let mut found = false;
++    own_nodes(node, |node| {
++        match node {
++            // Only some of their parts run.
++            Node::Conditional(_) | Node::Match(_) => return false,
++            Node::Binary(binary)
++                if binary.operator.is_logical() || binary.operator.is_null_coalesce() =>
++            {
++                found |= writes_always(Node::Expression(binary.lhs), writes);
++                return false;
++            }
++            Node::Assignment(assignment)
++                if matches!(assignment.operator, AssignmentOperator::Coalesce(_)) =>
++            {
++                found |= written_variable(assignment.lhs)
++                    .is_some_and(|(var, _)| writes.contains(&var.span().start.offset));
++                return false;
++            }
++            Node::DirectVariable(var) => found |= writes.contains(&var.span().start.offset),
++            _ => {}
++        }
++        !found
++    });
++    found
++}
++
++/// Whether running `stmt` to its end always runs one of `writes`.
++fn always_writes(stmt: &Statement<'_>, writes: &[u32]) -> bool {
++    let list = |statements: &[Statement<'_>]| list_writes_or_leaves(statements, writes, true);
++    match stmt {
++        Statement::Expression(_) | Statement::Echo(_) => {
++            writes_always(Node::Statement(stmt), writes)
++        }
++        Statement::Block(block) => list(block.statements.as_slice()),
++        Statement::If(s) => {
++            writes_always(Node::Expression(s.condition), writes)
++                || (s.body.else_statements().is_some_and(list)
++                    && list(s.body.statements())
++                    && s.body.else_if_statements().into_iter().all(list))
++        }
++        Statement::While(s) => writes_always(Node::Expression(s.condition), writes),
++        Statement::For(s) => s
++            .initializations
++            .iter()
++            .chain(s.conditions.iter().last())
++            .any(|expr| writes_always(Node::Expression(expr), writes)),
++        Statement::Switch(s) => {
++            // From the last case up, since a case can fall through to the
++            // next.
++            let mut next = false;
++            let mut all = s.body.has_default_case();
++            for case in s.body.cases().iter().rev() {
++                next = match first_end(case.statements(), writes) {
++                    Some(good) => good,
++                    None => next,
++                };
++                all &= next;
++            }
++            writes_always(Node::Expression(s.expression), writes) || all
++        }
++        Statement::Try(s) => {
++            s.finally_clause
++                .as_ref()
++                .is_some_and(|f| list(f.block.statements.as_slice()))
++                || (list(s.block.statements.as_slice())
++                    && s.catch_clauses.iter().all(|c| {
++                        c.variable
++                            .as_ref()
++                            .is_some_and(|var| writes.contains(&var.span().start.offset))
++                            || list(c.block.statements.as_slice())
++                    }))
++        }
++        _ => false,
++    }
++}
++
++/// How a `switch` case ends: with the variable written or the function left
++/// (`true`), with a `break` before that (`false`), or by falling through.
++fn first_end(statements: &[Statement<'_>], writes: &[u32]) -> Option<bool> {
++    for stmt in statements {
++        if always_writes(stmt, writes) || leaves(stmt, false) {
++            return Some(true);
++        }
++        let mut breaks = false;
++        own_nodes(Node::Statement(stmt), |node| {
++            breaks |= matches!(node, Node::Break(_) | Node::Continue(_));
++            !breaks
++        });
++        if breaks {
++            return Some(false);
++        }
++    }
++    None
++}
++
++fn list_writes_or_leaves(statements: &[Statement<'_>], writes: &[u32], jumps: bool) -> bool {
++    statements
++        .iter()
++        .any(|stmt| always_writes(stmt, writes) || leaves(stmt, jumps))
++}
++
++/// Whether nothing after `stmt` runs once it has.  `jumps` counts `break`
++/// and `continue` too.
++fn leaves(stmt: &Statement<'_>, jumps: bool) -> bool {
++    match stmt {
++        Statement::Return(_) => true,
++        Statement::Break(_) | Statement::Continue(_) => jumps,
++        Statement::Expression(expr) => matches!(
++            expr.expression,
++            Expression::Throw(_) | Expression::Construct(Construct::Exit(_) | Construct::Die(_))
++        ),
++        Statement::Block(block) => block.statements.iter().any(|s| leaves(s, jumps)),
++        _ => false,
++    }
++}
+diff --git a/src/code_actions/extract_function/mod.rs b/src/code_actions/extract_function/mod.rs
+index 8c24cd9..4b01b3c 100644
+--- a/src/code_actions/extract_function/mod.rs
++++ b/src/code_actions/extract_function/mod.rs
+@@ -2,7 +2,7 @@
+ //!
+ //! When the user selects one or more complete statements inside a
+ //! function or method body, this action extracts them into a new
+-//! function (or method, if `$this`/`self::`/`static::` is used).
++//! function, or a method when it is inside a class.
+ //!
+ //! The implementation uses the `ScopeCollector` infrastructure to
+ //! classify variables as parameters, return values, or locals relative
+@@ -11,6 +11,10 @@
+ 
+ // Re-exported (`pub(crate) use`) so the section submodules below can pull the
+ // whole shared import surface in with a single `use super::*;`.
++use std::collections::HashMap;
++
++use super::semadex::refuse;
++
+ pub(crate) use mago_span::HasSpan;
+ pub(crate) use mago_syntax::cst::*;
+ pub(crate) use tower_lsp_server::gen_lsp_types::*;
+@@ -33,12 +37,14 @@ pub(crate) use crate::type_engine::resolver::Loaders;
+ 
+ mod codegen;
+ mod context;
++mod facts;
+ mod naming;
+ mod returns;
+ mod scope;
+ 
+ pub(crate) use codegen::*;
+ pub(crate) use context::*;
++pub(crate) use facts::*;
+ pub(crate) use naming::*;
+ pub(crate) use returns::*;
+ pub(crate) use scope::*;
+@@ -73,16 +79,15 @@ impl Backend {
+             return;
+         }
+ 
+-        // ── Determine method vs function for the title ──────────────
+-        // We only need to know whether `$this`/`self::`/`static::` is
+-        // referenced to pick "Extract method" vs "Extract function".
+-        // A simple text scan is sufficient for the title — the full
+-        // scope analysis happens in Phase 2.
+-        let selected_text = &content[start..end];
+-        let looks_like_method = selected_text.contains("$this")
+-            || selected_text.contains("self::")
+-            || selected_text.contains("static::")
+-            || selected_text.contains("parent::");
++        // Code of a class stays in it, whether it says `$this` or not: it
++        // may read private members of another object.
++        let looks_like_method =
++            crate::parser::with_parsed_program(content, "extract_function", |program, _| {
++                matches!(
++                    find_cursor_context(&program.statements, start as u32),
++                    CursorContext::InClassLike { .. }
++                )
++            });
+ 
+         let title = if looks_like_method {
+             "Extract method".to_string()
+@@ -169,35 +174,62 @@ impl Backend {
+         }
+ 
+         // ── Scope map & classification ──────────────────────────────
+-        let scope_map = build_scope_map(content, start as u32);
+-        let classification = scope_map.classify_range(start as u32, end as u32);
++        let scope_map = self.extraction_scope_map(uri, content, start as u32);
++        let mut classification = scope_map.classify_range(start as u32, end as u32);
++        refine_classification(
++            content,
++            &scope_map,
++            start as u32,
++            end as u32,
++            &mut classification,
++        );
++
++        if let Some(reason) = shared_scope(
++            content,
++            &scope_map,
++            start as u32,
++            end as u32,
++            &classification,
++        ) {
++            return refuse(reason);
++        }
+ 
+         let return_value_count = classification.return_values.len();
+-        let return_strategy = analyse_returns(content, start, end, return_value_count);
++        let mut return_strategy = analyse_returns(content, start, end, return_value_count);
++        let names: Vec<&String> = classification
++            .parameters
++            .iter()
++            .chain(&classification.return_values)
++            .collect();
++        let facts = selection_facts(content, &scope_map, start as u32, end as u32, &names);
++        if return_strategy == ReturnStrategy::TrailingReturn && facts.returns_nothing {
++            return_strategy = ReturnStrategy::TrailingVoid;
++        }
+ 
+         if return_strategy == ReturnStrategy::Unsafe {
+-            return None;
++            return refuse("some of its `return`s and what the code after it needs don't fit in one result");
+         }
+ 
+-        let uses_this = if scope_map.has_this_or_self {
+-            classification.uses_this
+-        } else {
+-            false
+-        };
+-
+         // Writing to a `&$var` inside the selection mutates whatever the
+         // reference aliases.  The extracted function would receive a
+         // copy, silently dropping the mutation.
+-        if !classification.reference_writes.is_empty() {
+-            return None;
++        let own = |name: &String| {
++            classification.locals.contains(name)
++                && scope_map.reference_bindings.iter().all(|binding| {
++                    binding.name != *name || (start..end).contains(&(binding.offset as usize))
++                })
++        };
++        if !classification.reference_writes.iter().all(own) {
++            return refuse("it changes a variable by reference");
+         }
+ 
+         if classification.return_values.len() > 4 {
+-            return None;
++            return refuse("the code after it uses more than four of its variables");
+         }
+ 
+         // ── Enclosing context ───────────────────────────────────────
+-        let enclosing = find_enclosing_context(content, start as u32, uses_this)?;
++        let mut enclosing = find_enclosing_context(content, start as u32, false)?;
++        enclosing.is_static = facts.is_static;
+ 
+         // ── Return types ────────────────────────────────────────────
+         let enclosing_returns = if matches!(
+@@ -210,7 +242,42 @@ impl Backend {
+         } else {
+             EnclosingReturnTypes::none()
+         };
+-        let trailing_return_type = enclosing_returns.native;
++        // What a generator declares is the generator, not what it returns.
++        let enclosing_returns = if facts.in_generator {
++            EnclosingReturnTypes::none()
++        } else {
++            enclosing_returns
++        };
++        let trailing_return_type = enclosing_returns.native.clone();
++
++        // ── Early results ───────────────────────────────────────────
++        // They are told from "nothing returned yet" by not being null, so
++        // a value that can be null would change what the code does.
++        match return_strategy {
++            ReturnStrategy::SentinelNull if !facts.returns_never_null => {
++                let promised = enclosing_returns.native.to_native_hint_typed();
++                if facts.in_generator || !promised.is_some_and(|ty| !ty.accepts_null()) {
++                    return refuse(EARLY_NULL);
++                }
++            }
++            ReturnStrategy::NullGuardWithValue(_) => {
++                let name = classification.return_values.first()?;
++                let value = facts.after.get(&dollar(name))?;
++                let told = || {
++                    offset_between_statements(content, end + 1)
++                        .and_then(|at| {
++                            resolve_var_type(self, &dollar(name), content, at as u32, uri)
++                        })
++                        .is_some_and(|ty| !ty.accepts_null())
++                };
++                if value.maybe_unset
++                    || !(value.proven.as_ref().is_some_and(|p| p.never_null()) || told())
++                {
++                    return refuse(EARLY_NULL);
++                }
++            }
++            _ => {}
++        }
+ 
+         // ── Naming ──────────────────────────────────────────────────
+         let body_line_start_for_naming = find_line_start(content, start);
+@@ -227,7 +294,9 @@ impl Backend {
+                 &untyped
+             },
+         };
+-        let fn_name = generate_function_name(content, &enclosing, &naming_ctx);
++        let fn_name = crate::code_actions::semadex::named(&derive_base_name(&naming_ctx), |name| {
++            deduplicate_name(name, content, &enclosing)
++        })?;
+ 
+         // ── Type resolution ─────────────────────────────────────────
+         // Parameters take the type the selection starts with and return
+@@ -252,6 +321,20 @@ impl Backend {
+             &classification.return_values,
+         );
+ 
++        // A native type only where the source proves it. The type engine's
++        // own opinion goes in the docblock.
++        let certain = |known: &HashMap<String, VarFacts>, typed: Vec<_>| {
++            typed
++                .into_iter()
++                .map(|(name, _, raw): (String, PhpType, PhpType)| {
++                    let native = known.get(&name).and_then(|facts| facts.native.clone());
++                    (name, native.unwrap_or_else(PhpType::untyped), raw)
++                })
++                .collect::<Vec<_>>()
++        };
++        let typed_params = certain(&facts.before, typed_params);
++        let typed_returns = certain(&facts.after, typed_returns);
++
+         // ── Indentation ─────────────────────────────────────────────
+         let call_indent = indent_of_line_at(content, start);
+         let (member_indent, body_indent) = match enclosing.target {
+@@ -313,6 +396,22 @@ impl Backend {
+             .map(|(name, cleaned, _)| (name.clone(), cleaned.clone()))
+             .collect();
+ 
++        let maybe_unset = |known: &HashMap<String, VarFacts>, names: &[(String, PhpType)]| {
++            names
++                .iter()
++                .filter(|(name, _)| known.get(name).is_some_and(|facts| facts.maybe_unset))
++                .map(|(name, _)| name.clone())
++                .collect::<Vec<_>>()
++        };
++        let used = scope_map.variables_in_scope(start as u32);
++        let care = Care {
++            maybe_unset_before: maybe_unset(&facts.before, &params_for_info),
++            maybe_unset_after: maybe_unset(&facts.after, &returns_for_info),
++            result: std::iter::once("$result".to_string())
++                .chain((2..).map(|n| format!("$result{n}")))
++                .find(|name| !used.contains(name)),
++        };
++
+         let info = ExtractionInfo {
+             name: fn_name,
+             params: params_for_info,
+@@ -325,6 +424,7 @@ impl Backend {
+             return_strategy,
+             trailing_return_type,
+             docblock,
++            care,
+         };
+ 
+         // ── Build edits ─────────────────────────────────────────────
+@@ -362,6 +462,12 @@ impl Backend {
+     }
+ }
+ 
++const EARLY_NULL: &str = "a result that may be null can't be told from leaving early";
++
++fn dollar(name: &str) -> String {
++    format!("${}", name.trim_start_matches('$'))
++}
++
+ /// `offset` when it lies between two statements rather than at the edge of
+ /// one, i.e. both it and the byte before it are whitespace.
+ ///
+@@ -387,6 +493,7 @@ fn build_return_type_hint_for_docblock(
+     returns: &[(String, PhpType, PhpType)],
+ ) -> PhpType {
+     match strategy {
++        ReturnStrategy::TrailingVoid => PhpType::void(),
+         ReturnStrategy::TrailingReturn => trailing_return_type.clone(),
+         ReturnStrategy::VoidGuards | ReturnStrategy::UniformGuards(_) => PhpType::bool(),
+         ReturnStrategy::SentinelNull => {
+@@ -430,6 +537,7 @@ fn build_raw_return_type_for_docblock(
+     returns: &[(String, PhpType, PhpType)],
+ ) -> PhpType {
+     match strategy {
++        ReturnStrategy::TrailingVoid => PhpType::void(),
+         ReturnStrategy::TrailingReturn => {
+             // Prefer the docblock @return type when it carries concrete
+             // generics (e.g. `Collection<User>`) over the native hint
+diff --git a/src/code_actions/extract_function/naming.rs b/src/code_actions/extract_function/naming.rs
+index b076b2a..d4c7ad7 100644
+--- a/src/code_actions/extract_function/naming.rs
++++ b/src/code_actions/extract_function/naming.rs
+@@ -41,6 +41,7 @@ pub(crate) struct NamingContext<'a> {
+ /// After choosing a base name, the function deduplicates against
+ /// existing names in the appropriate scope (class members for methods,
+ /// file-level `function` declarations for standalone functions).
++#[cfg(test)]
+ pub(crate) fn generate_function_name(
+     content: &str,
+     enclosing_ctx: &EnclosingContext,
+@@ -94,7 +95,7 @@ pub(crate) fn derive_base_name(ctx: &NamingContext) -> String {
+             }
+         }
+ 
+-        ReturnStrategy::None | ReturnStrategy::Unsafe => {}
++        ReturnStrategy::None | ReturnStrategy::TrailingVoid | ReturnStrategy::Unsafe => {}
+     }
+ 
+     // 5. Pure output → render{Enclosing}
+diff --git a/src/code_actions/extract_function/returns.rs b/src/code_actions/extract_function/returns.rs
+index 6e237df..1bed1d0 100644
+--- a/src/code_actions/extract_function/returns.rs
++++ b/src/code_actions/extract_function/returns.rs
+@@ -97,6 +97,9 @@ pub(crate) enum ReturnStrategy {
+     /// The last selected statement is a `return` — the call site becomes
+     /// `return extracted(…)` and every return path propagates correctly.
+     TrailingReturn,
++    /// The last selected statement is a bare `return;` and so is every
++    /// other one: the call site becomes `extracted(…); return;`.
++    TrailingVoid,
+     /// All returns are bare `return;` (void guards).  The extracted
+     /// function returns `bool` (true = continue, false = exit early)
+     /// and the call site is `if (!extracted(…)) return;`.
+diff --git a/src/code_actions/extract_function/scope.rs b/src/code_actions/extract_function/scope.rs
+index 5e5359b..1107218 100644
+--- a/src/code_actions/extract_function/scope.rs
++++ b/src/code_actions/extract_function/scope.rs
+@@ -2,19 +2,6 @@ use super::*;
+ use crate::type_engine::resolver::FileCtx;
+ use crate::type_engine::variable::resolution::VarQuery;
+ 
+-// ─── Scope map building ─────────────────────────────────────────────────────
+-
+-/// Build a `ScopeMap` for the enclosing function/method at `offset`.
+-pub(crate) fn build_scope_map(content: &str, offset: u32) -> ScopeMap {
+-    crate::parser::with_parsed_program(content, "extract_function", |program, content| {
+-        crate::scope_collector::build_scope_map_for_offset(
+-            program.statements.as_slice(),
+-            offset,
+-            content.len() as u32,
+-        )
+-    })
+-}
+-
+ // ─── Type resolution ────────────────────────────────────────────────────────
+ 
+ /// Resolve the type of a variable at a given offset using the hover
+diff --git a/src/code_actions/extract_function_tests.rs b/src/code_actions/extract_function_tests.rs
+index 4ff05f1..707b8de 100644
+--- a/src/code_actions/extract_function_tests.rs
++++ b/src/code_actions/extract_function_tests.rs
+@@ -492,6 +492,7 @@ fn return_type_void() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "void");
+ }
+@@ -510,6 +511,7 @@ fn return_type_single() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "int");
+ }
+@@ -531,6 +533,7 @@ fn return_type_multiple() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "array");
+ }
+@@ -549,6 +552,7 @@ fn return_type_trailing_return() {
+         return_strategy: ReturnStrategy::TrailingReturn,
+         trailing_return_type: PhpType::parse("string"),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "string");
+ }
+@@ -567,6 +571,7 @@ fn return_type_void_guards() {
+         return_strategy: ReturnStrategy::VoidGuards,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "bool");
+ }
+@@ -585,6 +590,7 @@ fn return_type_uniform_guards() {
+         return_strategy: ReturnStrategy::UniformGuards("false".to_string()),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "bool");
+ }
+@@ -603,6 +609,7 @@ fn return_type_sentinel_null_with_type() {
+         return_strategy: ReturnStrategy::SentinelNull,
+         trailing_return_type: PhpType::parse("string"),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "?string");
+ }
+@@ -621,6 +628,7 @@ fn return_type_null_guard_with_value() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(false),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "?string");
+ }
+@@ -639,6 +647,7 @@ fn return_type_null_guard_with_value_already_nullable() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(false),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "?int");
+ }
+@@ -659,6 +668,7 @@ fn return_type_void_guard_with_value() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(true),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     assert_eq!(build_return_type(&info), "?string");
+ }
+@@ -1107,6 +1117,7 @@ fn call_site_no_returns() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "    ");
+     assert_eq!(result, "    extracted($x);\n");
+@@ -1126,6 +1137,7 @@ fn call_site_single_return() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "    ");
+     assert_eq!(result, "    $result = extracted($x);\n");
+@@ -1148,6 +1160,7 @@ fn call_site_multiple_returns() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "    ");
+     assert_eq!(result, "    [$a, $b] = extracted();\n");
+@@ -1167,6 +1180,7 @@ fn call_site_method() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(result, "        $this->runGuard($x);\n");
+@@ -1186,6 +1200,7 @@ fn call_site_static_method() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(result, "        self::computeTotal();\n");
+@@ -1205,6 +1220,7 @@ fn call_site_trailing_return() {
+         return_strategy: ReturnStrategy::TrailingReturn,
+         trailing_return_type: PhpType::parse("int"),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(result, "        return $this->extracted($x);\n");
+@@ -1224,6 +1240,7 @@ fn call_site_void_guards() {
+         return_strategy: ReturnStrategy::VoidGuards,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(result, "        if (!$this->extracted($x)) return;\n");
+@@ -1243,6 +1260,7 @@ fn call_site_uniform_false_guards() {
+         return_strategy: ReturnStrategy::UniformGuards("false".to_string()),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(result, "        if (!$this->extracted($x)) return false;\n");
+@@ -1262,6 +1280,7 @@ fn call_site_sentinel_null() {
+         return_strategy: ReturnStrategy::SentinelNull,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(
+@@ -1284,6 +1303,7 @@ fn call_site_null_guard_with_value() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(false),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(
+@@ -1306,6 +1326,7 @@ fn call_site_void_guard_with_value() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(true),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_call_site(&info, "        ");
+     assert_eq!(
+@@ -1330,6 +1351,7 @@ fn definition_method_no_params_void() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1353,6 +1375,7 @@ fn definition_function_with_params_and_return() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1376,6 +1399,7 @@ fn definition_static_method() {
+         return_strategy: ReturnStrategy::None,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1398,6 +1422,7 @@ fn definition_with_trailing_return() {
+         return_strategy: ReturnStrategy::TrailingReturn,
+         trailing_return_type: PhpType::parse("int"),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1431,6 +1456,7 @@ fn definition_void_guards_appends_return_true() {
+         return_strategy: ReturnStrategy::VoidGuards,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1457,6 +1483,7 @@ fn definition_uniform_false_guards_appends_return_true() {
+         return_strategy: ReturnStrategy::UniformGuards("false".to_string()),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1483,6 +1510,7 @@ fn definition_uniform_true_guards_appends_return_false() {
+         return_strategy: ReturnStrategy::UniformGuards("true".to_string()),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1505,6 +1533,7 @@ fn definition_sentinel_null_appends_return_null() {
+         return_strategy: ReturnStrategy::SentinelNull,
+         trailing_return_type: PhpType::parse("string"),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1532,6 +1561,7 @@ fn definition_null_guard_with_value_appends_return_variable() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(false),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1564,6 +1594,7 @@ fn definition_void_guard_with_value_rewrites_returns() {
+         return_strategy: ReturnStrategy::NullGuardWithValue(true),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1699,6 +1730,7 @@ fn void_guards_definition_rewrites_body() {
+         return_strategy: ReturnStrategy::VoidGuards,
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -1733,6 +1765,7 @@ fn uniform_null_definition_rewrites_body() {
+         return_strategy: ReturnStrategy::UniformGuards("null".to_string()),
+         trailing_return_type: PhpType::untyped(),
+         docblock: String::new(),
++        care: Care::default(),
+     };
+     let result = build_extracted_definition(&info);
+     assert!(
+@@ -2015,6 +2048,7 @@ fn definition_includes_docblock_for_array_param() {
+             &std::collections::HashMap::new(),
+             &None,
+         ),
++        care: Care::default(),
+     };
+     let def = build_extracted_definition(&info);
+     assert!(
+@@ -2067,6 +2101,7 @@ fn definition_no_docblock_for_scalar_params() {
+             &std::collections::HashMap::new(),
+             &None,
+         ),
++        care: Care::default(),
+     };
+     let def = build_extracted_definition(&info);
+     assert!(
+diff --git a/src/code_actions/extract_interface.rs b/src/code_actions/extract_interface.rs
+index 07f2aa4..9beb85a 100644
+--- a/src/code_actions/extract_interface.rs
++++ b/src/code_actions/extract_interface.rs
+@@ -114,7 +114,8 @@ impl Backend {
+         }
+ 
+         let class_name: &str = current_class.name.as_ref();
+-        let interface_name = format!("{}Interface", class_name);
++        let interface_name =
++            crate::code_actions::semadex::named(&format!("{class_name}Interface"), str::to_owned)?;
+ 
+         // Collect public methods (excluding constructor and virtual members).
+         let public_methods: Vec<&Arc<MethodInfo>> = current_class
+diff --git a/src/code_actions/extract_variable.rs b/src/code_actions/extract_variable.rs
+index cacba44..47f5b4b 100644
+--- a/src/code_actions/extract_variable.rs
++++ b/src/code_actions/extract_variable.rs
+@@ -772,7 +772,9 @@ impl Backend {
+         let base_name = generate_variable_name(selected_text);
+         let scope_map = build_scope_map(content, start_offset as u32);
+         let existing_vars = scope_map.variables_in_scope(start_offset as u32);
+-        let var_name = deduplicate_name(&base_name, &existing_vars);
++        let var_name = crate::code_actions::semadex::named(&base_name, |name| {
++            deduplicate_name(name, &existing_vars)
++        })?;
+ 
+         let rhs = strip_outer_parens(trimmed);
+         let replacement_text = format!("${}", var_name);
+diff --git a/src/code_actions/helpers.rs b/src/code_actions/helpers.rs
+index 9bcf96f..7e4cbd6 100644
+--- a/src/code_actions/helpers.rs
++++ b/src/code_actions/helpers.rs
+@@ -320,13 +320,17 @@ pub(crate) fn make_code_action_data(
+     range: &Range,
+     extra: serde_json::Value,
+ ) -> serde_json::Value {
+-    serde_json::to_value(CodeActionData {
++    let mut data = serde_json::to_value(CodeActionData {
+         action_kind: action_kind.to_string(),
+         uri: uri.to_string(),
+         range: *range,
+         extra,
+     })
+-    .unwrap_or_default()
++    .unwrap_or_default();
++    if crate::code_actions::semadex::takes_a_name(action_kind) {
++        data["newName"] = "".into();
++    }
++    data
+ }
+ 
+ /// A deferred `quickfix` for `diagnostics`: no edit, and a `data` payload
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
 index a8787d0..5dd5d08 100644
 --- a/src/code_actions/mod.rs
@@ -548,16 +2488,17 @@ index 0000000..8937fd0
 +}
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..4415753
+index 0000000..04981fc
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,615 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
 +//! They are offered for a cursor, not a selection: a whole line would list every method a class
 +//! inherits.
 +
++use std::cell::RefCell;
 +use std::collections::{HashMap, HashSet};
 +use std::path::Path;
 +
@@ -586,6 +2527,46 @@ index 0000000..4415753
 +const STALE: &str = "the declaration changed since this was offered";
 +/// Longest list of usages in a refusal.
 +const SHOWN: usize = 5;
++
++thread_local! {
++    /// What the refactoring that is resolved here should call the thing it makes.
++    static GIVEN: RefCell<Option<String>> = const { RefCell::new(None) };
++    /// Why the refactoring that is resolved here has no edit.
++    static REFUSED: RefCell<Option<&'static str>> = const { RefCell::new(None) };
++}
++
++/// Whether an action makes something the client can name with `newName`.
++pub(super) fn takes_a_name(action_kind: &str) -> bool {
++    [
++        "refactor.extractConstant",
++        "refactor.extractConstantAll",
++        "refactor.extractVariable",
++        "refactor.extractVariableAll",
++        "refactor.extractFunction",
++        "refactor.extractInterface",
++    ]
++    .contains(&action_kind)
++}
++
++/// No edit, and why.
++pub(super) fn refuse<T>(reason: &'static str) -> Option<T> {
++    REFUSED.set(Some(reason));
++    None
++}
++
++/// The name for something new: the one the client gave, as it is and only if it is free, or the
++/// suggested one with a number that makes it so.
++pub(super) fn named(suggested: &str, free: impl Fn(&str) -> String) -> Option<String> {
++    match GIVEN.with_borrow(Clone::clone) {
++        Some(name) if free(&name) == name => {
++            GIVEN.set(None);
++            Some(name)
++        }
++        // Left in place, which tells the caller why there is no edit.
++        Some(_) => None,
++        None => Some(free(suggested)),
++    }
++}
 +
 +#[derive(Clone, Copy, PartialEq)]
 +enum What {
@@ -643,8 +2624,61 @@ index 0000000..4415753
 +                data.extra["signature"] = raw["newName"].clone();
 +                Some(self.remove_parameter_edit(&data).map_err(|e| format!("the signature was not changed: {e}")))
 +            }
++            kind if takes_a_name(kind) => {
++                let name = raw["newName"].as_str().unwrap_or("").trim().trim_start_matches('$');
++                (!name.is_empty()).then(|| self.extract_named(&data, &content, name))
++            }
 +            super::remove_parameter::ACTION_KIND => Some(self.remove_parameter_edit(&data)),
 +            _ => None,
++        }
++    }
++
++    fn extract_named(&self, data: &CodeActionData, content: &str, name: &str) -> Result<WorkspaceEdit, String> {
++        let letter = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
++        if !name.starts_with(letter) || !name.chars().all(|c| letter(c) || c.is_ascii_digit()) {
++            return Err(format!("`{name}` is no name in PHP"));
++        }
++        let ctx = self.file_context(&data.uri);
++        let offset = position_to_byte_offset(content, data.range.start) as u32;
++        let taken = || Err(format!("`{name}` is taken"));
++        let kind = data.action_kind.as_str();
++        if let Some(class) = crate::class_lookup::find_class_at_offset(&ctx.classes, offset) {
++            let loader = self.resolved_class_loader(&ctx);
++            let parents: Vec<_> = ancestors(class, &loader).into_iter().map(|(_, c)| c).collect();
++            let has = |c: &ClassInfo| match kind {
++                "refactor.extractFunction" => c.methods.iter().any(|m| m.name.eq_ignore_ascii_case(name)),
++                "refactor.extractConstant" | "refactor.extractConstantAll" => c.constants.iter().any(|m| m.name == name),
++                _ => false,
++            };
++            if has(class) || parents.iter().any(|c| has(c)) {
++                return taken();
++            }
++            if kind == "refactor.extractInterface" {
++                let space = ctx.namespace.as_deref().map(|n| format!("{n}\\")).unwrap_or_default();
++                if loader(Fqn::new(&format!("{space}{name}"))).is_some() {
++                    return taken();
++                }
++            }
++        }
++        if kind == "refactor.extractVariable" && name == "this" {
++            return taken();
++        }
++        GIVEN.set(Some(name.to_owned()));
++        REFUSED.set(None);
++        let edit = match kind {
++            "refactor.extractFunction" => self.resolve_extract_function(data, content),
++            "refactor.extractInterface" => self.resolve_extract_interface(data, content),
++            "refactor.extractConstant" | "refactor.extractConstantAll" => self.resolve_extract_constant(data, content),
++            _ => self.resolve_extract_variable(data, content),
++        };
++        let used = GIVEN.take().is_none();
++        match edit {
++            Some(edit) => Ok(edit),
++            None if REFUSED.with_borrow(Option::is_some) => {
++                Err(REFUSED.take().unwrap_or_default().into())
++            }
++            None if used => Err(STALE.into()),
++            None => taken(),
 +        }
 +    }
 +
@@ -1134,6 +3168,39 @@ index 3f8c113..063c205 100644
                          && !stubs.contains_uri(&update.uri)
                          && self
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
+diff --git a/src/scope_collector/mod.rs b/src/scope_collector/mod.rs
+index 8605cbb..c0b0080 100644
+--- a/src/scope_collector/mod.rs
++++ b/src/scope_collector/mod.rs
+@@ -49,7 +49,7 @@ pub(crate) use build::{
+ };
+ pub(crate) use scope_map::{
+     AccessKind, AccessRole, ByRefCallKind, ByRefResolver, ClosureUseList, Frame, FrameKind,
+-    ScopeMap,
++    RangeClassification, ScopeMap, VarAccess,
+ };
+ 
+ /// PHP's auto-globals, which every scope sees without a `global`
+diff --git a/src/scope_collector/scope_map.rs b/src/scope_collector/scope_map.rs
+index e26014a..84d8ff3 100644
+--- a/src/scope_collector/scope_map.rs
++++ b/src/scope_collector/scope_map.rs
+@@ -278,6 +278,7 @@ pub(crate) struct ScopeMap {
+     pub frames: Vec<Frame>,
+     /// Whether `$this`, `self::`, `static::`, or `parent::` appears
+     /// anywhere in the collected region.  Set during collection.
++    #[allow(dead_code)]
+     pub has_this_or_self: bool,
+     /// Every `&$var` binding encountered, in source order.
+     ///
+@@ -313,6 +314,7 @@ pub(crate) struct RangeClassification {
+     pub locals: Vec<String>,
+     /// Whether `$this`, `self::`, `static::`, or `parent::` appears
+     /// in the range.
++    #[allow(dead_code)]
+     pub uses_this: bool,
+     /// Variables bound by reference (`&$var`) that are written inside
+     /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
 index 0000000..5dfa2cb

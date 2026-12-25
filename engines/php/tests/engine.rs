@@ -378,9 +378,14 @@ fn hover_works_on_declarations_too() {
 
 /// The edits of a refactoring, as `line: new text`, or why it is refused.
 fn refactor(e: &mut Engine, path: &str, at: (u32, u32), title: &str, name: Option<&str>) -> Result<Vec<String>, String> {
+    refactor_range(e, path, at, at, title, name)
+}
+
+fn refactor_range(e: &mut Engine, path: &str, start: (u32, u32), end: (u32, u32), title: &str, name: Option<&str>) -> Result<Vec<String>, String> {
     let uri = e.uri(path);
-    let at = json!({"line": at.0, "character": at.1});
-    let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}));
+    let position = |at: (u32, u32)| json!({"line": at.0, "character": at.1});
+    let range = json!({"start": position(start), "end": position(end)});
+    let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}));
     let mut action = offered.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with(title)).unwrap_or_else(|| panic!("{offered:#}")).clone();
     if let Some(name) = name {
         action["data"]["newName"] = json!(name);
@@ -447,4 +452,93 @@ fn refactorings_change_every_usage_or_none() {
     assert!(named.contains("src/uses.php:8"), "{named}");
     let over = refactor(&mut e, "src/Shape.php", (8, 8), "Override 'spare'", None).unwrap();
     assert!(over[0].contains("public function spare(): void") && over[0].contains("parent::spare();"), "{over:?}");
+}
+
+const PARTS: &str = r#"<?php
+namespace App;
+use App\Other\Item as Thing;
+class Parts {
+    private $list = [];
+    public function add($item, ?Thing $old, array $counts): array {
+        // <own parameter
+        $item = strtolower($item);
+        // own parameter>
+        // <native types only
+        if ($old === null) { $this->list[] = $item; }
+        // native types only>
+        // <array element
+        $counts['n'] .= $item;
+        // array element>
+        return $counts;
+    }
+    public function find(array $keys): ?string {
+        foreach ($keys as $key) {
+            // <early null
+            if (isset($this->list[$key])) { return $this->get($key); }
+            // early null>
+        }
+        return 'none';
+    }
+    private function get($key): ?string { return $this->list[$key]; }
+    public function stop(bool $now): void {
+        // <no value
+        if ($now) { $n = 2; }
+        $this->list = [];
+        return;
+        // no value>
+    }
+    public function maybe(bool $now): bool {
+        if ($now) { $n = 2; }
+        // <maybe unset
+        $set = isset($n);
+        // maybe unset>
+        return $set;
+    }
+    public function arrow(int $by): array {
+        // <arrow function
+        $all = array_map(fn($x) => $x * $by, $this->list);
+        // arrow function>
+        return $all;
+    }
+    public function page(): string {
+        // <include
+        $title = 'x';
+        // include>
+        return include 'page.php';
+    }
+}
+"#;
+
+#[test]
+fn extracted_code_does_what_it_did() {
+    let mut e = Engine::new("extract", &[COMPOSER, ("src/Parts.php", PARTS)]);
+    e.open("src/Parts.php");
+    e.check_all();
+    let mut extract = |what: &str, name: &str| {
+        let line = |mark: String| PARTS.lines().position(|l| l.trim() == mark).unwrap() as u32;
+        let (first, last) = (line(format!("// <{what}")) + 1, line(format!("// {what}>")) - 1);
+        let width = |n: u32| PARTS.lines().nth(n as usize).unwrap();
+        let start = (first, (width(first).len() - width(first).trim_start().len()) as u32);
+        refactor_range(&mut e, "src/Parts.php", start, (last, width(last).len() as u32), "Extract method", Some(name)).map(|edits| edits.join("\n"))
+    };
+    for (what, call, signature) in [
+        ("own parameter", "$item = $this->part($item);", "private function part($item)"),
+        ("native types only", "$this->part($item, $old);", "private function part($item, ?Thing $old): void"),
+        ("array element", "$counts = $this->part($item, $counts);", "private function part($item, array $counts): array"),
+        ("no value", "$this->part($now);\n        return;", "private function part(bool $now): void"),
+        ("maybe unset", "$set = $this->part($n ?? null);", "private function part($n): bool"),
+        ("arrow function", "$all = $this->part($by);", "private function part(int $by)"),
+    ] {
+        let edits = extract(what, "part").unwrap();
+        assert!(edits.contains(call) && edits.contains(signature), "{what}:\n{edits}");
+    }
+    for (what, name, why) in [
+        ("early null", "part", "may be null"),
+        ("include", "part", "without their names"),
+        ("own parameter", "get", "`get` is taken"),
+        ("own parameter", "a-b", "no name in PHP"),
+    ] {
+        let refused = extract(what, name).unwrap_err();
+        assert!(refused.contains(why), "{what}: {refused}");
+    }
 }

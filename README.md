@@ -157,6 +157,8 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
+  type only where the source proves it, and refuses code it can't move without changing what it does.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.
