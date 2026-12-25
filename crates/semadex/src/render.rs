@@ -149,8 +149,12 @@ pub fn text(op: &str, v: &Value) -> String {
         }
         "tasks" => {
             for i in items(v) {
-                let _ = writeln!(o, "{}  {}", s(i, "name"), s(i, "command"));
+                let what = if s(i, "about").is_empty() { s(i, "command") } else { s(i, "about") };
+                let _ = writeln!(o, "{}  {what}", s(i, "name"));
             }
+        }
+        "run" if v.get("text").is_some() => {
+            let _ = writeln!(o, "{}", s(v, "text"));
         }
         "run" => {
             v["problems"].as_array().into_iter().flatten().for_each(|p| problem(p, &mut o));

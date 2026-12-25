@@ -103,13 +103,40 @@ pub fn download_sources(jar: &Path, project_root: &Path) -> Option<PathBuf> {
     if target.is_file() {
         return Some(target);
     }
-    if !download_with_maven(&coords, project_root) {
-        download_with_curl(&coords, &target);
+    if !download_with_maven(&coords, project_root, "sources") {
+        download_with_curl(&coords, &target, "sources");
     }
     target.is_file().then_some(target)
 }
 
-fn download_with_maven(coords: &Coordinates, project_root: &Path) -> bool {
+/// semadex: the jar of the library itself, from the local repository, Gradle's cache, or downloaded.
+pub fn binary_jar(coords: &Coordinates, project_root: &Path) -> Option<PathBuf> {
+    let name = format!("{}-{}.jar", coords.artifact, coords.version);
+    let local = sources_path(coords, &maven_repository()).with_file_name(&name);
+    if local.is_file() {
+        return Some(local);
+    }
+    let home = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from);
+    let home = home.or_else(|| dirs::home_dir().map(|h| h.join(".gradle")));
+    let cached = home.and_then(|h| {
+        let dir = h
+            .join("caches/modules-2/files-2.1")
+            .join(&coords.group)
+            .join(&coords.artifact)
+            .join(&coords.version);
+        let hashes = std::fs::read_dir(dir).ok()?.flatten();
+        hashes.map(|d| d.path().join(&name)).find(|p| p.is_file())
+    });
+    if cached.is_some() {
+        return cached;
+    }
+    if !download_with_maven(coords, project_root, "") {
+        download_with_curl(coords, &local, "");
+    }
+    local.is_file().then_some(local)
+}
+
+fn download_with_maven(coords: &Coordinates, project_root: &Path, classifier: &str) -> bool {
     let setup = crate::maven_settings::resolved_setup();
     let mut command = crate::maven_settings::maven_command(project_root, &setup);
     command
@@ -117,8 +144,15 @@ fn download_with_maven(coords: &Coordinates, project_root: &Path) -> bool {
         .arg("-B")
         .arg("dependency:get")
         .arg(format!(
-            "-Dartifact={}:{}:{}:jar:sources",
-            coords.group, coords.artifact, coords.version
+            "-Dartifact={}:{}:{}:jar{}",
+            coords.group,
+            coords.artifact,
+            coords.version,
+            if classifier.is_empty() {
+                ""
+            } else {
+                ":sources"
+            }
         ))
         .arg("-Dtransitive=false");
     let reason = format!(
@@ -159,7 +193,7 @@ fn mirror_url(settings: &str) -> Option<String> {
     url
 }
 
-fn download_with_curl(coords: &Coordinates, target: &Path) -> bool {
+fn download_with_curl(coords: &Coordinates, target: &Path, classifier: &str) -> bool {
     let Some(dir) = target.parent() else {
         return false;
     };
@@ -167,13 +201,18 @@ fn download_with_curl(coords: &Coordinates, target: &Path) -> bool {
         return false;
     }
     let url = format!(
-        "{}/{}/{}/{}/{}-{}-sources.jar",
+        "{}/{}/{}/{}/{}-{}{}.jar",
         remote_repository(),
         coords.group.replace('.', "/"),
         coords.artifact,
         coords.version,
         coords.artifact,
-        coords.version
+        coords.version,
+        if classifier.is_empty() {
+            ""
+        } else {
+            "-sources"
+        }
     );
     // 先写到临时文件，下载完整了再改名：半截的文件不会被当成源码包
     let partial = target.with_extension("jar.part");

@@ -3,7 +3,7 @@
 
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
-use crate::plugin::{Coverage, TaskSpec};
+use crate::plugin::Coverage;
 use crate::session::{self, Session};
 use crate::stubs;
 use crate::text;
@@ -975,24 +975,29 @@ impl Call<'_> {
     }
 
     fn tasks(&self) -> Value {
-        let items: Vec<Value> = self.ws.tasks().iter().map(|t| json!({"name": t.name, "command": t.command.join(" ")})).collect();
+        // An engine's own tasks run anywhere, but are only listed where the engine has a project.
+        let here = |engine: &str| self.ws.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.ws.root.join(r).exists()));
+        let all = self.ws.tasks();
+        let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
+        let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
         json!({"total": items.len(), "items": items})
     }
 
     fn run_task(&self) -> Result<Value> {
-        let name = self.need("task")?;
-        let all = self.ws.tasks();
-        let found: Vec<&TaskSpec> = all.iter().filter(|t| t.name == name).collect();
-        let t = match found.as_slice() {
-            [] => {
-                let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
-                let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
-                return Err(Error::not_found(format!("no task `{name}`; tasks here: {have}")));
-            }
-            [t, ..] => t,
-        };
-        let extra = self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
-        crate::tasks::run(self.ws, t, extra.collect())
+        let t = self.ws.task(self.need("task")?)?;
+        let args: Vec<String> =
+            self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
+        let begin = std::time::Instant::now();
+        let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
+        // Works in a folder without a project as well.
+        let s = self.ws.session(spec, &self.ws.root)?;
+        let params = json!({"task": t.name, "args": args, "cwd": self.cwd()});
+        let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
+        Ok(json!({
+            "task": t.name, "ok": v["ok"], "text": v["text"].take(), "data": v["data"].take(),
+            "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        }))
     }
 
     fn status(&self) -> Value {

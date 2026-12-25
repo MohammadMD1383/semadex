@@ -304,3 +304,34 @@ impl ClassDecompiler {
         }
     }
 }
+
+/// semadex: how an instruction uses an entry of the constant pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolUse {
+    Constant,
+    Read,
+    Write,
+    Call,
+    Dynamic,
+    New,
+    Type,
+}
+
+/// semadex: the constant pool entries a method uses, in the order of its instructions.
+pub fn pool_uses(code: &[u8]) -> Vec<(PoolUse, u16)> {
+    use bytecode::Op;
+    let of = |insn: bytecode::Insn| match insn.op {
+        Op::Ldc(i) => Some((PoolUse::Constant, i)),
+        Op::GetStatic(i) | Op::GetField(i) => Some((PoolUse::Read, i)),
+        Op::PutStatic(i) | Op::PutField(i) => Some((PoolUse::Write, i)),
+        Op::Invoke(_, i) => Some((PoolUse::Call, i)),
+        Op::InvokeDynamic(i) => Some((PoolUse::Dynamic, i)),
+        Op::New(i) => Some((PoolUse::New, i)),
+        Op::ANewArray(i) | Op::CheckCast(i) | Op::InstanceOf(i) | Op::MultiANewArray(i, _) => {
+            Some((PoolUse::Type, i))
+        }
+        _ => None,
+    };
+    let insns = bytecode::decode(code).unwrap_or_default();
+    insns.into_iter().filter_map(of).collect()
+}

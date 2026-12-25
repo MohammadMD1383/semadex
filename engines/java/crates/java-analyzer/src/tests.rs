@@ -26,12 +26,12 @@ fn polling() -> impl Iterator<Item = ()> {
 }
 
 /// 每个测试一个独立的临时工程目录，结束时删除。
-struct TempProject {
-    root: PathBuf,
+pub(crate) struct TempProject {
+    pub(crate) root: PathBuf,
 }
 
 impl TempProject {
-    fn new(files: &[(&str, &str)]) -> TempProject {
+    pub(crate) fn new(files: &[(&str, &str)]) -> TempProject {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
             "java-analyzer-test-{}-{}",
@@ -50,13 +50,13 @@ impl TempProject {
     }
 
     /// `relative` 用 `/` 分隔；拼出来的路径用平台的分隔符，和服务器给出的路径逐字一致
-    fn path(&self, relative: &str) -> PathBuf {
+    pub(crate) fn path(&self, relative: &str) -> PathBuf {
         relative
             .split('/')
             .fold(self.root.clone(), |path, part| path.join(part))
     }
 
-    fn url(&self, relative: &str) -> Url {
+    pub(crate) fn url(&self, relative: &str) -> Url {
         Url::from_file_path(self.path(relative)).unwrap()
     }
 }
@@ -67,7 +67,7 @@ impl Drop for TempProject {
     }
 }
 
-struct Client {
+pub(crate) struct Client {
     connection: Connection,
     server: Option<JoinHandle<anyhow::Result<()>>>,
     next_id: i32,
@@ -80,7 +80,7 @@ impl Client {
         Client::start_with_options(root, capabilities, Value::Null)
     }
 
-    fn start_with_options(root: &Path, capabilities: Value, options: Value) -> Client {
+    pub(crate) fn start_with_options(root: &Path, capabilities: Value, options: Value) -> Client {
         Client::start_with_locale(root, capabilities, options, None)
     }
 
@@ -196,7 +196,7 @@ impl Client {
     }
 
     /// 发请求并取结果。服务器因并发的编辑回复 `ContentModified` 时按协议重发。
-    fn request_raw(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn request_raw(&mut self, method: &str, params: Value) -> Value {
         for _ in 0..20 {
             let id = self.send_request(method, params.clone());
             let response = self.wait_response(&id);
@@ -209,7 +209,7 @@ impl Client {
         panic!("{method} 反复被取消");
     }
 
-    fn open(&self, url: &Url, text: &str) {
+    pub(crate) fn open(&self, url: &Url, text: &str) {
         self.notify_raw(
             lsp_types::notification::DidOpenTextDocument::METHOD,
             json!({ "textDocument": { "uri": url, "languageId": "java", "version": 1, "text": text } }),
@@ -248,7 +248,7 @@ impl Client {
     }
 
     /// 等到服务器发来指定方法的请求（回复成功），返回它的参数。
-    fn wait_server_request(&mut self, method: &str) -> Value {
+    pub(crate) fn wait_server_request(&mut self, method: &str) -> Value {
         loop {
             let message = self
                 .connection

@@ -93,7 +93,14 @@ pub struct TaskSpec {
     /// The task applies when this file exists in the project root. The first match wins.
     #[serde(default)]
     pub when: Option<String>,
+    #[serde(default)]
     pub command: Vec<String>,
+    /// Instead of a command: the engine that does it, asked with `semadex/task`.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// What it does and takes, for the list of tasks.
+    #[serde(default)]
+    pub about: Option<String>,
     /// Regular expressions with the groups `file`, `line`, `col`, `severity`, `code` and `message`.
     #[serde(default)]
     pub problems: Vec<String>,
@@ -215,8 +222,13 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
         }
     }
     for t in &p.tasks {
-        if t.command.is_empty() {
-            return Err(bad(format!("task `{}` has no command", t.name)));
+        match &t.engine {
+            None if t.command.is_empty() => return Err(bad(format!("task `{}` has no command", t.name))),
+            Some(_) if !t.command.is_empty() => return Err(bad(format!("task `{}` has a command and an engine", t.name))),
+            Some(e) if !p.engines.iter().any(|x| x.id == *e) => {
+                return Err(bad(format!("task `{}`: there is no engine `{e}`", t.name)));
+            }
+            _ => {}
         }
         for r in &t.problems {
             regex_lite::Regex::new(r).map_err(|e| bad(format!("task `{}`: {e}", t.name)))?;

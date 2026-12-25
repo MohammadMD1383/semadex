@@ -208,6 +208,10 @@ fn main() {
                 let of_file = |uri: &String| json!({"uri": uri, "items": problems(&words, uri)});
                 json!({"items": files.0.keys().map(of_file).collect::<Vec<_>>()})
             }
+            "semadex/task" => {
+                let words: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}})
+            }
             "exit" => return,
             _ => Value::Null,
         };
