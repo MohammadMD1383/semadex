@@ -161,8 +161,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
   `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
-  interface or type, constructor, inline everywhere, move to another package. The result is
-  compiled before it is shown; a refactoring that would break the project is refused with the error.
+  interface or type, constructor, inline everywhere, move to another package, handle an ignored
+  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is shown; a refactoring that would break the project is refused with the error.
 
 Known gaps:
 

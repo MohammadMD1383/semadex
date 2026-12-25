@@ -64,6 +64,18 @@ type Box[T any] struct{ V T }
 
 func (b *Box[E]) Put(v E) { b.V = v }
 
+func Steps(g Getter, path string) (*Mem, error) {
+	os.Remove(path) // the old one
+	s, _ := g.Get(1)
+	for i := range 3 {
+		fmt.Println(s, i)
+	}
+	if path != "" {
+		fmt.Println("done")
+	}
+	return nil, nil
+}
+
 type Node interface{ Mark(depth int) }
 
 type base struct{}
@@ -170,7 +182,7 @@ func TestRefactorings(t *testing.T) {
 		{"new parameter without a value", `func (helper)`, "refactor.rewrite.changeSignature", "(a, b, c int) int", []string{"needs a value"}, "", true},
 		{"change a method that embedding passes on", `func \(base\) (Mark)`, "refactor.rewrite.changeSignature", "(depth int, on bool = true)", []string{"interface{ Mark(depth int, on bool) }"}, "", false},
 		{"delete a method that embedding passes on", `func \(base\) (Mark)`, "refactor.delete.safe", "", []string{"implements an interface method"}, "", true},
-		{"delete", `func (Dead)`, "refactor.delete.safe", "", nil, `"os"`, false},
+		{"delete", `func (Dead)`, "refactor.delete.safe", "", nil, `"dead"`, false},
 		{"delete what is used", `func (helper)`, "refactor.delete.safe", "", []string{"still used at store/store.go:"}, "", true},
 		{"delete a method an interface needs", `func \(m \*Mem\) (Get)`, "refactor.delete.safe", "", []string{"implements an interface method"}, "", true},
 		{"delete a field", `(unused) int`, "refactor.delete.safe", "", nil, "unused", false},
@@ -178,6 +190,12 @@ func TestRefactorings(t *testing.T) {
 		{"extract a generic interface", `type (Box)`, "refactor.extract.interface", "Putter", []string{"type Putter[T any] interface {\n\tPut(v T)\n}"}, "", false},
 		{"constructor", `type (Mem)`, "refactor.rewrite.constructor", "NewMem(ID, names)", []string{"func NewMem(id int, names map[int]string) *Mem {\n\treturn &Mem{ID: id, names: names}\n}"}, "", false},
 		{"implement an interface", `type (Box)`, "refactor.rewrite.implementInterface", "error", []string{"Error() string"}, "", false},
+		{"handle an ignored error", `()os.Remove`, "refactor.rewrite.handleError", "", []string{"\tif err := os.Remove(path); err != nil {\n\t\treturn nil, err\n\t} // the old one"}, "", false},
+		{"handle an error put away", `()s, _ :=`, "refactor.rewrite.handleError", "log.Print(err); return nil, err", []string{"\ts, err := g.Get(1)\n\tif err != nil {\n\t\tlog.Print(err)\n\t\treturn nil, err\n\t}", `"log"`}, "", false},
+		{"surround statements", `(os.Remove.path.) //`, "refactor.rewrite.surround", "if path != os.DevNull", []string{"\tif path != os.DevNull {\n\t\tos.Remove(path) // the old one\n\t}"}, "", false},
+		{"surround what later code needs", `(s, _ := g.Get.1.)`, "refactor.rewrite.surround", "func", []string{"not used: s"}, "", true},
+		{"unwrap", `()if path`, "refactor.rewrite.unwrap", "", []string{"\t}\n\tfmt.Println(\"done\")\n"}, `path != ""`, false},
+		{"unwrap a loop whose variable is used", `()for i`, "refactor.rewrite.unwrap", "", []string{"undefined: i"}, "", true},
 		{"tags", `type (Mem)`, "refactor.rewrite.addTags", "json:omitempty snakecase", []string{"`json:\"id,omitempty\"`"}, "", false},
 		{"move to another package", `func (Dead)`, "refactor.move.moveDeclaration", "util/dead.go", []string{"package util", `"os"`}, "", false},
 		{"extract an expression", `return (a\*2 \+ b)`, "refactor.extract.function", "calc", []string{"return calc(a, b)", "func calc(a, b int) int {\n\treturn a*2 + b\n}"}, "", false},

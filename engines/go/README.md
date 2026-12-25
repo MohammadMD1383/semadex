@@ -17,6 +17,7 @@ at build time. No copy of gopls is kept here:
 | `server/semadex_refactor.go` | Every action ends in an edit that can be shown first. gopls has some that open a browser or ask in a dialog. |
 | `golang/semadex_signature.go` | Change signature: parameters and results, in interfaces and all implementations, calls and returns |
 | `golang/semadex_refactor.go` | Safe delete, inline everywhere, extract interface, type or expression, constructor, implement interface, struct tags, move |
+| `golang/semadex_statements.go` | Handle an ignored error, surround with, unwrap |
 | `golang/semadex_edit.go` | Edits across files, with imports added and dropped |
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |

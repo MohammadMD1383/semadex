@@ -171,6 +171,13 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 			add(opFunction, loc, "newFunction", "Extract function")
 		}
 	}
+	f.statementRefactorings(start, end, func(op, param, title string) {
+		r := SemadexRefactoring{Op: op, Loc: protocol.Location{URI: fh.URI(), Range: rng}, title: title}
+		if param != "" {
+			r.NewName = &param
+		}
+		out = append(out, r)
+	})
 	// A whole declaration, or several, can move.
 	loc := protocol.Location{URI: fh.URI(), Range: rng}
 	names, _ := moveDeclTargets(f.pkg.TypesInfo(), f.pgf, start, end)
@@ -223,6 +230,26 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 			return c.extractType(f, cur, e, param)
 		}
 		return c.extractExpression(f, cur, e, param)
+	case opHandle, opSurround, opUnwrap:
+		f, err := c.file(fh.URI())
+		if err != nil {
+			return nil, err
+		}
+		start, end, err := f.pgf.RangePos(r.Loc.Range)
+		if err != nil {
+			return nil, err
+		}
+		if r.Op == opSurround {
+			return c.surround(f, start, end, param)
+		}
+		cur, ok := f.statementAt(start)
+		if !ok {
+			return nil, fmt.Errorf("there is no statement here")
+		}
+		if r.Op == opUnwrap {
+			return c.unwrap(f, cur)
+		}
+		return c.handleError(f, cur, param)
 	case opSignature:
 		return SemadexChangeSignature(ctx, snapshot, r.Loc, param)
 	case opMove:
