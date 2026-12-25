@@ -217,6 +217,7 @@ pub(super) fn create_field_in_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         return;
     };
     out.push(Assist {
+        new_name: None,
         id: "create_field_in_class",
         label: base_db::tr!(
             "在 `{}` 中创建字段 {}",
@@ -289,6 +290,7 @@ pub(super) fn create_method_in_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>)
         return;
     };
     out.push(Assist {
+        new_name: None,
         id: "create_method_in_class",
         label: base_db::tr!(
             "在 `{}` 中创建方法 {}",
@@ -382,6 +384,7 @@ pub(super) fn create_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     out.push(Assist {
+        new_name: None,
         id: "create_constructor",
         label: base_db::tr!(
             "在 `{}` 中创建构造器",
@@ -635,6 +638,7 @@ pub(super) fn change_parameter_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         .map(|n| n.text().to_string())
         .unwrap_or_default();
     out.push(Assist {
+        new_name: None,
         id: "change_parameter_type",
         label: base_db::tr!(
             "把方法 `{name}` 的第 {ordinal} 个形参改成 `{ty}`",
@@ -729,6 +733,7 @@ fn add_parameter(
         }
     }
     out.push(Assist {
+        new_name: None,
         id: "add_parameter",
         label: base_db::tr!(
             "给方法 `{}` 加上形参 `{ty}`",

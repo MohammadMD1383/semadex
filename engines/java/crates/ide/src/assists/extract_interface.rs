@@ -259,6 +259,35 @@ fn error(message: String) -> RefactorProblem {
     }
 }
 
+/// semadex: the classes inside of the class have a longer name outside of it.
+fn qualified(decl: &ast::TypeDecl, line: &str) -> String {
+    let (Some(outer), Some(body)) = (decl.name(), decl.body()) else {
+        return line.to_owned();
+    };
+    let inner: Vec<String> = body
+        .syntax()
+        .children()
+        .filter_map(ast::TypeDecl::cast)
+        .filter_map(|inner| Some(inner.name()?.text().to_string()))
+        .collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        let end = match is_word(first) {
+            true => rest.find(|c| !is_word(c)).unwrap_or(rest.len()),
+            false => first.len_utf8(),
+        };
+        let word = &rest[..end];
+        if inner.iter().any(|name| name == word) && !out.ends_with('.') {
+            out.push_str(&format!("{}.", outer.text()));
+        }
+        out.push_str(word);
+        rest = &rest[end..];
+    }
+    out
+}
+
 /// 新接口和类在同一个包、同一个目录里。
 fn build(
     db: &dyn Db,
@@ -325,7 +354,7 @@ fn build(
         .map(|item| {
             item.lines
                 .iter()
-                .map(|line| format!("    {line}"))
+                .map(|line| format!("    {}", qualified(&candidate.decl, line)))
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -431,10 +460,12 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(candidate) = candidate(ctx) else {
         return;
     };
-    let Ok(change) = build(ctx.db, ctx.platform(), &candidate, &candidate.name, &[]) else {
+    let name = ctx.name.unwrap_or(&candidate.name);
+    let Ok(change) = build(ctx.db, ctx.platform(), &candidate, name, &[]) else {
         return;
     };
     out.push(Assist {
+        new_name: Some(name.to_owned()),
         id: "extract_interface",
         label: base_db::tr!("提取接口 `{0}`", "Extract interface `{0}`", candidate.name),
         kind: AssistKind::RefactorExtract,
@@ -451,6 +482,7 @@ fn ctx_at(db: &dyn Db, position: FilePosition) -> Option<AssistCtx<'_>> {
         return None;
     }
     Some(AssistCtx {
+        name: None,
         db,
         sema: hir::Semantics::new(db),
         file,

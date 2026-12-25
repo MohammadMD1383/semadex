@@ -449,7 +449,7 @@ index 53216fd..8e1d0fc 100644
  
  // store inserts si into the sorted results, if si has a high enough score.
 diff --git a/internal/lsprpc/lsprpc.go b/internal/lsprpc/lsprpc.go
-index f5e7a27..1a57315 100644
+index f5e7a27..e2ae30f 100644
 --- a/internal/lsprpc/lsprpc.go
 +++ b/internal/lsprpc/lsprpc.go
 @@ -125,8 +125,9 @@ func (s *StreamServer) ServeStream(ctx context.Context, conn jsonrpc2.Conn) erro
@@ -460,7 +460,7 @@ index f5e7a27..1a57315 100644
 -					jsonrpc2.MethodNotFound))))
 +				server.ReleaseWhenIdle( // semadex
 +					protocol.ServerHandler(svr,
-+						jsonrpc2.MethodNotFound)))))
++						server.SemadexTasks(svr, jsonrpc2.MethodNotFound))))))
  
  	if s.daemon {
  		log.Printf("Session %s: connected", session.ID())

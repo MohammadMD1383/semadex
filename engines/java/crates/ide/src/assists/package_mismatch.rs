@@ -140,6 +140,7 @@ fn move_file_to_package(ctx: &AssistCtx<'_>, cu: &ast::CompilationUnit, out: &mu
         )
     };
     out.push(Assist {
+        new_name: None,
         id: "move_to_package",
         label,
         kind: AssistKind::QuickFix,
