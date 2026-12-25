@@ -174,7 +174,7 @@ fn ranges(lines: &BTreeMap<u32, u64>) -> Vec<(u32, u32)> {
 }
 
 fn percent(ran: usize, all: usize) -> String {
-    if all == 0 { "-".into() } else { format!("{:.1}%", (ran * 1000 / all) as f64 / 10.0) }
+    (ran * 1000).checked_div(all).map_or("-".into(), |n| format!("{:.1}%", n as f64 / 10.0))
 }
 
 pub fn run(e: &Engine, p: &Value) -> Answer {
