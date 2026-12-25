@@ -17,7 +17,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: plugins/rust/bin
-          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'scripts/build-engines.sh') }}
+          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh') }}
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: rustup toolchain install 1.100.0 --profile minimal --component rust-src,rustc-dev
       - if: steps.bin.outputs.cache-hit != 'true'
