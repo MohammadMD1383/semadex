@@ -37,6 +37,8 @@ impl StringOrList {
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LaunchArgs {
+    /// semadex: instead of a main class, a command with its arguments
+    pub command: Option<Vec<String>>,
     pub main_class: Option<String>,
     pub project_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
@@ -367,6 +369,8 @@ pub struct Debuggee {
     output_done: Receiver<()>,
     output_threads: usize,
     exit_code: Option<i32>,
+    /// The process leads a group of its own.
+    group: bool,
     /// 命令用到的参数文件，进程结束（对象释放）时删掉
     _arg_file: Option<ArgFile>,
 }
@@ -374,6 +378,14 @@ pub struct Debuggee {
 impl Debuggee {
     /// 启动进程并开始把它的标准输出 / 标准错误转成 `output` 事件。
     pub fn spawn(java: JavaCommand, out: &Output) -> anyhow::Result<Debuggee> {
+        Debuggee::start(java, out, false)
+    }
+
+    pub fn spawn_group(java: JavaCommand, out: &Output) -> anyhow::Result<Debuggee> {
+        Debuggee::start(java, out, true)
+    }
+
+    fn start(java: JavaCommand, out: &Output, group: bool) -> anyhow::Result<Debuggee> {
         let JavaCommand {
             mut command,
             arg_file,
@@ -382,6 +394,10 @@ impl Debuggee {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        if group {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
         let program = command.get_program().to_string_lossy().into_owned();
         let mut child = command
             .spawn()
@@ -401,6 +417,7 @@ impl Debuggee {
             output_done: done_rx,
             output_threads: threads,
             exit_code: None,
+            group,
             _arg_file: arg_file,
         })
     }
@@ -426,11 +443,25 @@ impl Debuggee {
         self.kill()
     }
 
+    /// semadex: a command such as `./gradlew` or `sh -c` starts more programs, which end with it.
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if self.group {
+            let group = format!("-{}", self.child.id());
+            let mut kill = Command::new("kill");
+            let _ = kill
+                .args(["-9", "--", &group])
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.kill();
+    }
+
     pub fn kill(&mut self) -> i32 {
         if let Some(code) = self.try_exit_code() {
             return code;
         }
-        let _ = self.child.kill();
+        self.kill_group();
         let code = self.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
         self.exit_code = Some(code);
         code
@@ -453,7 +484,7 @@ impl Drop for Debuggee {
     fn drop(&mut self) {
         // 编辑器异常退出时也不留下孤儿 JVM
         if self.try_exit_code().is_none() {
-            let _ = self.child.kill();
+            self.kill_group();
             let _ = self.child.wait();
         }
     }

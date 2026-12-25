@@ -55,6 +55,9 @@ impl SourceClasses {
     }
 
     pub fn parse(text: &str, file_name: &str) -> SourceClasses {
+        if file_name.ends_with(".kt") {
+            return SourceClasses::of_kotlin(text, file_name);
+        }
         let unit = ast::CompilationUnit::parse(text).tree();
         let package = unit
             .package()
@@ -72,6 +75,32 @@ impl SourceClasses {
             types,
             file_name: file_name.to_owned(),
         }
+    }
+
+    /// semadex: a Kotlin file's classes can have any name, and other classes hold copies of its
+    /// inline functions. The JVM finds them by the name of the file.
+    fn of_kotlin(text: &str, file_name: &str) -> SourceClasses {
+        let mut package = String::new();
+        let mut comment = false;
+        for line in text.lines().map(str::trim) {
+            comment |= line.starts_with("/*");
+            if comment {
+                comment = !line.contains("*/");
+            } else if let Some(name) = line.strip_prefix("package ") {
+                let name = name.split(['/', ';']).next().unwrap_or_default();
+                package = name.trim().replace('`', "");
+                break;
+            }
+        }
+        SourceClasses {
+            package,
+            types: vec![file_name.trim_end_matches(".kt").to_owned()],
+            file_name: file_name.to_owned(),
+        }
+    }
+
+    pub fn is_kotlin(&self) -> bool {
+        self.file_name.ends_with(".kt")
     }
 
     fn qualified(&self, simple: &str) -> String {
@@ -104,6 +133,11 @@ impl SourceClasses {
 
     /// 类（Java 名字，例如 `demo.Main$1`）是不是这个文件里声明的。
     pub fn contains_class(&self, class_name: &str) -> bool {
+        if self.is_kotlin() {
+            return !["java.", "jdk.", "sun."]
+                .iter()
+                .any(|p| class_name.starts_with(p));
+        }
         self.types.iter().any(|t| {
             let name = self.qualified(t);
             class_name == name
@@ -489,7 +523,7 @@ fn index_archive(index: &mut Index, archives: &[PathBuf], i: usize) {
         },
     };
     for name in &names {
-        if !name.ends_with(".java") {
+        if !name.ends_with(".java") && !name.ends_with(".kt") {
             continue;
         }
         index
@@ -497,7 +531,8 @@ fn index_archive(index: &mut Index, archives: &[PathBuf], i: usize) {
             .or_insert_with(|| (i, name.to_owned()));
         // JDK 的 src.zip 按模块分目录：`java.base/java/lang/String.java`
         if let Some((first, rest)) = name.split_once('/') {
-            if first.contains('.') {
+            // Kotlin's multiplatform libraries have a folder for each source set.
+            if first.contains('.') || first.ends_with("Main") {
                 index
                     .entry(rest.to_owned())
                     .or_insert_with(|| (i, name.to_owned()));

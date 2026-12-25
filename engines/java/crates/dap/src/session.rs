@@ -17,8 +17,11 @@ use crossbeam_channel::{Receiver, Sender};
 use serde_json::{json, Value};
 
 use crate::{
+    agent::PLATFORM,
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
+    command,
     decompiled::{outermost, Decompiled},
+    evaluator::Cx,
     hotswap::ClassFiles,
     jdwp::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
@@ -26,8 +29,10 @@ use crate::{
     },
     launch::{self, AttachArgs, Debuggee, LaunchArgs, StepFilterSettings},
     protocol::{Output, Request},
+    smap,
     sources::{
-        read_lossy, relative_source_path, source_mismatch, FoundSource, LoadedMethod, SourceLocator,
+        read_lossy, relative_source_path, source_mismatch, FoundSource, LoadedMethod,
+        SourceClasses, SourceLocator,
     },
 };
 
@@ -148,6 +153,8 @@ struct ActiveStep {
     consumed: bool,
     /// 计数被求值用掉后重新安装过：起点已经不是用户发起单步的位置
     rearmed: bool,
+    /// semadex: began in code of the class's own file, not in a copied inline function
+    in_own_file: bool,
     /// `restartFrame` 弹出帧后重新进入方法的单步：停下时报 `restart`
     restart: bool,
     /// 从单独挂起的线程发起：停下时也只挂起这个线程
@@ -240,6 +247,14 @@ pub struct Session {
     pub(crate) stacks: HashMap<u64, StepOrigin>,
     pub(crate) vars: HashMap<i64, VarRef>,
     next_handle: i64,
+    /// semadex: the client is an agent, which can't click to open a value
+    pub(crate) agent: bool,
+    /// semadex: programs of the command that connect, and don't end the session when they end
+    connections: Receiver<TcpStream>,
+    /// semadex: until its Kotlin files are found
+    kotlin_root: Option<PathBuf>,
+    own_classes: HashMap<u64, bool>,
+    pub(crate) running_command: bool,
     /// 因为停下（事件或 pause）而挂起全部线程的次数；继续运行时要恢复同样多次
     suspends: u32,
     /// 单独挂起的线程（`suspendPolicy: "thread"` 的断点或从这样的停下发起的单步停在这里）
@@ -300,6 +315,11 @@ impl Session {
             stacks: HashMap::new(),
             vars: HashMap::new(),
             next_handle: 0,
+            agent: false,
+            connections: crossbeam_channel::never(),
+            kotlin_root: None,
+            own_classes: HashMap::new(),
+            running_command: false,
             suspends: 0,
             thread_stops: Vec::new(),
             vm_start_pending: false,
@@ -334,6 +354,12 @@ impl Session {
                         self.handle_jdwp(event);
                     }
                 }
+                recv(self.connections) -> stream => {
+                    if let Ok(stream) = stream {
+                        self.on_program(stream);
+                    }
+                }
+                default(Duration::from_millis(100)) => self.watch_command(),
             }
         }
         // 客户端没打招呼就走了：由调试器启动的 JVM 一并结束，附加的 JVM 让它继续运行
@@ -429,6 +455,7 @@ impl Session {
         // 文案的语言跟随客户端；语言是进程级的设置，一个适配器进程只服务一个会话
         let locale = args.get("locale").and_then(Value::as_str);
         base_db::set_default_lang(base_db::lang_of_locale(locale));
+        self.agent = args.get("clientID").and_then(Value::as_str) == Some("semadex");
         self.lines_start_at1 = args
             .get("linesStartAt1")
             .and_then(Value::as_bool)
@@ -475,6 +502,9 @@ impl Session {
             trs!("已经在调试中", "A debug session is already running")
         );
         let mut args = LaunchArgs::parse(args)?;
+        if let Some(words) = args.command.take() {
+            return self.launch_command(&words, args);
+        }
         if !self.run_in_terminal {
             // 客户端不能在终端里启动：由调试器启动 JVM 并转发输出
             args.console = None;
@@ -575,6 +605,84 @@ impl Session {
                 self.debuggee = Some(debuggee);
                 self.continue_launch(stream, args.step)
             }
+        }
+    }
+
+    /// semadex: runs a command. Its programs connect later, some only after a build, so this does
+    /// not wait for them.
+    fn launch_command(&mut self, words: &[String], args: LaunchArgs) -> anyhow::Result<Value> {
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = args.cwd.clone().unwrap_or(here);
+        let root = (args.project_root.clone()).unwrap_or_else(|| command::project_root(&cwd));
+        let project = launch::load_project(&root, false, &args.settings);
+        self.configure_sources(&project.graph, &args.source_paths, &[], &[]);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .context(trs!("无法监听本地端口", "Cannot listen on a local port"))?;
+        let address = listener.local_addr()?.to_string();
+        let command = command::prepare(words, &cwd, &args.env, &address)?;
+        tracing::info!("启动调试目标: {:?}", command.command);
+        self.connections = command::connections(listener)?;
+        self.debuggee = Some(Debuggee::spawn_group(command, &self.out)?);
+        self.running_command = true;
+        self.kotlin_root = Some(root);
+        self.launched = true;
+        self.step_filters = args.step;
+        Ok(Value::Null)
+    }
+
+    /// semadex: a program of the command connected and waits. One is debugged at a time; one that
+    /// starts while another is debugged runs on alone.
+    fn on_program(&mut self, stream: TcpStream) {
+        if self.vm.is_some() {
+            let (events, _keep) = crossbeam_channel::unbounded();
+            let let_go = Connection::handshake(stream, events, REPLY_TIMEOUT)
+                .and_then(Vm::new)
+                .and_then(|vm| vm.dispose());
+            if let Err(err) = let_go {
+                tracing::warn!("cannot let a second program run: {err:#}");
+            }
+            return;
+        }
+        let connected = self.connect(stream, Duration::from_secs(10));
+        let connected = connected.and_then(|()| match self.configured {
+            true => self.configuration_done().map(drop),
+            false => Ok(()),
+        });
+        if let Err(err) = connected {
+            self.out.output("console", &format!("{err:#}\n"));
+        }
+        // What breakpoints found in classes that were loaded already.
+        let mut found = Vec::new();
+        for (path, source) in &self.breakpoints {
+            for bp in source
+                .breakpoints
+                .iter()
+                .filter(|bp| !bp.requests.is_empty())
+            {
+                found.push(
+                    json!({ "reason": "changed", "breakpoint": self.breakpoint_json(bp, path) }),
+                );
+            }
+        }
+        for body in found {
+            self.out.event("breakpoint", body);
+        }
+    }
+
+    /// semadex: ends the session when the command has ended and no program of it is left.
+    fn watch_command(&mut self) {
+        if !self.running_command || self.vm.is_some() || !self.connections.is_empty() {
+            return;
+        }
+        let Some(debuggee) = &mut self.debuggee else {
+            return;
+        };
+        if let Some(code) = debuggee.try_exit_code() {
+            debuggee.drain_output(Duration::from_secs(1));
+            self.debuggee = None;
+            self.running_command = false;
+            self.out.event("exited", json!({ "exitCode": code }));
+            self.send_terminated();
         }
     }
 
@@ -838,6 +946,13 @@ impl Session {
         for bp in &mut self.exception_breakpoints {
             bp.reset();
         }
+        if self.running_command {
+            self.class_sources.clear();
+            self.own_classes.clear();
+            self.can_redefine = None;
+            self.can_pop_frames = None;
+            return;
+        }
         if let Some(mut debuggee) = self.debuggee.take() {
             let code = debuggee.wait_or_kill(Duration::from_secs(5));
             debuggee.drain_output(Duration::from_secs(2));
@@ -950,10 +1065,22 @@ impl Session {
                 } => {
                     if let Some(active) = self.step_request {
                         if active.request == *request {
-                            if active.skip_synthetics && is_synthetic_method(vm, location) {
+                            let copied = active.depth == StepDepth::Over
+                                && active.in_own_file
+                                && in_copied_code(vm, location)
+                                || in_kotlin_library(vm, location);
+                            let accessor = active.depth == StepDepth::Into
+                                && is_kotlin_class(vm, location)
+                                && vm.is_accessor(location.class, location.method);
+                            if copied || accessor {
+                                // Over an inline function, although its code is in this method, and
+                                // through the getters of properties.
+                                continue_step = Some(active);
+                            } else if active.skip_synthetics && is_synthetic_method(vm, location) {
                                 // 从合成方法里接着走的单步和没有求值时一样，回到起点那一行照常停下
                                 continue_step = Some(ActiveStep {
                                     skip_synthetics: true,
+                                    in_own_file: false,
                                     rearmed: false,
                                     ..active
                                 });
@@ -1011,6 +1138,14 @@ impl Session {
                             }
                         }
                         continue;
+                    }
+                    if self.agent && self.exception_request == Some(*request) {
+                        let class = exception.object_id().and_then(|id| vm.object_type(id).ok());
+                        if let (Some(at), Some(class)) = (catch_location, class) {
+                            if !self.concerns_agent(vm, *thread, at, class) {
+                                continue;
+                            }
+                        }
                     }
                     if let Some(id) = exception.object_id() {
                         let hit_breakpoints = self.exception_hit_ids(*request);
@@ -1132,7 +1267,16 @@ impl Session {
             Err(_) if strict => return None,
             Err(_) => "java.lang.Throwable".to_owned(),
         };
-        let message = self.throwable_message(id);
+        let mut message = self.throwable_message(id);
+        // The JVM words it only when asked: `Cannot invoke "Object.hashCode()" because …`
+        if self.agent && message.is_none() && type_name == "java.lang.NullPointerException" {
+            if let Ok(frame) = self.top_frame(vm, thread) {
+                let mut cx = Cx::new(vm.clone(), frame, true);
+                let text = self.call_no_arg(&mut cx, id, "getMessage", "()Ljava/lang/String;");
+                let text = text.ok().and_then(|text| text.object_id());
+                message = text.and_then(|text| vm.string_value(text).ok());
+            }
+        }
         if strict && vm.connection().is_closed() {
             return None;
         }
@@ -1321,6 +1465,9 @@ impl Session {
                 .is_some_and(|(_, location)| is_synthetic_method(&vm, &location));
         // 求值用掉计数后重新安装单步：只在设了单步过滤时、只对平台线程这样做，虚拟线程和原来一样，
         // 判断不出来时也不装。起点用客户端问调用栈时取到的，没问过就不记，也和原来一样
+        let in_own_file = (vm.frames(thread, 0, 1).ok())
+            .and_then(|frames| frames.into_iter().next())
+            .is_some_and(|(_, location)| !in_copied_code(&vm, &location));
         let origin = self
             .stacks
             .get(&thread)
@@ -1336,6 +1483,7 @@ impl Session {
                 thread,
                 depth,
                 skip_synthetics,
+                in_own_file,
                 origin,
                 consumed: false,
                 rearmed: false,
@@ -1396,6 +1544,7 @@ impl Session {
                 thread: frame.thread,
                 depth: StepDepth::Into,
                 skip_synthetics: self.step_filters.skip_synthetics,
+                in_own_file: false,
                 origin: None,
                 consumed: false,
                 rearmed: false,
@@ -1512,6 +1661,14 @@ impl Session {
             .collect();
         let mut result = Vec::new();
         for (depth, (frame, location)) in frames.into_iter().enumerate().skip(start).take(levels) {
+            // Kotlin's `main(args)` that calls `main()`: nothing to see.
+            if depth > 0
+                && self.agent
+                && is_synthetic_method(&vm, &location)
+                && is_kotlin_class(&vm, &location)
+            {
+                continue;
+            }
             let id = self.new_handle();
             self.frames.insert(
                 id,
@@ -1532,6 +1689,10 @@ impl Session {
                 .ok()
                 .and_then(|table| table.line_of(location.index))
                 .unwrap_or(0);
+            // Lines of an inline function lead to the file it was copied from.
+            let smap = vm.smap(location.class);
+            let origin = smap.as_ref().and_then(|s| s.origin(line));
+            let line = origin.as_ref().map_or(line, |o| o.line);
             let mut entry = json!({
                 "id": id,
                 "name": format!("{class_name}.{method_name}"),
@@ -1541,7 +1702,15 @@ impl Session {
             // 不是最底下的帧，自己和调用方都不是 native 方法
             let can_restart = can_pop && depth + 1 < total && !native[depth] && !native[depth + 1];
             entry["canRestart"] = json!(can_restart);
-            if let Some(source) = self.source_of_class(&vm, location.class) {
+            let own = vm.source_file(location.class).ok().flatten();
+            let copied = origin.filter(|o| own.as_deref() != Some(o.file_name));
+            if let Some(copied) = copied {
+                let path = smap::path_of(copied.class, copied.file_name);
+                match self.source_at(&path) {
+                    Some(source) => entry["source"] = source,
+                    None => entry["presentationHint"] = json!("subtle"),
+                }
+            } else if let Some(source) = self.source_of_class(&vm, location.class) {
                 entry["source"] = source;
             } else if let Some((source, decompiled)) = self.decompiled_source(&class_name) {
                 let line = decompiled.line_of(
@@ -1553,6 +1722,9 @@ impl Session {
                 entry["source"] = source;
                 entry["line"] = json!(self.line_to_client(line));
             } else {
+                if let Some(name) = own {
+                    entry["source"] = json!({ "name": name });
+                }
                 entry["presentationHint"] = json!("subtle");
             }
             result.push(entry);
@@ -1585,8 +1757,30 @@ impl Session {
         let relative = relative_source_path(&class_name, source_file.as_deref());
         let found = match self.matching_file(vm, class, &class_name, &relative) {
             Some(path) => FoundSource::File(path),
-            None => self.sources.find(&relative)?,
+            None => return self.source_at(&relative),
         };
+        self.source_json(found)
+    }
+
+    pub(crate) fn find_source(&mut self, relative: &str) -> Option<FoundSource> {
+        let mut found = self.sources.find(relative);
+        if found.is_none() && relative.ends_with(".kt") {
+            if let Some(root) = self.kotlin_root.take() {
+                for (relative, path) in kotlin_files(&root) {
+                    self.sources.add_file(&relative, path);
+                }
+                found = self.sources.find(relative);
+            }
+        }
+        found
+    }
+
+    fn source_at(&mut self, relative: &str) -> Option<Value> {
+        let found = self.find_source(relative)?;
+        self.source_json(found)
+    }
+
+    fn source_json(&self, found: FoundSource) -> Option<Value> {
         Some(match found {
             FoundSource::File(path) => json!({
                 "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
@@ -1684,6 +1878,71 @@ impl Session {
         Ok(json!({ "content": content, "mimeType": "text/x-java" }))
     }
 
+    /// semadex: whether a caught exception is worth a stop. By default that is one that ends a test:
+    /// JUnit catches it, but the test does not. With `caught` it is one thrown by the project's code
+    /// or by the library that it called.
+    fn concerns_agent(&mut self, vm: &Vm, thread: u64, catch: &Location, class: u64) -> bool {
+        const TESTS: [&str; 5] = [
+            "Lorg/junit/",
+            "Ljunit/",
+            "Lorg/testng/",
+            "Lio/kotest/",
+            "Lorg/spockframework/",
+        ];
+        let name = |class: u64| vm.class_signature(class).unwrap_or_default();
+        let starts = |name: &str, with: &[&str]| with.iter().any(|w| name.starts_with(w));
+        let catcher = name(catch.class);
+        let every = self.exception_filters.0;
+        let reflection = [
+            "Ljdk/internal/reflect/",
+            "Ljava/lang/reflect/",
+            "Lsun/reflect/",
+        ];
+        if !every && !starts(&catcher, &reflection) {
+            return false;
+        }
+        let Ok(frames) = vm.frames(thread, 0, -1) else {
+            return false;
+        };
+        let classes: Vec<u64> = frames.iter().map(|(_, location)| location.class).collect();
+        if every {
+            let library = |class: &&u64| !starts(&name(**class), &PLATFORM);
+            let thrower = classes.iter().find(library).copied();
+            if thrower.is_some_and(|class| self.is_own_class(vm, class)) {
+                return true;
+            }
+        }
+        // A skipped test.
+        let aborted = ["TestAbortedException;", "AssumptionViolatedException;"];
+        let aborted = |class: &u64| aborted.iter().any(|a| name(*class).ends_with(a));
+        if vm
+            .class_chain(class)
+            .is_ok_and(|all| all.iter().any(aborted))
+        {
+            return false;
+        }
+        let Some(at) = classes.iter().position(|class| *class == catch.class) else {
+            return false;
+        };
+        let (above, below) = classes.split_at(at);
+        let by_tests = below
+            .iter()
+            .take(8)
+            .any(|class| starts(&name(*class), &TESTS));
+        starts(&catcher, &reflection) && by_tests && above.iter().any(|c| self.is_own_class(vm, *c))
+    }
+
+    /// semadex: a class with a source file in the project.
+    fn is_own_class(&mut self, vm: &Vm, class: u64) -> bool {
+        if let Some(own) = self.own_classes.get(&class) {
+            return *own;
+        }
+        let source = self.locate_source(vm, class);
+        let own = source.is_some_and(|s| s.get("path").is_some());
+        self.own_classes.insert(class, own);
+        own
+    }
+
     fn exception_info(&mut self, args: &Value) -> anyhow::Result<Value> {
         let thread = self.thread_arg(args)?;
         let info = self.exceptions.get(&thread).context(trs!(
@@ -1719,6 +1978,55 @@ fn step_modifiers(thread: u64, depth: StepDepth, extra_excludes: &[String]) -> V
     // 计数放在最后：只数通过了前面过滤的事件
     modifiers.push(Modifier::Count(1));
     modifiers
+}
+
+/// semadex: in a copy of an inline function from another file.
+pub(crate) fn in_copied_code(vm: &Vm, location: &Location) -> bool {
+    copied_from(vm, location).is_some()
+}
+
+/// Such as `forEach`, which the step filters can't see in a class of the project.
+fn in_kotlin_library(vm: &Vm, location: &Location) -> bool {
+    copied_from(vm, location).is_some_and(|class| class.starts_with("kotlin"))
+}
+
+/// The class whose inline function this is a copy of.
+fn copied_from(vm: &Vm, location: &Location) -> Option<String> {
+    let smap = vm.smap(location.class)?;
+    let table = vm.line_table(location.class, location.method).ok();
+    let line = table.and_then(|table| table.line_of(location.index));
+    let own = vm.source_file(location.class).ok().flatten();
+    let origin = smap.origin(line?)?;
+    (own.as_deref() != Some(origin.file_name)).then(|| origin.class.to_owned())
+}
+
+/// semadex: the Kotlin files of a project by package and name. They can be in any folder.
+fn kotlin_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            let kind = entry.file_type();
+            if kind.as_ref().is_ok_and(|k| k.is_dir()) {
+                let skip = ["build", "target", "node_modules", "out"];
+                if !name.starts_with('.') && !skip.contains(&&*name) {
+                    folders.push(path);
+                }
+            } else if name.ends_with(".kt") {
+                let text = read_lossy(&path).unwrap_or_default();
+                found.push((SourceClasses::parse(&text, &name).relative_path(), path));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn is_kotlin_class(vm: &Vm, location: &Location) -> bool {
+    let file = vm.source_file(location.class).ok().flatten();
+    file.is_some_and(|f| f.ends_with(".kt"))
 }
 
 fn is_synthetic_method(vm: &Vm, location: &Location) -> bool {
