@@ -534,6 +534,25 @@ index fe318ab..5cfa1b8 100644
  	response, err := cli.ApplyEdit(ctx, &protocol.ApplyWorkspaceEditParams{
  		Edit: *protocol.NewWorkspaceEdit(changes...),
  	})
+diff --git a/internal/server/definition.go b/internal/server/definition.go
+index bc02325..c800b6e 100644
+--- a/internal/server/definition.go
++++ b/internal/server/definition.go
+@@ -35,8 +35,14 @@ func (s *server) Definition(ctx context.Context, params *protocol.DefinitionPara
+ 	defer release()
+ 	switch kind := snapshot.FileKind(fh); kind {
+ 	case file.Tmpl:
++		if locs, ok, err := templateDefinition(ctx, snapshot, params); ok || err != nil {
++			return locs, err
++		}
+ 		return template.Definition(snapshot, fh, params.Range)
+ 	case file.Go:
++		if locs, ok, err := templateDefinition(ctx, snapshot, params); ok || err != nil {
++			return locs, err
++		}
+ 		return golang.Definition(ctx, snapshot, fh, params.Range)
+ 	case file.Asm:
+ 		return goasm.Definition(ctx, snapshot, fh, params.Range)
 diff --git a/internal/server/diagnostics.go b/internal/server/diagnostics.go
 index 43217a9..d86b439 100644
 --- a/internal/server/diagnostics.go
@@ -582,37 +601,95 @@ index a50d700..8d707ff 100644
  			},
  		}
  	}
+diff --git a/internal/server/hover.go b/internal/server/hover.go
+index 7c3284d..b003e8d 100644
+--- a/internal/server/hover.go
++++ b/internal/server/hover.go
+@@ -41,6 +41,9 @@ func (s *server) Hover(ctx context.Context, params *protocol.HoverParams) (_ *pr
+ 	case file.Mod:
+ 		return mod.Hover(ctx, snapshot, fh, params.Range)
+ 	case file.Go:
++		if h, ok, err := s.templateHover(ctx, snapshot, params); ok || err != nil {
++			return h, err
++		}
+ 		var pkgURL func(path golang.PackagePath, fragment string) protocol.URI
+ 		if snapshot.Options().LinksInHover == settings.LinksInHover_Gopls {
+ 			web, err := s.getWeb()
+@@ -54,6 +57,9 @@ func (s *server) Hover(ctx context.Context, params *protocol.HoverParams) (_ *pr
+ 		}
+ 		return golang.Hover(ctx, snapshot, fh, params.Range, pkgURL)
+ 	case file.Tmpl:
++		if h, ok, err := s.templateHover(ctx, snapshot, params); ok || err != nil {
++			return h, err
++		}
+ 		return template.Hover(ctx, snapshot, fh, params.Range)
+ 	case file.Work:
+ 		return work.Hover(ctx, snapshot, fh, params.Range)
 diff --git a/internal/server/references.go b/internal/server/references.go
-index 05eeb6e..8123bb3 100644
+index 05eeb6e..b002d8e 100644
 --- a/internal/server/references.go
 +++ b/internal/server/references.go
-@@ -36,7 +36,11 @@ func (s *server) References(ctx context.Context, params *protocol.ReferenceParam
+@@ -34,9 +34,22 @@ func (s *server) References(ctx context.Context, params *protocol.ReferenceParam
+ 	defer release()
+ 	switch snapshot.FileKind(fh) {
  	case file.Tmpl:
++		if refs, ok, err := s.templateReferences(ctx, snapshot, params); ok || err != nil {
++			return refs, err
++		}
  		return template.References(ctx, snapshot, fh, params)
  	case file.Go:
 -		return golang.References(ctx, snapshot, fh, params.Range, params.Context.IncludeDeclaration)
++		if refs, ok, err := s.templateReferences(ctx, snapshot, params); ok || err != nil {
++			return refs, err
++		}
 +		refs, err := golang.References(ctx, snapshot, fh, params.Range, params.Context.IncludeDeclaration)
 +		if err != nil {
 +			return nil, err
 +		}
-+		return s.referencesInOtherBuilds(ctx, snapshot, fh, params, refs)
++		if refs, err = s.referencesInOtherBuilds(ctx, snapshot, fh, params, refs); err != nil {
++			return nil, err
++		}
++		return referencesInTemplates(ctx, snapshot, fh, params.Range, refs)
  	case file.Mod:
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..32f58a9 100644
+index e12e915..6ec1fa3 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -34,6 +34,9 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -26,6 +26,9 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+ 	}
+ 	defer release()
+ 
++	if edit, ok, err := s.renameTemplate(ctx, snapshot, params); ok || err != nil {
++		return edit, err
++	}
+ 	if kind := snapshot.FileKind(fh); kind != file.Go {
+ 		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
+ 	}
+@@ -34,6 +37,12 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  	if err != nil {
  		return nil, err
  	}
 +	if changes, err = s.renameInOtherBuilds(ctx, snapshot, fh, params, changes); err != nil {
 +		return nil, err
 +	}
++	if changes, err = s.renameInTemplates(ctx, snapshot, params, changes); err != nil {
++		return nil, err
++	}
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
+@@ -53,6 +62,9 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+ 	}
+ 	defer release()
+ 
++	if u, ok, err := templateUse(ctx, snapshot, params.TextDocument.URI, params.Range); ok || err != nil {
++		return &protocol.PrepareRenamePlaceholder{Range: u.Loc.Range, Placeholder: u.Name}, err
++	}
+ 	if kind := snapshot.FileKind(fh); kind != file.Go {
+ 		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
+ 	}
 diff --git a/internal/server/server.go b/internal/server/server.go
 index 3109084..8d18368 100644
 --- a/internal/server/server.go
@@ -636,6 +713,27 @@ index 3109084..8d18368 100644
  	diagnosticsMu sync.Mutex // guards map and its values
  	diagnostics   map[protocol.DocumentURI]*fileDiagnostics
  
+diff --git a/internal/server/symbols.go b/internal/server/symbols.go
+index 5806fa5..1579aaf 100644
+--- a/internal/server/symbols.go
++++ b/internal/server/symbols.go
+@@ -6,6 +6,7 @@ package server
+ 
+ import (
+ 	"context"
++	"slices"
+ 
+ 	"golang.org/x/tools/gopls/internal/file"
+ 	"golang.org/x/tools/gopls/internal/golang"
+@@ -29,6 +30,8 @@ func (s *server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
+ 	switch snapshot.FileKind(fh) {
+ 	case file.Tmpl:
+ 		docSymbols, err = template.DocumentSymbols(snapshot, fh)
++		// An outline has what is defined, not what is used (semadex).
++		docSymbols = slices.DeleteFunc(docSymbols, func(s protocol.DocumentSymbol) bool { return s.Kind != protocol.Namespace })
+ 	case file.Go:
+ 		docSymbols, err = golang.DocumentSymbols(ctx, snapshot, fh)
+ 	default:
 diff --git a/internal/server/unimplemented.go b/internal/server/unimplemented.go
 index 24656ce..40ebd50 100644
 --- a/internal/server/unimplemented.go

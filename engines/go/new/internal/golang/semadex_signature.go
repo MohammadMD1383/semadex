@@ -544,6 +544,17 @@ func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc p
 	if err != nil {
 		return nil, err
 	}
+	var decls []protocol.Location
+	for _, o := range ds {
+		loc, err := o.location()
+		if err != nil {
+			return nil, err
+		}
+		decls = append(decls, loc)
+	}
+	if err := c.inTemplate(fmt.Sprintf("a template calls `%s`,", d.name.Name), decls...); err != nil {
+		return nil, err
+	}
 	var uris []protocol.DocumentURI
 	for _, u := range uses {
 		uris = append(uris, u.URI)
