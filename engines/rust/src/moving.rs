@@ -269,6 +269,19 @@ impl Source {
         self.inner.iter().filter(|(_, r)| r.contains(&at)).map(|(m, _)| m.clone()).max_by_key(Vec::len).unwrap_or_default()
     }
 
+    /// The `#[cfg(…)]` lines of a module written inside of the file.
+    fn conditions(&self, module: &[String]) -> Vec<String> {
+        let (mut items, mut out) = (&self.file.items[..], Vec::new());
+        for n in module {
+            let Some(x) = items.iter().find_map(|i| if let syn::Item::Mod(x) = i { (x.ident == n).then_some(x) } else { None }) else {
+                break;
+            };
+            out.extend(conditions_in(&x.attrs));
+            items = x.content.as_ref().map_or(&[], |c| &c.1);
+        }
+        out
+    }
+
     /// The items of a module in this file.
     fn items(&self, module: &[String]) -> &[syn::Item] {
         let mut items = &self.file.items[..];
@@ -335,11 +348,34 @@ fn head(i: &syn::Item) -> Option<(&syn::Ident, &syn::Visibility)> {
 
 /// The items in `cfg_net! { mod tcp; }`, which hands on what is inside of it.
 fn wrapped(x: &syn::ItemMacro) -> Option<(String, Vec<syn::Item>)> {
-    if x.ident.is_some() || !matches!(x.mac.delimiter, syn::MacroDelimiter::Brace(_)) {
+    let own = x.mac.path.segments.last().is_some_and(|s| s.ident == "thread_local");
+    if own || x.ident.is_some() || !matches!(x.mac.delimiter, syn::MacroDelimiter::Brace(_)) {
         return None;
     }
     let inside: syn::File = syn::parse2(x.mac.tokens.clone()).ok()?;
     Some((format!("{}!", x.mac.path.to_token_stream()), inside.items))
+}
+
+/// The items with a name, also those in `cfg_net! { … }`: the name, its place and what they are compiled for.
+fn named(items: &[syn::Item]) -> Vec<(String, usize, Vec<String>)> {
+    let mut out = Vec::new();
+    for i in items {
+        if let Some((n, _)) = head(i) {
+            out.push((n.to_string(), bytes(n.span()).start, cfg_of(i)));
+        } else if let syn::Item::Macro(x) = i
+            && let Some((mac, items)) = wrapped(x)
+        {
+            // Others, such as `pin_project!`, make something of a type and would not take a `use`.
+            let around = if mac.contains("cfg") { vec![mac] } else { Vec::new() };
+            out.extend(named(&items).into_iter().map(|(n, at, cfg)| (n, at, [around.clone(), cfg].concat())));
+        }
+    }
+    out
+}
+
+/// The macros that a file makes with `macro_rules!`.
+fn macros_of(items: &[syn::Item]) -> HashSet<String> {
+    items.iter().filter_map(|i| if let syn::Item::Macro(x) = i { x.ident.as_ref().map(|i| i.to_string()) } else { None }).collect()
 }
 
 /// Where the visibility of an item is written, or would be.
@@ -452,9 +488,37 @@ fn cfg_of(i: &syn::Item) -> Vec<String> {
         syn::Item::Type(x) => &x.attrs,
         syn::Item::Union(x) => &x.attrs,
         syn::Item::Mod(x) => &x.attrs,
+        syn::Item::Impl(x) => &x.attrs,
+        syn::Item::Use(x) => &x.attrs,
         _ => return Vec::new(),
     };
+    conditions_in(attrs)
+}
+
+fn conditions_in(attrs: &[syn::Attribute]) -> Vec<String> {
     attrs.iter().filter(|a| a.path().is_ident("cfg")).map(|a| a.to_token_stream().to_string().replace(' ', "")).collect()
+}
+
+/// The `#[cfg(…)]` lines that decide whether the code at a place is compiled, as far as this file tells.
+fn conditions_at(items: &[syn::Item], at: usize) -> Vec<String> {
+    let Some(i) = items.iter().find(|i| bytes(i.span()).contains(&at)) else { return Vec::new() };
+    let mut all = cfg_of(i);
+    match i {
+        syn::Item::Mod(x) => all.extend(x.content.iter().flat_map(|(_, items)| conditions_at(items, at))),
+        syn::Item::Impl(x) => all.extend(x.items.iter().filter(|i| bytes(i.span()).contains(&at)).flat_map(|i| match i {
+            syn::ImplItem::Fn(x) => conditions_in(&x.attrs),
+            syn::ImplItem::Const(x) => conditions_in(&x.attrs),
+            _ => Vec::new(),
+        })),
+        syn::Item::Macro(x) => {
+            if let Some((mac, items)) = wrapped(x) {
+                all.push(mac);
+                all.extend(conditions_at(&items, at));
+            }
+        }
+        _ => {}
+    }
+    all
 }
 
 fn names_in(tokens: &TokenStream) -> Vec<String> {
@@ -475,6 +539,11 @@ fn all_members(i: &syn::Item, module: &[String], out: &mut Vec<Member>) {
             seen: Seen::of(v, module),
             written: place_of_visibility(v, keyword(quoted(i))),
         });
+    }
+    if let syn::Item::Macro(x) = i
+        && let Some((_, items)) = wrapped(x)
+    {
+        items.iter().for_each(|i| all_members(i, module, out));
     }
     if let syn::Item::Mod(syn::ItemMod { ident, content: Some((_, items)), .. }) = i {
         let below = [module.to_vec(), vec![ident.to_string()]].concat();
@@ -698,8 +767,7 @@ impl Mover<'_> {
                 let name = x.ident.to_string().trim_start_matches("r#").to_owned();
                 let mut c = m.clone();
                 let written = place_of_visibility(&x.vis, keyword(x.to_token_stream()));
-                let cfg =
-                    x.attrs.iter().filter(|a| a.path().is_ident("cfg")).map(|a| a.to_token_stream().to_string().replace(' ', "")).collect();
+                let cfg = conditions_in(&x.attrs);
                 c.steps.push(Step { seen: Seen::of(&x.vis, &m.path), cfg, written: Some((file.to_owned(), (written.start, written.end))) });
                 c.path.push(name.clone());
                 match &x.content {
@@ -723,7 +791,21 @@ impl Mover<'_> {
         }
         let s = &self.sources[file];
         walk(&s.file.items, file, &base, file.parent().unwrap_or(file), m, &mut out);
-        out
+        // One file declared twice, as `mod x;` and `pub mod x;` for different settings: what holds for both.
+        let mut once: Vec<(PathBuf, Module)> = Vec::new();
+        for (f, c) in out {
+            let Some((_, before)) = once.iter_mut().find(|(g, b)| *g == f && b.path == c.path) else {
+                once.push((f, c));
+                continue;
+            };
+            for (b, c) in before.steps.iter_mut().zip(c.steps) {
+                b.cfg.retain(|x| c.cfg.contains(x));
+                if b.seen == Seen::Everywhere {
+                    (b.seen, b.written) = (c.seen, c.written);
+                }
+            }
+        }
+        once
     }
 
     fn edit(&mut self, f: &Path, at: Range<usize>, text: impl Into<String>) {
@@ -775,13 +857,18 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         })
         .collect();
     let chunks: Vec<Range<usize>> = moving.iter().map(|&n| s.start_of(&s.file.items[n])..bytes(s.file.items[n].span()).end).collect();
+    let mut heads = moving.iter().map(|&n| &s.file.items[n]).filter(|i| head(i).is_some()).map(cfg_of);
+    let mut mine = heads.next().unwrap_or_default();
+    for other in heads {
+        mine.retain(|c| other.contains(c));
+    }
     let is_moved = |at: usize| chunks.iter().any(|c| c.contains(&at));
     // A `use` for what stays can come right before what moves.
     let moves = |e: &Edit| {
         chunks.iter().any(|c| c.start <= e.at.0 && e.at.1 <= c.end) && is_moved(e.at.0) && !(e.at.0 == e.at.1 && e.text.ends_with('\n'))
     };
-    if !new && let Some(i) = m.sources[&target].file.items.iter().find_map(|i| head(i).filter(|(n, _)| *n == &name)) {
-        return Err(format!("there is a `{name}` already at {}", m.line(&target, bytes(i.0.span()).start)));
+    if !new && let Some(i) = named(&m.sources[&target].file.items).into_iter().find(|i| i.0 == name) {
+        return Err(format!("there is a `{name}` already at {}", m.line(&target, i.1)));
     }
 
     if !new {
@@ -853,7 +940,29 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
     for (f, at) in places {
         by_file.entry(f).or_default().push(at);
     }
-    let mut widen = false;
+    // Paths through a `pub use old::*` elsewhere lead here only as long as the old module has the name.
+    let mut handed: HashSet<Vec<String>> = HashSet::new();
+    let mut through: HashSet<Vec<String>> = HashSet::new();
+    for (f, places) in &by_file {
+        m.load(f)?;
+        let Some(module) = m.module(f).filter(|x| x.krate == from.krate) else { continue };
+        let s = &m.sources[f];
+        let mut all = Vec::new();
+        words(&s.tokens, false, &mut all);
+        for &at in places {
+            let me = [module.path.clone(), s.inner_at(at)].concat();
+            if let Some(i) = s.imports.iter().find(|i| i.at == at) {
+                through.extend(absolute(&i.path[..i.path.len() - 1], &me));
+                if !i.local && i.name == name {
+                    handed.insert(me);
+                }
+            } else if let Some(w) = all.iter().find(|w| w.at == at && !w.after_dot && !w.odd && !w.prefix.is_empty()) {
+                through.extend(absolute(&w.prefix.iter().map(|p| p.0.clone()).collect::<Vec<_>>(), &me));
+            }
+        }
+    }
+    let globbed = through.iter().any(|p| *p != from.path && !handed.contains(p));
+    let mut widen = globbed;
     let here = joined(&target_module.path);
     for (f, places) in &by_file {
         m.load(f)?;
@@ -875,14 +984,15 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         let path = module.as_ref().map_or_else(Vec::new, |x| x.path.clone());
         let new_path = if same_crate { here.clone() } else { [vec![from.name.clone()], target_module.path.clone()].concat().join("::") };
         let s = &m.sources[f];
+        let known: Vec<String> = module.as_ref().map_or_else(Vec::new, |x| x.cfg().into_iter().cloned().collect());
         let mut all = Vec::new();
         words(&s.tokens, false, &mut all);
         let by_place: HashMap<usize, &Word> = all.iter().map(|w| (w.at, w)).collect();
         let mut todo: Vec<(Range<usize>, String)> = Vec::new();
         // Modules that name it without a path.
-        let mut bare: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut bare: BTreeMap<Vec<String>, Vec<Vec<String>>> = BTreeMap::new();
         let mut imported: HashSet<Vec<String>> = HashSet::new();
-        if hands_on && f == file {
+        if (hands_on || globbed) && f == file {
             imported.insert(Vec::new());
         }
         let mut outside = false;
@@ -898,6 +1008,9 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
                     imported.insert(inner.clone());
                 }
                 if reexported {
+                    if !new && *f == target && inner.is_empty() && !i.local && i.name == name {
+                        todo.push((i.cut.clone(), String::new()));
+                    }
                     continue;
                 }
                 outside = true;
@@ -905,7 +1018,9 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
                 let alias = if i.name == name { String::new() } else { format!(" as {}", i.name) };
                 todo.push((i.cut.clone(), String::new()));
                 if !into_target || !alias.is_empty() {
-                    let line = format!("{}use {new_path}::{name}{alias};\n", i.before);
+                    let there = [known.clone(), conditions_at(&s.file.items, i.at)].concat();
+                    let lacks: Vec<&String> = mine.iter().filter(|c| same_crate && !there.contains(c)).collect();
+                    let line = within(&lacks, &format!("{}use {new_path}::{name}{alias};\n", i.before));
                     let indent =
                         &s.text[i.line.start..i.line.start + s.text[i.line.clone()].len() - s.text[i.line.clone()].trim_start().len()];
                     todo.push((i.line.start..i.line.start, format!("{indent}{line}")));
@@ -917,8 +1032,14 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
                 continue;
             }
             if w.prefix.is_empty() && !w.odd {
-                if !moved {
-                    bare.insert(inner);
+                // Under another name it is that import which changes.
+                if w.text != name {
+                    continue;
+                }
+                // A function's own `use` gives the name to the whole function.
+                let near = |i: &Import| s.file.items.iter().map(|x| bytes(x.span())).any(|r| r.contains(&at) && r.contains(&i.at));
+                if !moved && !s.imports.iter().any(|i| i.local && i.name == name && i.inner == inner && near(i)) {
+                    bare.entry(inner).or_default().push(conditions_at(&s.file.items, at));
                 }
                 continue;
             }
@@ -940,10 +1061,19 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
                 todo.push((w.prefix[0].1..at, format!("{new_path}::")));
             }
         }
-        for inner in bare {
+        // `use super::*` takes what is imported above.
+        let globs = |i: &[String]| s.imports.iter().any(|x| x.inner == *i && x.name == "*" && x.path[0] == "super");
+        for (inner, uses) in bare.clone() {
+            if let Some((_, above)) = inner.split_last()
+                && globs(&inner)
+                && let Some(all) = bare.get_mut(above)
+            {
+                all.extend(uses);
+            }
+        }
+        for (inner, uses) in bare {
             // A name from an import, which was changed above, or from `use super::*` of a module that has it.
             let up = (0..inner.len()).rev().map(|n| inner[..n].to_vec());
-            let globs = |i: &Vec<String>| s.imports.iter().any(|x| x.inner == *i && x.name == "*" && x.path[0] == "super");
             let covered = imported.contains(&inner) || (globs(&inner) && up.clone().next().is_some_and(|u| imported.contains(&u)));
             if covered || f == &target && inner.is_empty() {
                 continue;
@@ -951,8 +1081,16 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
             outside = true;
             let at = s.place_for_use(&inner);
             let indent = "    ".repeat(inner.len());
+            // Where all code that uses it is compiled only sometimes, so is the import.
+            let mut only = uses[0].clone();
+            only.retain(|c| uses.iter().all(|u| u.contains(c)));
+            only.extend(mine.iter().filter(|_| same_crate).cloned());
+            let around = [known.clone(), s.conditions(&inner)].concat();
+            let mut seen = HashSet::new();
+            only.retain(|c| c.starts_with('#') && !around.contains(c) && seen.insert(c.clone()));
+            let line = within(&only, &format!("use {new_path}::{name};")).replace('\n', &format!("\n{indent}"));
             let gap = if s.items(&inner).iter().any(|i| matches!(i, syn::Item::Use(_))) { "" } else { "\n" };
-            todo.push((at..at, format!("{indent}use {new_path}::{name};\n{gap}")));
+            todo.push((at..at, format!("{indent}{line}\n{gap}")));
             imported.insert(inner);
         }
         if outside {
@@ -1036,10 +1174,11 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         }
         rest.insert(Edit { at: (gone.start, gone.end), text: String::new() });
     }
-    if hands_on {
+    if hands_on || globbed {
+        let seen = if hands_on || visibility == Seen::Everywhere && target_module.is_public() { "pub" } else { "pub(crate)" };
         let at = s.place_for_use(&[]);
         let gap = if s.file.items.iter().any(|i| matches!(i, syn::Item::Use(_))) { "" } else { "\n" };
-        rest.insert(Edit { at: (at, at), text: format!("pub use {here}::{name};\n{gap}") });
+        rest.insert(Edit { at: (at, at), text: within(&mine, &format!("{seen} use {here}::{name};\n{gap}")) });
     }
     let code = pieces.join("\n\n") + "\n";
     let mut created = None;
@@ -1058,7 +1197,7 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         let above = m.module(&parent);
         let cfg: Vec<&String> = from.cfg().difference(&above.as_ref().map(Module::cfg).unwrap_or_default()).copied().collect();
         let end = &line[line.trim_end().len()..];
-        let line = within(&cfg, line.trim_end()) + end;
+        let line = within(&mine, &within(&cfg, line.trim_end())) + end;
         if parent == file {
             rest.insert(Edit { at: (at, at), text: line });
         } else {
@@ -1068,7 +1207,8 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         let t = &m.sources[&target];
         let at = t.place_for_use(&[]);
         let gap = if t.file.items.iter().any(|i| matches!(i, syn::Item::Use(_))) || needed.is_empty() { "" } else { "\n" };
-        let lines: String = needed.iter().map(|l| within(&missing, l) + "\n").collect();
+        let lacks: Vec<&String> = mine.iter().filter(|c| !target_module.cfg().contains(c)).collect();
+        let lines: String = needed.iter().map(|l| within(&missing, &within(&lacks, l)) + "\n").collect();
         // Before the tests at the end.
         let tests =
             t.file.items.last().filter(|i| matches!(i, syn::Item::Mod(x) if x.content.is_some() && x.ident.to_string().contains("test")));
@@ -1090,6 +1230,97 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
 
 fn quoted(i: &syn::Item) -> TokenStream {
     i.to_token_stream()
+}
+
+/// A `use` line that stands at `start` of a file, without the names at some places of it. None if a comment is in it.
+fn without(line: &str, start: usize, gone: &HashSet<usize>) -> Option<String> {
+    fn keep(t: &syn::UseTree, start: usize, gone: &HashSet<usize>, indent: usize) -> Option<String> {
+        let at = |i: Span| gone.contains(&(start + bytes(i).start));
+        match t {
+            syn::UseTree::Path(x) => keep(&x.tree, start, gone, indent).map(|t| format!("{}::{t}", x.ident)),
+            syn::UseTree::Name(x) => (!at(x.ident.span())).then(|| x.ident.to_string()),
+            syn::UseTree::Rename(x) => (!at(x.ident.span())).then(|| format!("{} as {}", x.ident, x.rename)),
+            syn::UseTree::Glob(_) => Some("*".into()),
+            syn::UseTree::Group(g) => {
+                let all: Vec<String> = g.items.iter().filter_map(|t| keep(t, start, gone, indent + 4)).collect();
+                let nested = all.iter().any(|t| t.contains('{'));
+                match &all[..] {
+                    [] => None,
+                    [one] if one != "self" => Some(one.clone()),
+                    all if all.iter().all(|t| !t.contains('\n')) && indent + all.iter().map(|t| t.len() + 2).sum::<usize>() < 80 => {
+                        Some(format!("{{{}}}", all.join(", ")))
+                    }
+                    all => {
+                        let mut out = String::from("{");
+                        let mut width = usize::MAX;
+                        for t in all {
+                            if nested || width > 96 - t.len().min(96) {
+                                out = format!("{}\n{}{t},", out.trim_end(), " ".repeat(indent + 4));
+                                width = indent + 4 + t.len();
+                            } else {
+                                out += &format!(" {t},");
+                                width += t.len() + 2;
+                            }
+                        }
+                        Some(format!("{out}\n{}}}", " ".repeat(indent)))
+                    }
+                }
+            }
+        }
+    }
+    let u: syn::ItemUse = syn::parse_str(line).ok()?;
+    let word = bytes(u.use_token.span).start;
+    let end = bytes(u.semi_token.span).start;
+    if line[word..].contains("//") || line[word..].contains("/*") || u.leading_colon.is_some() {
+        return None;
+    }
+    let indent = line.len() - line.trim_start().len();
+    // Places count from the start of the parsed text, which `parse_str` leaves as it is.
+    keep(&u.tree, start, gone, indent).map(|t| format!("{}use {t}{}", &line[..word], &line[end..]))
+}
+
+/// The names in the files of the modules below one, which can use its private imports. None when that is unclear.
+fn below(file: &Path, from: &Module, items: &[syn::Item]) -> Option<HashSet<String>> {
+    fn add(file: &Path, out: &mut HashSet<String>) -> Option<()> {
+        let t = std::fs::read_to_string(file).ok()?;
+        out.extend(t.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_owned));
+        Some(())
+    }
+    fn read(dir: &Path, out: &mut HashSet<String>) -> Option<()> {
+        for e in std::fs::read_dir(dir).ok()? {
+            let p = e.ok()?.path();
+            if p.is_dir() {
+                read(&p, out)?;
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                add(&p, out)?;
+            }
+        }
+        Some(())
+    }
+    fn walk(items: &[syn::Item], dir: &Path, out: &mut HashSet<String>) -> Option<()> {
+        for i in items {
+            match i {
+                syn::Item::Macro(x) => walk(&wrapped(x).map(|w| w.1).unwrap_or_default(), dir, out)?,
+                syn::Item::Mod(x) if x.content.is_none() => {
+                    if x.attrs.iter().any(|a| a.path().is_ident("path")) {
+                        return None;
+                    }
+                    let base = dir.join(x.ident.to_string().trim_start_matches("r#"));
+                    if base.with_extension("rs").is_file() {
+                        add(&base.with_extension("rs"), out)?;
+                    }
+                    if base.is_dir() {
+                        read(&base, out)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(())
+    }
+    let mut out = HashSet::new();
+    walk(items, &folder(file, from.path.is_empty() || file.ends_with("mod.rs")), &mut out)?;
+    Some(out)
 }
 
 /// Whether an import names the item where it was, and not some other module that hands it on.
@@ -1126,8 +1357,13 @@ fn bring(
     let is_moved = |at: usize| chunks.iter().any(|c| c.contains(&at));
     let (inside, rest): (Vec<Word>, Vec<Word>) = all.into_iter().partition(|w| is_moved(w.at));
     let called: HashSet<String> = rest.iter().filter(|w| w.after_dot).map(|w| w.text.clone()).collect();
-    let rest: HashSet<&str> =
-        rest.iter().filter(|w| !m.sources[file].imports.iter().any(|i| i.line.contains(&w.at))).map(|w| w.text.as_str()).collect();
+    // `hir::x` for what `use hir::{self}` brings in, not a variable `hir`.
+    let as_module: HashSet<String> = rest.iter().filter(|w| w.goes_on).map(|w| w.text.clone()).collect();
+    let rest: HashSet<&str> = rest
+        .iter()
+        .filter(|w| w.prefix.is_empty() && !w.after_dot && !m.sources[file].imports.iter().any(|i| i.line.contains(&w.at)))
+        .map(|w| w.text.as_str())
+        .collect();
     let mut needed: BTreeMap<String, String> = BTreeMap::new();
     let mut widen: BTreeSet<(usize, usize, bool)> = BTreeSet::new();
     let mut todo: Vec<(Range<usize>, String)> = Vec::new();
@@ -1149,40 +1385,24 @@ fn bring(
         }
     }
     let s = &m.sources[file];
-    let declared: HashMap<String, usize> =
-        s.file.items.iter().filter_map(head).map(|(n, _)| (n.to_string(), bytes(n.span()).start)).collect();
-    let places: HashSet<usize> = s.file.items.iter().filter_map(head).map(|(n, _)| bytes(n.span()).start).collect();
+    let items = named(&s.file.items);
+    let declared: HashMap<String, usize> = items.iter().map(|(n, at, _)| (n.clone(), *at)).collect();
+    let places: HashSet<usize> = items.iter().map(|i| i.1).collect();
     let own: HashSet<String> = declared.keys().cloned().collect();
-    // An item that is there only sometimes is imported only then.
+    // An item that is there only sometimes is imported only then; one of several is always there.
     let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
-    for i in &s.file.items {
-        if let Some((n, _)) = head(i) {
-            conditions.entry(n.to_string()).or_default().extend(cfg_of(i));
+    let mut twice: HashSet<String> = HashSet::new();
+    for (n, _, cfg) in items {
+        if conditions.insert(n.clone(), cfg).is_some() {
+            twice.insert(n);
         }
     }
-    let twice: HashSet<String> = s
-        .file
-        .items
-        .iter()
-        .filter_map(head)
-        .map(|(n, _)| n.to_string())
-        .fold((HashSet::new(), HashSet::new()), |(mut a, mut b), n| {
-            if !a.insert(n.clone()) {
-                b.insert(n);
-            }
-            (a, b)
-        })
-        .1;
     let local_line = |n: &str| {
         let cfg = conditions.get(n).filter(|_| !twice.contains(n)).map_or(&[][..], Vec::as_slice);
         within(cfg, &format!("use {}::{n};", joined(&from.path)))
     };
-    let macros: HashSet<String> = s
-        .file
-        .items
-        .iter()
-        .filter_map(|i| if let syn::Item::Macro(x) = i { x.ident.as_ref().map(|i| i.to_string()) } else { None })
-        .collect();
+    let macros = macros_of(&s.file.items);
+    let other_macros = if new { HashSet::new() } else { macros_of(&m.sources[target].file.items) };
     // Names in macros such as `thread_local!`, which may be items, and where these can be made visible.
     let mut made: HashMap<String, (String, usize, Option<usize>)> = HashMap::new();
     for i in &s.file.items {
@@ -1220,7 +1440,7 @@ fn bring(
                 let t = texts.entry(f.clone()).or_insert_with(|| p.text(&f).ok().and_then(|t| Source::read(t).ok()));
                 match t.as_ref().and_then(|t| trait_at(&t.file.items, at)) {
                     Some(t) => drop(traits.insert(t)),
-                    None if w.after_dot => drop(unknown.insert(w.text.clone())),
+                    None if w.after_dot && !t.as_ref().is_some_and(|t| is_plain(&t.file.items, at)) => drop(unknown.insert(w.text.clone())),
                     None => {}
                 }
             }
@@ -1245,6 +1465,9 @@ fn bring(
                 see(at, &mut widen);
             }
             continue;
+        }
+        if other_macros.contains(&w.text) && s.text[crate::text::name_end(&s.text, w.at)..].starts_with('!') {
+            return Err(format!("the macro `{}` means something else in {}", w.text, p.shown(target)));
         }
         if matches!(w.text.as_str(), "write" | "writeln") && s.text[crate::text::name_end(&s.text, w.at)..].starts_with('!') {
             unknown.insert("write_fmt".into());
@@ -1307,8 +1530,8 @@ fn bring(
     // Traits whose methods are called.
     for i in top.iter().filter(|i| !unknown.is_empty() && !needed.contains_key(&i.name) && i.name != "*") {
         let Some((f, at)) = p.definition(file, i.at) else { continue };
-        let Some(t) = p.text(&f).ok().and_then(|t| Source::read(t).ok()) else { continue };
-        if methods_at(&t.file.items, at).iter().any(|n| unknown.contains(n)) {
+        let Ok(t) = p.text(&f) else { continue };
+        if methods_at(&t, at).iter().any(|n| unknown.contains(n)) {
             traits.insert(i.path.last().expect("not empty").clone());
         }
     }
@@ -1333,14 +1556,14 @@ fn bring(
         }
     }
     // Imports that only the moved code had use for.
-    let has_children = s.file.items.iter().any(|i| matches!(i, syn::Item::Mod(x) if x.content.is_none()));
+    let below = below(file, from, &s.file.items);
     let mut cut: Vec<&Import> = Vec::new();
     for i in &top {
         let used = inside.iter().any(|w| w.text == i.name);
-        if used && i.name != "*" && !has_children && !rest.contains(i.name.as_str()) && !i.before.contains("pub") {
+        let still = if s.text[i.at..].starts_with("self") { as_module.contains(&i.name) } else { rest.contains(i.name.as_str()) };
+        if used && i.name != "*" && below.as_ref().is_some_and(|b| !b.contains(&i.name)) && !still && !i.before.contains("pub") {
             // A trait stays for its methods.
-            let methods =
-                p.definition(file, i.at).and_then(|(f, at)| Some(methods_at(&Source::read(p.text(&f).ok()?).ok()?.file.items, at)));
+            let methods = p.definition(file, i.at).and_then(|(f, at)| Some(methods_at(&p.text(&f).ok()?, at)));
             if methods.is_none_or(|m| !m.iter().any(|m| called.contains(m))) {
                 cut.push(i);
             }
@@ -1353,36 +1576,33 @@ fn bring(
         e.0 += 1;
         e.1 += cut.iter().any(|c| c.at == i.at) as usize;
     }
+    let gone_at: HashSet<usize> = cut.iter().map(|i| i.at).collect();
     for i in cut {
         let (n, gone) = lines[&(i.line.start, i.line.end)];
         if n == gone {
             todo.push((i.line.clone(), String::new()));
+        } else if let Some(shorter) = without(&s.text[i.line.clone()], i.line.start, &gone_at) {
+            todo.push((i.line.clone(), shorter));
         } else if gone == 1 {
             todo.push((i.cut.clone(), String::new()));
-        } else {
-            // Several of one list: commas would be counted twice.
-            let end = i.cut.end;
-            let start = i.cut.start;
-            if !todo.iter().any(|(r, _)| r.start < end && start < r.end) {
-                todo.push((start..end, String::new()));
-            }
         }
     }
     // What the new module has already.
     if !new {
         let t = &m.sources[target];
-        let theirs: HashSet<String> = t.file.items.iter().filter_map(head).map(|(n, _)| n.to_string()).collect();
+        let items = named(&t.file.items);
+        let theirs: HashSet<String> = items.iter().map(|i| i.0.clone()).collect();
         let there: HashMap<String, usize> = t
             .imports
             .iter()
             .filter(|i| i.inner.is_empty() && !i.local && i.name != "*" && i.name != "_")
             .map(|i| (i.name.clone(), i.at))
-            .chain(t.file.items.iter().filter_map(head).map(|(n, _)| (n.to_string(), bytes(n.span()).start)))
+            .chain(items.into_iter().map(|(n, at, _)| (n, at)))
             .collect();
         let mut clash = None;
         needed.retain(|n, line| {
             let Some(at) = there.get(n) else {
-                return !t.imports.iter().any(|i| i.inner.is_empty() && import_line(i, to, &theirs) == *line);
+                return !t.imports.iter().any(|i| i.inner.is_empty() && !i.local && import_line(i, to, &theirs) == *line);
             };
             let own = [to.path.clone(), vec![n.clone()]].concat();
             let handed = top.iter().any(|i| i.name == *n && absolute(&i.path, &from.path).as_ref() == Some(&own));
@@ -1454,16 +1674,44 @@ fn import_line(i: &Import, from: &Module, own: &HashSet<String>) -> String {
 }
 
 /// The methods of a trait whose name is at a place.
-fn methods_at(items: &[syn::Item], at: usize) -> Vec<String> {
-    let found = items.iter().find(|i| bytes(i.span()).contains(&at));
-    match found {
-        Some(syn::Item::Trait(t)) => {
-            t.items.iter().filter_map(|i| if let syn::TraitItem::Fn(f) = i { Some(f.sig.ident.to_string()) } else { None }).collect()
+///
+/// Read from the bare tokens: the standard library uses syntax that no parser for stable Rust knows.
+fn methods_at(text: &str, at: usize) -> Vec<String> {
+    fn find(tokens: TokenStream, at: usize) -> Option<Vec<String>> {
+        let all: Vec<TokenTree> = tokens.into_iter().collect();
+        for (n, t) in all.iter().enumerate() {
+            match t {
+                TokenTree::Ident(i) if bytes(i.span()).start == at => {
+                    let is_trait = n > 0 && matches!(&all[n - 1], TokenTree::Ident(k) if k == "trait");
+                    let body = all[n..].iter().find_map(|t| match t {
+                        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => Some(g.stream()),
+                        _ => None,
+                    });
+                    let body: Vec<TokenTree> = body.filter(|_| is_trait)?.into_iter().collect();
+                    let named = |w: &[TokenTree]| match w {
+                        [TokenTree::Ident(k), TokenTree::Ident(n)] if k == "fn" => Some(n.to_string()),
+                        _ => None,
+                    };
+                    return Some(body.windows(2).filter_map(named).collect());
+                }
+                TokenTree::Group(g) if bytes(g.span()).contains(&at) => return find(g.stream(), at),
+                _ => {}
+            }
         }
-        Some(syn::Item::Mod(syn::ItemMod { content: Some((_, items)), .. })) => methods_at(items, at),
-        Some(syn::Item::Macro(x)) => wrapped(x).map_or_else(Vec::new, |(_, items)| methods_at(&items, at)),
-        _ => Vec::new(),
+        None
     }
+    text.parse().ok().and_then(|t| find(t, at)).unwrap_or_default()
+}
+
+/// Whether a place is in a type or in an `impl` without a trait: what stands there needs no import.
+fn is_plain(items: &[syn::Item], at: usize) -> bool {
+    items.iter().filter(|i| bytes(i.span()).contains(&at)).any(|i| match i {
+        syn::Item::Impl(x) => x.trait_.is_none(),
+        syn::Item::Struct(_) | syn::Item::Enum(_) | syn::Item::Union(_) => true,
+        syn::Item::Mod(x) => x.content.as_ref().is_some_and(|(_, items)| is_plain(items, at)),
+        syn::Item::Macro(x) => wrapped(x).is_some_and(|(_, items)| is_plain(&items, at)),
+        _ => false,
+    })
 }
 
 /// The trait that a method at a place belongs to.
@@ -1616,6 +1864,14 @@ mod tests {
         assert_eq!(s.imports[4].before, "#[cfg(test)]\npub ");
         assert_eq!(s.imports[5].around.as_deref(), Some("cfg_net!"));
         assert_eq!(s.imports[6].inner, ["t"]);
+    }
+
+    #[test]
+    fn a_list_loses_names() {
+        let line = "    use std::{fmt, io::{Read, Write}, sync::Arc};\n";
+        let cut = |names: &[&str]| without(line, 100, &names.iter().map(|n| 100 + line.find(n).unwrap()).collect()).unwrap();
+        assert_eq!(cut(&["fmt", "Read"]), "    use std::{io::Write, sync::Arc};\n");
+        assert_eq!(cut(&["fmt", "Read", "Write"]), "    use std::sync::Arc;\n");
     }
 
     #[test]
