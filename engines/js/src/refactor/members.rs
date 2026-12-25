@@ -350,7 +350,7 @@ pub fn of_name(f: &mut File, range: &Range<usize>, name: Option<&str>) -> Vec<Re
             out.push(Refactoring { title: "Convert to object destructuring".into(), kind: "refactor.rewrite.destructure", id: "destructure-member".into(), new_name: None, outcome });
         }
     }
-    if d.kind() == Kind::ClassDeclaration && !f.js {
+    if d.kind() == Kind::ClassDeclaration && n.kind() == Kind::Identifier && !f.js {
         let default = unique(f, &format!("I{}", n.text()), d);
         let i = name.unwrap_or(&default).to_owned();
         let outcome = named(f, &i, &[d]).and_then(|()| interface(f, d, n, &i));

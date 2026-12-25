@@ -1040,6 +1040,40 @@ fn an_interface_has_what_the_class_shows() {
 }
 
 #[test]
+fn a_member_goes_to_the_class_above() {
+    let base = "export class Base {\n  a = 1;\n\n  b() {}\n}\n";
+    let files = [
+        ("base.ts", base),
+        ("util.ts", "export const twice = (n: number) => n * 2;\n"),
+        ("sub/c.ts", "import { Base } from \"../base\";\nimport { twice } from \"../util\";\n\ninterface Way { up: boolean }\n\nexport class C extends Base {\n  /** Why. */\n  private c = 2;\n\n  // How.\n  d(w: Way) {\n    return w.up ? twice(this.a) : 0;\n  }\n\n  e() {\n    return this.c;\n  }\n}\n"),
+    ];
+    let up = |name: &str| across(&files, "sub/c.ts", name, "Pull '", "");
+    let now = up("c = 2").unwrap();
+    assert_eq!(now["base.ts"], "export class Base {\n  a = 1;\n  /** Why. */\n  protected c = 2;\n\n  b() {}\n}\n");
+    assert!(now["sub/c.ts"].contains("extends Base {\n  // How."), "{now:?}");
+    let now = up("d(w").unwrap();
+    assert_eq!(now["base.ts"], "import { twice } from \"./util\";\nimport type { Way } from \"./sub/c\";\n\nexport class Base {\n  a = 1;\n\n  b() {}\n\n  // How.\n  d(w: Way) {\n    return w.up ? twice(this.a) : 0;\n  }\n}\n");
+    assert!(now["sub/c.ts"].starts_with("import { Base } from \"../base\";\n\nexport interface Way"), "{now:?}");
+    assert!(up("e()").unwrap_err().contains("uses `c`, which stays in `C`"));
+    let other = [("base.ts", base), ("c.ts", "import { Base } from \"./base\";\nexport class C extends Base {\n  c = 2;\n}\n"), ("d.ts", "import { Base } from \"./base\";\nexport class D extends Base {\n  c = \"\";\n}\n")];
+    assert!(across(&other, "c.ts", "c = 2", "Pull 'c'", "").unwrap_err().ends_with("at d.ts:3"));
+}
+
+#[test]
+fn members_go_to_a_new_class_above() {
+    let title = "Extract superclass";
+    let out = refactor("a.ts", "export class A<T> {\n  «private b?: T;\n\n  c() {\n    return this.b;\n  }»\n\n  constructor(readonly d: number) {\n    this.b = undefined;\n  }\n}\n", title).unwrap();
+    assert_eq!(out, "export class fresh<T> {\n  protected b?: T;\n\n  c() {\n    return this.b;\n  }\n}\n\nexport class A<T> extends fresh<T> {\n  constructor(readonly d: number) {\n    super();\n    this.b = undefined;\n  }\n}\n");
+    let out = refactor("a.ts", "class B { x = 1; }\nexport class A extends B {\n  constructor() { super(); }\n\n  «c() { return super.toString() + this.x; }»\n}\n", title).unwrap();
+    assert_eq!(out, "class B { x = 1; }\nexport class fresh extends B {\n  c() { return super.toString() + this.x; }\n}\n\nexport class A extends fresh {\n  constructor() { super(); }\n}\n");
+    let refused = |code: &str| refactor("a.ts", code, title).unwrap_err();
+    assert!(refused("export class A {\n  a = 1;\n  «b() { return this.a; }»\n}\n").contains("uses `a`"));
+    assert!(refused("export class A {\n  «a: number;»\n  constructor() { this.a = 1; }\n}\n").contains("in the constructor"));
+    assert!(refused("export class A {\n  «#a = 1;»\n  b() { return this.#a; }\n}\n").contains("`#a`"));
+    assert!(refused("export class «»A {\n  a = 1;\n}\n").contains("select the members"));
+}
+
+#[test]
 fn only_what_nothing_uses_is_deleted() {
     let files = [
         ("a.ts", "export function used() {}\n\n/** Docs. */\nexport function unused(): void {\n  unused();\n}\n\nexport class A {\n  a = 1;\n\n  b() {}\n}\n"),

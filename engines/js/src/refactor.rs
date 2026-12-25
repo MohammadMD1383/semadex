@@ -6,6 +6,7 @@ mod convert;
 mod exports;
 mod extract;
 mod fixes;
+mod hierarchy;
 mod imports;
 mod inline;
 mod lint;
@@ -214,6 +215,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     out.extend(exports::offered(f, &range, name));
     out.extend(rewrite::offered(f, &range));
     out.extend(members::of_name(f, &range, name));
+    out.extend(hierarchy::offered(f, &range, name));
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => {
             out.extend(extract::offered(f, &s, name));
@@ -282,6 +284,9 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     }
     if id == members::PARAMETER {
         return Some(members::resolve(e, action));
+    }
+    if id == hierarchy::UP {
+        return Some(hierarchy::resolve(e, action));
     }
     if id == exports::ID {
         return Some(exports::resolve(e, action));
