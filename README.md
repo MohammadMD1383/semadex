@@ -248,6 +248,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
+  `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
+  new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
+  folder after the pattern limits it, and `--at FILE` settles a name that means several things. Arguments of
+  `assert!`, `println!`, `vec!` and similar macros are searched, other macros are not.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a

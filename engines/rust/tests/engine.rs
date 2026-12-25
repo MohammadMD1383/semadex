@@ -459,3 +459,41 @@ fn an_item_moves_with_its_impls_and_everything_follows() {
     let refused = e.answer("codeAction/resolve", away);
     assert_eq!(refused["error"]["message"], "nothing was moved: there is no module `crate::a`");
 }
+
+#[test]
+fn code_is_found_and_replaced_by_its_shape() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod new;\npub mod old;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
+        ),
+        ("src/old.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    a + b\n}\n"),
+        ("src/new.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    b + a\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let run = |e: &mut Engine, task: &str, args: &[&str]| e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}));
+
+    let found = run(&mut e, "find", &["old::sum($a, $b)"]);
+    let lines: Vec<u64> = found["result"]["data"]["matches"].as_array().unwrap().iter().map(|m| m["line"].as_u64().unwrap()).collect();
+    assert_eq!(lines, [7, 9, 17], "inside others and in `assert_eq!`, not the comment and not the other `sum`: {found}");
+    assert_eq!(run(&mut e, "find", &["$a.len() == 0"])["result"]["data"]["count"], 1);
+    assert_eq!(run(&mut e, "find", &["$a.pop()"])["result"]["ok"], false);
+    assert_eq!(run(&mut e, "find", &["sum($a, $b)", "--at", "src/new.rs"])["result"]["data"]["count"], 1);
+    assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 3 places"));
+
+    let before = e.text("src/lib.rs");
+    let shown = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a"]);
+    assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(2), before), "only shown");
+    let done = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a", "--apply"]);
+    assert_eq!(done["result"]["data"]["new_errors"], json!([]), "{done}");
+    let after = e.text("src/lib.rs");
+    assert!(
+        after.contains("Some(3 + 2 + 1)") && after.contains("assert_eq!(2 * (2 + 1), 6)") && after.contains("// old::sum(1, 2)"),
+        "{after}"
+    );
+
+    let wrong = run(&mut e, "replace", &["Some($a)", "Option::Some($a + \"\")", "src", "--apply"]);
+    assert_eq!(wrong["result"]["data"]["new_errors"].as_array().map(Vec::len), Some(1), "{wrong}");
+    assert!(e.text("src/lib.rs").contains("Option::Some(3 + 2 + 1 + \"\")"), "{}", e.text("src/lib.rs"));
+}

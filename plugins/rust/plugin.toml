@@ -104,3 +104,14 @@ show = true
 name = "clean"
 when = "Cargo.toml"
 command = ["cargo", "clean"]
+
+# `$x` stands for any expression or type.
+[[task]]
+name = "find"
+engine = "rust"
+about = "'PATTERN' [PATH..] [--at FILE]: code of a shape, such as '$a.unwrap()' or 'Vec<$t>'"
+
+[[task]]
+name = "replace"
+engine = "rust"
+about = "'PATTERN' 'NEW' [PATH..] [--at FILE] [--apply]: rewrite code of a shape, such as '$a.wrapping_add($b)' '$a + $b'"
