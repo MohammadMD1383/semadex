@@ -161,6 +161,8 @@ An operation works when the engine announces its capability, else semadex exits 
 | `imports` | `codeAction` with `only: ["source.organizeImports"]` |
 | `expand` | `semadex/expandMacro`, where `experimental.expandMacro` is announced: takes a position, returns `{name, expansion}` or null |
 
+A symbol of kind 101 is a type alias (`type`), which LSP has no number for.
+
 ## Names
 
 Agents name symbols instead of counting columns. The core turns a name into a position:

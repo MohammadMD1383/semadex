@@ -59,6 +59,7 @@ enum Cmd {
         inherited: bool,
     },
     /// Find symbols by name
+    #[command(alias = "find", alias = "symbol", alias = "symbols")]
     Search {
         query: String,
         /// class, interface, method, function, field, ...
@@ -69,12 +70,16 @@ enum Cmd {
         libraries: bool,
     },
     /// Where a symbol is defined
+    #[command(alias = "definition", alias = "goto")]
     Def(At),
     /// Where the type of a symbol is defined
+    #[command(alias = "type")]
     Typedef(At),
     /// Implementations and overrides
+    #[command(alias = "impls", alias = "implementations", alias = "overrides")]
     Impl(At),
     /// Usages
+    #[command(alias = "references", alias = "usages", alias = "uses")]
     Refs {
         at: String,
         /// Include the declaration
@@ -82,8 +87,10 @@ enum Cmd {
         declaration: bool,
     },
     /// Signature and documentation
+    #[command(alias = "hover", alias = "info", alias = "docs")]
     Doc(At),
     /// Source code of a declaration
+    #[command(alias = "source", alias = "show", alias = "code")]
     Body(At),
     /// Names valid at a place
     Complete {
@@ -101,10 +108,13 @@ enum Cmd {
     /// What it calls
     Callees(At),
     /// Supertypes
+    #[command(alias = "supertypes")]
     Supers(At),
     /// Subtypes
+    #[command(alias = "subtypes")]
     Subs(At),
     /// Errors and warnings; exits with 1 when there are errors
+    #[command(alias = "diagnostics", alias = "errors", alias = "lint")]
     Check {
         #[command(flatten)]
         files: Files,
@@ -116,6 +126,7 @@ enum Cmd {
         fail_on: String,
     },
     /// Quick fixes and refactorings at a place or for a range
+    #[command(alias = "fix", alias = "actions", alias = "refactor")]
     Fixes {
         /// A place, file:line, lines file:12-20, text on a line file:12:a + b, or
         /// file:12:5-14:20 up to and without the last column
@@ -139,6 +150,7 @@ enum Cmd {
         apply: bool,
     },
     /// Format files
+    #[command(alias = "fmt")]
     Format {
         #[command(flatten)]
         files: Files,
