@@ -56,8 +56,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached.
 
-Works for Go (`go test` of one package, `go run`, and programs that are built already) and for
-Node.js: plain JavaScript, TypeScript run directly, and compiled or bundled code
+Works for PHP and Go (see below) and Node.js: plain JavaScript, TypeScript run directly, and compiled or bundled code
 with source maps, also in processes that the command starts, such as those of test runners. Not in
 worker threads, Deno, Bun or browsers.
 
@@ -143,6 +142,9 @@ PHP 7.4 to 8.6, for projects with a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
+  `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
+  catches. `debug pause` needs Linux and Xdebug 3.5.
 
 Known gaps:
 
@@ -162,7 +164,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is shown; a refactoring that would break the project is refused with the error.
+  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  shown; a refactoring that would break the project is refused with the error.
 
 Known gaps:
 
@@ -170,7 +173,7 @@ Known gaps:
   `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
 - Changing a signature refuses where it can't be sure, for example when the result is used inside a
   larger expression. The message names the place.
-- The debugger runs one package's tests at a time. `eval` can call only functions that the program
+- The debugger runs `go test` of one package, `go run`, and programs that are built already. `eval` can call only functions that the program
   uses itself, and not on values that live on the stack. It has been tried on Linux only.
 - cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
 

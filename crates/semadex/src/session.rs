@@ -208,12 +208,15 @@ impl Session {
     }
 
     /// Diagnostics of the whole project in one request, by URI. `None` if the engine can't.
-    pub fn all_diagnostics(&self) -> Result<Option<HashMap<String, Vec<Value>>>> {
+    /// `files` are the ones that matter; an engine may tell about others as well.
+    pub fn all_diagnostics(&self, files: &[PathBuf]) -> Result<Option<HashMap<String, Vec<Value>>>> {
         if self.client.capabilities["diagnosticProvider"]["workspaceDiagnostics"] != json!(true) {
             return Ok(None);
         }
         let limit = Duration::from_secs(self.spec.load_timeout);
-        let mut r = self.client.request_within("workspace/diagnostic", json!({"previousResultIds": []}), limit)?;
+        let files: Vec<String> = files.iter().map(|f| text::uri(f)).collect();
+        let params = json!({"previousResultIds": [], "files": files});
+        let mut r = self.client.request_within("workspace/diagnostic", params, limit)?;
         let mut out: HashMap<String, Vec<Value>> = HashMap::new();
         for f in r["items"].as_array_mut().into_iter().flatten() {
             if let (Some(uri), Value::Array(items)) = (f["uri"].as_str().map(str::to_owned), f["items"].take()) {

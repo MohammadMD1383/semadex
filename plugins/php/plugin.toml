@@ -12,6 +12,14 @@ watch = ["composer.json", "composer.lock", "installed.json", ".phpantom.toml", "
 exclude = ['/vendor/']
 check = "certain"
 
+# Needs Xdebug 3 in the PHP that runs.
+[[debugger]]
+id = "xdebug"
+command = ["{plugin}/bin/semadex-php", "debug"]
+programs = ["php", "php7.4", "php8.0", "php8.1", "php8.2", "php8.3", "php8.4", "php8.5", "php8.6", "composer", "phpunit", "pest", "paratest", "codecept", "behat", "phpspec", "artisan", "console", "wp", "drush"]
+files = ["php", "phtml", "inc", "phpt"]
+launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+
 # Every task runs the project's own tools, so versions and rules are the project's.
 # Of several with one name, the first whose file exists wins.
 

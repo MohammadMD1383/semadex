@@ -118,6 +118,14 @@ impl Projects {
         out
     }
 
+    /// Every source file that a config includes.
+    pub fn covered(&mut self, root: &Path) -> Vec<PathBuf> {
+        let files = self.files.get_or_insert_with(|| scan(root));
+        let mut out: Vec<PathBuf> = files.iter().filter(|(_, owners)| !owners.is_empty()).map(|(f, _)| f.clone()).collect();
+        out.sort();
+        out
+    }
+
     fn owners(&self, file: &Path) -> &[PathBuf] {
         self.files.as_ref().and_then(|f| f.get(file)).map_or(&[], Vec::as_slice)
     }

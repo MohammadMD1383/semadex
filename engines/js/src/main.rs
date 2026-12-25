@@ -20,16 +20,19 @@ use docs::Docs;
 use projects::Projects;
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, PipeWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[global_allocator]
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
+/// The most that check a whole project.
+const THREADS: usize = 4;
 
 /// Deeply nested code recurses deeply, in tsrs and in our parser.
 const STACK: usize = 512 << 20;
@@ -132,6 +135,7 @@ impl Engine {
             }
             if self.initialize.get() == Some(&m["id"]) && m.get("result").is_some() {
                 m["result"]["capabilities"]["typeHierarchyProvider"] = json!(true);
+                m["result"]["capabilities"]["diagnosticProvider"]["workspaceDiagnostics"] = json!(true);
             }
         }
         self.to_core(&m);
@@ -185,6 +189,7 @@ impl Engine {
             | "textDocument/codeAction"
             | "codeAction/resolve"
             | "textDocument/documentSymbol"
+            | "workspace/diagnostic"
             | "textDocument/formatting" => {
                 let e = self.clone();
                 let run = move || {
@@ -243,6 +248,7 @@ impl Engine {
             "textDocument/codeAction" => Some(refactor::offer(self, p)),
             "codeAction/resolve" => refactor::resolve(self, p),
             "textDocument/diagnostic" => Some(self.diagnostics(p)),
+            "workspace/diagnostic" => Some(Ok(self.all_diagnostics(p))),
             "textDocument/documentSymbol" => Some(outline::symbols(self, p)),
             "textDocument/formatting" => format::with_project_tool(self, p["textDocument"]["uri"].as_str()?),
             _ => None,
@@ -311,6 +317,36 @@ impl Engine {
 
     /// A file that a tsconfig.json leaves out is checked with default options, which the
     /// project never asked for. Only its syntax errors are certain.
+    /// Checks many files without opening each, which takes longer than the check. Files outside of
+    /// every project are left out: only an open one is looked at.
+    fn all_diagnostics(&self, p: &Value) -> Value {
+        let mut files = self.projects.lock().unwrap().covered(self.root());
+        if let Some(wanted) = p["files"].as_array() {
+            let wanted: HashSet<PathBuf> = wanted.iter().filter_map(|u| text::path_of(u.as_str()?)).collect();
+            files.retain(|f| wanted.contains(f));
+        }
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut found = Vec::new();
+            while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let uri = text::uri(f);
+                // One that fails is missing from the answer, so it counts as not checked.
+                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}))));
+                if let Ok(Ok(mut r)) = r {
+                    found.push(json!({"uri": uri, "version": null, "kind": "full", "items": r["items"].take()}));
+                }
+            }
+            found
+        };
+        // Each has a type checker of its own, with its own memory.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+        let items: Vec<Value> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work).expect("a thread can start")).collect();
+            all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+        });
+        json!({"items": items})
+    }
+
     fn diagnostics(&self, p: &Value) -> Answer {
         let mut r = self.ask("textDocument/diagnostic", p.clone())?;
         if let Some(items) = r["items"].as_array_mut() {

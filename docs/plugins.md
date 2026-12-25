@@ -196,9 +196,10 @@ title. These help an agent:
 `"certain"`, says that every error reported is real but some may be missing; `check` then points to
 `verify`. **A false error is worse than a missing one**: an agent will try to fix it.
 
-A `workspace/diagnostic` report should list every file it checked, clean ones with no items, and all
-severities. Files it leaves out are asked for one by one, which is slow but never reports an unchecked
-file as clean.
+A `workspace/diagnostic` request has `files`, the URIs that matter, besides the standard's
+parameters; an engine can look at those only. The report should list every file it checked, clean ones
+with no items, and all severities. Files it leaves out are asked for one by one, which is slow but
+never reports an unchecked file as clean.
 
 `severity`, `code`, `source`, `message` and `relatedInformation` are passed on. Files that belong to
 several projects should be checked in each, with duplicates merged by the engine.

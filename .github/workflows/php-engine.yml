@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: php -v | grep -q Xdebug || (sudo apt-get update && sudo apt-get install -y php-cli php-xdebug)
       - run: engines/php/fetch.sh
       - run: cargo test --locked
         working-directory: engines/php
