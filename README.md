@@ -210,6 +210,12 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
   project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+- `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
+  code. What other modules could use is left out, unless you add `--public`.
+- `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
+  git shows as changed, since a commit (`--since`), or of files you name. It follows calls and
+  not only packages, so it often names a few tests where go would run all.
+- `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
   error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
