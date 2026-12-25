@@ -603,6 +603,15 @@ func (f *changeFile) identAt(rng protocol.Range) (inspector.Cursor, *ast.Ident, 
 // SemadexVerify refuses edits after which the project would not compile where it did before. It
 // checks the packages of the changed files and those that import them.
 func SemadexVerify(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) error {
+	contents, err := changedFiles(ctx, snapshot, changes)
+	if err != nil || contents == nil {
+		return err
+	}
+	return verify(ctx, snapshot, contents)
+}
+
+// changedFiles returns the files as they would be, or nil if files move or go.
+func changedFiles(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) (map[protocol.DocumentURI][]byte, error) {
 	contents := make(map[protocol.DocumentURI][]byte)
 	for _, ch := range changes {
 		switch {
@@ -614,21 +623,25 @@ func SemadexVerify(ctx context.Context, snapshot *cache.Snapshot, changes []prot
 			if !created {
 				fh, err := snapshot.ReadFile(ctx, uri)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if src, err = fh.Content(); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
+					return nil, err
 				}
 			}
 			after, _, err := protocol.ApplyEdits(protocol.NewMapper(uri, src), protocol.AsTextEdits(ch.TextDocumentEdit.Edits))
 			if err != nil {
-				return err
+				return nil, err
 			}
 			contents[uri] = after
 		default:
-			return nil // files that move or go
+			return nil, nil
 		}
 	}
+	return contents, nil
+}
+
+func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte) error {
 	preview, release := snapshot.SemadexPreview(ctx, contents)
 	defer release()
 	after, err := compileErrors(ctx, preview, contents)

@@ -214,7 +214,8 @@ title. These help an agent:
 A `workspace/diagnostic` request has `files`, the URIs that matter, besides the standard's
 parameters; an engine can look at those only. The report should list every file it checked, clean ones
 with no items, and all severities. Files it leaves out are asked for one by one, which is slow but
-never reports an unchecked file as clean.
+never reports an unchecked file as clean. A file that the language's own tools ignore, such as Go's
+`testdata`, can be listed with `"kind": "unchanged"`; it is counted, but not checked unless named.
 
 `severity`, `code`, `source`, `message` and `relatedInformation` are passed on. Files that belong to
 several projects should be checked in each, with duplicates merged by the engine.

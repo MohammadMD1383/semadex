@@ -723,7 +723,7 @@ impl Call<'_> {
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
         let mut whole = Vec::new();
-        let mut checked = 0;
+        let (mut checked, mut ignored) = (0, 0);
         let mut complete = true;
         for f in &files {
             let s = match self.ws.session_for_known(f, &mut synced) {
@@ -742,7 +742,12 @@ impl Call<'_> {
             let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
             // A file the report leaves out was not checked, which is not the same as clean.
             let found = match report {
-                Some(found) => found,
+                Some(Some(found)) => found,
+                Some(None) => {
+                    checked -= 1;
+                    ignored += 1;
+                    continue;
+                }
                 None => s.diagnostics(f)?,
             };
             items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
@@ -755,6 +760,9 @@ impl Call<'_> {
         v["worst"] = json!(worst);
         v["errors"] = json!(errors);
         v["files"] = json!(checked);
+        if ignored > 0 {
+            v["ignored"] = json!(ignored);
+        }
         v["complete"] = json!(complete);
         v["verify"] = json!(self.ws.tasks().iter().any(|t| t.name == "verify"));
         // A half-read project makes for wrong errors, so say it here.

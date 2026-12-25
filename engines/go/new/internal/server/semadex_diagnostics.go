@@ -5,7 +5,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -94,11 +96,33 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 		types[uri] = onlySyntax(types[uri])
 	}
 	ds := advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
+	if rel, err := filepath.Rel(snapshot.View().Root().Path(), uri.Path()); err == nil && mps[0].Name == "main" && ignoredByGo(rel) {
+		// A folder of samples, each a program of its own.
+		ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+			return d.Code == "DuplicateDecl" || d.Source == cache.ListError
+		})
+	}
 	if metadata.IsCommandLineArguments(mps[0].ID) {
 		alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
 		return outsideBuild(ctx, snapshot, fh, ds, alone)
 	}
 	return ds, nil
+}
+
+// pulledDiagnostics finds what the client was told when it asked. The server only remembers what it
+// sent by itself.
+func (s *server) pulledDiagnostics(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI, pd protocol.Diagnostic) []*cache.Diagnostic {
+	fh, err := snapshot.ReadFile(ctx, uri)
+	if err != nil {
+		return nil
+	}
+	ds, err := s.fileDiagnosticsOf(ctx, snapshot, fh)
+	if err != nil {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		return pd.MessageString() != strings.TrimSpace(d.Message) || protocol.CompareRange(pd.Range, d.Range) != 0 || pd.Source != string(d.Source)
+	})
 }
 
 // advice leaves out advice on generated files: nobody can follow it there.
@@ -135,11 +159,14 @@ func outsideBuild(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle,
 		return nil, err
 	}
 	msg := "not in the build"
+	if len(snapshot.View().EnvOverlay()) > 0 {
+		msg = "needs a C compiler for its system"
+	}
 	if c := buildConstraint(pgf); c != "" {
 		msg += " because of `" + c + "`"
 	}
 	if !alone {
-		msg += ", so only its syntax was checked; to check it, start semadex with GOFLAGS=-tags=... set"
+		msg += ", so only its syntax was checked"
 		ds = nil
 		for _, e := range pgf.ParseErr {
 			pos := pgf.Tok.Pos(min(max(e.Pos.Offset, 0), pgf.Tok.Size()))
@@ -207,12 +234,19 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 	jsonrpc2.Async(ctx)
 
 	all := make(diagMap)
-	for _, v := range s.session.Views() {
+	views := s.session.Views()
+	// A file that is open may have brought a build of its own. Those come after.
+	if usual := slices.DeleteFunc(slices.Clone(views), func(v *cache.View) bool { return len(v.EnvOverlay()) > 0 }); len(usual) > 0 {
+		views = usual
+	}
+	for _, v := range views {
 		snapshot, release, err := v.Snapshot()
 		if err != nil {
 			continue // shutting down
 		}
-		err = s.diagnoseWorkspace(ctx, snapshot, all)
+		if err = s.diagnoseWorkspace(ctx, snapshot, all); err == nil {
+			err = s.diagnoseOtherBuilds(ctx, snapshot, all)
+		}
 		release()
 		if err != nil {
 			return nil, err
@@ -230,7 +264,55 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 			},
 		})
 	}
+	// Go ignores some folders, often with code that is broken on purpose.
+	for _, uri := range s.ignoredFiles(ctx, views) {
+		if _, done := all[uri]; !done {
+			report.Items = append(report.Items, protocol.WorkspaceDocumentDiagnosticReport{
+				Value: protocol.WorkspaceUnchangedDocumentDiagnosticReport{
+					URI:                               uri,
+					UnchangedDocumentDiagnosticReport: protocol.UnchangedDocumentDiagnosticReport{Kind: string(protocol.DiagnosticUnchanged)},
+				},
+			})
+		}
+	}
 	return report, nil
+}
+
+func ignoredByGo(rel string) bool {
+	return slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), func(part string) bool {
+		return part == "testdata" || part != "" && (part[0] == '_' || part[0] == '.')
+	})
+}
+
+// ignoredFiles returns the Go files that are in no package: those in folders such as testdata, and
+// programs of their own, with `//go:build ignore`.
+func (s *server) ignoredFiles(ctx context.Context, views []*cache.View) []protocol.DocumentURI {
+	var out []protocol.DocumentURI
+	for _, v := range views {
+		root := v.Root().Path()
+		filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(path, ".s") {
+				out = append(out, protocol.URIFromPath(path)) // only the assembler can tell
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			uri := protocol.URIFromPath(path)
+			if err == nil && ignoredByGo(rel) || cache.SemadexAlone(ctx, s.session, v, uri) {
+				out = append(out, uri)
+			}
+			return nil
+		})
+	}
+	return out
 }
 
 func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
@@ -258,7 +340,10 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 	// The widest package per path is the one to analyze; see fileDiagnosticsOf.
 	widest := make(map[metadata.PackagePath]*metadata.Package)
 	mps = slices.DeleteFunc(mps, func(mp *metadata.Package) bool {
-		return !slices.ContainsFunc(mp.CompiledGoFiles, func(u protocol.DocumentURI) bool { return !snapshot.IgnoredFile(u) })
+		return !slices.ContainsFunc(mp.CompiledGoFiles, func(u protocol.DocumentURI) bool {
+			rel, err := filepath.Rel(snapshot.View().Root().Path(), u.Path())
+			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) // open files bring theirs
+		})
 	})
 	for _, mp := range mps {
 		if w := widest[mp.PkgPath]; w == nil || len(mp.CompiledGoFiles) > len(w.CompiledGoFiles) {
