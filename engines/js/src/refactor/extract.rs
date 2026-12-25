@@ -48,7 +48,7 @@ pub fn offered(f: &mut File, s: &Selection, name: Option<&str>) -> Vec<Refactori
     out
 }
 
-fn unique(f: &mut File, base: &str, at: P<Node>) -> String {
+pub fn unique(f: &mut File, base: &str, at: P<Node>) -> String {
     let mut n = base.to_owned();
     for i in 1.. {
         if !f.file.has_identifier(&n) && f.name_is_free(&n, &[at]) {
@@ -145,7 +145,7 @@ type Written = (String, Vec<P<Symbol>>);
 
 /// A type written out at `place`, and the type parameters around `at` that it needs and that
 /// don't exist there. `None` when it can't be written there.
-fn type_text(f: &mut File, t: P<Type>, place: P<Node>, at: P<Node>) -> Option<Written> {
+pub fn type_text(f: &mut File, t: P<Type>, place: P<Node>, at: P<Node>) -> Option<Written> {
     let symbols = P::new(RefCell::new(FxHashMap::default()));
     let node = f.checker.type_to_type_node_ex(t, Some(place), Flags::NoTruncation, InternalFlags::None, Some(symbols))?;
     let (mut own, mut names) = (Vec::new(), Vec::new());
@@ -247,7 +247,7 @@ fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> Resul
 }
 
 /// Turns `import("./a").A` into `A` and remembers to import it.
-fn shorten(f: &mut File, text: String, at: P<Node>, imports: &mut Vec<(String, String)>) -> String {
+pub fn shorten(f: &mut File, text: String, at: P<Node>, imports: &mut Vec<(String, String)>) -> String {
     let mut out = String::new();
     let mut rest = text.as_str();
     let start = if text.contains("import(\"") { "import(\"" } else { "import('" };
@@ -282,7 +282,7 @@ fn shorten(f: &mut File, text: String, at: P<Node>, imports: &mut Vec<(String, S
     out + rest
 }
 
-fn import_edit(f: &File, imports: &[(String, String)]) -> Option<Edit> {
+pub fn import_edit(f: &File, imports: &[(String, String)]) -> Option<Edit> {
     if imports.is_empty() {
         return None;
     }
@@ -369,10 +369,29 @@ fn before(e: P<Node>, facts: &Facts) -> Result<Before, Refusal> {
     Err("there is no place for a constant here".into())
 }
 
+/// Overloads stand together: the first one of a function, or the statement itself.
+pub fn first_overload(n: P<Node>) -> P<Node> {
+    let Some(p) = n.parent().filter(|p| p.can_have_statements()) else { return n };
+    let all = p.statements();
+    let Some(mut i) = all.iter().position(|&s| s == n) else { return n };
+    while i > 0 && all[i].kind() == Kind::FunctionDeclaration && all[i - 1].kind() == Kind::FunctionDeclaration && all[i - 1].body().is_none() {
+        i -= 1;
+    }
+    all[i]
+}
+
 /// Where a line can go in front of a statement: above the comments that belong to it.
-fn above(f: &File, s: P<Node>) -> usize {
+pub fn above(f: &File, s: P<Node>) -> usize {
     let mut at = f.line_start(f.start(s));
     let pos = super::offset(s.pos());
+    // The first comments of a file are often about the file, except its documentation of `s`.
+    let first = f.text[..at].strip_suffix('\n').filter(|t| pos == 0 && t.trim_end_matches('\r').ends_with("*/"));
+    if let Some(i) = first.and_then(|t| t.rfind("/**")).filter(|&i| begins_line(f, i)) {
+        let about_file = ["@license", "@file", "@module", "@packageDocumentation", "@jsx", "@overview", "Copyright"];
+        if !about_file.iter().any(|t| f.text[i..at].contains(t)) {
+            return f.line_start(i);
+        }
+    }
     while pos > 0 && at > pos {
         let previous = f.line_start(at - 1);
         if previous < pos || f.text[previous..at].trim().is_empty() {
@@ -383,7 +402,7 @@ fn above(f: &File, s: P<Node>) -> usize {
     at
 }
 
-fn begins_line(f: &File, at: usize) -> bool {
+pub fn begins_line(f: &File, at: usize) -> bool {
     f.text[f.line_start(at)..at].trim().is_empty()
 }
 
@@ -418,6 +437,7 @@ fn near_constant(f: &mut File, s: &Selection, facts: &Facts, e: P<Node>, name: &
     replaceable(e)?;
     no_directive(f, e)?;
     checks_for_later(f, s, true)?;
+    members_checked(f, s)?;
     let target = before(e, facts)?;
     let around = match target {
         Before::Statement(n) | Before::Bare(n) => n,
@@ -469,12 +489,7 @@ fn module_constant(f: &mut File, s: &Selection, facts: &Facts, e: P<Node>, name:
     let file = f.file.as_node();
     let top = ast::find_ancestor(e, |n| n.parent() == Some(file))?;
     // Overloads stay next to their function.
-    let all = f.file.statements().nodes();
-    let mut i = all.iter().position(|&n| n == top)?;
-    while i > 0 && all[i].kind() == Kind::FunctionDeclaration && all[i - 1].kind() == Kind::FunctionDeclaration && all[i - 1].body().is_none() {
-        i -= 1;
-    }
-    let top = all[i];
+    let top = first_overload(top);
     let nearest = before(e, facts);
     if matches!(nearest, Ok(Before::Statement(n)) if n == top) || !scope::is_pure(e) || facts.this.is_some() || facts.super_ || facts.arguments {
         return None;
@@ -663,6 +678,7 @@ impl Function {
         }
         let this = self.this(f, s, facts)?;
         checked_before(f, s)?;
+        members_checked(f, s)?;
         checks_for_later(f, s, false)?;
 
         // What the code uses from around it.
@@ -1136,6 +1152,24 @@ impl Checked {
         let here = f.checker.get_type_at_location(at);
         choice && !ast::is_write_access(at) && !here.flags().intersects(TypeFlags::Unit) && f.checker.type_to_string_exported(self.declared) != f.checker.type_to_string_exported(here)
     }
+}
+
+/// Taking `a` out of `a.b` loses what was found out about `a.b` before.
+fn members_checked(f: &mut File, s: &Selection) -> Result<(), Refusal> {
+    let Picked::Expression(e) = s.picked else { return Ok(()) };
+    let mut whole = e;
+    while let Some(p) = whole.parent().filter(|p| p.kind() == Kind::PropertyAccessExpression && is_head(*p, whole)) {
+        whole = p;
+    }
+    if f.js || whole == e {
+        return Ok(());
+    }
+    for c in checkable(f, &[whole]) {
+        if c.node.pos() <= e.pos() && c.node.end() > e.end() && c.is_narrowed(f, c.node) {
+            return Err(format!("`{}` was checked before; extract all of it", c.path));
+        }
+    }
+    Ok(())
 }
 
 /// A function does not know that `a.b` was found to be there before it was called.

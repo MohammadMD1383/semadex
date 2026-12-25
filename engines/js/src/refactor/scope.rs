@@ -63,6 +63,10 @@ impl Selection {
                     let list = n.statement_list().map_or(start..end, |l| super::offset(l.pos())..super::offset(l.end()));
                     let trim = |from: usize| from + f.text[from..].len() - f.text[from..].trim_start().len();
                     let (start, end) = (if start < list.start { trim(list.start) } else { start }, end.min(list.end));
+                    // The range can begin in the middle of a comment.
+                    let before = &f.text[super::offset(first.pos()).min(start)..start];
+                    let in_comment = before.rfind("/*").is_some_and(|i| !before[i..].contains("*/")) && start < f.start(first);
+                    let start = if in_comment { f.start(first) } else { start };
                     let whole = start <= f.start(first) && (end >= f.end(last) || f.end(last) == end + 1 && f.text[end..].starts_with(';'));
                     if whole {
                         let start = with_directive(f, start, first);

@@ -231,6 +231,20 @@ fn a_configured_formatter_is_used_or_asked_for() {
     assert_eq!(r[0]["newText"], "LET A\n");
 }
 
+fn applied(source: &str, edits: &Value) -> String {
+    let offset = |p: &Value| {
+        let line: usize = source.split_inclusive('\n').take(p["line"].as_u64().unwrap() as usize).map(str::len).sum();
+        line + p["character"].as_u64().unwrap() as usize
+    };
+    let mut edits: Vec<_> = edits.as_array().unwrap().iter().map(|t| (offset(&t["range"]["start"]), offset(&t["range"]["end"]), t["newText"].as_str().unwrap())).collect();
+    edits.sort();
+    let mut out = source.to_owned();
+    for (start, end, new) in edits.into_iter().rev() {
+        out.replace_range(start..end, new);
+    }
+    out
+}
+
 /// Puts the edits of the refactoring whose title begins with `title` into the text. What to
 /// refactor stands between `«` and `»`, and new code is called `fresh`. A refusal is an error.
 fn refactor(file: &str, marked: &str, title: &str) -> Result<String, String> {
@@ -261,16 +275,7 @@ fn refactor(file: &str, marked: &str, title: &str) -> Result<String, String> {
         action["data"]["newName"] = json!("fresh");
     }
     let edit = e.ask("codeAction/resolve", action)["edit"]["changes"][e.uri(file)].take();
-    let offset = |p: &Value| {
-        let line: usize = source.split_inclusive('\n').take(p["line"].as_u64().unwrap() as usize).map(str::len).sum();
-        line + p["character"].as_u64().unwrap() as usize
-    };
-    let mut edits: Vec<_> = edit.as_array().unwrap().iter().map(|t| (offset(&t["range"]["start"]), offset(&t["range"]["end"]), t["newText"].as_str().unwrap())).collect();
-    edits.sort();
-    let mut out = source.clone();
-    for (start, end, new) in edits.into_iter().rev() {
-        out.replace_range(start..end, new);
-    }
+    let out = applied(&source, &edit);
     let uri = e.uri(file);
     e.send(json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": out}]}}));
     assert_eq!(errors(&mut e), Vec::<Value>::new(), "{out}");
@@ -335,4 +340,74 @@ fn a_variable_is_inlined_with_the_parentheses_it_needs() {
     assert!(refused("let i = 0;\nconst j«» = i + 1;\ni++;\nconsole.log(j);\n").contains("depends on `i`"));
     assert!(refused("const l«»: number[] = [];\nl.push(1);\nconsole.log(l);\n").contains("anew each time"));
     assert!(refused("const a = 1;\nconst b«» = a + 1;\nexport function f(a: string) { return a + b; }\n").contains("means something else"));
+}
+
+#[test]
+fn a_type_is_extracted_with_the_type_parameters_it_needs() {
+    let alias = "Extract to type alias";
+    let out = refactor("a.ts", "/** Docs. */\nexport function f<T extends string, U>(a: «{ k: T }», b: U) {\n  return [a, b];\n}\n", alias).unwrap();
+    assert_eq!(out, "type fresh<T extends string> = { k: T };\n\n/** Docs. */\nexport function f<T extends string, U>(a: fresh<T>, b: U) {\n  return [a, b];\n}\n");
+    let out = refactor("a.ts", "export const a: «{\n  b: number;\n}» = { b: 1 };\n", "Extract to interface").unwrap();
+    assert_eq!(out, "interface fresh {\n  b: number;\n}\n\nexport const a: fresh = { b: 1 };\n");
+    let refused = |code: &str| refactor("a.ts", code, alias).unwrap_err();
+    assert!(refused("export type P<T> = { [K in «keyof T»]: T[K] };\n").contains("readonly"));
+    assert!(refused("export type E<T> = T extends («infer U»)[] ? U : never;\n").contains("infer"));
+    assert!(refused("export function f(a: number, b: «typeof a») { return a + b; }\n").contains("`a` is declared inside"));
+}
+
+#[test]
+fn quick_fixes_repair_the_error_they_belong_to() {
+    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
+    let mut e = Engine::on(&[("tsconfig.json", config), ("lib.ts", "export interface Options { kind: string; size: number; tags: string[]; run(a: string): void }\nexport class Total { x = 1 }\nexport const go = () => 1;\n")]);
+    let lib = "import { go } from \"./lib\";\ngo();\n";
+    let cases: Vec<(&str, String, String)> = [
+        ("Change to `length`", "export const n = [1].lenght;\n", "export const n = [1].length;\n"),
+        ("Change to `Total`", "import { Totl } from \"./lib\";\nexport const t = [Totl, { Totl }];\n", "import { Total } from \"./lib\";\nexport const t = [Total, { Totl: Total }];\n"),
+        ("Change to \"right\"", "export const a: \"left\" | \"right\" = \"rigth\";\n", "export const a: \"left\" | \"right\" = \"right\";\n"),
+        ("Make the function async", "export class A {\n  static f(): number {\n    return await 1;\n  }\n}\n", "export class A {\n  static async f(): Promise<number> {\n    return await 1;\n  }\n}\n"),
+        ("Import or export it as a type", "import { Options } from \"./lib\";\nexport let o: Options;\n", "import { type Options } from \"./lib\";\nexport let o: Options;\n"),
+        ("Call `super()` first", "class A {}\nexport class B extends A {\n  constructor() {}\n}\n", "class A {}\nexport class B extends A {\n  constructor() {\n    super();\n  }\n}\n"),
+        ("Say that `a`", "export class A {\n  a: number;\n}\n", "export class A {\n  a!: number;\n}\n"),
+        ("Let `a` be", "export class A {\n  a: () => void;\n}\n", "export class A {\n  a: (() => void) | undefined;\n}\n"),
+        ("Change `const` to `let`", "export function f() {\n  const a = 1;\n  a = 2;\n  return a;\n}\n", "export function f() {\n  let a = 1;\n  a = 2;\n  return a;\n}\n"),
+        ("Call the function", "declare function ok(): boolean;\nexport const a = () => { if (ok) return 1; return 2; };\n", "declare function ok(): boolean;\nexport const a = () => { if (ok()) return 1; return 2; };\n"),
+        ("Add `override`", "class A { m() {} }\nexport class B extends A {\n  public async m() {}\n}\n", "class A { m() {} }\nexport class B extends A {\n  public override async m() {}\n}\n"),
+        ("Remove `override`", "class A {}\nexport class B extends A {\n  override m() {}\n}\n", "class A {}\nexport class B extends A {\n  m() {}\n}\n"),
+        ("Add the missing properties", "import type { Options } from \"./lib\";\nexport const o: Options = {\n  kind: \"a\",\n};\n", "import type { Options } from \"./lib\";\nexport const o: Options = {\n  kind: \"a\",\n  size: 0,\n  tags: [],\n  run: () => { throw new Error(\"Not implemented\"); },\n};\n"),
+        ("Declare property `n`", "export class A {\n  m() {\n    this.n = 1;\n  }\n}\n", "export class A {\n  private n: number;\n  m() {\n    this.n = 1;\n  }\n}\n"),
+        ("Declare method `go`", "export class A {}\nconst name = \"x\";\nnew A().go(name, 1);\n", "export class A {\n    go(name: string, arg1: number): void {\n        throw new Error(\"Not implemented\");\n    }\n}\nconst name = \"x\";\nnew A().go(name, 1);\n"),
+        ("Implement the inherited", "abstract class A<T> {\n  abstract n: T;\n  protected abstract f(a: T, b?: string): Promise<T>;\n}\nexport class B extends A<number> {}\n", "abstract class A<T> {\n  abstract n: T;\n  protected abstract f(a: T, b?: string): Promise<T>;\n}\nexport class B extends A<number> {\n  n: number;\n\n  protected f(a: number, b?: string): Promise<number> {\n    throw new Error(\"Not implemented\");\n  }\n}\n"),
+        ("Remove unused `Total`", "import { go, Total } from \"./lib\";\ngo();\n", lib),
+        ("Remove unused", "import { Total } from \"./lib\";\nimport { go } from \"./lib\";\ngo();\n", lib),
+        ("Remove unused `a`", "import { go } from \"./lib\";\nconst a = go();\n", lib),
+        ("Remove unused `f`", "import { go } from \"./lib\";\n\n/** Docs. */\nfunction f() {}\n\ngo();\n", "import { go } from \"./lib\";\n\ngo();\n"),
+        ("Rename unused `a`", "export const f = (a: number, b: number) => b;\n", "export const f = (_a: number, b: number) => b;\n"),
+    ]
+    .iter()
+    .map(|(t, a, b)| (*t, a.to_string(), b.to_string()))
+    .collect();
+    let mut wrong = String::new();
+    for (i, (title, source, expected)) in cases.iter().enumerate() {
+        let file = format!("case{i}.ts");
+        std::fs::write(e.root.join(&file), source).unwrap();
+        e.open(&file);
+        let uri = e.uri(&file);
+        let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
+        let mut titles = Vec::new();
+        let mut out = None;
+        for d in problems.as_array().unwrap() {
+            let actions = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+            for a in actions.as_array().into_iter().flatten() {
+                let t = a["title"].as_str().unwrap();
+                titles.push(t.to_owned());
+                if t.starts_with(title) && out.is_none() {
+                    out = Some(applied(source, &a["edit"]["changes"][&uri]));
+                }
+            }
+        }
+        if out.as_ref() != Some(expected) {
+            wrong += &format!("{title}\n  offered {titles:?} for {problems}\n  got  {out:?}\n  want {expected:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

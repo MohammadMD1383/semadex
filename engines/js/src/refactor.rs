@@ -3,8 +3,10 @@
 //! stay as they were.
 
 mod extract;
+mod fixes;
 mod inline;
 mod scope;
+mod types;
 
 use crate::{Answer, Engine, failure, text};
 use scope::Selection;
@@ -184,6 +186,9 @@ fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result
 }
 
 fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring> {
+    if let Some(out) = types::offered(f, &range, name) {
+        return out;
+    }
     let mut out = inline::offered(f, &range);
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => out.extend(extract::offered(f, &s, name)),
@@ -205,11 +210,18 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
         Value::Array(a) => a,
         _ => Vec::new(),
     };
-    let wanted = p["context"]["only"].as_array();
-    if wanted.is_some_and(|w| !w.iter().filter_map(Value::as_str).any(|k| k.starts_with("refactor"))) {
+    let only = p["context"]["only"].as_array();
+    let wanted = |kind: &str| only.is_none_or(|w| w.iter().filter_map(Value::as_str).any(|k| k.starts_with(kind)));
+    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
+        out.extend(with_file(e, uri, |f| {
+            let found = fixes::offered(f, &p["context"]["diagnostics"]);
+            found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": changes(f, uri, x.edits)})).collect::<Vec<_>>()
+        })?);
+    }
+    if !wanted("refactor") {
         return Ok(out.into());
     }
-    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
     let found = with_file(e, uri, |f| all(f, bytes(f.text, &p["range"]), None))?;
     for r in found {
         let mut action = json!({"title": r.title, "kind": r.kind});
@@ -238,14 +250,18 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
         }
         let r = all(f, bytes(f.text, &data["range"]), name).into_iter().find(|r| r.id == id);
         let edits = r.ok_or_else(|| failure("the code has changed since this was offered"))?.outcome.map_err(failure)?;
-        let crlf = f.text.contains("\r\n");
-        let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
-        let edits: Vec<Value> = edits.into_iter().map(|e| json!({"range": text::range(f.text, e.at.start, e.at.end), "newText": lines(e.text)})).collect();
         let mut action = action.clone();
-        action["edit"] = json!({"changes": {uri: edits}});
+        action["edit"] = changes(f, uri, edits);
         Ok(action)
     })
     .and_then(|r| r))
+}
+
+fn changes(f: &File, uri: &str, edits: Vec<Edit>) -> Value {
+    let crlf = f.text.contains("\r\n");
+    let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
+    let edits: Vec<Value> = edits.into_iter().map(|e| json!({"range": text::range(f.text, e.at.start, e.at.end), "newText": lines(e.text)})).collect();
+    json!({"changes": {uri: edits}})
 }
 
 fn bytes(source: &str, range: &Value) -> Range<usize> {
