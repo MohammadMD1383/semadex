@@ -6855,7 +6855,7 @@ index 7202006..92718f9 100644
  // always compiled; the feature only makes its API public.
  #[cfg(feature = "semantic-export")]
 diff --git a/src/parser/ast_publish/globals.rs b/src/parser/ast_publish/globals.rs
-index 3f8c113..063c205 100644
+index 3f8c113..7689791 100644
 --- a/src/parser/ast_publish/globals.rs
 +++ b/src/parser/ast_publish/globals.rs
 @@ -251,7 +251,13 @@ impl Backend {
@@ -6869,7 +6869,7 @@ index 3f8c113..063c205 100644
 +                            .stub_function_index
 +                            .read()
 +                            .get(fqn.as_str())
-+                            .is_some_and(|stub| crate::stubs::is_bundled_extension_stub_file(stub))
++                            .is_some_and(|stub| !crate::stubs::is_unbundled_extension_stub_file(stub))
                          && !stubs.contains_uri(&update.uri)
                          && self
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
@@ -7225,6 +7225,23 @@ index a723490..c449487 100644
                      } else if *context == ClassRefContext::UseImport {
                          if !is_blade {
                              continue;
+diff --git a/src/stubs.rs b/src/stubs.rs
+index 6314042..fba133e 100644
+--- a/src/stubs.rs
++++ b/src/stubs.rs
+@@ -255,6 +255,12 @@ pub(crate) fn is_bundled_extension_stub_file(content: &str) -> bool {
+     embedded_file_index(content).is_some_and(|i| is_bundled_extension(STUB_FILE_EXTENSIONS[i]))
+ }
+ 
++/// Whether `content` is the stub file of an extension that doesn't come with
++/// PHP, so that what it declares may not be there.
++pub(crate) fn is_unbundled_extension_stub_file(content: &str) -> bool {
++    embedded_file_index(content).is_some_and(|i| !is_bundled_extension(STUB_FILE_EXTENSIONS[i]))
++}
++
+ /// Build a lookup table mapping class/interface/trait short names to their
+ /// embedded PHP source code.
+ ///
 diff --git a/src/symbol_map/extraction/expressions/calls.rs b/src/symbol_map/extraction/expressions/calls.rs
 index a020809..46b1b58 100644
 --- a/src/symbol_map/extraction/expressions/calls.rs
