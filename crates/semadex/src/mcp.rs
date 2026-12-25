@@ -51,17 +51,22 @@ fn flag(about: &str) -> Value {
     json!({"type": "boolean", "description": about})
 }
 
-const TOOLS: [Tool; 12] = [
+const TOOLS: [Tool; 13] = [
     Tool {
         name: "outline",
-        about: "Declarations in a file with their line ranges.",
-        schema: || schema(json!({"path": text("File")}), &["path"]),
+        about: "Declarations in a file or type, with lines.",
+        schema: || {
+            schema(
+                json!({"path": text("File or type name, also of libraries"), "inherited": flag("Add inherited ones")}),
+                &["path"],
+            )
+        },
         writes: false,
     },
     Tool {
         name: "search",
         about: "Find symbols by full or partial name across the project.",
-        schema: || schema(json!({"query": text("Name"), "kind": text("class, interface, method, function, field, ..."), "libraries": flag("Include libraries; default only when the project has no match"), "limit": limit()}), &["query"]),
+        schema: || schema(json!({"query": text("Name"), "kind": text("class, interface, method, function, field, ..."), "libraries": flag("Libraries too, even if the project has a match"), "limit": limit()}), &["query"]),
         writes: false,
     },
     Tool {
@@ -137,6 +142,21 @@ const TOOLS: [Tool; 12] = [
         writes: true,
     },
     Tool {
+        name: "debug",
+        about: "Run a program and stop in it. start runs command until a breakpoint (at), an uncaught exception or its end; then next, into, out, continue; eval expr; show another frame. Each stop shows code, variables and calls.",
+        schema: || {
+            let list = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
+            schema(
+                json!({"action": choice(&["start", "continue", "next", "into", "out", "pause", "wait", "show", "eval", "break", "clear", "stop"]),
+                    "command": list("Program and arguments"), "at": list("file:12, file:12 if n > 3, or file:12 log n, total to print values and go on"),
+                    "expr": text("For eval"), "frame": {"type": "integer"}, "all": flag("show library variables and calls too"),
+                    "throws": flag("Stop at caught exceptions too"), "timeout": {"type": "integer", "description": "Seconds to wait, default 30"}}),
+                &["action"],
+            )
+        },
+        writes: true,
+    },
+    Tool {
         name: "status",
         about: "Installed plugins, running engines and their memory.",
         schema: || schema(json!({}), &[]),
@@ -177,7 +197,9 @@ fn call(home: &Path, params: &Value) -> Result<Value, String> {
             Some(allowed) => match args["what"].as_str() {
                 Some(w) if allowed.contains(&json!(w)) => w,
                 None if name == "format" => "format",
-                _ => return Err(Error::usage(format!("`what` must be one of {}", json!(allowed)))),
+                _ => {
+                    return Err(Error::usage(format!("`what` must be one of {}", json!(allowed))));
+                }
             },
         };
         let v = daemon::call(&daemon::root_for(&project)?, op, &args)?;
@@ -216,8 +238,12 @@ pub fn serve(home: PathBuf) -> crate::error::Result<()> {
             write(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "not JSON"}}));
             continue;
         };
-        let Some(id) = m.get("id").cloned() else { continue };
-        let Some(method) = m["method"].as_str() else { continue };
+        let Some(id) = m.get("id").cloned() else {
+            continue;
+        };
+        let Some(method) = m["method"].as_str() else {
+            continue;
+        };
         let ok = |v: Value| json!({"jsonrpc": "2.0", "id": id, "result": v});
         match method {
             "initialize" => {
@@ -254,9 +280,9 @@ mod tests {
 
     #[test]
     fn the_tool_list_stays_small() {
-        // About 4 characters a token: under 1,700 tokens in every conversation.
+        // About 4 characters a token: under 2,000 tokens in every conversation.
         let n = list().to_string().len();
-        assert!(n < 6800, "{n} characters");
+        assert!(n < 8000, "{n} characters");
     }
 
     #[test]

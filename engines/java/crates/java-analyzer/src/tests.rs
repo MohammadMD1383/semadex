@@ -10727,3 +10727,33 @@ fn file_open_in_another_window_survives_unloading_its_project() {
     drop(other);
     daemon.join();
 }
+
+/// semadex: a search lists library classes without writing their source.
+#[test]
+fn library_symbols_are_placed_when_asked_for() {
+    let project = manual_project();
+    let mut client = Client::start(
+        &project.root,
+        json!({ "workspace": { "symbol": { "resolveSupport": { "properties": ["location.range"] } } } }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let found = client.request_raw("workspace/symbol", json!({ "query": "ArrayDeque" }));
+    let Some(symbol) = found
+        .as_array()
+        .and_then(|l| l.iter().find(|s| s["containerName"] == "java.util"))
+    else {
+        // 没有 JDK
+        return client.shutdown();
+    };
+    assert!(symbol["location"]["range"].is_null(), "{symbol}");
+    let symbol = client.request_raw("workspaceSymbol/resolve", symbol.clone());
+    let uri: Url = serde_json::from_value(symbol["location"]["uri"].clone()).unwrap();
+    let text = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    let line = symbol["location"]["range"]["start"]["line"]
+        .as_u64()
+        .unwrap();
+    let line = text.lines().nth(line as usize).unwrap();
+    assert!(line.contains("class ArrayDeque"), "{line}");
+    client.shutdown();
+}

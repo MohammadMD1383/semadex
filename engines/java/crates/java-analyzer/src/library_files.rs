@@ -94,7 +94,7 @@ pub struct LibraryFiles {
 }
 
 /// 桩代码的格式版本：生成规则（`ide::class_stub`）有变化时加一，让旧的缓存文件失效。
-const STUB_FORMAT: u32 = 5;
+const STUB_FORMAT: u32 = 7;
 
 fn fingerprint(path: &Path) -> String {
     fingerprint_salted(path, "")

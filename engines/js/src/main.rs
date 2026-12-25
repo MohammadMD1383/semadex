@@ -5,6 +5,7 @@
 //! are answered here, or held back until the projects they concern are loaded.
 
 mod commonjs;
+mod debug;
 mod docs;
 mod format;
 mod heritage;
@@ -279,6 +280,9 @@ impl Engine {
     /// project never asked for. Only its syntax errors are certain.
     fn diagnostics(&self, p: &Value) -> Answer {
         let mut r = self.ask("textDocument/diagnostic", p.clone())?;
+        if let Some(items) = r["items"].as_array_mut() {
+            items.extend(refactor::warnings(self, p));
+        }
         let semantic = |d: &Value| {
             let syntax = d["code"].as_i64().is_some_and(|c| (1000..2000).contains(&c) || (8000..9000).contains(&c));
             d["severity"].as_i64().unwrap_or(1) <= 2 && !syntax
@@ -302,6 +306,9 @@ fn main() {
     if std::env::args().any(|a| a == "--version") {
         println!("js-engine {} (tsrs 7.1.0, TypeScript 7.1.2)", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("debug") {
+        return debug::serve();
     }
     let (server_in, to_server) = std::io::pipe().expect("a pipe can be made");
     let (from_server, server_out) = std::io::pipe().expect("a pipe can be made");

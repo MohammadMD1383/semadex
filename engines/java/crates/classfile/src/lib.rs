@@ -354,6 +354,12 @@ impl ClassPath {
         self.containers[entry.container as usize].read_class(binary_name)
     }
 
+    /// semadex: see [`ClassContainer::read_code`].
+    pub fn read_code(&self, binary_name: &str) -> Option<Vec<u8>> {
+        let entry = self.classes.get(binary_name)?;
+        self.containers[entry.container as usize].read_code(binary_name)
+    }
+
     /// 从第 `container` 个容器读取类文件的原始字节。
     pub fn read_class_bytes_from(&self, container: u32, binary_name: &str) -> Option<Vec<u8>> {
         self.containers

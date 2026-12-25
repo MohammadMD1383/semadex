@@ -202,6 +202,9 @@ pub struct Config {
     pub code_action_disabled: bool,
     /// 客户端能用 `codeAction/resolve` 补上代码操作的 `edit`：列表里先不带修改
     pub code_action_resolve: bool,
+    /// semadex: the client asks for the place of a library class (`workspaceSymbol/resolve`) when it
+    /// needs it, so a search does not have to write its source.
+    pub symbol_resolve: bool,
 }
 
 impl Config {
@@ -240,7 +243,15 @@ impl Config {
             .and_then(|td| td.signature_help.as_ref())
             .and_then(|s| s.signature_information.as_ref());
 
+        let symbol_resolve = caps
+            .workspace
+            .as_ref()
+            .and_then(|w| w.symbol.as_ref())
+            .and_then(|s| s.resolve_support.as_ref())
+            .is_some_and(|r| r.properties.iter().any(|p| p == "location.range"));
+
         let mut config = Config {
+            symbol_resolve,
             user: UserConfig::default(),
             encoding,
             snippets: completion_item

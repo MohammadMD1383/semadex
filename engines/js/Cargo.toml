@@ -10,6 +10,7 @@ publish = false
 # tsrs publishes its internals without a stable interface, so its versions are exact.
 [dependencies]
 ignore = "0.4"
+libc = "0.2"
 mimalloc-safe = "0.1"
 oxc_allocator = "=0.164.0"
 oxc_ast = "=0.164.0"
@@ -24,6 +25,7 @@ tsrs_astnav = "=7.1.0"
 tsrs_checker = "=7.1.0"
 tsrs_compiler = "=7.1.0"
 tsrs_core = "=7.1.0"
+tsrs_lint = "=7.1.0"
 tsrs_lsp = "=7.1.0"
 tsrs_lsproto = "=7.1.0"
 tsrs_scanner = "=7.1.0"

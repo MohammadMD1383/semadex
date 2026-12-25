@@ -48,6 +48,12 @@ name = "test"                             # build, test, lint, format, verify, o
 when = "go.mod"                           # only if this file is in the project root
 command = ["go", "test", "./..."]
 problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
+show = true                               # optional: print the output when nothing failed, too
+
+[[task]]                # one task for each key of the object `scripts` in a JSON file
+name = "{script}"
+scripts = "package.json"
+command = ["npm", "run", "{script}"]
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
@@ -56,6 +62,40 @@ environment, so they find the project's own tools. `problems` are regular expres
 groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
 one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable
 check the language has, the real compiler if there is one, without producing artefacts.
+
+## Debuggers
+
+A plugin brings a debugger by naming a program that speaks the
+[Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) on stdin and stdout:
+
+```toml
+[[debugger]]
+id = "go"
+command = ["{plugin}/bin/dlv", "dap"]
+programs = ["go", "dlv"]                  # first words of commands it can debug
+files = ["go"]                            # or: extensions of the files with breakpoints; tried first
+launch = { mode = "exec", program = "{program}", args = "{args}", cwd = "{cwd}", env = "{env}" }
+```
+
+`launch` holds the arguments of the `launch` request. In it `{command}` is the command to debug as a
+list, `{args}` the same without the first word, `{env}` an object with its environment, `{program}`
+the first word, and `{cwd}` the folder. The adapter starts the program and ends it, with everything
+it started, on `disconnect` and when its stdin closes.
+
+The core sends `initialize`, `launch`, `setBreakpoints` for each file after the event `initialized`,
+`setExceptionBreakpoints` with the filters that are on by default or named `uncaught`,
+`configurationDone`, and then `continue`, `next`, `stepIn`, `stepOut`, `pause`, `threads`,
+`stackTrace`, `scopes`, `variables` and `evaluate` as the user asks. It relies on these:
+
+- The first scope holds the local variables. Later ones marked `expensive` are shown only on request.
+- `value` is the whole value on a few levels, such as `Cart { items: [ { price: 2 } ] }`. An agent
+  can't click to open it. `variablesReference` is followed only after `evaluate`, one level deep.
+- What a breakpoint with a `logMessage` prints is an `output` event with category `console`, and
+  the `source` and `line` of the breakpoint.
+- `breakpoint` events say when a breakpoint finds its code later, and `stopped` has
+  `hitBreakpointIds`. Otherwise the report at the end calls it not reached.
+
+`crates/semadex/examples/toy_debugger.rs` does it in 100 lines.
 
 ## What the core promises an engine
 
@@ -107,6 +147,12 @@ Agents name symbols instead of counting columns. The core turns a name into a po
   engine's `name` and `containerName` decide, compared from the innermost part outwards. `.`, `#`, `\` and `::` separate parts. `name` may be the
   whole name (`App\User::find`); a container that it repeats is ignored. A symbol without a real
   position is looked up in its file's outline.
+- Libraries work the same way. Listing them must be cheap, so give a library symbol a `location` with
+  only a `uri` and announce `workspaceSymbolProvider.resolveProvider`: the core asks
+  `workspaceSymbol/resolve` for the few it needs, and the engine unpacks or decompiles then. A member
+  that its type doesn't declare is looked up in the supertypes, through `typeHierarchy/*`.
+- A library declaration whose code the engine can't show has `/* compiled code */` for a body. `body`
+  then asks the other engines, which is how a Kotlin class gets its code from the Java decompiler.
 - `path/to/file#name` or `path/to/file#Outer.name` goes through that file's `documentSymbol`, so
   languages without qualified names need nothing extra.
 

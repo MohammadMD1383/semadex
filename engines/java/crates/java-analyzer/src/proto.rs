@@ -414,6 +414,13 @@ pub struct NavLocation {
     pub focus_range: Range,
 }
 
+impl NavLocation {
+    /// semadex: where the name is.
+    pub fn focus(self) -> lsp_types::Location {
+        lsp_types::Location::new(self.url, self.focus_range)
+    }
+}
+
 /// 解析跳转目标的位置。依赖库里的目标会在这里被物化成文件（可能涉及解压）。
 pub fn nav_location(
     snap: &Snapshot,
@@ -604,6 +611,22 @@ pub fn symbol_information(
             range: location.focus_range,
         },
         container_name: nav.container.clone(),
+    }
+}
+
+/// semadex: a symbol whose place may still have to be asked for, with `data`.
+pub fn workspace_symbol(
+    nav: &NavigationTarget,
+    location: lsp_types::OneOf<lsp_types::Location, lsp_types::WorkspaceLocation>,
+    data: Option<serde_json::Value>,
+) -> lsp_types::WorkspaceSymbol {
+    lsp_types::WorkspaceSymbol {
+        name: nav.name.to_string(),
+        kind: symbol_kind(nav.kind),
+        tags: tags(nav.deprecated),
+        container_name: nav.container.clone(),
+        location,
+        data,
     }
 }
 

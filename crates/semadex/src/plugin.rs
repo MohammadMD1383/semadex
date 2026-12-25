@@ -18,6 +18,8 @@ pub struct Plugin {
     pub engines: Vec<EngineSpec>,
     #[serde(default, rename = "task")]
     pub tasks: Vec<TaskSpec>,
+    #[serde(default, rename = "debugger")]
+    pub debuggers: Vec<DebuggerSpec>,
     /// The folder the manifest was read from.
     #[serde(skip)]
     pub dir: PathBuf,
@@ -95,6 +97,69 @@ pub struct TaskSpec {
     /// Regular expressions with the groups `file`, `line`, `col`, `severity` and `message`.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// A JSON file in the project root with an object `scripts`. The task stands for one task for
+    /// each of them, and `{script}` in `name` and `command` for its name.
+    #[serde(default)]
+    pub scripts: Option<String>,
+    /// The output is what the task is for, so it is shown when nothing failed, too.
+    #[serde(default)]
+    pub show: bool,
+}
+
+/// A debug adapter.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DebuggerSpec {
+    pub id: String,
+    /// Program and arguments. `{plugin}` is the plugin's folder.
+    pub command: Vec<String>,
+    /// Programs it debugs, by the first word of the command to debug.
+    #[serde(default)]
+    pub programs: Vec<String>,
+    /// Extensions of the files its breakpoints are in.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Arguments of the `launch` request. `{command}`, `{args}` and `{env}` as a whole value are
+    /// the command to debug, what follows its first word, and its environment; `{program}` is
+    /// the first word and `{cwd}` the folder.
+    pub launch: toml::Table,
+}
+
+impl DebuggerSpec {
+    /// The arguments of `launch` for a command.
+    pub fn launch(&self, command: &[String], cwd: &str, env: &serde_json::Value) -> serde_json::Value {
+        fn fill(v: &toml::Value, whole: &dyn Fn(&str) -> Option<serde_json::Value>, part: &dyn Fn(&str) -> String) -> serde_json::Value {
+            match v {
+                toml::Value::String(s) => whole(s).unwrap_or_else(|| part(s).into()),
+                toml::Value::Array(a) => a.iter().map(|v| fill(v, whole, part)).collect(),
+                toml::Value::Table(t) => t.iter().map(|(k, v)| (k.clone(), fill(v, whole, part))).collect(),
+                v => serde_json::to_value(v).unwrap_or_default(),
+            }
+        }
+        let whole = |s: &str| match s {
+            "{command}" => Some(command.into()),
+            "{args}" => Some(command[1..].into()),
+            "{env}" => Some(env.clone()),
+            _ => None,
+        };
+        let part = |s: &str| s.replace("{program}", &command[0]).replace("{cwd}", cwd);
+        fill(&toml::Value::Table(self.launch.clone()), &whole, &part)
+    }
+}
+
+impl TaskSpec {
+    /// The tasks this one stands for in a project.
+    pub fn in_project(&self, root: &Path) -> Vec<TaskSpec> {
+        if self.when.as_ref().is_some_and(|w| !root.join(w).exists()) {
+            return Vec::new();
+        }
+        let Some(file) = &self.scripts else { return vec![self.clone()] };
+        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+        let names = json["scripts"].as_object().into_iter().flatten().map(|(name, _)| name);
+        let fill = |s: &String, name: &str| s.replace("{script}", name);
+        names.map(|n| TaskSpec { name: fill(&self.name, n), command: self.command.iter().map(|c| fill(c, n)).collect(), ..self.clone() }).collect()
+    }
 }
 
 impl EngineSpec {
@@ -154,11 +219,15 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
             regex_lite::Regex::new(r).map_err(|e| bad(format!("task `{}`: {e}", t.name)))?;
         }
     }
+    if let Some(d) = p.debuggers.iter().find(|d| d.command.is_empty() || d.programs.is_empty() && d.files.is_empty()) {
+        return Err(bad(format!("debugger `{}` needs a command, and programs or files", d.id)));
+    }
     p.dir = dir.to_owned();
     let here = dir.display().to_string();
     let expand = |s: &mut String| *s = s.replace("{plugin}", &here);
     p.engines.iter_mut().flat_map(|e| e.command.iter_mut().chain(e.env.values_mut())).for_each(expand);
     p.tasks.iter_mut().flat_map(|t| t.command.iter_mut()).for_each(expand);
+    p.debuggers.iter_mut().flat_map(|d| d.command.iter_mut()).for_each(expand);
     Ok(p)
 }
 

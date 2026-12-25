@@ -199,14 +199,13 @@ impl Workspace {
         self.failures.lock().unwrap().clone()
     }
 
-    pub fn tasks(&self) -> Vec<&TaskSpec> {
-        let mut out: Vec<&TaskSpec> = Vec::new();
+    /// The tasks of this project. The first of a plugin's tasks with one name wins.
+    pub fn tasks(&self) -> Vec<TaskSpec> {
+        let mut out: Vec<TaskSpec> = Vec::new();
         for p in &self.plugins {
-            let mut taken: Vec<&str> = Vec::new();
-            for t in &p.tasks {
-                let applies = t.when.as_ref().is_none_or(|w| self.root.join(w).exists());
-                if applies && !taken.contains(&t.name.as_str()) {
-                    taken.push(&t.name);
+            let from = out.len();
+            for t in p.tasks.iter().flat_map(|t| t.in_project(&self.root)) {
+                if !out[from..].iter().any(|o| o.name == t.name) {
                     out.push(t);
                 }
             }
@@ -313,40 +312,216 @@ impl Workspace {
     }
 
     fn find_query(&self, q: &SymbolQuery) -> Result<Vec<Hit>> {
-        let mut hits: Vec<Hit> = Vec::new();
-        let mut by_engine = Vec::new();
-        for s in self.all_sessions()? {
-            let ask = |name: &str| s.query("workspace/symbol", json!({"query": name}));
-            for sym in ask(q.name())?.as_array().into_iter().flatten() {
-                if q.matches(sym["name"].as_str().unwrap_or(""), sym["containerName"].as_str().unwrap_or("")) {
-                    let (uri, start) = (sym["location"]["uri"].as_str(), &sym["location"]["range"]["start"]);
-                    if !self.add_hit(&mut hits, uri, start, q.name())
-                        && let Some(p) = uri.and_then(text::path_of).filter(|p| p.is_file())
-                    {
-                        // The engine knows the file and not yet the place in it.
-                        self.members(&s, &p, q, &mut hits)?;
-                    }
-                }
+        let mut by_engine = self.find_named(q)?;
+        // Engines may list only types; then look for the member inside its type.
+        if by_engine.iter().all(|(_, l)| l.is_empty())
+            && let Some(outer) = q.outer()
+        {
+            for (s, types) in self.find_named(&outer)? {
+                let hits = self.members_of(&s, types, q)?;
+                by_engine.push((s, hits));
             }
-            // Engines may list only types; then look for the member inside its type.
-            if hits.is_empty() && let Some(owner) = q.owner() {
-                let mut files: Vec<PathBuf> = Vec::new();
-                let outer = SymbolQuery { path: q.path[..q.path.len() - 1].to_vec(), params: None };
-                for sym in ask(owner)?.as_array().into_iter().flatten() {
-                    if outer.matches(sym["name"].as_str().unwrap_or(""), sym["containerName"].as_str().unwrap_or(""))
-                        && let Some(p) = sym["location"]["uri"].as_str().and_then(text::path_of)
-                        && !files.contains(&p)
-                    {
-                        files.push(p);
-                    }
-                }
-                for p in files.iter().filter(|p| p.starts_with(&self.root)) {
-                    self.members(&s, p, q, &mut hits)?;
-                }
-            }
-            by_engine.push((s, std::mem::take(&mut hits)));
         }
         self.narrow(by_engine, q)
+    }
+
+    /// What `workspace/symbol` knows by this name, by engine.
+    fn find_named(&self, q: &SymbolQuery) -> Result<Vec<(Arc<Session>, Vec<Hit>)>> {
+        let mut found = Vec::new();
+        for s in self.all_sessions()? {
+            let mut list = s.query("workspace/symbol", json!({"query": q.name()}))?;
+            let list = list.as_array_mut().map(std::mem::take).unwrap_or_default();
+            found.extend(list.into_iter().filter(|x| q.matches(name_of(x), container_of(x))).map(|x| (s.clone(), x)));
+        }
+        // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`.
+        if q.path.len() > 1 && found.iter().any(|(_, x)| full_path(name_of(x), container_of(x)) == q.path) {
+            found.retain(|(_, x)| full_path(name_of(x), container_of(x)) == q.path);
+        }
+        // A name such as `Builder` can be in every library, and placing them all takes long.
+        let far = |x: &Value| x["location"]["range"].is_null();
+        let mut names: Vec<String> = found.iter().filter(|(_, x)| far(x)).map(|(_, x)| full_path(name_of(x), container_of(x)).join(".")).collect();
+        names.sort();
+        names.dedup();
+        if names.len() > 1 && !found.iter().any(|(_, x)| self.is_own(x)) {
+            let mut e = Error::new(Kind::Ambiguous, format!("{} libraries have a `{}`; use the full name", names.len(), q.name()));
+            e.candidates = names;
+            return Err(e);
+        }
+        let mut out: Vec<(Arc<Session>, Vec<Hit>)> = Vec::new();
+        for (s, x) in self.place_symbols(found)? {
+            if out.last().is_none_or(|(l, _)| !Arc::ptr_eq(l, &s)) {
+                out.push((s.clone(), Vec::new()));
+            }
+            let hits = &mut out.last_mut().expect("just added").1;
+            let (uri, start) = (x["location"]["uri"].as_str(), &x["location"]["range"]["start"]);
+            if !self.add_hit(hits, uri, start, q.name())
+                && let Some(p) = uri.and_then(text::path_of).filter(|p| p.is_file())
+            {
+                // The engine knows the file and not yet the place in it.
+                self.members(&s, &p, q, hits)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Leaves the project's own symbols where there are any. Else asks for the places engines hold
+    /// back, since finding one may mean decompiling the class, and leaves each file to its own engine.
+    fn place_symbols(&self, mut found: Vec<(Arc<Session>, Value)>) -> Result<Vec<(Arc<Session>, Value)>> {
+        if found.iter().any(|(_, x)| self.is_own(x)) {
+            found.retain(|(_, x)| self.is_own(x));
+            return Ok(found);
+        }
+        for (s, x) in &mut found {
+            self.ask_place(s, x)?;
+        }
+        found.retain(|(_, x)| !x["location"]["range"].is_null());
+        if found.iter().any(|(s, x)| self.is_natural(s, x)) {
+            found.retain(|(s, x)| self.is_natural(s, x));
+        }
+        Ok(found)
+    }
+
+    /// Places one symbol that several engines may know, by the engine that has a file of its own for it.
+    pub fn place_one(&self, by: Vec<(Arc<Session>, Value)>) -> Result<Option<Value>> {
+        let mut first = None;
+        for (s, mut x) in by {
+            self.ask_place(&s, &mut x)?;
+            if x["location"]["range"].is_null() {
+                continue;
+            }
+            if self.is_natural(&s, &x) {
+                return Ok(Some(x));
+            }
+            first.get_or_insert(x);
+        }
+        Ok(first)
+    }
+
+    /// The declaration at a place of a library file, in the file another engine shows of the same class.
+    pub fn same_in_other_engine(&self, s: &Session, content: &str, tree: &Value, place: &Place) -> Result<Option<Place>> {
+        let chain = declarations_at(tree, (place.line as u64, place.character as u64));
+        let (Some(own), false) = (chain.last(), place.path.starts_with(&self.root)) else { return Ok(None) };
+        let package = content.lines().find_map(|l| l.strip_prefix("package ")).unwrap_or("").trim_end_matches(';');
+        let mut path: Vec<String> = package.split('.').filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        path.extend(chain.iter().map(|x| bare(name_of(x)).to_owned()));
+        if chain.len() == 1 {
+            // A function outside any class is a member of a class named after its file.
+            let file = place.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            path.insert(path.len() - 1, file);
+        }
+        let signature = if name_of(own).contains('(') { name_of(own) } else { own["detail"].as_str().unwrap_or("") };
+        let want = parameters(signature);
+        let outer = SymbolQuery { path: path[..path.len() - 1].to_vec(), params: None };
+        for other in self.sessions().into_iter().filter(|o| o.spec.id != s.spec.id && o.client.supports("workspaceSymbolProvider")) {
+            let list = other.query("workspace/symbol", json!({"query": outer.name()}))?;
+            let same = |x: &&Value| full_path(name_of(x), container_of(x)) == outer.path;
+            let Some(mut found) = list.as_array().and_then(|l| l.iter().find(same)).cloned() else { continue };
+            self.ask_place(&other, &mut found)?;
+            let Some(file) = found["location"]["uri"].as_str().and_then(text::path_of).filter(|_| self.is_natural(&other, &found)) else {
+                continue;
+            };
+            let name = path.last().map_or("", String::as_str);
+            let mut letters = name.chars();
+            let accessor: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+            for name in [name.to_owned(), format!("get{accessor}")] {
+                let q = SymbolQuery { path: vec![outer.name().to_owned(), name], params: None };
+                let mut hits = Vec::new();
+                self.members(&other, &file, &q, &mut hits)?;
+                self.describe(&other, &mut hits)?;
+                let alike = |h: &Hit| match (&want, h.signature.as_deref().and_then(parameters)) {
+                    (Some(w), Some(h)) if w.len() == h.len() => w.iter().zip(&h).filter(|(w, h)| like_types(w, h)).count() + 1,
+                    (None, Some(h)) if h.is_empty() => 1,
+                    _ => 0,
+                };
+                let best = hits.iter().map(alike).max().unwrap_or(0);
+                hits.retain(|h| best > 0 && alike(h) == best);
+                if hits.len() == 1 {
+                    return Ok(hits.pop().map(|h| h.place));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn ask_place(&self, s: &Session, symbol: &mut Value) -> Result<()> {
+        if symbol["location"]["range"].is_null()
+            && s.client.capabilities["workspaceSymbolProvider"]["resolveProvider"] == json!(true)
+        {
+            *symbol = s.query("workspaceSymbol/resolve", symbol.clone())?;
+        }
+        Ok(())
+    }
+
+    /// The Kotlin engine can show a Java class; the Java engine does it better.
+    fn is_natural(&self, s: &Session, symbol: &Value) -> bool {
+        let path = symbol["location"]["uri"].as_str().and_then(text::path_of);
+        path.is_some_and(|p| self.specs().find(|e| e.language_of(&p).is_some()).is_some_and(|e| e.id == s.spec.id))
+    }
+
+    /// Whether a symbol is of the project and not of a library.
+    pub fn is_own(&self, symbol: &Value) -> bool {
+        let at = &symbol["location"];
+        !at["range"].is_null() && at["uri"].as_str().and_then(text::path_of).is_some_and(|p| p.starts_with(&self.root))
+    }
+
+    /// Finds a member in the files of its type, else in those of the supertypes it is inherited from.
+    fn members_of(&self, s: &Session, types: Vec<Hit>, q: &SymbolQuery) -> Result<Vec<Hit>> {
+        let mut hits = Vec::new();
+        let mut files: Vec<&Path> = types.iter().map(|t| t.place.path.as_path()).collect();
+        files.dedup();
+        for f in files {
+            self.members(s, f, q, &mut hits)?;
+        }
+        for t in &types {
+            if !hits.is_empty() {
+                break;
+            }
+            for (name, place) in self.supertypes(s, &t.place)? {
+                let inherited = SymbolQuery { path: vec![name, q.name().to_owned()], params: q.params.clone() };
+                self.members(s, &place.path, &inherited, &mut hits)?;
+                if !hits.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Every supertype of the type at a place, nearest first.
+    pub fn supertypes(&self, s: &Session, place: &Place) -> Result<Vec<(String, Place)>> {
+        let mut out: Vec<(String, Place)> = Vec::new();
+        if !s.client.supports("typeHierarchyProvider") {
+            return Ok(out);
+        }
+        s.open(&place.path)?;
+        let at =
+            json!({"textDocument": {"uri": text::uri(&place.path)}, "position": text::position(place.line, place.character)});
+        let start = s.query("textDocument/prepareTypeHierarchy", at)?;
+        let mut queue: std::collections::VecDeque<Value> = start.as_array().into_iter().flatten().take(1).cloned().collect();
+        while let Some(item) = queue.pop_front() {
+            for up in s.query("typeHierarchy/supertypes", json!({"item": item}))?.as_array().into_iter().flatten() {
+                let Some(path) = up["uri"].as_str().and_then(text::path_of) else {
+                    continue;
+                };
+                let number = |k: &str| up["selectionRange"]["start"][k].as_u64().unwrap_or(0) as usize;
+                let (line, character) = (number("line"), number("character"));
+                if out.iter().any(|(_, p)| p.path == path && p.line == line) {
+                    continue;
+                }
+                let name = up["name"].as_str().unwrap_or("");
+                out.push((last_part(name), Place { path, line, character }));
+                queue.push_back(up.clone());
+            }
+        }
+        // Everything has `Object`; what comes from it is the least telling.
+        let (last, mut out): (Vec<_>, Vec<_>) = out.into_iter().partition(|(n, _)| matches!(n.as_str(), "Object" | "Any"));
+        out.extend(last);
+        Ok(out)
+    }
+
+    /// Places of the symbols a full or short name can mean.
+    pub fn places(&self, given: &str) -> Result<Vec<Place>> {
+        Ok(self.find_symbol(given)?.into_iter().map(|h| h.place).collect())
     }
 
     /// Settles between symbols of one name: the project's own win over a library's, a type wins
@@ -381,7 +556,7 @@ impl Workspace {
     /// Fills in kind and signature from the outline of each hit's file.
     fn describe(&self, s: &Session, hits: &mut [Hit]) -> Result<()> {
         let files: std::collections::BTreeSet<PathBuf> = hits.iter().map(|h| h.place.path.clone()).collect();
-        for path in files.iter().filter(|p| p.starts_with(&self.root)) {
+        for path in files.iter().take(20) {
             s.open(path)?;
             let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
             let mut all = Vec::new();
@@ -405,22 +580,30 @@ impl Workspace {
 
     /// False when the name is not where the engine says.
     fn add_hit(&self, hits: &mut Vec<Hit>, uri: Option<&str>, start: &Value, name: &str) -> bool {
-        let Some(path) = uri.and_then(text::path_of) else { return false };
+        let Some(path) = uri.and_then(text::path_of) else {
+            return false;
+        };
         // The other engine knows the declaration itself.
         if self.is_stub(&path) {
             return true;
         }
-        let Ok(content) = session::read(&path) else { return false };
+        let Ok(content) = session::read(&path) else {
+            return false;
+        };
         let first = start["line"].as_u64().unwrap_or(0) as usize;
         let other = name.strip_prefix('$').map_or_else(|| format!("${name}"), str::to_owned);
         // Some engines give the start of the declaration, annotations included: move to the name.
         for n in first..first + 12 {
-            let Some(l) = text::line(&content, n) else { break };
+            let Some(l) = text::line(&content, n) else {
+                break;
+            };
             let from = if n == first { start["character"].as_u64().unwrap_or(0) as usize } else { 0 };
             let skip = text::from_utf16(l, from) - 1;
             let rest: String = l.chars().skip(skip).collect();
             for name in [name, &other] {
-                let Some(c) = text::find_word(&rest, name) else { continue };
+                let Some(c) = text::find_word(&rest, name) else {
+                    continue;
+                };
                 hits.push(Hit {
                     label: format!("{}:{}:{name}", self.shown(&path), n + 1),
                     place: Place { path, line: n, character: text::to_utf16(l, skip + c) },
@@ -502,6 +685,35 @@ struct Member {
     at: Value,
 }
 
+fn name_of(symbol: &Value) -> &str {
+    symbol["name"].as_str().unwrap_or("")
+}
+
+fn container_of(symbol: &Value) -> &str {
+    symbol["containerName"].as_str().unwrap_or("")
+}
+
+/// The smallest symbol of a document symbol tree around a place.
+pub fn declaration_at(tree: &Value, at: (u64, u64)) -> Option<&Value> {
+    declarations_at(tree, at).pop()
+}
+
+/// The symbols around a place, outermost first.
+fn declarations_at(tree: &Value, at: (u64, u64)) -> Vec<&Value> {
+    let pos = |p: &Value| (p["line"].as_u64().unwrap_or(0), p["character"].as_u64().unwrap_or(0));
+    let around = |s: &&Value| {
+        let r = s.get("range").unwrap_or(&s["location"]["range"]);
+        pos(&r["start"]) <= at && at <= pos(&r["end"])
+    };
+    let mut out = Vec::new();
+    let mut level = tree;
+    while let Some(s) = level.as_array().and_then(|l| l.iter().find(around)) {
+        out.push(s);
+        level = &s["children"];
+    }
+    out
+}
+
 /// Flattens a document symbol tree.
 fn collect(tree: &Value, container: &str, out: &mut Vec<Member>) {
     for s in tree.as_array().into_iter().flatten() {
@@ -531,6 +743,20 @@ fn parameters(signature: &str) -> Option<Vec<String>> {
         (depth == 0).then_some(from + i)
     })?;
     Some(split_types(&signature[from..to]).into_iter().map(str::to_owned).collect())
+}
+
+/// Whether `i: Int?` of one language can be `int i` of another.
+fn like_types(a: &str, b: &str) -> bool {
+    let plain = |t: &str| {
+        let words = |t: &str| -> Vec<String> {
+            let t = t.replace(['?', '[', ']'], " ").replace("Array<", " ").to_lowercase();
+            t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+        };
+        words(t)
+    };
+    let same = |x: &str, y: &str| x == y || matches!((x, y), ("any", "object") | ("object", "any") | ("int", "integer") | ("integer", "int"));
+    let (a, b) = (plain(a), plain(b));
+    a.iter().any(|x| b.iter().any(|y| same(x, y)))
 }
 
 /// Compares parameter types by simple name, in the `Type name` and the `name: Type` order.
@@ -625,6 +851,12 @@ impl SymbolQuery {
 
     fn owner(&self) -> Option<&str> {
         self.path.iter().rev().nth(1).map(String::as_str)
+    }
+
+    /// What the member is asked for in.
+    fn outer(&self) -> Option<SymbolQuery> {
+        self.owner()?;
+        Some(SymbolQuery { path: self.path[..self.path.len() - 1].to_vec(), params: None })
     }
 
     /// `Outer$Inner` read as Java's binary name for `Outer.Inner`. In other languages `$` is a letter.

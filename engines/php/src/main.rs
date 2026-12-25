@@ -14,15 +14,17 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use phpantom_lsp::Backend;
+use tokio::sync::watch;
 use tower_lsp_server::gen_lsp_types::*;
-use tower_lsp_server::jsonrpc::{Request, Response, Result};
+use tower_lsp_server::jsonrpc::{Error, ErrorCode, Request, Response, Result};
 use tower_lsp_server::{ExitedError, LanguageServer, LspService, Server};
 use tower_service::Service;
 
-const RENAMED: [(&str, &str); 3] = [
+const RENAMED: [(&str, &str); 4] = [
     ("textDocument/diagnostic", "semadex/diagnostic"),
     ("workspace/diagnostic", "semadex/workspaceDiagnostic"),
     ("textDocument/hover", "semadex/hover"),
+    ("codeAction/resolve", "semadex/resolveCodeAction"),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -41,18 +43,24 @@ fn main() -> std::process::ExitCode {
             .custom_method(RENAMED[0].1, diagnostic)
             .custom_method(RENAMED[1].1, project::diagnostic)
             .custom_method(RENAMED[2].1, hover)
+            .custom_method(RENAMED[3].1, resolve_code_action)
             .finish();
         Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
             .concurrency_level(phpantom_lsp::LSP_CONCURRENCY)
-            .serve(Renaming(service))
+            .serve(Renaming { inner: service, changes: None })
             .await;
     });
     // The thread that reads stdin would keep the process alive.
     std::process::exit(0)
 }
 
-/// Sends the requests of [`RENAMED`] to the methods here.
-struct Renaming(LspService<Backend>);
+/// Sends the requests of [`RENAMED`] to the methods here, and keeps a request that follows a change
+/// from being answered before the change is known. PHPantom runs both at once.
+struct Renaming {
+    inner: LspService<Backend>,
+    /// Closed when the last change so far has been taken in.
+    changes: Option<watch::Receiver<()>>,
+}
 
 impl Service<Request> for Renaming {
     type Response = Option<Response>;
@@ -60,7 +68,7 @@ impl Service<Request> for Renaming {
     type Future = Pin<Box<dyn Future<Output = std::result::Result<Option<Response>, ExitedError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), ExitedError>> {
-        self.0.poll_ready(cx)
+        self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
@@ -78,7 +86,23 @@ impl Service<Request> for Renaming {
             }
             None => request,
         };
-        Box::pin(self.0.call(request))
+        let before = self.changes.clone();
+        let is_change = request.id().is_none() && request.method().contains("/did");
+        let done = is_change.then(|| {
+            let (done, seen) = watch::channel(());
+            self.changes = Some(seen);
+            done
+        });
+        let answer = self.inner.call(request);
+        Box::pin(async move {
+            if let Some(mut before) = before {
+                // Nothing is ever sent, so this ends when the other side is dropped.
+                let _ = before.changed().await;
+            }
+            let answer = answer.await;
+            drop(done);
+            answer
+        })
     }
 }
 
@@ -124,5 +148,20 @@ async fn hover(b: &Backend, params: HoverParams) -> Result<Option<Hover>> {
     match b.hover(params).await? {
         Some(h) => Ok(Some(h)),
         None => Ok(hover::declaration(b, &at.text_document.uri, at.position).await),
+    }
+}
+
+/// Tells why a refactoring is refused. PHPantom shows that to the user and answers without an edit.
+async fn resolve_code_action(b: &Backend, mut action: CodeAction) -> Result<CodeAction> {
+    if !b.project_ready().await {
+        return Err(Error::request_cancelled());
+    }
+    match tokio::task::block_in_place(|| b.resolve_refactoring(&action)) {
+        Some(Ok(edit)) => {
+            action.edit = Some(edit);
+            Ok(action)
+        }
+        Some(Err(why)) => Err(Error { code: ErrorCode::ServerError(-32803), message: why.into(), data: None }),
+        None => b.code_action_resolve(action).await,
     }
 }
