@@ -172,7 +172,7 @@ about = "[PATH..] [--entry GLOB]: exports and files that nothing uses, or only t
 [[task]]
 name = "affected-tests"
 engine = "js"
-about = "[FILE..] [--since COMMIT]: test files that can notice a change, by default what git shows as changed"
+about = "[FILE[:LINE]..] [--since COMMIT]: test files that can notice a change of a function or file, by default what git shows as changed"
 
 [[task]]
 name = "import-cycles"

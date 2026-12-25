@@ -6,10 +6,10 @@ use super::moving::{self, Leaving, add_imports, declared_names, has_jsx, is_modu
 use super::project::{name_at, several};
 use super::scope::{self, Facts, visible};
 use super::{Edit, File, Refactoring, Refusal, bytes, changes, with_file};
-use crate::{Answer, Engine, failure, heritage, text};
+use crate::{Answer, Engine, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node};
 use tsrs_checker::TypeFlags;
 use tsrs_core::P;
@@ -577,29 +577,51 @@ fn arrival(f: &mut File, c: &Chosen, base: P<Node>) -> Result<Arrival, Refusal> 
     Ok(out)
 }
 
-/// Classes below the one above that have a member of the same name.
-fn taken_below(e: &Engine, uri: &str, position: &Value, own: (&str, usize), names: &[String]) -> Result<Vec<String>, Value> {
-    let mut queue: Vec<Value> = match heritage::prepare(e, &json!({"textDocument": {"uri": uri}, "position": position}))? {
-        Value::Array(a) => a,
-        _ => Vec::new(),
-    };
-    let (mut seen, mut out): (Vec<(String, usize)>, Vec<String>) = (Vec::new(), Vec::new());
-    while let Some(i) = queue.pop() {
-        for t in heritage::subtypes(e, &i)?.as_array().into_iter().flatten() {
-            let u = t["uri"].as_str().unwrap_or("").to_owned();
-            let found = with_file(e, &u, |f| {
-                let at = text::offset(f.text, &t["selectionRange"]["start"]);
-                let class = super::fixes::at(f, &(at..at)).and_then(|n| ast::find_ancestor(n, ast::is_class_like));
-                let member = class.and_then(|c| c.members().iter().copied().find(|m| m.name().is_some_and(|n| names.iter().any(|x| x == f.slice(n)))));
-                (at, member.map(|m| super::project::place(e, f, m)))
-            })?;
-            if (u.as_str(), found.0) == own || seen.contains(&(u.clone(), found.0)) {
-                continue;
-            }
-            seen.push((u, found.0));
-            out.extend(found.1);
-            queue.push(t.clone());
+/// Classes below the one above that have a member of the same name. `own` is where the class is that
+/// the members come from.
+fn taken_below(e: &Engine, base: (&Path, &str), own: (&str, usize), names: &[String]) -> Result<Vec<String>, Value> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for n in names {
+        e.load_projects_with(n, true);
+        files.extend(e.files_mentioning(n));
+    }
+    files.sort();
+    files.dedup();
+    let mut out = Vec::new();
+    for file in files {
+        let uri = text::uri(&file);
+        // A class that extends another one says so, and most files have none.
+        if !e.text(&uri).is_some_and(|t| t.contains("extends")) {
+            continue;
         }
+        let found = with_file(e, &uri, |f| {
+            let mut classes = Vec::new();
+            scope::walk(f.file.as_node(), &mut |n| {
+                if ast::is_class_like(n) {
+                    classes.push(n);
+                }
+                true
+            });
+            let mut found = Vec::new();
+            for c in classes {
+                let member = c.members().iter().copied().find(|m| m.name().is_some_and(|n| names.iter().any(|x| x == f.slice(n))));
+                let Some(m) = member.filter(|_| (uri.as_str(), c.name().map_or(0, |n| f.start(n))) != own) else { continue };
+                let mut above = extended(f, c);
+                // A class that extends itself is an error, not a reason to search forever.
+                for _ in 0..100 {
+                    let Some(a) = above else { break };
+                    let is_base = a.name().is_some_and(|n| n.text() == base.1) && ast::get_source_file_of_node(a).is_some_and(|s| Path::new(s.file_name()) == base.0);
+                    if is_base {
+                        found.push(super::project::place(e, f, m));
+                        break;
+                    }
+                    above = extended(f, a);
+                }
+            }
+            found
+        });
+        // Files that are in no project have no types.
+        out.extend(found.unwrap_or_default());
     }
     Ok(out)
 }
@@ -623,15 +645,15 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     })??;
     let target = if same { uri.to_owned() } else { text::uri(&arrival.file) };
     let find_base = |f: &mut File, at: usize| super::fixes::at(f, &(at..at)).and_then(|n| n.parent()).filter(|c| c.kind() == Kind::ClassDeclaration).ok_or_else(gone);
-    let (slots, position) = with_file(e, &target, |f| {
+    let (slots, name) = with_file(e, &target, |f| {
         let base = find_base(f, arrival.base)?;
         let hidden = arrival.global.iter().find(|n| !f.name_is_free(n, &[base]));
         if let Some(n) = hidden {
             return Err(failure(format!("`{n}` means something else in the file of the class above")));
         }
-        Ok((slots(f, base).map_err(failure)?, text::position(f.text, arrival.base)))
+        Ok((slots(f, base).map_err(failure)?, base.name().map_or("", |n| n.text()).to_owned()))
     })??;
-    let taken = taken_below(e, &target, &position, (uri, class_at), &names)?;
+    let taken = taken_below(e, (&arrival.file, &name), (uri, class_at), &names)?;
     if !taken.is_empty() {
         return Err(failure(format!("another class below the one above has a member of that name, at {}", several(taken))));
     }

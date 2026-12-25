@@ -6,6 +6,8 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::Path;
 
 /// What is used of a module.
@@ -29,7 +31,7 @@ pub enum When {
     Never,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     pub from: String,
     pub wanted: Vec<Wanted>,
@@ -61,8 +63,37 @@ pub struct Passed {
     pub at_load: bool,
 }
 
+/// Something of another file that a unit uses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Need {
+    pub from: String,
+    pub wanted: Wanted,
+    pub require: bool,
+    /// Only as a type.
+    pub types: bool,
+}
+
+/// A declaration at the top of a file, or everything else there, which runs when it is loaded.
+#[derive(Debug, Default)]
+pub struct Unit {
+    /// None for what runs when the file is loaded.
+    pub name: String,
+    pub exports: Vec<String>,
+    /// The lines that it begins and ends on.
+    pub lines: (usize, usize),
+    /// The code without comments.
+    pub hash: u64,
+    /// Other units of the file, and whether only as types.
+    pub here: Vec<(usize, bool)>,
+    pub needs: Vec<Need>,
+    /// As in `Parsed::strings`.
+    pub strings: Vec<(String, bool)>,
+}
+
 #[derive(Default, Debug)]
 pub struct Parsed {
+    /// The first is what runs when the file is loaded.
+    pub units: Vec<Unit>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
     pub passed: Vec<Passed>,
@@ -72,6 +103,8 @@ pub struct Parsed {
     pub tests: bool,
     /// Has imports or exports.
     pub module: bool,
+    /// Has JSX, with the package that `@jsxImportSource` names for it.
+    pub jsx: Option<String>,
 }
 
 const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify", "Deno"];
@@ -79,7 +112,7 @@ const TESTS: [&str; 7] = ["describe", "it", "test", "suite", "context", "specify
 pub const MIXED: [&str; 4] = ["vue", "svelte", "astro", "mdx"];
 
 /// How a name of an import is used in the file.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Uses {
     /// Only `ns.member`, with these members.
     members: BTreeSet<String>,
@@ -95,6 +128,7 @@ struct Visitor {
     strings: Vec<(String, bool)>,
     lines: Vec<usize>,
     in_type: usize,
+    jsx: bool,
 }
 
 /// A string without a half of a surrogate pair, which no file is named after.
@@ -181,6 +215,16 @@ impl<'a> Visit<'a> for Visitor {
             TSTypeName::IdentifierReference(i) => self.member(&i.name, &q.right.name),
             _ => walk::walk_ts_qualified_name(self, q),
         }
+    }
+
+    fn visit_jsx_element(&mut self, e: &JSXElement<'a>) {
+        self.jsx = true;
+        walk::walk_jsx_element(self, e);
+    }
+
+    fn visit_jsx_fragment(&mut self, f: &JSXFragment<'a>) {
+        self.jsx = true;
+        walk::walk_jsx_fragment(self, f);
     }
 
     fn visit_jsx_member_expression(&mut self, m: &JSXMemberExpression<'a>) {
@@ -369,6 +413,7 @@ pub fn parse(file: &Path, text: &str) -> Parsed {
             all.passed.extend(one.passed);
             all.strings.extend(one.strings);
         }
+        all.units = vec![whole(&all, text)];
         return all;
     }
     let kind = SourceType::from_path(file).unwrap_or_default();
@@ -381,8 +426,27 @@ fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
     let parsed = Parser::new(&allocator, text, kind).parse();
     let lines: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let mut v = Visitor { lines, ..Default::default() };
-    v.visit_program(&parsed.program);
-    let mut out = Parsed { imports: v.imports, strings: v.strings, ..Default::default() };
+    let mut pieces: Vec<Piece> = Vec::with_capacity(parsed.program.body.len());
+    let mut all = Piece::default();
+    // What JSX means when it is compiled in the old way.
+    let pragma = |tag: &str| parsed.program.comments.iter().find_map(|c| c.content_span().source_text(text).split_once(tag)?.1.split_whitespace().next()).map(|n| n.split('.').next().unwrap_or(n));
+    let for_jsx: Vec<&str> = pragma("@jsx ").into_iter().chain(pragma("@jsxFrag ")).chain(["React"]).collect();
+    let mut jsx = false;
+    for s in &parsed.program.body {
+        v.visit_statement(s);
+        if std::mem::take(&mut v.jsx) {
+            jsx = true;
+            for n in &for_jsx {
+                let uses = v.names.entry((*n).to_owned()).or_default();
+                (uses.whole, uses.value) = (true, true);
+            }
+        }
+        let piece = Piece { names: std::mem::take(&mut v.names), imports: std::mem::take(&mut v.imports), strings: std::mem::take(&mut v.strings) };
+        all.add(&piece);
+        pieces.push(piece);
+    }
+    (v.names, v.imports, v.strings) = (all.names, all.imports, all.strings);
+    let mut out = Parsed { imports: v.imports, strings: v.strings, jsx: jsx.then(|| pragma("@jsxImportSource ").unwrap_or("").to_owned()), ..Default::default() };
     let line = |at: u32| line_of(&v.lines, at);
     // `/// <reference path="..." />`
     for l in text.lines().take_while(|l| l.starts_with("//") || l.trim().is_empty()) {
@@ -534,7 +598,217 @@ fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
         }
     }
     out.module = parsed.program.body.iter().any(|s| s.as_module_declaration().is_some());
+    let common = ["module", "exports", "require"].iter().any(|n| v.names.get(*n).is_some_and(|u| u.value));
+    out.units = if markup || common || !out.module || !parsed.diagnostics.is_empty() { vec![whole(&out, &bare(text, 0..text.len(), &parsed.program.comments))] } else { units(text, &parsed.program, pieces, &v.lines) };
     out
+}
+
+/// What one statement uses.
+#[derive(Default)]
+struct Piece {
+    names: HashMap<String, Uses>,
+    imports: Vec<Import>,
+    strings: Vec<(String, bool)>,
+}
+
+impl Piece {
+    fn add(&mut self, other: &Piece) {
+        for (n, u) in &other.names {
+            let uses = self.names.entry(n.clone()).or_default();
+            uses.members.extend(u.members.iter().cloned());
+            uses.whole |= u.whole;
+            uses.value |= u.value;
+        }
+        self.imports.extend(other.imports.iter().cloned());
+        self.strings.extend(other.strings.iter().cloned());
+    }
+}
+
+fn hash(text: &str) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// Code without its comments.
+fn bare(text: &str, range: Range<usize>, comments: &[Comment]) -> String {
+    let mut out = String::with_capacity(range.len());
+    let mut at = range.start;
+    let first = comments.partition_point(|c| (c.span.end as usize) <= range.start);
+    for c in comments[first..].iter().take_while(|c| (c.span.start as usize) < range.end) {
+        out.push_str(text[at..(c.span.start as usize).max(at)].trim_end());
+        at = c.span.end as usize;
+    }
+    out.push_str(&text[at.min(range.end)..range.end]);
+    out
+}
+
+/// A file that can't be told apart into units.
+fn whole(p: &Parsed, code: &str) -> Unit {
+    let needs = p.imports.iter().flat_map(|i| i.wanted.iter().map(|w| Need { from: i.from.clone(), wanted: w.clone(), require: i.require, types: i.when == When::Never })).collect();
+    Unit { hash: hash(code), needs, strings: p.strings.clone(), ..Default::default() }
+}
+
+/// Whether evaluating this does nothing else than giving a value, and can't fail.
+fn inert(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::Identifier(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(inert),
+        Expression::UnaryExpression(u) => inert(&u.argument),
+        Expression::BinaryExpression(b) => inert(&b.left) && inert(&b.right),
+        Expression::LogicalExpression(b) => inert(&b.left) && inert(&b.right),
+        Expression::ConditionalExpression(c) => inert(&c.test) && inert(&c.consequent) && inert(&c.alternate),
+        Expression::ArrayExpression(a) => a.elements.iter().all(|e| matches!(e, ArrayExpressionElement::Elision(_)) || e.as_expression().is_some_and(inert)),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if is_plain(&p.key) && inert(&p.value))),
+        _ => false,
+    }
+}
+
+fn is_plain(k: &PropertyKey) -> bool {
+    matches!(k, PropertyKey::StaticIdentifier(_) | PropertyKey::PrivateIdentifier(_) | PropertyKey::StringLiteral(_) | PropertyKey::NumericLiteral(_))
+}
+
+fn inert_class(c: &Class) -> bool {
+    let base = c.heritage.as_ref().is_none_or(|h| inert(&h.expression));
+    let member = |m: &ClassElement| match m {
+        ClassElement::StaticBlock(_) => false,
+        ClassElement::MethodDefinition(m) => m.decorators.is_empty() && is_plain(&m.key) && m.value.params.items.iter().all(|p| p.decorators.is_empty()),
+        ClassElement::PropertyDefinition(p) => p.decorators.is_empty() && is_plain(&p.key) && (!p.r#static || p.value.as_ref().is_none_or(inert)),
+        ClassElement::AccessorProperty(p) => p.decorators.is_empty() && is_plain(&p.key) && !p.r#static,
+        ClassElement::TSIndexSignature(_) => true,
+    };
+    c.decorators.is_empty() && base && c.body.body.iter().all(member)
+}
+
+fn inert_declaration(d: &Declaration) -> bool {
+    match d {
+        Declaration::VariableDeclaration(v) => v.declarations.iter().all(|d| matches!(d.id, BindingPattern::BindingIdentifier(_)) && d.init.as_ref().is_none_or(inert)),
+        Declaration::ClassDeclaration(c) => inert_class(c),
+        Declaration::TSNamespaceDeclaration(n) => n.declare,
+        Declaration::TSImportEqualsDeclaration(_) => false,
+        _ => true,
+    }
+}
+
+fn units(text: &str, program: &Program, pieces: Vec<Piece>, lines: &[usize]) -> Vec<Unit> {
+    let mut units = vec![Unit::default()];
+    // The unit of each statement, and the one that declares each name.
+    let mut of: Vec<usize> = Vec::new();
+    let mut declares: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut imported: HashMap<&str, (&str, Wanted, bool)> = HashMap::new();
+    let mut load = String::new();
+    let mut listed: Vec<(String, String)> = Vec::new();
+    for s in &program.body {
+        let span = s.span();
+        let code = bare(text, span.start as usize..span.end as usize, &program.comments);
+        let mut names: Vec<String> = Vec::new();
+        let (mut exported, mut runs) = (false, false);
+        let mut of_declaration = |d: &Declaration, names: &mut Vec<String>| {
+            let mut found = Vec::new();
+            declared(d, &mut found);
+            names.extend(found.into_iter().map(|(n, k, at)| if k == "namespace" { crate::text::word_at(text, at as usize).to_owned() } else { n.to_owned() }));
+            runs = !inert_declaration(d);
+        };
+        match s {
+            Statement::ExportDeclaration(d) => {
+                of_declaration(&d.declaration, &mut names);
+                exported = true;
+            }
+            Statement::ExportDefaultDeclaration(d) => {
+                let (name, inert) = match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => (f.id.as_ref().map(|i| i.name.as_str()), true),
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => (c.id.as_ref().map(|i| i.name.as_str()), inert_class(c)),
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => (Some(i.id.name.as_str()), true),
+                    e => (None, e.as_expression().is_some_and(inert)),
+                };
+                names.push(name.unwrap_or("default").to_owned());
+                listed.push((names[0].clone(), "default".into()));
+                runs = !inert;
+            }
+            Statement::ImportDeclaration(d) => {
+                for s in d.specifiers.iter().flatten() {
+                    let types = d.import_kind.is_type();
+                    let (local, wanted, types) = match s {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => (&s.local, Wanted::Name(s.imported.name().to_string()), types || s.import_kind.is_type()),
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, Wanted::Name("default".into()), types),
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (&s.local, Wanted::All, types),
+                    };
+                    imported.insert(local.name.as_str(), (value(&d.source), wanted, types));
+                }
+            }
+            Statement::ExportNamedDeclaration(d) => listed.extend(d.specifiers.iter().map(|s| (s.local.name().to_string(), s.exported.name().to_string()))),
+            s => {
+                if let Some(d) = s.as_declaration() {
+                    of_declaration(d, &mut names);
+                }
+            }
+        }
+        if names.is_empty() {
+            load += &code;
+            load.push('\n');
+            of.push(0);
+            continue;
+        }
+        // Overloads and declarations that merge are one.
+        let known = declares.get(&names[0]).and_then(|u| u.first()).copied();
+        let u = known.unwrap_or(units.len());
+        if known.is_none() {
+            units.push(Unit { name: names.join(", "), ..Default::default() });
+        }
+        let (first, last) = (line_of(lines, span.start), line_of(lines, span.end.saturating_sub(1)));
+        let unit = &mut units[u];
+        unit.lines = if known.is_some() { (unit.lines.0.min(first), unit.lines.1.max(last)) } else { (first, last) };
+        unit.hash = unit.hash.rotate_left(1) ^ hash(&code);
+        if exported {
+            unit.exports.extend(names.iter().cloned());
+        }
+        if runs && !units[0].here.contains(&(u, false)) {
+            units[0].here.push((u, false));
+        }
+        names.into_iter().for_each(|n| declares.entry(n).or_default().push(u));
+        of.push(u);
+    }
+    units[0].hash = hash(&load);
+    for (local, name) in listed {
+        for &u in declares.get(&local).into_iter().flatten() {
+            units[u].exports.push(name.clone());
+        }
+    }
+    for ((s, piece), u) in program.body.iter().zip(pieces).zip(of) {
+        // An import or export says what there is, and uses nothing itself.
+        if matches!(s, Statement::ExportNamedDeclaration(_)) {
+            continue;
+        }
+        let unit = &mut units[u];
+        for (n, uses) in &piece.names {
+            for &d in declares.get(n).into_iter().flatten().filter(|d| **d != u) {
+                unit.here.push((d, !uses.value));
+            }
+            if let Some((from, wanted, types)) = imported.get(n.as_str()) {
+                let types = *types || !uses.value;
+                let need = |wanted: Wanted| Need { from: (*from).to_owned(), wanted, require: false, types };
+                if *wanted == Wanted::All && !uses.whole {
+                    unit.needs.extend(uses.members.iter().map(|m| need(Wanted::Name(m.clone()))));
+                } else {
+                    unit.needs.push(need(wanted.clone()));
+                }
+            }
+        }
+        unit.needs.extend(piece.imports.into_iter().flat_map(|i| {
+            let Import { from, wanted, when, require, .. } = i;
+            wanted.into_iter().map(move |wanted| Need { from: from.clone(), wanted, require, types: when == When::Never })
+        }));
+        unit.strings.extend(piece.strings);
+    }
+    units
 }
 
 #[cfg(test)]

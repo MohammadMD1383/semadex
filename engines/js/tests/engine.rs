@@ -1149,11 +1149,38 @@ fn tests_are_affected_by_what_they_run_and_not_by_types() {
     let mut e = Engine::on(SHOP);
     let v = task(&mut e, "affected-tests", &["src/money/rates.ts"]);
     assert_eq!(names(&v["tests"], "file"), ["src/money/rates.test.ts", "src/setup.test.ts"], "the nearest first");
-    assert_eq!(v["tests"][1]["through"], json!(["src/setup.ts", "src/money/rates.ts"]));
+    assert_eq!(v["tests"][1]["through"], json!(["r in src/setup.ts", "src/money/rates.ts"]));
     assert_eq!((v["by_types"].clone(), v["of"].clone()), (json!(["src/cart.test.ts"]), json!(3)));
     // Nobody takes `round` from the file between them.
     assert_eq!(task(&mut e, "affected-tests", &["src/money/round.ts"])["tests"], json!([]));
     assert_eq!(names(&task(&mut e, "affected-tests", &["src/money/index.ts"])["tests"], "file"), ["src/setup.test.ts"]);
+}
+
+#[test]
+fn tests_are_affected_by_the_functions_that_changed() {
+    let old = "export const a = () => 1;\nexport const b = () => a() + 1;\nexport const c = () => 3;\nconst log = (x: number) => x;\nexport const d = log(4);\n";
+    let test = |n: &str| format!("import {{ {n} }} from \"./u\";\ntest(\"{n}\", () => void {n});\n");
+    let tests: Vec<(String, String)> = ["a", "b", "c"].iter().map(|n| (format!("{n}.test.ts"), test(n))).collect();
+    let mut files = vec![("tsconfig.json", "{}"), ("u.ts", old), ("k.ts", "export class K { m() { return import(\"./u\").then((u) => u.c()); } }\n"), ("k.test.ts", "import { K } from \"./k\";\ntest(\"k\", () => new K().m());\n")];
+    files.extend(tests.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+    let mut e = Engine::on(&files);
+    let git = |e: &Engine, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&e.root).args(args).output().unwrap().status.success());
+    git(&e, &["init", "-q"]);
+    git(&e, &["add", "."]);
+    git(&e, &["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "a"]);
+    let mut after = |new: &str| {
+        std::fs::write(e.root.join("u.ts"), new).unwrap();
+        let v = task(&mut e, "affected-tests", &[]);
+        (names(&v["tests"], "file"), v["changed"].clone())
+    };
+    let all = ["a.test.ts", "b.test.ts", "c.test.ts", "k.test.ts"];
+    assert_eq!(after(&old.replace("=> 1", "=> 9")), (vec!["a.test.ts".to_owned(), "b.test.ts".into()], json!(["a in u.ts"])));
+    assert_eq!(after(&old.replace("=> 3", "=> 9")).0, ["c.test.ts", "k.test.ts"]);
+    // Calls run when the file is loaded, and so does what they call.
+    assert_eq!(after(&old.replace("=> x", "=> -x")).0, all);
+    assert_eq!(after(&format!("// Why.\n{}", old.replace(";\n", "; // How.\n"))).0, Vec::<String>::new());
+    assert_eq!(after(&format!("{old}console.log(1);\n")).0, all);
+    assert_eq!(names(&task(&mut e, "affected-tests", &["u.ts:2"])["tests"], "file"), ["b.test.ts"]);
 }
 
 #[test]
