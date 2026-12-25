@@ -241,7 +241,7 @@ fn files_outside_every_config_get_certain_errors_only() {
     };
     assert_eq!(errors("app/test/a.ts"), 0);
     assert_eq!(errors("app/src/index.ts"), 0);
-    assert!(e.messages.iter().any(|m| m["method"] == "window/showMessage"), "and it says so");
+    assert!(e.messages.iter().any(|m| m["method"] == "semadex/note"), "and it says so");
 
     let mut e = Engine::on(&[("x.ts", "const n: number = ''\n")]);
     e.open("x.ts");
@@ -286,6 +286,43 @@ fn components_are_called_by_what_shows_them() {
         found.as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["kind"].as_u64().unwrap()
     };
     assert_eq!([kind("Props"), kind("mark"), kind("Card"), kind("View")], [101, 12, 13, 5]);
+}
+
+#[test]
+fn members_of_unknown_values_are_matched_by_name() {
+    let mut e = Engine::on(&[
+        ("app.js", "var app = exports = module.exports = {}; /** Adds one. */\napp.use = function use(fn) { this.set(1); return this; };\napp.set = function (x) {};\n"),
+        ("main.js", "var mixin = require('mixin');\nmodule.exports = function make() { var a = {}; mixin(a, require('./app')); return a; };\n"),
+        ("test.js", "var make = require('anything');\nmake().use(1);\nfunction f(a) { a.use(2); }\nclass Own { use() {} }\nnew Own().use();\ncall({ use: 1 });\n"),
+        ("lib.js", "exports.known = function known() {};\n"),
+        ("user.js", "var known = require('./lib').known;\nfunction g() { known(); }\n"),
+    ]);
+    assert_eq!(references(&mut e, "app.js", "use = "), ["test.js:2", "test.js:3"]);
+    assert_eq!(references(&mut e, "app.js", "use(fn)"), ["test.js:2", "test.js:3"], "both names are the same function");
+    assert!(e.messages.iter().any(|m| m["method"] == "semadex/note"), "and it says so");
+    let r = e.at("textDocument/definition", "test.js", "use(2)", json!({}));
+    assert_eq!(e.places(&r), ["app.js:2"]);
+
+    let r = e.at("textDocument/hover", "test.js", "use(2)", json!({}));
+    assert_eq!(r["contents"]["value"], "```typescript\nfunction use(fn)\n```\n\nAdds one.");
+    let uri = e.uri("app.js");
+    let r = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let named: Vec<_> = r.as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), &s["selectionRange"]["start"]["character"], s["detail"].as_str().unwrap_or(""))).collect();
+    assert_eq!(named[1..], [("use", &json!(4), "(fn)"), ("set", &json!(4), "(x)")]);
+
+    let callers = |e: &mut Engine, file: &str, name: &str| {
+        let item = e.at("textDocument/prepareCallHierarchy", file, name, json!({}))[0].clone();
+        let r = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let mut names: Vec<String> = r.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(callers(&mut e, "app.js", "use(fn)"), ["f", "test.js"]);
+    assert_eq!(callers(&mut e, "app.js", "set = "), ["use"]);
+    assert_eq!(callers(&mut e, "lib.js", "known()"), ["g"]);
+    let r = e.ask("workspace/symbol", json!({"query": "use"}));
+    let lines: Vec<_> = r.as_array().unwrap().iter().filter(|s| s["location"]["uri"].as_str().unwrap().ends_with("app.js")).map(|s| &s["kind"]).collect();
+    assert_eq!(lines, [&json!(12)]);
 }
 
 /// `line code` of the errors in a file.
@@ -521,6 +558,8 @@ fn a_function_gets_what_it_needs_and_gives_back_what_is_needed() {
     assert_eq!(out.unwrap().replace("(items, n)", "(n, items)").replace("items: T[], n: number)", "n: number, items: T[])"), expected);
     let out = refactor("a.js", "async function f(u) {\n«    const r = await u();\n    return r.x;»\n}\nf(null);\n", module).unwrap();
     assert_eq!(out, "async function f(u) {\n    return await fresh(u);\n}\n\nasync function fresh(u) {\n    const r = await u();\n    return r.x;\n}\nf(null);\n");
+    let out = refactor("a.js", "function f(u) {\n  if (u) {\n«    var r = u();»\n  }\n  return r;\n}\nf(null);\n", module).unwrap();
+    assert!(out.contains("    var r = fresh(u);\n"), "a `let` would end with the block: {out}");
     let out = refactor("a.ts", "export class A {\n  #n = 1;\n  get(by: number) {\n    return «this.#n * by»;\n  }\n}\n", "Extract to method").unwrap();
     assert_eq!(out, "export class A {\n  #n = 1;\n  get(by: number) {\n    return this.fresh(by);\n  }\n\n  private fresh(by: number) {\n    return this.#n * by;\n  }\n}\n");
 }

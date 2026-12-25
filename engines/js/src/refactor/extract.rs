@@ -825,7 +825,9 @@ impl Function {
             if facts.of_symbol(u.symbol).any(|u| u.nested) && (assigned || facts.of_symbol(u.symbol).filter(|u| u.write).count() > 1) {
                 return Err(format!("a function in the range shares `{name}`, which changes"));
             }
-            let keyword = if list.flags().intersects(NodeFlags::Const) { "const" } else { "let" };
+            let flags = list.flags();
+            // A `var` can be used outside of the block it is in, and declared twice.
+            let keyword = if flags.intersects(NodeFlags::Const) { "const" } else if flags.intersects(NodeFlags::Let) { "let" } else { "var" };
             outs.push(Variable { name, symbol: u.symbol, keyword });
         }
 
@@ -1066,7 +1068,7 @@ impl Function {
         let semi = f.semi;
         let names: Vec<&str> = outs.iter().map(|o| o.name).collect();
         let list = names.join(", ");
-        let keyword = if outs.iter().any(|o| o.keyword == "let") { "let" } else { "const" };
+        let keyword = ["var", "let"].into_iter().find(|k| outs.iter().any(|o| o.keyword == *k)).unwrap_or("const");
         let lines = match (outs, returns) {
             ([], Return::Value) => vec![format!("return {call}{semi}")],
             ([], Return::After) => vec![format!("{call}{semi}"), format!("return{semi}")],
