@@ -3,8 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP and Go work, with the gaps
-> listed below. Rust is next.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -124,6 +123,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - Projects are loaded when they mention the name asked for. A usage in another project that only
   uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
+- `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
 - `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,
@@ -135,7 +135,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 PHP 7.4 to 8.6, for projects with a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
-  depends on a value, or only contradicts a docblock, is a warning or an info.
+  depends on a value or on a type that only a docblock gives is a warning or an info.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
@@ -173,9 +173,43 @@ Known gaps:
   `GOFLAGS=-tags=name` to check them. Renaming doesn't reach files for another system or tag.
 - Changing a signature refuses where it can't be sure, for example when the result is used inside a
   larger expression. The message names the place.
-- The debugger runs `go test` of one package, `go run`, and programs that are built already. `eval` can call only functions that the program
-  uses itself, and not on values that live on the stack. It has been tried on Linux only.
+- The debugger runs `go test` of one package, `go run`, and programs that are built already.
+  `eval` can call only functions that the program uses itself, and not on values that live on the
+  stack. It has been tried on Linux only.
 - cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
+
+## Rust
+
+Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.100.0
+with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
+
+- `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
+  when a file was not checked, because no target includes it or a crate it needs is broken.
+- `run build`, `test`, `lint` (Clippy), `format`, `doc`, `bench`, `run`, `fix`, `add`, `update`, `tree` and
+  `clean` are Cargo's. `semadex expand` shows the code a macro makes.
+- The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
+  more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
+  which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+- Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
+  callers and implementations include them.
+- To index other features or another target, put this into `Cargo.toml`:
+
+  ```toml
+  [workspace.metadata.semadex]    # or package.metadata.semadex
+  features = "all"                # or a list
+  no-default-features = false
+  target = "wasm32-unknown-unknown"
+  ```
+
+Known gaps:
+
+- One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
+  refuses when the name is mentioned there.
+- About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
+  not import what it used, and extracting code can run into the borrow checker.
+- No change of a signature and no moving of items to another module yet.
+- Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
+  1.100 knows the unstable features they use.
 
 ## Licence
 

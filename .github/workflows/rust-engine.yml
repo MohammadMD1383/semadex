@@ -1,0 +1,28 @@
+name: Rust engine
+on:
+  push:
+    branches: [main]
+    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", ".github/workflows/rust-engine.yml"]
+  pull_request:
+    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", ".github/workflows/rust-engine.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # ridx and rust-analyzer take a quarter of an hour to build and change only with their pins.
+      - id: bin
+        uses: actions/cache@v4
+        with:
+          path: plugins/rust/bin
+          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh') }}
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rust-src,rustc-dev
+      - if: steps.bin.outputs.cache-hit != 'true'
+        run: scripts/build-engines.sh rust
+      - run: cargo test --locked
+        working-directory: engines/rust
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: engines/rust

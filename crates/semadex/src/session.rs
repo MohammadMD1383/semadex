@@ -226,11 +226,24 @@ impl Session {
         Ok(Some(out))
     }
 
+    /// Errors that the changes since the last check brought, by file. `None` if the engine can't tell.
+    pub fn new_errors(&self, near: &Path) -> Option<Vec<(PathBuf, Vec<Value>)>> {
+        if self.client.capabilities["experimental"]["newErrors"] != json!(true) || self.sync().is_err() {
+            return None;
+        }
+        let limit = Duration::from_secs(self.spec.load_timeout);
+        let r = self.client.request_within("semadex/newErrors", json!({"textDocument": {"uri": text::uri(near)}}), limit).ok()?;
+        let of_file = |f: &Value| Some((text::path_of(f["uri"].as_str()?)?, f["items"].as_array()?.clone()));
+        Some(r["items"].as_array()?.iter().filter_map(of_file).collect())
+    }
+
     pub fn diagnostics(&self, p: &Path) -> Result<Vec<Value>> {
         let uri = text::uri(p);
         let list = if self.client.supports("diagnosticProvider") {
             self.open(p)?;
-            self.query("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))?["items"].take()
+            // A compiler may have to build the project first.
+            let limit = Duration::from_secs(self.spec.load_timeout);
+            self.client.request_within("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}), limit)?["items"].take()
         } else {
             // Close and open again: the push that follows is about the text we just sent.
             let seen = self.client.push_count(&uri);

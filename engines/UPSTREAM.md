@@ -79,3 +79,20 @@ tsrs keeps no stable Rust interface. The engine starts its language server
 (`main.rs`), reads tsconfig files with it (`projects.rs`), and reads its syntax trees and types
 for the refactorings (`refactor.rs` and `refactor/`). An update can touch these. Many accessors of
 tsrs's nodes panic on a node of another kind, so check the kind first.
+
+## Not a fork: `rust/`
+
+Our own program that runs other programs. `rust/fetch.sh` downloads two of them at a fixed commit, and
+`scripts/build-engines.sh rust` builds them:
+
+- [Rust Intelligence](https://github.com/alex09x/rust-intelligence) (`ridx`), after 0.5.2, MIT or
+  Apache-2.0, Copyright Alexander Panasenko. It answers navigation, completion and rename from an
+  index that rustc writes, so it is tied to one version of the compiler.
+  `ridx.patch` adds one thing: `workspace/symbol` for `name#` lists every kind of item, exact names
+  first, where it otherwise leaves functions out as soon as a type matches. To move to another version,
+  change the pin, `TOOLCHAIN` in `rust/src/main.rs` and `v` in `scripts/build-engines.sh` together.
+- [rust-analyzer](https://github.com/rust-lang/rust-analyzer) 2026-12-21, MIT or Apache-2.0. It makes
+  the refactorings. The one from rustup is not used: it fails in projects that pin a toolchain
+  without that component.
+
+Errors come from the project's own `cargo check`.

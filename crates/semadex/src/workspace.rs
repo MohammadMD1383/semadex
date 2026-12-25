@@ -364,6 +364,8 @@ impl Workspace {
         let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}))?;
         let mut all = Vec::new();
         collect(&tree, "", &mut all);
+        // The file is found, and its modules' names stand nowhere in it.
+        let q = &SymbolQuery { gaps: false, ..q.clone() };
         for m in all {
             if q.matches(&m.name, &m.container) {
                 self.add_hit(hits, Some(&uri), &m.at, q.name());
@@ -374,11 +376,13 @@ impl Workspace {
 
     fn find_symbol(&self, given: &str) -> Result<Vec<Hit>> {
         let q = SymbolQuery::parse(given)?;
-        let found = self.find_query(&q)?;
-        match q.binary_name() {
-            Some(q) if found.is_empty() => self.find_query(&q),
-            _ => Ok(found),
+        let mut found = self.find_query(&q)?;
+        for other in [q.binary_name(), q.reexported()].into_iter().flatten() {
+            if found.is_empty() {
+                found = self.find_query(&other)?;
+            }
         }
+        Ok(found)
     }
 
     fn find_query(&self, q: &SymbolQuery) -> Result<Vec<Hit>> {
@@ -401,11 +405,11 @@ impl Workspace {
         for s in self.all_sessions()? {
             let mut list = s.query("workspace/symbol", json!({"query": q.name()}))?;
             let list = list.as_array_mut().map(std::mem::take).unwrap_or_default();
-            found.extend(list.into_iter().filter(|x| q.matches(name_of(x), container_of(x))).map(|x| (s.clone(), x)));
+            found.extend(list.into_iter().filter(|x| containers_of(x).any(|c| q.matches(name_of(x), c))).map(|x| (s.clone(), x)));
         }
         // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`.
-        if q.path.len() > 1 && found.iter().any(|(_, x)| full_path(name_of(x), container_of(x)) == q.path) {
-            found.retain(|(_, x)| full_path(name_of(x), container_of(x)) == q.path);
+        if q.path.len() > 1 && found.iter().any(|(_, x)| is_called(x, &q.path)) {
+            found.retain(|(_, x)| is_called(x, &q.path));
         }
         // A name such as `Builder` can be in every library, and placing them all takes long.
         let far = |x: &Value| x["location"]["range"].is_null();
@@ -481,7 +485,7 @@ impl Workspace {
         }
         let signature = if name_of(own).contains('(') { name_of(own) } else { own["detail"].as_str().unwrap_or("") };
         let want = parameters(signature);
-        let outer = SymbolQuery { path: path[..path.len() - 1].to_vec(), params: None };
+        let outer = SymbolQuery { path: path[..path.len() - 1].to_vec(), params: None, gaps: false };
         for other in self.sessions().into_iter().filter(|o| o.spec.id != s.spec.id && o.client.supports("workspaceSymbolProvider")) {
             let list = other.query("workspace/symbol", json!({"query": outer.name()}))?;
             let same = |x: &&Value| full_path(name_of(x), container_of(x)) == outer.path;
@@ -494,7 +498,7 @@ impl Workspace {
             let mut letters = name.chars();
             let accessor: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
             for name in [name.to_owned(), format!("get{accessor}")] {
-                let q = SymbolQuery { path: vec![outer.name().to_owned(), name], params: None };
+                let q = SymbolQuery { path: vec![outer.name().to_owned(), name], params: None, gaps: false };
                 let mut hits = Vec::new();
                 self.members(&other, &file, &q, &mut hits)?;
                 self.describe(&other, &mut hits)?;
@@ -547,7 +551,7 @@ impl Workspace {
                 break;
             }
             for (name, place) in self.supertypes(s, &t.place)? {
-                let inherited = SymbolQuery { path: vec![name, q.name().to_owned()], params: q.params.clone() };
+                let inherited = SymbolQuery { path: vec![name, q.name().to_owned()], params: q.params.clone(), gaps: false };
                 self.members(s, &place.path, &inherited, &mut hits)?;
                 if !hits.is_empty() {
                     break;
@@ -763,6 +767,16 @@ fn container_of(symbol: &Value) -> &str {
     symbol["containerName"].as_str().unwrap_or("")
 }
 
+/// The container of a symbol, and those from which it can be reached, too.
+fn containers_of(symbol: &Value) -> impl Iterator<Item = &str> {
+    let more = symbol["data"]["alsoIn"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    std::iter::once(container_of(symbol)).chain(more)
+}
+
+fn is_called(symbol: &Value, path: &[String]) -> bool {
+    containers_of(symbol).any(|c| full_path(name_of(symbol), c) == path)
+}
+
 /// The smallest symbol of a document symbol tree around a place.
 pub fn declaration_at(tree: &Value, at: (u64, u64)) -> Option<&Value> {
     declarations_at(tree, at).pop()
@@ -795,7 +809,8 @@ fn collect(tree: &Value, container: &str, out: &mut Vec<Member>) {
             kind: s["kind"].as_u64().unwrap_or(0),
             at: s.get("selectionRange").unwrap_or(&s["location"]["range"])["start"].clone(),
         });
-        let inner = full_path(name, container).join(".");
+        // Rust's `impl Cart` and the like hold members of a type that is declared elsewhere.
+        let inner = full_path(s["extends"].as_str().unwrap_or(name), container).join(".");
         collect(&s["children"], &inner, out);
     }
 }
@@ -888,11 +903,14 @@ fn same_name(a: &str, b: &str) -> bool {
     a == b || a.strip_prefix('$') == Some(b) || b.strip_prefix('$') == Some(a)
 }
 
+#[derive(Clone)]
 struct SymbolQuery {
     /// Name segments, outermost first. Never empty.
     path: Vec<String>,
     /// Parameter types as typed, when given.
     params: Option<Vec<String>>,
+    /// Modules between the segments may be left out.
+    gaps: bool,
 }
 
 impl SymbolQuery {
@@ -912,7 +930,7 @@ impl SymbolQuery {
                 "`{given}` is not a position or a symbol; write file:line:column, file:line:name, Type or Type#member"
             )));
         }
-        Ok(SymbolQuery { path, params })
+        Ok(SymbolQuery { path, params, gaps: false })
     }
 
     fn name(&self) -> &str {
@@ -926,7 +944,7 @@ impl SymbolQuery {
     /// What the member is asked for in.
     fn outer(&self) -> Option<SymbolQuery> {
         self.owner()?;
-        Some(SymbolQuery { path: self.path[..self.path.len() - 1].to_vec(), params: None })
+        Some(SymbolQuery { path: self.path[..self.path.len() - 1].to_vec(), params: None, gaps: self.gaps })
     }
 
     /// `Outer$Inner` read as Java's binary name for `Outer.Inner`. In other languages `$` is a letter.
@@ -934,12 +952,26 @@ impl SymbolQuery {
         let split = |p: &String| p.split('$').map(str::to_owned).collect::<Vec<_>>();
         let path: Vec<String> = self.path.iter().flat_map(split).collect();
         let changed = path.len() > self.path.len() && path.iter().all(|p| !p.is_empty());
-        changed.then(|| SymbolQuery { path, params: self.params.clone() })
+        changed.then(|| SymbolQuery { path, params: self.params.clone(), gaps: false })
+    }
+
+    /// The name read as one that a re-export shortened: Rust's `tokio::sync::Mutex` is declared
+    /// as `tokio::sync::mutex::Mutex`.
+    fn reexported(&self) -> Option<SymbolQuery> {
+        let path = self.path.strip_prefix(&["crate".to_owned()]).unwrap_or(&self.path);
+        (self.path.len() > 1 && !path.is_empty()).then(|| SymbolQuery { path: path.to_vec(), params: self.params.clone(), gaps: true })
     }
 
     fn matches(&self, name: &str, container: &str) -> bool {
         let path = full_path(name, container);
         let mut have = path.iter().rev();
+        if self.gaps {
+            let mut want = self.path.iter().rev();
+            // Only modules are left out: `shop::Pear` is not `shop::Fruit::Pear`.
+            let is_type = |h: &str| h.starts_with(char::is_uppercase);
+            return have.next().zip(want.next()).is_some_and(|(h, w)| same_name(h, w))
+                && want.all(|w| have.by_ref().take_while(|h| *h == w || !is_type(h)).any(|h| h == w));
+        }
         for (i, want) in self.path.iter().rev().enumerate() {
             match have.next() {
                 Some(h) if same_name(h, want) => {}
@@ -975,6 +1007,21 @@ fn split_types(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reexports_leave_modules_out() {
+        let matches = |given: &str| {
+            let q = SymbolQuery::parse(given).unwrap();
+            assert!(!q.matches("lock", "tokio::sync::mutex::Mutex"), "{given}");
+            q.reexported().is_some_and(|q| q.matches("lock", "tokio::sync::mutex::Mutex"))
+        };
+        assert!(matches("tokio::sync::Mutex#lock"));
+        assert!(matches("crate::sync::Mutex::lock"));
+        assert!(!matches("sync::tokio::Mutex#lock"));
+        assert!(!matches("tokio::sync::lock::Mutex"));
+        let value = SymbolQuery::parse("nu::Value").unwrap().reexported().unwrap();
+        assert!(value.matches("Value", "nu::value") && !value.matches("Value", "nu::ast::Expr"));
+    }
 
     #[test]
     fn positions_and_symbols_are_told_apart() {

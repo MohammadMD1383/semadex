@@ -101,9 +101,12 @@ pub struct TaskSpec {
     /// What it does and takes, for the list of tasks.
     #[serde(default)]
     pub about: Option<String>,
-    /// Regular expressions with the groups `file`, `line`, `col`, `severity` and `message`.
+    /// Regular expressions with the groups `file`, `line`, `col`, `severity`, `code` and `message`.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// How many lines after a problem belong to it, unless an empty line or another problem comes first.
+    #[serde(default)]
+    pub details: usize,
     /// A JSON file in the project root with an object `scripts`. The task stands for one task for
     /// each of them, and `{script}` in `name` and `command` for its name.
     #[serde(default)]

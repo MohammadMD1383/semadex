@@ -6,6 +6,7 @@
 mod certainty;
 mod compile;
 mod debug;
+mod guess;
 mod hover;
 mod project;
 mod text;

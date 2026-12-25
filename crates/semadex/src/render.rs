@@ -90,6 +90,9 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}", format!("{} {}  {}{old}", s(i, "kind"), s(i, "name"), s(i, "detail")).trim_end());
             }
         }
+        "expand" => {
+            let _ = writeln!(o, "{}", s(v, "expansion"));
+        }
         "signature" => {
             for i in items(v) {
                 let mark = if i["active"] == Value::Bool(true) { "* " } else { "" };
@@ -132,6 +135,13 @@ pub fn text(op: &str, v: &Value) -> String {
             if v["applied"] == Value::Bool(true) {
                 for f in v["files"].as_array().into_iter().flatten() {
                     let _ = writeln!(o, "changed {}", f.as_str().unwrap_or(""));
+                }
+                if let Some(new) = v["new_errors"].as_array() {
+                    let _ = match new.len() {
+                        0 => writeln!(o, "no new errors"),
+                        n => writeln!(o, "{n} new errors:"),
+                    };
+                    new.iter().for_each(|p| problem(p, &mut o));
                 }
             } else {
                 let _ = writeln!(o, "{}{n} files would change; --apply writes them", s(v, "diff"));

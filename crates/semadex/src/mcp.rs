@@ -71,8 +71,8 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "inspect",
-        about: "One symbol: its doc and type (doc), source code (body), definition (def), type's definition (typedef), or the parameters of the call at that place (signature).",
-        schema: || schema(json!({"at": text(AT), "what": choice(&["doc", "body", "def", "typedef", "signature"])}), &["at", "what"]),
+        about: "One symbol: its doc and type (doc), source code (body), definition (def), type's definition (typedef), the parameters of the call at that place (signature), or the code a macro makes there (expand).",
+        schema: || schema(json!({"at": text(AT), "what": choice(&["doc", "body", "def", "typedef", "signature", "expand"])}), &["at", "what"]),
         writes: false,
     },
     Tool {

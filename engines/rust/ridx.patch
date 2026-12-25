@@ -1,0 +1,74 @@
+diff --git a/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs b/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
+index c84630c..f03c97a 100644
+--- a/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
++++ b/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
+@@ -52,16 +52,33 @@ impl WorkspaceIndex {
+         found
+     }
+ 
++    /// Every kind of item, also when a type matches: rust-analyzer's `name#`. Those called exactly so come first, so
++    /// that `limit` never cuts them.
++    fn search_every_kind<'a>(&'a self, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
++        let has_local = self.reader_is_dependency.iter().any(|&d| !d);
++        for local in [has_local, false] {
++            let cached = get_or_build_ws_defs(self, local);
++            let mut found = self.collect_ra_matches(&cached, false, true, query, limit);
++            let more = self.collect_ra_matches(&cached, false, false, query, limit);
++            found.extend(more.into_iter().filter(|s| s.name.strip_prefix("r#").unwrap_or(s.name) != query));
++            if !found.is_empty() {
++                found.truncate(limit);
++                return found;
++            }
++        }
++        Vec::new()
++    }
++
+     /// rust-analyzer searches types first and all symbols only when no type matches.
+     fn search_ra_defs<'a>(&'a self, cached: &CachedWsDefs, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
+-        let types = self.collect_ra_matches(cached, true, query, limit);
++        let types = self.collect_ra_matches(cached, true, false, query, limit);
+         if !types.is_empty() {
+             return types;
+         }
+-        self.collect_ra_matches(cached, false, query, limit)
++        self.collect_ra_matches(cached, false, false, query, limit)
+     }
+ 
+-    fn collect_ra_matches<'a>(&'a self, cached: &CachedWsDefs, only_types: bool, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
++    fn collect_ra_matches<'a>(&'a self, cached: &CachedWsDefs, only_types: bool, exact: bool, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
+         let (mut out, mut sources) = (Vec::new(), Sources::default());
+         let entries = if only_types { &cached.types_by_name } else { &cached.all_by_name };
+         // One item compiled into several units (lib, lib test, bin) is one symbol: dedupe on the file it resolves to.
+@@ -71,7 +88,7 @@ impl WorkspaceIndex {
+         let skip_dunder = !query.starts_with("__");
+         for &entry in entries {
+             let name = entry_name(self, entry);
+-            if (skip_dunder && name.starts_with("__")) || !ra_fuzzy_match(name, query, case_sensitive) {
++            if (skip_dunder && name.starts_with("__")) || !ra_fuzzy_match(name, query, case_sensitive) || (exact && name.strip_prefix("r#").unwrap_or(name) != query) {
+                 continue;
+             }
+             let mut symbol = self.ws_symbol_at(entry);
+@@ -135,6 +152,9 @@ impl WorkspaceIndex {
+     /// query or a path query (`a::b`) keeps the local-first substring search. A raw name is found with and without its
+     /// `r#`.
+     pub fn search_workspace_symbols<'a>(&'a self, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
++        if let Some(name) = query.strip_suffix('#').filter(|n| !n.is_empty() && !n.contains("::")) {
++            return self.search_every_kind(name, limit);
++        }
+         let query = &*crate::raw_names::shown(query);
+         if !query.is_empty() && !query.contains("::") {
+             return self.search_workspace_symbols_like_ra(query, limit);
+diff --git a/crates/ridx/src/lsp/reindex.rs b/crates/ridx/src/lsp/reindex.rs
+index a46af4b..d02584c 100644
+--- a/crates/ridx/src/lsp/reindex.rs
++++ b/crates/ridx/src/lsp/reindex.rs
+@@ -144,7 +144,8 @@ impl Reindexer {
+     /// covers yet, a run for it not started, running, or failed (prod-code, m=20734).
+     pub fn pending_of(&self, root: &Path) -> bool {
+         let roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
+-        roots.get(root).is_some_and(|st| st.pending > st.covered)
++        // A batch of reported changes still being read may hold one of this root.
++        self.receiving_changes() || roots.get(root).is_some_and(|st| st.pending > st.covered)
+     }
+ 
+     /// For `ridx/status`: the files changed that no loaded index covers yet (sorted), and how long the current run of

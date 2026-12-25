@@ -13,10 +13,91 @@ const LONGEST: usize = 160;
 pub fn symbols(e: &Engine, p: &Value) -> Answer {
     let mut found = e.ask("textDocument/documentSymbol", p.clone())?;
     let _ = with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| {
-        let heads = heads(f);
+        let (heads, kinds) = (heads(f), kinds(f));
         add(&mut found, &|start| heads.get(&text::offset(f.text, start)).cloned());
+        correct(&mut found, &|s| kinds.get(&text::offset(f.text, &s["selectionRange"]["start"])).copied());
     });
     Ok(found)
+}
+
+/// `workspace/symbol`, with the kinds an outline shows.
+pub fn search(e: &Engine, p: &Value) -> Answer {
+    let mut found = e.ask("workspace/symbol", p.clone())?;
+    // The only ones tsrs may have wrong.
+    let doubtful = |s: &Value| s["kind"] == CLASS || s["kind"] == VARIABLE;
+    let mut files: HashMap<String, Vec<&mut Value>> = HashMap::new();
+    for s in found.as_array_mut().into_iter().flatten().filter(|s| doubtful(s)) {
+        files.entry(s["location"]["uri"].as_str().unwrap_or("").to_owned()).or_default().push(s);
+    }
+    for (uri, all) in files {
+        let _ = with_file(e, &uri, |f| {
+            let kinds = kinds(f);
+            for s in all {
+                if let Some(k) = kinds.get(&text::offset(f.text, &s["location"]["range"]["start"])) {
+                    s["kind"] = json!(k);
+                }
+            }
+        });
+    }
+    Ok(found)
+}
+
+/// `<Card>..</Card>` uses `Card` once. A rename still needs both.
+pub fn without_closing_tags(e: &Engine, found: &mut Vec<Value>) {
+    let mut files: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, l) in found.iter().enumerate() {
+        files.entry(l["uri"].as_str().unwrap_or("").to_owned()).or_default().push(i);
+    }
+    let mut closing = Vec::new();
+    for (uri, all) in files {
+        // Plain TypeScript has no tags.
+        if [".ts", ".mts", ".cts"].iter().any(|x| uri.ends_with(x)) {
+            continue;
+        }
+        let _ = with_file(e, &uri, |f| {
+            closing.extend(all.into_iter().filter(|i| {
+                let before = &f.text[..text::offset(f.text, &found[*i]["range"]["start"])];
+                // `</Menu.Item>` closes with both names.
+                before.trim_end_matches(|c: char| text::is_name_char(c) || c == '.').ends_with("</")
+            }));
+        });
+    }
+    let mut i = 0;
+    found.retain(|_| {
+        i += 1;
+        !closing.contains(&(i - 1))
+    });
+}
+
+const CLASS: u32 = 5;
+const FUNCTION: u32 = 12;
+const VARIABLE: u32 = 13;
+/// The core's own number for a type alias, which LSP has none for.
+const TYPE: u32 = 101;
+
+/// What tsrs calls a class or a variable and is not, by where its name begins: type aliases,
+/// and constants that hold a function.
+pub fn kinds(f: &File) -> HashMap<usize, u32> {
+    let mut out = HashMap::new();
+    crate::refactor::walk(f.file.as_node(), &mut |n| {
+        let kind = match n.kind() {
+            Kind::TypeAliasDeclaration => TYPE,
+            Kind::VariableDeclaration if n.initializer().is_some_and(|i| matches!(i.kind(), Kind::ArrowFunction | Kind::FunctionExpression)) => FUNCTION,
+            _ => return true,
+        };
+        out.extend(n.name().map(|name| (f.start(name), kind)));
+        true
+    });
+    out
+}
+
+fn correct(v: &mut Value, kind: &impl Fn(&Value) -> Option<u32>) {
+    for s in v.as_array_mut().into_iter().flatten() {
+        if let Some(k) = kind(s) {
+            s["kind"] = json!(k);
+        }
+        correct(&mut s["children"], kind);
+    }
 }
 
 /// The text between the name and the body of each function, by where its name begins.
