@@ -52,6 +52,9 @@ struct Files {
 #[derive(Subcommand)]
 enum Cmd {
     /// Declarations in a file, or in a type given by name
+    ///
+    /// Of a long one, what functions have inside is only counted; name the function, file#name,
+    /// or pass --limit 0 to see it.
     Outline {
         path: String,
         /// Also those of the supertypes

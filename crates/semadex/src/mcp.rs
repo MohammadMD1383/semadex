@@ -54,10 +54,10 @@ fn flag(about: &str) -> Value {
 const TOOLS: [Tool; 13] = [
     Tool {
         name: "outline",
-        about: "Declarations in a file or type, with lines.",
+        about: "Declarations in a file or type, with lines; file#function for its inside.",
         schema: || {
             schema(
-                json!({"path": text("File or type name, also of libraries"), "inherited": flag("Add inherited ones")}),
+                json!({"path": text("File, file#name or type; libraries too"), "inherited": flag("Add inherited ones")}),
                 &["path"],
             )
         },
