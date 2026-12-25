@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -29,9 +30,18 @@ const checkBatch = 64
 const idleAfter = 3 * time.Second
 
 // Memory is worth more than speed here: the engine shares a small machine with an agent.
-const gcPercent = 50
+// The limit is not a hard one: above it, the garbage collector works harder.
+const (
+	gcPercent   = 50
+	memoryLimit = 1600 << 20
+)
 
-func init() { debug.SetGCPercent(gcPercent) }
+func init() {
+	debug.SetGCPercent(gcPercent)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(memoryLimit)
+	}
+}
 
 // ReleaseWhenIdle gives free memory back to the system once no message came for a while.
 func ReleaseWhenIdle(next jsonrpc2.Handler) jsonrpc2.Handler {
@@ -77,6 +87,9 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if err != nil {
 		return nil, err
 	}
+	if syntaxErrors(mps[0], types) {
+		types[uri] = onlySyntax(types[uri])
+	}
 	ds := advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
 	if metadata.IsCommandLineArguments(mps[0].ID) {
 		return outsideBuild(ctx, snapshot, fh, ds)
@@ -103,7 +116,7 @@ func outsideBuild(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle,
 	}
 	alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
 	if !alone {
-		ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return d.Source != cache.ParseError })
+		ds = onlySyntax(ds)
 	}
 	why := "a build constraint"
 	for _, g := range pgf.File.Comments {
@@ -233,6 +246,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		}
 	}
 	slices.SortFunc(mps, func(a, b *metadata.Package) int { return strings.Compare(string(a.ID), string(b.ID)) })
+	broken := make(map[string]bool) // names of packages with syntax errors
 	for batch := range slices.Chunk(mps, checkBatch) {
 		var ids []metadata.PackageID
 		analyze := make(map[metadata.PackageID]*metadata.Package)
@@ -252,6 +266,12 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		}
 		found := make(diagMap)
 		for _, mp := range batch {
+			if syntaxErrors(mp, types) {
+				broken[string(mp.Name)] = true
+				for _, uri := range mp.CompiledGoFiles {
+					types[uri] = onlySyntax(types[uri])
+				}
+			}
 			for _, uri := range mp.CompiledGoFiles {
 				if _, done := found[uri]; !done && uri.Path() != "" {
 					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
@@ -263,5 +283,26 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		}
 		add(found)
 	}
+	if len(broken) > 0 {
+		for uri, ds := range all {
+			all[uri] = slices.DeleteFunc(ds, func(d *cache.Diagnostic) bool {
+				name, ok := strings.CutPrefix(d.Message, "undefined: ")
+				pkg, _, dotted := strings.Cut(name, ".")
+				return ok && dotted && broken[pkg]
+			})
+		}
+	}
 	return nil
+}
+
+// A syntax error can hide declarations, so that uses of them elsewhere in the package look wrong.
+// The Go compiler doesn't look further than the syntax then either.
+func syntaxErrors(mp *metadata.Package, types diagMap) bool {
+	return slices.ContainsFunc(mp.CompiledGoFiles, func(uri protocol.DocumentURI) bool {
+		return slices.ContainsFunc(types[uri], func(d *cache.Diagnostic) bool { return d.Source == cache.ParseError })
+	})
+}
+
+func onlySyntax(ds []*cache.Diagnostic) []*cache.Diagnostic {
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return d.Source != cache.ParseError })
 }

@@ -12,6 +12,58 @@ index 4803576..e8669a8 100644
  
  // New Creates a new cache for gopls operation results, using the given file
  // set, shared store, and session options.
+diff --git a/internal/cache/fs_memoized.go b/internal/cache/fs_memoized.go
+index 6d0110b..7a651ea 100644
+--- a/internal/cache/fs_memoized.go
++++ b/internal/cache/fs_memoized.go
+@@ -37,6 +37,7 @@ type diskFile struct {
+ 	uri     protocol.DocumentURI
+ 	modTime time.Time
+ 	content []byte
++	library *libraryText // semadex: instead of content
+ 	hash    file.Hash
+ 	err     error
+ }
+@@ -54,9 +55,15 @@ func (h *diskFile) Identity() file.Identity {
+ 
+ func (h *diskFile) SameContentsOnDisk() bool    { return true }
+ func (h *diskFile) Version() int32              { return 0 }
+-func (h *diskFile) Content() ([]byte, error)    { return h.content, h.err }
+ func (h *diskFile) ModTime() (time.Time, error) { return h.modTime, h.err }
+ 
++func (h *diskFile) Content() ([]byte, error) {
++	if h.library != nil {
++		return h.library.content(h.uri, h.hash)
++	}
++	return h.content, h.err
++}
++
+ // ReadFile stats and (maybe) reads the file, updates the cache, and returns it.
+ func (fs *memoizedFS) ReadFile(ctx context.Context, uri protocol.DocumentURI) (file.Handle, error) {
+ 	id, mtime, err := robustio.GetFileID(uri.Path())
+@@ -164,6 +171,9 @@ func readFile(ctx context.Context, uri protocol.DocumentURI, mtime time.Time) (*
+ 	if err != nil {
+ 		content = nil // just in case
+ 	}
++	if len(content) > 0 && inModuleCache(uri) {
++		return &diskFile{modTime: mtime, uri: uri, library: newLibraryText(content), hash: file.HashOf(content)}, nil
++	}
+ 	return &diskFile{
+ 		modTime: mtime,
+ 		uri:     uri,
+diff --git a/internal/cache/imports.go b/internal/cache/imports.go
+index 380ebf6..535de05 100644
+--- a/internal/cache/imports.go
++++ b/internal/cache/imports.go
+@@ -144,7 +144,7 @@ func newImportsState(backgroundCtx context.Context, modCache *sharedModCache, en
+ 		processEnv: env,
+ 	}
+ 	s.refreshTimer = newRefreshTimer(s.refreshProcessEnv)
+-	s.refreshTimer.schedule()
++	// semadex: not scheduled before somebody needs it. It reads the whole module cache.
+ 	return s
+ }
+ 
 diff --git a/internal/cache/parse_cache.go b/internal/cache/parse_cache.go
 index 51b3c0f..5b26c23 100644
 --- a/internal/cache/parse_cache.go
