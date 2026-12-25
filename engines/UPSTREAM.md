@@ -1,6 +1,6 @@
 # Where the engines come from
 
-Both engines are forks. Their own licences and notices stay in their folders.
+The Java and Kotlin engines are forks. Their own licences and notices stay in their folders.
 
 | Folder | Upstream | Licence | Forked at |
 | --- | --- | --- | --- |
@@ -19,3 +19,15 @@ List every change to engine code here, so upstream fixes can still be merged.
 
 - `java/crates/project-model/src/maven.rs`: only modules of the same git checkout count as siblings,
   so a second checkout or a worktree next door is not loaded.
+
+## Not a fork: `js/`
+
+Our own program around libraries from crates.io, pinned to exact versions in its `Cargo.toml`:
+
+- [tsrs](https://github.com/oxc-project/tsrs) 7.1.0, Apache-2.0, a Rust port of TypeScript 7.1.2
+  (Copyright Microsoft Corporation, Apache-2.0). TypeScript's `lib.*.d.ts` files are inside the
+  program; tsrs's `NOTICE` lists their authors.
+- [oxc](https://github.com/oxc-project/oxc) 0.164.0, MIT.
+
+tsrs keeps no stable Rust interface. The engine only starts its language server and reads
+tsconfig files with it, so an update should touch `main.rs` and `projects.rs` at most.

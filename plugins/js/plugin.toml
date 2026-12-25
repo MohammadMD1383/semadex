@@ -1,0 +1,116 @@
+schema = 1
+id = "js"
+name = "JavaScript and TypeScript"
+version = "0.1.0"
+
+[[engine]]
+id = "js"
+command = ["{plugin}/bin/js-engine"]
+languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact" }
+roots = ["package.json", "tsconfig.json", "jsconfig.json"]
+# tsconfig files can have any name and extend each other; JSON can be imported too.
+watch = ["*.json"]
+check = "complete"
+
+# Tasks run the project's own scripts with the package manager its lock file names. A missing
+# script makes the task fail with the package manager's message.
+#
+# tsc:                  src/a.ts(3,7): error TS2322: message
+# eslint -f unix, etc.: src/a.ts:3:7: message
+
+# --build also checks the projects a tsconfig.json only references, which --project would skip.
+[[task]]
+name = "verify"
+when = "tsconfig.json"
+command = ["npx", "--no-install", "tsc", "--build", "--noEmit", "--pretty", "false"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$']
+
+[[task]]
+name = "build"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "run", "build"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "run", "test"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "run", "lint"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "yarn.lock"
+command = ["yarn", "run", "build"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "yarn.lock"
+command = ["yarn", "run", "test"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "yarn.lock"
+command = ["yarn", "run", "lint"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "bun.lock"
+command = ["bun", "run", "build"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "bun.lock"
+command = ["bun", "run", "test"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "bun.lock"
+command = ["bun", "run", "lint"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "bun.lockb"
+command = ["bun", "run", "build"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "bun.lockb"
+command = ["bun", "run", "test"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "bun.lockb"
+command = ["bun", "run", "lint"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "package.json"
+command = ["npm", "run", "build"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "package.json"
+command = ["npm", "run", "test"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+
+[[task]]
+name = "lint"
+when = "package.json"
+command = ["npm", "run", "lint"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']

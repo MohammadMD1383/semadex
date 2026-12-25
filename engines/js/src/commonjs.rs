@@ -1,0 +1,172 @@
+//! Usages of CommonJS exports. TypeScript 7 follows `b.one` from `const b = require("./b")` to
+//! `exports.one = ...`, but not back: usages and renames asked for at the export miss other files.
+//! Here every mention of the name in a JavaScript file is resolved, and those that lead to the
+//! same declaration are added.
+
+use crate::{Answer, Engine, text};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, BindingProperty};
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+use serde_json::{Value, json};
+use std::path::Path;
+
+fn is_js(uri: &str) -> bool {
+    matches!(Path::new(uri).extension().and_then(|e| e.to_str()), Some("js" | "cjs" | "mjs" | "jsx"))
+}
+
+fn list(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a,
+        Value::Null => Vec::new(),
+        v => vec![v],
+    }
+}
+
+fn definitions(e: &Engine, uri: &str, position: &Value) -> Result<Vec<Value>, Value> {
+    Ok(list(e.ask("textDocument/definition", json!({"textDocument": {"uri": uri}, "position": position}))?))
+}
+
+fn same(a: &Value, b: &Value) -> bool {
+    a["uri"] == b["uri"] && a["range"]["start"] == b["range"]["start"]
+}
+
+/// The name at a position and where it is declared, when that is a JavaScript file.
+fn declared_in_js(e: &Engine, p: &Value) -> Result<Option<(String, Vec<Value>)>, Value> {
+    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let Some(source) = e.text(uri) else { return Ok(None) };
+    let word = text::word_at(&source, text::offset(&source, &p["position"])).to_owned();
+    let declared = definitions(e, uri, &p["position"])?;
+    let js = !word.is_empty() && declared.iter().any(|d| d["uri"].as_str().is_some_and(is_js));
+    Ok(js.then_some((word, declared)))
+}
+
+/// Mentions of `word` in JavaScript files that resolve to one of `declared` and are not `known`.
+fn missing(e: &Engine, word: &str, declared: &[Value], known: &[Value]) -> Result<Vec<Value>, Value> {
+    let mut out = Vec::new();
+    for file in e.files_mentioning(word) {
+        let uri = text::uri(&file);
+        let Some(source) = e.text(&uri).filter(|_| is_js(&uri)) else { continue };
+        for at in text::mentions(&source, word) {
+            let l = json!({"uri": uri, "range": text::range(&source, at, at + word.len())});
+            if known.iter().chain(declared).any(|k| same(k, &l)) {
+                continue;
+            }
+            if definitions(e, &uri, &l["range"]["start"])?.iter().any(|d| declared.iter().any(|k| same(k, d))) {
+                out.push(l);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn references(e: &Engine, p: &Value) -> Answer {
+    let mut found = list(e.ask("textDocument/references", p.clone())?);
+    if let Some((word, declared)) = declared_in_js(e, p)? {
+        let more = missing(e, &word, &declared, &found)?;
+        found.extend(more);
+    }
+    Ok(Value::Array(found))
+}
+
+/// Where a rename edits a file, whichever of the two forms of `WorkspaceEdit` it uses.
+fn edited(edit: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut add = |uri: &Value, edits: &Value| {
+        out.extend(edits.as_array().into_iter().flatten().map(|t| json!({"uri": uri, "range": t["range"]})));
+    };
+    for (uri, edits) in edit["changes"].as_object().into_iter().flatten() {
+        add(&json!(uri), edits);
+    }
+    for d in edit["documentChanges"].as_array().into_iter().flatten() {
+        add(&d["textDocument"]["uri"], &d["edits"]);
+    }
+    out
+}
+
+#[derive(Default)]
+struct Shorthands(Vec<usize>);
+
+impl<'a> Visit<'a> for Shorthands {
+    fn visit_binding_property(&mut self, b: &BindingProperty<'a>) {
+        if b.shorthand {
+            self.0.push(b.key.span().start as usize);
+        }
+        walk::walk_binding_property(self, b);
+    }
+
+    fn visit_assignment_target_property_identifier(&mut self, a: &AssignmentTargetPropertyIdentifier<'a>) {
+        self.0.push(a.binding.span.start as usize);
+        walk::walk_assignment_target_property_identifier(self, a);
+    }
+}
+
+/// Offsets of the names in patterns such as `{ a, b = 1 }`, which name a property and a variable.
+fn shorthand_bindings(uri: &str, source: &str) -> Vec<usize> {
+    let kind = SourceType::from_path(uri).unwrap_or_else(|_| SourceType::cjs());
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, kind).parse();
+    let mut found = Shorthands::default();
+    found.visit_program(&parsed.program);
+    found.0
+}
+
+fn add_edit(edit: &mut Value, uri: &str, change: Value) {
+    if let Some(docs) = edit["documentChanges"].as_array_mut() {
+        match docs.iter_mut().find(|d| d["textDocument"]["uri"] == uri) {
+            Some(d) => d["edits"].as_array_mut().expect("an edit list").push(change),
+            None => docs.push(json!({"textDocument": {"uri": uri, "version": null}, "edits": [change]})),
+        }
+    } else {
+        match edit["changes"][uri].as_array_mut() {
+            Some(a) => a.push(change),
+            None => edit["changes"][uri] = json!([change]),
+        }
+    }
+}
+
+pub fn rename(e: &Engine, p: &Value) -> Answer {
+    let mut edit = e.ask("textDocument/rename", p.clone())?;
+    if edit.is_null() {
+        return Ok(edit);
+    }
+    let Some((word, declared)) = declared_in_js(e, p)? else { return Ok(edit) };
+    // Only `exports.name = ...`. For `module.exports = { name }` tsrs keeps the exported name.
+    let exported = declared.iter().any(|d| {
+        let source = d["uri"].as_str().and_then(|u| e.text(u)).unwrap_or_default();
+        source[..text::offset(&source, &d["range"]["start"])].ends_with("exports.")
+    });
+    if !exported {
+        return Ok(edit);
+    }
+    for l in missing(e, &word, &declared, &edited(&edit))? {
+        let uri = l["uri"].as_str().unwrap_or("");
+        let source = e.text(uri).unwrap_or_default();
+        let at = text::offset(&source, &l["range"]["start"]);
+        let after = source[at + word.len()..].trim_start();
+        let new = p["newName"].as_str().unwrap_or("");
+        let text = if source[..at].ends_with('.') || after.starts_with(':') {
+            new.to_owned()
+        } else if shorthand_bindings(uri, &source).contains(&at) {
+            // `const { name } = require(...)`: the variable keeps its name.
+            format!("{new}: {word}")
+        } else {
+            continue; // such a variable, which keeps its name
+        };
+        add_edit(&mut edit, uri, json!({"range": l["range"], "newText": text}));
+    }
+    Ok(edit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_patterns_count_as_shorthand_bindings() {
+        let s = "const { a, b = 1, c: d } = x; ({ e } = x); f({ g });";
+        let at = |n: &str| s.find(n).unwrap();
+        assert_eq!(shorthand_bindings("x.js", s), [at("a,"), at("b ="), at("e }")]);
+    }
+}

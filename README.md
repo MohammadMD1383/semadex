@@ -3,7 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory.
 
-> Early. Java and Kotlin work, with the gaps listed below. JavaScript/TypeScript and PHP are next,
+> Early. Java, Kotlin, JavaScript and TypeScript work, with the gaps listed below. PHP is next,
 > then Go and Rust.
 
 ```console
@@ -27,7 +27,7 @@ $ semadex verify
 
 ```sh
 cargo build --release
-scripts/build-engines.sh     # the Java and Kotlin engines, several minutes
+scripts/build-engines.sh     # all engines, several minutes; or one: build-engines.sh js
 ```
 
 ## MCP
@@ -62,7 +62,17 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 - Gradle source sets other than `main` and `test` are checked as if they were one module.
 - Formatting Kotlin needs the `ktrs` program on the path.
 
+## Known gaps in JavaScript and TypeScript
+
+- No refactorings besides rename, and few quick fixes: missing imports, type annotations and
+  interface members. TypeScript 7 has no others.
+- Projects are loaded when they mention the name asked for. A usage in another project that only
+  uses a different name for it, through a re-export or a default import, can be missed.
+- A file that no `tsconfig.json` includes gets syntax errors only.
+- `verify` needs a `tsconfig.json` in the project root and TypeScript installed.
+- Yarn Plug'n'Play, Vue, Svelte and Astro files are not read.
+
 ## Licence
 
-Apache-2.0. The engines are forks of other projects, listed in
+Apache-2.0. The engines are forks of other projects or build on them, listed in
 [engines/UPSTREAM.md](engines/UPSTREAM.md).

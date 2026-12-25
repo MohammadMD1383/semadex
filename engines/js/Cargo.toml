@@ -1,0 +1,32 @@
+[package]
+name = "js-engine"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+# tsrs publishes its internals without a stable interface, so its versions are exact.
+[dependencies]
+ignore = "0.4"
+mimalloc-safe = "0.1"
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+oxc_syntax = "=0.164.0"
+serde_json = { version = "1", features = ["preserve_order"] }
+tsrs_core = "=7.1.0"
+tsrs_lsp = "=7.1.0"
+tsrs_tsoptions = "=7.1.0"
+tsrs_vfs = "=7.1.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
