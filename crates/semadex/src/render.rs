@@ -199,6 +199,20 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "note: the one in {} is found first and stays in use", s(v, "hidden_by"));
             }
         }
+        "setup" => {
+            for i in items(v) {
+                let state = match (i["connected"] == Value::Bool(true), i["changed"].as_bool()) {
+                    (true, Some(true)) => "connected now",
+                    (true, _) => "connected",
+                    (false, Some(true)) => "removed",
+                    (false, _) => "not connected",
+                };
+                let _ = writeln!(o, "{}  {state}  {}", s(i, "agent"), s(i, "file"));
+            }
+            if items(v).any(|i| i["changed"] == Value::Bool(true)) {
+                o.push_str("restart the agent to use it\n");
+            }
+        }
         "removed" => {
             let _ = writeln!(o, "removed {}", s(v, "removed"));
         }

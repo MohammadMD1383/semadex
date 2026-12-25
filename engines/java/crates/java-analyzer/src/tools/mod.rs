@@ -3,12 +3,16 @@
 
 mod annotations;
 mod diff;
+mod flow;
 mod jars;
+mod mappings;
+mod mods;
 mod names;
 mod since;
 #[cfg(test)]
 mod tests;
 mod uses;
+mod versions;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,6 +66,10 @@ pub fn run(snap: Snapshot, params: TaskParams) -> anyhow::Result<Answer> {
         "modules" => jars::modules(&cx, args),
         "annotated" => annotations::run(&cx, args),
         "library-uses" => uses::run(&cx, args),
+        "samples" => uses::samples(&cx, args),
+        "check-mods" => mods::run(&cx, args),
+        "flow" => flow::run(&cx, args),
+        "mappings" => mappings::run(&cx, args),
         other => bail!("the Java engine has no task `{other}`"),
     };
     // What goes wrong here is what was asked for, not the engine.
@@ -302,6 +310,12 @@ impl Args {
             }
         }
         out
+    }
+
+    /// The same without taking them out.
+    pub fn values_left(&self, name: &str) -> Vec<String> {
+        let (list, usage) = (self.list.clone(), self.usage);
+        Args { list, usage }.values(name)
     }
 
     pub fn choice(&mut self, name: &str, allowed: &[&'static str]) -> anyhow::Result<&'static str> {

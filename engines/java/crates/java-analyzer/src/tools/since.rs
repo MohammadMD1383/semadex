@@ -1,17 +1,61 @@
 //! semadex: the JDK release an API came with, from the signatures the JDK keeps of older releases.
+//! With `--history` it is the version of a library, from its jars.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use classfile::{access, ClassContainer, ClassFile, CtSymContainer, JImageContainer};
+use classfile::{access, ClassContainer, ClassFile, CtSymContainer, JImageContainer, JarContainer};
 use serde_json::{json, Value};
 
 use super::{names, rows, Answer, Args, Tools};
 
-const USAGE: &str = "since TYPE[#member[(parameters)]] [--jdk FOLDER]";
+const USAGE: &str = "since TYPE[#member[(parameters)]] [--jdk FOLDER] [--history JAR]...; the jars of a library from old to new, or a folder of them, or group:artifact:version";
+
+/// The classes of one release, and its name.
+type Release = (String, Box<dyn ClassContainer>);
+
+/// Versions of a library, oldest first. A folder is read in the order of its versions.
+fn versions(cx: &Tools, given: &[String]) -> anyhow::Result<Vec<Release>> {
+    let mut out: Vec<Release> = Vec::new();
+    for g in given {
+        let mut jars = cx.find(g)?;
+        if let [folder] = &jars[..] {
+            if folder.is_dir() {
+                jars = cx.find(&format!("{}/*.jar", folder.display()))?;
+                jars.retain(|j| !label(j).ends_with("sources") && !label(j).ends_with("javadoc"));
+                jars.sort_by_cached_key(|j| parts(&label(j)));
+            }
+        }
+        for jar in jars {
+            anyhow::ensure!(jar.is_file(), "no such jar: {}", jar.display());
+            out.push((label(&jar), Box::new(JarContainer::new(jar))));
+        }
+    }
+    Ok(out)
+}
+
+/// `2.8.6` of `gson-2.8.6.jar`.
+fn label(jar: &Path) -> String {
+    let name = jar.file_stem().unwrap_or_default().to_string_lossy();
+    let digit = |(i, c): &(usize, char)| {
+        *c == '-' && name[i + 1..].starts_with(|c: char| c.is_ascii_digit())
+    };
+    let at = name.char_indices().find(digit);
+    at.map_or(name.to_string(), |(i, _)| name[i + 1..].to_owned())
+}
+
+/// To compare versions: numbers by value, and `2.0-rc1` before `2.0`.
+fn parts(version: &str) -> Vec<(i64, String)> {
+    let words = version.split(['.', '-', '_', '+']);
+    let one = |w: &str| match w.parse::<i64>() {
+        Ok(n) => (n + 1, String::new()),
+        Err(_) => (-1, w.to_lowercase()),
+    };
+    words.map(one).chain([(0, String::new())]).collect()
+}
 
 /// The class of one release after the other, oldest first.
-fn history(cx: &Tools, args: &mut Args) -> anyhow::Result<Vec<(u32, Box<dyn ClassContainer>)>> {
+fn history(cx: &Tools, args: &mut Args) -> anyhow::Result<Vec<Release>> {
     let home = match args.values("--jdk").pop() {
         Some(h) => cx.cwd.join(h),
         None => jdk_home(cx)?,
@@ -28,19 +72,22 @@ fn history(cx: &Tools, args: &mut Args) -> anyhow::Result<Vec<(u32, Box<dyn Clas
         })
         .with_context(|| format!("{} is not a JDK of version 9 or newer", home.display()))?;
     let symbols = home.join("lib/ct.sym");
-    let mut out: Vec<(u32, Box<dyn ClassContainer>)> = Vec::new();
+    let mut out: Vec<Release> = Vec::new();
     for r in
         (6..release).filter(|r| symbols.is_file() && CtSymContainer::supports_release(&symbols, *r))
     {
-        out.push((r, Box::new(CtSymContainer::new(symbols.clone(), r))));
+        out.push((
+            r.to_string(),
+            Box::new(CtSymContainer::new(symbols.clone(), r)),
+        ));
     }
     let image = JImageContainer::open(home.join("lib/modules"));
     let image = image.with_context(|| format!("{} has no lib/modules", home.display()))?;
-    out.push((release, Box::new(image)));
+    out.push((release.to_string(), Box::new(image)));
     Ok(out)
 }
 
-fn jdk_home(cx: &Tools) -> anyhow::Result<PathBuf> {
+pub fn jdk_home(cx: &Tools) -> anyhow::Result<PathBuf> {
     let class_paths = cx.snap.analysis.class_paths()?;
     let jdk =
         (0..class_paths.container_count() as u32).filter(|i| class_paths.is_jdk_container(*i));
@@ -56,7 +103,16 @@ fn jdk_home(cx: &Tools) -> anyhow::Result<PathBuf> {
 
 pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
     let mut args = Args::new(args, USAGE);
-    let releases = history(cx, &mut args)?;
+    let given = args.values("--history");
+    let releases = match given.is_empty() {
+        true => history(cx, &mut args)?,
+        false => versions(cx, &given)?,
+    };
+    // The number of a JDK, the text of a version.
+    let shown = |i: usize| match given.is_empty() {
+        true => json!(releases[i].0.parse::<u32>().unwrap_or(0)),
+        false => json!(releases[i].0),
+    };
     let wanted = args.done(1, 1)?.remove(0);
     let (ty, member) = match wanted.split_once('#') {
         Some((t, m)) => (t, Some(m)),
@@ -66,7 +122,6 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
         Some((m, p)) => (Some(m), Some(format!("({p}"))),
         None => (member, None),
     };
-    let first = releases[0].0;
     // A nested class has a `$` in its file name, which one doesn't write.
     let candidates = |ty: &str| {
         let mut parts: Vec<&str> = ty.split('.').collect();
@@ -96,24 +151,31 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
         return Ok(rows(
             Vec::new(),
             1,
-            format!("the JDK has no type `{ty}`; give its full name"),
+            format!(
+                "{} no type `{ty}`; give its full name",
+                if given.is_empty() {
+                    "the JDK has"
+                } else {
+                    "these jars have"
+                }
+            ),
         ));
     };
     // Per release what of the API is there, and whether it is deprecated.
-    let mut seen: Vec<(String, Vec<(u32, bool)>)> = Vec::new();
-    let mut note = |symbol: String, release: u32, deprecated: bool| match seen
+    let mut seen: Vec<(String, Vec<(usize, bool)>)> = Vec::new();
+    let mut note = |symbol: String, release: usize, deprecated: bool| match seen
         .iter_mut()
         .find(|(s, _)| *s == symbol)
     {
         Some((_, l)) => l.push((release, deprecated)),
         None => seen.push((symbol, vec![(release, deprecated)])),
     };
-    for (release, c) in &releases {
+    for (release, (_, c)) in releases.iter().enumerate() {
         let Some(class) = load(c.as_ref(), name) else {
             continue;
         };
         let Some(member) = member else {
-            note(names::dotted(name), *release, class.deprecated);
+            note(names::dotted(name), release, class.deprecated);
             continue;
         };
         // An inherited member counts from the release the type has it in, wherever it is declared.
@@ -135,7 +197,7 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
                     let shown = if m.name == "<init>" { simple } else { member };
                     note(
                         format!("{}#{shown}{list}", names::dotted(name)),
-                        *release,
+                        release,
                         m.deprecated,
                     );
                 }
@@ -147,7 +209,7 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
             {
                 note(
                     format!("{}#{}", names::dotted(name), f.name),
-                    *release,
+                    release,
                     f.deprecated,
                 );
             }
@@ -162,13 +224,13 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
             }
         }
     }
-    let last = releases.last().map_or(0, |r| r.0);
+    let last = releases.len() - 1;
     let mut list: Vec<(String, Value)> = Vec::new();
     for (symbol, there) in seen {
         let since = there[0].0;
-        let mut text = format!("{symbol}  since {since}");
-        let mut data = json!({ "symbol": symbol, "since": since });
-        if since == first {
+        let mut text = format!("{symbol}  since {}", releases[since].0);
+        let mut data = json!({ "symbol": symbol, "since": shown(since) });
+        if since == 0 {
             text += " or earlier";
             data["orEarlier"] = json!(true);
         }
@@ -182,19 +244,16 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
                 .last()
                 .map_or(end.0, |r| r.0);
             text += &format!(
-                ", deprecated in {run}{}",
-                if run == first { " or earlier" } else { "" }
+                ", deprecated in {}{}",
+                releases[run].0,
+                if run == 0 { " or earlier" } else { "" }
             );
-            data["deprecated"] = json!(run);
+            data["deprecated"] = shown(run);
         }
         if end.0 != last {
-            let gone = releases
-                .iter()
-                .map(|r| r.0)
-                .find(|r| *r > end.0)
-                .unwrap_or(last);
-            text += &format!(", removed in {gone}");
-            data["removed"] = json!(gone);
+            let gone = end.0 + 1;
+            text += &format!(", removed in {}", releases[gone].0);
+            data["removed"] = shown(gone);
         }
         list.push((text, data));
     }
