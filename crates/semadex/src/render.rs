@@ -33,7 +33,17 @@ fn more(v: &Value, out: &mut String) {
 pub fn text(op: &str, v: &Value) -> String {
     let mut o = String::new();
     match op {
-        "outline" => outline(&v["symbols"], 0, &mut o),
+        "outline" => {
+            // The file is news only when a name was given.
+            if s(v, "path").starts_with('/') || v.get("inherited").is_some() {
+                let _ = writeln!(o, "{}", s(v, "path"));
+            }
+            outline(&v["symbols"], 0, &mut o);
+            for t in v["inherited"].as_array().into_iter().flatten() {
+                let _ = writeln!(o, "{}", s(t, "path"));
+                outline(&t["symbols"], 0, &mut o);
+            }
+        }
         "def" | "typedef" | "impl" => {
             for i in items(v) {
                 let _ = writeln!(o, "{}  {}", place(i), s(i, "text"));

@@ -1474,6 +1474,7 @@ impl GlobalState {
             .on::<req::DocumentHighlightRequest>(Tier::Normal, handlers::document_highlight)
             .on::<req::DocumentSymbolRequest>(Tier::Normal, handlers::document_symbol)
             .on::<req::WorkspaceSymbolRequest>(Tier::Normal, handlers::workspace_symbol)
+            .on::<req::WorkspaceSymbolResolve>(Tier::Normal, handlers::resolve_workspace_symbol)
             .on::<req::FoldingRangeRequest>(Tier::Normal, handlers::folding_range)
             .on::<req::SelectionRangeRequest>(Tier::Normal, handlers::selection_range)
             .on::<req::DocumentLinkRequest>(Tier::Normal, handlers::document_link)

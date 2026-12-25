@@ -278,7 +278,10 @@ struct BodyDecompiler<'a> {
 /// 一个类的反编译器，以及签名模型里第 i 个方法对应的 class 文件方法下标。
 struct ClassBodies {
     decompiler: decompiler::ClassDecompiler,
-    methods: Vec<usize>,
+    methods: Vec<Option<usize>>,
+    /// semadex: the class with its code and each method's index in it, where the class path only
+    /// has signatures (the JDK's `ct.sym`).
+    code: Option<(decompiler::ClassDecompiler, Vec<Option<usize>>)>,
 }
 
 impl BodyDecompiler<'_> {
@@ -289,19 +292,40 @@ impl BodyDecompiler<'_> {
         let bytes = decompiler::ClassEnv::class_bytes(&self.env, &data.binary_name)?;
         let decompiler = decompiler::ClassDecompiler::new(&bytes).ok()?;
         let methods = decompiler.source_methods();
-        // 两边的方法列表按同样的规则过滤，逐个核对名字，对不上就整个类不反编译
-        let matches = methods.len() == data.methods.len()
-            && methods.iter().zip(&data.methods).all(|(&i, m)| {
-                let name = &decompiler.method(i).name;
-                if m.is_constructor {
-                    name == "<init>"
-                } else {
-                    name.as_str() == m.name.as_str()
-                }
-            });
-        matches.then_some(ClassBodies {
+        // semadex: paired by name, so one method only one side leaves out does not cost the bodies
+        // of all others. Overloads are in the same order on both sides, or left out.
+        let name_of = |m: &hir::MethodData| match m.is_constructor {
+            true => "<init>".to_owned(),
+            false => m.name.to_string(),
+        };
+        let names: Vec<String> = data.methods.iter().map(name_of).collect();
+        let pair = |(at, name): (usize, &String)| {
+            let same = |i: &usize| decompiler.method(*i).name == *name;
+            let found: Vec<usize> = methods.iter().copied().filter(same).collect();
+            let count = |names: &[String]| names.iter().filter(|n| *n == name).count();
+            let nth = count(&names[..at]);
+            (found.len() == count(&names)).then(|| found[nth])
+        };
+        let methods: Vec<Option<usize>> = names.iter().enumerate().map(pair).collect();
+        let paths = self.env.class_paths.view(self.env.platform.index());
+        let code = paths.read_code(&data.binary_name).and_then(|bytes| {
+            let code = decompiler::ClassDecompiler::new(&bytes).ok()?;
+            let all = code.source_methods();
+            let same = |i: &Option<usize>| {
+                let method = decompiler.method((*i)?);
+                let same = |other: &&usize| {
+                    let other = code.method(**other);
+                    other.name == method.name && other.descriptor == method.descriptor
+                };
+                all.iter().find(same).copied()
+            };
+            let indices = methods.iter().map(same).collect();
+            Some((code, indices))
+        });
+        Some(ClassBodies {
             decompiler,
             methods,
+            code,
         })
     }
 
@@ -455,7 +479,8 @@ fn render_class(
             data.kind,
             ClassKind::Enum | ClassKind::Interface | ClassKind::Annotation
         ) {
-            if let Some(Ok(text)) = cb.decompiler.static_init(&mut b.names, &b.env, indent + 1) {
+            let code = cb.code.as_ref().map_or(&cb.decompiler, |(code, _)| code);
+            if let Some(Ok(text)) = code.static_init(&mut b.names, &b.env, indent + 1) {
                 out.push('\n');
                 out.push_str(&inner);
                 out.push_str("static ");
@@ -477,9 +502,10 @@ fn render_class(
         };
         let mut params = method_params(db, id, &subst);
         if let (Some(b), Some(cb)) = (bodies.as_deref_mut(), &class_bodies) {
-            let m = cb.decompiler.method(cb.methods[idx]);
-            b.push_annotations(&m.annotations, &inner, out);
-            b.annotate_params(&m.parameter_annotations, &mut params);
+            if let Some(m) = cb.methods[idx].map(|i| cb.decompiler.method(i)) {
+                b.push_annotations(&m.annotations, &inner, out);
+                b.annotate_params(&m.parameter_annotations, &mut params);
+            }
         }
         out.push_str(&inner);
         out.push_str(&method_signature_with_params(
@@ -506,13 +532,13 @@ fn render_class(
                         _ => format!("arg{i}"),
                     })
                     .collect();
-                Some(cb.decompiler.method_body(
-                    cb.methods[idx],
-                    Some(&declared),
-                    &mut b.names,
-                    &b.env,
-                    indent + 1,
-                ))
+                let (code, method) = match &cb.code {
+                    Some((code, methods)) => (code, methods[idx]),
+                    None => (&cb.decompiler, cb.methods[idx]),
+                };
+                method.map(|method| {
+                    code.method_body(method, Some(&declared), &mut b.names, &b.env, indent + 1)
+                })
             }
             _ => None,
         };
@@ -522,13 +548,11 @@ fn render_class(
                 out.push_str(&text);
                 out.push('\n');
             }
-            Some(Err(fail)) => {
-                out.push_str(&base_db::tr!(
-                    " {{ /* 无法反编译：{} */ }}\n",
-                    " {{ /* could not decompile: {} */ }}\n",
-                    fail.0
-                ));
-            }
+            // semadex: without the reason, which is written for the decompiler's authors
+            Some(Err(_)) => out.push_str(&base_db::tr!(
+                " {{ /* 无法反编译 */ }}\n",
+                " {{ /* could not decompile */ }}\n"
+            )),
             None => out.push_str(" { /* compiled code */ }\n"),
         }
     }

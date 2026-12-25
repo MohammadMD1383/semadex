@@ -2,6 +2,8 @@
 //! against it, and it shows what a language plugin has to speak: LSP over stdin and stdout.
 //!
 //! In a `.toy` file `def name` declares a name, `use name` uses one, and names are global.
+//! `def Child < Parent` is a type with a supertype and `def Type::name` a member. Files in the
+//! folder `lib` next to the project are a library.
 //!
 //! Started with an argument it serves files of that extension instead, a second language whose
 //! names the first can use: it answers `toy/stubs` with its files written down as `.toy` files.
@@ -79,6 +81,13 @@ impl Files {
     }
 }
 
+/// The declarations after `<` in the line of this one.
+fn parents<'a>(files: &Files, words: &'a [Word], w: &Word) -> Vec<&'a Word> {
+    let line = files.0[&w.uri].lines().nth(w.line).unwrap_or("");
+    let parent = line.split_once(" < ").map_or("", |(_, p)| p.trim());
+    words.iter().filter(|w| w.declares && w.name == parent).collect()
+}
+
 /// Names of one file that nothing declares.
 fn problems(words: &[Word], uri: &str) -> Vec<Value> {
     let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
@@ -107,6 +116,7 @@ fn write_stubs(files: &Files, dir: &Path) -> Value {
 fn main() {
     let extension = std::env::args().nth(1).unwrap_or("toy".to_owned());
     let mut files = Files::default();
+    let mut library = String::new();
     while let Some(m) = receive() {
         let p = &m["params"];
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_owned();
@@ -114,17 +124,20 @@ fn main() {
         let here = words.iter().find(|w| w.uri == uri && json!(w.line) == p["position"]["line"]);
         let named = |declares: bool| words.iter().filter(move |w| here.is_some_and(|h| h.name == w.name) && w.declares == declares);
         let symbol = |w: &Word| json!({"name": w.name, "kind": 12, "range": w.range(), "selectionRange": w.range(), "location": w.location()});
+        let item = |w: &Word| json!({"name": w.name, "kind": 5, "uri": w.uri, "range": w.range(), "selectionRange": w.range()});
         let result = match m["method"].as_str().unwrap_or("") {
             "initialize" => {
                 let root = PathBuf::from(p["rootUri"].as_str().unwrap().trim_start_matches("file://"));
                 let stubs = p["initializationOptions"]["stubs"].as_str().map(PathBuf::from);
-                for f in [Some(root), stubs].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
+                let lib = root.parent().unwrap().join("lib");
+                library = format!("file://{}/", lib.display());
+                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir())].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
                     if f.path().extension().is_some_and(|e| *e == *extension) {
                         files.load(&format!("file://{}", f.path().display()));
                     }
                 }
                 json!({"capabilities": {
-                    "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": true,
+                    "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
                     "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true}}})
             }
@@ -146,7 +159,19 @@ fn main() {
             "textDocument/documentSymbol" => words.iter().filter(|w| w.uri == uri && w.declares).map(symbol).collect(),
             "workspace/symbol" => {
                 let q = p["query"].as_str().unwrap();
-                words.iter().filter(|w| w.declares && w.name.contains(q)).map(symbol).collect()
+                // Of a library only the file is told, as by engines that would have to unpack it first.
+                let found = words.iter().filter(|w| w.declares && w.name.contains(q));
+                let far = |w: &Word| json!({"name": w.name, "kind": 12, "location": {"uri": library}, "data": [w.uri, w.line]});
+                found.map(|w| if w.uri.starts_with(&library) { far(w) } else { symbol(w) }).collect()
+            }
+            "workspaceSymbol/resolve" => {
+                let w = words.iter().find(|w| json!([w.uri, w.line]) == p["data"]).unwrap();
+                symbol(w)
+            }
+            "textDocument/prepareTypeHierarchy" => here.map(|w| json!([item(w)])).unwrap_or_default(),
+            "typeHierarchy/supertypes" => {
+                let of = words.iter().find(|w| w.declares && json!(w.name) == p["item"]["name"]).unwrap();
+                parents(&files, &words, of).into_iter().map(item).collect()
             }
             "textDocument/definition" => named(true).map(Word::location).collect(),
             "textDocument/references" => named(false).map(Word::location).collect(),

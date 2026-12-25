@@ -51,8 +51,13 @@ struct Files {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Declarations in a file
-    Outline { path: String },
+    /// Declarations in a file, or in a type given by name
+    Outline {
+        path: String,
+        /// Also those of the supertypes
+        #[arg(long)]
+        inherited: bool,
+    },
     /// Find symbols by name
     Search {
         query: String,
@@ -183,7 +188,7 @@ fn with(mut v: Value, more: Value) -> Value {
 fn request(c: Cmd) -> (&'static str, Value) {
     let at = |a: At| json!({"at": a.at});
     match c {
-        Cmd::Outline { path } => ("outline", json!({"path": path})),
+        Cmd::Outline { path, inherited } => ("outline", json!({"path": path, "inherited": inherited})),
         Cmd::Search { query, kind, libraries } => ("search", json!({"query": query, "kind": kind, "libraries": libraries})),
         Cmd::Def(a) => ("def", at(a)),
         Cmd::Typedef(a) => ("typedef", at(a)),

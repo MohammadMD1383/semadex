@@ -95,6 +95,29 @@ fn queries_answer_in_text_json_and_yaml() {
 }
 
 #[test]
+fn libraries_are_found_by_name() {
+    let p = Project::new();
+    let lib = p.root.with_file_name("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join("base.toy"), "def Base\ndef Base::hello\ndef x::Same\n").unwrap();
+    std::fs::write(lib.join("other.toy"), "def y::Same\ndef onePlus\n").unwrap();
+    p.write("child.toy", "def Child < Base\ndef Child::own\n");
+    let base = lib.join("base.toy");
+    let base = base.display();
+    // The project comes first, and a library only where it has the very name.
+    assert_eq!(p.ok(&["search", "one"]), "a.toy:1:5  function one\n");
+    assert_eq!(p.ok(&["search", "one", "--libraries"]).lines().count(), 2);
+    assert_eq!(p.ok(&["search", "Base"]), format!("{base}:1:5  function Base\n{base}:2:5  function Base::hello\n"));
+    assert_eq!(p.ok(&["outline", "Base"]), format!("{base}\n1 function Base\n"));
+    assert_eq!(p.ok(&["body", "Base#hello"]), format!("{base}:2-2\ndef Base::hello\n"));
+    // An inherited member is found where it is declared.
+    assert_eq!(p.ok(&["body", "Child#hello"]), format!("{base}:2-2\ndef Base::hello\n"));
+    assert_eq!(p.ok(&["outline", "Child", "--inherited"]), format!("child.toy\n1 function Child\n{base}\n1 function Base\n"));
+    let (code, _, err) = p.run(&["outline", "Same"]);
+    assert_eq!((code, err.lines().skip(1).collect::<Vec<_>>()), (2, vec!["  x.Same", "  y.Same"]));
+}
+
+#[test]
 fn exit_codes_are_the_contract() {
     let p = Project::new();
     p.write("c.toy", "def two\n");

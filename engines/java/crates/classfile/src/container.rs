@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -29,6 +29,10 @@ pub trait ClassContainer: Send + Sync {
     /// 所有类的二进制名（`java/util/Map$Entry`）。
     fn class_names(&self) -> Vec<String>;
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>>;
+    /// semadex: the class with its code, where [`Self::read_class`] gives signatures only.
+    fn read_code(&self, _binary_name: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// 读取模块声明 `module-info.class`。`module` 为 `Some` 时按模块名匹配
     /// （JDK 镜像里有多个模块声明）；普通的模块化 jar 传入 `None` 即可。
     fn read_module_info(&self, _module: Option<&str>) -> Option<Vec<u8>> {
@@ -534,6 +538,8 @@ pub struct CtSymContainer {
     entries: Mutex<Option<FxHashMap<String, String>>>,
     /// 这个版本的各模块 `module-info.sig` 的条目名
     module_entries: Mutex<Vec<String>>,
+    /// semadex: the `lib/modules` next to it, opened when code is asked for.
+    image: OnceLock<Option<JImage>>,
 }
 
 impl CtSymContainer {
@@ -544,6 +550,7 @@ impl CtSymContainer {
             archive: Mutex::new(None),
             entries: Mutex::new(None),
             module_entries: Mutex::new(Vec::new()),
+            image: OnceLock::new(),
         }
     }
 
@@ -647,6 +654,14 @@ impl ClassContainer for CtSymContainer {
     fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
         let entry = self.with_entries(|entries| entries.get(binary_name).cloned())??;
         self.read_zip_entry(&entry)
+    }
+
+    fn read_code(&self, binary_name: &str) -> Option<Vec<u8>> {
+        let image = self.image.get_or_init(|| {
+            let modules = self.path.with_file_name("modules");
+            JImage::open(&modules).ok()
+        });
+        image.as_ref()?.read_class(binary_name)
     }
 }
 

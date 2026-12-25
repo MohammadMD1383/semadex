@@ -334,7 +334,7 @@ fn client_capabilities() -> Value {
             "workspaceFolders": true,
             "didChangeWatchedFiles": {"dynamicRegistration": true},
             "diagnostics": {"refreshSupport": true},
-            "symbol": {"dynamicRegistration": false},
+            "symbol": {"dynamicRegistration": false, "resolveSupport": {"properties": ["location.range"]}},
             "workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"], "failureHandling": "abort"},
             "fileOperations": {"willRename": true, "didRename": true}
         },
