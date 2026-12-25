@@ -15,7 +15,8 @@ for what PHP refuses come partly from Mago
 
 `go/` holds no copy either: gopls (https://go.dev/gopls, BSD-3-Clause, Copyright The Go Authors)
 v0.25.0, which `build.sh` downloads and patches. See [go/README.md](go/README.md).
-`go/debug` uses Delve (https://github.com/go-delve/delve, MIT) v1.28.0 as an unchanged library.
+`go/debug` uses Delve (https://github.com/go-delve/delve, MIT) v1.28.0 as an unchanged library,
+`go/nil` NilAway (https://github.com/uber-go/nilaway, Apache-2.0).
 
 Left out of the copies: editor extensions, websites, CI files and the Java fuzzing project.
 Kept: everything needed to build and test, plus the Kotlin engine's Gradle export script.

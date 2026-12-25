@@ -44,3 +44,9 @@ A new gopls version: change `version` in `build.sh`, and mend the patch where it
 takes the command a person would type, builds it without optimizations, and speaks the Debug Adapter
 Protocol on stdin and stdout. Compared with `dlv dap` it shows values a few levels deep, calls
 functions and assigns without a special word, and after a panic starts the stack where it happened.
+
+## Nil checks
+
+`nil/` runs [NilAway](https://github.com/uber-go/nilaway) as a tool of `go vet`, so go remembers what
+it checked. It leaves out what only tests do and slices, which may be nil, and puts each finding in
+one line.

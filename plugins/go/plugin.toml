@@ -233,6 +233,20 @@ when = "go.mod"
 command = ["go", "mod", "vendor"]
 problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
+# Values that may be nil where they are used, followed through functions and packages. Possible, not
+# certain, so `check` doesn't show them.
+[[task]]
+name = "nil"
+when = "go.work"
+command = ["{plugin}/bin/semadex-go-nil", "work"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
+[[task]]
+name = "nil"
+when = "go.mod"
+command = ["{plugin}/bin/semadex-go-nil", "./..."]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+
 [[task]]
 name = "vulncheck"
 when = "go.work"
