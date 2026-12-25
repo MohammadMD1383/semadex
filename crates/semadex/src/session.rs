@@ -37,6 +37,9 @@ pub struct Session {
     pub client: Client,
     files: Mutex<Files>,
     pub used: Mutex<Instant>,
+    /// Where the stubs this engine reads are, if it reads any.
+    pub stubs_dir: Option<PathBuf>,
+    pub stubs: Mutex<crate::stubs::State>,
 }
 
 /// Every file under `root` that git would show and `keep` accepts.
@@ -61,7 +64,13 @@ fn is_source_dir(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == "src")
 }
 
-fn stamp(p: &Path) -> Option<Stamp> {
+/// Every file under `dir`, whatever git thinks of it.
+pub fn walk_all(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let files = ignore::WalkBuilder::new(dir).standard_filters(false).build().flatten();
+    files.filter(|e| e.file_type().is_some_and(|t| t.is_file()) && keep(e.path())).map(ignore::DirEntry::into_path).collect()
+}
+
+pub fn stamp(p: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(p).ok()?;
     Some((m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
 }
@@ -74,6 +83,8 @@ impl Session {
     pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
         // Stamped first: a change made while the engine loads is then reported to it.
         let seen = walk(root, |p| spec.watches(p)).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+        let stubs_dir = spec.stubs.is_some().then(|| crate::stubs::folder(root));
+        let spec = &stubs_dir.as_ref().map_or_else(|| spec.clone(), |d| spec.with_stubs(d));
         let client = Client::start(spec, root, log)?;
         Ok(Session {
             spec: spec.clone(),
@@ -81,7 +92,25 @@ impl Session {
             client,
             files: Mutex::new(Files { seen, open: HashMap::new() }),
             used: Mutex::new(Instant::now()),
+            stubs_dir,
+            stubs: Default::default(),
         })
+    }
+
+    /// What went wrong and may make this engine's answers wrong.
+    pub fn notices(&self) -> Vec<String> {
+        let mut all = self.client.notices();
+        all.extend(self.stubs.lock().unwrap().problem.clone());
+        all
+    }
+
+    /// Reports files that changed, with the LSP number of the kind of change.
+    pub fn tell_changed(&self, changes: &[(PathBuf, u8)]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<Value> = changes.iter().map(|(p, k)| json!({"uri": text::uri(p), "type": k})).collect();
+        self.client.notify("workspace/didChangeWatchedFiles", json!({"changes": list}))
     }
 
     /// Tells the engine what changed on disk, then waits until it has caught up.
@@ -108,10 +137,7 @@ impl Session {
                 self.refresh(&mut f, p)?;
             }
         }
-        if !changes.is_empty() {
-            let list: Vec<Value> = changes.iter().map(|(p, k)| json!({"uri": text::uri(p), "type": k})).collect();
-            self.client.notify("workspace/didChangeWatchedFiles", json!({"changes": list}))?;
-        }
+        self.tell_changed(&changes)?;
         drop(f);
         self.client.wait_ready(Duration::from_secs(self.spec.load_timeout))
     }

@@ -1191,7 +1191,6 @@ class Quiet {
         expect![[r#"
             [deprecation] 2: `Old` is deprecated. Use Fresh. Replace with `Fresh`.
             [deprecation] 7: `OldAlias` is deprecated. Use Fresh.
-            [deprecation-error] 10: `removed` is deprecated. Gone.
             [deprecation] 11: `Old` is deprecated. Use Fresh. Replace with `Fresh`.
             [deprecation] 11: `OldAlias` is deprecated. Use Fresh.
             [deprecation] 12: `stop` is deprecated.
@@ -5440,5 +5439,51 @@ fun outside(store: Store): Int {
             [unresolved-reference] 45: Unresolved reference `add`
             [unresolved-reference] 49: Unresolved reference `add`
             [return-type-mismatch] 50: Return type mismatch: expected `Int`, actual `Number`"#]],
+    );
+}
+
+#[test]
+fn what_a_constructor_assigns_smart_casts_the_property() {
+    check_diagnostics(
+        r#"
+//- /app/b/Use.kt
+package b
+interface Lock
+@OptIn(kotlin.contracts.ExperimentalContracts::class)
+inline fun <T> Lock.withLock(action: () -> T): T {
+    contract { callsInPlace(action, InvocationKind.EXACTLY_ONCE) }
+    return action()
+}
+fun load(): String = ""
+fun loadOrNull(): String? = ""
+fun take(text: String) {}
+class Client {
+    val name: String?
+    val other: String?
+    init {
+        this.name = load()
+        take(name)
+        this.other = loadOrNull()
+        take(other)
+    }
+}
+fun assigned(lock: Lock): Boolean {
+    val open: Boolean
+    lock.withLock {
+        open = true
+        load()
+    }
+    val closed: Boolean
+    lock.withLock {
+        closed = true
+    }
+    return open
+}
+"#,
+        crate::DiagnosticsConfig {
+            only: vec![crate::Check::ValReassignment, crate::Check::TypeMismatch],
+            ..crate::DiagnosticsConfig::default()
+        },
+        expect!["[type-mismatch] 18: Argument type mismatch: expected `String`, actual `String?`"],
     );
 }

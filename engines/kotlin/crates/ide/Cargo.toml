@@ -12,6 +12,7 @@ hir.workspace = true
 intern.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+salsa.workspace = true
 syntax.workspace = true
 vfs.workspace = true
 

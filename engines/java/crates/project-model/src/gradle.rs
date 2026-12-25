@@ -402,6 +402,15 @@ allprojects { p ->
                             }
                         }
                     }
+                    // semadex: a build script may give the compile task more than its source set has
+                    try {
+                        p.tasks.findByName(ss.compileJavaTaskName)?.classpath?.files?.each { f ->
+                            if (!classpath.contains(f.absolutePath)) {
+                                classpath << f.absolutePath
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
                     lenientFiles.each { path ->
                         if (!classpath.contains(path)) {
                             classpath << path
@@ -567,6 +576,9 @@ pub struct GradleImport {
     pub coordinates: Vec<(ModuleId, String, String)>,
     /// 解析不到的依赖
     pub unresolved: Vec<crate::UnresolvedDep>,
+    /// semadex: modules with a source directory in the build directory that isn't there: a task
+    /// generates it and hasn't run.
+    pub ungenerated: Vec<ModuleId>,
 }
 
 const BUILD_FILE_NAMES: &[&str] = &[
@@ -1470,6 +1482,22 @@ fn compilation(
     }
 }
 
+/// semadex: a source set besides `main` and `test` is compiled on its own (`integrationTest`,
+/// `testFixtures`, `jmh`, a second version of the same classes), so it is a module of its own.
+/// Its name is `project/set`, and it comes after the modules of all projects.
+///
+/// Kotlin Multiplatform has a source set for each platform (`jvmMain`), all of one module.
+fn is_separate(project: &GradleProject, set: &GradleSourceSet) -> bool {
+    let is_multiplatform = project
+        .source_sets
+        .iter()
+        .any(|set| set.name.ends_with("Main"));
+    !is_multiplatform
+        && !matches!(set.name.as_str(), "main" | "test")
+        && (set.src_dirs.iter().any(|dir| dir.is_dir())
+            || project.dir.join("src").join(&set.name).is_dir())
+}
+
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
     let mut import = GradleImport::default();
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
@@ -1485,12 +1513,55 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             .map(|(_, id)| *id)
     };
 
+    let mut units: Vec<(usize, Vec<&GradleSourceSet>, String)> = Vec::new();
     for (idx, project) in projects.iter().enumerate() {
+        let sets = project.source_sets.iter();
+        let own = sets.filter(|set| !is_separate(project, set)).collect();
+        units.push((idx, own, project.name.clone()));
+    }
+    for (idx, project) in projects.iter().enumerate() {
+        for set in project
+            .source_sets
+            .iter()
+            .filter(|set| is_separate(project, set))
+        {
+            units.push((idx, vec![set], format!("{}/{}", project.name, set.name)));
+        }
+    }
+    // 产物目录 → 模块；是测试代码的源码集按模块的测试代码依赖
+    let set_target = |unit: usize, set: &GradleSourceSet| {
+        let module = ModuleId(unit as u32);
+        match set.name.to_lowercase().contains("test") {
+            true => DependencyTarget::ModuleTests(module),
+            false => DependencyTarget::Module(module),
+        }
+    };
+    let separate_target = |entry: &Path| -> Option<DependencyTarget> {
+        let separate = &units[projects.len()..];
+        let by_output = separate
+            .iter()
+            .position(|(_, sets, _)| sets[0].output_dirs.iter().any(|dir| dir == entry));
+        // `java-test-fixtures` 的 jar：`build/libs/app-1.0-test-fixtures.jar`
+        let found = by_output.or_else(|| {
+            let stem = entry.file_stem()?.to_str()?;
+            separate.iter().position(|(idx, sets, _)| {
+                stem.ends_with("-test-fixtures")
+                    && sets[0].name == "testFixtures"
+                    && owner_of(entry) == Some(project_ids[*idx])
+            })
+        })?;
+        Some(set_target(projects.len() + found, separate[found].1[0]))
+    };
+
+    for (unit, (idx, sets, name)) in units.iter().enumerate() {
+        let idx = *idx;
+        let project = &projects[idx];
+        let this_module = ModuleId(unit as u32);
         let mut source_roots = Vec::new();
         let mut output_dirs: Vec<SourceRoot> = Vec::new();
         let mut dependencies: Vec<Dependency> = Vec::new();
 
-        for set in &project.source_sets {
+        for set in sets.iter().copied() {
             let is_test = set.name.to_lowercase().contains("test");
             let kind = if is_test {
                 SourceRootKind::Test
@@ -1506,6 +1577,10 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 }
             }
             for dir in &set.src_dirs {
+                let is_missing = !dir.is_dir() && dir.starts_with(&project.build_dir);
+                if is_missing && !import.ungenerated.contains(&this_module) {
+                    import.ungenerated.push(this_module);
+                }
                 if dir.is_dir() {
                     let generated = dir.starts_with(&project.build_dir);
                     source_roots.push(SourceRoot {
@@ -1524,7 +1599,21 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 if set.output_dirs.contains(entry) {
                     continue;
                 }
+                let own_set = project
+                    .source_sets
+                    .iter()
+                    .find(|set| set.output_dirs.contains(entry));
                 let targets: Vec<DependencyTarget> = match owner_of(entry) {
+                    _ if separate_target(entry).is_some() => {
+                        separate_target(entry).into_iter().collect()
+                    }
+                    // 单独成模块的源码集依赖本工程的 main 和 test
+                    Some(module) if module == project_ids[idx] && this_module != module => {
+                        match own_set {
+                            Some(set) => vec![set_target(idx, set)],
+                            None => vec![DependencyTarget::Module(module)],
+                        }
+                    }
                     Some(module) if module == project_ids[idx] => continue,
                     Some(module) => match test_output(&projects[module.0 as usize], entry) {
                         TestOutput::No => vec![DependencyTarget::Module(module)],
@@ -1578,7 +1667,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 let Some((group, artifact)) = coordinate.split_once(':') else {
                     continue;
                 };
-                let module = project_ids[idx];
+                let module = this_module;
                 match import
                     .unresolved
                     .iter_mut()
@@ -1610,11 +1699,24 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         }
 
         // 注解处理器生成的源码目录
+        let separate = this_module != project_ids[idx];
         for generated in [
             "generated/sources/annotationProcessor/java/main",
             "generated/sources/annotationProcessor/java/test",
         ] {
             let dir = project.build_dir.join(generated);
+            if !separate && dir.is_dir() && !source_roots.iter().any(|r| r.path == dir) {
+                source_roots.push(SourceRoot {
+                    path: dir,
+                    kind: SourceRootKind::Generated,
+                });
+            }
+        }
+        if separate {
+            let dir = project
+                .build_dir
+                .join("generated/sources/annotationProcessor/java")
+                .join(&sets[0].name);
             if dir.is_dir() && !source_roots.iter().any(|r| r.path == dir) {
                 source_roots.push(SourceRoot {
                     path: dir,
@@ -1623,7 +1725,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             }
         }
 
-        if !project.group.is_empty() && !project.build_src {
+        if !separate && !project.group.is_empty() && !project.build_src {
             import.coordinates.push((
                 project_ids[idx],
                 project.group.clone(),
@@ -1631,11 +1733,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             ));
         }
         import.modules.push(ModuleData {
-            name: project.name.clone(),
+            name: name.clone(),
             root: project.dir.clone(),
             source_roots,
             compilations: ["main", "test"].map(|name| {
-                let set = project.source_sets.iter().find(|set| set.name == name);
+                let set = sets.iter().find(|set| set.name == name);
                 set.map(|set| compilation(&projects, project, set))
                     .unwrap_or_default()
             }),
@@ -2565,6 +2667,44 @@ fi
             }]
         );
         assert!(import.libraries.is_empty());
+    }
+
+    /// semadex
+    #[test]
+    fn a_source_set_of_its_own_is_a_module_of_its_own() {
+        let dir = temp_dir("source-sets");
+        for set in ["main", "integrationTest", "v2"] {
+            std::fs::create_dir_all(dir.join("src").join(set).join("java")).unwrap();
+        }
+        let set = |name: &str, classpath: &[&str]| {
+            serde_json::json!({
+                "name": name, "srcDirs": [dir.join("src").join(name).join("java")],
+                "outputDirs": [dir.join("build/classes").join(name)],
+                "classpath": classpath.iter().map(|s| dir.join("build/classes").join(s)).collect::<Vec<_>>(),
+            })
+        };
+        let model = serde_json::json!([{
+            "name": "app", "dir": dir, "buildDir": dir.join("build"),
+            "sourceSets": [set("main", &[]), set("test", &["main"]), set("integrationTest", &["main", "test"]), set("v2", &[])],
+        }]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        let names: Vec<&str> = import.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["app", "app/integrationTest", "app/v2"]);
+        assert_eq!(import.modules[0].source_roots.len(), 1);
+        let targets: Vec<DependencyTarget> = import.modules[1]
+            .dependencies
+            .iter()
+            .map(|d| d.target)
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                DependencyTarget::Module(ModuleId(0)),
+                DependencyTarget::ModuleTests(ModuleId(0))
+            ]
+        );
+        assert!(import.modules[2].dependencies.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

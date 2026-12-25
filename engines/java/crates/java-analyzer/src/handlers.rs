@@ -693,7 +693,10 @@ pub fn compute_diagnostics(
     };
     let doc = snap.doc(file_id)?;
     let config = snap.config.diagnostics();
-    let diagnostics = snap.analysis.diagnostics(file_id, &config)?;
+    let mut diagnostics = snap.analysis.diagnostics(file_id, &config)?;
+    if let Some(path) = snap.url(file_id).and_then(|url| url.to_file_path().ok()) {
+        snap.gaps.leave_out(&path, &mut diagnostics);
+    }
     Ok(Some((
         url,
         diagnostics
@@ -738,7 +741,15 @@ pub fn workspace_diagnostic(
             items: Vec::new(),
         })
     };
-    let files = snap.analysis.workspace_files()?;
+    let mut files = snap.analysis.workspace_files()?;
+    // semadex: what is wrong with a stub is no problem of the project's.
+    if let Some(stubs) = &snap.config.user.kotlin_stubs {
+        files.retain(|file_id| {
+            snap.url(*file_id)
+                .and_then(|url| url.to_file_path().ok())
+                .is_none_or(|path| !path.starts_with(stubs))
+        });
+    }
     let enabled = snap
         .config
         .user
@@ -759,11 +770,10 @@ pub fn workspace_diagnostic(
         let Some(url) = snap.url(file_id) else {
             continue;
         };
-        let diagnostics: Vec<ide::Diagnostic> = snap
-            .analysis
-            .diagnostics(file_id, &config)?
-            .into_iter()
-            .collect();
+        let mut diagnostics = snap.analysis.diagnostics(file_id, &config)?;
+        if let Ok(path) = url.to_file_path() {
+            snap.gaps.leave_out(&path, &mut diagnostics);
+        }
         // semadex: clean files are listed too, and hints are kept. The core takes a file that is
         // missing here as not checked.
         let doc = snap.doc(file_id)?;

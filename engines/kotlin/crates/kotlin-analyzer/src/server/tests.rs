@@ -976,6 +976,40 @@ fn a_client_that_pulls_diagnostics_is_answered_and_asked_to_pull_again() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// semadex: what `semadex/javaStubs` writes, and that asking again only
+/// touches what changed.
+#[test]
+fn java_stubs_are_written_and_kept_up_to_date() {
+    let root = workspace("java-stubs");
+    let file = root.join("src/main/kotlin/app/Shapes.kt");
+    std::fs::write(&file, "package app\nclass Circle\nfun top(): Int = 1\n").unwrap();
+    let dir = root.join("stubs");
+    let mut client = Client::start(&root);
+    client.wait_for_load(1);
+    let answer = client.request("semadex/javaStubs", json!({ "dir": dir }));
+    assert_eq!(answer["loaded"], true, "{answer}");
+    let folder = dir
+        .join(root.strip_prefix("/").unwrap())
+        .join("src/main/app");
+    let circle = std::fs::read_to_string(folder.join("Circle.java")).unwrap();
+    assert!(circle.contains("public class Circle { //@ 1:6"), "{circle}");
+    let facade = std::fs::read_to_string(folder.join("ShapesKt.java")).unwrap();
+    assert!(
+        facade.starts_with(&format!("//@ {}\n", uri(&file))),
+        "{facade}"
+    );
+    assert!(
+        facade.contains(" top() { throw null; } //@ 2:4"),
+        "{facade}"
+    );
+
+    let again = client.request("semadex/javaStubs", json!({ "dir": dir }));
+    assert_eq!(again["created"], json!([]));
+    assert_eq!(again["changed"], json!([]));
+    client.shut_down();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn several_workspace_folders_are_one_workspace_that_follows_their_changes() {
     let billing = workspace("folder-billing");

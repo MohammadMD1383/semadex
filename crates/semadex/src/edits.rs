@@ -140,6 +140,48 @@ impl Plan {
     }
 }
 
+/// Every file a `WorkspaceEdit` edits, with the edits.
+pub fn text_edits(e: &Value) -> impl Iterator<Item = (Value, &Value)> {
+    let new = e["documentChanges"].as_array().into_iter().flatten().filter(|c| c.get("kind").is_none());
+    let old = e["changes"].as_object().filter(|_| !e["documentChanges"].is_array()).into_iter().flatten();
+    new.map(|c| (c["textDocument"]["uri"].clone(), &c["edits"])).chain(old.map(|(u, e)| (json!(u), e)))
+}
+
+/// The answers of several engines to one question, put together. All of them speak of the files
+/// as they are on disk, so the edits of one file are applied at once.
+#[derive(Default)]
+pub struct Merged {
+    edits: BTreeMap<String, Vec<Value>>,
+    files: Vec<Value>,
+}
+
+impl Merged {
+    /// Takes over the changes to files `keep` accepts.
+    pub fn add(&mut self, e: &Value, keep: impl Fn(&Value) -> bool) -> Result<()> {
+        for (uri, edits) in text_edits(e).filter(|(u, _)| keep(u)) {
+            let have = self.edits.entry(uri.as_str().unwrap_or("").to_owned()).or_default();
+            for new in edits.as_array().into_iter().flatten() {
+                match have.iter().find(|h| h["range"] == new["range"]) {
+                    Some(h) if h["newText"] == new["newText"] => {}
+                    Some(_) => return Err(Error::internal(format!("two engines disagree on a change to {uri}; nothing was changed"))),
+                    None => have.push(new.clone()),
+                }
+            }
+        }
+        for c in e["documentChanges"].as_array().into_iter().flatten().filter(|c| c.get("kind").is_some()) {
+            if keep(c.get("uri").unwrap_or(&c["oldUri"])) && !self.files.contains(c) {
+                self.files.push(c.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_workspace_edit(self) -> Value {
+        let edits = self.edits.into_iter().map(|(u, e)| json!({"textDocument": {"uri": u}, "edits": e}));
+        json!({"documentChanges": edits.chain(self.files).collect::<Vec<_>>()})
+    }
+}
+
 /// Writes through a temporary file, so a reader never sees half a file.
 fn put(p: &Path, content: Option<&str>) -> std::io::Result<()> {
     let Some(content) = content else {

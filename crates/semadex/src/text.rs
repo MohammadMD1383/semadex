@@ -83,6 +83,20 @@ pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
     Ok(out)
 }
 
+/// The text in a range.
+pub fn between(text: &str, range: &Value) -> Option<String> {
+    text.get(offset(text, &range["start"])..offset(text, &range["end"])).map(str::to_owned)
+}
+
+/// The word that starts at a place, 0-based.
+pub fn word_at(text: &str, line0: usize, utf16: usize) -> Option<&str> {
+    let l = line(text, line0)?;
+    let from = l.char_indices().nth(from_utf16(l, utf16) - 1)?.0;
+    let rest = l[from..].trim_start_matches('`');
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$'))).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
 pub fn uri(path: &Path) -> String {
     let mut s = String::from("file://");
     for b in path.to_string_lossy().bytes() {

@@ -93,6 +93,31 @@ impl Inferrer<'_> {
         }
     }
 
+    /// semadex: the stable property an assignment to `target` gives a value (`x = …`,
+    /// `this.x = …`).
+    pub(super) fn assigned_property(&mut self, target: SyntaxNode<'_>) -> Option<Narrowed> {
+        let children: Vec<SyntaxNode<'_>> = named_children(target).collect();
+        let (receiver, name) = match children[..] {
+            [name] => return self.stable_read(name),
+            [receiver, suffix] if suffix.kind() == "navigation_suffix" => (
+                receiver,
+                named_children(suffix).find(|child| child.kind() == "simple_identifier")?,
+            ),
+            _ => return None,
+        };
+        let Reference::Declaration(location) = self.recorded_at(name)?.reference else {
+            return None;
+        };
+        let ReceiverRoot::Stable(root) = self.receiver_root(receiver) else {
+            return None;
+        };
+        if self.property_stability(location) != Stability::Stable {
+            return None;
+        }
+        let ty = self.types.property_type(location);
+        Some(Narrowed::Property(self.property_path(root, location, &ty)))
+    }
+
     /// A property's type at `name` before smart casts: its path's.
     pub(super) fn declared_property_type(&self, name: SyntaxNode<'_>) -> Option<Ty> {
         match self.property_read_at(name)? {

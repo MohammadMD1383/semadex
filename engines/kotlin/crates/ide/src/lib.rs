@@ -21,6 +21,7 @@ mod hierarchy;
 mod hover;
 mod inlay_hints;
 mod inline_values;
+mod java_stubs;
 mod navigation_target;
 mod on_type;
 mod references;
@@ -51,6 +52,7 @@ pub use hir::salsa::Cancelled;
 pub use hover::HoverResult;
 pub use inlay_hints::{HintTarget, InlayHint, InlayHintPart};
 pub use inline_values::InlineValue;
+pub use java_stubs::{JavaStub, StubLine};
 pub use navigation_target::{NavigationFile, NavigationTarget, SymbolKind};
 pub use on_type::CommentContinuation;
 pub use references::{Access, FileRange, Highlight, RenameError, SourceChange};
@@ -135,12 +137,21 @@ impl Analysis {
         Cancelled::catch(AssertUnwindSafe(|| query(&self.db)))
     }
 
-    /// Every file of the workspace's source sets.
     /// What other files' analysis reads of `file` (`None`: no such file).
     pub fn file_interface(&self, file: FileId) -> Cancellable<Option<FileInterface>> {
         self.with_db(|db| file_interface::file_interface(db, file))
     }
 
+    /// semadex: what `file` looks like from Java, `stem` being its name
+    /// without `.kt`.
+    pub fn java_stubs(&self, file: FileId, stem: &str) -> Cancellable<Arc<Vec<JavaStub>>> {
+        self.with_db(|db| match db.source_file(file) {
+            Some(source) => java_stubs::java_stubs(db, source, stem.to_owned()),
+            None => Arc::default(),
+        })
+    }
+
+    /// Every file of the workspace's source sets.
     pub fn workspace_files(&self) -> Cancellable<Vec<FileId>> {
         self.with_db(|db| {
             db.all_files()

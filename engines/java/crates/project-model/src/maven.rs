@@ -3128,6 +3128,52 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     roots
 }
 
+/// semadex: whether a plugin of the module's `pom.xml` generates sources and hasn't run.
+pub(crate) fn is_ungenerated(module: &Path) -> bool {
+    const GENERATORS: [&str; 17] = [
+        "antlr",
+        "avro",
+        "codegen",
+        "cxf",
+        "generator",
+        "graphql",
+        "javacc",
+        "jaxb",
+        "jaxws",
+        "jflex",
+        "jooq",
+        "jsonschema",
+        "openapi",
+        "proto",
+        "templating",
+        "thrift",
+        "xjc",
+    ];
+    let has_generated = ["generated-sources", "generated-test-sources"]
+        .iter()
+        .any(|dir| {
+            let entries = std::fs::read_dir(module.join("target").join(dir));
+            entries.is_ok_and(|entries| {
+                // An annotation processor's comes from the compiler itself.
+                let mut names = entries.flatten().map(|entry| entry.file_name());
+                names.any(|name| name != "annotations" && name != "test-annotations")
+            })
+        });
+    let Ok(pom) = std::fs::read_to_string(module.join("pom.xml")) else {
+        return false;
+    };
+    let mut plugins = pom.split("<plugin>").skip(1).filter_map(|plugin| {
+        let (_, artifact) = plugin.split_once("<artifactId>")?;
+        artifact.split_once("</artifactId>").map(|(name, _)| name)
+    });
+    !has_generated
+        && plugins.any(|plugin| {
+            GENERATORS
+                .iter()
+                .any(|generator| plugin.contains(generator))
+        })
+}
+
 /// main 和 test 编译哪些目录。只收能确定的写法，其余的不列：那里的类照常报不存在。
 fn compilations(eff: &Effective) -> [Compilation; 2] {
     let compiles_java = matches!(
@@ -4378,6 +4424,26 @@ mod tests {
     use super::*;
 
     /// Maven keeps such a dependency off the main class path too, so it must not become `compile`
+    #[test]
+    fn a_generator_that_has_not_run_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("ja-ungenerated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pom = |plugin: &str| {
+            let plugin = format!("<plugin><artifactId>{plugin}</artifactId></plugin>");
+            std::fs::write(dir.join("pom.xml"), plugin).unwrap();
+        };
+        pom("maven-surefire-plugin");
+        assert!(!is_ungenerated(&dir));
+        pom("protobuf-maven-plugin");
+        assert!(is_ungenerated(&dir));
+        std::fs::create_dir_all(dir.join("target/generated-sources/annotations")).unwrap();
+        assert!(is_ungenerated(&dir));
+        std::fs::create_dir_all(dir.join("target/generated-sources/protobuf")).unwrap();
+        assert!(!is_ungenerated(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_scope_followed_by_no_break_space() {
         let dir = temp_dir("scope-space");
