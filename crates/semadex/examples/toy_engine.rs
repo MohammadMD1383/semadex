@@ -1,0 +1,152 @@
+//! A complete engine for a made-up language, as small as one can be. semadex's own tests run
+//! against it, and it shows what a language plugin has to speak: LSP over stdin and stdout.
+//!
+//! In a `.toy` file `def name` declares a name, `use name` uses one, and names are global.
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
+
+fn send(m: Value) {
+    let body = m.to_string();
+    let mut out = std::io::stdout().lock();
+    write!(out, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    out.flush().unwrap();
+}
+
+fn receive() -> Option<Value> {
+    let mut input = std::io::stdin().lock();
+    let mut len = 0;
+    loop {
+        let mut l = String::new();
+        if input.read_line(&mut l).ok()? == 0 {
+            return None;
+        }
+        match l.trim() {
+            "" => break,
+            l => len = l.strip_prefix("Content-Length: ").map_or(len, |n| n.parse().unwrap()),
+        }
+    }
+    let mut body = vec![0; len];
+    input.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+struct Word {
+    uri: String,
+    line: usize,
+    name: String,
+    declares: bool,
+}
+
+impl Word {
+    fn range(&self) -> Value {
+        json!({"start": {"line": self.line, "character": 4}, "end": {"line": self.line, "character": 4 + self.name.len()}})
+    }
+    fn location(&self) -> Value {
+        json!({"uri": self.uri, "range": self.range()})
+    }
+}
+
+/// Text of every file by URI. Open documents replace what is on disk.
+#[derive(Default)]
+struct Files(BTreeMap<String, String>);
+
+impl Files {
+    fn load(&mut self, uri: &str) {
+        match std::fs::read_to_string(uri.trim_start_matches("file://")) {
+            Ok(t) => self.0.insert(uri.to_owned(), t),
+            Err(_) => self.0.remove(uri),
+        };
+    }
+
+    fn words(&self) -> Vec<Word> {
+        let of = |(uri, text): (&String, &String)| {
+            let word = |(line, l): (usize, &str)| {
+                let (verb, name) = l.split_once(' ')?;
+                let (uri, name) = (uri.clone(), name.to_owned());
+                matches!(verb, "def" | "use").then_some(Word { uri, line, name, declares: verb == "def" })
+            };
+            text.lines().enumerate().filter_map(word).collect::<Vec<_>>()
+        };
+        self.0.iter().flat_map(of).collect()
+    }
+}
+
+/// Names of one file that nothing declares.
+fn problems(words: &[Word], uri: &str) -> Vec<Value> {
+    let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
+    words
+        .iter()
+        .filter(|w| w.uri == uri && !w.declares && !known(&w.name))
+        .map(|w| json!({"range": w.range(), "severity": 1, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
+        .collect()
+}
+
+fn main() {
+    let mut files = Files::default();
+    while let Some(m) = receive() {
+        let p = &m["params"];
+        let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_owned();
+        let words = files.words();
+        let here = words.iter().find(|w| w.uri == uri && json!(w.line) == p["position"]["line"]);
+        let named = |declares: bool| words.iter().filter(move |w| here.is_some_and(|h| h.name == w.name) && w.declares == declares);
+        let symbol = |w: &Word| json!({"name": w.name, "kind": 12, "range": w.range(), "selectionRange": w.range(), "location": w.location()});
+        let result = match m["method"].as_str().unwrap_or("") {
+            "initialize" => {
+                let root = PathBuf::from(p["rootUri"].as_str().unwrap().trim_start_matches("file://"));
+                for f in std::fs::read_dir(root).unwrap().flatten().map(|f| f.path()) {
+                    if f.extension().is_some_and(|e| e == "toy") {
+                        files.load(&format!("file://{}", f.display()));
+                    }
+                }
+                json!({"capabilities": {
+                    "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": true,
+                    "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
+                    "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true}}})
+            }
+            "textDocument/didOpen" => {
+                files.0.insert(uri, p["textDocument"]["text"].as_str().unwrap().to_owned());
+                continue;
+            }
+            "textDocument/didChange" => {
+                files.0.insert(uri, p["contentChanges"][0]["text"].as_str().unwrap().to_owned());
+                continue;
+            }
+            "workspace/didChangeWatchedFiles" => {
+                for c in p["changes"].as_array().unwrap() {
+                    files.load(c["uri"].as_str().unwrap());
+                }
+                continue;
+            }
+            "textDocument/documentSymbol" => words.iter().filter(|w| w.uri == uri && w.declares).map(symbol).collect(),
+            "workspace/symbol" => {
+                let q = p["query"].as_str().unwrap();
+                words.iter().filter(|w| w.declares && w.name.contains(q)).map(symbol).collect()
+            }
+            "textDocument/definition" => named(true).map(Word::location).collect(),
+            "textDocument/references" => named(false).map(Word::location).collect(),
+            "textDocument/rename" => {
+                let mut changes: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+                for w in named(true).chain(named(false)) {
+                    changes.entry(&w.uri).or_default().push(json!({"range": w.range(), "newText": p["newName"]}));
+                }
+                json!({"changes": changes})
+            }
+            "textDocument/completion" => words.iter().filter(|w| w.declares).map(|w| json!({"label": w.name, "kind": 3})).collect(),
+            "textDocument/diagnostic" => json!({"kind": "full", "items": problems(&words, &uri)}),
+            "workspace/diagnostic" => {
+                let report = |uri: &String| json!({"uri": uri, "version": null, "kind": "full", "items": problems(&words, uri)});
+                // The core has to ask about this file by itself.
+                let listed = |uri: &&String| !uri.ends_with("/unlisted.toy");
+                json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>()})
+            }
+            "exit" => return,
+            _ => Value::Null,
+        };
+        if let Some(id) = m.get("id") {
+            send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        }
+    }
+}

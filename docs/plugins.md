@@ -1,0 +1,136 @@
+# Writing a language plugin
+
+A plugin is a folder with a `plugin.toml` and the programs it names. The core does everything
+that is the same for all languages: finding the project, starting and stopping engines, watching
+files, resolving names, applying edits, running tasks, and the CLI and MCP server.
+
+**An engine is a native program that speaks the Language Server Protocol on stdin and stdout.**
+LSP is the interface because most good engines already speak it, and what it lacks is small
+(below). [`toy_engine.rs`](../crates/semadex/examples/toy_engine.rs) is a complete engine in
+150 lines, and [`plugins/jvm/plugin.toml`](../plugins/jvm/plugin.toml) a real manifest.
+
+## Where plugins are found
+
+First match for an `id` wins:
+
+1. folders in `SEMADEX_PLUGIN_PATH`
+2. `$XDG_DATA_HOME/semadex/plugins`, by default `~/.local/share/semadex/plugins`
+3. `plugins` next to the program, or up to three folders above it
+
+`semadex status` lists what was found and what could not be read.
+
+## plugin.toml
+
+```toml
+schema = 1              # this document
+id = "go"
+name = "Go"
+version = "0.1.0"
+
+[[engine]]              # any number
+id = "go"
+command = ["{plugin}/bin/gopls"]          # {plugin} is this folder
+languages = { go = "go" }                 # file extension = LSP language id
+roots = ["go.work", "go.mod"]             # the outermost folder with one of these is the root
+
+# Optional:
+watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
+exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+check = "complete"                        # default "certain", see Diagnostics
+load-timeout = 300                        # seconds
+ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
+initialization-options = { staticcheck = true }
+env = { GOFLAGS = "-mod=readonly" }
+
+[[task]]                # any number
+name = "test"                             # build, test, lint, format, verify, or your own
+when = "go.mod"                           # only if this file is in the project root
+command = ["go", "test", "./..."]
+problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
+```
+
+Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
+one plugin can serve several build tools. Tasks run in the project root with the caller's
+environment, so they find the project's own tools. `problems` are regular expressions with the
+groups `file`, `line`, `col`, `severity` and `message`, matched line by line, so give tools a
+one-line output format such as PHPStan's `--error-format=raw`. `verify` should run the most reliable
+check the language has, the real compiler if there is one, without producing artefacts.
+
+## What the core promises an engine
+
+- **Positions are UTF-16.** The core converts to and from the characters people see.
+- **The disk is the truth.** Before every query the core compares files with what the engine was
+  last told, and sends one `workspace/didChangeWatchedFiles` with everything created, changed and
+  deleted. An engine does not need to watch files itself.
+- **Documents have versions.** A file is opened before the first question about it and gets a full
+  text `didChange` when it changed. `complete --expr` shows the engine text that is not on disk,
+  under a new version, and takes it back before any other query runs.
+- **Readiness is `$/progress`.** While a token has begun and not ended, or for 150 ms after the
+  last report or after `initialized`, the engine counts as loading and queries wait, up to
+  `load-timeout`. An engine that loads in the background has to report it.
+- **Engines get stopped.** After five idle minutes an engine receives `shutdown` and `exit`; the
+  next query starts a new one. Cache on disk what is slow to compute.
+- **Late answers are fine.** `ContentModified` (-32801), `ServerCancelled` (-32802) and
+  `RequestCancelled` (-32800) are asked again, up to five times. After 60 seconds the core sends
+  `$/cancelRequest` and gives up.
+- **Edits are all or nothing.** A `WorkspaceEdit` may edit, create, rename and delete files. The
+  core shows it as a diff, checks that no file changed meanwhile and that all are inside the
+  project, writes everything, and rolls back if one write fails. `workspace/applyEdit` is refused:
+  return the edit instead.
+
+## What the core asks for
+
+An operation works when the engine announces its capability, else semadex exits with 4.
+
+| Operation | LSP method |
+|---|---|
+| `outline`, `body` | `textDocument/documentSymbol` |
+| `search`, and every symbol name | `workspace/symbol` |
+| `def`, `typedef`, `impl` | `textDocument/definition`, `typeDefinition`, `implementation` |
+| `refs` | `textDocument/references` |
+| `doc`, `signature` | `textDocument/hover`, `signatureHelp` |
+| `complete` | `textDocument/completion` |
+| `callers`, `callees` | `callHierarchy/*` |
+| `supers`, `subs` | `typeHierarchy/*` |
+| `check` | `textDocument/diagnostic`, else `publishDiagnostics` after `didOpen`; from 20 files on `workspace/diagnostic`, where announced |
+| `fixes` | `textDocument/codeAction`, `codeAction/resolve` |
+| `rename` | `textDocument/prepareRename`, `rename` |
+| `format` | `textDocument/formatting` |
+| `imports` | `codeAction` with `only: ["source.organizeImports"]` |
+
+## Names
+
+Agents name symbols instead of counting columns. The core turns a name into a position:
+
+- `Type`, `Type#member`, `pkg.Type`, `Type#method(int, String)` go through `workspace/symbol`. The
+  engine's `name` and `containerName` decide, compared from the innermost part outwards. `.`, `#`, `\` and `::` separate parts. `name` may be the
+  whole name (`App\User::find`); a container that it repeats is ignored. A symbol without a real
+  position is looked up in its file's outline.
+- `path/to/file#name` or `path/to/file#Outer.name` goes through that file's `documentSymbol`, so
+  languages without qualified names need nothing extra.
+
+Put parameters into `name` or `detail` of a document symbol, as in `(id: Int): User`. The core
+shows them when a name is ambiguous, and uses them to pick an overload.
+
+## Diagnostics
+
+`check = "complete"` says that no diagnostic means the compiler accepts the file. The default,
+`"certain"`, says that every error reported is real but some may be missing; `check` then points to
+`verify`. **A false error is worse than a missing one**: an agent will try to fix it.
+
+A `workspace/diagnostic` report should list every file it checked, clean ones with no items, and all
+severities. Files it leaves out are asked for one by one, which is slow but never reports an unchecked
+file as clean.
+
+`severity`, `code`, `source`, `message` and `relatedInformation` are passed on. Files that belong to
+several projects should be checked in each, with duplicates merged by the engine.
+
+`window/showMessage` with type error or warning reaches the user as a note on `check` and
+`status`. Use it when the project could not be read completely.
+
+## Not there yet
+
+- A memory limit per engine. `status` shows what each one uses.
+- A `project` field on results, for files in several projects.
+- Fix ids on diagnostics. Until then `fixes file:line` lists what is offered.
+- Windows: the background process uses a Unix socket.

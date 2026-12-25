@@ -1,0 +1,261 @@
+use clap::{Args, Parser, Subcommand};
+use semadex::error::{Error, Result};
+use semadex::{daemon, mcp, ops, render};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// An IDE for AI agents.
+///
+/// AT is file:line:name, file:line:column, or a symbol: Type, Type#member, pkg.Type, file#name.
+///
+/// Exit codes: 0 ok, 1 nothing found or problems found, 2 ambiguous, 3 usage, 4 no plugin for this, 5 file error,
+/// 6 internal error.
+#[derive(Parser)]
+#[command(version, max_term_width = 100)]
+struct Cli {
+    /// Print JSON
+    #[arg(long, global = true, conflicts_with = "yaml")]
+    json: bool,
+    /// Print YAML
+    #[arg(long, global = true)]
+    yaml: bool,
+    /// Work on this folder instead of the current one
+    #[arg(short = 'C', long, global = true, value_name = "DIR")]
+    project: Option<PathBuf>,
+    /// Longest list to print, 0 for no limit
+    #[arg(long, global = true, default_value_t = ops::DEFAULT_LIMIT)]
+    limit: usize,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Args)]
+struct At {
+    at: String,
+}
+
+#[derive(Args)]
+struct Files {
+    /// Files or folders
+    paths: Vec<String>,
+    /// Files changed in git
+    #[arg(long)]
+    changed: bool,
+    /// Git revision that --changed compares with
+    #[arg(long, default_value = "HEAD", value_name = "REV")]
+    base: String,
+    /// The whole project
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Declarations in a file
+    Outline { path: String },
+    /// Find symbols by name
+    Search {
+        query: String,
+        /// class, interface, method, function, field, ...
+        #[arg(long)]
+        kind: Option<String>,
+        /// Include libraries; without it they are searched only when the project has no match
+        #[arg(long)]
+        libraries: bool,
+    },
+    /// Where a symbol is defined
+    Def(At),
+    /// Where the type of a symbol is defined
+    Typedef(At),
+    /// Implementations and overrides
+    Impl(At),
+    /// Usages
+    Refs {
+        at: String,
+        /// Include the declaration
+        #[arg(long)]
+        declaration: bool,
+    },
+    /// Signature and documentation
+    Doc(At),
+    /// Source code of a declaration
+    Body(At),
+    /// Names valid at a place
+    Complete {
+        at: String,
+        /// Complete this code as if typed on that line, e.g. "user.getName()."
+        #[arg(long)]
+        expr: Option<String>,
+    },
+    /// Parameters of the call at a place
+    Signature(At),
+    /// Who calls it
+    Callers(At),
+    /// What it calls
+    Callees(At),
+    /// Supertypes
+    Supers(At),
+    /// Subtypes
+    Subs(At),
+    /// Errors and warnings; exits with 1 when there are errors
+    Check {
+        #[command(flatten)]
+        files: Files,
+        /// Least severe kind to report: error, warning, info, hint
+        #[arg(long, default_value = "warning")]
+        severity: String,
+        /// Exit with 1 from this severity up
+        #[arg(long, default_value = "error")]
+        fail_on: String,
+    },
+    /// Quick fixes and refactorings at a place; file:line is enough
+    Fixes {
+        at: String,
+        /// Take this one from the list
+        #[arg(long)]
+        pick: Option<u64>,
+        /// Write the change instead of showing it
+        #[arg(long, requires = "pick")]
+        apply: bool,
+    },
+    /// Rename a symbol everywhere
+    Rename {
+        at: String,
+        to: String,
+        /// Write the change instead of showing it
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Format files
+    Format {
+        #[command(flatten)]
+        files: Files,
+        /// Write the change instead of showing it
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Sort and clean imports
+    Imports {
+        #[command(flatten)]
+        files: Files,
+        /// Write the change instead of showing it
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Tasks of this project: build, test, lint, verify, ...
+    Tasks,
+    /// Run a task; exits with 1 when it fails
+    Run {
+        task: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Check with the project's real compiler, the same as `run verify`
+    Verify,
+    /// Plugins, running engines and their memory
+    Status,
+    /// Stop the background process of this project
+    Stop,
+    /// Serve the Model Context Protocol on stdin and stdout
+    Mcp,
+    #[command(hide = true)]
+    Daemon { root: PathBuf, socket: PathBuf },
+}
+
+impl Files {
+    fn json(self) -> Value {
+        json!({"paths": self.paths, "changed": self.changed, "base": self.base, "all": self.all})
+    }
+}
+
+fn with(mut v: Value, more: Value) -> Value {
+    for (k, x) in more.as_object().into_iter().flatten() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+fn request(c: Cmd) -> (&'static str, Value) {
+    let at = |a: At| json!({"at": a.at});
+    match c {
+        Cmd::Outline { path } => ("outline", json!({"path": path})),
+        Cmd::Search { query, kind, libraries } => ("search", json!({"query": query, "kind": kind, "libraries": libraries})),
+        Cmd::Def(a) => ("def", at(a)),
+        Cmd::Typedef(a) => ("typedef", at(a)),
+        Cmd::Impl(a) => ("impl", at(a)),
+        Cmd::Refs { at, declaration } => ("refs", json!({"at": at, "declaration": declaration})),
+        Cmd::Doc(a) => ("doc", at(a)),
+        Cmd::Body(a) => ("body", at(a)),
+        Cmd::Complete { at, expr } => ("complete", json!({"at": at, "expr": expr})),
+        Cmd::Signature(a) => ("signature", at(a)),
+        Cmd::Callers(a) => ("callers", at(a)),
+        Cmd::Callees(a) => ("callees", at(a)),
+        Cmd::Supers(a) => ("supers", at(a)),
+        Cmd::Subs(a) => ("subs", at(a)),
+        Cmd::Check { files, severity, .. } => ("check", with(files.json(), json!({"severity": severity}))),
+        Cmd::Fixes { at, pick, apply } => ("fixes", json!({"at": at, "pick": pick, "apply": apply})),
+        Cmd::Rename { at, to, apply } => ("rename", json!({"at": at, "to": to, "apply": apply})),
+        Cmd::Format { files, apply } => ("format", with(files.json(), json!({"apply": apply}))),
+        Cmd::Imports { files, apply } => ("imports", with(files.json(), json!({"apply": apply}))),
+        Cmd::Tasks => ("tasks", json!({})),
+        Cmd::Run { task, args } => ("run", json!({"task": task, "args": args})),
+        Cmd::Verify => ("run", json!({"task": "verify"})),
+        Cmd::Status => ("status", json!({})),
+        Cmd::Stop => ("stop", json!({})),
+        Cmd::Mcp | Cmd::Daemon { .. } => unreachable!("handled before"),
+    }
+}
+
+fn print(s: &str) {
+    use std::io::Write;
+    // A closed pipe, as with `| head`, is no error.
+    let _ = std::io::stdout().write_all(s.as_bytes());
+}
+
+fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
+    let fail_on = match &cli.command {
+        Cmd::Daemon { root, socket } => return daemon::serve(root.clone(), socket).map(|()| 0),
+        Cmd::Mcp => return mcp::serve(cwd).map(|()| 0),
+        Cmd::Check { fail_on, .. } => Some(ops::severity_rank(fail_on)?),
+        _ => None,
+    };
+    let (op, params) = request(cli.command);
+    let params = with(params, json!({"cwd": cwd, "limit": cli.limit}));
+    let v = daemon::call(&daemon::root_for(&cwd)?, op, &params)?;
+    print(&if cli.json {
+        v.to_string() + "\n"
+    } else if cli.yaml {
+        render::yaml(&v)
+    } else {
+        render::text(op, &v)
+    });
+    let failed = match op {
+        "check" => fail_on.is_some_and(|f| v["worst"].as_u64().is_some_and(|w| w as usize <= f)),
+        "run" => v["ok"] != json!(true),
+        _ => false,
+    };
+    Ok(failed as i32)
+}
+
+fn main() {
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        let _ = e.print();
+        std::process::exit(if e.use_stderr() { 3 } else { 0 })
+    });
+    let as_json = cli.json;
+    let here = std::env::current_dir().map_err(|e| Error::io("current folder", e));
+    let code = here
+        .map(|h| cli.project.as_ref().map_or(h.clone(), |p| h.join(p)))
+        .and_then(|p| p.canonicalize().map_err(|e| Error::io(p.display(), e)))
+        .and_then(|cwd| run(cli, cwd))
+        .unwrap_or_else(|e| {
+            if as_json {
+                eprintln!("{}", json!({"error": e.to_json()}));
+            } else {
+                eprintln!("{e}");
+                e.candidates.iter().for_each(|c| eprintln!("  {c}"));
+            }
+            e.kind.exit_code()
+        });
+    std::process::exit(code);
+}

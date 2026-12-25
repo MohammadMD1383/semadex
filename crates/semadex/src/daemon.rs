@@ -1,0 +1,206 @@
+//! One background process per project keeps the engines warm, so a query costs milliseconds.
+//! The CLI and the MCP server start it when needed; it leaves by itself when idle.
+
+use crate::error::{Error, Result};
+use crate::ops;
+use crate::workspace::{Workspace, find_root};
+use serde_json::{Value, json};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ENGINE_IDLE: u64 = 300;
+const DAEMON_IDLE: u64 = 900;
+
+/// Where the sockets live: a folder only this user can enter.
+fn runtime_dir() -> Result<PathBuf> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
+        Some(d) => d.join("semadex"),
+        None => std::env::temp_dir().join(format!("semadex-{uid}")),
+    };
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(Error::io(dir.display(), e));
+    }
+    let m = std::fs::symlink_metadata(&dir).map_err(|e| Error::io(dir.display(), e))?;
+    if !m.is_dir() || m.uid() != uid || m.mode() & 0o077 != 0 {
+        return Err(Error::io(dir.display(), "is not a private folder of this user; remove it"));
+    }
+    Ok(dir)
+}
+
+/// Differs by project, by build of semadex, and by the plugins installed, so a daemon
+/// never answers for a version or a plugin set other than the caller's.
+fn socket(root: &Path) -> Result<PathBuf> {
+    let mut h = DefaultHasher::new();
+    root.hash(&mut h);
+    env!("CARGO_PKG_VERSION").hash(&mut h);
+    let mut stamp = |p: &Path| {
+        if let Ok(m) = std::fs::metadata(p) {
+            (p, m.mtime(), m.mtime_nsec(), m.len()).hash(&mut h);
+        }
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        stamp(&exe);
+    }
+    for p in crate::plugin::discover().0 {
+        stamp(&p.dir.join("plugin.toml"));
+        p.engines.iter().for_each(|e| stamp(Path::new(&e.command[0])));
+    }
+    Ok(runtime_dir()?.join(format!("{:016x}.sock", h.finish())))
+}
+
+pub fn root_for(cwd: &Path) -> Result<PathBuf> {
+    let cwd = cwd.canonicalize().map_err(|e| Error::io(cwd.display(), e))?;
+    if !cwd.is_dir() {
+        return Err(Error::usage(format!("{} is not a folder", cwd.display())));
+    }
+    Ok(find_root(&cwd, &crate::plugin::discover().0))
+}
+
+/// Runs an operation on a project.
+pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
+    // Tasks run here and not in the daemon, so they see the caller's environment.
+    if matches!(op, "run" | "tasks") {
+        return ops::run(&Workspace::new(root.to_owned(), None), op, params);
+    }
+    let sock = socket(root)?;
+    let request = json!({"v": 1, "op": op, "params": params}).to_string() + "\n";
+    // A second try covers a daemon that was just leaving.
+    for _ in 0..2 {
+        let stream = match UnixStream::connect(&sock) {
+            Ok(s) => s,
+            Err(_) if op == "stop" => return Ok(json!({"stopped": false})),
+            Err(_) => start(root, &sock)?,
+        };
+        let mut answer = String::new();
+        let sent = (&stream).write_all(request.as_bytes());
+        if sent.is_err() || (&stream).read_to_string(&mut answer).is_err() || answer.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&answer).map_err(|e| Error::internal(e.to_string()))?;
+        return if v["ok"] == json!(true) { Ok(v["result"].clone()) } else { Err(Error::from_json(&v["error"])) };
+    }
+    Err(Error::internal(format!("the background process keeps stopping; see {}", sock.with_extension("log").display())))
+}
+
+fn start(root: &Path, sock: &Path) -> Result<UnixStream> {
+    let io = |e: std::io::Error| Error::io(sock.display(), e);
+    let open = |p: PathBuf| {
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&p)
+    };
+    let lock = open(sock.with_extension("lock")).map_err(io)?;
+    // SAFETY: the descriptor is open for the whole call; closing the file releases the lock.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io(std::io::Error::last_os_error()));
+    }
+    if let Ok(s) = UnixStream::connect(sock) {
+        return Ok(s);
+    }
+    let _ = std::fs::remove_file(sock);
+    let log = open(sock.with_extension("log")).map_err(io)?;
+    log.set_len(0).map_err(io)?;
+    let exe = std::env::current_exe().map_err(io)?;
+    let mut child = Command::new(exe)
+        .arg("daemon")
+        .arg(root)
+        .arg(sock)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        // Its own group, so Ctrl-C in the terminal does not reach it.
+        .process_group(0)
+        .spawn()
+        .map_err(io)?;
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(10) {
+        if let Ok(s) = UnixStream::connect(sock) {
+            return Ok(s);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let why = std::fs::read_to_string(sock.with_extension("log")).unwrap_or_default();
+            return Err(Error::internal(format!("the background process stopped ({status}): {}", why.trim())));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(Error::internal("the background process did not start in 10s"))
+}
+
+fn idle_secs(default: u64) -> Duration {
+    Duration::from_secs(std::env::var("SEMADEX_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(default))
+}
+
+/// The daemon itself. Returns when it has been idle long enough.
+pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
+    let listener = UnixListener::bind(sock).map_err(|e| Error::io(sock.display(), e))?;
+    let ws = Arc::new(Workspace::new(root, Some(sock.with_extension("log"))));
+    let (busy, last) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Instant::now())));
+    {
+        let (ws, busy, last, sock) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned());
+        std::thread::spawn(move || {
+            let (engine, daemon) = (idle_secs(ENGINE_IDLE), idle_secs(DAEMON_IDLE));
+            loop {
+                std::thread::sleep((engine / 4).clamp(Duration::from_millis(200), Duration::from_secs(15)));
+                ws.stop_idle(engine);
+                if busy.load(Ordering::SeqCst) == 0 && last.lock().unwrap().elapsed() > daemon {
+                    leave(&ws, &sock);
+                }
+            }
+        });
+    }
+    for stream in listener.incoming().flatten() {
+        let (ws, busy, last, sock) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned());
+        busy.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let stop = answer(&ws, &stream);
+            *last.lock().unwrap() = Instant::now();
+            busy.fetch_sub(1, Ordering::SeqCst);
+            drop(stream);
+            if stop {
+                leave(&ws, &sock);
+            }
+        });
+    }
+    Ok(())
+}
+
+fn leave(ws: &Workspace, sock: &Path) -> ! {
+    let _ = std::fs::remove_file(sock);
+    ws.stop_idle(Duration::ZERO);
+    std::process::exit(0)
+}
+
+/// Answers one request. True when it asked the daemon to stop.
+fn answer(ws: &Workspace, stream: &UnixStream) -> bool {
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
+        return false;
+    }
+    let request: Value = serde_json::from_str(&line).unwrap_or_default();
+    let op = request["op"].as_str().unwrap_or("");
+    let result = if op == "stop" {
+        Ok(json!({"stopped": true}))
+    } else {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ops::run(ws, op, &request["params"])))
+            .unwrap_or_else(|_| Err(Error::internal(format!("`{op}` crashed; the log has the details"))))
+    };
+    let reply = match result {
+        Ok(v) => json!({"ok": true, "result": v}),
+        Err(e) => json!({"ok": false, "error": e.to_json()}),
+    };
+    let mut out = stream;
+    let _ = out.write_all(reply.to_string().as_bytes());
+    op == "stop"
+}

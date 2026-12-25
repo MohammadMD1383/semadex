@@ -1,0 +1,69 @@
+//! Project tasks: the build, tests and formatters the project already has, run with one name
+//! and with their problems read out of the output.
+
+use crate::error::{Error, Result};
+use crate::plugin::TaskSpec;
+use crate::workspace::Workspace;
+use serde_json::{Value, json};
+use std::process::{Command, Stdio};
+
+/// Lines of output kept when a task fails and none of its problems could be read.
+const TAIL: usize = 40;
+
+pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
+    let begin = std::time::Instant::now();
+    let program = &t.command[0];
+    let out = Command::new(program)
+        .args(&t.command[1..])
+        .args(extra)
+        .current_dir(&ws.root)
+        .stdin(Stdio::null())
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .output()
+        .map_err(|e| Error::io(program, e))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let problems = parse(ws, t, &text);
+    let mut v = json!({
+        "task": t.name, "ok": out.status.success(), "code": out.status.code(),
+        "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        "problems": problems,
+    });
+    if !out.status.success() && !problems.iter().any(|p| p["severity"] == "error") {
+        let lines: Vec<&str> = text.lines().collect();
+        v["output"] = json!(lines[lines.len().saturating_sub(TAIL)..].join("\n"));
+    }
+    Ok(v)
+}
+
+fn parse(ws: &Workspace, t: &TaskSpec, output: &str) -> Vec<Value> {
+    let patterns: Vec<_> = t.problems.iter().filter_map(|p| regex_lite::Regex::new(p).ok()).collect();
+    let mut out: Vec<Value> = Vec::new();
+    for l in output.lines() {
+        let Some(c) = patterns.iter().find_map(|p| p.captures(l)) else { continue };
+        let get = |n: &str| c.name(n).map(|m| m.as_str());
+        let num = |n: &str| get(n).and_then(|v| v.parse::<u64>().ok());
+        let severity = match get("severity").unwrap_or("error").to_lowercase() {
+            s if s.starts_with('w') => "warning",
+            s if s.starts_with('i') => "info",
+            _ => "error",
+        };
+        let mut o = json!({});
+        if let Some(f) = get("file") {
+            o["path"] = json!(ws.shown(std::path::Path::new(f)));
+        }
+        for k in ["line", "col"] {
+            if let Some(n) = num(k) {
+                o[k] = json!(n);
+            }
+        }
+        o["severity"] = json!(severity);
+        o["message"] = json!(get("message").unwrap_or(l).trim());
+        // Maven prints each error twice.
+        if !out.contains(&o) {
+            out.push(o);
+        }
+    }
+    out
+}

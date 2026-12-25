@@ -1,0 +1,70 @@
+schema = 1
+id = "jvm"
+name = "Java and Kotlin"
+version = "0.1.0"
+
+[[engine]]
+id = "java"
+command = ["{plugin}/bin/java-analyzer"]
+languages = { java = "java" }
+roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
+watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
+exclude = ['/src/[^/]+/resources/']
+# Without this, projects of more than 3,000 files are left out of whole-project checks.
+initialization-options = { diagnostics = { workspace = true } }
+
+[[engine]]
+id = "kotlin"
+command = ["{plugin}/bin/kotlin-analyzer"]
+languages = { kt = "kotlin", kts = "kotlin" }
+roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
+watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties"]
+exclude = ['/src/[^/]+/resources/']
+# Says "ready" once and stays open; it is not work in progress.
+ignore-progress = ["kotlin-analyzer/ready"]
+
+# javac:  /path/File.java:12: error: message
+# kotlinc: e: file:///path/File.kt:12:5 message
+# Maven:  [ERROR] /path/File.java:[12,5] message
+
+[[task]]
+name = "build"
+when = "gradlew"
+command = ["./gradlew", "--console=plain", "-q", "assemble"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "gradlew"
+command = ["./gradlew", "--console=plain", "-q", "test"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^(?P<message>\S.* > .+) FAILED$']
+
+[[task]]
+name = "lint"
+when = "gradlew"
+command = ["./gradlew", "--console=plain", "-q", "check", "-x", "test"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "gradlew"
+command = ["./gradlew", "--console=plain", "-q", "--continue", "classes", "testClasses"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "pom.xml"
+command = ["mvn", "-B", "-q", "package", "-DskipTests"]
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "pom.xml"
+command = ["mvn", "-B", "-q", "test"]
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
+
+[[task]]
+name = "verify"
+when = "pom.xml"
+command = ["mvn", "-B", "-q", "test-compile"]
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$']

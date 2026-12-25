@@ -1,0 +1,155 @@
+//! Positions and edits. Everything a person or an agent sees counts lines and
+//! characters from 1; LSP counts lines from 0 and UTF-16 units.
+
+use crate::error::{Error, Result};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+pub fn line(text: &str, n: usize) -> Option<&str> {
+    text.split('\n').nth(n).map(|l| l.strip_suffix('\r').unwrap_or(l))
+}
+
+/// 1-based character column to a 0-based UTF-16 one.
+pub fn to_utf16(line: &str, col: usize) -> usize {
+    line.chars().take(col.saturating_sub(1)).map(char::len_utf16).sum()
+}
+
+/// 0-based UTF-16 column to a 1-based character one.
+pub fn from_utf16(line: &str, col: usize) -> usize {
+    let mut units = 0;
+    line.chars()
+        .take_while(|c| {
+            let before = units;
+            units += c.len_utf16();
+            before < col
+        })
+        .count()
+        + 1
+}
+
+/// Byte offset of an LSP position; past the end of a line means its end.
+pub fn offset(text: &str, pos: &Value) -> usize {
+    let (row, col) = (pos["line"].as_u64().unwrap_or(0) as usize, pos["character"].as_u64().unwrap_or(0) as usize);
+    let mut start = 0;
+    for _ in 0..row {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => return text.len(),
+        }
+    }
+    let l = line(&text[start..], 0).unwrap_or("");
+    let mut units = 0;
+    for (i, c) in l.char_indices() {
+        if units >= col {
+            return start + i;
+        }
+        units += c.len_utf16();
+    }
+    start + l.len()
+}
+
+/// 1-based column of `name` as a whole word on a line.
+pub fn find_word(line: &str, name: &str) -> Option<usize> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    line.match_indices(name)
+        .find(|(i, _)| {
+            !line[..*i].chars().next_back().is_some_and(word)
+                && !line[i + name.len()..].chars().next().is_some_and(word)
+        })
+        .map(|(i, _)| line[..i].chars().count() + 1)
+}
+
+/// Applies LSP text edits. Overlapping edits are an error, never a guess.
+pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
+    let mut list: Vec<(usize, usize, usize, &str)> = edits
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let r = &e["range"];
+            (offset(text, &r["start"]), offset(text, &r["end"]), i, e["newText"].as_str().unwrap_or(""))
+        })
+        .collect();
+    list.sort_by_key(|e| (e.0, e.1, e.2));
+    let (mut out, mut at) = (String::with_capacity(text.len()), 0);
+    for (start, end, _, new) in list {
+        if start < at || end < start {
+            return Err(Error::internal("the engine returned overlapping edits; nothing was changed"));
+        }
+        out.push_str(&text[at..start]);
+        out.push_str(new);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    Ok(out)
+}
+
+pub fn uri(path: &Path) -> String {
+    let mut s = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => s.push(b as char),
+            _ => s.push_str(&format!("%{b:02X}")),
+        }
+    }
+    s
+}
+
+/// The path of a `file:` URI; `None` for anything else, such as a class inside a jar.
+pub fn path_of(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
+    while i < raw.len() {
+        let hex = (raw[i] == b'%').then(|| raw.get(i + 1..i + 3)).flatten();
+        match hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
+pub fn position(line0: usize, utf16: usize) -> Value {
+    json!({"line": line0, "character": utf16})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_round_trip_through_utf16() {
+        let l = "a𝒳é = 1";
+        for col in 1..=l.chars().count() {
+            assert_eq!(from_utf16(l, to_utf16(l, col)), col);
+        }
+        assert_eq!(to_utf16(l, 3), 3);
+    }
+
+    #[test]
+    fn words_are_whole() {
+        assert_eq!(find_word("getName(); name", "name"), Some(12));
+        assert_eq!(find_word("rename", "name"), None);
+    }
+
+    #[test]
+    fn edits_apply_in_one_pass_and_never_overlap() {
+        let e = |a, b, c, d, t: &str| json!({"range": {"start": position(a, b), "end": position(c, d)}, "newText": t});
+        let t = "ab\r\ncd\n";
+        assert_eq!(apply_edits(t, &[e(1, 0, 1, 2, "X"), e(0, 1, 0, 1, "-")]).unwrap(), "a-b\r\nX\n");
+        assert!(apply_edits(t, &[e(0, 0, 1, 1, ""), e(0, 1, 0, 2, "")]).is_err());
+        assert_eq!(apply_edits(t, &[e(0, 0, 9, 0, "new")]).unwrap(), "new");
+    }
+
+    #[test]
+    fn uris_round_trip() {
+        let p = Path::new("/a b/ü%/x+y.kt");
+        assert_eq!(path_of(&uri(p)).unwrap(), p);
+        assert_eq!(path_of("jar:file:///x.jar!/A.class"), None);
+    }
+}

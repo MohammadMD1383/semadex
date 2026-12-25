@@ -1,0 +1,257 @@
+//! Turns results into text for reading, or YAML. The text form is made to be short: an
+//! agent pays for every word of it.
+
+use serde_json::Value;
+use std::fmt::Write;
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+
+fn place(v: &Value) -> String {
+    let mut out = s(v, "path").to_owned();
+    for k in ["line", "col"] {
+        if let Some(n) = v[k].as_u64() {
+            let _ = write!(out, ":{n}");
+        }
+    }
+    out
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v["items"].as_array().into_iter().flatten()
+}
+
+/// `N of M shown` when a list was cut.
+fn more(v: &Value, out: &mut String) {
+    let shown = v["items"].as_array().map_or(0, Vec::len) as u64;
+    if let Some(total) = v["total"].as_u64().filter(|t| *t > shown) {
+        let _ = writeln!(out, "{shown} of {total} shown; --limit 0 shows all");
+    }
+}
+
+pub fn text(op: &str, v: &Value) -> String {
+    let mut o = String::new();
+    match op {
+        "outline" => outline(&v["symbols"], 0, &mut o),
+        "def" | "typedef" | "impl" => {
+            for i in items(v) {
+                let _ = writeln!(o, "{}  {}", place(i), s(i, "text"));
+            }
+        }
+        "refs" => {
+            let mut file = "";
+            for i in items(v) {
+                if s(i, "path") != file {
+                    file = s(i, "path");
+                    let _ = writeln!(o, "{file}");
+                }
+                let _ = writeln!(o, "  {}:{}  {}", i["line"], i["col"], s(i, "text"));
+            }
+        }
+        "search" => {
+            for i in items(v) {
+                let within = if s(i, "container").is_empty() { String::new() } else { format!("  in {}", s(i, "container")) };
+                let _ = writeln!(o, "{}  {} {}{within}", place(i), s(i, "kind"), s(i, "name"));
+            }
+        }
+        "callers" | "callees" | "supers" | "subs" => {
+            for i in items(v) {
+                let _ = write!(o, "{}  {} {}", place(i), s(i, "kind"), s(i, "name"));
+                if !s(i, "detail").is_empty() {
+                    let _ = write!(o, "  {}", s(i, "detail"));
+                }
+                if let Some(c) = i["calls"].as_array() {
+                    let c: Vec<String> = c.iter().map(Value::to_string).collect();
+                    let _ = write!(o, "  at line {}", c.join(", "));
+                }
+                o.push('\n');
+            }
+        }
+        "doc" => {
+            let _ = writeln!(o, "{}", s(v, "doc"));
+        }
+        "body" => {
+            let _ = writeln!(o, "{}:{}-{}\n{}", s(v, "path"), v["line"], v["end"], s(v, "code"));
+        }
+        "complete" => {
+            for i in items(v) {
+                let old = if i["deprecated"] == Value::Bool(true) { "  deprecated" } else { "" };
+                let _ = writeln!(o, "{}", format!("{} {}  {}{old}", s(i, "kind"), s(i, "name"), s(i, "detail")).trim_end());
+            }
+        }
+        "signature" => {
+            for i in items(v) {
+                let mark = if i["active"] == Value::Bool(true) { "* " } else { "" };
+                let _ = writeln!(o, "{mark}{}", s(i, "signature"));
+            }
+            if let Some(p) = v["parameter"].as_u64() {
+                let _ = writeln!(o, "at parameter {p}");
+            }
+        }
+        "check" => {
+            items(v).for_each(|p| problem(p, &mut o));
+            more(v, &mut o);
+            let _ = write!(o, "{} errors in {} files", v["errors"], v["files"]);
+            if v["complete"] == Value::Bool(false) {
+                o.push_str("; certain errors only");
+                if v["verify"] == Value::Bool(true) {
+                    o.push_str(", `semadex verify` finds the rest");
+                }
+            }
+            o.push('\n');
+            notices(v, &mut o);
+            if let Some(u) = v["unchecked"].as_array() {
+                let _ = writeln!(o, "{} files have no working plugin and were not checked", u.len());
+            }
+            return o;
+        }
+        "fixes" if v.get("items").is_some() => {
+            for i in items(v) {
+                let _ = writeln!(o, "{}  {}", i["n"], s(i, "title"));
+            }
+        }
+        "fixes" | "rename" | "format" | "imports" => {
+            let n = v["files"].as_array().map_or(0, Vec::len);
+            if n == 0 {
+                return "nothing to change\n".into();
+            }
+            if v["applied"] == Value::Bool(true) {
+                for f in v["files"].as_array().into_iter().flatten() {
+                    let _ = writeln!(o, "changed {}", f.as_str().unwrap_or(""));
+                }
+            } else {
+                let _ = writeln!(o, "{}{n} files would change; --apply writes them", s(v, "diff"));
+            }
+        }
+        "tasks" => {
+            for i in items(v) {
+                let _ = writeln!(o, "{}  {}", s(i, "name"), s(i, "command"));
+            }
+        }
+        "run" => {
+            v["problems"].as_array().into_iter().flatten().for_each(|p| problem(p, &mut o));
+            if !s(v, "output").is_empty() {
+                let _ = writeln!(o, "{}", s(v, "output"));
+            }
+            let end = match (v["ok"] == Value::Bool(true), v["code"].as_i64()) {
+                (true, _) => "ok".to_owned(),
+                (_, Some(c)) => format!("failed with exit code {c}"),
+                _ => "was killed".to_owned(),
+            };
+            let _ = writeln!(o, "{} {end} in {}s", s(v, "task"), v["seconds"]);
+        }
+        "stop" => o.push_str(if v["stopped"] == Value::Bool(true) { "stopped\n" } else { "nothing was running\n" }),
+        _ => return yaml(v),
+    }
+    more(v, &mut o);
+    notices(v, &mut o);
+    o
+}
+
+fn notices(v: &Value, o: &mut String) {
+    for n in v["notices"].as_array().into_iter().flatten() {
+        let _ = writeln!(o, "note: {}", n.as_str().unwrap_or(""));
+    }
+}
+
+fn problem(p: &Value, o: &mut String) {
+    let at = place(p);
+    let at = if at.is_empty() { at } else { at + ": " };
+    let code = if s(p, "code").is_empty() { String::new() } else { format!(" [{}]", s(p, "code")) };
+    let _ = writeln!(o, "{at}{}: {}{code}", s(p, "severity"), s(p, "message"));
+    for r in p["related"].as_array().into_iter().flatten() {
+        let _ = writeln!(o, "  {}: {}", place(r), s(r, "message"));
+    }
+}
+
+fn outline(v: &Value, depth: usize, o: &mut String) {
+    for i in v.as_array().into_iter().flatten() {
+        let (line, end) = (&i["line"], &i["end"]);
+        let span = if line == end { line.to_string() } else { format!("{line}-{end}") };
+        let detail = if s(i, "detail").is_empty() { String::new() } else { format!("  {}", s(i, "detail")) };
+        let _ = writeln!(o, "{}{span} {} {}{detail}", "  ".repeat(depth), s(i, "kind"), s(i, "name"));
+        outline(&i["children"], depth + 1, o);
+    }
+}
+
+pub fn yaml(v: &Value) -> String {
+    let mut o = String::new();
+    block(v, 0, &mut o);
+    o
+}
+
+/// Writes a value that starts at the beginning of a line.
+fn block(v: &Value, depth: usize, o: &mut String) {
+    let pad = "  ".repeat(depth);
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            for (k, v) in m {
+                let _ = write!(o, "{pad}{}:", scalar(k));
+                nested(v, depth + 1, o);
+            }
+        }
+        Value::Array(a) if !a.is_empty() => {
+            for v in a {
+                if matches!(v, Value::Object(m) if !m.is_empty()) {
+                    // The first key goes on the dash's line, the rest line up below it.
+                    let mut inner = String::new();
+                    block(v, depth + 1, &mut inner);
+                    let _ = write!(o, "{pad}- {}", &inner[pad.len() + 2..]);
+                } else {
+                    let _ = write!(o, "{pad}-");
+                    nested(v, depth + 1, o);
+                }
+            }
+        }
+        _ => {
+            let _ = writeln!(o, "{pad}{}", leaf(v));
+        }
+    }
+}
+
+/// Writes a value that follows `key:` or `-`.
+fn nested(v: &Value, depth: usize, o: &mut String) {
+    let empty = v.as_object().is_some_and(serde_json::Map::is_empty) || v.as_array().is_some_and(Vec::is_empty);
+    if (v.is_object() || v.is_array()) && !empty {
+        o.push('\n');
+        return block(v, depth, o);
+    }
+    let _ = writeln!(o, " {}", leaf(v));
+}
+
+fn leaf(v: &Value) -> String {
+    match v {
+        Value::String(s) => scalar(s),
+        v => v.to_string(),
+    }
+}
+
+/// Plain where YAML can't misread it, else a JSON string, which is also valid YAML.
+fn scalar(s: &str) -> String {
+    let plain = s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '_')
+        && !s.ends_with([' ', ':'])
+        && !s.contains(": ")
+        && !s.contains(" #")
+        && !s.chars().any(char::is_control)
+        && !["true", "false", "null", "yes", "no", "on", "off", "y", "n"].contains(&s.to_lowercase().as_str());
+    if plain { s.to_owned() } else { Value::from(s).to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn yaml_quotes_only_what_could_be_misread() {
+        let v = json!({"a": [{"b": 1, "c": "x: y"}, "no", []], "d": {}, "e": "3", "f": {"g": "plain text"}});
+        assert_eq!(yaml(&v), "a:\n  - b: 1\n    c: \"x: y\"\n  - \"no\"\n  - []\nd: {}\ne: \"3\"\nf:\n  g: plain text\n");
+    }
+
+    #[test]
+    fn a_cut_list_says_so() {
+        let v = json!({"items": [{"path": "a", "line": 1, "col": 2, "text": "t"}], "total": 9});
+        assert_eq!(text("def", &v), "a:1:2  t\n1 of 9 shown; --limit 0 shows all\n");
+    }
+}

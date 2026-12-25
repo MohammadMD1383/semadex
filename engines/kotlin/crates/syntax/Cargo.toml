@@ -1,0 +1,20 @@
+[package]
+name = "syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tree-sitter.workspace = true
+tree-sitter-kotlin.workspace = true
+tree-sitter-java.workspace = true
+
+
+[dev-dependencies]
+expect-test.workspace = true
+
+[lints]
+workspace = true

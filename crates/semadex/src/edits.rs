@@ -1,0 +1,210 @@
+//! Changes to files: planned in memory, shown as a diff, and written all or nothing.
+
+use crate::error::{Error, Result};
+use crate::{session, text};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// What each touched file held before and will hold after; `None` means it does not exist.
+#[derive(Default, Debug)]
+pub struct Plan {
+    files: BTreeMap<PathBuf, (Option<String>, Option<String>)>,
+}
+
+impl Plan {
+    fn load(&mut self, p: &Path) -> Result<&mut (Option<String>, Option<String>)> {
+        if !self.files.contains_key(p) {
+            let now = if p.exists() { Some(session::read(p)?) } else { None };
+            self.files.insert(p.to_owned(), (now.clone(), now));
+        }
+        Ok(self.files.get_mut(p).unwrap())
+    }
+
+    pub fn edit(&mut self, p: &Path, edits: &[Value]) -> Result<()> {
+        let f = self.load(p)?;
+        let old = f.1.as_deref().ok_or_else(|| Error::internal(format!("cannot edit {}, it does not exist", p.display())))?;
+        f.1 = Some(text::apply_edits(old, edits)?);
+        Ok(())
+    }
+
+    /// Reads an LSP `WorkspaceEdit`.
+    pub fn from_workspace_edit(e: &Value) -> Result<Plan> {
+        let path = |u: &Value| {
+            text::path_of(u.as_str().unwrap_or(""))
+                .ok_or_else(|| Error::usage(format!("this would change {u}, which is not a file of the project")))
+        };
+        let mut plan = Plan::default();
+        if let Some(changes) = e["documentChanges"].as_array() {
+            for c in changes {
+                match c["kind"].as_str() {
+                    None => {
+                        let edits = c["edits"].as_array().map_or(&[][..], Vec::as_slice);
+                        plan.edit(&path(&c["textDocument"]["uri"])?, edits)?;
+                    }
+                    Some("create") => {
+                        let p = path(&c["uri"])?;
+                        let f = plan.load(&p)?;
+                        if f.1.is_some() && c["options"]["overwrite"] != json!(true) {
+                            if c["options"]["ignoreIfExists"] == json!(true) {
+                                continue;
+                            }
+                            return Err(Error::usage(format!("{} already exists", p.display())));
+                        }
+                        f.1 = Some(String::new());
+                    }
+                    Some("delete") => plan.load(&path(&c["uri"])?)?.1 = None,
+                    Some("rename") => plan.rename(&path(&c["oldUri"])?, &path(&c["newUri"])?)?,
+                    Some(k) => return Err(Error::internal(format!("unknown change `{k}` from the engine"))),
+                }
+            }
+        } else if let Some(changes) = e["changes"].as_object() {
+            for (u, edits) in changes {
+                plan.edit(&path(&json!(u))?, edits.as_array().map_or(&[][..], Vec::as_slice))?;
+            }
+        }
+        plan.drop_unchanged();
+        Ok(plan)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if self.load(to)?.1.is_some() {
+            return Err(Error::usage(format!("{} already exists", to.display())));
+        }
+        let f = self.load(from)?;
+        let Some(content) = f.1.take() else {
+            return Err(Error::internal(format!("cannot rename {}, it does not exist", from.display())));
+        };
+        self.load(to)?.1 = Some(content);
+        Ok(())
+    }
+
+    pub fn drop_unchanged(&mut self) {
+        self.files.retain(|_, (a, b)| a != b);
+    }
+
+    /// Takes over the files of a plan that shares none with this one.
+    pub fn merge(&mut self, other: Plan) {
+        self.files.extend(other.files);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
+    }
+
+    pub fn diff(&self, root: &Path) -> String {
+        let mut out = String::new();
+        for (p, (old, new)) in &self.files {
+            let shown = p.strip_prefix(root).unwrap_or(p).display().to_string();
+            let name = |side: &str, t: &Option<String>| match t {
+                Some(_) => format!("{side}/{shown}"),
+                None => "/dev/null".to_owned(),
+            };
+            let (a, b) = (old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""));
+            out += &similar::TextDiff::from_lines(a, b)
+                .unified_diff()
+                .context_radius(1)
+                .header(&name("a", old), &name("b", new))
+                .to_string();
+        }
+        out
+    }
+
+    /// Writes everything, or puts back what it had written and fails.
+    pub fn apply(&self, root: &Path) -> Result<()> {
+        for (p, (old, _)) in &self.files {
+            let real = p.parent().and_then(|d| d.ancestors().find_map(|a| a.canonicalize().ok()));
+            if !real.is_some_and(|r| r.starts_with(root)) {
+                return Err(Error::usage(format!("{} is outside the project; nothing was changed", p.display())));
+            }
+            let now = if p.exists() { Some(session::read(p)?) } else { None };
+            if now != *old {
+                return Err(Error::usage(format!("{} changed meanwhile; nothing was changed, ask again", p.display())));
+            }
+        }
+        let mut done = Vec::new();
+        for (p, (old, new)) in &self.files {
+            if let Err(e) = put(p, new.as_deref()) {
+                for (q, before) in done.iter().rev().copied().chain([(p, old)]) {
+                    let _ = put(q, Option::as_deref(before));
+                }
+                return Err(Error::io(p.display(), format!("{e}; nothing was changed")));
+            }
+            done.push((p, old));
+        }
+        Ok(())
+    }
+}
+
+/// Writes through a temporary file, so a reader never sees half a file.
+fn put(p: &Path, content: Option<&str>) -> std::io::Result<()> {
+    let Some(content) = content else {
+        return match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    // A link stays a link: the file it points to is the one that changes.
+    let target = p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(dir)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.semadex-{}", std::process::id()));
+    let write = || {
+        std::fs::write(&tmp, content)?;
+        if let Ok(m) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    };
+    write().inspect_err(|_| drop(std::fs::remove_file(&tmp)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        (d, root)
+    }
+
+    fn edit(p: &Path, new: &str) -> Value {
+        json!({"textDocument": {"uri": text::uri(p)}, "edits": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": new}]})
+    }
+
+    #[test]
+    fn renaming_a_file_and_editing_it_is_one_change() {
+        let (_d, root) = dir();
+        let (a, b) = (root.join("A.java"), root.join("sub/B.java"));
+        std::fs::write(&a, "A\n").unwrap();
+        let plan = Plan::from_workspace_edit(&json!({"documentChanges": [
+            edit(&a, "B"), {"kind": "rename", "oldUri": text::uri(&a), "newUri": text::uri(&b)}]}))
+        .unwrap();
+        assert!(plan.diff(&root).contains("+++ b/sub/B.java"));
+        plan.apply(&root).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "B\n");
+    }
+
+    #[test]
+    fn nothing_is_written_when_one_file_cannot_be() {
+        let (_d, root) = dir();
+        let (a, z) = (root.join("a"), root.join("z"));
+        std::fs::write(&a, "x\n").unwrap();
+        std::fs::write(&z, "x\n").unwrap();
+        let plan = |_: ()| Plan::from_workspace_edit(&json!({"documentChanges": [edit(&a, "1"), edit(&z, "2")]})).unwrap();
+        let p = plan(());
+        std::fs::write(&z, "changed\n").unwrap();
+        assert!(p.apply(&root).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "x\n");
+        // Outside the root is refused too.
+        assert!(plan(()).apply(&root.join("sub")).is_err());
+    }
+}

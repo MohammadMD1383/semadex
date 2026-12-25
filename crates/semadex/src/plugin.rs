@@ -1,0 +1,211 @@
+//! The plugin interface: a folder with a `plugin.toml` and the programs it names.
+//! `docs/plugins.md` is the reference for authors; keep the two in step.
+
+use crate::error::{Error, Result};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Plugin {
+    pub schema: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, rename = "engine")]
+    pub engines: Vec<EngineSpec>,
+    #[serde(default, rename = "task")]
+    pub tasks: Vec<TaskSpec>,
+    /// The folder the manifest was read from.
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EngineSpec {
+    pub id: String,
+    /// Program and arguments. `{plugin}` is the plugin's folder.
+    pub command: Vec<String>,
+    /// LSP language id by file extension.
+    pub languages: std::collections::BTreeMap<String, String>,
+    /// Files that mark a project root, for example `pom.xml`.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
+    #[serde(default)]
+    pub watch: Vec<String>,
+    /// Regular expressions for files that are no source although they look like it, such as test
+    /// data. Matched against `/path/in/project`; `--all` and folders leave them out.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Progress tokens that start with one of these don't mean the engine is busy.
+    #[serde(default)]
+    pub ignore_progress: Vec<String>,
+    /// Whether `check` reports every error the compiler would, or only the ones it is certain of.
+    #[serde(default)]
+    pub check: Coverage,
+    #[serde(default)]
+    pub initialization_options: Option<toml::Value>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// How long loading a project may take, in seconds.
+    #[serde(default = "default_load_timeout")]
+    pub load_timeout: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Coverage {
+    Complete,
+    #[default]
+    Certain,
+}
+
+fn default_load_timeout() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TaskSpec {
+    /// `build`, `test`, `lint`, `verify`, `format`, or a name of the plugin's own.
+    pub name: String,
+    /// The task applies when this file exists in the project root. The first match wins.
+    #[serde(default)]
+    pub when: Option<String>,
+    pub command: Vec<String>,
+    /// Regular expressions with the groups `file`, `line`, `col`, `severity` and `message`.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+impl EngineSpec {
+    pub fn language_of(&self, path: &Path) -> Option<&str> {
+        let ext = path.extension()?.to_str()?;
+        self.languages.get(ext).map(String::as_str)
+    }
+
+    pub fn watches(&self, path: &Path) -> bool {
+        if self.language_of(path).is_some() {
+            return true;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+        self.roots.iter().chain(&self.watch).any(|w| match w.strip_prefix('*') {
+            Some(suffix) => name.ends_with(suffix),
+            None => name == w,
+        })
+    }
+}
+
+pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
+    let bad = |m: String| Error::usage(format!("{}: {m}", dir.join("plugin.toml").display()));
+    let mut p: Plugin = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
+    if p.schema != SCHEMA {
+        return Err(bad(format!("schema {} is not supported, this semadex reads {SCHEMA}", p.schema)));
+    }
+    if let Some(e) = p.engines.iter().find(|e| e.command.is_empty() || e.languages.is_empty()) {
+        return Err(bad(format!("engine `{}` needs a command and at least one language", e.id)));
+    }
+    for e in &p.engines {
+        for r in &e.exclude {
+            regex_lite::Regex::new(r).map_err(|x| bad(format!("engine `{}`: {x}", e.id)))?;
+        }
+    }
+    for t in &p.tasks {
+        if t.command.is_empty() {
+            return Err(bad(format!("task `{}` has no command", t.name)));
+        }
+        for r in &t.problems {
+            regex_lite::Regex::new(r).map_err(|e| bad(format!("task `{}`: {e}", t.name)))?;
+        }
+    }
+    p.dir = dir.to_owned();
+    let here = dir.display().to_string();
+    let expand = |s: &mut String| *s = s.replace("{plugin}", &here);
+    p.engines.iter_mut().flat_map(|e| e.command.iter_mut().chain(e.env.values_mut())).for_each(expand);
+    p.tasks.iter_mut().flat_map(|t| t.command.iter_mut()).for_each(expand);
+    Ok(p)
+}
+
+/// Folders searched for plugins, first match for an id wins.
+pub fn search_path() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("SEMADEX_PLUGIN_PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
+    });
+    dirs.extend(data.map(|d| d.join("semadex/plugins")));
+    // Next to the program: `<prefix>/bin/semadex` with `<prefix>/plugins`, or a source checkout.
+    if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) {
+        dirs.extend(exe.ancestors().skip(1).take(4).map(|a| a.join("plugins")));
+    }
+    dirs
+}
+
+/// Every installed plugin, plus one message for each that could not be read.
+pub fn discover() -> (Vec<Plugin>, Vec<String>) {
+    let (mut found, mut problems): (Vec<Plugin>, Vec<String>) = Default::default();
+    for dir in search_path() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            let Ok(text) = std::fs::read_to_string(d.join("plugin.toml")) else { continue };
+            match parse(&text, &d) {
+                Ok(p) if found.iter().any(|f| f.id == p.id) => {}
+                Ok(p) => found.push(p),
+                Err(e) => problems.push(e.message),
+            }
+        }
+    }
+    (found, problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bundled_manifests_parse() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let mut n = 0;
+        for d in std::fs::read_dir(root).unwrap().flatten() {
+            let text = std::fs::read_to_string(d.path().join("plugin.toml")).unwrap();
+            parse(&text, &d.path()).unwrap();
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn mistakes_are_refused_with_the_file_named() {
+        let head = "schema = 1\nid = 'x'\nname = 'X'\nversion = '1'\n";
+        for bad in [
+            "schema = 9\nid = 'x'\nname = 'X'\nversion = '1'\n".to_owned(),
+            format!("{head}typo = 1\n"),
+            format!("{head}[[engine]]\nid = 'e'\ncommand = []\nlanguages = {{ a = 'a' }}\n"),
+            format!("{head}[[task]]\nname = 't'\ncommand = ['x']\nproblems = ['(']\n"),
+        ] {
+            let e = parse(&bad, Path::new("/p")).unwrap_err();
+            assert!(e.message.starts_with("/p/plugin.toml: "), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn watching_covers_languages_roots_and_patterns() {
+        let p = parse(
+            "schema=1\nid='x'\nname='X'\nversion='1'\n[[engine]]\nid='e'\ncommand=['{plugin}/e']\nlanguages={ java='java' }\nroots=['pom.xml']\nwatch=['*.gradle.kts']\n",
+            Path::new("/p"),
+        )
+        .unwrap();
+        let e = &p.engines[0];
+        assert_eq!(e.command, ["/p/e"]);
+        for (f, yes) in [("a/B.java", true), ("pom.xml", true), ("build.gradle.kts", true), ("x.kts", false)] {
+            assert_eq!(e.watches(Path::new(f)), yes, "{f}");
+        }
+    }
+}

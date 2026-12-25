@@ -1,0 +1,11 @@
+[package]
+name = "vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
