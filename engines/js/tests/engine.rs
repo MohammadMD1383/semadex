@@ -660,6 +660,37 @@ fn a_variable_is_inlined_with_the_parentheses_it_needs() {
     assert!(refused("const a = 1;\nconst b«» = a + 1;\nexport function f(a: string) { return a + b; }\n").contains("means something else"));
 }
 
+/// Issue 272.
+#[test]
+fn an_inlined_variable_keeps_the_order_of_what_is_done() {
+    let head = "declare function tick(n: number): number;\ndeclare const obj: { p: number; readonly fixed: number };\nclass G {\n  n = 0;\n  get w() { return ++this.n; }\n}\ndeclare const g: G;\n";
+    let inline = |body: &str| refactor("a.ts", &format!("{head}export async function f(c: boolean) {{\n{body}\n}}\n"), "Inline variable");
+    let ok = |body: &str, expected: &str| {
+        let out = inline(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert!(out.contains(expected), "{out}");
+    };
+    let refused = |body: &str, why: &str| {
+        let r = inline(body);
+        assert!(r.as_ref().is_err_and(|e| e.contains(why)), "{body}: {r:?}");
+    };
+    ok("  const a = tick(1);\n  const b«» = tick(2);\n  return b - a;", "return tick(2) - a;");
+    refused("  const a«» = tick(1);\n  const b = tick(2);\n  return b - a;", "after what line 10 does");
+    refused("  const a«» = await tick(1);\n  const b = tick(5);\n  return a - b;", "after what line 10 does");
+    refused("  const w«» = g.w;\n  return w + w;", "used 2 times");
+    ok("  const w«» = g.w;\n  return w;", "return g.w;");
+    ok("  const p«» = obj.p;\n  return p + p;", "return obj.p + obj.p;");
+    refused("  const p«» = obj.p;\n  obj.p = 1;\n  return p;", "line 10 may change");
+    ok("  const p«» = obj.p;\n  obj.p = p + 1;", "obj.p = obj.p + 1;");
+    refused("  const p«» = obj.p;\n  tick(1);\n  return p;", "line 10 may change");
+    ok("  const p«» = obj.fixed;\n  tick(1);\n  return p;", "return obj.fixed;");
+    refused("  const a«» = tick(1);\n  return obj.p + a;", "line 10 looks at");
+    ok("  const a«» = tick(1);\n  console.log(\"a\", a);", "console.log(\"a\", tick(1));");
+    refused("  const a«» = tick(1);\n  if (c) return a;", "may not run");
+    refused("  const a«» = tick(1);\n  return c && a;", "may not run");
+    refused("  const a«» = tick(1);\n  if (c) return 0;\n  return a;", "may leave");
+    ok("  const a«» = [1, 2].map((x) => x * 2).join();\n  const s = \"x\".trim();\n  return c ? a : s;", "return c ? [1, 2].map((x) => x * 2).join() : s;");
+}
+
 #[test]
 fn a_type_is_extracted_with_the_type_parameters_it_needs() {
     let alias = "Extract to type alias";

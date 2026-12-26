@@ -17,6 +17,7 @@ mod members;
 mod modules;
 mod moving;
 pub use moving::package;
+mod order;
 mod pattern;
 pub mod plain;
 mod project;
