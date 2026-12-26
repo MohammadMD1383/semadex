@@ -237,7 +237,12 @@ fn learns_from_its_place(f: &mut File, e: P<Node>) -> bool {
 
 /// Whether a function in `n` returns an array literal, which can be meant as a pair.
 fn returns_a_list(n: P<Node>) -> bool {
-    let is_list = |e: Option<P<Node>>| e.is_some_and(|e| ast::skip_parentheses(e).kind() == Kind::ArrayLiteralExpression);
+    fn has_list(e: P<Node>) -> bool {
+        let e = ast::skip_parentheses(e);
+        let member = |p: &P<Node>| p.kind() == Kind::PropertyAssignment && p.initializer().is_some_and(has_list);
+        e.kind() == Kind::ArrayLiteralExpression || e.kind() == Kind::ObjectLiteralExpression && e.properties().iter().any(member)
+    }
+    let is_list = |e: Option<P<Node>>| e.is_some_and(has_list);
     let mut found = false;
     scope::walk(n, &mut |n| {
         found |= match n.kind() {
@@ -281,6 +286,11 @@ pub fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> R
     if wanted.is_some() && !sensitive && !is_literal(e) && returns_a_list(e) {
         return Ok(type_text(f, own, place, e));
     }
+    // `const [a, b] = c ? [1, d] : [2, e]` makes pairs of the lists.
+    let taken_apart = ast::walk_up_parenthesized_expressions(e.parent()).is_some_and(|p| p.kind() == Kind::VariableDeclaration && p.name().is_some_and(|n| n.kind() == Kind::ArrayBindingPattern));
+    if taken_apart && !sensitive && matches!(ast::skip_parentheses(e).kind(), Kind::ArrayLiteralExpression | Kind::ConditionalExpression) {
+        return Ok(type_text(f, own, place, e));
+    }
     if !sensitive && !widens && !generic && !is_literal(e) {
         return Ok(None);
     }
@@ -288,6 +298,10 @@ pub fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> R
         && let Some(text) = type_text(f, t, place, e)
     {
         return Ok(Some(text));
+    }
+    // In `freeze({ kind: "a" })` the `T` of `freeze` kept the `"a"`.
+    if !sensitive && wanted.is_some() && is_literal(e) && f.checker.type_to_string_exported(own).contains('"') {
+        return Ok(type_text(f, own, place, e));
     }
     if !sensitive {
         return Ok(if widens { type_text(f, own, place, e) } else { None });
@@ -863,6 +877,11 @@ impl Function {
             let (Some(list), true) = (list, u.symbol.flags().intersects(SymbolFlags::Variable)) else {
                 return Err(format!("`{name}` is declared here and used on line {}", f.line(f.start(next))));
             };
+            let bare = u.symbol.value_declaration().is_some_and(|d| d.kind() == Kind::VariableDeclaration && d.initializer().is_none() && list.parent().is_some_and(|p| p.kind() == Kind::VariableStatement));
+            let bare = bare && !crate::text::mentions(&{ let t = f.checker.get_type_of_symbol(u.symbol); f.checker.type_to_string_exported(t) }, "undefined").any(|_| true);
+            if !f.js && bare && !facts.of_symbol(u.symbol).any(|u| u.write && !u.nested) {
+                return Err(format!("`{name}` is only declared here and gets its value later"));
+            }
             if u.symbol.value_declaration().is_some_and(|d| evolves(f, d)) {
                 return Err(format!("`{name}` gets its type from every later use; declare its type first"));
             }
@@ -1055,10 +1074,22 @@ impl Function {
             let promised = promised && promises == 0;
             let Some(declared) = around.type_node().filter(|t| t.kind() != Kind::TypePredicate && !promised) else {
                 // A callback returns what its caller wants: `[a, b]` can be a pair.
-                let literal = facts.returns.iter().filter_map(|r| r.expression()).find(|e| is_literal(*e) || matches!(e.kind(), Kind::ArrowFunction | Kind::FunctionExpression) || e.kind() == Kind::NewExpression && e.type_arguments().is_empty())?;
+                let literal = facts.returns.iter().filter_map(|r| r.expression()).find(|e| learns_from_its_place(f, *e) || is_literal(*e) || matches!(e.kind(), Kind::ArrowFunction | Kind::FunctionExpression) || e.kind() == Kind::NewExpression && e.type_arguments().is_empty())?;
                 let wanted = f.checker.get_contextual_type_exported(literal, ContextFlags::None);
-                let wanted = wanted.filter(|t| !promised && !facts.awaits && !t.flags().intersects(TypeFlags::AnyOrUnknown))?;
-                return self.written_type(f, wanted, literal);
+                let wanted = wanted.filter(|t| !t.flags().intersects(TypeFlags::AnyOrUnknown))?;
+                if !promised && !facts.awaits {
+                    return self.written_type(f, wanted, literal);
+                }
+                // An async function may return a promise of what it is to give, too.
+                let all = if wanted.flags().intersects(TypeFlags::Union) { wanted.types().to_vec() } else { vec![wanted] };
+                let mut texts = Vec::new();
+                for t in all {
+                    if !f.checker.type_to_string_exported(t).starts_with("PromiseLike<") {
+                        texts.push(self.written_type(f, t, literal)?);
+                    }
+                }
+                let text = texts.join(" | ");
+                return (!text.is_empty()).then(|| if facts.awaits { format!("Promise<{text}>") } else { text });
             };
             let names = Facts::of(f, &[declared]);
             for u in &names.uses {
@@ -1366,6 +1397,19 @@ fn stays_with_its_properties(f: &mut File, s: &Selection) -> Result<(), Refusal>
     Ok(())
 }
 
+/// Whether a variable keeps the value it is declared with.
+fn is_never_assigned(f: &mut File, variable: P<Node>) -> bool {
+    let Some(symbol) = f.checker.get_symbol_at_location_exported(variable) else { return false };
+    let mut writes = Vec::new();
+    scope::walk(f.file.as_node(), &mut |n| {
+        if n.kind() == Kind::Identifier && n.text() == variable.text() && ast::is_write_access(n) && !n.parent().is_some_and(|p| p.name() == Some(n)) {
+            writes.push(n);
+        }
+        true
+    });
+    !writes.into_iter().any(|n| f.checker.get_symbol_at_location_exported(n).is_some_and(|s| scope::same(s, symbol)))
+}
+
 /// Nor does the code that follows know what a function or a constant has checked.
 fn checks_for_later(f: &mut File, s: &Selection, constant: bool) -> Result<(), Refusal> {
     if f.js || matches!(s.picked, Picked::Expression(e) if !f.checker.get_type_at_location(e).flags().intersects(TypeFlags::BooleanLike | TypeFlags::Union)) {
@@ -1374,14 +1418,14 @@ fn checks_for_later(f: &mut File, s: &Selection, constant: bool) -> Result<(), R
     let around = ast::get_containing_function(s.first()).unwrap_or_else(|| f.file.as_node());
     let mut later: FxHashMap<&str, P<Node>> = FxHashMap::default();
     scope::walk(around, &mut |n| {
-        if matches!(n.kind(), Kind::Identifier | Kind::PropertyAccessExpression) && f.start(n) >= s.range.end {
+        if matches!(n.kind(), Kind::Identifier | Kind::PropertyAccessExpression) && f.start(n) >= s.range.end && !ast::is_write_access(n) {
             later.entry(f.slice(n)).or_insert(n);
         }
         true
     });
     for c in checkable(f, s.nodes()) {
         // TypeScript sees through a constant that holds a check of a variable.
-        let Some(&next) = later.get(c.path).filter(|_| !(constant && c.variable)) else { continue };
+        let Some(&next) = later.get(c.path).filter(|_| !(constant && c.variable && is_never_assigned(f, c.node))) else { continue };
         if c.is_narrowed(f, next) && !c.is_narrowed(f, c.node) {
             return Err(format!("line {} relies on the check of `{}` made here", f.line(f.start(next)), c.path));
         }
