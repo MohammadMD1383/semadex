@@ -327,6 +327,8 @@ fn the_compiler_reports_problems_of_every_target() {
 #[test]
 fn refactorings_take_a_name_and_tell_what_they_broke() {
     let mut e = shop();
+    let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
+    assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
     let (from, to) = (e.at("src/lib.rs", "c.sum() + apple()", 0), e.at("src/lib.rs", "c.sum() + apple()", 17));
     let a = e.actions("src/lib.rs", from, to, &[]);
     let mut a = titled(&a, "Extract into variable").clone();
@@ -344,14 +346,16 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
     let a = e.actions("src/cart.rs", at.clone(), at, &[]);
     let mut a = titled(&a, "Change the signature of `sum`").clone();
     assert_eq!(a["data"]["newName"], "");
+    // A result of another type fits nowhere here.
     a["data"]["newName"] = json!("less: u32 = 0 -> i64");
+    let refused = e.answer("codeAction/resolve", a.clone())["error"]["message"].to_string();
+    assert!(refused.contains("does not compile") && refused.contains("src/lib.rs:25:"), "{refused}");
+    a["data"]["newName"] = json!("less: u32 = 0 -> u32");
     let a = e.ask("codeAction/resolve", a);
-    assert!(e.edited(&a["edit"], "src/cart.rs").contains("pub fn sum(&self, less: u32) -> i64 {"));
+    assert!(e.edited(&a["edit"], "src/cart.rs").contains("pub fn sum(&self, less: u32) -> u32 {"));
     assert!(e.edited(&a["edit"], "src/lib.rs").contains("c.sum(0) + apple()"));
     assert!(e.edited(&a["edit"], "tests/it.rs").contains("default().sum(0), 0"));
 
-    let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
-    assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
     e.problems("src/lib.rs");
     e.write("src/lib.rs", &new);
     assert_eq!(e.ask("semadex/newErrors", near.clone())["items"], json!([]));
@@ -361,6 +365,36 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
         r["items"][0]["items"][0]["message"].as_str().unwrap().lines().next(),
         Some("cannot find value `base` in this scope: not found in this scope")
     );
+}
+
+#[test]
+fn a_change_is_compiled_before_it_is_shown() {
+    let set = "use std::collections::HashSet;\npub struct Set {\n    all: HashSet<u8>,\n}\npub fn few() -> usize {\n    HashSet::from([1, 2]).len()\n}\n\
+        impl Set {\n    pub fn new() -> Set {\n        Set { all: HashSet::new() }\n    }\n}\n";
+    let lib = "mod set;\npub fn a() -> usize {\n    set::few()\n}\npub fn b() {\n    set::Set::new();\n}\n";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("src/lib.rs", lib),
+        ("src/set.rs", set),
+    ]);
+    e.problems("src/lib.rs");
+    let mut inline = |name: &str| {
+        let at = e.at("src/lib.rs", name, 0);
+        let a = e.actions("src/lib.rs", at.clone(), at, &[]);
+        let a = titled(&a, "Inline `").clone();
+        let r = e.answer("codeAction/resolve", a);
+        if r["error"].is_null() { Ok(e.edited(&r["result"]["edit"], "src/lib.rs")) } else { Err(r["error"]["message"].to_string()) }
+    };
+    // What the code needs comes with it.
+    let new = inline("few()").unwrap();
+    assert!(new.contains("use std::collections::HashSet;") && new.contains("HashSet::from([1, 2]).len()"), "{new}");
+    let refused = inline("new()").unwrap_err();
+    assert!(refused.contains("does not compile") && refused.contains("private"), "{refused}");
+    // The project itself was left alone.
+    assert_eq!(std::fs::read_to_string(e.root.join("src/lib.rs")).unwrap(), lib);
+    let o = Command::new("cargo").args(["check", "-v", "--all-targets"]).current_dir(&e.root).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && !said.contains("Checking"), "{said}");
 }
 
 #[test]

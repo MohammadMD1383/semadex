@@ -966,7 +966,7 @@ impl Call<'_> {
         }
         let declaration = a["data"]["declaration"].clone();
         if a.get("edit").is_none() {
-            a = s.query("codeAction/resolve", a)?;
+            a = s.resolve_action(a)?;
         }
         if let Some(why) = a["disabled"]["reason"].as_str() {
             return Err(Error::usage(why));
@@ -1263,7 +1263,7 @@ impl Call<'_> {
                 continue;
             };
             if a.get("edit").is_none() {
-                a = s.query("codeAction/resolve", a)?;
+                a = s.resolve_action(a)?;
             }
             plan.merge(Plan::from_workspace_edit(&a["edit"])?);
         }

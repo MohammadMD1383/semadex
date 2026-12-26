@@ -366,7 +366,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `clean` are Cargo's. `run why -- CRATE` tells who needs a crate, `run info -- CRATE` its versions and features. `semadex expand` shows the code a macro makes.
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
-  which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+  which needs 1 to 2.5 GB. Each is compiled before you see it, in a mirror of the project inside `target/semadex`:
+  imports it lacks are added, and one that would break the code is refused with the compiler's reason. The first time
+  this compiles your own crates once more (14 s for Tokio), later only what the change touches.
 - `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
   all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
   result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a
@@ -424,8 +426,8 @@ Known gaps:
 
 - One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
   refuses when the name is mentioned there.
-- About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
-  not import what it used, and extracting code can run into the borrow checker.
+- About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
+  are not known at the new place. The refusal has the compiler's words.
 - The debugger follows one program and doesn't step into closures that the standard library calls. With LLDB the
   program writes to a terminal, so it may color its output.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as

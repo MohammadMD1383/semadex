@@ -57,6 +57,9 @@ struct Debugger {
 }
 
 /// A breakpoint that is decided here and not by the debugger.
+/// How long after the end of the program its output is waited for.
+const LAST_WORDS: Duration = Duration::from_millis(150);
+
 #[derive(Clone)]
 struct Special {
     condition: Option<String>,
@@ -412,7 +415,15 @@ impl Session {
                     *lock(&d.launched) = refused;
                     let me = self.clone();
                     std::thread::spawn(move || {
-                        for m in heard {
+                        let is = |m: &Value, name: &str| m["event"] == json!(name);
+                        let mut later = std::collections::VecDeque::new();
+                        while let Some(m) = later.pop_front().or_else(|| heard.recv().ok()) {
+                            // The end may be told before the last words.
+                            while (is(&m, "exited") || is(&m, "terminated"))
+                                && let Ok(next) = heard.recv_timeout(LAST_WORDS)
+                            {
+                                if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
+                            }
                             me.heard(m);
                         }
                     });

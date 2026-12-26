@@ -83,6 +83,12 @@ impl Problem {
     pub fn new(lsp: Value, head: String, fixes: Vec<Fix>) -> Problem {
         Problem { lsp, head, times: 1, fixes }
     }
+
+    /// Where a `use` is missing, by the compiler's opinion, and the `use`. Of several the first.
+    pub fn import(&self) -> Option<&(PathBuf, Value, String)> {
+        let line = |f: &'_ Fix| f.edits.len() == 1 && f.edits[0].2.trim().starts_with("use ");
+        self.fixes.iter().find(|f| line(f)).map(|f| &f.edits[0])
+    }
 }
 
 /// Why a file has no problems.
@@ -125,6 +131,60 @@ impl Report {
         };
         let sets = [(&self.broken, Coverage::Checked), (&self.blocked, Coverage::Blocked), (&self.nightly, Coverage::Nightly)];
         sets.iter().filter_map(|(s, c)| Some((depth(s)?, *c))).max_by_key(|(d, _)| *d).map_or(Coverage::Unlinked, |(_, c)| c)
+    }
+
+    /// Errors that another report doesn't have. Lines move, so they are told apart by their words.
+    pub fn errors_since(&self, before: &Report) -> Vec<(PathBuf, Problem)> {
+        let errors = |r: &'_ Report| -> Vec<(PathBuf, Problem)> {
+            let all = r.problems.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p)));
+            all.filter(|(_, p)| p.lsp["severity"] == json!(1)).map(|(f, p)| (f.clone(), p.clone())).collect()
+        };
+        let mut old: Vec<String> = errors(before).into_iter().map(|(_, p)| p.head).collect();
+        let mut new = errors(self);
+        new.retain(|(_, p)| match old.iter().position(|o| *o == p.head) {
+            Some(i) => {
+                old.swap_remove(i);
+                false
+            }
+            None => true,
+        });
+        new
+    }
+
+    /// The same about a project in another folder.
+    pub fn moved(self, from: &Path, to: &Path) -> Report {
+        let path = |p: PathBuf| p.strip_prefix(from).map_or_else(|_| p.clone(), |rest| to.join(rest));
+        let (old, new) = (text::uri(from), text::uri(to));
+        fn uris(v: &mut Value, old: &str, new: &str) {
+            match v {
+                Value::Object(o) => {
+                    for (k, v) in o {
+                        match v {
+                            Value::String(s) if k == "uri" && s.starts_with(old) => s.replace_range(..old.len(), new),
+                            v => uris(v, old, new),
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(|v| uris(v, old, new)),
+                _ => {}
+            }
+        }
+        let problem = |mut p: Problem| {
+            uris(&mut p.lsp, &old, &new);
+            for e in p.fixes.iter_mut().flat_map(|f| &mut f.edits) {
+                e.0 = path(std::mem::take(&mut e.0));
+            }
+            p
+        };
+        let set = |s: HashSet<PathBuf>| s.into_iter().map(path).collect();
+        Report {
+            problems: self.problems.into_iter().map(|(f, l)| (path(f), l.into_iter().map(problem).collect())).collect(),
+            compiled: self.compiled.into_iter().map(|(f, n)| (path(f), n)).collect(),
+            broken: set(self.broken),
+            blocked: set(self.blocked),
+            nightly: set(self.nightly),
+            stopped: self.stopped.map(|(f, why)| (path(f), why)),
+        }
     }
 
     /// Cargo compiled nothing. An answer all the same if it says where the reason is.
@@ -449,18 +509,9 @@ impl Workspace {
             _ => return Ok(None),
         };
         let now = self.check(generation)?;
-        // Lines move, so errors are told apart by their words.
-        let errors = |r: &Report| -> Vec<(PathBuf, String, Value)> {
-            let all = r.problems.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p)));
-            all.filter(|(_, p)| p.lsp["severity"] == json!(1)).map(|(f, p)| (f.clone(), p.head.clone(), p.lsp.clone())).collect()
-        };
-        let mut old: Vec<String> = errors(&before).into_iter().map(|(_, head, _)| head).collect();
         let mut new: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
-        for (f, head, lsp) in errors(&now) {
-            match old.iter().position(|o| *o == head) {
-                Some(i) => drop(old.swap_remove(i)),
-                None => new.entry(f).or_default().push(lsp),
-            }
+        for (f, p) in now.errors_since(&before) {
+            new.entry(f).or_default().push(p.lsp);
         }
         Ok(Some(new))
     }
@@ -482,7 +533,7 @@ impl Workspace {
     }
 
     /// What Cargo says about the packages, or why it can't.
-    fn metadata(&self) -> Result<Value, String> {
+    pub fn metadata(&self) -> Result<Value, String> {
         let o = command("cargo")
             .args(["metadata", "--no-deps", "--format-version=1"])
             .current_dir(&self.root)
@@ -503,15 +554,8 @@ impl Workspace {
             Ok(m) => m,
             Err(e) => return Report::default().stopped_by(&e, &self.root, &Value::Null),
         };
-        let mut c = command("cargo");
-        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"])
-            .args(settings_in(&meta, &self.root).flags())
-            .current_dir(&self.root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if available_memory() < 2500 {
-            c.arg("--jobs=1");
-        }
+        let mut c = self.check_command(&meta, &self.root);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| failure(format!("could not run cargo: {e}")))?;
         let mut err = child.stderr.take().expect("piped");
         let stderr = std::thread::spawn(move || {
@@ -519,16 +563,43 @@ impl Workspace {
             let _ = err.read_to_end(&mut b);
             String::from_utf8_lossy(&b).into_owned()
         });
+        let lines = BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok);
         let mut r = Collector { root: &self.root, report: Report::default(), done: HashSet::new() };
-        for l in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
-            if let Ok(m) = serde_json::from_slice::<Value>(&l) {
-                r.take(&m);
-            }
-        }
+        lines.for_each(|l| r.line(&l));
         let status = child.wait().map_err(failure)?;
         let stderr = stderr.join().unwrap_or_default();
         r.finish(&meta, status.success(), &stderr)
     }
+
+    /// `cargo check` of everything, in the workspace's folder or a copy of it.
+    pub fn check_command(&self, meta: &Value, at: &Path) -> Command {
+        let mut c = command("cargo");
+        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"])
+            .args(settings_in(meta, &self.root).flags())
+            .current_dir(at);
+        if available_memory() < 2500 {
+            c.arg("--jobs=1");
+        }
+        c
+    }
+
+    /// Takes over what is known already about files as they are now.
+    pub fn learn(&self, generation: u64, r: Report) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, Instant::now(), Arc::new(r)));
+    }
+}
+
+/// What a finished `cargo check` in the folder `root` printed.
+pub fn read_report<'a>(
+    root: &Path,
+    meta: &Value,
+    out: impl Iterator<Item = &'a str>,
+    success: bool,
+    stderr: &str,
+) -> Result<Report, Value> {
+    let mut r = Collector { root, report: Report::default(), done: HashSet::new() };
+    out.for_each(|l| r.line(l.as_bytes()));
+    r.finish(meta, success, stderr)
 }
 
 fn settings_in(meta: &Value, root: &Path) -> Settings {
@@ -561,6 +632,12 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    fn line(&mut self, l: &[u8]) {
+        if let Ok(m) = serde_json::from_slice::<Value>(l) {
+            self.take(&m);
+        }
+    }
+
     fn take(&mut self, m: &Value) {
         let src = PathBuf::from(m["target"]["src_path"].as_str().unwrap_or(""));
         match m["reason"].as_str() {

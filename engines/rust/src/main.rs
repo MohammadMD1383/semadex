@@ -21,6 +21,7 @@ mod profile;
 mod shape;
 mod signature;
 mod text;
+mod trial;
 
 use analyzer::Analyzer;
 use cargo::{Coverage, Problem, Report, Workspace};
@@ -75,6 +76,8 @@ struct Engine {
     owners: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     analyzer: Mutex<Analyzer>,
     nested: nested::Nested,
+    /// The last change that was compiled before it was made, with what it leads to.
+    tried: Mutex<Option<(trial::Texts, Report)>>,
     /// The warning that the main workspace could not be indexed.
     unindexed: Mutex<Option<String>>,
 }
@@ -103,6 +106,7 @@ fn main() {
         workspaces: Default::default(),
         owners: Default::default(),
         nested: Default::default(),
+        tried: Default::default(),
         unindexed: Default::default(),
     });
     let idle = e.clone();
@@ -536,6 +540,14 @@ impl Engine {
         let Some(w) = self.workspace(&Self::file_of(p)?) else {
             return Ok(Value::Null);
         };
+        // The change that was just compiled, if nothing else happened since.
+        if let Some((texts, report)) = self.tried.lock().unwrap().take()
+            && w.known(self.generation().wrapping_sub(1)).is_some()
+            && texts.iter().all(|(f, t)| std::fs::read_to_string(f).is_ok_and(|now| now == *t))
+        {
+            w.learn(self.generation(), report);
+            return Ok(json!({"items": []}));
+        }
         let Some(new) = w.new_errors(self.generation())? else {
             return Ok(Value::Null);
         };
@@ -854,7 +866,38 @@ impl Engine {
         Ok(json!({"documentChanges": changes}))
     }
 
+    /// The change behind an action. It is compiled first, and refused if that finds new errors.
     fn resolve(&self, action: Value) -> Answer {
+        let ours = action["data"]["signature"]["textDocument"]["uri"].as_str().or(action["data"]["move"]["textDocument"]["uri"].as_str());
+        let near = ours.or(action["data"]["file"].as_str()).and_then(text::path_of);
+        let mut a = self.resolve_only(action)?;
+        let Some(w) = near.and_then(|f| self.workspace(&f)) else { return Ok(a) };
+        let content = |f: &Path| self.content(f).ok();
+        let Some(texts) = trial::texts(&a["edit"], content) else { return Ok(a) };
+        // Files of other workspaces are not compiled with this one.
+        let of_w = |f: &PathBuf| self.workspace(f).is_none_or(|o| o.root == w.root);
+        if texts.is_empty() || !texts.keys().all(of_w) {
+            return Ok(a);
+        }
+        let before = self.report(&w)?;
+        match trial::compile(&w, &before, self.root(), texts.clone()) {
+            trial::Outcome::Good(more, report) => {
+                if more != texts {
+                    a["edit"] = trial::leading_to(&a["edit"], &more, content);
+                }
+                *self.tried.lock().unwrap() = Some((more, *report));
+            }
+            trial::Outcome::Bad(new) => {
+                let shown = new.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
+                let more = if new.len() > 5 { format!("\n… and {} more", new.len() - 5) } else { String::new() };
+                return Err(failure(format!("nothing was changed, because the result does not compile:\n{shown}{more}")));
+            }
+            trial::Outcome::Unknown(why) => self.left_out(&format!("this change was not compiled before it was shown: {why}")),
+        }
+        Ok(a)
+    }
+
+    fn resolve_only(&self, action: Value) -> Answer {
         if action["data"]["signature"].is_object() {
             return self.change_signature(action);
         }
