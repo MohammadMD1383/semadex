@@ -5,6 +5,7 @@ use crate::refactor::{File, node_at, with_file};
 use crate::through::{Key, keys};
 use crate::{Engine, text};
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use tsrs_ast::{self as ast, Kind, Node, Symbol, SymbolFlags};
 use tsrs_checker::{ContextFlags, Type, TypeFlags};
 use tsrs_core::P;
@@ -36,15 +37,16 @@ pub fn missing(e: &Engine, p: &Value, known: &[Value]) -> Result<Vec<Value>, Val
         if places.is_empty() {
             continue;
         }
-        let found = with_file(e, &uri, |f| {
+        // Nothing here is worth losing the other usages for.
+        let found = catch_unwind(AssertUnwindSafe(|| with_file(e, &uri, |f| {
             let mut is_it = |at: usize| {
                 let n = node_at(f, &(at..at + word.len()))?;
                 let n = Some(n).filter(|n| matches!(n.kind(), Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral) && n.text() == word)?;
                 owners(f, n).into_iter().any(|t| f.checker.get_property_of_type_exported(t, &word).is_some_and(|s| is_one(s, &declared))).then_some(())
             };
             places.into_iter().filter(|(at, _)| is_it(*at).is_some()).map(|(_, l)| l).collect::<Vec<_>>()
-        });
-        out.extend(found.unwrap_or_default());
+        })));
+        out.extend(found.ok().and_then(Result::ok).unwrap_or_default());
     }
     Ok(out)
 }
@@ -160,13 +162,12 @@ fn in_type(f: &mut File, literal: P<Node>, out: &mut Vec<P<Type>>) {
     while let Some(p) = n.parent().filter(|p| matches!(p.kind(), Kind::UnionType | Kind::ParenthesizedType)) {
         n = p;
     }
-    let Some(p) = n.parent() else { return };
+    let Some(p) = n.parent().filter(|p| matches!(p.kind(), Kind::TypeReference | Kind::ExpressionWithTypeArguments)) else { return };
     let given = p.type_arguments();
     let Some(i) = given.iter().position(|a| *a == n) else { return };
     let name = match p.kind() {
         Kind::TypeReference => Some(p.as_type_reference_node().type_name),
-        Kind::ExpressionWithTypeArguments => p.expression(),
-        _ => None,
+        _ => p.expression(),
     };
     let Some(symbol) = name.and_then(|n| f.checker.get_symbol_at_location_exported(n)).map(|s| f.checker.skip_alias(s)) else { return };
     // `Omit` takes any string, `Extract` and `Exclude` anything.
@@ -178,7 +179,8 @@ fn in_type(f: &mut File, literal: P<Node>, out: &mut Vec<P<Type>>) {
         }
         _ => {}
     }
-    for d in symbol.declarations() {
+    let generic = |d: &&P<Node>| matches!(d.kind(), Kind::TypeAliasDeclaration | Kind::InterfaceDeclaration) || ast::is_class_like(**d);
+    for d in symbol.declarations().iter().filter(generic) {
         let all = d.type_parameters();
         let Some(limit) = all.get(i).and_then(|p| p.as_type_parameter_declaration().constraint) else { continue };
         let Some(of) = key_of(limit) else { continue };
