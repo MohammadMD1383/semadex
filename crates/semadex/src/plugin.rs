@@ -59,6 +59,10 @@ pub struct EngineSpec {
     /// Progress tokens that start with one of these don't mean the engine is busy.
     #[serde(default)]
     pub ignore_progress: Vec<String>,
+    /// Progress tokens that start with one of these mean that the engine is still loading but answers already. What it
+    /// can't answer yet may take as long as loading does.
+    #[serde(default)]
+    pub background_progress: Vec<String>,
     /// Whether `check` reports every error the compiler would, or only the ones it is certain of.
     #[serde(default)]
     pub check: Coverage,

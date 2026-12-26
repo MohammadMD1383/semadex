@@ -26,6 +26,9 @@ pub struct Settings {
     pub target: Option<String>,
 }
 
+/// Code whose use depends on what is compiled along with it.
+const UNUSED: [&str; 4] = ["unused_imports", "dead_code", "unused_variables", "unused_macros"];
+
 impl Settings {
     fn read(v: &Value) -> Settings {
         Settings {
@@ -38,6 +41,21 @@ impl Settings {
 
     pub fn is_default(&self) -> bool {
         *self == Settings::default()
+    }
+
+    /// As it is told to people.
+    pub fn shown(&self) -> String {
+        if self.is_default() { "the default build".into() } else { format!("the build with `{}`", self.flags().join(" ")) }
+    }
+
+    /// What keeps `rustc` in the folder `at` from compiling for this platform.
+    pub fn missing(&self, at: &Path, rustc: Command) -> Option<String> {
+        let target = self.target.as_ref()?;
+        let mut rustc = rustc;
+        let o = rustc.args(["--print", "target-libdir", "--target", target]).current_dir(at).stderr(Stdio::null()).output().ok()?;
+        let there = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+        // Cargo knows more about a platform that is described by a file.
+        (o.status.success() && !Path::new(&there).is_dir()).then(|| format!("the standard library for {target} is not installed"))
     }
 
     /// The flags that cargo and ridx share.
@@ -83,6 +101,12 @@ impl Problem {
     pub fn new(lsp: Value, head: String, fixes: Vec<Fix>) -> Problem {
         Problem { lsp, head, times: 1, fixes }
     }
+
+    /// Where a `use` is missing, by the compiler's opinion, and the `use`. Of several the first.
+    pub fn import(&self) -> Option<&(PathBuf, Value, String)> {
+        let line = |f: &'_ Fix| f.edits.len() == 1 && f.edits[0].2.trim().starts_with("use ");
+        self.fixes.iter().find(|f| line(f)).map(|f| &f.edits[0])
+    }
 }
 
 /// Why a file has no problems.
@@ -108,6 +132,8 @@ pub struct Report {
     nightly: HashSet<PathBuf>,
     /// What keeps Cargo from compiling anything, with its place.
     pub stopped: Option<(PathBuf, String)>,
+    /// What it doesn't cover, in words.
+    pub gaps: Vec<String>,
 }
 
 impl Report {
@@ -125,6 +151,106 @@ impl Report {
         };
         let sets = [(&self.broken, Coverage::Checked), (&self.blocked, Coverage::Blocked), (&self.nightly, Coverage::Nightly)];
         sets.iter().filter_map(|(s, c)| Some((depth(s)?, *c))).max_by_key(|(d, _)| *d).map_or(Coverage::Unlinked, |(_, c)| c)
+    }
+
+    /// Adds what another build of the project has to say.
+    fn join(&mut self, build: &Settings, other: Report) {
+        for (file, l) in other.problems {
+            let of_file = self.problems.entry(file).or_default();
+            for mut p in l {
+                let twin = of_file
+                    .iter_mut()
+                    .find(|o| o.lsp["range"] == p.lsp["range"] && o.lsp["code"] == p.lsp["code"] && same(&o.head, &p.head));
+                if let Some(o) = twin {
+                    o.times += p.times;
+                    continue;
+                }
+                let m = p.lsp["message"].as_str().unwrap_or("").to_owned();
+                p.lsp["message"] = json!(format!("{m}\nnote: in {}", build.shown()));
+                of_file.push(p);
+            }
+        }
+        for (f, n) in other.compiled {
+            *self.compiled.entry(f).or_default() += n;
+        }
+        self.gaps.extend(other.gaps.iter().map(|g| format!("{}: {g}", build.shown())));
+        self.broken.extend(other.broken);
+        self.blocked.extend(other.blocked);
+        self.nightly.extend(other.nightly);
+    }
+
+    /// Takes back what suggests to remove code that another target or build uses.
+    fn mind_other_uses(&mut self, whose: &str) {
+        for (file, problems) in &mut self.problems {
+            for p in problems.iter_mut().filter(|p| UNUSED.contains(&p.lsp["code"].as_str().unwrap_or(""))) {
+                let m = p.lsp["message"].as_str().unwrap_or("").to_owned();
+                let note = match self.compiled.get(file) {
+                    _ if m.contains(" does use it") => continue,
+                    Some(n) if p.times < *n => format!("\nnote: another {whose} does use it"),
+                    // With errors around, some target may use it in code the compiler did not get to.
+                    None => String::new(),
+                    _ => continue,
+                };
+                // The compiler sees one target at a time; its suggestion would break the others.
+                p.fixes.clear();
+                p.lsp["message"] = json!(m.split("\nhelp: ").next().unwrap_or("").to_owned() + &note);
+            }
+        }
+    }
+
+    /// Errors that another report doesn't have. Lines move, so they are told apart by their words.
+    pub fn errors_since(&self, before: &Report) -> Vec<(PathBuf, Problem)> {
+        let errors = |r: &'_ Report| -> Vec<(PathBuf, Problem)> {
+            let all = r.problems.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p)));
+            all.filter(|(_, p)| p.lsp["severity"] == json!(1)).map(|(f, p)| (f.clone(), p.clone())).collect()
+        };
+        let mut old: Vec<String> = errors(before).into_iter().map(|(_, p)| p.head).collect();
+        let mut new = errors(self);
+        new.retain(|(_, p)| match old.iter().position(|o| *o == p.head) {
+            Some(i) => {
+                old.swap_remove(i);
+                false
+            }
+            None => true,
+        });
+        new
+    }
+
+    /// The same about a project in another folder.
+    pub fn moved(self, from: &Path, to: &Path) -> Report {
+        let path = |p: PathBuf| p.strip_prefix(from).map_or_else(|_| p.clone(), |rest| to.join(rest));
+        let (old, new) = (text::uri(from), text::uri(to));
+        fn uris(v: &mut Value, old: &str, new: &str) {
+            match v {
+                Value::Object(o) => {
+                    for (k, v) in o {
+                        match v {
+                            Value::String(s) if k == "uri" && s.starts_with(old) => s.replace_range(..old.len(), new),
+                            v => uris(v, old, new),
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(|v| uris(v, old, new)),
+                _ => {}
+            }
+        }
+        let problem = |mut p: Problem| {
+            uris(&mut p.lsp, &old, &new);
+            for e in p.fixes.iter_mut().flat_map(|f| &mut f.edits) {
+                e.0 = path(std::mem::take(&mut e.0));
+            }
+            p
+        };
+        let set = |s: HashSet<PathBuf>| s.into_iter().map(path).collect();
+        Report {
+            problems: self.problems.into_iter().map(|(f, l)| (path(f), l.into_iter().map(problem).collect())).collect(),
+            compiled: self.compiled.into_iter().map(|(f, n)| (path(f), n)).collect(),
+            broken: set(self.broken),
+            blocked: set(self.blocked),
+            nightly: set(self.nightly),
+            stopped: self.stopped.map(|(f, why)| (path(f), why)),
+            gaps: self.gaps,
+        }
     }
 
     /// Cargo compiled nothing. An answer all the same if it says where the reason is.
@@ -413,6 +539,27 @@ pub fn targets(root: &Path) -> Vec<Target> {
     out
 }
 
+/// The packages of a workspace, by name, that each of them can use: directly, or through what others hand on.
+/// First those of its program and library, then with those of its tests.
+pub fn within_reach(root: &Path) -> HashMap<String, [HashSet<String>; 2]> {
+    let all = packages(root);
+    let next = |name: &str, tests: bool| -> Vec<String> {
+        let of = all.iter().filter(|p| p["name"] == name).flat_map(|p| p["dependencies"].as_array().into_iter().flatten());
+        of.filter(|d| tests || d["kind"] != "dev").filter_map(|d| Some(d["name"].as_str()?.to_owned())).collect()
+    };
+    let reach = |name: &str, tests: bool| {
+        let (mut seen, mut open) = (HashSet::new(), next(name, tests));
+        while let Some(n) = open.pop() {
+            if seen.insert(n.clone()) {
+                // The tests of others are not part of them.
+                open.extend(next(&n, false));
+            }
+        }
+        seen
+    };
+    all.iter().filter_map(|p| p["name"].as_str()).map(|n| (n.to_owned(), [reach(n, false), reach(n, true)])).collect()
+}
+
 pub struct Workspace {
     pub root: PathBuf,
     last: Mutex<Option<(u64, Instant, Arc<Report>)>>,
@@ -449,18 +596,9 @@ impl Workspace {
             _ => return Ok(None),
         };
         let now = self.check(generation)?;
-        // Lines move, so errors are told apart by their words.
-        let errors = |r: &Report| -> Vec<(PathBuf, String, Value)> {
-            let all = r.problems.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p)));
-            all.filter(|(_, p)| p.lsp["severity"] == json!(1)).map(|(f, p)| (f.clone(), p.head.clone(), p.lsp.clone())).collect()
-        };
-        let mut old: Vec<String> = errors(&before).into_iter().map(|(_, head, _)| head).collect();
         let mut new: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
-        for (f, head, lsp) in errors(&now) {
-            match old.iter().position(|o| *o == head) {
-                Some(i) => drop(old.swap_remove(i)),
-                None => new.entry(f).or_default().push(lsp),
-            }
+        for (f, p) in now.errors_since(&before) {
+            new.entry(f).or_default().push(p.lsp);
         }
         Ok(Some(new))
     }
@@ -482,7 +620,7 @@ impl Workspace {
     }
 
     /// What Cargo says about the packages, or why it can't.
-    fn metadata(&self) -> Result<Value, String> {
+    pub fn metadata(&self) -> Result<Value, String> {
         let o = command("cargo")
             .args(["metadata", "--no-deps", "--format-version=1"])
             .current_dir(&self.root)
@@ -498,20 +636,48 @@ impl Workspace {
         self.metadata().map(|m| settings_in(&m, &self.root)).unwrap_or_default()
     }
 
+    /// Further platforms and sets of features that the project is built for.
+    pub fn builds(&self) -> Vec<Settings> {
+        self.metadata().map(|m| builds_in(&m, &self.root)).unwrap_or_default()
+    }
+
     fn run(&self) -> Result<Report, Value> {
         let meta = match self.metadata() {
             Ok(m) => m,
             Err(e) => return Report::default().stopped_by(&e, &self.root, &Value::Null),
         };
-        let mut c = command("cargo");
-        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"])
-            .args(settings_in(&meta, &self.root).flags())
-            .current_dir(&self.root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if available_memory() < 2500 {
-            c.arg("--jobs=1");
+        self.every_build(&meta, |settings| self.run_one(&meta, settings))
+    }
+
+    /// What all builds have to say. The first one has to work.
+    pub fn every_build(&self, meta: &Value, run: impl Fn(&Settings) -> Result<Report, Value>) -> Result<Report, Value> {
+        let mut all = run(&settings_in(meta, &self.root))?;
+        let others = builds_in(meta, &self.root);
+        if all.stopped.is_some() || others.is_empty() {
+            return Ok(all);
         }
+        for b in &others {
+            let gap = |why: &str| format!("{} was not checked: {why}", b.shown());
+            if let Some(why) = b.missing(&self.root, command("rustc")) {
+                let target = b.target.as_deref().unwrap_or("");
+                all.gaps.push(gap(&format!("{why}; `rustup target add {target}` in the project's folder adds it")));
+                continue;
+            }
+            match run(b) {
+                Ok(r) => match &r.stopped {
+                    Some((_, why)) => all.gaps.push(gap(why)),
+                    None => all.join(b, r),
+                },
+                Err(e) => all.gaps.push(gap(e["message"].as_str().unwrap_or("cargo failed"))),
+            }
+        }
+        all.mind_other_uses("build of the project");
+        Ok(all)
+    }
+
+    fn run_one(&self, meta: &Value, settings: &Settings) -> Result<Report, Value> {
+        let mut c = self.check_command(settings, &self.root);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| failure(format!("could not run cargo: {e}")))?;
         let mut err = child.stderr.take().expect("piped");
         let stderr = std::thread::spawn(move || {
@@ -519,27 +685,68 @@ impl Workspace {
             let _ = err.read_to_end(&mut b);
             String::from_utf8_lossy(&b).into_owned()
         });
+        let lines = BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok);
         let mut r = Collector { root: &self.root, report: Report::default(), done: HashSet::new() };
-        for l in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
-            if let Ok(m) = serde_json::from_slice::<Value>(&l) {
-                r.take(&m);
-            }
-        }
+        lines.for_each(|l| r.line(&l));
         let status = child.wait().map_err(failure)?;
         let stderr = stderr.join().unwrap_or_default();
-        r.finish(&meta, status.success(), &stderr)
+        r.finish(meta, status.success(), &stderr)
+    }
+
+    /// `cargo check` of everything, in the workspace's folder or a copy of it.
+    pub fn check_command(&self, settings: &Settings, at: &Path) -> Command {
+        let mut c = command("cargo");
+        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"]).args(settings.flags()).current_dir(at);
+        if available_memory() < 2500 {
+            c.arg("--jobs=1");
+        }
+        c
+    }
+
+    /// Takes over what is known already about files as they are now.
+    pub fn learn(&self, generation: u64, r: Report) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, Instant::now(), Arc::new(r)));
     }
 }
 
-fn settings_in(meta: &Value, root: &Path) -> Settings {
+/// What a finished `cargo check` in the folder `root` printed.
+pub fn read_report<'a>(
+    root: &Path,
+    meta: &Value,
+    out: impl Iterator<Item = &'a str>,
+    success: bool,
+    stderr: &str,
+) -> Result<Report, Value> {
+    let mut r = Collector { root, report: Report::default(), done: HashSet::new() };
+    out.for_each(|l| r.line(l.as_bytes()));
+    r.finish(meta, success, stderr)
+}
+
+/// What `Cargo.toml` tells semadex.
+fn told<'a>(meta: &'a Value, root: &Path) -> &'a Value {
     let own = &meta["metadata"]["semadex"];
     if own.is_object() {
-        return Settings::read(own);
+        return own;
     }
     let manifest = root.join("Cargo.toml");
     let package =
         meta["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(|m| Path::new(m) == manifest));
-    package.map(|p| Settings::read(&p["metadata"]["semadex"])).unwrap_or_default()
+    package.map_or(&Value::Null, |p| &p["metadata"]["semadex"])
+}
+
+fn settings_in(meta: &Value, root: &Path) -> Settings {
+    Settings::read(told(meta, root))
+}
+
+fn builds_in(meta: &Value, root: &Path) -> Vec<Settings> {
+    let main = settings_in(meta, root);
+    let mut out: Vec<Settings> = Vec::new();
+    for b in told(meta, root)["builds"].as_array().into_iter().flatten().map(Settings::read) {
+        if b != main && !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    out
 }
 
 /// What cargo printed about its own failure, without the progress before it.
@@ -561,6 +768,12 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    fn line(&mut self, l: &[u8]) {
+        if let Ok(m) = serde_json::from_slice::<Value>(l) {
+            self.take(&m);
+        }
+    }
+
     fn take(&mut self, m: &Value) {
         let src = PathBuf::from(m["target"]["src_path"].as_str().unwrap_or(""));
         match m["reason"].as_str() {
@@ -735,21 +948,11 @@ impl Collector<'_> {
                 }
             }
         }
-        let compiled = &r.compiled;
-        for (file, problems) in &mut r.problems {
-            for p in problems.iter_mut().filter(|p| ["unused_imports", "dead_code"].contains(&p.lsp["code"].as_str().unwrap_or(""))) {
-                let note = match compiled.get(file) {
-                    Some(n) if p.times < *n => "\nnote: another target of this crate, such as its tests, does use it",
-                    // With errors around, some target may use it in code the compiler did not get to.
-                    None => "",
-                    _ => continue,
-                };
-                // The compiler sees one target at a time; its suggestion would break the others.
-                p.fixes.clear();
-                let m = p.lsp["message"].as_str().unwrap_or("").split("\nhelp: ").next().unwrap_or("").to_owned();
-                p.lsp["message"] = json!(m + note);
-            }
+        // The reason stands in no file.
+        for l in stderr.lines().filter_map(|l| l.strip_prefix("error: failed to run custom build command for ")) {
+            r.gaps.push(format!("not checked is what needs {}, whose build script failed", l.replace('`', "").trim()));
         }
+        r.mind_other_uses("target of this crate, such as its tests,");
         Ok(self.report)
     }
 }

@@ -183,7 +183,7 @@ pub fn fixes(f: &mut File, root: &Path, problem: &Value) -> Vec<Fix> {
                 continue;
             }
             let edits = fixes.into_iter().map(|x| Edit { at: x.range.pos as usize..x.range.end as usize, text: x.text }).collect();
-            out.push(Fix { title: title.trim_end_matches('.').to_owned(), edits, problem: json!([problem]) });
+            out.push(Fix { title: title.trim_end_matches('.').to_owned(), edits, problem: json!([problem]), other: None });
         }
     }
     out

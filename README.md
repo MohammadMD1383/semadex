@@ -85,7 +85,7 @@ Works for:
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
-  afterwards; worker threads that run already are not seen.
+  afterwards. The worker threads that run already are part of it, but not those that a worker started.
 - **Deno and Bun**, such as `debug start -- deno test` or `debug start -- bun run dev`, and what these start.
   Bun from 1.4.5 on. Attaching works for a Deno that was started with `--inspect`.
 - **Pages in Chrome, Chromium or Edge**: `debug start --at src/App.tsx:27 -- browser http://localhost:5173`
@@ -180,6 +180,7 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
+| `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -196,20 +197,34 @@ uses the whole object. It also lists the packages in each
 - `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
   `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
-  unless the project writes `.ts`. A note says what stays and why: functions that build objects with `new` have to
-  become classes by hand, and Flow types are not read. It is one file at a time; untyped parameters stay untyped.
+  unless the project writes `.ts`. Parameters without
+  a comment get the type that calls pass, where all agree. A note says what stays and why; Flow types are not read.
+- `run typescript [PATH..]` does that for a folder or the whole project, each file after those it imports, and
+  first turns functions that build objects (`A.prototype.b = ..`, `util.inherits(A, B)`) into classes. Without
+  `--apply` it only lists them, with what is in the way: a call without `new`, or code that goes through the
+  prototype. For one function there is "Convert to a class" among the refactorings.
+- `run find '$a.indexOf($b) !== -1'` lists code by its shape, however it is laid out. `$a` is one expression, type,
+  statement or name, and `$$$a` any number of arguments, statements or attributes; the same name twice means the
+  same code twice. `run replace '$a.indexOf($b) !== -1' '$a.includes($b)'` shows what it would change, and with
+  `--apply` writes it, with the imports it needs, and reports new errors. Names mean what they mean in the project:
+  `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
+  `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
+  `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable or function, move declarations to another file (`import` and `export`, or CommonJS with
+  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
   `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, and arrow functions with and without braces. They
+  function declarations and arrow functions, arrow functions with and without braces, and chains
+  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
+  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
+  a getter for an inherited property, `super` properties, and hints that are not errors.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`; `run unused` lists named
@@ -361,7 +376,7 @@ Known gaps:
 
 ## Rust
 
-Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.100.0
+Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.101.0
 with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
 
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
@@ -378,7 +393,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `clean` are Cargo's. `run why -- CRATE` tells who needs a crate, `run info -- CRATE` its versions and features. `semadex expand` shows the code a macro makes.
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
-  which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+  which needs 1 to 2.5 GB. Each is compiled before you see it, in a mirror of the project inside `target/semadex`:
+  imports it lacks are added, and one that would break the code is refused with the compiler's reason. The first time
+  this compiles your own crates once more (14 s for Tokio), later only what the change touches.
+- The first index takes as long as compiling the project. Meanwhile `check`, `outline` and searching for a name of the
+  project answer already, and what has to wait says how far the index is.
 - `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
   all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
   result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a
@@ -398,8 +417,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
-  folder after the pattern limits it, and `--at FILE` settles a name that means several things. Arguments of
-  `assert!`, `println!`, `vec!` and similar macros are searched, other macros are not.
+  folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
+  code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
+  this build leaves out, as long as the pattern has no names to look up.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
@@ -413,35 +433,50 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
   use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
   and through programs that a test starts.
+- `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
+  each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
+  inside of it may use each other, and what only tests use makes no circle. Code of the bodies of `macro_rules!` counts
+  only where the index can tell what a name means.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
   that neither the code of their package nor a macro mentions. `run outdated` lists crates with a newer version.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
-  callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
+  callers and implementations include them. One with more than 200 packages is indexed on the side. Until that is
+  done, answers say that it is missing if it mentions the name, and a rename is refused.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
-  has allowed debugging.
-- To index other features or another target, put this into `Cargo.toml`:
+  has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
+- Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
+  them, usages and definitions come from all of them, and a rename changes them together:
 
   ```toml
   [workspace.metadata.semadex]    # or package.metadata.semadex
   features = "all"                # or a list
   no-default-features = false
-  target = "wasm32-unknown-unknown"
+  target = "x86_64-unknown-linux-gnu"
+  builds = [                      # besides the one above
+    { target = "x86_64-pc-windows-gnu" },
+    { features = "all" },
+  ]
   ```
+
+  Each build has an index of its own in `target`, which takes as long as the first one. For another platform,
+  `rustup target add` is needed once for the project's toolchain and once with `--toolchain 1.101.0`; answers say
+  which one is missing. Without `builds`, usages and renames name the places in code that is left out.
 
 Known gaps:
 
-- One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
-  refuses when the name is mentioned there.
-- About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
-  not import what it used, and extracting code can run into the borrow checker.
-- The debugger follows one program and doesn't step into closures that the standard library calls. With LLDB the
-  program writes to a terminal, so it may color its output.
-- Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
-  1.100 knows the unstable features they use.
+- Refactorings other than a rename see one set of features and one platform. They are compiled for all `builds` before
+  they are shown, and refused if one of them breaks.
+- About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
+  are not known at the new place. The refusal has the compiler's words.
+- The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
+  itself with the arguments it gets.
+- Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
+  that version knows the unstable features they use. The plugin moves on with each release of Rust.
 
 ## Licence
 

@@ -13,10 +13,31 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
 use tsrs_ast::{self as ast, Kind, Node, NodeFlags};
+use tsrs_checker::TypeFlags;
 use tsrs_core::{P, TextPos};
 
 fn from_comment(n: P<Node>) -> bool {
     n.flags().intersects(NodeFlags::Reparsed)
+}
+
+fn has_jsx(f: &File) -> bool {
+    let mut jsx = false;
+    super::scope::walk(f.file.as_node(), &mut |n| {
+        jsx |= matches!(n.kind(), Kind::JsxElement | Kind::JsxSelfClosingElement | Kind::JsxFragment);
+        !jsx
+    });
+    jsx
+}
+
+/// The ending a JavaScript file gets.
+pub fn extension(f: &File) -> &'static str {
+    match Path::new(f.file.file_name()).extension().and_then(|x| x.to_str()) {
+        Some("mjs") => "mts",
+        Some("cjs") => "cts",
+        Some("jsx") => "tsx",
+        _ if has_jsx(f) => "tsx",
+        _ => "ts",
+    }
 }
 
 /// Adds the edits to those of a file that moves from `old` to `new`.
@@ -28,7 +49,7 @@ pub fn convert(e: &Engine, old: &Path, new: &Path, edit: &mut Value) {
     let made = with_file(e, &uri, |f| {
         let paths = paths.iter().map(|p| Edit { at: super::bytes(f.text, &p["range"]), text: p["newText"].as_str().unwrap_or("").to_owned() }).collect();
         let text = f.text;
-        Conversion { f, paths, edits: Vec::new(), used: BTreeSet::new(), aliases: Vec::new(), after: Vec::new(), imports: Vec::new(), notes: Vec::new(), optional: BTreeSet::new() }.run(old, &x).map(|(edits, notes, list)| (text, edits, notes, list))
+        Conversion { f, paths, edits: Vec::new(), used: BTreeSet::new(), aliases: Vec::new(), after: Vec::new(), imports: Vec::new(), notes: Vec::new(), optional: BTreeSet::new(), given: HashMap::new() }.run(old, &x).map(|(edits, notes, list)| (text, edits, notes, list))
     });
     let (text, mut edits, notes, list) = match made {
         Ok(Ok(made)) => made,
@@ -98,6 +119,8 @@ struct Conversion<'a, 'b> {
     notes: Vec<String>,
     /// Parameters that some calls leave out, by their place.
     optional: BTreeSet<usize>,
+    /// Types of parameters that no comment gives, from what calls pass.
+    given: HashMap<usize, String>,
 }
 
 /// The edits, notes for the user, and whether names are exported now that were one object before.
@@ -106,12 +129,7 @@ type Done = (Vec<Edit>, Vec<String>, bool);
 impl Conversion<'_, '_> {
     fn run(mut self, old: &Path, extension: &str) -> Result<Done, String> {
         let file = self.f.file.as_node();
-        let mut jsx = false;
-        super::scope::walk(file, &mut |n| {
-            jsx |= matches!(n.kind(), Kind::JsxElement | Kind::JsxSelfClosingElement | Kind::JsxFragment);
-            !jsx
-        });
-        if jsx && extension != "tsx" {
+        if has_jsx(self.f) && extension != "tsx" {
             return Err("the file has JSX, which TypeScript allows in `.tsx` files only".into());
         }
         let common = self.f.file.common_js_module_indicator().is_some() && self.f.file.external_module_indicator().is_none();
@@ -178,6 +196,7 @@ impl Conversion<'_, '_> {
         }
         let constructors: Vec<P<Node>> = own.values().flatten().copied().filter(|n| n.kind() == Kind::Constructor).collect();
         let (checker, optional) = (&mut *self.f.checker, &mut self.optional);
+        let mut passed: HashMap<usize, (P<Node>, Vec<P<tsrs_checker::Type>>)> = HashMap::new();
         for &file in self.f.program.source_files().iter().filter(|s| !s.is_declaration_file() && !s.file_name().contains("/node_modules/")) {
             if !own.keys().any(|k| file.text().contains(k.as_str())) {
                 continue;
@@ -192,11 +211,15 @@ impl Conversion<'_, '_> {
                 // A class can have another name where it is made.
                 let new = n.kind() == Kind::NewExpression || callee.kind() == Kind::SuperKeyword;
                 let all = name.and_then(|n| own.get(n.text())).unwrap_or(&constructors);
-                if !new && name.is_none_or(|n| !own.contains_key(n.text())) || !all.iter().any(|f| args.len() < f.parameters().len()) || args.iter().any(|a| a.kind() == Kind::SpreadElement) {
+                if !new && name.is_none_or(|n| !own.contains_key(n.text())) || args.iter().any(|a| a.kind() == Kind::SpreadElement) {
                     return true;
                 }
                 let Some(f) = checker.get_resolved_signature_exported(n).declaration().filter(|d| all.contains(d)) else { return true };
                 let real: Vec<P<Node>> = f.parameters().iter().copied().filter(|p| !from_comment(*p)).collect();
+                for (p, a) in real.iter().zip(args).filter(|(p, _)| p.type_node().is_none()) {
+                    let t = checker.get_type_at_location(*a);
+                    passed.entry(offset(p.pos())).or_insert((*p, Vec::new())).1.push(t);
+                }
                 let rest = real.get(args.len()..).unwrap_or_default();
                 let can = |p: &P<Node>| {
                     let d = p.as_parameter_declaration();
@@ -208,6 +231,61 @@ impl Conversion<'_, '_> {
                 true
             });
         }
+        for (at, (p, types)) in passed {
+            if let Some(t) = self.passed_type(p, types) {
+                self.given.insert(at, t);
+            }
+        }
+    }
+
+    /// The type of a parameter by what calls pass, if they agree and its function can do with it.
+    fn passed_type(&mut self, p: P<Node>, types: Vec<P<tsrs_checker::Type>>) -> Option<String> {
+        let d = p.as_parameter_declaration();
+        if d.name.kind() != Kind::Identifier || d.initializer().is_some() || d.dot_dot_dot_token().is_some() {
+            return None;
+        }
+        let mut all: Vec<(P<tsrs_checker::Type>, String)> = Vec::new();
+        for t in types {
+            let t = self.f.checker.get_base_type_of_literal_type(t);
+            let t = self.f.checker.get_widened_literal_type_exported(t);
+            if t.flags().intersects(TypeFlags::Undefined) {
+                self.optional.insert(offset(p.pos()));
+                continue;
+            }
+            let text = self.f.checker.type_to_string_exported(t);
+            if !all.iter().any(|(_, o)| *o == text) {
+                all.push((t, text));
+            }
+        }
+        let vague = |(t, text): &(P<tsrs_checker::Type>, String)| t.flags().intersects(TypeFlags::Any | TypeFlags::Unknown | TypeFlags::Never | TypeFlags::TypeParameter | TypeFlags::Null) || text.len() > 60 || text::mentions(text, "any").next().is_some() || text.contains("never") || text == "{}";
+        if all.is_empty() || all.len() > 3 || all.iter().any(vague) {
+            return None;
+        }
+        let symbol = self.f.checker.get_symbol_at_location_exported(d.name)?;
+        for u in self.f.checker.get_references_to_symbol_in_file(self.f.file, symbol).into_iter().filter(|u| *u != d.name) {
+            let up = u.parent()?;
+            let fits = match up.kind() {
+                Kind::PropertyAccessExpression if up.expression() == Some(u) => {
+                    let member = up.name()?.text();
+                    !ast::is_write_access(up) && all.iter().all(|(t, _)| self.f.checker.get_property_of_type_exported(*t, member).is_some())
+                }
+                // It is tested for other types, or gets another value.
+                Kind::TypeOfExpression => false,
+                Kind::BinaryExpression => !matches!(up.as_binary_expression().operator_token.kind(), Kind::InstanceOfKeyword | Kind::InKeyword | Kind::EqualsEqualsEqualsToken | Kind::EqualsEqualsToken),
+                Kind::ElementAccessExpression => up.expression() != Some(u),
+                Kind::CallExpression | Kind::NewExpression if up.expression() == Some(u) => all.iter().all(|(_, text)| text.contains("=>")),
+                _ => true,
+            };
+            if !fits || ast::is_write_access(u) {
+                return None;
+            }
+        }
+        let mut texts = Vec::new();
+        for (t, text) in &all {
+            let one = written(self.f, *t, p, &mut self.imports)?;
+            texts.push(if all.len() > 1 && text.contains("=>") { format!("({one})") } else { one });
+        }
+        Some(texts.join(" | "))
     }
 
     /// Where a node from a comment starts, after space and the stars of lines.
@@ -728,13 +806,14 @@ impl Conversion<'_, '_> {
         let d = p.as_parameter_declaration();
         let t = d.type_.get().filter(|t| from_comment(*t));
         let question = (d.question_token.get().is_some_and(from_comment) || self.optional.contains(&offset(p.pos()))) && d.initializer().is_none() && d.dot_dot_dot_token().is_none();
-        if t.is_none() && !question {
+        let given = if t.is_none() { self.given.get(&offset(p.pos())).cloned() } else { None };
+        if t.is_none() && !question && given.is_none() {
             return;
         }
         let rest = d.dot_dot_dot_token().is_some();
         let mut text = match t {
             Some(t) => self.ty(t),
-            None => "any".into(),
+            None => given.unwrap_or("any".into()),
         };
         let each = |c: &mut tsrs_checker::Checker, t: P<Node>| {
             let (own, all) = (c.get_type_at_location(t), c.get_type_at_location(d.name));
@@ -778,7 +857,7 @@ impl Conversion<'_, '_> {
         let result = n.type_node().filter(|t| from_comment(*t)).filter(|_| !matches!(n.kind(), Kind::Constructor | Kind::SetAccessor));
         let mut generic: Vec<P<Node>> = data.type_parameters().map_or(Vec::new(), |t| t.nodes().to_vec());
         generic.retain(|t| from_comment(*t));
-        let typed = result.is_some() || !generic.is_empty() || real.iter().any(|p| p.type_node().is_some_and(from_comment) || p.question_token().is_some_and(from_comment) || self.optional.contains(&offset(p.pos())));
+        let typed = result.is_some() || !generic.is_empty() || real.iter().any(|p| p.type_node().is_some_and(from_comment) || p.question_token().is_some_and(from_comment) || self.optional.contains(&offset(p.pos())) || self.given.contains_key(&offset(p.pos())));
         let bare = open.is_none() && n.kind() == Kind::ArrowFunction;
         if bare && typed {
             // `x => x`
@@ -805,7 +884,7 @@ impl Conversion<'_, '_> {
             self.add(open + 1, if real.is_empty() { "this: any" } else { "this: any, " });
             let name = n.name().or_else(|| n.parent().and_then(|p| p.name())).filter(|n| !word(*n).is_empty());
             if let Some(name) = name.filter(|_| n.body().is_some_and(|b| { let mut all = Vec::new(); assigned(b, &mut all); !all.is_empty() })) {
-                self.notes.push(format!("`{}` builds objects without being a class: TypeScript knows `new` for classes only, so make it one", name.text()));
+                self.notes.push(format!("`{}` builds objects without being a class: TypeScript knows `new` for classes only. `semadex fixes` at its name says whether it can be made one", name.text()));
             }
         }
         let result = match result {
