@@ -229,7 +229,7 @@ func (m *mover) folder() error {
 			return err
 		}
 		edits := make(map[protocol.DocumentURI][]diff.Edit)
-		if err := updatePackageDeclsAndImports(m.ctx, m.snapshot, fh, PackageName(newName), PackagePath(newPath), edits, true); err != nil {
+		if err := updatePackageDeclsAndImports(context.WithValue(m.ctx, movesAll{}, true), m.snapshot, fh, PackageName(newName), PackagePath(newPath), edits, true); err != nil {
 			return err
 		}
 		for uri, es := range edits {
@@ -297,6 +297,10 @@ func (m *mover) folder() error {
 	}
 	return m.verify(inside, "matching files", "missing function body")
 }
+
+// movesAll in a context tells gopls not to look for imports of internal packages that are not
+// allowed: it doesn't see that the importer moves too. Compiling the result finds those.
+type movesAll struct{}
 
 var majorVersion = regexp.MustCompile(`^v[0-9]+$`)
 

@@ -99,6 +99,12 @@ func A() { B() }
 package pair
 
 func B() { A() }
+-- nest/nest.go --
+package nest
+
+import _ "example.com/m/nest/internal/egg"
+-- nest/internal/egg/egg.go --
+package egg
 -- store/wide.go --
 package store
 
@@ -152,6 +158,7 @@ func TestMove(t *testing.T) {
 			{from: "store/store_test.go", to: "check/store_test.go", want: map[string][]string{"store/store_test.go": {"package check_test"}}},
 			{from: "pair/a.go", to: "one/a.go", refused: "import each other"},
 			{from: "store/disk", to: "testdata/disk", refused: "go leaves out"},
+			{from: "nest", to: "nested", want: map[string][]string{"nest/nest.go": {"package nested", `"example.com/m/nested/internal/egg"`}}},
 			{from: "store/wide.go", to: "wide/wide.go", want: map[string][]string{
 				"store/wide.go": {"package wide\n"}, "main_windows.go": {"store.Get(); wide.Wide()", `"example.com/m/wide"`},
 			}},

@@ -410,7 +410,7 @@ index bc0a2e4..8f30550 100644
  	defer done()
  
 diff --git a/internal/golang/rename.go b/internal/golang/rename.go
-index 84e95b5..dfab3e0 100644
+index 84e95b5..ea9a349 100644
 --- a/internal/golang/rename.go
 +++ b/internal/golang/rename.go
 @@ -817,6 +817,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
@@ -425,6 +425,15 @@ index 84e95b5..dfab3e0 100644
  	variants, err := snapshot.MetadataForFile(ctx, declURI, false)
  	if err != nil {
  		return nil, err
+@@ -1209,7 +1214,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
+ 				//
+ 				// We do not prevent moves from an internal directory to a
+ 				// non-internal directory.
+-				if !metadata.IsValidImport(rdep.PkgPath, metadata.PackagePath(newPath), snapshot.View().Type() != cache.GoPackagesDriverView) {
++				if ctx.Value(movesAll{}) == nil && !metadata.IsValidImport(rdep.PkgPath, metadata.PackagePath(newPath), snapshot.View().Type() != cache.GoPackagesDriverView) {
+ 					return fmt.Errorf("invalid: package move would result in illegal internal import")
+ 				}
+ 
 diff --git a/internal/golang/rename_check.go b/internal/golang/rename_check.go
 index 1f2094b..11f78bc 100644
 --- a/internal/golang/rename_check.go
