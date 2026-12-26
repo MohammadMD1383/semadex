@@ -6,6 +6,7 @@
 use crate::error::{Error, Result};
 use crate::history;
 use crate::session;
+use crate::tokens;
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,16 +22,6 @@ const COMPARED: usize = 8;
 /// So many places of a group and names of a place are shown; the data has all.
 const LISTED: usize = 10;
 const NAMED: usize = 4;
-
-/// Words that say what code does. All others are names.
-const KEYWORDS: &[&str] = &[
-    "abstract", "and", "as", "async", "await", "break", "case", "catch", "chan", "class", "const", "continue", "debugger", "def", "default", "defer", "del", "delete", "do", "elif", "else",
-    "enum", "except", "export", "extends", "extern", "false", "final", "finally", "fn", "for", "foreach", "from", "fun", "func", "function", "global", "go", "goto", "guard", "if", "impl",
-    "implements", "import", "in", "instanceof", "interface", "internal", "is", "lambda", "let", "loop", "match", "mod", "move", "mut", "namespace", "native", "new", "nil", "None", "not",
-    "null", "object", "operator", "or", "override", "package", "pass", "private", "protected", "pub", "public", "raise", "range", "readonly", "ref", "return", "sealed", "select", "self",
-    "static", "struct", "super", "suspend", "switch", "synchronized", "template", "this", "throw", "throws", "trait", "true", "True", "False", "try", "type", "typedef", "typeof", "union",
-    "unsafe", "use", "using", "val", "var", "virtual", "void", "volatile", "when", "where", "while", "with", "yield",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -79,92 +70,41 @@ impl Words {
     }
 }
 
-fn read(text: &str, ext: &str, words: &mut Words, keywords: &HashSet<&str>, out: &mut Vec<Token>) {
-    let b = text.as_bytes();
-    let hash = matches!(ext, "py" | "pyi" | "php" | "rb" | "sh");
-    let (mut i, mut line, mut first) = (0, 1u32, true);
-    // Inside of an `import`, up to the end of its line or its brackets.
-    let mut import: Option<i32> = None;
-    // The braces after it hold code, not names.
-    let mut block = false;
-    let letter = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
-    while i < b.len() {
-        let (c, rest) = (b[i], &b[i..]);
-        let find = |from: usize, end: &str| text.as_bytes()[from..].windows(end.len()).position(|w| w == end.as_bytes()).map_or(b.len(), |n| from + n + end.len());
-        if c == b'\n' {
-            (line, first) = (line + 1, true);
+/// The tokens of a file without its imports, which are alike everywhere.
+fn read(text: &str, ext: &str, words: &mut Words, out: &mut Vec<Token>) {
+    // Inside of an `import`, up to the end of its line or its brackets, and whether braces after it hold code.
+    let (mut import, mut block, mut line) = (None, false, 0);
+    let all = tokens::read(text, ext);
+    for (n, t) in all.iter().enumerate() {
+        let w = &text[t.start..t.end];
+        if t.line > line {
+            line = t.line;
             if import == Some(0) {
                 import = None;
             }
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let begins = std::mem::replace(&mut first, false);
-        let comment = rest.starts_with(b"//") || (hash && c == b'#' && !rest.starts_with(b"#["));
-        if comment {
-            i += rest.iter().position(|c| *c == b'\n').unwrap_or(rest.len());
-            continue;
-        }
-        let start = i;
-        let (kind, mut bracket) = if rest.starts_with(b"/*") {
-            i = find(i + 2, "*/");
-            line += lines(&b[start..i]);
-            first = begins;
-            continue;
-        } else if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") {
-            i = find(i + 3, &text[i..i + 3]);
-            (Kind::Constant, 0)
-        } else if c == b'\'' && ext == "rs" && rest.get(1).is_some_and(|c| letter(*c)) && rest.get(2) != Some(&b'\'') {
-            // A lifetime.
-            i += 1;
-            (Kind::Fixed, 0)
-        } else if matches!(c, b'"' | b'\'' | b'`') {
-            i += 1;
-            while i < b.len() && b[i] != c && (c == b'`' || b[i] != b'\n') {
-                i += if b[i] == b'\\' && !(c == b'`' && ext == "go") { 2 } else { 1 };
+            let call = all.get(n + 1).is_some_and(|n| &text[n.start..n.end] == "(");
+            if import.is_none() && matches!(w, "import" | "use" | "using" | "package" | "from" | "namespace" | "mod") && !call {
+                (import, block) = (Some(0), matches!(w, "namespace" | "mod" | "package"));
             }
-            i = (i + 1).min(b.len());
-            (Kind::Constant, 0)
-        } else if letter(c) {
-            while i < b.len() && letter(b[i]) {
-                i += 1;
-            }
-            let w = &text[start..i];
-            if begins && import.is_none() && matches!(w, "import" | "use" | "using" | "package" | "from" | "namespace" | "mod") && b.get(i) != Some(&b'(') {
-                import = Some(0);
-                block = matches!(w, "namespace" | "mod" | "package");
-            }
-            (if c.is_ascii_digit() { Kind::Constant } else if keywords.contains(w) { Kind::Fixed } else { Kind::Name }, 0)
-        } else {
-            i += 1;
-            (Kind::Fixed, match c {
-                b'(' | b'[' | b'{' => 1,
-                b')' | b']' | b'}' => -1,
-                _ => 0,
-            })
-        };
-        let own = line;
-        line += lines(&b[start..i]);
-        if block && c == b'{' {
+        }
+        let bracket = t.bracket(text);
+        if block && w == "{" {
             import = None;
         }
         if let Some(depth) = &mut import {
-            *depth += i32::from(std::mem::take(&mut bracket));
-            if c == b';' {
+            *depth += i32::from(bracket);
+            if w == ";" {
                 import = None;
             }
             continue;
         }
-        out.push(Token { kind, id: words.id(text.get(start..i).unwrap_or("")), line: own, bracket });
+        let kind = match t.kind {
+            tokens::Kind::Name => Kind::Name,
+            tokens::Kind::Constant => Kind::Constant,
+            _ => Kind::Fixed,
+        };
+        out.push(Token { kind, id: words.id(w), line: t.line, bracket });
     }
-}
-
-fn lines(b: &[u8]) -> u32 {
-    b.iter().filter(|c| **c == b'\n').count() as u32
 }
 
 /// Where the two places stop to be alike: another shape, or a name that stood for another one before.
@@ -284,7 +224,6 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String], limit: usize) -> Result<
             return Ok(json!({"ok": true, "text": "no file has changed", "data": {"items": [], "total": 0}}));
         }
     }
-    let keywords: HashSet<&str> = KEYWORDS.iter().copied().collect();
     let mut words = Words::default();
     let mut code = Code { tokens: Vec::new(), files: Vec::new() };
     for p in ws.source_files() {
@@ -295,7 +234,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String], limit: usize) -> Result<
         if text.len() > 2000 && text.len() / text.lines().count().max(1) > 300 {
             continue;
         }
-        read(&text, &ext, &mut words, &keywords, &mut code.tokens);
+        read(&text, &ext, &mut words, &mut code.tokens);
         code.files.push((p, start..code.tokens.len()));
     }
     let hit = |r: &Range<usize>| asked.is_empty() || asked.iter().any(|a| code.files[code.file(r.start)].0.starts_with(a));
@@ -457,12 +396,11 @@ mod tests {
     const FIRST: &str = "fn total(items: &[Item]) -> u32 {\n    let mut sum = 0;\n    for i in items {\n        if i.price > 10 {\n            sum += i.price * i.count;\n        } else {\n            sum += i.count + fee(i, \"small\");\n        }\n    }\n    println!(\"{}\", sum);\n    sum\n}\n";
 
     fn found(files: &[&str]) -> Vec<String> {
-        let keywords: HashSet<&str> = KEYWORDS.iter().copied().collect();
-        let mut words = Words::default();
+            let mut words = Words::default();
         let mut code = Code { tokens: Vec::new(), files: Vec::new() };
         for (n, f) in files.iter().enumerate() {
             let start = code.tokens.len();
-            read(f, "rs", &mut words, &keywords, &mut code.tokens);
+            read(f, "rs", &mut words, &mut code.tokens);
             code.files.push((PathBuf::from(n.to_string()), start..code.tokens.len()));
         }
         let place = |r: &Range<usize>| format!("{}:{}-{}", code.file(r.start), code.tokens[r.start].line, code.tokens[r.end - 1].line);

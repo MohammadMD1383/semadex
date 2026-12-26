@@ -305,6 +305,15 @@ fn results_name_their_project() {
 }
 
 #[test]
+fn a_value_is_followed_through_the_project() {
+    let p = Project::new();
+    p.write("a.toy", "def one\nuse one = 5\n");
+    assert_eq!(p.ok(&["flow", "one", "--from"]), "It comes from:\n  a.toy:2:11  assigned: a constant `5`  | use one = 5\n");
+    p.write("b.toy", "use one\n");
+    assert_eq!(p.ok(&["flow", "one", "--to"]), "It goes to:\n  b.toy:1:5  computed with  | use one\n");
+}
+
+#[test]
 fn duplicated_code_is_found() {
     let p = Project::new();
     let code = "def add ( a b ) { use a use b\n call c ( 1 2 )\n call d ( 3 4 )\n call e ( 5 6 )\n call f\n}\n";

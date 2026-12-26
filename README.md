@@ -12,6 +12,7 @@ $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ npm test 2>&1 | semadex trace
 $ semadex history 'Cart#total' --patch
+$ semadex flow src/cart.ts:12:total --from
 $ semadex rename 'User#key' keyName --apply
 $ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify
@@ -109,6 +110,14 @@ Works for:
 constants differ, and says which name stands for which. It lists first what is worth most to write once.
 `--changed` tells only of files changed in git, a folder or file only of what is in there, and `--tokens 40` also finds
 shorter pieces. It reads text, not types, and takes a second or so for a large project.
+
+## Where a value comes from
+
+`semadex flow src/cart.ts:12:total` follows a variable, field, parameter or the result of a function through the whole
+project, in every language: what is assigned, passed and returned, as a tree with one line of code for each step.
+`--from` shows only where the value comes from, `--to` only where it goes. The engine says what each name means, so
+overloads and overrides are told apart. It ends where a value is computed, enters a library or is put in a collection,
+and says so. It does not weigh conditions: it lists every way the value can take, not those of one run.
 
 ## Several projects in one folder
 

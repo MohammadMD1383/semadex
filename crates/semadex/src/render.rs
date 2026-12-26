@@ -49,6 +49,19 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}  {}", place(i), s(i, "text"));
             }
         }
+        "flow" => {
+            for (key, title) in [("from", "It comes from:"), ("to", "It goes to:")] {
+                let Some(steps) = v[key].as_array() else { continue };
+                let _ = writeln!(o, "{title}");
+                if steps.is_empty() {
+                    o.push_str("  nothing that can be followed\n");
+                }
+                flow(steps, 1, &mut o);
+            }
+            if v["more"] == Value::Bool(true) {
+                o.push_str("there is more; --limit 0 shows all\n");
+            }
+        }
         "history" => {
             if v["uncommitted"] == Value::Bool(true) {
                 o.push_str("has changes that are not committed\n");
@@ -312,6 +325,14 @@ pub fn text(op: &str, v: &Value) -> String {
     more(v, &mut o);
     notices(v, &mut o);
     o
+}
+
+fn flow(steps: &[Value], depth: usize, o: &mut String) {
+    for i in steps {
+        let value = if s(i, "value").is_empty() { String::new() } else { format!(" `{}`", s(i, "value")) };
+        let _ = writeln!(o, "{}{}  {}{value}  | {}", "  ".repeat(depth), place(i), s(i, "how"), s(i, "text"));
+        flow(i["steps"].as_array().map_or(&[], Vec::as_slice), depth + 1, o);
+    }
 }
 
 fn notices(v: &Value, o: &mut String) {

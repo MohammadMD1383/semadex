@@ -34,7 +34,8 @@ comments, configuration and plain words.
    project, with their code. It reads traces of every language, also from another machine.
 9. **When a value is not what you expect,** look at it instead of adding print statements:
    `semadex debug start --at 'src/cart.ts:12 if n > 3' -- npm test`, then `semadex debug eval 'cart.items'`,
-   `semadex debug next`, and `semadex debug stop`.
+   `semadex debug next`, and `semadex debug stop`. Without running it, `semadex flow src/cart.ts:12:total --from`
+   shows where a value comes from, through calls, returns and fields, and `--to` where it ends up.
 
 ## Good to know
 

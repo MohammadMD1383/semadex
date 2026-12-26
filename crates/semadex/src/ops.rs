@@ -5,6 +5,7 @@ use crate::dependencies;
 use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
+use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
 use crate::plugin::{CoreTask, Coverage};
@@ -123,6 +124,7 @@ impl Call<'_> {
             "check" => self.check(),
             "fixes" => self.fixes(),
             "rename" => self.rename(),
+            "flow" => self.flow(),
             "history" => self.history(),
             "trace" => crate::trace::find(self.ws, self.need("text")?, self.cwd(), self.limit()),
             "format" => self.format(),
@@ -666,6 +668,46 @@ impl Call<'_> {
         }
         let v = history::of(&self.ws.root, &path, &session::read(&path)?, first as usize - 1..last as usize, self.limit(), self.flag("patch"))?;
         history::or_none(v, self.need("at")?)
+    }
+
+    fn flow(&self) -> Result<Value> {
+        let (_, place, _) = self.at()?;
+        let content = session::read(&place.path)?;
+        let line = text::line(&content, place.line).unwrap_or("");
+        let at = (place.path.clone(), place.line + 1, text::from_utf16(line, place.character));
+        // Each way gets its share.
+        let one = self.flag("from") != self.flag("to");
+        let mut flow = Flow::new(self, if one { self.limit() } else { self.limit().div_ceil(2) });
+        let mut v = json!({"path": self.ws.shown(&at.0), "line": at.1, "col": at.2});
+        let mut any = false;
+        for (key, back) in [("from", true), ("to", false)] {
+            if one && !self.flag(key) {
+                continue;
+            }
+            let way = flow.follow(&at, back)?.unwrap_or_default();
+            any |= way["steps"].as_array().is_some_and(|s| !s.is_empty());
+            v[key] = way["steps"].clone();
+            if way["more"] == json!(true) {
+                v["more"] = json!(true);
+            }
+        }
+        if !any {
+            return Err(Error::not_found(format!("nothing gives `{}` a value that can be followed, or takes it", self.need("at")?)));
+        }
+        Ok(v)
+    }
+
+    /// Asks one operation about one place.
+    fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
+        let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.answer(op);
+        let all = match answer {
+            Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
+            Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let spot = |i: &Value| Some((self.ws.root.join(i["path"].as_str()?), i["line"].as_u64()? as usize, i["col"].as_u64()? as usize));
+        Ok(all.iter().filter_map(spot).filter(|s| s.0.starts_with(&self.ws.root)).collect())
     }
 
     /// A file as its engine has it, with its symbols.
@@ -1582,6 +1624,24 @@ impl Call<'_> {
             .collect();
         json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
             "memory_mb": memory::of(std::process::id()), "memory_limit_mb": memory::limit(), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
+    }
+}
+
+impl Knows for Call<'_> {
+    fn declared(&self, at: &Spot) -> Result<Option<Spot>> {
+        Ok(self.ask("def", at)?.into_iter().next())
+    }
+
+    fn used(&self, at: &Spot) -> Result<Vec<Spot>> {
+        self.ask("refs", at)
+    }
+
+    fn implemented(&self, at: &Spot) -> Result<Vec<Spot>> {
+        self.ask("impl", at)
+    }
+
+    fn shown(&self, path: &Path) -> String {
+        self.ws.shown(path)
     }
 }
 
