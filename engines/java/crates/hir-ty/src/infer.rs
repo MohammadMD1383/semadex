@@ -369,6 +369,8 @@ pub enum InferDiagnosticKind {
         ty: String,
         method: bool,
     },
+    /// semadex: a call that gives nothing as an argument (`print(run())`)
+    VoidArgument,
     /// 对不是数组的值用下标（`s[0]`）
     NotAnArray {
         ty: String,
@@ -1425,8 +1427,14 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::BinaryExpr(_)
                 | ast::Expr::AssignExpr(_)
         );
+        // semadex: `if (null)`, `if (voidCall())`, and a type variable or an array
+        let never_boolean = match &ty {
+            Ty::Null => true,
+            Ty::Void => matches!(inner, ast::Expr::MethodCall(_)) && self.is_certain_call(&inner),
+            _ => self.generic_mismatch(&ty, &Ty::BOOLEAN, &inner),
+        };
         if definite
-            && self.is_simple_ty(&ty)
+            && (never_boolean || self.is_simple_ty(&ty))
             && ty.unboxed(self.db) != Some(hir_def::PrimitiveType::Boolean)
         {
             self.diagnostic(

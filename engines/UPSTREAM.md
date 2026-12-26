@@ -126,6 +126,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   whose superclass throws is reported at its class, as javac does, no longer where it is called. What
   `this(…)` and `super(…)` are given can't use the instance, below Java 25 too. A lambda needs its
   locals to have a value. Protected members in `new Base<>(…) { }` are no error.
+  Type variables and arrays are judged against primitives, and as arguments (`infer/expr.rs`, `variables_reject`); a
+  call that gives nothing is no argument; `super()` may be private; `abstract` on a constructor or field;
+  `@Override` beside a type variable (`ide-db/src/overrides.rs`, `never_the_same`).
 - `kotlin/crates/hir-ty/src/rules.rs`, `rules/`, `kotlin/crates/ide/src/diagnostics/{mod,facts}.rs`: errors of the compiler
   that upstream doesn't report: visibility, declarations that conflict or can't be, overrides, supertypes,
   type arguments, `suspend` calls, construction, labels. In `infer/`: numbers, conditions, lambdas,

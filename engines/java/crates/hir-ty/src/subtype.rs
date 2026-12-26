@@ -485,6 +485,9 @@ impl<'a> Incompatibility<'a> {
                 "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
             ),
             (Ty::Class(..), Ty::Array(_)) => true,
+            // semadex: only a wrapper gives a primitive value
+            (Ty::Array(_), Ty::Primitive(_)) => true,
+            (Ty::Class(..), Ty::Primitive(_)) => sub.unboxed(db).is_none(),
             (Ty::Class(sub_class, sub_args), Ty::Class(target, sup_args)) => {
                 if is_object(db, *target) {
                     return false;
