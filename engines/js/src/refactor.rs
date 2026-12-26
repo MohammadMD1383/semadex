@@ -18,6 +18,7 @@ mod modules;
 mod moving;
 pub use moving::package;
 mod order;
+mod overloads;
 mod pattern;
 pub mod plain;
 mod project;
@@ -268,6 +269,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     add(&mut || moving::offered(f, &range).into_iter().collect());
     add(&mut || project::offered(f, &range, name));
     add(&mut || convert::offered(f, &range, name));
+    add(&mut || overloads::offered(f, &range).into_iter().collect());
     add(&mut || exports::offered(f, &range, name).into_iter().collect());
     add(&mut || rewrite::offered(f, &range));
     add(&mut || members::of_name(f, &range, name));

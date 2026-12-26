@@ -693,6 +693,17 @@ fn an_inlined_variable_keeps_the_order_of_what_is_done() {
     ok("  const a«» = [1, 2].map((x) => x * 2).join();\n  const s = \"x\".trim();\n  return c ? a : s;", "return c ? [1, 2].map((x) => x * 2).join() : s;");
 }
 
+/// Issue 129.
+#[test]
+fn overloads_become_one_signature() {
+    let join = |code: &str| refactor("a.ts", code, "Join ").unwrap();
+    assert_eq!(join("export function «»f(a: string): void;\nexport function f(a: string, b: number): void;\nexport function f(a: string, b?: number) {}\n"), "export function f(a: string, b?: number): void;\nexport function f(a: string, b?: number) {}\n");
+    assert_eq!(join("export interface I {\n  /** One. */\n  f(a: string): void;\n  /**\n   * Two.\n   */\n  «»f(a: () => void): void;\n  g: 1;\n}\n"), "export interface I {\n  /**\n   * One.\n   *\n   * Two.\n   */\n  f(a: string | (() => void)): void;\n  g: 1;\n}\n");
+    assert_eq!(join("export class C {\n  constructor«»();\n  constructor(a: string, b: number);\n  constructor(...a: unknown[]) {}\n}\n"), "export class C {\n  constructor(...args: [] | [a: string, b: number]);\n  constructor(...a: unknown[]) {}\n}\n");
+    let refused = refactor("a.ts", "declare function «»f(a: string): string;\ndeclare function f(a: number): number;\n", "Join ").unwrap_err();
+    assert!(refused.contains("line 2 returns something else"), "{refused}");
+}
+
 /// Issue 286.
 #[test]
 fn callers_of_a_constructor_are_those_of_super_too() {
