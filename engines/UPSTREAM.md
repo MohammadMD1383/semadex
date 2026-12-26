@@ -184,6 +184,13 @@ List every change to engine code here, so upstream fixes can still be merged.
     `project-model/src/generators.rs`: modules whose build writes sources, for a build that can't be asked;
     `convention.rs`: platform tests see `commonTest`. `ide/src/diagnostics/`: names that a missing library or an
     unbuilt source may have.
+  - From the whole of kotest, in `kotlin/`: `a shouldBe beOf<Int>()` as the body of a function
+    (`hir-ty/src/infer/reassociation.rs`), `finally` starts with what was known before its `try` and code that never runs keeps
+    what is known (`expressions.rs`, `flow.rs`), contracts about the receiver of an extension (`contracts.rs`), extensions
+    for other type arguments or bounds than the receiver's, and a parameter `(T) -> R` that gives way to a function (`call.rs`).
+    `ide/src/diagnostics/imports.rs`: `import Side.values` of an enum, type names that a superclass that isn't found may
+    have, `kotlin.internal`, and a missing member of the project's own class is an error in an import.
+    `editors/gradle/kotlin-analyzer.init.gradle`: a source set built only for the JVM sees `jvmMain`.
 - `java/crates/ide/src/named_refactorings.rs`, `change_signature/written.rs`: the refactorings that editors have
   dialogs for (change signature, parameter object, move, push down, pull up, extract superclass, invert boolean), and safe
   delete, take their input as one line of text. `java-analyzer/src/handlers.rs` offers them as code actions to semadex only.
