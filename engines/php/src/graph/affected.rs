@@ -5,8 +5,24 @@ use crate::graph::read::What;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What can notice a change.
+pub(super) struct Noticing {
+    changed: BTreeSet<usize>,
+    /// Changed files that are no code of the project.
+    elsewhere: Vec<String>,
+    /// The tests by their file.
+    groups: BTreeMap<usize, Vec<usize>>,
+    total: usize,
+}
+
+impl Noticing {
+    pub(super) fn tests(&self) -> impl Iterator<Item = usize> {
+        self.groups.values().flatten().copied()
+    }
+}
+
 impl Graph {
-    pub(super) fn affected(&self, asked: &Asked) -> Result<Value, String> {
+    pub(super) fn noticing(&self, asked: &Asked) -> Result<Noticing, String> {
         let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); self.files.len()];
         self.nodes.iter().enumerate().for_each(|(n, x)| by_file[x.file].push(n));
         let mut changed: BTreeSet<usize> = BTreeSet::new();
@@ -70,8 +86,13 @@ impl Graph {
                 groups.entry(self.nodes[n].file).or_default().push(n);
             }
         }
+        Ok(Noticing { changed, elsewhere, groups, total })
+    }
+
+    pub(super) fn affected(&self, asked: &Asked) -> Result<Value, String> {
+        let Noticing { changed, elsewhere, groups, total } = self.noticing(asked)?;
         let count: usize = groups.values().map(Vec::len).sum();
-        let tool = ["vendor/bin/pest", "vendor/bin/phpunit", "vendor/bin/simple-phpunit"].into_iter().find(|t| self.root.join(t).exists()).unwrap_or("vendor/bin/phpunit");
+        let tool = crate::testing::TOOLS.into_iter().find(|t| self.root.join(t).exists()).unwrap_or("vendor/bin/phpunit");
         let mut text = Vec::new();
         let mut left = PRINTED;
         for tests in groups.values() {
