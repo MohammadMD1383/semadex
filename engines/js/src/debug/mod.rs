@@ -320,7 +320,10 @@ impl Adapter {
         if let Some(env) = self.launch["env"].as_object() {
             c.env_clear().envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
         }
-        let before = self.launch["env"]["NODE_OPTIONS"].as_str().unwrap_or("");
+        let mut before = self.launch["env"]["NODE_OPTIONS"].as_str().unwrap_or("").to_owned();
+        if !before.contains(".pnp.cjs") && let Some(o) = self.launch["cwd"].as_str().and_then(|d| crate::pnp::node_options(Path::new(d))) {
+            before = format!("{o} {before}");
+        }
         c.env("NODE_OPTIONS", format!("{before} --require \"{}\"", boot.display()).trim());
         c.env("SEMADEX_DEBUG", &self.dir);
         // Its own group, so that all it started can be ended with it.

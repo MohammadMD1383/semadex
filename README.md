@@ -178,7 +178,8 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   `semadex run packages/a:verify` checks one package.
 - In Vue, Svelte, Astro and MDX files `refs` and `rename` find what is imported there, in scripts and
   in markup. Everything that needs types is missing in them: checks, members, their own functions.
-- Yarn Plug'n'Play is not supported.
+- With Yarn Plug'n'Play, the packages that are looked at are unpacked to `~/.cache/semadex/yarn`, where
+  their files can be read. Imports that a package does not list are errors, as Yarn has it.
 
 ## PHP
 

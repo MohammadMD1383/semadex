@@ -26,6 +26,7 @@ impl Engine {
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_js-engine"))
             .current_dir(&root)
+            .env("XDG_CACHE_HOME", root.join(".cache"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1404,4 +1405,70 @@ fn a_check_does_not_depend_on_what_was_asked_before() {
     let r = e.ask("workspace/diagnostic", json!({}));
     let errors: Vec<&Value> = r["items"].as_array().unwrap().iter().flat_map(|f| f["items"].as_array().unwrap()).filter(|d| d["severity"] == 1).collect();
     assert_eq!(errors, Vec::<&Value>::new());
+}
+
+/// As Yarn keeps a package.
+fn archive(e: &Engine, package: &str, files: &[(&str, &str)]) {
+    let path = e.root.join(format!(".yarn/cache/{package}.zip"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, text) in files {
+        zip.start_file(format!("node_modules/{package}/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn plug_n_play(more: &str) -> String {
+    let data = r#"{"enableTopLevelFallback": true, "fallbackPool": [], "packageRegistryData": [
+        [null, [[null, {"packageLocation": "./", "packageDependencies": [["top", "npm:1"]]}]]],
+        ["a", [["workspace:a", {"packageLocation": "./a/", "packageDependencies": [["plugin", "virtual:12345#npm:1"], ["other", ["peer", "npm:2"]], ["b", "workspace:b"]MORE]}]]],
+        ["b", [["workspace:b", {"packageLocation": "./b/", "packageDependencies": []}]]],
+        ["top", [["npm:1", {"packageLocation": "./.yarn/cache/top.zip/node_modules/top/", "packageDependencies": []}]]],
+        ["late", [["npm:1", {"packageLocation": "./.yarn/cache/late.zip/node_modules/late/", "packageDependencies": []}]]],
+        ["peer", [["npm:2", {"packageLocation": "./.yarn/cache/peer.zip/node_modules/peer/", "packageDependencies": []}]]],
+        ["plugin", [["virtual:12345#npm:1", {"packageLocation": "./.yarn/__virtual__/plugin-virtual-1234567890/0/cache/plugin.zip/node_modules/plugin/", "packageDependencies": [["peer", "npm:2"]]}]]]
+    ]}"#;
+    format!("const RAW_RUNTIME_STATE =\n'{}';\n", data.replace("MORE", more).replace('\n', "\\\n"))
+}
+
+#[test]
+fn packages_of_yarn_plug_n_play() {
+    let mut e = Engine::on(&[
+        (".pnp.cjs", &plug_n_play("")),
+        ("package.json", "{}"),
+        ("a/package.json", "{}"),
+        ("b/package.json", "{}"),
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("a/x.ts", "import { p } from 'plugin'\nimport { two } from 'other/two'\nimport { b } from 'b/index'\nexport const n: number = p.two + two + b\n"),
+        ("b/index.ts", "import { t } from 'top'\nexport const b: number = t\n"),
+        ("c.ts", "import { t } from 'top'\nexport const c: number = t\n"),
+        ("a/late.ts", "import { late } from 'late'\nlate.toFixed()\n"),
+    ]);
+    archive(&e, "top", &[("package.json", r#"{"types": "i.d.ts"}"#), ("i.d.ts", "export const t: string\n")]);
+    archive(&e, "late", &[("index.d.ts", "export const late: number\n")]);
+    archive(&e, "peer", &[("index.d.ts", "export interface Peer { two: 2 }\n"), ("two.d.ts", "export const two: 2\n")]);
+    archive(&e, "plugin", &[("package.json", r#"{"exports": {"types": "./p.d.ts"}}"#), ("p.d.ts", "import { Peer } from 'peer'\nexport const p: Peer\n")]);
+    let errors = |e: &mut Engine| {
+        let r = e.ask("workspace/diagnostic", json!({}));
+        let root = e.uri("");
+        let mut out: Vec<String> = r["items"].as_array().unwrap().iter().flat_map(|f| {
+            let name = f["uri"].as_str().unwrap().trim_start_matches(&root).to_owned();
+            f["items"].as_array().unwrap().iter().map(move |d| format!("{name} {}", d["message"].as_str().unwrap()))
+        }).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(errors(&mut e), [
+        "a/late.ts Cannot find module 'late' or its corresponding type declarations.",
+        // Yarn lets a package import only what it lists.
+        "b/index.ts Cannot find module 'top': b/package.json does not list it",
+        "c.ts Type 'string' is not assignable to type 'number'.",
+    ]);
+    let r = e.at("textDocument/definition", "a/x.ts", "p.two", json!({}));
+    let file = r[0]["uri"].as_str().or(r[0]["targetUri"].as_str()).unwrap().trim_start_matches("file://");
+    assert!(file.ends_with("/node_modules/plugin/p.d.ts") && std::fs::read_to_string(file).unwrap().contains("Peer"), "{file}");
+    // `yarn add late` in `a`.
+    std::fs::write(e.root.join(".pnp.cjs"), plug_n_play(r#", ["late", "npm:1"]"#)).unwrap();
+    assert_eq!(errors(&mut e).len(), 2);
 }

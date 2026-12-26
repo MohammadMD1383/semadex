@@ -17,6 +17,7 @@ mod heritage;
 mod libraries;
 mod moves;
 mod outline;
+mod pnp;
 mod projects;
 mod refactor;
 mod renamed;
@@ -130,6 +131,15 @@ impl Engine {
 
     /// Must come before anything tsrs does with a file: which configs there are decides on it.
     fn look_at_projects(&self) {
+        if pnp::is_outdated() {
+            let packages = self.projects.lock().unwrap().forget();
+            self.looked.store(false, Ordering::Release);
+            pnp::load(self.root(), &[]);
+            // Any module can be another one now. From 1,000 changes on, tsrs looks at everything again.
+            let others = (0..=1000).map(|n| self.root().join(format!(".yarn/unplugged/{n}.json")));
+            let changes: Vec<Value> = packages.into_iter().chain(others).map(|p| json!({"uri": text::uri(&p), "type": 2})).collect();
+            self.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
+        }
         if self.looked.load(Ordering::Acquire) {
             return;
         }
@@ -485,6 +495,28 @@ impl Engine {
         let Some(items) = r["items"].as_array_mut().filter(|a| a.iter().any(serious)) else { return Ok(r) };
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
         let file = text::path_of(uri).unwrap_or_default();
+        items.retain_mut(|d| match d["code"].as_i64() {
+            Some(2306) => match pnp::refused(d["message"].as_str().unwrap_or("")) {
+                Some(package) => {
+                    let source = self.text(uri).unwrap_or_default();
+                    let at = |k: &str| text::offset(&source, &d["range"][k]);
+                    let quoted = |c: char| matches!(c, '"' | '\'' | '`');
+                    let name = source.get(at("start")..at("end")).and_then(|t| t.strip_prefix(quoted)?.strip_suffix(quoted));
+                    // Without a name it is the compiler that wants a package, `tslib`.
+                    let Some(name) = name else { return false };
+                    let package = package.strip_prefix(self.root()).unwrap_or(&package).display();
+                    (d["message"], d["code"]) = (json!(format!("Cannot find module '{name}': {package} does not list it")), json!(2307));
+                    true
+                }
+                None => true,
+            },
+            // A type that a declaration file could not name. With Yarn every package can be named.
+            Some(2883) => !pnp::is_used(),
+            // Not said before TypeScript 7: about declarations for CommonJS files, and
+            // `import("a")` as a type in a comment.
+            Some(6424 | 1340) => !commonjs::is_js(uri) || compat::version(&file).is_none_or(|v| v >= 7),
+            _ => true,
+        });
         if !projects::has_config_above(&file, self.root()) {
             return Ok(r);
         }
