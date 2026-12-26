@@ -994,6 +994,22 @@ func (c *changeSet) inlineAll(f *changeFile, cur inspector.Cursor, id *ast.Ident
 	return out, nil
 }
 
+// semadexReceiver is receiverName for a function that is not at hand as syntax.
+func semadexReceiver(fn *types.Func) string {
+	recv := fn.Signature().Recv()
+	if recv == nil {
+		return ""
+	}
+	t := types.Unalias(recv.Type())
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	if named, ok := t.(*types.Named); ok {
+		return named.Obj().Name()
+	}
+	return ""
+}
+
 func receiverName(d *ast.FuncDecl) string {
 	if d.Recv.NumFields() == 0 {
 		return ""

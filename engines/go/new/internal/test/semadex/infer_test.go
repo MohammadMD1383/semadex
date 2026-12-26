@@ -79,3 +79,47 @@ func three() (string, int) { return lib.First([]string{"a"}, "b"), lib.First([]i
 		}
 	})
 }
+
+// Calls in calls of the same function, as in a chain of methods, go one after the other.
+func TestInlineChain(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package m
+
+type List struct{ items []int }
+
+func (l *List) Add(n int) *List { l.items = append(l.items, n); return l }
+
+func double(n int) int { return n + n }
+
+type Lists struct{ first *List }
+
+// Add has the name of what it calls.
+func (l *Lists) Add(n int) *List { return l.first.Add(n) }
+
+func both(l *Lists) { l.Add(1); l.Add(2) }
+
+func use(k int) *List {
+	println(double(double(k)))
+	return new(List).Add(1).Add(double(2)).Add(3)
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		got, refused := refactor(t, env, "a.go", `func (double)`, "refactor.inline.all", "")
+		if !strings.Contains(got["a.go"], "println(func() int { n := k + k; return n + n }())\n\treturn new(List).Add(1).Add(2 + 2).Add(3)") {
+			t.Errorf("%s\n%s", refused, got["a.go"])
+		}
+		got, refused = refactor(t, env, "a.go", `\) (Add)`, "refactor.inline.all", "")
+		if len(got) == 0 || strings.Contains(got["a.go"], ".Add(3)") {
+			t.Errorf("%s\n%s", refused, got["a.go"])
+		}
+		got, refused = refactor(t, env, "a.go", `Lists\) (Add)`, "refactor.inline.all", "")
+		if !strings.Contains(got["a.go"], "l.first.Add(1); l.first.Add(2)") {
+			t.Errorf("%s\n%s", refused, got["a.go"])
+		}
+	})
+}

@@ -134,7 +134,7 @@ index 4803576..e8669a8 100644
  // New Creates a new cache for gopls operation results, using the given file
  // set, shared store, and session options.
 diff --git a/internal/cache/check.go b/internal/cache/check.go
-index 0aec859..8d0735f 100644
+index 0aec859..4f78c9c 100644
 --- a/internal/cache/check.go
 +++ b/internal/cache/check.go
 @@ -1475,6 +1475,7 @@ type typeCheckInputs struct {
@@ -174,6 +174,16 @@ index 0aec859..8d0735f 100644
  	typesinternal.SetUsesCgo(cfg)
  	return cfg
  }
+@@ -1844,6 +1853,9 @@ func depsErrors(ctx context.Context, snapshot *Snapshot, mp *metadata.Package) (
+ 		if snapshot.IsWorkspacePackage(PackageID(directImporter)) {
+ 			continue
+ 		}
++		if len(snapshot.view.SemadexChosenTags()) > 0 && strings.Contains(depsError.Err, "is a program, not an importable package") {
++			continue // the tag of the project that keeps its tools in go.mod means the same in the library
++		}
+ 		relevantErrors = append(relevantErrors, depsError)
+ 	}
+ 
 diff --git a/internal/cache/errors.go b/internal/cache/errors.go
 index d7c1ca9..470392c 100644
 --- a/internal/cache/errors.go
@@ -941,13 +951,48 @@ index cb344e5..7fbac99 100644
 +	return pkg.FileSet(), fix, nil
  }
 diff --git a/internal/golang/inline_all.go b/internal/golang/inline_all.go
-index 35594ca..d164309 100644
+index 35594ca..c2532f1 100644
 --- a/internal/golang/inline_all.go
 +++ b/internal/golang/inline_all.go
-@@ -246,6 +246,14 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -9,7 +9,7 @@ import (
+ 	"fmt"
+ 	"go/ast"
+ 	"go/parser"
+-	"go/types"
++	"slices"
+ 
+ 	"golang.org/x/tools/go/ast/edge"
+ 	"golang.org/x/tools/go/ast/inspector"
+@@ -233,18 +233,34 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			content = callInfo.pgf.Src
+ 		)
+ 
+-		// Check for overlapping calls (such as Foo(Foo())). We can't handle these
+-		// because inlining may change the source order of the inner call with
+-		// respect to the inlined outer call, and so the heuristic we use to find
+-		// the next call (counting from top-to-bottom) does not work.
++		// Check for overlapping calls (such as Foo(Foo())). Inlining may change the
++		// source order of the inner call with respect to the inlined outer call, and
++		// so the heuristic we use to find the next call (counting from top-to-bottom)
++		// does not work.
++		overlapping := false
++		slices.SortFunc(calls, func(a, b inspector.Cursor) int { return int(a.Index() - b.Index()) })
+ 		for i := range calls {
+ 			if i > 0 {
+ 				prev, call := calls[i-1].Node().(*ast.CallExpr), calls[i].Node()
+ 				if prev.End() > call.Pos() {
+-					return nil, fmt.Errorf("%s: can't inline overlapping call %s", uri, types.ExprString(prev))
++					overlapping = true
+ 				}
  			}
  		}
- 
++		if overlapping { // each call that goes leaves one less, so begin with one that has none in it
++			if post != nil {
++				return nil, fmt.Errorf("%s: can't rewrite a call in another call of the same function", uri)
++			}
++			slices.Reverse(calls)
++		}
++
 +		full, err := spellTypeArguments(func(string, ...any) {}, callInfo.pkg, uri, content, file, tinfo, calls)
 +		if err != nil {
 +			return nil, err
@@ -955,11 +1000,10 @@ index 35594ca..d164309 100644
 +		if full != nil {
 +			content, file, tpkg, tinfo, calls = full.content, full.file, full.tpkg, full.info, full.calls
 +		}
-+
+ 
  		currentCall := 0
  		for currentCall < len(calls) {
- 			caller := &inline.Caller{
-@@ -270,7 +278,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -270,7 +286,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
  					dedits[i] = diff.Edit{
  						Start: int(edit.Pos - file.FileStart),
  						End:   int(edit.End - file.FileStart),
@@ -968,7 +1012,27 @@ index 35594ca..d164309 100644
  					}
  				}
  				got, err := diff.ApplyBytes(content, dedits)
-@@ -363,6 +371,9 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -335,11 +351,18 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			var calls2 []inspector.Cursor
+ 			for curCall := range inspector.New([]*ast.File{file}).Root().Preorder((*ast.CallExpr)(nil)) {
+ 				fn := typeutil.StaticCallee(tinfo, curCall.Node().(*ast.CallExpr))
+-				if fn != nil && fn.Pkg().Path() == string(pkg.Metadata().PkgPath) && fn.Name() == origDecl.Name.Name {
++				if fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == string(pkg.Metadata().PkgPath) && fn.Name() == origDecl.Name.Name && semadexReceiver(fn) == receiverName(origDecl) {
+ 					calls2 = append(calls2, curCall)
+ 				}
+ 			}
+ 
++			if overlapping {
++				if len(calls2) >= len(calls) {
++					return nil, fmt.Errorf("a call of `%s` in %s is still there after it was inlined", origDecl.Name.Name, uri.Base())
++				}
++				slices.Reverse(calls2)
++			}
++
+ 			// If the number of calls has increased, this process will never cease.
+ 			// If the number of calls has decreased, assume that inlining removed a
+ 			// call.
+@@ -363,6 +386,9 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
  			}
  		}
  

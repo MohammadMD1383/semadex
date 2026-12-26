@@ -210,3 +210,48 @@ package m
 		}
 	})
 }
+
+// A file that only keeps tools in go.mod may import a library that does the same.
+func TestToolsOfLibrary(t *testing.T) {
+	const proxy = `
+-- example.com/gen@v1.0.0/go.mod --
+module example.com/gen
+
+go 1.26
+-- example.com/gen@v1.0.0/tools.go --
+//go:build tools
+
+package gen
+
+import _ "example.com/gen/cmd/gen"
+-- example.com/gen@v1.0.0/gen.go --
+package gen
+-- example.com/gen@v1.0.0/cmd/gen/main.go --
+package main
+
+func main() {}
+`
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+
+require example.com/gen v1.0.0
+-- a.go --
+package m
+
+import _ "example.com/gen"
+-- tools.go --
+//go:build tools
+
+package m
+
+import _ "example.com/gen"
+`
+	WithOptions(options(), ProxyFiles(proxy), WriteGoSum(".")).Run(t, files, func(t *testing.T, env *Env) {
+		if got := checkAll(t, env); len(got) > 0 {
+			t.Errorf("got %s", strings.Join(got, "\n"))
+		}
+	})
+}
