@@ -8,6 +8,7 @@ mod absent;
 mod api;
 mod api_diff;
 mod calls;
+mod checks;
 mod commonjs;
 mod components;
 mod compat;
@@ -212,6 +213,7 @@ impl Engine {
         match method {
             "initialize" => {
                 let _ = self.initialize.set(m["id"].clone());
+                checks::client_can(&p["capabilities"]);
                 if let Some(root) = p["rootUri"].as_str().and_then(text::path_of) {
                     let _ = self.root.set(root);
                 }
@@ -334,7 +336,7 @@ impl Engine {
             "typeHierarchy/subtypes" => Some(heritage::subtypes(self, &p["item"])),
             "textDocument/codeAction" => Some(refactor::offer(self, p)),
             "codeAction/resolve" => refactor::resolve(self, p),
-            "textDocument/diagnostic" => Some(self.diagnostics(p).map(|mut r| {
+            "textDocument/diagnostic" => Some(self.diagnostics(p, None).map(|mut r| {
                 let mut configs = configs::Problems::default();
                 if let Some(file) = p["textDocument"]["uri"].as_str().and_then(text::path_of) {
                     configs.of(self, &file);
@@ -552,7 +554,7 @@ impl Engine {
                 }
                 found
             };
-            out.extend(in_parallel(work));
+            out.extend(in_parallel(std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS)), work));
             self.say_what_was_checked(ONLY_SYNTAX);
         }
         for files in own.chunks(LOOSE) {
@@ -584,13 +586,14 @@ impl Engine {
     }
 
     fn diagnostics_of(&self, files: &[PathBuf]) -> Vec<Value> {
-        let next = AtomicUsize::new(0);
+        let (next, thread) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let work = || {
+            let checks = checks::Checks::new(thread.fetch_add(1, Ordering::Relaxed));
             let mut found = Vec::new();
             while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let uri = text::uri(f);
                 // One that fails is missing from the answer, so it counts as not checked.
-                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}))));
+                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}), Some(&checks))));
                 if let Ok(Ok(mut r)) = r {
                     found.push(report(f, r["items"].take()));
                 }
@@ -598,17 +601,25 @@ impl Engine {
             found
         };
         // Each has a type checker of its own, with its own memory.
-        in_parallel(work)
+        in_parallel(checks::threads(), work)
     }
 
-    fn diagnostics(&self, p: &Value) -> Answer {
-        let mut r = self.ask("textDocument/diagnostic", p.clone())?;
-        if let Some(items) = r["items"].as_array_mut() {
-            items.extend(refactor::warnings(self, p));
+    fn diagnostics(&self, p: &Value, checks: Option<&checks::Checks>) -> Answer {
+        let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+        let mut r = match checks {
+            Some(c) => c.check(self, uri, |f| refactor::warnings(self, f))?,
+            None => self.ask("textDocument/diagnostic", p.clone())?,
+        };
+        if checks.is_none() && let Some(items) = r["items"].as_array_mut() {
+            items.extend(refactor::warnings_of(self, uri));
+        }
+        if commonjs::is_js(uri) && let Some(items) = r["items"].as_array_mut() {
+            // "Could not find name 'global'. Did you mean 'globals'?" was told as an error where it is one.
+            items.retain(|d| !matches!(d["code"].as_i64(), Some(2568 | 2570)));
+            refactor::plain::leave_out_used(self, uri, items);
         }
         let serious = |d: &Value| d["severity"].as_i64().unwrap_or(1) <= 2;
         let Some(items) = r["items"].as_array_mut().filter(|a| a.iter().any(serious)) else { return Ok(r) };
-        let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
         let file = text::path_of(uri).unwrap_or_default();
         items.retain_mut(|d| match d["code"].as_i64() {
             Some(2306) => match pnp::refused(d["message"].as_str().unwrap_or("")) {
@@ -685,8 +696,7 @@ impl Engine {
     }
 }
 
-fn in_parallel(work: impl Fn() -> Vec<Value> + Sync) -> Vec<Value> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+fn in_parallel(threads: usize, work: impl Fn() -> Vec<Value> + Sync) -> Vec<Value> {
     std::thread::scope(|s| {
         let all: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, &work).expect("a thread can start")).collect();
         all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()

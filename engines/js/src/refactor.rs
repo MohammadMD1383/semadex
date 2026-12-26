@@ -18,7 +18,7 @@ mod modules;
 mod moving;
 pub use moving::package;
 mod pattern;
-mod plain;
+pub mod plain;
 mod project;
 pub use plain::Words;
 pub use project::own_parameters;
@@ -45,7 +45,8 @@ use std::sync::Arc;
 use tsrs_ast::{Kind, Node, SourceFile, SymbolFlags};
 use tsrs_checker::Checker;
 use tsrs_core::{P, TextPos};
-use tsrs_core::context::Context;
+use tsrs_core::context::{CheckerLifetime, Context, with_checker_lifetime};
+use tsrs_project::checkerpool::with_checker_data_lease;
 
 /// Why a refactoring can't be done here. Shown to the user.
 type Refusal = String;
@@ -206,10 +207,17 @@ fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
 
 /// Runs `f` on a file in its project, with the types at hand.
 pub fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
+    with_checker(e, uri, &Context::background(), f)
+}
+
+/// tsrs has several checkers, and each has to find out the types of all it meets. The context says
+/// which one it is.
+pub fn with_checker<R>(e: &Engine, uri: &str, context: &Context, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
     // Answered in order, so tsrs has seen every edit sent before, and has loaded the project.
     e.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}}))?;
     let server = e.tsrs.get().ok_or_else(|| failure("not started"))?;
-    let context = Context::background();
+    // Without a lease the checker and all it knows would stay until the project changes.
+    let context = with_checker_data_lease(context);
     let uri = tsrs_lsproto::DocumentUri::from(uri);
     let service = server.session().get_language_service(&context, &uri).map_err(|e| failure(format!("{e:?}")))?;
     let program = service.get_program();
@@ -260,13 +268,17 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
 }
 
 /// Warnings beyond the compiler's.
-pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
-    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| {
-        let mut out = plain::errors(e, f);
-        out.extend(lint::warnings(f, e.root()));
-        out.extend(suspect::warnings(f, e.root()));
-        out
-    }).unwrap_or_default()
+pub fn warnings(e: &Engine, f: &mut File) -> Vec<Value> {
+    let mut out = plain::errors(e, f);
+    out.extend(lint::warnings(f, e.root()));
+    out.extend(suspect::warnings(f, e.root()));
+    out
+}
+
+/// Those of a file that is asked for on its own, from the checker that found its errors.
+pub fn warnings_of(e: &Engine, uri: &str) -> Vec<Value> {
+    let context = with_checker_lifetime(&Context::background(), CheckerLifetime::Diagnostics);
+    with_checker(e, uri, &context, |f| warnings(e, f)).unwrap_or_default()
 }
 
 /// What tsrs offers, and the refactorings possible in the range.

@@ -325,19 +325,19 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
   `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
   `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
-- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
-  interface (from a class), extract members to a new superclass or pull them up to the one there is, push them down to the subclasses, make a method
-  static, turn a static method into a function, invert a boolean,
-  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
-  `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
-  parameters into one object, delete what nothing uses, write out a return type, turn a property
-  into a getter and setter, and convert between default and named exports (with every import),
-  namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, arrow functions with and without braces, and chains
-  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
-  refuse what would change the program. Overloads can't be joined into one signature. In rare
-  cases, mostly where a type was inferred from its surroundings, the result needs a type
-  annotation; `check` shows where.
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or interface
+  (from a class), extract members to a new superclass or pull them up to the one there is, push them down to
+  the subclasses, make a method static, turn a static method into a function, invert a boolean, take an object
+  apart where it is received, inline a variable, function or method (longer ones go before the statement with
+  the call, and names that clash get others), move declarations to another file (`import` and `export`, or
+  CommonJS with `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a
+  signature with all calls, turn its parameters into one object, delete what nothing uses, write out a return
+  type, turn a property into a getter and setter, and convert between default and named exports (with every
+  import), namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`, function
+  declarations and arrow functions, arrow functions with and without braces, and chains of `.then`, `.catch`
+  and `.finally` that a function returns to `await`. They refuse what would change the program. Overloads
+  can't be joined into one signature. In rare cases, mostly where a type was inferred from its surroundings,
+  the result needs a type annotation; `check` shows where.
 - Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
   types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
   a getter for an inherited property, `super` properties, and hints that are not errors.
@@ -354,6 +354,11 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   not installed, a config to extend that is missing, and options that the project's TypeScript has given up.
 - A file that no `tsconfig.json` includes is checked with the options of the nearest one. What depends on
   options is left out, and errors in types are warnings marked as a guess.
+- A package of the project that is not built yet is read from its sources, so a fresh clone can be checked after
+  `npm install` alone. For files that a tool writes, such as `.nuxt` or Prisma's client, `check` names the command
+  that makes them and leaves out the errors that follow from their absence.
+- A check of a whole project uses up to three type checkers at a time, as many as there is free memory for.
+  VS Code (15,658 files) takes about a minute and 3.1 GB on 2 cores; TypeORM (3,000 files) a few seconds.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.

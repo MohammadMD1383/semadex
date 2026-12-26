@@ -1881,6 +1881,8 @@ fn what_surely_fails_in_plain_javascript_is_found() {
             import * as all from './b.js';\nimport './none.js';\n/* global told, more */\n/** @type {Nowhere} */\n\
             const k = 1;\nk = 2;\ncnsole.log(told, app, FROM_CONFIG, __dirname, typeof maybe);\nfoo(1);\nobj.two;\nobj.added = 1;\nobj.added;\n\
             new Cart().remove();\nnew Open().some;\nMath.flor(1);\nall.nope;\n// eslint-disable-next-line no-undef\nquiet();\nfunction F() { this.a = 1; }\nnew F().b;\nwindow.anything;\n"),
+        ("near.js", "/** @private */\nexport class Pool { run() {}\n/** @private */ size() {}\n/** @private */ lost() {} }\nfunction helper(c) { return helperr(c); }\nundefinedFn(helper);\nnull.x;\n"),
+        ("user.js", "import { Pool } from './near.js';\nnew Pool().size();\n"),
     ]);
     let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
     let found = |r: &Value, file: &str| -> Vec<String> {
@@ -1897,6 +1899,11 @@ fn what_surely_fails_in_plain_javascript_is_found() {
     assert_eq!(found(&of("/other.js"), "other.js"), ["3 2304 warning"]);
     let one = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("a.js")}}));
     assert_eq!(found(&one["items"], "a.js"), wanted);
+    // Like another name, which TypeScript only hints at.
+    let near = of("/near.js");
+    assert_eq!(found(&near, "near.js"), ["5 2552 error", "6 2304 error", "7 18050 error"]);
+    let unread: Vec<_> = near.as_array().unwrap().iter().filter(|d| d["code"] == 6133).map(|d| d["message"].as_str().unwrap()).collect();
+    assert_eq!(unread, ["'lost' is declared but its value is never read."]);
 }
 
 #[test]

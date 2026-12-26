@@ -4,10 +4,11 @@
 use super::{File, lint, offset};
 use crate::text;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tsrs_ast::{self as ast, Kind, Node, SymbolFlags};
 use tsrs_checker::TypeFlags;
 use tsrs_core::P;
@@ -38,17 +39,22 @@ fn announced(source: &str) -> Vec<&str> {
 /// as `window.app = ..`, in the settings of a linter or bundler, or as a member that somebody adds.
 #[derive(Default)]
 pub struct Words {
-    global: HashSet<u64>,
-    /// Those that stand somewhere as more than `.name`.
-    member: HashSet<u64>,
-    /// Classes and objects that get members by names that only the running program knows.
-    open: HashSet<u64>,
-    /// The only file with a word, or `MANY`.
-    file: HashMap<u64, usize>,
+    known: FxHashMap<u64, Word>,
     files: Vec<PathBuf>,
 }
 
-const MANY: usize = usize::MAX;
+#[derive(Clone, Copy)]
+struct Word {
+    /// The only file with it, or `MANY`.
+    file: u32,
+    global: bool,
+    /// Stands somewhere as more than `.name`.
+    member: bool,
+    /// A class or object that gets members by names that only the running program knows.
+    open: bool,
+}
+
+const MANY: u32 = u32::MAX;
 
 fn hash(word: &str) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
@@ -56,71 +62,105 @@ fn hash(word: &str) -> u64 {
     h.finish()
 }
 
+/// Which bytes are part of a word. Of those that are not ASCII nobody asks.
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80
+}
+
 impl Words {
     fn read(root: &Path) -> Words {
-        let mut out = Words::default();
         let walk = ignore::WalkBuilder::new(root).hidden(false).require_git(false).filter_entry(|e| {
             // Hidden files are settings, hidden folders mostly what tools keep.
             let name = e.file_name().to_string_lossy();
             name != "node_modules" && !(e.depth() > 0 && name.starts_with('.') && name != ".storybook" && e.file_type().is_some_and(|t| t.is_dir()))
         }).build();
         let code = |p: &Path| p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "html" | "json" | "vue" | "svelte" | "ejs"));
-        for p in walk.flatten().map(ignore::DirEntry::into_path) {
+        let settings = |p: &Path| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let settings = ["config", "eslint", "oxlint", "jshint", "webpack", "rollup", "vite", "esbuild", "globals"].iter().any(|w| name.contains(w)) || name == "package.json";
-            if !(settings || code(&p)) || name.contains(".min.") || !p.metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20) {
-                continue;
+            ["config", "eslint", "oxlint", "jshint", "webpack", "rollup", "vite", "esbuild", "globals"].iter().any(|w| name.contains(w)) || name == "package.json"
+        };
+        let wanted = |p: &PathBuf| (settings(p) || code(p)) && !p.to_string_lossy().contains(".min.") && p.metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
+        let files: Vec<PathBuf> = walk.flatten().map(ignore::DirEntry::into_path).filter(wanted).collect();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut known = FxHashMap::default();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = files.get(i) else { return known };
+                if let Ok(text) = std::fs::read_to_string(p) {
+                    add(&mut known, i as u32, &text, settings(p));
+                }
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            out.files.push(p);
-            out.add(&text, settings);
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let parts: Vec<_> = std::thread::scope(|s| (0..threads).map(|_| s.spawn(&work)).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()).collect());
+        let mut parts = parts.into_iter();
+        let mut known: FxHashMap<u64, Word> = parts.next().unwrap_or_default();
+        for (h, w) in parts.flatten() {
+            join(&mut known, h, w);
         }
-        out
+        Words { known, files }
     }
 
-    fn add(&mut self, text: &str, settings: bool) {
-        let here = self.files.len() - 1;
-        let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-        let (mut at, mut last) = (0, 0);
-        while let Some(i) = text[at..].find(is_word) {
-            let start = at + i;
-            let end = text[start..].find(|c| !is_word(c)).map_or(text.len(), |n| start + n);
-            at = end;
-            let h = hash(&text[start..end]);
-            self.file.entry(h).and_modify(|f| if *f != here { *f = MANY }).or_insert(here);
-            let (before, after) = (&text[..start], &text[end..]);
-            if &text[start..end] == "prototype" && after.starts_with(['[', ',', ')']) || after.starts_with(['[', ',', ')']) && ["assign(", "assign( ", "defineProperty(", "defineProperties(", "extend(", "mixin("].iter().any(|w| before.ends_with(w)) {
-                self.open.insert(if &text[start..end] == "prototype" { last } else { h });
-            }
-            last = h;
-            let quoted = before.ends_with(['\'', '"', '`']);
-            let after = if quoted { after.strip_prefix(['\'', '"', '`']).unwrap_or("").trim_start_matches(']') } else { after }.trim_start();
-            let set = after.starts_with('=') && !after.starts_with("==");
-            if !before.ends_with('.') || set {
-                self.member.insert(h);
-            }
-            let bare = before.trim_end_matches(['\'', '"', '`']).trim_end_matches('[').trim_end_matches('.');
-            let of_all = |w: &&str| bare.ends_with(*w);
-            if settings || set && ["window", "global", "globalThis", "self", "root", "exports"].iter().any(&of_all) || ["(global, ", "(globalThis, ", "(window, ", "(self, "].iter().any(of_all) {
-                self.global.insert(h);
-            }
-        }
+    fn of(&self, name: &str) -> Option<&Word> {
+        self.known.get(&hash(name))
     }
 
     /// A page can load any other file before a script, so for one of these it is enough that another
     /// file has the name.
     fn is_global(&self, name: &str, script: bool, here: &Path) -> bool {
-        let h = hash(name);
-        let elsewhere = || self.file.get(&h).is_some_and(|f| self.files.get(*f).is_none_or(|f| f != here));
-        self.global.contains(&h) || script && elsewhere()
+        self.of(name).is_some_and(|w| w.global || script && self.files.get(w.file as usize).is_none_or(|f| f != here))
     }
 
     fn is_open(&self, name: &str) -> bool {
-        self.open.contains(&hash(name))
+        self.of(name).is_some_and(|w| w.open)
     }
 
     fn is_member(&self, name: &str) -> bool {
-        self.member.contains(&hash(name))
+        self.of(name).is_some_and(|w| w.member)
+    }
+}
+
+fn join(known: &mut FxHashMap<u64, Word>, h: u64, w: Word) {
+    let k = known.entry(h).or_insert(w);
+    if k.file != w.file {
+        k.file = MANY;
+    }
+    k.global |= w.global;
+    k.member |= w.member;
+    k.open |= w.open;
+}
+
+fn add(known: &mut FxHashMap<u64, Word>, file: u32, text: &str, settings: bool) {
+    let bytes = text.as_bytes();
+    let (mut at, mut last) = (0, 0);
+    while let Some(i) = bytes[at..].iter().position(|b| is_word(*b)) {
+        let start = at + i;
+        let end = bytes[start..].iter().position(|b| !is_word(*b)).map_or(bytes.len(), |n| start + n);
+        at = end;
+        let word = &text[start..end];
+        let h = hash(word);
+        let mut w = Word { file, global: settings, member: false, open: false };
+        let (before, after) = (&text[..start], &text[end..]);
+        if after.starts_with(['[', ',', ')']) {
+            let taken = || ["assign(", "assign( ", "defineProperty(", "defineProperties(", "extend(", "mixin("].iter().any(|w| before.ends_with(w));
+            if word == "prototype" {
+                join(known, last, Word { open: true, ..w });
+            } else if taken() {
+                w.open = true;
+            }
+        }
+        last = h;
+        let quoted = before.ends_with(['\'', '"', '`']);
+        let after = if quoted { after.strip_prefix(['\'', '"', '`']).unwrap_or("").trim_start_matches(']') } else { after }.trim_start();
+        let set = after.starts_with('=') && !after.starts_with("==");
+        w.member = !before.ends_with('.') || set;
+        if !settings && (set || quoted || before.ends_with(' ')) {
+            let bare = before.trim_end_matches(['\'', '"', '`']).trim_end_matches('[').trim_end_matches('.');
+            let of_all = |w: &&str| bare.ends_with(*w);
+            w.global = set && ["window", "global", "globalThis", "self", "root", "exports"].iter().any(&of_all) || ["(global, ", "(globalThis, ", "(window, ", "(self, "].iter().any(of_all);
+        }
+        join(known, h, w);
     }
 }
 
@@ -186,11 +226,39 @@ fn severity_of_member(f: &mut File, at: &std::ops::Range<usize>, typo: bool, wor
     Some(2)
 }
 
+fn words_of(e: &crate::Engine) -> Arc<Words> {
+    e.words.lock().unwrap().get_or_insert_with(|| Arc::new(Words::read(e.root()))).clone()
+}
+
+/// `@private` keeps nobody from using a member in another file, and whether tsrs has seen that
+/// depends on what it checked before.
+pub fn leave_out_used(e: &crate::Engine, uri: &str, items: &mut Vec<Value>) {
+    let unread = |d: &Value| d["code"] == 6133;
+    if !items.iter().any(unread) {
+        return;
+    }
+    let used = super::with_file(e, uri, |f| {
+        let here = PathBuf::from(f.file.file_name());
+        let is_used = |d: &Value| {
+            let at = text::offset(f.text, &d["range"]["start"])..text::offset(f.text, &d["range"]["end"]);
+            let name = f.text.get(at.clone()).unwrap_or("");
+            let parent = super::node_at(f, &at).and_then(|n| n.parent()).map(|p| p.kind());
+            let member = matches!(parent, Some(Kind::MethodDeclaration | Kind::PropertyDeclaration | Kind::GetAccessor | Kind::SetAccessor | Kind::PropertyAccessExpression));
+            member && !name.starts_with('#') && words_of(e).of(name).is_some_and(|w| words_of(e).files.get(w.file as usize).is_none_or(|f| *f != here))
+        };
+        items.iter().map(|d| unread(d) && is_used(d)).collect::<Vec<_>>()
+    });
+    let mut used = used.unwrap_or_default().into_iter();
+    items.retain(|_| !used.next().unwrap_or(false));
+}
+
 pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
     if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || f.text.contains("@flow") {
         return Vec::new();
     }
-    let all = f.checker.get_diagnostics_exported(&Context::background(), f.file);
+    let mut all = f.checker.get_diagnostics_exported(&Context::background(), f.file);
+    // One that is like another name is only a hint.
+    all.extend(f.checker.get_suggestion_diagnostics(&Context::background(), f.file).into_iter().filter(|d| matches!(d.code(), 2568 | 2570)));
     let off = lint::disabled(f.text);
     let names = announced(f.text);
     let script = !ast::is_external_or_common_js_module(f.file);
@@ -198,21 +266,23 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
     let packages = crate::manifests::Repository::new(e.root());
     let dynamic = f.text.contains("with (") || f.text.contains("with(");
     let mut out = Vec::new();
-    let words = || e.words.lock().unwrap().get_or_insert_with(|| Arc::new(Words::read(e.root()))).clone();
+    let words = || words_of(e);
     let file = f.file;
     for d in all.into_iter().filter(|d| d.file().is_some_and(|x| x == file)) {
         let Some(at) = d.loc().map(|l| offset(l.pos())..offset(l.end())) else { continue };
         let word = f.text.get(at.clone()).unwrap_or("");
         let rule = match d.code() {
             // A name that isn't there.
-            2304 | 2552 | 18004 => "no-undef",
+            2304 | 2552 | 2570 | 18004 => "no-undef",
             2588 => "no-const-assign",
             // `var a = require('a')` can be changed, and is one for TypeScript, too.
             2632 if f.text.lines().any(|l| l.starts_with("import ") && text::mentions(l, word).next().is_some()) => "no-import-assign",
             // An export that isn't there.
             2305 | 2614 | 2724 | 1192 => "named",
             2307 | 2882 if word.trim_matches(['\'', '"', '`']).starts_with('.') && !word.contains(".node") && packages.is_missing(here.parent().unwrap_or(&here), word.trim_matches(['\'', '"', '`']).split(['?', '!']).next().unwrap_or("")) => "no-unresolved",
-            2339 | 2551 => "member",
+            2339 | 2551 | 2568 => "member",
+            // `null.x`
+            18050 if super::node_at(f, &at).and_then(|n| n.parent()?.expression().filter(|e| *e == n)).is_some() => "no-unsafe-member-access",
             _ => continue,
         };
         let line = f.line(at.start);
@@ -240,13 +310,21 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
         }
         let severity = match rule {
             "no-undef" if script => 2,
-            "member" => match severity_of_member(f, &at, d.code() == 2551, &words()) {
+            "member" => match severity_of_member(f, &at, matches!(d.code(), 2551 | 2568), &words()) {
                 Some(s) => s,
                 None => continue,
             },
             _ => 1,
         };
-        out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": severity, "source": "ts", "code": d.code(), "message": d.localize()}));
+        // `undefined` is like all that starts with `un`.
+        let near = d.message_args().get(1).filter(|n| *n != "undefined");
+        let (code, message) = match (d.code(), near) {
+            (2570, Some(n)) => (2552, format!("Cannot find name '{word}'. Did you mean '{n}'?")),
+            (2570, None) => (2304, format!("Cannot find name '{word}'.")),
+            (2568, _) => (2551, d.localize().replacen("may not exist", "does not exist", 1)),
+            (c, _) => (c, d.localize()),
+        };
+        out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": severity, "source": "ts", "code": code, "message": message}));
     }
     out
 }
