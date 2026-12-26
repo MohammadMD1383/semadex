@@ -394,13 +394,18 @@ fn debugger<'a>(ws: &'a Workspace, command: &[String], breakpoints: &[Breakpoint
     })
 }
 
-/// The adapter for a program that runs already: by the files of its breakpoints, or the only one.
-fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint]) -> Result<&'a DebuggerSpec> {
+/// The adapter for a program that runs already: by the files of its breakpoints, its name, or the only one.
+fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint], pid: u64) -> Result<&'a DebuggerSpec> {
     let mut all = ws.plugins.iter().flat_map(|p| &p.debuggers).filter(|d| d.attach.is_some());
     let has = |d: &DebuggerSpec, b: &Breakpoint| b.file.extension().and_then(|e| e.to_str()).is_some_and(|e| d.files.is_empty() || d.files.iter().any(|f| f == e));
     let none = |why: &str| Error::new(crate::error::Kind::NoEngine, why);
     if !breakpoints.is_empty() {
         return all.find(|d| breakpoints.iter().any(|b| has(d, b))).ok_or_else(|| none("programs of this language can't be debugged once they run; use `debug start`"));
+    }
+    let words = words_of(pid);
+    let program = words.first().and_then(|w| Path::new(w).file_name()?.to_str());
+    if let Some(d) = program.and_then(|p| all.clone().find(|d| d.programs.iter().any(|n| n == p))) {
+        return Ok(d);
     }
     match (all.next(), all.next()) {
         (Some(one), None) => Ok(one),
@@ -410,13 +415,18 @@ fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint]) -> Result<&'a Deb
 }
 
 /// What a process was started with, where the system tells.
+fn words_of(pid: u64) -> Vec<String> {
+    if let Ok(all) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        return all.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+    }
+    // Systems without /proc.
+    let ps = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output();
+    let said = ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    said.split_whitespace().map(str::to_owned).collect()
+}
+
 fn started_with(pid: u64) -> String {
-    let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_else(|_| {
-        // Systems without /proc.
-        let ps = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output();
-        ps.map(|o| o.stdout.trim_ascii().to_owned()).unwrap_or_default()
-    });
-    let words = String::from_utf8_lossy(&words).trim_end_matches('\0').replace('\0', " ");
+    let words = words_of(pid).join(" ");
     if words.is_empty() { format!("process {pid}") } else { format!("process {pid}: {}", short(&words)) }
 }
 
@@ -430,7 +440,7 @@ fn start(ws: &Workspace, p: &Value) -> Result<Program> {
     let cwd = p["cwd"].as_str().unwrap_or("/");
     let (spec, name) = match pid {
         Some(_) if !command.is_empty() => return Err(Error::usage("give either a command or the pid of a program that runs already")),
-        Some(pid) => (attacher(ws, &breakpoints)?, started_with(pid)),
+        Some(pid) => (attacher(ws, &breakpoints, pid)?, started_with(pid)),
         None => (debugger(ws, &command, &breakpoints)?, command.join(" ")),
     };
     let shared = Arc::new(Shared::default());

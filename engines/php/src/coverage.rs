@@ -42,7 +42,8 @@ impl Asked {
 }
 
 /// Lines that a commit doesn't have, by file; none for a file that git doesn't know at all.
-fn changed(root: &Path, since: &str) -> Result<BTreeMap<PathBuf, Option<BTreeSet<u32>>>, String> {
+/// With `gaps`, also those around lines that are gone.
+pub fn changed(root: &Path, since: &str, gaps: bool) -> Result<BTreeMap<PathBuf, Option<BTreeSet<u32>>>, String> {
     let git = |args: &[&str]| {
         let mut c = Command::new("git");
         c.arg("-C").arg(root).args(["-c", "core.quotePath=false"]).args(args);
@@ -61,6 +62,9 @@ fn changed(root: &Path, since: &str) -> Result<BTreeMap<PathBuf, Option<BTreeSet
             let (from, n) = new.split_once(',').unwrap_or((new, "1"));
             let (from, n): (u32, u32) = (from.parse().unwrap_or(0), n.parse().unwrap_or(0));
             lines.extend(from..from + n);
+            if gaps && n == 0 {
+                lines.extend([from.max(1), from + 1]);
+            }
         }
     }
     all.extend(git(&["ls-files", "--others", "--exclude-standard", "--", "*.php"])?.lines().map(|f| (root.join(f), None)));
@@ -141,6 +145,14 @@ pub fn own_code(root: &Path, key: &str) -> Vec<PathBuf> {
     found.into_iter().filter(|p| p.exists()).collect()
 }
 
+/// The files that Composer loads for every program.
+pub fn files_loaded_always(root: &Path) -> BTreeSet<PathBuf> {
+    let text = std::fs::read_to_string(root.join("composer.json")).unwrap_or_default();
+    let json: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let listed = |key: &str| json[key]["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| root.join(f)).collect::<Vec<_>>();
+    [listed("autoload"), listed("autoload-dev")].concat().into_iter().collect()
+}
+
 /// Lines with code, and how often each ran, by file.
 fn counts(clover: &str) -> Result<BTreeMap<PathBuf, Lines>, String> {
     let doc = roxmltree::Document::parse(clover).map_err(|e| format!("the counts could not be read: {e}"))?;
@@ -165,7 +177,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
     let tools = ["vendor/bin/pest", "vendor/bin/phpunit", "vendor/bin/simple-phpunit"];
     let found = near.ancestors().find_map(|d| tools.iter().find(|t| d.join(t).is_file()).map(|t| (d, *t)));
     let (root, tool) = found.ok_or("there is no PHPUnit or Pest in vendor/bin here; `composer install` puts it there")?;
-    let only = asked.since.as_deref().map(|s| changed(root, s)).transpose()?;
+    let only = asked.since.as_deref().map(|s| changed(root, s, false)).transpose()?;
 
     let dir = Scratch::new()?;
     let settings = counting(root, end)?;

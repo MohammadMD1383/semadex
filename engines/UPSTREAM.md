@@ -11,7 +11,9 @@ The Java and Kotlin engines are forks. Their own licences and notices stay in th
 (https://github.com/PHPantom-dev/phpantom_lsp, MIT) at
 `a443d94d5aaa5d30780b1caca818008edb16124d`, which `fetch.sh` downloads and patches. Its rules
 for what PHP refuses come partly from Mago
-(https://github.com/carthage-software/mago, MIT or Apache-2.0), 1.69.1 from crates.io.
+(https://github.com/carthage-software/mago, MIT or Apache-2.0), 1.69.1 from crates.io. JavaScript in PHP files
+is read by oxc (https://github.com/oxc-project/oxc, MIT), SQL by sqlparser
+(https://github.com/apache/datafusion-sqlparser-rs, Apache-2.0), both from crates.io.
 
 `go/` holds no copy either: gopls (https://go.dev/gopls, BSD-3-Clause, Copyright The Go Authors)
 v0.25.0, which `build.sh` downloads and patches. See [go/README.md](go/README.md).
