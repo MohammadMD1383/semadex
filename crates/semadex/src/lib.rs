@@ -3,6 +3,7 @@ pub mod dap;
 pub mod debug;
 pub mod edits;
 pub mod error;
+pub mod history;
 pub mod install;
 pub mod lsp;
 pub mod mcp;

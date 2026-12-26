@@ -16,7 +16,7 @@ comments, configuration and plain words.
 2. **Read only what matters.** `semadex body 'Cart#total'` prints one function, `semadex doc 'Cart#total'` its
    signature and documentation. Both work for libraries too.
 3. **See what a change touches** before you make it: `semadex refs 'Cart#total'`, `semadex callers 'Cart#total'`,
-   `semadex impl Cart`.
+   `semadex impl Cart`. `semadex history 'Cart#total' --patch` tells why it is as it is.
 4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
    line, without touching the file.
 5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,

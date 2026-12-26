@@ -119,6 +119,14 @@ enum Cmd {
     /// Subtypes
     #[command(alias = "subtypes")]
     Subs(At),
+    /// Commits that changed a declaration, through renames and moves
+    #[command(alias = "log")]
+    History {
+        at: String,
+        /// What each of them changed in it
+        #[arg(long)]
+        patch: bool,
+    },
     /// Errors and warnings; exits with 1 when there are errors
     #[command(alias = "diagnostics", alias = "errors", alias = "lint")]
     Check {
@@ -390,6 +398,7 @@ fn request(c: Cmd) -> Result<(&'static str, Value)> {
         Cmd::Subs(a) => ("subs", at(a)),
         Cmd::Check { files, severity, .. } => ("check", with(files.json(), json!({"severity": severity}))),
         Cmd::Fixes { at, pick, name, apply } => ("fixes", json!({"at": at, "pick": pick, "name": name, "apply": apply})),
+        Cmd::History { at, patch } => ("history", json!({"at": at, "patch": patch})),
         Cmd::Trace { file } => ("trace", json!({"text": trace(file)?})),
         Cmd::Rename { at, to, apply } => ("rename", json!({"at": at, "to": to, "apply": apply})),
         Cmd::Format { files, apply } => ("format", with(files.json(), json!({"apply": apply}))),

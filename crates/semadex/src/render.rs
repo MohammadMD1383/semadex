@@ -49,6 +49,26 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}  {}", place(i), s(i, "text"));
             }
         }
+        "history" => {
+            if v["uncommitted"] == Value::Bool(true) {
+                o.push_str("has changes that are not committed\n");
+            }
+            let mut path = "";
+            for i in items(v) {
+                if s(i, "path") != path {
+                    path = s(i, "path");
+                    let _ = writeln!(o, "{path}");
+                }
+                let _ = writeln!(o, "  {} {} {}  {}", s(i, "commit"), s(i, "date"), s(i, "author"), s(i, "subject"));
+                if !s(i, "patch").is_empty() {
+                    let hunks = s(i, "patch").lines().skip_while(|l| !l.starts_with("@@"));
+                    hunks.for_each(|l| o.extend([l, "\n"]));
+                }
+            }
+            if v["more"] == Value::Bool(true) {
+                o.push_str("there are older ones; --limit 0 shows all\n");
+            }
+        }
         "trace" => {
             for i in items(v) {
                 let name = if s(i, "function").is_empty() { String::new() } else { format!("  in {}", s(i, "function")) };

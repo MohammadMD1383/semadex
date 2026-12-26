@@ -274,6 +274,22 @@ fn a_problem_says_which_fix_to_take() {
 }
 
 #[test]
+fn a_declaration_has_a_history() {
+    let p = Project::new();
+    let git = |args: &[&str]| {
+        let who = ["-C", p.root.to_str().unwrap(), "-c", "user.name=Dana", "-c", "user.email=d@example.com", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").args(who).args(args).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.toy"]);
+    git(&["commit", "-qm", "Add one"]);
+    let shown = p.ok(&["history", "one", "--patch"]);
+    assert!(shown.starts_with("a.toy\n  ") && shown.contains(" Dana  Add one\n@@ -0,0 +1") && shown.contains("+def one"), "{shown}");
+    let (code, _, err) = p.run(&["history", "two"]);
+    assert!(code == 1 && err.contains("not in any commit"), "{err}");
+}
+
+#[test]
 fn a_stack_trace_leads_to_its_code() {
     let p = Project::new();
     p.write("trace.txt", "no\n  at one (/ci/project/a.toy:2:5)\n  at x (node:internal/x:3:1)\n");

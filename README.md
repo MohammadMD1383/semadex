@@ -11,6 +11,7 @@ $ semadex doc parseAnnotationWhere
 $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ npm test 2>&1 | semadex trace
+$ semadex history 'Cart#total' --patch
 $ semadex rename 'User#key' keyName --apply
 $ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify

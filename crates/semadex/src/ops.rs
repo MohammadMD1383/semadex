@@ -3,6 +3,7 @@
 
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
+use crate::history::{self, git};
 use crate::memory;
 use crate::plugin::Coverage;
 use crate::session::{self, Session};
@@ -86,6 +87,7 @@ impl Call<'_> {
             "check" => self.check(),
             "fixes" => self.fixes(),
             "rename" => self.rename(),
+            "history" => self.history(),
             "trace" => crate::trace::find(self.ws, self.need("text")?, self.cwd(), self.limit()),
             "format" => self.format(),
             "imports" => self.imports(),
@@ -616,6 +618,19 @@ impl Call<'_> {
         Ok(own)
     }
 
+    fn history(&self) -> Result<Value> {
+        let own = self.body()?;
+        let (Some(shown), Some(first), Some(last)) = (own["path"].as_str(), own["line"].as_u64(), own["end"].as_u64()) else {
+            return Err(Error::internal("a declaration without a place"));
+        };
+        let path = self.ws.root.join(shown);
+        if !path.starts_with(&self.ws.root) {
+            return Err(Error::usage(format!("{shown} is not part of this project")));
+        }
+        let v = history::of(&self.ws.root, &path, &session::read(&path)?, first as usize - 1..last as usize, self.limit(), self.flag("patch"))?;
+        history::or_none(v, self.need("at")?)
+    }
+
     /// A file as its engine has it, with its symbols.
     fn read(&self, path: &Path) -> Result<(Arc<Session>, String, Value)> {
         let s = self.ws.session_for(path)?;
@@ -760,22 +775,15 @@ impl Call<'_> {
     }
 
     fn changed_files(&self) -> Result<Vec<PathBuf>> {
-        let git = |args: &[&str]| {
-            let o = std::process::Command::new("git").arg("-C").arg(&self.ws.root).args(args).output();
-            let o = o.map_err(|e| Error::io("git", e))?;
-            if !o.status.success() {
-                return Err(Error::usage(format!("git: {}", String::from_utf8_lossy(&o.stderr).trim())));
-            }
-            Ok(String::from_utf8_lossy(&o.stdout).split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())
-        };
+        let names = |args: &[&str]| Ok(git(&self.ws.root, args)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>());
         let base = self.str("base").unwrap_or("HEAD");
         if base.starts_with('-') {
             return Err(Error::usage(format!("`{base}` is not a git revision")));
         }
-        let mut names = git(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
-        names.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        let mut changed = names(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
+        changed.extend(names(&["ls-files", "--others", "--exclude-standard", "-z"])?);
         let ours = self.ws.source_files();
-        Ok(names.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
+        Ok(changed.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
     }
 
     fn check(&self) -> Result<Value> {
