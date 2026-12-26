@@ -202,6 +202,19 @@ pub fn organize_imports(db: &dyn ruff_db::Db, file: File) -> Option<String> {
     }
 }
 
+/// The text with its imports in the project's order.
+pub fn sort_imports(path: &Path, code: String) -> String {
+    let mut linter = rules_for(path).settings.linter.clone();
+    linter.rules = RuleTable::empty();
+    linter.rules.enable(Rule::UnsortedImports, true);
+    let package = package_of(path, &linter);
+    let kind = SourceKind::Python { code, is_stub: false };
+    match lint_fix(path, package, flags::Noqa::Enabled, UnsafeFixes::Disabled, &linter, &kind, source_type(path)).map(|f| f.transformed.into_owned()) {
+        Ok(SourceKind::Python { code, .. }) => code,
+        _ => kind.source_code().to_string(),
+    }
+}
+
 fn package_of<'a>(path: &'a Path, linter: &LinterSettings) -> Option<PackageRoot<'a>> {
     path.parent().and_then(|p| detect_package_root(p, &linter.namespace_packages)).map(PackageRoot::root)
 }

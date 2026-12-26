@@ -1,6 +1,6 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, lint, text};
+use crate::{check, lint, relocate, text};
 use ruff_db::files::File;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
@@ -22,6 +22,11 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
             ignores(db, file, uri, d, &mut out);
         }
     }
+    if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
+        let range = text::offsets(db, file, &params["range"]);
+        let offers = [relocate::offer(db, file, range)];
+        out.extend(offers.into_iter().flatten().map(|o| o.action(uri, &params["range"])));
+    }
     // Asked for by name only: the core has a command for it.
     if only.is_some()
         && wants("source.organizeImports")
@@ -30,6 +35,43 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
         out.push(json!({"title": "Organize imports", "kind": "source.organizeImports", "edit": edit(uri, text::replace_all(db, file, &now))}));
     }
     json!(out)
+}
+
+/// A refactoring that can be had here.
+pub struct Offer {
+    pub what: &'static str,
+    pub title: String,
+    pub kind: &'static str,
+    /// What the agent may choose: a name, a path, a signature.
+    pub new_name: Option<String>,
+}
+
+impl Offer {
+    fn action(self, uri: &str, range: &Value) -> Value {
+        let mut data = json!({"what": self.what, "uri": uri, "range": range});
+        if let Some(n) = self.new_name {
+            data["newName"] = json!(n);
+        }
+        json!({"title": self.title, "kind": self.kind, "data": data})
+    }
+}
+
+/// `codeAction/resolve`: does what an offer promised.
+pub fn resolved(projects: &[ProjectDatabase], mut action: Value) -> Result<Value, String> {
+    if action.get("edit").is_some() {
+        return Ok(action);
+    }
+    let data = action["data"].clone();
+    let uri = data["uri"].as_str().unwrap_or("");
+    let (db, file) = text::find(projects, uri).ok_or_else(|| format!("{uri} can't be read"))?;
+    let range = text::offsets(db, file, &data["range"]);
+    let name = data["newName"].as_str().unwrap_or("").trim();
+    let change = salsa::attach(db, || match data["what"].as_str() {
+        Some(relocate::WHAT) => relocate::done(db, file, range, name),
+        _ => Err("this is not offered here any more".to_string()),
+    })?;
+    action["edit"] = change.into_edit(db);
+    Ok(action)
 }
 
 pub fn edit(uri: &str, edits: Value) -> Value {

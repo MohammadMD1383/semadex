@@ -8,10 +8,14 @@ mod actions;
 mod asks;
 mod certain;
 mod check;
+mod cycles;
 mod env;
+mod imports;
 mod lint;
 mod moving;
+mod relocate;
 mod run;
+mod scopes;
 mod symbols;
 mod text;
 
@@ -36,6 +40,7 @@ const HANDLED: &[&str] = &[
     "workspaceSymbol/resolve",
     "textDocument/documentSymbol",
     "textDocument/codeAction",
+    "codeAction/resolve",
     "textDocument/formatting",
     "textDocument/completion",
     "textDocument/hover",
@@ -76,6 +81,7 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         "workspace/diagnostic" => return Ok(everything(projects, &params)),
         "workspace/symbol" => return Ok(symbols::search(projects, params["query"].as_str().unwrap_or(""))),
         "workspace/willRenameFiles" => return moving::files(projects, &params).map_err(refuse),
+        "codeAction/resolve" => return actions::resolved(projects, params).map_err(refuse),
         "workspaceSymbol/resolve" => return Ok(symbols::resolve(projects, params)),
         _ => {}
     }

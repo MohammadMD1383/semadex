@@ -83,22 +83,17 @@ pub fn vendored(db: &ProjectDatabase, file: File) -> File {
 /// Edits that turn the file into this text, for the lines that differ.
 pub fn replace_all(db: &dyn ruff_db::Db, file: File, now: &str) -> Value {
     let source = source_text(db, file);
-    let before = source.as_str();
-    if before == now {
-        return json!([]);
+    let (old, new): (Vec<&str>, Vec<&str>) = (source.as_str().split_inclusive('\n').collect(), now.split_inclusive('\n').collect());
+    let starts: Vec<usize> = std::iter::once(0).chain(old.iter().scan(0, |at, l| { *at += l.len(); Some(*at) })).collect();
+    let mut out: Vec<Value> = Vec::new();
+    for op in similar::capture_diff_slices(similar::Algorithm::Histogram, &old, &new) {
+        if op.tag() != similar::DiffTag::Equal {
+            let (from, to) = (op.old_range(), op.new_range());
+            let place = TextRange::new(size(starts[from.start]), size(starts[from.end]));
+            out.push(json!({"range": range(db, file, place), "newText": new[to].concat()}));
+        }
     }
-    let whole_line = |i: usize| i == 0 || before.as_bytes()[i - 1] == b'\n';
-    let mut start = before.bytes().zip(now.bytes()).take_while(|(a, b)| a == b).count();
-    while !(whole_line(start) && now.is_char_boundary(start)) {
-        start -= 1;
-    }
-    let most = before.len().min(now.len()) - start;
-    let mut end = before.bytes().rev().zip(now.bytes().rev()).take(most).take_while(|(a, b)| a == b).count();
-    while end > 0 && !whole_line(before.len() - end) {
-        end -= 1;
-    }
-    let old = TextRange::new(size(start), size(before.len() - end));
-    json!([{"range": range(db, file, old), "newText": now[start..now.len() - end]}])
+    json!(out)
 }
 
 pub fn size(n: usize) -> TextSize {

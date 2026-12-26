@@ -1,42 +1,214 @@
-//! What has to change in the code when files or folders get another name.
+//! What has to change when files or folders move or get another name.
 
+use crate::cycles;
+use crate::imports::{self, Moved, ProjectFiles, Source, in_text, last, parent};
 use crate::text;
-use ruff_text_size::Ranged;
-use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use ty_ide::FileRename;
-use ty_project::ProjectDatabase;
+use ruff_db::files::{File, system_path_to_file};
+use ruff_db::source::source_text;
+use ruff_db::system::{SystemPath, SystemPathBuf};
+use ruff_text_size::TextRange;
+use rustc_hash::{FxHashSet};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use ty_module_resolver::{ModuleResolveMode, search_paths};
+use ty_project::{ProjectDatabase, SemanticDb as _};
 
-/// `workspace/willRenameFiles`: every import and every use of the module.
+/// Files outside Python that name modules.
+const SETTINGS: &[&str] = &[
+    "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", "mypy.ini", ".mypy.ini", "pyrightconfig.json", "ruff.toml", ".ruff.toml", "Procfile",
+    "Dockerfile", ".coveragerc", "docker-compose.yml", "alembic.ini", "noxfile.py", "MANIFEST.in", "README.md", "README.rst",
+];
+
+/// Changes to files, by path, and files that are new.
+#[derive(Default)]
+pub struct Change {
+    pub edits: BTreeMap<SystemPathBuf, (File, imports::Edits)>,
+    pub created: BTreeMap<SystemPathBuf, String>,
+}
+
+impl Change {
+    pub fn add(&mut self, db: &ProjectDatabase, file: File, edits: imports::Edits) {
+        if let Some(path) = text::disk_path(db, file)
+            && !edits.is_empty()
+        {
+            let all = &mut self.edits.entry(path.to_path_buf()).or_insert((file, vec![])).1;
+            // Two projects can say the same about a file.
+            all.extend(edits);
+            all.sort_by(|a, b| (a.0.start(), a.0.end(), &a.1).cmp(&(b.0.start(), b.0.end(), &b.1)));
+            all.dedup();
+        }
+    }
+
+    pub fn into_edit(self, db: &ProjectDatabase) -> Value {
+        let mut all: Vec<Value> = Vec::new();
+        for (path, content) in &self.created {
+            let uri = text::uri_of(path);
+            all.push(json!({"kind": "create", "uri": uri}));
+            if !content.is_empty() {
+                let start = json!({"line": 0, "character": 0});
+                all.push(json!({"textDocument": {"uri": uri, "version": null}, "edits": [{"range": {"start": start, "end": start}, "newText": content}]}));
+            }
+        }
+        for (path, (file, edits)) in self.edits {
+            let edits = text::replace_all(db, file, &cycles::apply(source_text(db, file).as_str(), &edits));
+            all.push(json!({"textDocument": {"uri": text::uri_of(&path), "version": null}, "edits": edits}));
+        }
+        if all.is_empty() { Value::Null } else { json!({"documentChanges": all}) }
+    }
+}
+
+pub fn is_python(p: &SystemPath) -> bool {
+    matches!(p.extension(), Some("py" | "pyi"))
+}
+
+pub fn is_init(p: &SystemPath) -> bool {
+    p.file_stem() == Some("__init__")
+}
+
+/// The folders that imports start from, the innermost first.
+pub fn roots(db: &ProjectDatabase, file: File) -> Vec<SystemPathBuf> {
+    let environment = db.program_file(file).resolver_environment(db);
+    let all = search_paths(db, environment, ModuleResolveMode::Typing);
+    let mut roots: Vec<SystemPathBuf> = all.filter(|p| p.is_first_party()).filter_map(|p| Some(p.as_system_path()?.to_path_buf())).collect();
+    roots.sort_by_key(|p| std::cmp::Reverse(p.as_str().len()));
+    roots
+}
+
+/// The name that a file or folder is imported by. None where Python can't import it by a name.
+pub fn module_at(roots: &[SystemPathBuf], path: &SystemPath) -> Option<String> {
+    let root = roots.iter().find(|r| path.starts_with(r))?;
+    let mut parts: Vec<&str> = path.strip_prefix(root).ok()?.components().map(|c| c.as_str()).collect();
+    if is_python(path) {
+        parts.pop();
+        if !is_init(path) {
+            parts.push(path.file_stem()?);
+        }
+    }
+    let is_name = |p: &&str| !p.is_empty() && !p.starts_with(|c: char| c.is_ascii_digit()) && p.chars().all(|c| c == '_' || c.is_alphanumeric());
+    (!parts.is_empty() && parts.iter().all(|p| is_name(&p))).then(|| parts.join("."))
+}
+
+/// `workspace/willRenameFiles`: every import and every use of what moves, in code and settings.
 pub fn files(projects: &[ProjectDatabase], params: &Value) -> Result<Value, String> {
-    let mut renames = Vec::new();
+    let mut pairs: Vec<(SystemPathBuf, SystemPathBuf)> = Vec::new();
     for f in params["files"].as_array().into_iter().flatten() {
         let path = |k: &str| f[k].as_str().and_then(text::path_of).ok_or_else(|| format!("{} is not a path", f[k]));
-        let (old_path, new_path) = (path("oldUri")?, path("newUri")?);
-        let is_python = |p: &ruff_db::system::SystemPath| matches!(p.extension(), Some("py" | "pyi"));
-        let is_folder = old_path.as_std_path().is_dir();
-        if !is_folder && !is_python(&old_path) {
+        pairs.push((path("oldUri")?, path("newUri")?));
+    }
+    let mut change = Change::default();
+    for db in projects {
+        in_project(db, &pairs, &mut change)?;
+    }
+    Ok(match projects.first() {
+        Some(db) => change.into_edit(db),
+        None => Value::Null,
+    })
+}
+
+fn in_project(db: &ProjectDatabase, pairs: &[(SystemPathBuf, SystemPathBuf)], change: &mut Change) -> Result<(), String> {
+    let Some(any) = db.project_files().next() else { return Ok(()) };
+    let roots = roots(db, any);
+    let after = |p: &SystemPath| pairs.iter().find_map(|(old, new)| p.strip_prefix(old).ok().map(|rest| if rest.as_str().is_empty() { new.clone() } else { new.join(rest) }));
+    let mut moved = Moved::default();
+    let mut unnamed: Vec<(String, SystemPathBuf)> = Vec::new();
+    let mut note = |old: &SystemPath, new: &SystemPath| match (module_at(&roots, old), module_at(&roots, new)) {
+        (Some(a), Some(b)) if a != b => _ = moved.modules.insert(a, b),
+        (Some(a), None) => unnamed.push((a, new.to_path_buf())),
+        _ => {}
+    };
+    for file in db.project_files() {
+        let Some(path) = text::disk_path(db, file) else { continue };
+        let Some(new) = after(path) else { continue };
+        note(path, &new);
+        // Folders are packages too, with or without `__init__.py`.
+        for folder in path.ancestors().skip(1).take_while(|p| pairs.iter().any(|(old, _)| p.starts_with(old))) {
+            if let Some(new) = after(folder) {
+                note(folder, &new);
+            }
+        }
+    }
+    let all: Vec<File> = db.project_files().collect();
+    let found: Vec<Result<(File, imports::Edits), String>> = imports::in_each(db, all, |db, file| {
+        let Some(path) = text::disk_path(db, file) else { return Ok((file, vec![])) };
+        let new = after(path).unwrap_or_else(|| path.to_path_buf());
+        if *new == *path && !imports::concerns(source_text(db, file).as_str(), &moved) && unnamed.is_empty() {
+            return Ok((file, vec![]));
+        }
+        if let Some((module, to)) = unnamed.iter().find(|(m, _)| imports_module(db, file, m)) {
+            let place = path.as_str();
+            return Err(format!("{place} imports `{module}`, and Python can't import {to} by a name"));
+        }
+        let name = |p: &SystemPath| module_at(&roots, p).unwrap_or_else(|| p.file_stem().unwrap_or("").to_string());
+        let s = Source::new(db, file);
+        let edits = salsa::attach(db, || imports::rewrite(&s, &moved, &name(path), &name(&new), is_init(path), is_init(&new)))?;
+        Ok((file, edits))
+    });
+    for f in found {
+        let (file, edits) = f?;
+        change.add(db, file, edits);
+    }
+    let after = |p: &SystemPath| module_at(&roots, &after(p).unwrap_or_else(|| p.to_path_buf()));
+    if let Some(why) = cycles::new_failure(db, change, &|p| module_at(&roots, p), &after) {
+        return Err(why);
+    }
+    settings(db, &moved, pairs, change);
+    packages(pairs, &roots, change);
+    Ok(())
+}
+
+fn imports_module(db: &ProjectDatabase, file: File, module: &str) -> bool {
+    let source = source_text(db, file);
+    source.as_str().contains(last(module)) && source.as_str().lines().any(|l| {
+        let l = l.trim_start();
+        let is_it = |m: &str| m == module || m.starts_with(&format!("{module}."));
+        l.strip_prefix("import ").is_some_and(|r| r.split(',').any(|m| is_it(m.split_whitespace().next().unwrap_or(""))))
+            || l.strip_prefix("from ").and_then(|r| r.split_once(" import ")).is_some_and(|(m, names)| {
+                is_it(m.trim()) || m.trim() == parent(module) && names.split(',').any(|n| n.split_whitespace().next() == Some(last(module)))
+            })
+    })
+}
+
+/// Full names, and paths of what moves, in the project's settings.
+pub fn settings(db: &ProjectDatabase, moved: &Moved, pairs: &[(SystemPathBuf, SystemPathBuf)], change: &mut Change) {
+    use ty_project::Db;
+    let root = db.project().root(db);
+    for name in SETTINGS {
+        let Ok(file) = system_path_to_file(db, root.join(name)) else { continue };
+        let source = source_text(db, file);
+        let mut found = in_text(source.as_str(), moved);
+        for (old, new) in pairs {
+            let (Ok(old), Ok(new)) = (old.strip_prefix(root), new.strip_prefix(root)) else { continue };
+            for (at, _) in source.as_str().match_indices(old.as_str()) {
+                let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+                let (before, end) = (source.as_str()[..at].chars().next_back(), at + old.as_str().len());
+                let after = source.as_str()[end..].chars().next();
+                // `cart` alone is a word, not a path.
+                let is_path = old.as_str().contains('/') || old.as_str().contains('.');
+                if is_path && before.is_none_or(|c| !is_part(c) || source.as_str()[..at].ends_with("./")) && after.is_none_or(|c| !is_part(c) || c == '/') {
+                    found.push((at..end, new.as_str().to_string()));
+                }
+            }
+        }
+        let edits = found.into_iter().map(|(r, t)| (TextRange::new(text::size(r.start), text::size(r.end)), t)).collect();
+        change.add(db, file, edits);
+    }
+}
+
+/// `__init__.py` in folders that are new, where the package that it comes from has one.
+pub fn packages(pairs: &[(SystemPathBuf, SystemPathBuf)], roots: &[SystemPathBuf], change: &mut Change) {
+    let targets: FxHashSet<&SystemPath> = pairs.iter().map(|(_, new)| new.as_path()).collect();
+    for (old, new) in pairs {
+        let has_init = old.parent().is_some_and(|p| p.join("__init__.py").as_std_path().is_file());
+        // A module that becomes a package brings its own.
+        if !has_init || is_init(new) || !(is_python(old) || old.as_std_path().is_dir()) {
             continue;
         }
-        if old_path.parent() != new_path.parent() {
-            return Err(format!("{old_path}: a module can only get a new name in its folder so far, not move to another folder"));
-        }
-        if !is_folder && (old_path.file_stem() == Some("__init__") || old_path.extension() != new_path.extension()) {
-            return Err(format!("{old_path}: a module can't become a package, or the other way round, so far"));
-        }
-        renames.push(FileRename { old_path, new_path });
-    }
-    // Two projects can say the same about a file.
-    let mut changes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for db in projects {
-        for e in salsa::attach(db, || ty_ide::will_rename_files(db, &renames)) {
-            let at = e.file_range();
-            let Some(path) = text::disk_path(db, at.file()) else { continue };
-            let edit = json!({"range": text::range(db, at.file(), at.range()), "newText": e.value});
-            changes.entry(text::uri_of(path)).or_default().insert(edit.to_string());
+        for folder in new.ancestors().skip(1).take_while(|p| roots.iter().all(|r| *p != r.as_path()) && !p.as_std_path().exists()) {
+            let init = folder.join("__init__.py");
+            if !targets.contains(init.as_path()) {
+                change.created.insert(init, String::new());
+            }
         }
     }
-    let edits = |all: BTreeSet<String>| all.iter().filter_map(|e| serde_json::from_str::<Value>(e).ok()).collect::<Value>();
-    let changes: Map<String, Value> = changes.into_iter().map(|(uri, all)| (uri, edits(all))).collect();
-    Ok(if changes.is_empty() { Value::Null } else { json!({"changes": changes}) })
 }
+

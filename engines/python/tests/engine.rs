@@ -332,6 +332,173 @@ fn a_rename_changes_every_file() {
     assert!(applied(&e, "shop/one.py", &edit).contains("import basket\n\nbasket.Cart()"), "{edit}");
 }
 
+/// Every file after the first refactoring whose title contains `title`, at the place of `|`.
+fn refactored(name: &str, files: &[(&str, &str)], title: &str, new_name: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let (path, marked) = files.iter().find(|(_, t)| t.contains('|')).unwrap();
+    let plain: Vec<(&str, String)> = files.iter().map(|(p, t)| (*p, if p == path { t.replace('|', "") } else { t.to_string() })).collect();
+    let plain: Vec<(&str, &str)> = plain.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let mut e = Engine::new(name, &plain);
+    let place = |at: usize| {
+        let before = &marked[..at].replace('|', "");
+        json!({"line": before.matches('\n').count(), "character": before.len() - before.rfind('\n').map_or(0, |i| i + 1)})
+    };
+    let (start, end) = (place(marked.find('|').unwrap()), place(marked.rfind('|').unwrap()));
+    let uri = e.uri(path);
+    let all = e.try_ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": start, "end": end}, "context": {"diagnostics": []}}))?;
+    let mut action = all.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().contains(title)).ok_or_else(|| format!("only offered: {all:#}"))?.clone();
+    if let Some(why) = action["disabled"]["reason"].as_str() {
+        return Err(why.to_string());
+    }
+    if !new_name.is_empty() {
+        action["data"]["newName"] = json!(new_name);
+    }
+    let edit = e.try_ask("codeAction/resolve", action)?["edit"].clone();
+    Ok(changed(&e, &edit))
+}
+
+fn changed(e: &Engine, edit: &Value) -> std::collections::BTreeMap<String, String> {
+    let root = e.uri("") + "/";
+    let mut out = std::collections::BTreeMap::new();
+    for c in edit["documentChanges"].as_array().into_iter().flatten() {
+        let uri = c["textDocument"]["uri"].as_str().or(c["uri"].as_str()).unwrap();
+        let path = uri.trim_start_matches(&root);
+        let text = match c["kind"] == "create" {
+            true => String::new(),
+            // A new file has one edit.
+            false if out.contains_key(path) => c["edits"][0]["newText"].as_str().unwrap().to_string(),
+            false => applied(e, path, edit),
+        };
+        out.insert(path.to_owned(), text);
+    }
+    out
+}
+
+fn assert_files(now: &std::collections::BTreeMap<String, String>, expected: &[(&str, &str)]) {
+    for (path, text) in expected {
+        let found = now.get(*path).map_or("(not changed)", String::as_str);
+        assert_eq!(found, *text, "{path} is now:\n{found}\n");
+    }
+    assert_eq!(now.len(), expected.len(), "{now:#?}");
+}
+
+#[test]
+fn a_class_moves_to_a_new_module() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("shop/__init__.py", "from .cart import Cart\n"),
+        ("shop/tax.py", "RATE = 0.2\n"),
+        ("shop/cart.py", "\"\"\"Carts.\"\"\"\n\nfrom __future__ import annotations\n\nimport json\nimport os\nfrom typing import TYPE_CHECKING\n\nfrom .tax import RATE\n\nif TYPE_CHECKING:\n    from decimal import Decimal\n\nLIMIT = 3\n\n\n# Holds things.\nclass |Cart:\n    total: Decimal\n\n    def dump(self) -> str:\n        from . import tax\n        return json.dumps([RATE, LIMIT, tax.RATE])\n\n\ndef where():\n    return os.getcwd()\n"),
+        ("use.py", "from shop.cart import LIMIT, Cart\nimport shop.cart\n\nshop.cart.Cart, Cart, LIMIT\n"),
+        ("test_it.py", "from unittest import mock\n\n@mock.patch(\"shop.cart.Cart\")\ndef test_a(m): ...\n"),
+    ];
+    let now = refactored("move_class", &files, "Move `Cart`", "shop/core/basket.py").unwrap();
+    assert_files(&now, &[
+        ("shop/__init__.py", "from .core.basket import Cart\n"),
+        ("shop/cart.py", "\"\"\"Carts.\"\"\"\n\nfrom __future__ import annotations\n\nimport os\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    pass\n\nLIMIT = 3\n\n\ndef where():\n    return os.getcwd()\n"),
+        ("shop/core/__init__.py", ""),
+        ("shop/core/basket.py", "from __future__ import annotations\n\nimport json\nfrom typing import TYPE_CHECKING\n\nfrom ..cart import LIMIT\nfrom ..tax import RATE\n\nif TYPE_CHECKING:\n    from decimal import Decimal\n\n\n# Holds things.\nclass Cart:\n    total: Decimal\n\n    def dump(self) -> str:\n        from .. import tax\n        return json.dumps([RATE, LIMIT, tax.RATE])\n"),
+        ("test_it.py", "from unittest import mock\n\n@mock.patch(\"shop.core.basket.Cart\")\ndef test_a(m): ...\n"),
+        ("use.py", "from shop.cart import LIMIT\nfrom shop.core.basket import Cart\nimport shop.cart\nimport shop.core.basket\n\nshop.core.basket.Cart, Cart, LIMIT\n"),
+    ]);
+}
+
+#[test]
+fn a_function_moves_to_a_module_that_uses_it() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("a.py", "import re\n\n\ndef |clean(s):\n    return re.sub(\" \", \"\", s)\n\n\ndef other():\n    return clean(\"x\")\n"),
+        ("b.py", "import a\nfrom a import clean, other\n\nWORDS = [clean(\"a b\")]\n\n\ndef more():\n    return a.clean(\"c\"), other()\n"),
+    ];
+    let why = refactored("move_into", &files, "Move `clean`", "b.py").unwrap_err();
+    assert!(why.contains("circular import"), "{why}");
+    let files = [files[0], (files[1].0, &files[1].1.replace("return clean(\"x\")", "return 1")), files[2]];
+    let now = refactored("move_into2", &files, "Move `clean`", "b").unwrap();
+    assert_files(&now, &[
+        ("a.py", "def other():\n    return 1\n"),
+        ("b.py", "import re\n\nimport a\nfrom a import other\n\n\ndef clean(s):\n    return re.sub(\" \", \"\", s)\n\n\nWORDS = [clean(\"a b\")]\n\n\ndef more():\n    return clean(\"c\"), other()\n"),
+    ]);
+}
+
+#[test]
+fn a_move_of_code_that_would_change_is_refused() {
+    let refused = |name: &str, a: &str, b: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", a), ("b.py", b)], "Move ", "b.py").unwrap_err();
+    let why = refused("m1", "n = 0\n\ndef |f():\n    global n\n    n += 1\n", "");
+    assert!(why.contains("a.py:4") && why.contains("`n`"), "{why}");
+    let why = refused("m2", "def |f(): ...\n", "f = 1\n");
+    assert!(why.contains("b.py:1 has a `f` already"), "{why}");
+    let why = refused("m3", "import json as j\n\ndef |f(): return j\n", "j = 1\n");
+    assert!(why.contains("b.py:1 means something else by `j`"), "{why}");
+    let why = refused("m4", "from os import *\n\ndef |f(): return getcwd()\n", "");
+    assert!(why.contains("`getcwd` may come from"), "{why}");
+}
+
+/// Every file that a move changes, afterwards.
+fn moved(name: &str, files: &[(&str, &str)], from: &str, to: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut e = Engine::new(name, files);
+    let pair = json!([{"oldUri": e.uri(from), "newUri": e.uri(to)}]);
+    let edit = e.try_ask("workspace/willRenameFiles", json!({"files": pair}))?;
+    Ok(changed(&e, &edit))
+}
+
+#[test]
+fn a_module_moves_to_another_package() {
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"shop\"\nversion = \"1\"\n[project.scripts]\nshop = \"shop.cart:main\"\n"),
+        ("shop/__init__.py", "from .cart import Cart\nfrom . import cart, tax\n"),
+        ("shop/tax.py", "RATE = 0.2\n"),
+        ("shop/cart.py", "from . import tax\nfrom .tax import RATE\n\nclass Cart: ...\n\ndef main():\n    return tax.RATE\n"),
+        ("use.py", "import shop.cart\nimport shop.tax\n\nc = shop.cart.Cart()\nr = shop.tax.RATE\n"),
+        ("alias.py", "import shop.cart as k\nfrom shop import cart as c, tax\n\nk.Cart, c.Cart, tax.RATE\n"),
+        ("inner.py", "def f():\n    from shop import cart\n    return cart.Cart()\n"),
+        ("test_it.py", "from unittest import mock\n\nimport shop\n\n@mock.patch(\"shop.cart.Cart\")\ndef test_a(m):\n    shop.cart.main()\n"),
+    ];
+    let now = moved("move", &files, "shop/cart.py", "shop/core/basket.py").unwrap();
+    let expected = [
+        ("alias.py", "import shop.core.basket as k\nfrom shop import tax\nfrom shop.core import basket as c\n\nk.Cart, c.Cart, tax.RATE\n"),
+        ("inner.py", "def f():\n    from shop.core import basket\n    return basket.Cart()\n"),
+        ("pyproject.toml", "[project]\nname = \"shop\"\nversion = \"1\"\n[project.scripts]\nshop = \"shop.core.basket:main\"\n"),
+        ("shop/__init__.py", "from .core.basket import Cart\nfrom . import tax\nfrom .core import basket as cart\n"),
+        ("shop/cart.py", "from .. import tax\nfrom ..tax import RATE\n\nclass Cart: ...\n\ndef main():\n    return tax.RATE\n"),
+        ("shop/core/__init__.py", ""),
+        ("test_it.py", "from unittest import mock\n\nimport shop\nimport shop.core.basket\n\n@mock.patch(\"shop.core.basket.Cart\")\ndef test_a(m):\n    shop.core.basket.main()\n"),
+        ("use.py", "import shop.core.basket\nimport shop.tax\n\nc = shop.core.basket.Cart()\nr = shop.tax.RATE\n"),
+    ];
+    for (path, text) in expected {
+        assert_eq!(now.get(path).map(String::as_str), Some(text), "{path}");
+    }
+    assert_eq!(now.len(), expected.len(), "{now:#?}");
+}
+
+#[test]
+fn a_folder_moves_and_a_module_becomes_a_package() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("app/__init__.py", ""),
+        ("app/net/__init__.py", "from .http import get\n"),
+        ("app/net/http.py", "from ..log import say\nfrom . import tls\n\ndef get(): say(tls)\n"),
+        ("app/net/tls.py", ""),
+        ("app/log.py", "from .net import http\n\ndef say(x): http\n"),
+        ("main.py", "import app.net.http\nfrom app.net import get\nfrom app import net\n\napp.net.http.get(), net.http, app.log\n"),
+    ];
+    let now = moved("folder", &files, "app/net", "lib/web").unwrap();
+    assert_eq!(now["app/net/http.py"], "from app.log import say\nfrom . import tls\n\ndef get(): say(tls)\n");
+    assert_eq!(now["app/log.py"], "from lib.web import http\n\ndef say(x): http\n");
+    assert_eq!(now["main.py"], "import lib.web.http\nfrom lib.web import get\nfrom lib import web\nimport app\n\nlib.web.http.get(), web.http, app.log\n");
+    assert_eq!(now["lib/__init__.py"], "");
+    let now = moved("package", &files, "app/log.py", "app/log/__init__.py").unwrap();
+    assert_eq!(now.len(), 1);
+    assert_eq!(now["app/log.py"], "from ..net import http\n\ndef say(x): http\n");
+}
+
+#[test]
+fn a_move_that_would_break_code_is_refused() {
+    let files = [("pyproject.toml", PROJECT), ("a/__init__.py", ""), ("a/b.py", "x = 1\n"), ("use.py", "import a.b\n\ndef f(core):\n    return a.b.x\n")];
+    let why = moved("taken", &files, "a/b.py", "core/b.py").unwrap_err();
+    assert!(why.contains("use.py:1") && why.contains("`core`"), "{why}");
+    let why = moved("unnamed", &files, "a/b.py", "a/0b.py").unwrap_err();
+    assert!(why.contains("can't import"), "{why}");
+}
+
 fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
     let uri = e.uri(path);
     let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
