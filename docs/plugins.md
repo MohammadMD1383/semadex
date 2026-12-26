@@ -132,7 +132,9 @@ check the language has, the real compiler if there is one, without producing art
 
 An engine's own task arrives as the request `semadex/task` with `{task, args, cwd}`: the name, the
 words after it, and the caller's folder. The answer is `{ok, text, data}`: whether it succeeded, the
-text to print, and the same as JSON for `--json`. An error is shown as wrong usage.
+text to print, and the same as JSON for `--json`. An error is shown as wrong usage. A task that changes
+files can leave the writing to semadex: with `edit`, a `WorkspaceEdit`, all files are written or none, and
+new errors in them are added to the answer.
 
 ## Skill
 
@@ -280,6 +282,9 @@ title. These help an agent:
 `check = "complete"` says that no diagnostic means the compiler accepts the file. The default,
 `"certain"`, says that every error reported is real but some may be missing; `check` then points to
 `verify`. **A false error is worse than a missing one**: an agent will try to fix it.
+
+Problems of files that are not source files, such as the settings that a file is under, go into
+`relatedDocuments` of the answer, for one file as the standard has it and for `workspace/diagnostic` too.
 
 A `workspace/diagnostic` request has `files`, the URIs that matter, besides the standard's
 parameters; an engine can look at those only. The report should list every file it checked, clean ones

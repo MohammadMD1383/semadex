@@ -92,6 +92,17 @@ fn parents<'a>(files: &Files, words: &'a [Word], w: &Word) -> Vec<&'a Word> {
 }
 
 /// Names of one file that nothing declares.
+/// What is wrong with `toy.settings`, which must be empty.
+fn settings() -> Value {
+    let path = std::env::current_dir().unwrap_or_default().join("toy.settings");
+    if std::fs::read_to_string(&path).unwrap_or_default().is_empty() {
+        return json!({});
+    }
+    let start = json!({"line": 0, "character": 0});
+    let item = json!({"range": {"start": start, "end": start}, "severity": 1, "message": "this must be empty"});
+    json!({format!("file://{}", path.display()): {"kind": "full", "items": [item]}})
+}
+
 fn problems(words: &[Word], uri: &str) -> Vec<Value> {
     let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
     words
@@ -245,7 +256,7 @@ fn main() {
                 action
             }
             "textDocument/completion" => words.iter().filter(|w| w.declares).map(|w| json!({"label": w.name, "kind": 3})).collect(),
-            "textDocument/diagnostic" => json!({"kind": "full", "items": problems(&words, &uri)}),
+            "textDocument/diagnostic" => json!({"kind": "full", "items": problems(&words, &uri), "relatedDocuments": settings()}),
             "workspace/diagnostic" => {
                 let report = |uri: &String| {
                     let items = problems(&words, uri);
@@ -258,7 +269,7 @@ fn main() {
                 };
                 // The core has to ask about this file by itself.
                 let listed = |uri: &&String| !uri.ends_with("/unlisted.toy");
-                json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>()})
+                json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>(), "relatedDocuments": settings()})
             }
             "semadex/expandMacro" => here.map(|w| json!({"name": w.name, "expansion": format!("{0} {0}\n", w.name)})).unwrap_or_default(),
             // Everything that is wrong now counts as new.
@@ -271,7 +282,14 @@ fn main() {
                 if words == ["slowly"] {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
-                json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}})
+                let mut answer = json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}});
+                // `write FILE TEXT` puts the text at the start of the file.
+                if let ["write", file, text] = words[..] {
+                    let uri = format!("file://{}/{file}", p["cwd"].as_str().unwrap_or(""));
+                    let start = json!({"line": 0, "character": 0});
+                    answer["edit"] = json!({"changes": {uri: [{"range": {"start": start, "end": start}, "newText": format!("{text}\n")}]}});
+                }
+                answer
             }
             "exit" => return,
             _ => Value::Null,

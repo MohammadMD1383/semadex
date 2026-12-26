@@ -211,6 +211,30 @@ fn is_literal(n: P<Node>) -> bool {
     }
 }
 
+/// Whether a call can take a type parameter from what is wanted of its result: what it returns names
+/// one that no plain argument decides.
+fn learns_from_its_place(f: &mut File, e: P<Node>) -> bool {
+    if e.kind() != Kind::CallExpression || !e.type_arguments().is_empty() {
+        return false;
+    }
+    let Some(d) = f.checker.get_resolved_signature_exported(e).declaration() else { return false };
+    let Some(result) = d.type_node() else { return false };
+    let names = |n: P<Node>, name: &str| {
+        let mut found = false;
+        scope::walk(n, &mut |n| {
+            found |= n.kind() == Kind::Identifier && n.text() == name;
+            !found
+        });
+        found
+    };
+    let is_open = |a: P<Node>| is_literal(a) || matches!(ast::skip_parentheses(a).kind(), Kind::NullKeyword | Kind::ArrowFunction | Kind::FunctionExpression);
+    let decided = |name: &str| {
+        let mut pairs = d.parameters().iter().zip(e.arguments());
+        pairs.any(|(p, a)| !is_open(*a) && p.type_node().is_some_and(|t| names(t, name)))
+    };
+    d.type_parameters().iter().filter_map(|p| p.name()).any(|p| names(result, p.text()) && !decided(p.text()))
+}
+
 /// Whether a function in `n` returns an array literal, which can be meant as a pair.
 fn returns_a_list(n: P<Node>) -> bool {
     let is_list = |e: Option<P<Node>>| e.is_some_and(|e| ast::skip_parentheses(e).kind() == Kind::ArrayLiteralExpression);
@@ -248,6 +272,9 @@ pub fn annotation(f: &mut File, e: P<Node>, place: P<Node>, returned: bool) -> R
     let generic = function && wanted.is_some_and(|t| f.checker.type_to_string_exported(t).starts_with('<'));
     // `new Set()` learns from where it stands what it is a set of.
     if e.kind() == Kind::NewExpression && wanted.is_some() && e.type_arguments().is_empty() && f.checker.type_to_string_exported(own).ends_with('>') {
+        return Ok(type_text(f, own, place, e));
+    }
+    if wanted.is_some() && !sensitive && learns_from_its_place(f, e) {
         return Ok(type_text(f, own, place, e));
     }
     // So does the `[a, b]` that a callback inside of it returns.
@@ -754,7 +781,7 @@ impl Function {
             let declaration = scope::declarations(f, symbol).next();
             let unset = is_variable && written && declaration.is_some_and(|d| is_unset(f, d, symbol, s));
             let evolves = declaration.is_some_and(|d| evolves(f, d));
-            if evolves && (written || declaration.is_some_and(|d| d.initializer().is_some())) {
+            if evolves && (written || declaration.is_some_and(|d| d.initializer().is_some()) || visible(f, symbol, name, place.node())) {
                 return Err(format!("`{name}` gets its type from every later use; declare its type first"));
             }
             // TypeScript does not see what a call assigns.
@@ -1070,7 +1097,10 @@ impl Function {
                     self.type_parameter(u.symbol);
                 }
             }
-            texts.push(f.slice(d));
+            // Every call says what they are, so a default would only want the ones after it to have one.
+            let p = d.as_type_parameter_declaration();
+            let end = f.end(p.constraint.or(d.name()).unwrap_or(d));
+            texts.push(&f.text[f.start(d)..end]);
         }
         Ok(if texts.is_empty() { String::new() } else { format!("<{}>", texts.join(", ")) })
     }

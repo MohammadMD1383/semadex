@@ -239,6 +239,20 @@ fn a_large_check_finds_what_single_checks_find() {
 }
 
 #[test]
+fn a_check_also_tells_of_the_settings_a_file_is_under() {
+    let p = Project::new();
+    p.write("toy.settings", "x\n");
+    let (code, out, _) = p.run(&["check", "a.toy"]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("1 errors in 1 files"), "{out}");
+    for i in 0..30 {
+        p.write(&format!("n{i}.toy"), "");
+    }
+    let (_, out, _) = p.run(&["check", "--all"]);
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("\n1 errors in 32 files"), "{out}");
+}
+
+#[test]
 fn a_rename_is_shown_first_and_written_on_request() {
     let p = Project::new();
     let out = p.ok(&["rename", "one", "uno"]);
@@ -380,6 +394,10 @@ fn an_engine_does_a_task_of_its_own() {
     let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "--json", "--", "a"])).unwrap();
     assert_eq!(answer["data"]["words"], serde_json::json!(["a"]));
     assert_eq!(p.run(&["run", "ask"]).0, 1);
+    // What it wants to have written is written, and checked.
+    let said = p.ok(&["run", "ask", "--", "write", "a.toy", "use nowhere"]);
+    assert!(said.starts_with("write a.toy use nowhere\n1 new errors:\na.toy:1:5: error: "), "{said}");
+    assert!(p.read("a.toy").starts_with("use nowhere\n"));
 }
 
 #[test]
@@ -396,6 +414,12 @@ roots = ["other.toml"]"#;
     );
     std::fs::write(other.join("plugin.toml"), manifest).unwrap();
     assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    // Both only have one further down.
+    std::fs::create_dir(p.root.join("a")).unwrap();
+    p.write("a/other.toml", "");
+    std::fs::rename(p.root.join("toy.root"), p.root.join("a/toy.root")).unwrap();
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    std::fs::rename(p.root.join("a/toy.root"), p.root.join("toy.root")).unwrap();
     p.write("other.toml", "");
     let tasks = p.ok(&["tasks"]);
     assert!(tasks.starts_with("ask") && tasks.contains("toy:ask  WORDS"), "{tasks}");
@@ -473,6 +497,19 @@ fn a_program_that_runs_already_is_debugged_and_let_go() {
     assert!(stop.starts_with("| ran one of 42\nstopped at c.toy:2 in main (breakpoint)\n"), "{stop}");
     assert_eq!(p.ok(&["debug", "stop"]), "let go; the program runs on\n");
     assert!(p.root.join("c.toy.runs-on").exists());
+    // Another language could join as well, so without a breakpoint the program's name tells.
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let manifest = |programs: &str| format!("schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[debugger]]\nid = \"other\"\ncommand = [\"false\"]\nprograms = [{programs}]\nfiles = [\"other\"]\nlaunch = {{}}\nattach = {{}}\n");
+    let mut runs = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = runs.id().to_string();
+    std::fs::write(other.join("plugin.toml"), manifest("")).unwrap();
+    assert!(p.run(&["debug", "attach", &pid]).2.contains("give a breakpoint"));
+    std::fs::write(other.join("plugin.toml"), manifest("\"sleep\"")).unwrap();
+    let why = p.run(&["debug", "attach", &pid]).2;
+    assert!(!why.contains("give a breakpoint"), "{why}");
+    runs.kill().unwrap();
+    runs.wait().unwrap();
     assert!(p.ok(&["debug", "start", "--at", "c.toy:2", "--", "toy", "c.toy"]).contains("c.toy:2"));
     p.write("c.toy.runs-on", "still there");
     p.ok(&["debug", "stop"]);
@@ -505,6 +542,26 @@ fn a_killed_engine_is_started_again() {
     assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
     std::thread::sleep(std::time::Duration::from_millis(100));
     p.ok(&["def", "one"]);
+}
+
+#[test]
+fn stop_ends_an_engine_that_is_at_work() {
+    let p = Project::new();
+    p.ok(&["def", "one"]);
+    let v: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let pid = v["engines"][0]["pid"].as_u64().unwrap().to_string();
+    let runs = || Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(runs());
+    // Sleeps for 2 seconds in the engine.
+    let asked = p.command(&["run", "ask", "--", "slowly"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    p.ok(&["stop"]);
+    assert!(!runs());
+    // It doesn't start everything again.
+    let asked = asked.wait_with_output().unwrap();
+    assert!(!asked.status.success());
+    assert!(String::from_utf8(asked.stderr).unwrap().contains("stopped by `semadex stop`"));
+    assert_eq!(p.ok(&["stop"]), "nothing was running\n");
 }
 
 #[test]

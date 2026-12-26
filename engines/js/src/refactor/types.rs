@@ -128,12 +128,46 @@ fn parts(f: &mut File, n: P<Node>) -> Result<Parts, Refusal> {
             if u.node.parent() == Some(n) && n.kind() == Kind::TypeReference {
                 return Err("this is only a name".into());
             }
-            let constraint = d.as_type_parameter_declaration().constraint;
-            parameters.push((name, constraint.map_or(name.to_owned(), |c| format!("{name} extends {}", f.slice(c)))));
-            if let Some(c) = constraint {
+            let mut wants: Vec<P<Node>> = d.as_type_parameter_declaration().constraint.into_iter().collect();
+            wants.extend(checked(n, name));
+            let text = |c: &P<Node>| match c.kind() {
+                Kind::UnionType | Kind::FunctionType | Kind::ConstructorType | Kind::ConditionalType | Kind::InferType if wants.len() > 1 => format!("({})", f.slice(*c)),
+                _ => f.slice(*c).to_owned(),
+            };
+            let all: Vec<String> = wants.iter().map(text).collect();
+            parameters.push((name, if all.is_empty() { name.to_owned() } else { format!("{name} extends {}", all.join(" & ")) }));
+            for c in wants {
                 waiting.push((Facts::of(f, &[c]), c));
             }
         }
     }
     Ok((statement, parameters))
+}
+
+/// What a type parameter is known to be where `n` stands: `T extends any[] ? T[number] : ..`.
+fn checked(n: P<Node>, name: &str) -> Vec<P<Node>> {
+    let mut indexed = false;
+    scope::walk(n, &mut |i| {
+        indexed |= i.kind() == Kind::IndexedAccessType || i.kind() == Kind::TypeReference && !i.type_arguments().is_empty();
+        !indexed
+    });
+    let mut out = Vec::new();
+    let mut at = n;
+    // Only these can want more than any type.
+    while let Some(p) = at.parent().filter(|p| indexed && ast::is_type_node(*p)) {
+        if p.kind() == Kind::ConditionalType {
+            let c = p.as_conditional_type_node();
+            let mut infers = false;
+            scope::walk(c.extends_type, &mut |i| {
+                infers |= i.kind() == Kind::InferType;
+                !infers
+            });
+            let same = c.check_type.kind() == Kind::TypeReference && c.check_type.type_arguments().is_empty() && c.check_type.as_type_reference_node().type_name.text() == name;
+            if c.true_type == at && same && !infers {
+                out.push(c.extends_type);
+            }
+        }
+        at = p;
+    }
+    out
 }

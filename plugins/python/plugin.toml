@@ -143,6 +143,21 @@ engine = "python"
 about = "modules that need each other while they load, and which of them fail to"
 
 [[task]]
+name = "dependencies"
+engine = "python"
+about = "[PATH..]: which modules import which, how often and where first, and modules that need each other; for a file or folder, what it imports and what imports it"
+
+[[task]]
+name = "find"
+engine = "python"
+about = "'PATTERN' [PATH..] [--where x=CLASS] [--at FILE]: code of a shape, such as '$a == None' or 'json.loads($a)'; $$$x stands for any number of arguments or statements"
+
+[[task]]
+name = "replace"
+engine = "python"
+about = "'PATTERN' 'NEW' [PATH..] [--where x=CLASS] [--at FILE] [--apply]: rewrite code of a shape, such as '$a == None' '$a is None'; imports follow"
+
+[[task]]
 name = "coverage"
 engine = "python"
 about = "[PATH..] [--since COMMIT] [-- TEST-ARGS]: lines that no test runs, or only those changed since a commit; with a path or commit it runs only the tests that can get there"
