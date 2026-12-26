@@ -650,7 +650,7 @@ index 43217a9..d86b439 100644
  	defer done()
  
 diff --git a/internal/server/general.go b/internal/server/general.go
-index a50d700..8d707ff 100644
+index a50d700..0fa7a41 100644
 --- a/internal/server/general.go
 +++ b/internal/server/general.go
 @@ -116,7 +116,7 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
@@ -662,6 +662,14 @@ index a50d700..8d707ff 100644
  			},
  		}
  	}
+@@ -246,6 +246,7 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
+ 					ChangeNotifications: "workspace/didChangeWorkspaceFolders",
+ 				},
+ 				FileOperations: &protocol.FileOperationOptions{
++					WillRename: willRename, // semadex
+ 					DidCreate: &protocol.FileOperationRegistrationOptions{
+ 						Filters: []protocol.FileOperationFilter{{
+ 							Scheme: "file",
 diff --git a/internal/server/hover.go b/internal/server/hover.go
 index 7c3284d..1221a00 100644
 --- a/internal/server/hover.go
@@ -812,8 +820,23 @@ index 5806fa5..1579aaf 100644
  	case file.Go:
  		docSymbols, err = golang.DocumentSymbols(ctx, snapshot, fh)
  	default:
+diff --git a/internal/server/text_synchronization.go b/internal/server/text_synchronization.go
+index 1ec1066..20db3f6 100644
+--- a/internal/server/text_synchronization.go
++++ b/internal/server/text_synchronization.go
+@@ -177,6 +177,10 @@ func (s *server) DidChangeWatchedFiles(ctx context.Context, params *protocol.Did
+ 	mods := file.EventsToModifications(params.Changes)
+ 	delay := s.Options().WatchedFileDelay
+ 
++	if delay <= 0 { // semadex: a request that follows has to see the change
++		return s.didModifyFiles(ctx, FromDidChangeWatchedFiles, mods...)
++	}
++
+ 	// Start work-done progress immediately so that clients and tests awaiting
+ 	// progress for each DidChangeWatchedFiles notification can observe it, even
+ 	// if the notification is debounced.
 diff --git a/internal/server/unimplemented.go b/internal/server/unimplemented.go
-index 24656ce..40ebd50 100644
+index 24656ce..7902786 100644
 --- a/internal/server/unimplemented.go
 +++ b/internal/server/unimplemented.go
 @@ -22,10 +22,6 @@ func (s *server) Declaration(context.Context, *protocol.DeclarationParams) (*pro
@@ -826,6 +849,17 @@ index 24656ce..40ebd50 100644
 -
  func (s *server) DidChangeNotebookDocument(context.Context, *protocol.DidChangeNotebookDocumentParams) error {
  	return notImplemented("DidChangeNotebookDocument")
+ }
+@@ -122,10 +118,6 @@ func (s *server) WillDeleteFiles(context.Context, *protocol.DeleteFilesParams) (
+ 	return nil, notImplemented("WillDeleteFiles")
+ }
+ 
+-func (s *server) WillRenameFiles(context.Context, *protocol.RenameFilesParams) (*protocol.WorkspaceEdit, error) {
+-	return nil, notImplemented("WillRenameFiles")
+-}
+-
+ func (s *server) WillSave(context.Context, *protocol.WillSaveTextDocumentParams) error {
+ 	return notImplemented("WillSave")
  }
 diff --git a/internal/settings/analysis.go b/internal/settings/analysis.go
 index 470239d..c478771 100644
