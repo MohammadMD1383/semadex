@@ -327,6 +327,51 @@ pub fn project_json_in(root: &Path) -> PathBuf {
 }
 
 impl ProjectModel {
+    /// semadex: whether a directory of `source_set` in the build's output isn't
+    /// there. What was compiled had all it needs: then nothing is written there.
+    pub fn lacks_generated_sources(&self, source_set: &SourceSet) -> bool {
+        let output = &self.module(source_set.module).build_directory;
+        let is_missing = |directory: &PathBuf| directory.starts_with(output) && !directory.is_dir();
+        source_set.directories.iter().any(is_missing)
+            && source_set
+                .directories
+                .iter()
+                .any(|directory| directory.is_dir())
+            && !is_compiled(output, &source_set.name)
+    }
+
+    /// semadex: what isn't checked because the build hasn't generated it.
+    pub fn missing_sources_note(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let lacking = self
+            .source_sets
+            .iter()
+            .filter(|source_set| self.lacks_generated_sources(source_set));
+        let mut modules: Vec<&str> = lacking
+            .map(|source_set| self.module(source_set.module))
+            .map(|module| match module.name.trim_start_matches(':') {
+                "" => module
+                    .directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(":"),
+                name => name,
+            })
+            .collect();
+        modules.sort_unstable();
+        modules.dedup();
+        let named = modules[..modules.len().min(NAMED)].join(", ");
+        let more = match modules.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        (!modules.is_empty()).then(|| {
+            format!(
+                "the build generates sources that aren't there yet, so names that may come from them are not checked; `semadex run generate` writes them: {named}{more}"
+            )
+        })
+    }
+
     /// semadex: what isn't checked because libraries are missing, for the
     /// reader of what is. A script's libraries only matter to who `asked`
     /// about it.
@@ -639,6 +684,33 @@ mod platform_tests {
     }
 }
 
+/// semadex: whether Gradle or Maven has put classes of a source set into the
+/// `output` of its module.
+fn is_compiled(output: &Path, source_set: &str) -> bool {
+    let maven = match source_set {
+        "main" => "classes",
+        "test" => "test-classes",
+        _ => "",
+    };
+    // `jvmMain` is `classes/kotlin/jvm/main`.
+    let compilation = match SourceSetKind::of_name(source_set) {
+        SourceSetKind::Test => "test",
+        _ => "main",
+    };
+    let has = |directory: PathBuf| directory.is_dir();
+    if output.file_name().is_some_and(|name| name == "target") {
+        return !maven.is_empty() && has(output.join(maven));
+    }
+    let kotlin = output.join("classes/kotlin");
+    has(output.join("classes/java").join(source_set))
+        || has(kotlin.join(source_set))
+        || std::fs::read_dir(&kotlin).is_ok_and(|targets| {
+            targets
+                .flatten()
+                .any(|target| has(target.path().join(compilation)))
+        })
+}
+
 #[cfg(test)]
 mod combine_tests {
     use std::path::PathBuf;
@@ -696,6 +768,26 @@ mod combine_tests {
             model.missing_libraries_note(None).unwrap(),
             "these dependencies could not be found, so names that may come from them are not checked: a:one, b:two"
         );
+    }
+
+    #[test]
+    fn sources_that_a_build_still_has_to_write_are_told_of() {
+        let root = std::env::temp_dir().join(format!("ka-generated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut model = model(root.to_str().unwrap(), "app");
+        let generated = root.join("build/generated/ksp/main/kotlin");
+        model.source_sets[0].directories.push(generated.clone());
+        assert_eq!(model.missing_sources_note(), None, "without any sources");
+        std::fs::create_dir_all(root.join("src/main/kotlin")).unwrap();
+        let note = model.missing_sources_note().unwrap();
+        assert!(note.ends_with("`semadex run generate` writes them: app"));
+        std::fs::create_dir_all(root.join("build/classes/kotlin/main")).unwrap();
+        assert_eq!(model.missing_sources_note(), None, "it was compiled");
+        std::fs::remove_dir_all(root.join("build")).unwrap();
+        assert!(model.missing_sources_note().is_some());
+        std::fs::create_dir_all(&generated).unwrap();
+        assert_eq!(model.missing_sources_note(), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

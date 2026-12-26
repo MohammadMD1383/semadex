@@ -50,6 +50,8 @@ pub struct Gaps {
     modules: FxHashSet<ModuleId>,
     /// `group:artifact` of the dependencies that were not found anywhere.
     missing: Vec<String>,
+    /// Modules whose generated sources aren't there yet.
+    ungenerated: Vec<String>,
 }
 
 impl Gaps {
@@ -68,24 +70,43 @@ impl Gaps {
                     _ => dependency,
                 })
                 .collect(),
+            ungenerated: {
+                let modules = project.ungenerated.iter();
+                let mut names: Vec<String> = modules
+                    .map(|module| project.graph.module(*module).name.clone())
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            },
         }
     }
 
     /// What the reader of a file's or the project's problems has to know: what wasn't checked.
     /// The Kotlin engine says it in the same words, so a project with both is told once.
-    pub fn note(&self) -> Option<String> {
+    pub fn notes(&self) -> Vec<String> {
         const NAMED: usize = 5;
-        if self.missing.is_empty() {
-            return None;
-        }
-        let named = self.missing[..self.missing.len().min(NAMED)].join(", ");
-        let more = match self.missing.len().saturating_sub(NAMED) {
-            0 => String::new(),
-            more => format!(" and {more} more"),
+        let some = |names: &[String]| {
+            let named = names[..names.len().min(NAMED)].join(", ");
+            match names.len().saturating_sub(NAMED) {
+                0 => named,
+                more => format!("{named} and {more} more"),
+            }
         };
-        Some(format!(
-            "these dependencies could not be found, so names that may come from them are not checked: {named}{more}"
-        ))
+        let mut notes = Vec::new();
+        if !self.missing.is_empty() {
+            notes.push(format!(
+                "these dependencies could not be found, so names that may come from them are not checked: {}",
+                some(&self.missing)
+            ));
+        }
+        if !self.ungenerated.is_empty() {
+            notes.push(format!(
+                "the build generates sources that aren't there yet, so names that may come from them are not checked; `semadex run generate` writes them: {}",
+                some(&self.ungenerated)
+            ));
+        }
+        notes
     }
 
     /// Takes out of a file's diagnostics what isn't certain.

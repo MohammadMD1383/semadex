@@ -73,7 +73,7 @@ fn is_synthetic_function_type(name: &str) -> bool {
 
 /// What kind of declaration a missing name needs.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum Wanted {
+pub(crate) enum Wanted {
     /// A type name.
     Classifier,
     /// A name on its own in an expression: a class, function or property
@@ -286,6 +286,12 @@ fn broken_imports(db: &RootDatabase, file: SourceFile, parse: &Parse) -> Vec<Dia
             {
                 return None;
             }
+            if let [kotlin, .., name] = segments
+                && kotlin.as_str() == "kotlin"
+                && is_synthetic_function_type(name.as_str())
+            {
+                return None;
+            }
             let known = (1..segments.len()).rev().find(|count| {
                 let start = Path::new(segments[..*count].iter().copied());
                 hir::resolve_import_path(db, file, &start) != Resolution::Unresolved
@@ -405,7 +411,12 @@ fn missing_name(
 }
 
 /// The qualified names an import could bring `name` in by.
-fn importable(db: &RootDatabase, file: SourceFile, name: Name, wanted: &Wanted) -> Vec<String> {
+pub(crate) fn importable(
+    db: &RootDatabase,
+    file: SourceFile,
+    name: Name,
+    wanted: &Wanted,
+) -> Vec<String> {
     let own_package = hir::file_item_tree(db, file).package.clone();
     let mut qualified = Vec::new();
     for package in hir::packages_declaring(db, file, name) {

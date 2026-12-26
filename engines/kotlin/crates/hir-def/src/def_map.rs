@@ -112,14 +112,8 @@ pub fn generated_sources_missing(db: &dyn SourceDatabase, from: SourceFile) -> b
     };
     let model = db.workspace().model(db);
     let seen = model.source_set(own).dependencies.iter().copied();
-    seen.chain([own]).any(|id| {
-        let source_set = model.source_set(id);
-        let output = &model.module(source_set.module).build_directory;
-        source_set
-            .directories
-            .iter()
-            .any(|directory| directory.starts_with(output) && !directory.is_dir())
-    })
+    seen.chain([own])
+        .any(|id| model.lacks_generated_sources(model.source_set(id)))
 }
 
 /// semadex: whether `location` is outside every class.
