@@ -13,7 +13,7 @@ use classfile::code::{Annotation, CodeClass, CodeField, CodeMethod, Constant};
 use classfile::signature::{BaseType, JType};
 use serde_json::{json, Value};
 
-use super::{names, Answer, Archive, Args, Pattern, Tools};
+use super::{mixins, names, Answer, Archive, Args, Pattern, Tools};
 
 const USAGE: &str = "api-diff OLD NEW [--severity all|suspicious|breaking] [--fail-on none|breaking|any] [--visibility public|all] [--package P]... [--exclude-package P]... [--used-by JAR]... [--limit N]; OLD and NEW are a jar, a folder of classes, a glob or group:artifact:version";
 
@@ -845,12 +845,15 @@ struct Touches {
     types: HashSet<String>,
     members: HashSet<(String, String, String)>,
     declares: HashSet<(String, String)>,
+    /// What a mixin names; `None` when it is none.
+    mixin: Option<Vec<mixins::Target>>,
 }
 
 impl Consumer {
     fn read(archives: &[Archive]) -> Consumer {
         let mut out = Consumer::default();
         for a in archives {
+            let names = mixins::Names::read(&a.path);
             a.each(&mut |c, _| {
                 let mut types = HashSet::new();
                 let mut members = HashSet::new();
@@ -898,7 +901,12 @@ impl Consumer {
                 c.methods.iter().for_each(|m| mention(&m.descriptor));
                 c.fields.iter().for_each(|f| mention(&f.descriptor));
                 c.annotations.iter().for_each(|a| mention(&a.desc));
+                let mixin = mixins::targets(&c, &names).map(|(classes, members)| {
+                    classes.iter().for_each(|n| mention(&format!("L{n};")));
+                    members
+                });
                 out.classes.push(Touches {
+                    mixin,
                     supers: c.super_name.iter().chain(&c.interfaces).cloned().collect(),
                     name: c.name,
                     access: c.access,
@@ -952,6 +960,10 @@ impl Consumer {
                     .members
                     .iter()
                     .any(|(owner, n, d)| n == name && key(d) == key(desc) && is_a(owner, &f.class));
+                let mixed = c.mixin.iter().flatten().any(|t| {
+                    let same = |d: &String| key(d) == key(desc);
+                    t.name == *name && t.desc.as_ref().is_none_or(same) && is_a(&t.owner, &f.class)
+                });
                 let below = name != "<init>" && c.name != f.class && is_a(&c.name, &f.class);
                 let mine = c.declares.contains(&(name.clone(), key(desc)));
                 let missing = matches!(
@@ -959,7 +971,7 @@ impl Consumer {
                     "INTERFACE_METHOD_ADDED" | "ABSTRACT_METHOD_ADDED" | "ABSTRACT_ADDED"
                 ) && c.access & (acc::ABSTRACT | acc::INTERFACE) == 0
                     && !mine;
-                called || (below && (mine || missing))
+                called || mixed || (below && (mine || missing))
             }
         };
         let found = self.classes.iter().filter(|c| touches(c));
@@ -982,6 +994,13 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
         cx.find(given)?.into_iter().map(Archive::open).collect()
     };
     let (a, b) = (open(&sides[0])?, open(&sides[1])?);
+    let mut archives = Vec::new();
+    for c in &consumers {
+        archives.extend(open(c)?);
+    }
+    let consumer = Consumer::read(&archives);
+    // Mixins reach what is private. Of that, only what they name is left below.
+    let all = all || consumer.classes.iter().any(|c| c.mixin.is_some());
     let (old, new) = (Api::read(&a, all), Api::read(&b, all));
     for (api, given) in [(&old, &sides[0]), (&new, &sides[1])] {
         if api.classes.is_empty() {
@@ -1009,11 +1028,6 @@ pub fn run(cx: &Tools, args: Vec<String>) -> anyhow::Result<Answer> {
             && !not.iter().any(|n| within(&package, n))
     });
     if !consumers.is_empty() {
-        let mut archives = Vec::new();
-        for c in &consumers {
-            archives.extend(open(c)?);
-        }
-        let consumer = Consumer::read(&archives);
         for f in &mut found {
             f.used_by = consumer.sites(f, &old, &new);
         }

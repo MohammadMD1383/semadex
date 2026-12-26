@@ -68,7 +68,7 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/java-analyzer/src/{handlers,proto,config,main,global_state}.rs`: `workspaceSymbol/resolve`, so that a
   search doesn't write the source of every library class it lists.
 - `java/crates/java-analyzer/src/tools/`, `main.rs`, `global_state.rs`: the request `semadex/task`, questions about
-  libraries ported from jdx (API diff, `since`, uses, samples, text, resources, name mappings, metadata of mods, data flow
+  libraries ported from jdx (API diff, also for what mixins name, `since`, uses, samples, text, resources, name mappings, metadata of mods, data flow
   and more). For it: `pool_uses` and `flow.rs` in `java/crates/decompiler/src/`, line numbers in
   `java/crates/classfile/src/code.rs`, and `binary_jar` in `java/crates/project-model/src/sources.rs`.
 - `java/crates/classfile/src/zip_file.rs`: archives are read in pieces of 64 KB.
