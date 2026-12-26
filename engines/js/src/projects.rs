@@ -2,6 +2,7 @@
 
 use crate::compat::{Configs, WithAdded};
 use crate::uncovered::{self, Added};
+use crate::pnp::{self, WithPackages};
 use crate::{renamed, text};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,7 +17,12 @@ const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 const CONFIGS: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 
 pub fn file_system() -> Arc<dyn FS> {
-    Arc::new(Configs(Arc::new(WithAdded(Arc::new(bundled::wrap_fs(osvfs::fs()))))))
+    Arc::new(Configs(Arc::new(WithAdded(disk()))))
+}
+
+/// The disk, with TypeScript's own declarations and the packages that Yarn keeps in archives.
+fn disk() -> Arc<dyn FS> {
+    Arc::new(bundled::wrap_fs(WithPackages(Arc::new(osvfs::fs()))))
 }
 
 /// What a config says, of which much can come from the ones it extends.
@@ -64,7 +70,7 @@ fn read_config(config: &Path) -> Option<Config> {
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
-    let host = Host { fs: Arc::new(Configs(Arc::new(bundled::wrap_fs(osvfs::fs())))), dir: config.parent()?.to_string_lossy().into_owned() };
+    let host = Host { fs: Arc::new(Configs(disk())), dir: config.parent()?.to_string_lossy().into_owned() };
     let name = config.to_string_lossy();
     let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&name, None, None, &host, None);
     let options = &parsed?.parsed_config;
@@ -86,6 +92,7 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
 
 fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
     let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
+    let mut packages = Vec::new();
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
@@ -95,8 +102,11 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
             files.insert(p, Vec::new());
         } else if crate::graph::is_mixed(&p) {
             components.push(p);
+        } else if p.ends_with("package.json") {
+            packages.extend(p.parent().map(Path::to_owned));
         }
     }
+    pnp::load(root, &packages);
     let mut read: HashMap<PathBuf, Config> = HashMap::new();
     while let Some(c) = configs.pop() {
         if read.contains_key(&c) {
@@ -255,6 +265,14 @@ impl Projects {
 
     pub fn loaded(&mut self, config: &Path) {
         self.loaded.insert(config.to_owned());
+    }
+
+    /// After packages came or went. Gives the package.json files.
+    pub fn forget(&mut self) -> Vec<PathBuf> {
+        self.files = None;
+        self.loaded.clear();
+        self.done.clear();
+        pnp::manifests()
     }
 
     /// Forgets what `didChangeWatchedFiles` may have made untrue.

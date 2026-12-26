@@ -181,6 +181,9 @@ pub struct SourceSet {
     pub dependencies: Vec<SourceSetId>,
     pub libraries: Vec<Library>,
     pub classpath: Classpath,
+    /// semadex: `group:artifact` of the libraries the build couldn't find,
+    /// when it names them.
+    pub unresolved: Vec<String>,
     /// What its Kotlin compilation tells the compiler; the defaults when
     /// the build didn't say.
     pub compiler: CompilerOptions,
@@ -315,6 +318,36 @@ pub fn project_json_in(root: &Path) -> PathBuf {
 }
 
 impl ProjectModel {
+    /// semadex: what isn't checked because libraries are missing, for the
+    /// reader of what is.
+    pub fn missing_libraries_note(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        const UNCHECKED: &str = "so names that may come from them are not checked";
+        // What isn't for the JVM has no jars to look for.
+        let mut lacking = self
+            .source_sets
+            .iter()
+            .filter(|set| set.classpath == Classpath::Partial && set.platform == Platform::Jvm)
+            .peekable();
+        lacking.peek()?;
+        let mut missing: Vec<&str> = lacking
+            .flat_map(|set| set.unresolved.iter().map(String::as_str))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Some(format!("not all libraries are known, {UNCHECKED}"));
+        }
+        let named = missing[..missing.len().min(NAMED)].join(", ");
+        let more = match missing.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Some(format!(
+            "these dependencies could not be found, {UNCHECKED}: {named}{more}"
+        ))
+    }
+
     /// The Gradle export when there is one (or `project_json` overrides
     /// where it is read from), else the POMs of a Maven build, else
     /// directory conventions.
@@ -543,6 +576,7 @@ mod combine_tests {
             dependencies,
             libraries: Vec::new(),
             classpath: Classpath::Complete,
+            unresolved: Vec::new(),
             compiler: CompilerOptions::default(),
         };
         ProjectModel::new(
@@ -560,6 +594,26 @@ mod combine_tests {
             ],
             None,
         )
+    }
+
+    #[test]
+    fn missing_libraries_are_named_once() {
+        let mut model = model("/first", "a");
+        assert_eq!(model.missing_libraries_note(), None);
+        for set in &mut model.source_sets {
+            set.classpath = Classpath::Partial;
+        }
+        assert_eq!(
+            model.missing_libraries_note().unwrap(),
+            "not all libraries are known, so names that may come from them are not checked"
+        );
+        for set in &mut model.source_sets {
+            set.unresolved = vec!["b:two".to_owned(), "a:one".to_owned()];
+        }
+        assert_eq!(
+            model.missing_libraries_note().unwrap(),
+            "these dependencies could not be found, so names that may come from them are not checked: a:one, b:two"
+        );
     }
 
     #[test]

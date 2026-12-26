@@ -47,7 +47,7 @@ use syntax::{Language, TextRange};
 
 use crate::ty::Ty;
 
-pub use completion::{CompletionScope, PLACEHOLDER, Qualifier, completion_scope};
+pub use completion::{CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type};
 pub use fit::Fit;
 pub use local_usage::{LocalFinding, local_findings};
 pub use units::{BodyUnit, FileUnits, file_units, infer_body};

@@ -94,6 +94,10 @@ fn package(module: &str) -> Option<&str> {
 /// Imports of packages that are there only because another package needs them. They can be gone,
 /// or have another version, after the next install.
 fn undeclared(f: &File, root: &Path) -> Vec<Value> {
+    // Yarn's map tells: such an import is an error there.
+    if crate::pnp::is_used() {
+        return Vec::new();
+    }
     let mut found: Vec<(P<Node>, &str)> = Vec::new();
     for &m in f.file.imports() {
         let Some(name) = package(m.text()) else { continue };

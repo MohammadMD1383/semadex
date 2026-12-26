@@ -176,7 +176,7 @@ fn edits_made_by_other_tools_are_seen_at_once() {
     p.write("b.toy", "def three\n");
     let (code, out, _) = p.run(&["check", "--all"]);
     assert_eq!(code, 1);
-    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n1 errors in 2 files"), "{out}");
+    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n") && out.contains("\n1 errors in 2 files"), "{out}");
     assert_eq!(p.run(&["check", "--all", "--fail-on", "warning"]).0, 1);
     p.write("new.toy", "def two\n");
     assert_eq!(p.run(&["check", "a.toy"]).0, 0);
@@ -220,6 +220,18 @@ fn a_refactoring_takes_a_range_and_a_name() {
     assert!(out.starts_with("changed a.toy\n1 new errors:\nb.toy:2:"), "{out}");
     assert_eq!(p.read("a.toy"), "def part\n");
     assert_eq!(p.run(&["fixes", "b.toy:2-1"]).0, 3);
+}
+
+#[test]
+fn a_problem_says_which_fix_to_take() {
+    let p = Project::new();
+    p.write("a.toy", "def one\nuse two\nuse gone\n");
+    let (_, out, _) = p.run(&["check", "a.toy"]);
+    assert!(out.starts_with("a.toy:3:5: error: `gone` is not declared [unknown]\n  fix 1: Declare it\nTo take a fix: fixes a.toy:3:5 with pick 1 and apply\n"), "{out}");
+    let v: Value = serde_json::from_str(&p.run(&["check", "a.toy", "--json"]).1).unwrap();
+    assert_eq!(v["items"][0]["fixes"], json!([{"n": 1, "title": "Declare it"}]));
+    p.ok(&["fixes", "a.toy:3:5", "--pick", "1", "--apply"]);
+    assert_eq!(p.read("a.toy"), "def one\nuse two\nuse def it\n");
 }
 
 #[test]

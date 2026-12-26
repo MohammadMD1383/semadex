@@ -12,12 +12,13 @@ mod inline;
 mod lint;
 mod members;
 mod moving;
+pub use moving::package;
 mod project;
 mod rewrite;
 mod scope;
 mod types;
 
-use crate::{Answer, Engine, failure, text};
+use crate::{Answer, Engine, failure, pnp, text};
 pub use fixes::at as node_at;
 pub use scope::walk;
 use scope::Selection;
@@ -254,6 +255,15 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
             found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": changes(f, uri, x.edits)})).collect::<Vec<_>>()
         })?;
         out.extend(more);
+    }
+    let file = text::path_of(uri).unwrap_or_default();
+    let refused = |a: &Value| {
+        let from = a["title"].as_str().and_then(|t| t.strip_prefix("Add import from \"")?.strip_suffix('"'));
+        from.is_some_and(|m| !pnp::may_import(&file, m))
+    };
+    if out.iter().any(refused) {
+        // The one for all imports could choose a refused one.
+        out.retain(|a| !refused(a) && a["title"] != "Add all missing imports");
     }
     if !wanted("refactor") {
         return Ok(out.into());

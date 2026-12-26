@@ -16,11 +16,14 @@
 
 mod class_file;
 pub mod decompile;
+mod hidden;
 mod java;
 mod jvm_descriptor;
 mod kotlin;
 mod protobuf;
 mod signature;
+
+pub use hidden::give_hidden_members;
 
 use std::io::Read;
 use std::path::Path;
@@ -518,6 +521,9 @@ impl std::fmt::Display for ReadError {
 pub enum ClassContents {
     Class(LibraryClass),
     PackageMembers(PackageMembers),
+    /// semadex: a Java class that isn't public, for what public ones have
+    /// from it.
+    Hidden(LibraryClass),
     /// Synthetic, private, local, or not a class at all.
     Nothing,
 }
@@ -529,6 +535,7 @@ pub fn read_jar(path: &Path) -> Result<JarContents, ReadError> {
     let mut archive =
         zip::ZipArchive::new(file).map_err(|error| ReadError::Zip(error.to_string()))?;
     let mut contents = JarContents::default();
+    let mut hidden = Vec::new();
     let mut bytes = Vec::new();
     for index in 0..archive.len() {
         let Ok(mut entry) = archive.by_index(index) else {
@@ -554,7 +561,7 @@ pub fn read_jar(path: &Path) -> Result<JarContents, ReadError> {
                     ClassContents::PackageMembers(members) => {
                         contents.package_members.push(members)
                     }
-                    ClassContents::Nothing => {}
+                    ClassContents::Hidden(_) | ClassContents::Nothing => {}
                 }
             }
             continue;
@@ -562,9 +569,11 @@ pub fn read_jar(path: &Path) -> Result<JarContents, ReadError> {
         match read_class(&bytes) {
             ClassContents::Class(class) => contents.classes.push(class),
             ClassContents::PackageMembers(members) => contents.package_members.push(members),
+            ClassContents::Hidden(class) => hidden.push(class),
             ClassContents::Nothing => {}
         }
     }
+    hidden::give_hidden_members(&mut contents.classes, hidden);
     Ok(contents)
 }
 

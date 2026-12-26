@@ -151,16 +151,31 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
-    /// semadex: modules that miss classes: generated ones, those of a dependency that was not
-    /// found anywhere, and all of these a module they depend on misses.
-    pub fn incomplete_modules(&self) -> FxHashSet<base_db::ModuleId> {
+    fn missing(&self) -> impl Iterator<Item = &UnresolvedDep> {
         let is_here = |dep: &UnresolvedDep| {
             self.coordinates
                 .iter()
                 .any(|(_, group, artifact)| *group == dep.group && *artifact == dep.artifact)
         };
-        let missing = self.unresolved.iter().filter(|dep| !is_here(dep));
-        let mut incomplete: FxHashSet<base_db::ModuleId> = missing
+        self.unresolved.iter().filter(move |dep| !is_here(dep))
+    }
+
+    /// semadex: `group:artifact` of every dependency that was not found anywhere.
+    pub fn missing_dependencies(&self) -> Vec<String> {
+        let named = self.missing();
+        let mut all: Vec<String> = named
+            .map(|dep| format!("{}:{}", dep.group, dep.artifact))
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// semadex: modules that miss classes: generated ones, those of a dependency that was not
+    /// found anywhere, and all of these a module they depend on misses.
+    pub fn incomplete_modules(&self) -> FxHashSet<base_db::ModuleId> {
+        let mut incomplete: FxHashSet<base_db::ModuleId> = self
+            .missing()
             .map(|dep| dep.module)
             .chain(self.ungenerated.iter().copied())
             .collect();

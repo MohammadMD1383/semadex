@@ -24,6 +24,30 @@ pub fn override_family(db: &dyn SourceDatabase, member: ItemLocation) -> Vec<Ite
     let name = item.name;
     let mut roots = vec![member];
     roots.extend(Types::new(db, file).overridden(member));
+    // semadex: a class can take the member from two places, which are bound
+    // together then: all of the other's are part of the family too.
+    let mut family = Vec::new();
+    loop {
+        let known = roots.len();
+        for more in family_of(db, name, ItemLocation::in_file(file, class), &mut roots) {
+            if !family.contains(&more) {
+                family.push(more);
+            }
+        }
+        if roots.len() == known {
+            return family;
+        }
+    }
+}
+
+/// What overrides one of `roots`, and they. What else those override is
+/// added to `roots`.
+fn family_of(
+    db: &dyn SourceDatabase,
+    name: Name,
+    class: ItemLocation,
+    roots: &mut Vec<ItemLocation>,
+) -> Vec<ItemLocation> {
     let root_classes: Vec<ItemLocation> = roots
         .iter()
         .filter_map(|root| {
@@ -33,7 +57,7 @@ pub fn override_family(db: &dyn SourceDatabase, member: ItemLocation) -> Vec<Ite
                 item: parent,
             })
         })
-        .chain(std::iter::once(ItemLocation::in_file(file, class)))
+        .chain(std::iter::once(class))
         .collect();
     let mut family = roots.clone();
     for subclass in workspace_subclasses(db, &root_classes) {
@@ -44,11 +68,16 @@ pub fn override_family(db: &dyn SourceDatabase, member: ItemLocation) -> Vec<Ite
         let subclass_tree = file_item_tree(db, subclass_file);
         for candidate in subclass_tree.named(Some(subclass.item), name) {
             let candidate = ItemLocation::in_file(subclass_file, *candidate);
-            let overrides_a_root = types
-                .overridden(candidate)
-                .iter()
-                .any(|overridden| roots.contains(overridden));
-            if overrides_a_root && !family.contains(&candidate) {
+            let overridden = types.overridden(candidate);
+            if !overridden.iter().any(|one| roots.contains(one)) {
+                continue;
+            }
+            for one in overridden {
+                if !roots.contains(&one) {
+                    roots.push(one);
+                }
+            }
+            if !family.contains(&candidate) {
                 family.push(candidate);
             }
         }

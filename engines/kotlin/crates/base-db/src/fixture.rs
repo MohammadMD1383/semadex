@@ -220,6 +220,7 @@ fn model_of(files: &[FixtureFile]) -> ProjectModel {
             None => {
                 let id = SourceSetId(source_sets.len() as u32);
                 source_sets.push(ModelSourceSet {
+                    unresolved: Vec::new(),
                     id,
                     module: ModuleId(module_index as u32),
                     name: file.set.clone(),
@@ -327,6 +328,7 @@ class Int : Number(), Comparable<Int> {
     fun plus(other: Int): Int = TODO()
 }
 class Long : Number()
+annotation class Suppress(vararg val names: String)
 abstract class Number
 class Boolean
 class Unit
@@ -384,6 +386,9 @@ fun println(message: Any?) {}
 fun println(message: Int) {}
 data class Pair<out A, out B>(val first: A, val second: B)
 infix fun <A, B> A.to(that: B): Pair<A, B> = TODO()
+//- /lib/kotlin/jvm/JvmName.kt
+package kotlin.jvm
+annotation class JvmName(val name: String)
 //- /lib/kotlin/collections/Collections.kt
 package kotlin.collections
 interface Iterable<out T>

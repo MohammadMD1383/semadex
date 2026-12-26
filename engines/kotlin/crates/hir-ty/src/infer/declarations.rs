@@ -94,6 +94,11 @@ pub(crate) struct Inferrer<'db> {
     pub(super) depth: u32,
     /// How many scopes of unknown shape enclose the walk.
     uncertain_scopes: u32,
+    /// semadex: what the plain `return`s of the function around gave.
+    pub(super) returned: Vec<Ty>,
+    /// semadex: classes whose Java statics are in scope though `this` isn't:
+    /// the supertypes of `object : Base(…)`, in the arguments.
+    pub(super) static_scopes: Vec<ItemLocation>,
     /// For completion: the position whose scope to capture.
     pub(super) probe: Option<super::completion::Probe>,
     /// What a plain `return` returns from, innermost last.
@@ -170,6 +175,8 @@ impl<'db> Inferrer<'db> {
             result: InferenceResult::default(),
             depth: 0,
             // A script's implicit receivers (Gradle's DSL) aren't modelled.
+            static_scopes: Vec::new(),
+            returned: Vec::new(),
             uncertain_scopes: u32::from(is_whole_file && is_script(parse)),
             probe: None,
             return_targets: Vec::new(),
@@ -1058,6 +1065,11 @@ impl<'db> Inferrer<'db> {
             Some(class) => self.push_class_receivers(class),
             None => 0,
         };
+        // semadex: a local class's members aren't modelled.
+        let is_local = pushed == 0;
+        if is_local {
+            self.enter_uncertain_scope();
+        }
         self.push_scope_of(ScopeKind::ConstructorParameters);
         for child in named_children(node) {
             match child.kind() {
@@ -1068,6 +1080,9 @@ impl<'db> Inferrer<'db> {
             }
         }
         self.pop_scope();
+        if is_local {
+            self.leave_uncertain_scope();
+        }
         for _ in 0..pushed {
             self.pop_receiver();
         }
@@ -1086,6 +1101,15 @@ impl<'db> Inferrer<'db> {
                 .type_child(*parameter)
                 .map(|written| self.written_type(written))
                 .unwrap_or(Ty::Unknown);
+            // semadex: `vararg val x: T` is an array.
+            let is_vararg = named_children(*parameter)
+                .filter(|child| child.kind() == "modifiers")
+                .flat_map(named_children)
+                .any(|modifier| has_token(modifier, "vararg"));
+            let ty = match is_vararg {
+                true => self.vararg_array(&ty),
+                false => ty,
+            };
             if let Some(name) =
                 named_children(*parameter).find(|child| child.kind() == "simple_identifier")
             {
@@ -1265,11 +1289,22 @@ impl<'db> Inferrer<'db> {
         let body = named_children(node).find(|child| child.kind() == "function_body");
         self.return_targets
             .push(ReturnTarget::Function(return_type.clone()));
+        let outer_returned = std::mem::take(&mut self.returned);
         let result = match body {
             Some(body) => self.function_body(body, return_type.as_ref()),
             None => return_type.clone().unwrap_or(Ty::Unknown),
         };
         self.return_targets.pop();
+        let returned = std::mem::replace(&mut self.returned, outer_returned);
+        // `fun next() = apply { index++; return this }`.
+        let result = match (&return_type, body) {
+            (None, Some(body)) if !returned.is_empty() && !has_token(body, "{") => {
+                let mut ways = vec![result];
+                ways.extend(returned);
+                self.types.common_type(&ways)
+            }
+            _ => result,
+        };
         self.pop_scope();
         if pushed_receiver {
             self.pop_receiver();
@@ -1318,7 +1353,12 @@ impl<'db> Inferrer<'db> {
         } else {
             vec![statements]
         };
+        let mut skipped = None;
         for statement in each {
+            if skipped == Some(statement) {
+                continue;
+            }
+            skipped = loose_body(statement);
             let ty = self.statement(statement);
             end = match (end, &ty) {
                 (BlockEnd::Unreachable, _) | (_, Ty::Nothing { nullable: false }) => {
@@ -1533,7 +1573,12 @@ impl<'db> Inferrer<'db> {
             return self.statement(node);
         }
         let mut last = self.types.builtin("Unit");
+        let mut skipped = None;
         for statement in named_children(node) {
+            if skipped == Some(statement) {
+                continue;
+            }
+            skipped = loose_body(statement);
             last = self.statement(statement);
         }
         last
@@ -1749,6 +1794,17 @@ fn ancestor_spanning(node: SyntaxNode<'_>, range: TextRange) -> Option<SyntaxNod
 
 /// A primary-constructor parameter's kind: `val`/`var` makes it a property
 /// too.
+/// semadex: the body of a `for` without braces on the next line, which the
+/// grammar puts after the loop.
+pub(super) fn loose_body(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let is_loop = node.kind() == "for_statement";
+    let has_body = named_children(node).any(|child| child.kind() == "control_structure_body");
+    if !is_loop || has_body || has_token(node, ";") {
+        return None;
+    }
+    node.next_named_sibling()
+}
+
 fn class_parameter_kind(parameter: SyntaxNode<'_>) -> LocalKind {
     match ClassParameter::new_unchecked(parameter).binding() {
         ParameterBinding::None => LocalKind::Parameter,

@@ -200,6 +200,11 @@ fn main() {
                 json!({"changes": changes})
             }
             // Extracts the lines of a range, whatever that may mean here.
+            // What isn't declared gets declared where it is used.
+            "textDocument/codeAction" if p["context"]["only"] == json!(["quickfix"]) => {
+                let declare = |d: &Value| json!({"title": "Declare it", "kind": "quickfix", "data": {"uri": uri, "range": d["range"], "newName": "it"}});
+                p["context"]["diagnostics"].as_array().into_iter().flatten().map(declare).collect()
+            }
             "textDocument/codeAction" if p["range"]["start"] != p["range"]["end"] && p["context"]["only"].is_null() => json!([
                 {"title": "Extract", "kind": "refactor.extract", "data": {"uri": uri, "range": p["range"], "newName": "part"}},
                 {"title": "Inline", "kind": "refactor.inline", "disabled": {"reason": "nothing is declared here"}},

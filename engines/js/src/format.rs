@@ -4,8 +4,8 @@
 use crate::{Engine, failure, text};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Stdio;
 
 struct Tool {
     name: &'static str,
@@ -47,26 +47,23 @@ fn configured(file: &Path, root: &Path) -> Option<&'static Tool> {
     })
 }
 
-fn installed(name: &str, file: &Path) -> Option<PathBuf> {
-    file.ancestors().skip(1).map(|d| d.join("node_modules/.bin").join(name)).find(|p| p.exists())
-}
-
 pub fn with_project_tool(e: &Engine, uri: &str) -> Option<Result<Value, Value>> {
     let file = text::path_of(uri)?;
     let tool = configured(&file, e.root())?;
     let content = e.text(uri)?;
-    Some(run(tool, &file, &content).map_err(failure).map(|new| {
+    Some(run(tool, e.root(), &file, &content).map_err(failure).map(|new| {
         if new == content { json!([]) } else { json!([{"range": text::range(&content, 0, content.len()), "newText": new}]) }
     }))
 }
 
-fn run(tool: &Tool, file: &Path, content: &str) -> Result<String, String> {
+fn run(tool: &Tool, root: &Path, file: &Path, content: &str) -> Result<String, String> {
     let name = tool.name;
-    let program = installed(name, file)
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    let mut program = crate::pnp::program(root, dir, name)
         .ok_or_else(|| format!("this project formats with {name}, which is not installed; install its packages first"))?;
-    let mut child = Command::new(program)
+    let mut child = program
         .args((tool.arguments)(&file.to_string_lossy()))
-        .current_dir(file.parent().unwrap_or(Path::new("/")))
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

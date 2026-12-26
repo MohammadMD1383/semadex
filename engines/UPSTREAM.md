@@ -96,6 +96,23 @@ List every change to engine code here, so upstream fixes can still be merged.
   Salsa cancelled in a cycle stayed cancelled for ever, with all that need it. The next request clears that.
 - `kotlin/crates/hir-ty/src/{members,signature}.rs`: a class of a library in the type of a declaration from
   another source set is the one of the source set that asks, as the two can use different versions.
+- `kotlin/crates/ide/src/diagnostics/{mod,imports}.rs`: `unresolved-reference` is on by default. An import is
+  judged by what its package or class has, and what an unbuilt project may generate is a warning. For it many
+  names had to be found that were not: `hir-def/src/{resolver,def_map}.rs` (star imports of enums, inherited
+  members of objects, `INVISIBLE_` suppressions, partly known libraries), `hir-def/src/item_tree/lower_kotlin.rs`
+  (`vararg val`), `hir-ty/src/{lower,members,signature}.rs` (Java statics and views of Kotlin classes, annotation
+  values) and `hir-ty/src/infer/*.rs` (level order of calls, SAM receivers, casts, contracts, Gradle's `Action`).
+- `kotlin/crates/classfile/src/{hidden,java,lib}.rs`, `hir-def/src/{library,library_tree_store}.rs`: a public class
+  has the members of superclasses that aren't public (`StringBuilder.setLength`). `INDEX_REVISION` has to grow
+  when the same archive gives other declarations.
+- `kotlin/crates/hir-def/src/resolver.rs`: a class can extend one named with its package (`: a.b.Base()`).
+- `kotlin/crates/hir-ty/src/infer/completion.rs`: `expression_type`, which doesn't lose the class around.
+- `kotlin/crates/hir-ty/src/overrides.rs`: a class that takes a member from two interfaces binds all that
+  implement either, for renames and signatures.
+- `java/crates/java-analyzer/src/{gaps,global_state}.rs`, `java/crates/project-model/src/lib.rs`,
+  `kotlin/crates/project-model/src/{lib,project_json}.rs`, `kotlin/crates/kotlin-analyzer/src/server/mod.rs`,
+  `kotlin/editors/gradle/kotlin-analyzer.init.gradle`: `semadex/note` names the libraries the build didn't find.
+  Without the Android SDK the classpath of Android code counts as partly known.
 
 ## Not a fork: `js/`
 

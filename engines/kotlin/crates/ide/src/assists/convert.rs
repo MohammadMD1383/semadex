@@ -575,7 +575,7 @@ fn template(context: &Context<'_>) -> Option<Offer> {
         || context
             .type_of(parts[0])
             .is_some_and(|ty| context.written(&ty).0 == "String");
-    if !starts_as_text || !parts.iter().any(|p| is_text(p)) {
+    if !starts_as_text || !parts.iter().any(&is_text) {
         return None;
     }
     let mut pieces: Vec<(String, bool)> = Vec::new();

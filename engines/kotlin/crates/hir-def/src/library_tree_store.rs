@@ -54,7 +54,11 @@ struct MadeFor {
 impl MadeFor {
     fn of(source: &LibrarySource, stamp: ArchiveStamp) -> MadeFor {
         MadeFor {
-            server: env!("CARGO_PKG_VERSION").to_owned(),
+            server: format!(
+                "{}+{}",
+                env!("CARGO_PKG_VERSION"),
+                crate::library::INDEX_REVISION
+            ),
             library: format!("{source:?}"),
             stamp: format!("{stamp:?}"),
         }

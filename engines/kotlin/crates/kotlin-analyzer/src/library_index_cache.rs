@@ -89,7 +89,7 @@ impl MadeFor {
             .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|since| (since.as_secs(), since.subsec_nanos()));
         MadeFor {
-            server: env!("CARGO_PKG_VERSION").to_owned(),
+            server: format!("{}+{}", env!("CARGO_PKG_VERSION"), hir::INDEX_REVISION),
             archive: source.archive.to_string_lossy().into_owned(),
             kind: format!("{:?}", source.kind),
             sources: source

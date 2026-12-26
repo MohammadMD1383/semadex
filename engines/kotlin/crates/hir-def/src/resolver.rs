@@ -9,7 +9,9 @@ use intern::{Name, Path};
 use rustc_hash::FxHashMap;
 
 use crate::def_map::{classpath_complete, package_exists, visible_top_level};
-use crate::item_tree::{ImportTarget, ItemId, Modifiers, Signature, TypeRef};
+use crate::item_tree::{
+    ClassKind, ImportTarget, Item, ItemId, ItemKind, Modifiers, Signature, TypeRef,
+};
 use crate::{ItemContainer, ItemLocation, file_item_source_map, file_item_tree, item_tree};
 
 /// Kotlin's own default imports.
@@ -53,14 +55,26 @@ pub fn default_imports_visible(db: &dyn SourceDatabase, from: SourceFile) -> boo
     ["kotlin", "java.lang"]
         .iter()
         .all(|package| package_exists(db, from, &Path::parse(package)))
+        && (classpath_complete(db, from) || standard_library_visible(db, from))
 }
 
-/// Whether what `from` sees beyond its own sources is known whole: its
-/// classpath was resolved completely, the default imports' packages are
-/// visible, and every star import resolves. Otherwise any name may come
-/// from what's missing, so nothing found for one is a fact.
+/// semadex: whether the Kotlin standard library itself is there: others
+/// have a `kotlin` package too.
+fn standard_library_visible(db: &dyn SourceDatabase, from: SourceFile) -> bool {
+    let visible = |package: &str, name: &str| {
+        !visible_top_level(db, from, &Path::parse(package), Name::new(name)).is_empty()
+    };
+    visible("kotlin", "let") && visible("kotlin.collections", "listOf")
+}
+
+/// Whether what `from` sees beyond its own sources is known whole: the
+/// default imports' packages are visible, and every star import resolves.
+/// Otherwise any name may come from what's missing, so nothing found for
+/// one is a fact.
 pub fn imported_scope_known(db: &dyn SourceDatabase, from: SourceFile) -> bool {
-    if !classpath_complete(db, from) || !default_imports_visible(db, from) {
+    // semadex: with a library missing, only what is imported from it is
+    // unknown: names come from it by an import, which then doesn't resolve.
+    if !default_imports_visible(db, from) {
         return false;
     }
     file_item_tree(db, from)
@@ -249,7 +263,7 @@ pub fn top_level_levels(
     levels.push(visible_top_level(db, file, &tree.package, name));
     let mut from_star_imports = Vec::new();
     for import in tree.imports.iter() {
-        if import.target == ImportTarget::Everything {
+        if import.target == ImportTarget::Everything && !gives_way(&import.path, name) {
             from_star_imports.extend(visible_top_level(db, file, &import.path, name));
             from_star_imports.extend(class_star_import(db, file, &import.path, name));
         }
@@ -264,6 +278,11 @@ pub fn top_level_levels(
         );
     }
     levels.into()
+}
+
+/// semadex: `Array` stays Kotlin's under `import java.lang.reflect.*`.
+fn gives_way(package: &Path, name: Name) -> bool {
+    name.as_str() == "Array" && package.to_string() == "java.lang.reflect"
 }
 
 fn classifiers_in_package(
@@ -307,7 +326,9 @@ fn class_star_import(
         .iter()
         .filter(|child| {
             let item = tree.item(**child);
-            item.modifiers.contains(Modifiers::STATIC) || item.kind.is_classifier()
+            item.modifiers.contains(Modifiers::STATIC)
+                || item.kind.is_classifier()
+                || item.kind == ItemKind::EnumEntry
         })
         .map(|child| ItemLocation {
             container: class.container,
@@ -348,6 +369,14 @@ fn walk_members(
         // names the method `ContextCompat` declares.
         if members.is_empty() && is_last {
             members = HierarchyWalk::new(db).inherited_statics(file, container, *name);
+        }
+        // semadex: and an object's members: `import Builder.eq`.
+        let is_object = matches!(
+            tree.item(container.item).kind,
+            ItemKind::Class(ClassKind::Object | ClassKind::CompanionObject)
+        );
+        if members.is_empty() && is_last && is_object {
+            members = HierarchyWalk::new(db).inherited(file, container, *name, |_| true);
         }
         if members.is_empty() {
             return Resolution::Unresolved;
@@ -472,6 +501,19 @@ impl<'db> HierarchyWalk<'db> {
         class: ItemLocation,
         name: Name,
     ) -> Vec<ItemLocation> {
+        self.inherited(from, class, name, |item| {
+            item.modifiers.contains(Modifiers::STATIC)
+        })
+    }
+
+    /// semadex: the members of the supertypes of `class` that `wanted` takes.
+    fn inherited(
+        &mut self,
+        from: SourceFile,
+        class: ItemLocation,
+        name: Name,
+        wanted: impl Fn(&Item) -> bool,
+    ) -> Vec<ItemLocation> {
         let mut found = Vec::new();
         let mut visited = vec![class];
         let mut frontier = vec![class];
@@ -487,7 +529,7 @@ impl<'db> HierarchyWalk<'db> {
                     let statics = tree
                         .named(Some(super_class.item), name)
                         .iter()
-                        .filter(|child| tree.item(**child).modifiers.contains(Modifiers::STATIC))
+                        .filter(|child| wanted(tree.item(**child)))
                         .map(|child| ItemLocation {
                             container: super_class.container,
                             item: *child,
@@ -547,11 +589,14 @@ impl<'db> HierarchyWalk<'db> {
         let path = supertype.path()?;
         let header_scope = file_item_tree(self.db, file).ancestors(class.item);
         let (&first, rest) = path.segments().split_first()?;
-        match self.resolve_simple_classifier(file, first, &header_scope)? {
-            Resolution::Declaration(location) => match self.walk_nested(file, location, rest) {
-                Resolution::Declaration(found) => Some(found),
-                _ => None,
-            },
+        // semadex: `: a.b.Base()` names the package.
+        let found = match self.resolve_simple_classifier(file, first, &header_scope) {
+            Some(Resolution::Declaration(location)) => self.walk_nested(file, location, rest),
+            None if !rest.is_empty() => self.resolve_classifier_by_package(file, &path),
+            _ => Resolution::Unresolved,
+        };
+        match found {
+            Resolution::Declaration(found) => Some(found),
             _ => None,
         }
     }
@@ -661,7 +706,7 @@ impl<'db> HierarchyWalk<'db> {
 
         let mut from_star_imports = Vec::new();
         for import in tree.imports.iter() {
-            if import.target != ImportTarget::Everything {
+            if import.target != ImportTarget::Everything || gives_way(&import.path, name) {
                 continue;
             }
             if package_exists(db, file, &import.path) {

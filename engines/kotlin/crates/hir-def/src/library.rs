@@ -7,9 +7,9 @@ use base_db::{
     ArchiveKind, ArchiveStamp, IndexedLibrary, IndexedPackage, LibraryPackage, LibrarySource,
     SourceDatabase,
 };
-use classfile::{ClassContents, LibraryClass, LibraryType, MemberKind, PackageMembers};
+use classfile::{ClassContents, ClassName, LibraryClass, LibraryType, MemberKind, PackageMembers};
 use intern::{Interned, Name, Path};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::TextRange;
 
 use crate::item_tree::{
@@ -17,6 +17,9 @@ use crate::item_tree::{
     Signature, TypeArgument, TypeParameter, TypeRef, TypeSegment, Variance, Visibility,
 };
 use crate::library_tree_store::KeptTree;
+
+/// semadex: goes up when the same archive gives other declarations.
+pub const INDEX_REVISION: u32 = 2;
 
 /// Where an archive entry's declarations belong (their package is the one
 /// they declare).
@@ -77,6 +80,8 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
         ArchiveKind::Jar => ArchiveKind::Jar,
     };
     let mut packages: FxHashMap<Path, IndexedPackage> = FxHashMap::default();
+    let mut hidden: Vec<(ClassName, u32)> = Vec::new();
+    let mut supertypes: FxHashSet<ClassName> = FxHashSet::default();
     for index in 0..archive.len() {
         let Some(name) = archive.name(index).map(str::to_owned) else {
             continue;
@@ -92,6 +97,7 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
         for contents in classfile::read_entry(&name, &bytes) {
             let (declared_package, names): (Path, Vec<Name>) = match contents {
                 ClassContents::Class(class) => {
+                    note_supertypes(&class, &mut supertypes);
                     let names = if class.name.classes.len() == 1 {
                         vec![class.name.simple_name()]
                     } else {
@@ -107,6 +113,11 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
                         .chain(members.type_aliases.iter().map(|alias| alias.name))
                         .collect();
                     (members.package.clone(), names)
+                }
+                ClassContents::Hidden(class) => {
+                    note_supertypes(&class, &mut supertypes);
+                    hidden.push((class.name, index as u32));
+                    continue;
                 }
                 ClassContents::Nothing => continue,
             };
@@ -125,6 +136,14 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
             }
         }
     }
+    // semadex: a class that isn't public is read when others extend it.
+    for (name, index) in hidden {
+        if supertypes.contains(&name)
+            && let Some(package) = packages.get_mut(&name.package)
+        {
+            package.entries.push(index);
+        }
+    }
     let mut packages: Vec<IndexedPackage> = packages
         .into_values()
         .filter(|package| !package.entries.is_empty())
@@ -138,6 +157,16 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
         packages,
         stamp: ArchiveStamp::of(&source.archive),
     })
+}
+
+fn note_supertypes(class: &LibraryClass, supertypes: &mut FxHashSet<ClassName>) {
+    for supertype in &class.supertypes {
+        if let LibraryType::Class { name, .. } = supertype
+            && name.package == class.name.package
+        {
+            supertypes.insert(name.clone());
+        }
+    }
 }
 
 /// A library package's declarations.
@@ -184,6 +213,7 @@ fn read_package(
     };
     let mut classes: Vec<LibraryClass> = Vec::new();
     let mut builtins: Vec<LibraryClass> = Vec::new();
+    let mut hidden: Vec<LibraryClass> = Vec::new();
     let mut members: Vec<PackageMembers> = Vec::new();
     for index in package.entries(db).iter() {
         let index = *index as usize;
@@ -202,10 +232,12 @@ fn read_package(
                 ClassContents::Class(class) => classes.push(class),
                 ClassContents::PackageMembers(part) if part.package != *own_package => {}
                 ClassContents::PackageMembers(part) => members.push(part),
+                ClassContents::Hidden(class) => hidden.push(class),
                 ClassContents::Nothing => {}
             }
         }
     }
+    classfile::give_hidden_members(&mut classes, hidden);
     // A class with both a class file and a built-ins entry is one class:
     // the class file wins.
     for class in builtins {
