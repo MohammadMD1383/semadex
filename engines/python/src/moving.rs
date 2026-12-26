@@ -16,7 +16,7 @@ use ty_project::{ProjectDatabase, SemanticDb as _};
 /// Files outside Python that name modules.
 const SETTINGS: &[&str] = &[
     "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", "mypy.ini", ".mypy.ini", "pyrightconfig.json", "ruff.toml", ".ruff.toml", "Procfile",
-    "Dockerfile", ".coveragerc", "docker-compose.yml", "alembic.ini", "noxfile.py", "MANIFEST.in", "README.md", "README.rst",
+    "Dockerfile", ".coveragerc", "docker-compose.yml", "alembic.ini", "noxfile.py", "MANIFEST.in",
 ];
 
 /// Changes to files, by path, and files that are new.
@@ -27,6 +27,12 @@ pub struct Change {
 }
 
 impl Change {
+    /// Takes the edits of one file out.
+    pub fn take(&mut self, file: File) -> imports::Edits {
+        let path = self.edits.iter().find(|(_, (f, _))| *f == file).map(|(p, _)| p.clone());
+        path.and_then(|p| self.edits.remove(&p)).map(|(_, e)| e).unwrap_or_default()
+    }
+
     pub fn add(&mut self, db: &ProjectDatabase, file: File, edits: imports::Edits) {
         if let Some(path) = text::disk_path(db, file)
             && !edits.is_empty()
@@ -175,8 +181,10 @@ fn imports_module(db: &ProjectDatabase, file: File, module: &str) -> bool {
 pub fn settings(db: &ProjectDatabase, moved: &Moved, pairs: &[(SystemPathBuf, SystemPathBuf)], change: &mut Change) {
     use ty_project::Db;
     let root = db.project().root(db);
-    for name in SETTINGS {
-        let Ok(file) = system_path_to_file(db, root.join(name)) else { continue };
+    let settings = SETTINGS.iter().filter_map(|name| system_path_to_file(db, root.join(name)).ok());
+    // What old versions had stays in their history.
+    let documentation = crate::docs::files(db).into_iter().filter(|(_, is_history)| !is_history).map(|(f, _)| f);
+    for file in settings.chain(documentation) {
         let source = source_text(db, file);
         let mut found = in_text(source.as_str(), moved);
         for (old, new) in pairs {

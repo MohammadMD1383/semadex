@@ -13,6 +13,7 @@ mod cycles;
 mod debug;
 mod dependencies;
 mod env;
+mod docs;
 mod extract;
 mod flow;
 mod git;
@@ -32,6 +33,7 @@ mod shape;
 mod signature;
 mod symbols;
 mod text;
+mod turn;
 
 use lsp_server::{ErrorCode, ResponseError};
 use rayon::prelude::*;

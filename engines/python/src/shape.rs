@@ -728,7 +728,7 @@ fn is_same_code(a: &str, b: &str) -> bool {
 }
 
 /// `text`, with parentheses if it would be read in another way without them at this place.
-fn fitted(around: &str, place: std::ops::Range<usize>, text: &str) -> String {
+pub fn fitted(around: &str, place: std::ops::Range<usize>, text: &str) -> String {
     let with = |t: &str| format!("{}{t}{}", &around[..place.start], &around[place.end..]);
     let safe = format!("({text})");
     if is_same_code(&with(text), &with(&safe)) || !parsed(&with(&safe)).errors().is_empty() { text.to_string() } else { safe }

@@ -217,7 +217,7 @@ impl Wish {
     }
 }
 
-fn has_types(f: &ast::StmtFunctionDef) -> bool {
+pub fn has_types(f: &ast::StmtFunctionDef) -> bool {
     f.returns.is_some() || f.parameters.iter().any(|p| p.annotation().is_some())
 }
 
@@ -343,7 +343,7 @@ fn is_compatible(old: &[Parameter], new: &[New]) -> bool {
 pub struct Family {
     pub members: Vec<Place>,
     /// Classes whose constructor it is.
-    built: Vec<Place>,
+    pub built: Vec<Place>,
 }
 
 fn same_place(a: &Place, b: &Place) -> bool {
@@ -592,7 +592,7 @@ fn plan_of(s: &Source, f: &Found, wish: &mut Wish, like: Option<&Plan>) -> Resul
 }
 
 /// `cls(…)`, `type(self)(…)` and `self.__class__(…)` in the class.
-fn own_constructions(db: &ProjectDatabase, class: &Place) -> Vec<TextRange> {
+pub fn own_constructions(db: &ProjectDatabase, class: &Place) -> Vec<TextRange> {
     struct Calls<'a>(&'a str, Vec<TextRange>);
     impl<'a> SourceOrderVisitor<'a> for Calls<'_> {
         fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
@@ -631,6 +631,23 @@ struct Argument {
     needs_parentheses: bool,
 }
 
+/// Whether a class goes somewhere that may call it. `above` is what stands around its parent.
+pub fn is_handed_on(s: &Source, own: TextRange, parent: Option<AnyNodeRef>, above: Option<AnyNodeRef>) -> bool {
+    match parent {
+        Some(AnyNodeRef::Keyword(k)) => k.value.range() == own,
+        Some(AnyNodeRef::Decorator(_) | AnyNodeRef::StmtReturn(_) | AnyNodeRef::StmtAssign(_)) => true,
+        Some(AnyNodeRef::StmtAnnAssign(a)) => a.value.as_ref().is_some_and(|v| v.range() == own),
+        Some(AnyNodeRef::Arguments(_)) => match above {
+            Some(AnyNodeRef::ExprCall(c)) => {
+                let f = s.str(c.func.range());
+                f.ends_with("partial") || f == "map" || f.ends_with("defaultdict")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// None for what is no call and needs no change.
 fn call_at(s: &Source, range: TextRange, plan: &Plan, builds: bool, is_easy: bool, name: &str) -> Result<Option<Call>, String> {
     let node = covering_node(s.parsed.syntax().into(), range);
@@ -650,19 +667,7 @@ fn call_at(s: &Source, range: TextRange, plan: &Plan, builds: bool, is_easy: boo
         Some(AnyNodeRef::ExprCall(c)) if c.func.range() == own.range() => c,
         _ if builds => {
             // A class has many uses that make no object.
-            let is_handed_on = match parent {
-                Some(AnyNodeRef::Keyword(k)) => k.value.range() == own.range(),
-                Some(AnyNodeRef::Decorator(_) | AnyNodeRef::StmtReturn(_) | AnyNodeRef::StmtAssign(_)) => true,
-                Some(AnyNodeRef::StmtAnnAssign(a)) => a.value.as_ref().is_some_and(|v| v.range() == own.range()),
-                Some(AnyNodeRef::Arguments(_)) => match around.next() {
-                    Some(AnyNodeRef::ExprCall(c)) => {
-                        let f = s.str(c.func.range());
-                        f.ends_with("partial") || f == "map" || f.ends_with("defaultdict")
-                    }
-                    _ => false,
-                },
-                _ => false,
-            };
+            let is_handed_on = is_handed_on(s, own.range(), parent, around.next());
             return if is_handed_on && !is_easy { Err(format!("{}: `{}` is handed on there, and may be called with the old arguments", s.place(range.start()), s.str(own.range()))) } else { Ok(None) };
         }
         _ => {

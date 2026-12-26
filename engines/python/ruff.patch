@@ -274,10 +274,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..45b7e19
+index 0000000..4853948
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,379 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -551,6 +551,29 @@ index 0000000..45b7e19
 +    match expr.inferred_type(model)?.resolve_type_alias(db) {
 +        Type::Union(all) => all.elements(db).iter().map(|ty| one(*ty)).collect(),
 +        ty => Some(vec![one(ty)?]),
++    }
++}
++
++/// Whether an expression gives a class, not an object.
++pub fn is_class(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
++    matches!(
++        expr.inferred_type(model),
++        Some(Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_))
++    )
++}
++
++/// Whether an expression gives `True` or `False` and nothing else.
++pub fn is_bool(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
++    let db = model.db();
++    let one = |ty: Type<'_>| {
++        class_of(db, &model.program_environment(), ty)
++            .is_some_and(|class| class.is_known(db, KnownClass::Bool))
++            && !matches!(ty, Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_))
++    };
++    match expr.inferred_type(model).map(|ty| ty.resolve_type_alias(db)) {
++        Some(Type::Union(all)) => all.elements(db).iter().all(|ty| one(*ty)),
++        Some(ty) => one(ty),
++        None => false,
 +    }
 +}
 +

@@ -1042,3 +1042,417 @@ fn tells_which_lines_no_test_runs_and_where_time_goes() {
     let first = &now["data"]["own"][0];
     assert_eq!((first["name"].as_str(), first["line"].as_u64()), (Some("busy"), Some(1)), "{now:#}");
 }
+
+#[test]
+fn turns_methods_into_functions_and_back() {
+    let class = ("shop.py", "\
+class Cart:
+    \"\"\"Things to buy.\"\"\"
+
+    def __init__(self) -> None:
+        self.prices: list[int] = []
+
+    # What it costs.
+    def |total(self, factor: int = 1) -> int:
+        if not self.prices:
+            return 0
+        return sum(self.prices) * factor
+
+    def show(self) -> str:
+        return str(self.total()) + str(self.total(2))
+
+
+def twice(carts: list[Cart]) -> int:
+    return carts[0].total(factor=2)
+");
+    let other = ("use.py", "\
+import shop
+
+
+def run() -> int:
+    c = shop.Cart()
+    return (c or shop.Cart()).total() + shop.Cart.total(c, 3)
+");
+    let files = [("pyproject.toml", PROJECT), class, other];
+    let now = refactored("tf1", &files, "Turn the method `total` into a function", "total_of").unwrap();
+    let functions = [("shop.py", "\
+class Cart:
+    \"\"\"Things to buy.\"\"\"
+
+    def __init__(self) -> None:
+        self.prices: list[int] = []
+
+    def show(self) -> str:
+        return str(total_of(self)) + str(total_of(self, 2))
+
+
+# What it costs.
+def total_of(cart: Cart, factor: int = 1) -> int:
+    if not cart.prices:
+        return 0
+    return sum(cart.prices) * factor
+
+
+def twice(carts: list[Cart]) -> int:
+    return total_of(carts[0], factor=2)
+"), ("use.py", "\
+import shop
+from shop import total_of
+
+
+def run() -> int:
+    c = shop.Cart()
+    return total_of((c or shop.Cart())) + total_of(c, 3)
+")];
+    assert_files(&now, &functions);
+
+    let back: Vec<(&str, String)> = functions.iter().map(|(p, t)| (*p, t.replace("def total_of", "def |total_of"))).collect();
+    let files = [("pyproject.toml", PROJECT), (back[0].0, &back[0].1), (back[1].0, &back[1].1)];
+    let now = refactored("tf2", &files, "Turn `total_of` into a method", "Cart").unwrap();
+    assert_files(&now, &[("shop.py", "\
+class Cart:
+    \"\"\"Things to buy.\"\"\"
+
+    def __init__(self) -> None:
+        self.prices: list[int] = []
+
+    def show(self) -> str:
+        return str(self.total_of()) + str(self.total_of(2))
+
+    # What it costs.
+    def total_of(self, factor: int = 1) -> int:
+        if not self.prices:
+            return 0
+        return sum(self.prices) * factor
+
+
+def twice(carts: list[Cart]) -> int:
+    return carts[0].total_of(factor=2)
+"), ("use.py", "\
+import shop
+
+
+def run() -> int:
+    c = shop.Cart()
+    return (c or shop.Cart()).total_of() + c.total_of(3)
+")]);
+
+    let refused = |name: &str, code: &str, to: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "Turn", to).unwrap_err();
+    let why = refused("tf3", "class A:\n    def |f(self): return 1\n\nclass B(A):\n    def f(self): return 2\n", "");
+    assert!(why.contains("overrides"), "{why}");
+    let why = refused("tf4", "class A:\n    def |f(self): return 1\n\ncalls = [A().f]\n", "");
+    assert!(why.contains("a.py:4") && why.contains("handed on"), "{why}");
+    let why = refused("tf5", "class A:\n    def |f(self): return 1\n\ndef g(x):\n    return x.f()\n", "");
+    assert!(why.contains("a.py:5"), "{why}");
+    let why = refused("tf6", "class A:\n    f = 1\n\ndef |f(a: A): return a\n", "A");
+    assert!(why.contains("already"), "{why}");
+    let why = refused("tf7", "class A: ...\n\ndef |f(a: A): return a\n\nf(3)\n", "A");
+    assert!(why.contains("a.py:5"), "{why}");
+}
+
+#[test]
+fn inverts_what_answers_yes_or_no() {
+    let a = ("a.py", "\
+class Base:
+    items: list[int] = []
+
+    def |is_empty(self) -> bool:
+        if self.items is None:
+            return True
+        return len(self.items) == 0
+
+
+class Odd(Base):
+    def is_empty(self) -> bool:
+        return super().is_empty() or not self.items
+
+
+def show(b: Base) -> int:
+    if not b.is_empty():
+        return 1
+    while b.is_empty() and b.items:
+        pass
+    b.is_empty()
+    return int(b.is_empty() == True)
+");
+    let now = refactored("inv1", &[("pyproject.toml", PROJECT), a], "Invert `is_empty`", "has_items").unwrap();
+    assert_files(&now, &[("a.py", "\
+class Base:
+    items: list[int] = []
+
+    def has_items(self) -> bool:
+        if self.items is None:
+            return False
+        return len(self.items) != 0
+
+
+class Odd(Base):
+    def has_items(self) -> bool:
+        return not (not super().has_items() or not self.items)
+
+
+def show(b: Base) -> int:
+    if b.has_items():
+        return 1
+    while not b.has_items() and b.items:
+        pass
+    b.has_items()
+    return int((not b.has_items()) == True)
+")]);
+    let refused = |name: &str, code: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "Invert", "no").unwrap_err();
+    let why = refused("inv2", "def |yes() -> bool:\n    return True\n\nall = filter(yes, [])\n");
+    assert!(why.contains("a.py:4") && why.contains("handed on"), "{why}");
+    let why = refused("inv3", "def |yes(x: str):\n    if x:\n        return True\n");
+    assert!(why.contains("only offered"), "{why}");
+}
+
+#[test]
+fn turns_classes_into_dataclasses() {
+    let a = ("a.py", "\
+from typing import Optional
+
+
+class |Point:
+    \"\"\"A place.\"\"\"
+
+    kind = 1
+
+    def __init__(self, x: int, y: int = 0, *, name: Optional[str] = None, tag=None) -> None:
+        self.x = x
+        self.y = y
+        self.name = name
+        self.tag = tag
+        self.length = x + y
+
+    def far(self) -> bool:
+        return self.length > 9
+");
+    let now = refactored("dc1", &[("pyproject.toml", PROJECT), a], "into a dataclass", "").unwrap();
+    assert_files(&now, &[("a.py", "\
+from dataclasses import KW_ONLY, dataclass
+from typing import Any, Optional
+
+
+@dataclass(eq=False)
+class Point:
+    \"\"\"A place.\"\"\"
+
+    x: int
+    y: int = 0
+    _: KW_ONLY
+    name: Optional[str] = None
+    tag: Any = None
+
+    kind = 1
+
+    def __post_init__(self) -> None:
+        self.length = self.x + self.y
+
+    def far(self) -> bool:
+        return self.length > 9
+")]);
+    let now = refactored("dc2", &[("pyproject.toml", PROJECT), ("a.py", "class |P:\n    def __init__(self, x: int):\n        self.x = x\n\n    def f(self):\n        return self.x\n")], "into a dataclass", "").unwrap();
+    assert_files(&now, &[("a.py", "from dataclasses import dataclass\n\n\n@dataclass(eq=False)\nclass P:\n    x: int\n\n    def f(self):\n        return self.x\n")]);
+    let refused = |name: &str, code: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "into a dataclass", "").unwrap_err();
+    let why = refused("dc3", "class |P:\n    def __init__(self, *x: int):\n        self.x = x\n");
+    assert!(why.contains("a.py:2") && why.contains("any number"), "{why}");
+    let why = refused("dc4", "class |P:\n    def __init__(self, x: int):\n        self.y = x\n");
+    assert!(why.contains("not kept"), "{why}");
+}
+
+#[test]
+fn puts_parameters_into_one_object() {
+    let a = ("a.py", "\
+import os
+
+
+class Mail:
+    def |send(self, to: str, copies: list[\"Mail\"], *, urgent: bool = False, size=3) -> str:
+        if urgent:
+            return f\"{to} {size}\"
+        return to + os.sep + str([c for c in copies])
+
+
+def run(m: Mail) -> None:
+    m.send(\"a\", [], urgent=True)
+    m.send(copies=[m], to=m.send(\"b\", []))
+");
+    let b = ("b.py", "from a import Mail\n\nMail.send(Mail(), \"x\", [])\n");
+    let now = refactored("po1", &[("pyproject.toml", PROJECT), a, b], "Put the parameters of `send`", "").unwrap();
+    assert_files(&now, &[("a.py", "\
+import os
+from dataclasses import KW_ONLY, dataclass
+from typing import Any
+
+
+@dataclass
+class SendArgs:
+    to: str
+    copies: list[\"Mail\"]
+    _: KW_ONLY
+    urgent: bool = False
+    size: Any = 3
+
+
+class Mail:
+    def send(self, args: SendArgs) -> str:
+        if args.urgent:
+            return f\"{args.to} {args.size}\"
+        return args.to + os.sep + str([c for c in args.copies])
+
+
+def run(m: Mail) -> None:
+    m.send(SendArgs(\"a\", [], urgent=True))
+    m.send(SendArgs(copies=[m], to=m.send(SendArgs(\"b\", []))))
+"), ("b.py", "from a import Mail, SendArgs\n\nMail.send(Mail(), SendArgs(\"x\", []))\n")]);
+
+    // Only the selected ones, of a constructor.
+    let a = ("a.py", "\
+class Box:
+    def __init__(self, name: str, |width: int = 1, height: int = 1|, color: str = \"\") -> None:
+        self.size = width * height
+
+
+class Small(Box): ...
+
+
+Box(\"a\")
+Box(\"b\", color=\"red\")
+Small(\"c\", 2, 3, \"blue\")
+Small(
+    \"d\",
+    width=2,
+    height=3,
+)
+isinstance(3, Box)
+");
+    let now = refactored("po2", &[("pyproject.toml", PROJECT), a], "Put the parameters of", "Size").unwrap();
+    assert_files(&now, &[("a.py", "\
+from dataclasses import dataclass
+
+
+@dataclass
+class Size:
+    width: int = 1
+    height: int = 1
+
+
+class Box:
+    def __init__(self, name: str, args: Size, color: str = \"\") -> None:
+        self.size = args.width * args.height
+
+
+class Small(Box): ...
+
+
+Box(\"a\", Size())
+Box(\"b\", color=\"red\", args=Size())
+Small(\"c\", Size(2, 3), \"blue\")
+Small(
+    \"d\",
+    Size(
+        width=2,
+        height=3,
+    ),
+)
+isinstance(3, Box)
+")]);
+    let refused = |name: &str, code: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "Put the", "").unwrap_err();
+    let why = refused("po3", "def |f(a, b): ...\n\nf(*[1, 2])\n");
+    assert!(why.contains("a.py:3") && why.contains("several"), "{why}");
+    let why = refused("po4", "def |f(a, b):\n    a = 3\n");
+    assert!(why.contains("another value"), "{why}");
+}
+
+#[test]
+fn gives_a_type_a_name() {
+    let a = ("a.py", "\
+from typing import Callable
+
+
+def f(x: |Callable[[int], str]|, y: int = 1) -> list[Callable[[int], str]]:
+    return [x]
+");
+    let now = refactored("al1", &[("pyproject.toml", PROJECT), a], "Give the type", "Show").unwrap();
+    let text = &now["a.py"];
+    assert!(text.contains("def f(x: Show, y: int = 1) -> list[Show]:"), "{text}");
+    assert!(text.contains("type Show = Callable[[int], str]\n\n\ndef") || text.contains("Show: TypeAlias = Callable[[int], str]\n\n\ndef"), "{text}");
+}
+
+#[test]
+fn a_rename_changes_the_documentation() {
+    let code = [("shop/__init__.py", "from .cart import Cart as Cart, total as total\n"), ("shop/cart.py", "class Base:\n    def |pay(self): ...\n\nclass Cart(Base): ...\n\ndef total(x): ...\n")];
+    let rst = "\
+Shop
+====
+
+.. currentmodule:: shop
+
+Call :meth:`Cart.pay` or :meth:`you pay <shop.Cart.pay>`, not :meth:`Other.pay`. You pay ``Cart.pay()`` or `pay`.
+
+.. autoclass:: Cart
+   :members: pay, stop
+
+   .. method:: pay()
+
+      Calls :func:`total`, see :func:`~shop.cart.total` and total.
+
+.. autofunction:: total
+
+An example::
+
+    from shop import Cart, total
+    c = Cart()
+    c.pay(total(\"total\"), total=total)
+    x.pay()
+    class Mine(Cart):
+        def pay(self): self.pay()
+        def total(self): return total(3)
+
+Then https://x.org/shop.total and shop.total(3).
+";
+    let md = "# Shop\n\n::: shop.Cart\n    :members: pay\n\n```python\nimport shop\nshop.total(shop.Cart().pay())\n>>> shop.total\n```\n\n```sh\npay total shop.total\n```\n\nUse `total` or `shop.total`.\n";
+    let history = "Changes\n\n- ``shop.total`` is new, :func:`shop.total`\n";
+    let all = |mark: &str| {
+        let py = if mark == "pay" { code[1].1.to_string() } else { code[1].1.replace('|', "").replace("total", "|total") };
+        renamed(&format!("docs_{mark}"), &[code[0], ("shop/cart.py", &py), ("docs/index.rst", rst), ("README.md", md), ("CHANGES.rst", history)], "zz").unwrap()
+    };
+    let now = all("pay");
+    let expected = "\
+Shop
+====
+
+.. currentmodule:: shop
+
+Call :meth:`Cart.zz` or :meth:`you pay <shop.Cart.zz>`, not :meth:`Other.pay`. You pay ``Cart.zz()`` or `pay`.
+
+.. autoclass:: Cart
+   :members: zz, stop
+
+   .. method:: zz()
+
+      Calls :func:`total`, see :func:`~shop.cart.total` and total.
+
+.. autofunction:: total
+
+An example::
+
+    from shop import Cart, total
+    c = Cart()
+    c.zz(total(\"total\"), total=total)
+    x.pay()
+    class Mine(Cart):
+        def zz(self): self.zz()
+        def total(self): return total(3)
+
+Then https://x.org/shop.total and shop.total(3).
+";
+    assert_eq!(now["docs/index.rst"], expected, "{}", now["docs/index.rst"]);
+    assert_eq!(now["README.md"], md.replace(":members: pay", ":members: zz"), "{}", now["README.md"]);
+    let now = all("total");
+    let expected = rst.replace(":func:`total`", ":func:`zz`").replace("shop.cart.total", "shop.cart.zz").replace("autofunction:: total", "autofunction:: zz").replace("Cart, total", "Cart, zz")
+        .replace("(total(\"total\"), total=total)", "(zz(\"total\"), total=zz)").replace("shop.total(3)", "shop.zz(3)").replace("return total(3)", "return zz(3)");
+    assert_eq!(now["docs/index.rst"], expected, "{}", now["docs/index.rst"]);
+    assert_eq!(now["README.md"], "# Shop\n\n::: shop.Cart\n    :members: pay\n\n```python\nimport shop\nshop.zz(shop.Cart().pay())\n>>> shop.zz\n```\n\n```sh\npay total shop.total\n```\n\nUse `zz` or `shop.zz`.\n", "{}", now["README.md"]);
+    assert_eq!(now["CHANGES.rst"], history.replace(":func:`shop.total`", ":func:`shop.zz`"));
+}

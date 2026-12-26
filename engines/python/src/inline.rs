@@ -705,7 +705,7 @@ fn replace(s: &Source, code: &Code, is_method: bool, t: &Source, x: &Site, edits
 }
 
 /// Code with changes in it, with a mark where each line of its own starts at the depth of `from`.
-fn shifted_with(s: &Source, range: TextRange, from: &str, changed: &Edits) -> String {
+pub fn shifted_with(s: &Source, range: TextRange, from: &str, changed: &Edits) -> String {
     let marked = extract::shifted(s, range, from, "\u{1}");
     let marked = marked.strip_prefix('\u{1}').unwrap_or(&marked).to_string();
     // The places of the changes, moved by what the lines lost and won.
