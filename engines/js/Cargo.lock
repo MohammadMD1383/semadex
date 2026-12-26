@@ -505,6 +505,7 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "semver",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

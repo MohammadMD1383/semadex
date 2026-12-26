@@ -8,7 +8,7 @@
 
 mod browser;
 mod running;
-mod source_map;
+pub mod source_map;
 mod websocket;
 
 use serde_json::{Value, json};

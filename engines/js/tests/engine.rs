@@ -1269,6 +1269,22 @@ fn unused_exports_and_files_are_told_from_what_tests_and_tools_use() {
 }
 
 #[test]
+fn unused_exports_of_commonjs_files_are_found() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"name": "a", "main": "index.js"}"#),
+        ("index.js", "const a = require('./lib/a');\nconst { two } = require('./lib/b');\nconst c = require('./lib/c');\nconst d = require('./lib/d');\na.used();\na.m();\ntwo();\nc.x;\nconsole.log(d);\n"),
+        ("lib/a.js", "function used() { return own(); }\nfunction never() {}\nfunction own() {}\nmodule.exports = { used, never, own, m() { return this.n(); }, n() {}, k: 1 };\nmodule.exports.__esModule = true;\n"),
+        ("lib/b.js", "exports.one = () => 1;\nexports.two = exports.three = function () { return exports.one(); };\nmodule.exports.four = 4;\n"),
+        // Whoever holds the whole object can read all of it.
+        ("lib/c.js", "const o = { x: 1, y: 2 };\nmodule.exports = o;\n"),
+        ("lib/d.js", "exports.z = 1;\n"),
+    ]);
+    let v = task(&mut e, "unused", &[]);
+    assert_eq!(names(&v["unused"], "name"), ["never", "k", "three", "four"], "{v}");
+    assert_eq!(names(&v["used_in_own_file"], "name"), ["own", "n", "one"], "{v}");
+}
+
+#[test]
 fn tests_are_affected_by_what_they_run_and_not_by_types() {
     let mut e = Engine::on(SHOP);
     let v = task(&mut e, "affected-tests", &["src/money/rates.ts"]);
@@ -1331,6 +1347,58 @@ fn failed_tests_are_told_by_name_place_and_message() {
     assert!(v["failed"][0]["message"].as_str().unwrap().contains("Cannot find module './missing'"), "{v}");
     let r = e.answer("semadex/task", json!({"task": "tests", "args": ["add.js"], "cwd": e.root}));
     assert!(r["error"]["message"].as_str().unwrap().contains("affected-tests add.js"), "{r}");
+}
+
+#[test]
+fn lines_that_no_test_runs_are_told() {
+    let a = "import { b } from \"./b.ts\";\ntype X = { a: number };\nexport function one(x: X) {\n  if (x.a > 1) {\n    return b(x.a);\n  }\n  return 0;\n}\n";
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"type": "module", "scripts": {"test": "node --test"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"allowImportingTsExtensions": true, "noEmit": true}}"#),
+        ("a.ts", a),
+        ("b.ts", "export const b = (n: number) => {\n  return n;\n};\n"),
+        ("c.ts", "export const c = 1;\n"),
+        ("a.test.ts", "import { test } from \"node:test\";\nimport { one } from \"./a.ts\";\ntest(\"one\", () => { one({ a: 0 }); });\n"),
+    ]);
+    let files = |v: &Value| v["files"].as_array().unwrap().iter().map(|f| (f["file"].as_str().unwrap().to_owned(), f["never_ran"].clone())).collect::<Vec<_>>();
+    let v = task(&mut e, "coverage", &[]);
+    assert_eq!(files(&v), [("a.ts".to_owned(), json!([[5, 5]])), ("b.ts".to_owned(), json!([[2, 2]]))], "{v}");
+    assert_eq!((v["lines"].clone(), v["ran"].clone(), v["never_loaded"].clone()), (json!(5), json!(3), json!(["c.ts"])));
+    let v = task(&mut e, "coverage", &["c.ts"]);
+    assert_eq!((files(&v), v["test_files"].clone()), (vec![("c.ts".to_owned(), json!([[1, 1]]))], json!([])));
+    let git = |e: &Engine, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&e.root).args(args).output().unwrap().status.success());
+    git(&e, &["init", "-q"]);
+    git(&e, &["add", "."]);
+    git(&e, &["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "a"]);
+    std::fs::write(e.root.join("a.ts"), a.replace("return 0", "return 7").replace("b(x.a)", "b(x.a + 1)")).unwrap();
+    let v = task(&mut e, "coverage", &["--since", "HEAD"]);
+    assert_eq!((files(&v), v["lines"].clone()), (vec![("a.ts".to_owned(), json!([[5, 5]]))], json!(2)));
+}
+
+#[test]
+fn a_profile_names_what_takes_the_time() {
+    let map = "data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImIudHMiXSwibWFwcGluZ3MiOiJBQUdBO0FBQ0E7QUFDQTtBQUNBO0FBQ0E7QUFDQSJ9";
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"scripts": {"test": "node --test", "work": "node a.js 200"}}"#),
+        ("a.js", "const { busy } = require(\"./b.js\");\nfunction outer(ms) {\n  return busy(ms);\n}\nouter(Number(process.argv[2]));\n"),
+        // Its lines are three further down in `b.ts`.
+        ("b.js", &format!("exports.busy = function busy(ms) {{\n  const end = Date.now() + ms;\n  let s = \"\";\n  while (Date.now() < end) s = JSON.stringify([s.length]);\n  return s;\n}};\n//# sourceMappingURL={map}\n")),
+        ("a.test.js", "require(\"node:test\")(\"a\", () => require(\"./b.js\").busy(200));\n"),
+        ("s.js", "while (true);\n"),
+    ]);
+    let of = |v: &Value, name: &str| v["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("{name}: {v}")).clone();
+    let v = task(&mut e, "profile", &["a.js", "200"]);
+    let (busy, outer) = (of(&v, "busy"), of(&v, "outer"));
+    assert_eq!((busy["file"].clone(), busy["line"].clone(), outer["line"].clone()), (json!("b.ts"), json!(4), json!(2)), "{v}");
+    assert!(busy["own_ms"].as_f64().unwrap() > 50.0 && outer["ms"].as_f64() >= busy["ms"].as_f64(), "{v}");
+    assert_eq!((v["lines"][0]["file"].clone(), v["lines"][0]["line"].clone()), (json!("b.ts"), json!(7)), "{v}");
+    for words in [&["work"][..], &["test", "a.test.js"]] {
+        let v = task(&mut e, "profile", words);
+        assert_eq!(of(&v, "busy")["line"], 4);
+    }
+    // One that never comes to rest.
+    let v = task(&mut e, "profile", &["--seconds", "1", "s.js"]);
+    assert_eq!(v["lines"][0]["file"], "s.js", "{v}");
 }
 
 #[test]
@@ -1425,6 +1493,70 @@ fn imports_follow_a_moved_file_or_folder() {
 }
 
 #[test]
+fn a_moved_file_keeps_the_ending_and_settings_name_it() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"allowImportingTsExtensions": true, "noEmit": true, "module": "nodenext"}}"#),
+        ("package.json", "{\n\"name\": \"lib\",\n\"main\": \"./src/a\",\n\"exports\": {\"./src/a.ts\": \"./src/a.ts\"},\n\"scripts\": {\"go\": \"node src/a.ts dist/src/a.ts\"}\n}\n"),
+        ("b/package.json", r#"{"scripts": {"go": "node src/a.ts"}}"#),
+        ("b/src/a.ts", "export {};\n"),
+        (".github/workflows/ci.yml", "run: node src/a.ts\n"),
+        ("src/a.ts", "export const a = 1;\n"),
+        ("src/main.ts", "import { a } from \"./a.ts\";\na;\n"),
+    ]);
+    let expected = [
+        ".github/workflows/ci.yml:1 src/a.ts -> src/c/a.ts",
+        "package.json:3 ./src/a -> ./src/c/a",
+        "package.json:4 ./src/a.ts -> ./src/c/a.ts",
+        "package.json:5 src/a.ts -> src/c/a.ts",
+        "src/main.ts:1 ./a.ts -> ./c/a.ts",
+    ];
+    assert_eq!(moved(&mut e, "src/a.ts", "src/c/a.ts"), expected);
+}
+
+fn found(e: &mut Engine) -> Vec<String> {
+    let r = e.ask("workspace/diagnostic", json!({}));
+    let mut out = Vec::new();
+    for f in r["items"].as_array().unwrap() {
+        let file = f["uri"].as_str().unwrap().strip_prefix(&e.uri("")).unwrap().to_owned();
+        out.extend(f["items"].as_array().unwrap().iter().filter(|d| d["severity"] != 4).map(|d| format!("{file}:{} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["severity"], d["code"]).replace('"', "")));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn files_outside_of_every_config_get_the_nearest_options() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}, "include": ["src"]}"#),
+        ("src/a.ts", "export const a: number = 'a';\n"),
+        // The name is wrong with any options, the type perhaps.
+        ("scripts/b.ts", "const b: number = 'b';\nnope;\nexport {};\n"),
+        ("scripts/c.ts", "import { x } from 'gone';\nconst c: number = 'c';\n__dirname;\n"),
+        ("test/fixtures/d.ts", "const d: number = 'd';\nnope;\nexport {};\n"),
+    ]);
+    assert_eq!(found(&mut e), ["scripts/b.ts:1 2 2322", "scripts/b.ts:2 1 2304", "src/a.ts:1 1 2322"]);
+}
+
+#[test]
+fn lint_follows_what_the_project_sets() {
+    let code = "async function f() {}\nf();\n[1].sort();\nif (Math) throw 'a';\nexport {};\n";
+    let base = [("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "es2022"}}"#), ("src/a.ts", code), ("test/a.ts", code)];
+    let with = |more: &[(&str, &str)]| found(&mut Engine::on(&[&base[..], more].concat()));
+    let flat = "export default config(...preset, {
+        rules: { '@typescript-eslint/no-floating-promises': 'off', '@typescript-eslint/only-throw-error': ['error', {}] },
+    }, { files: ['test/**/*.ts'], rules: { '@typescript-eslint/no-floating-promises': 1, '@typescript-eslint/only-throw-error': 0 } });";
+    let expected = ["src/a.ts:3 2 require-array-sort-compare", "src/a.ts:4 2 only-throw-error", "test/a.ts:2 2 no-floating-promises", "test/a.ts:3 2 require-array-sort-compare"];
+    assert_eq!(with(&[("eslint.config.mjs", flat)]), expected);
+    let old = [
+        (".eslintrc.yml", "root: true\nrules:\n  '@typescript-eslint/require-array-sort-compare': off\n"),
+        ("test/.eslintrc.json", r#"{"overrides": [{"files": "*.ts", "rules": {"@typescript-eslint/no-floating-promises": ["off"]}}]} // c"#),
+    ];
+    assert_eq!(with(&old), ["src/a.ts:2 2 no-floating-promises"]);
+    let ox = [(".oxlintrc.json", r#"{"rules": {"typescript/no-floating-promises": "allow"}, "overrides": [{"files": ["src/*.ts"], "rules": {"typescript/require-array-sort-compare": "off"}}]}"#)];
+    assert_eq!(with(&ox), ["test/a.ts:3 2 require-array-sort-compare"]);
+}
+
+#[test]
 fn what_tsrs_leaves_out_follows_a_move_too() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "jsx": "react-jsx", "types": []}}"#),
@@ -1440,6 +1572,7 @@ fn what_tsrs_leaves_out_follows_a_move_too() {
         "lib/a/more.ts:1 ../../context -> ../../../context",
         "lib/a/more.ts:2 ../../context -> ../../../context",
         "lib/a/view.tsx:1 ../../jsx -> ../../../jsx",
+        "package.json:3 ./lib/a -> ./lib/b/c",
     ]);
 }
 
@@ -1569,6 +1702,10 @@ import { own } from '~/own.ts';
 import { more } from '@me/member/more';
 export const all: [0, 0, 0, 0, 0, 0, 0, 0, 0] = [join('a'), same('a'), n, p, sub, b, lib, own, more];
 "),
+        ("src/typed.ts", "// @ts-types=\"./types/b.d.ts\"\nimport d, { n } from \"./b.js\";\n// @ts-types=\"./types/c.d.ts\"\nimport { plain } from \"npm:typed@2\";\nexport const typed: [2, 1, 3] = [d, n, plain];\n"),
+        ("src/b.js", "export const n = 1;\nexport default 2;\n"),
+        ("src/types/b.d.ts", "export const n: 1;\ndeclare const d: 2;\nexport default d;\n"),
+        ("src/types/c.d.ts", "export const plain: 3;\n"),
         ("src/untyped.ts", "import { a } from 'npm:untyped@1';\na.b.c();\n"),
         (".cache/deno/npm/registry.npmjs.org/untyped/1.0.0/package.json", "{}"),
         ("src/unknown.ts", "import 'npm:unknown@1';\nimport 'gone';\n"),

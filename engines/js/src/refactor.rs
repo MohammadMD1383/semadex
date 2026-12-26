@@ -17,6 +17,7 @@ pub use moving::package;
 mod project;
 mod requires;
 mod rewrite;
+mod rules;
 mod scope;
 mod types;
 pub mod typescript;
@@ -254,7 +255,7 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
     if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
         let more = with_file(e, uri, |f| {
             imports::first(f, uri, &p["context"]["diagnostics"], &mut out);
-            let found = fixes::offered(f, &p["context"]["diagnostics"]);
+            let found = fixes::offered(f, e.root(), &p["context"]["diagnostics"]);
             found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": changes(f, uri, x.edits)})).collect::<Vec<_>>()
         })?;
         out.extend(more);

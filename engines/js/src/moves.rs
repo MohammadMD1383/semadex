@@ -445,17 +445,21 @@ fn one_edit_each(e: &Engine, edit: &mut Value, names: &Names) {
     for (uri, edits) in all {
         let (Some(file), Some(source)) = (text::path_of(&uri), e.text(&uri)) else { continue };
         let mut kept: Vec<Value> = Vec::new();
-        for new in edits {
+        for mut new in edits {
             let at = |k: &str| text::offset(&source, &new["range"][k]);
             let spec = source.get(at("start")..at("end")).unwrap_or("");
             if is_public(spec, moves) || names.alias(spec, &file).is_some_and(|(_, base, _)| moves.iter().any(|m| base.starts_with(&m.old))) {
                 continue;
             }
+            let wanted = corrected(spec, &file, names);
+            // tsrs goes by the options and forgets the ending, which the program may need to run.
+            if spec.starts_with('.') && let Some(w) = &wanted {
+                new["newText"] = json!(w);
+            }
             let Some(old) = kept.iter_mut().find(|k| k["range"] == new["range"]) else {
                 kept.push(new);
                 continue;
             };
-            let wanted = corrected(spec, &file, names);
             let rank = |v: &Value| {
                 let t = v["newText"].as_str().unwrap_or("");
                 (wanted.as_deref() != Some(t), t.len())
@@ -550,24 +554,59 @@ fn settings(e: &Engine, moves: &[Move], edit: &mut Value) -> Vec<String> {
         if is_config(name) {
             continue;
         }
+        let is_package = name == "package.json";
         for m in moves {
             // From the nearest folder that both are in. `src/a.ts` says enough, `a.ts` alone does not.
             let Some(tail) = m.old.ancestors().skip(1).find(|d| f.starts_with(d)).and_then(|d| m.old.strip_prefix(d).ok()).and_then(Path::to_str) else { continue };
-            if !tail.contains('/') && m.old.is_dir() {
+            let is_vague = !tail.contains('/') && m.old.is_dir();
+            if is_vague && !is_package {
                 continue;
             }
-            for i in text.match_indices(tail).map(|(i, _)| i) {
-                let bounds = !text[..i].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_')) && !text[i + tail.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_'));
+            let part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+            // `"main": "src/a"` can do without the ending.
+            let short = tail.rsplit_once('.').map(|(s, _)| s).filter(|s| is_package && m.old.is_file() && !s.is_empty() && !s.ends_with('/'));
+            let whole = text.match_indices(tail).map(|(i, _)| i..i + tail.len());
+            let short = short.into_iter().flat_map(|s| text.match_indices(s).map(|(i, _)| i..i + s.len())).filter(|r| text[r.end..].starts_with('"'));
+            for r in whole.chain(short) {
+                let (before, behind) = (&text[..r.start], &text[r.end..]);
                 // `./posix/join.ts` has the name of `join.ts` in it, and is another file.
-                let start = text[..i].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '=')).map_or(0, |s| s + 1);
-                let word = &text[start..i + tail.len()];
-                if word.starts_with('.') && f.parent().map(|d| plain(&d.join(word))).is_some_and(|p| p != m.old && p.exists()) {
+                let start = before.rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | '=' | '!' | '[' | '{' | ',')).map_or(0, |s| s + 1);
+                let word = &text[start..r.end];
+                let from = |d: &Path| {
+                    let there = plain(&d.join(word));
+                    there == m.old || (r.len() < tail.len() && !there.exists() && file_at(&there).as_ref() == Some(&m.old))
+                };
+                if (is_package || word.starts_with('.')) && f.parent().map(|d| plain(&d.join(word))).is_some_and(|p| p != m.old && p.exists()) {
                     continue;
                 }
-                let at = json!({"uri": uri, "range": text::range(&text, i, i)});
-                let line = &at["range"]["start"]["line"];
-                if bounds && !corrected.iter().any(|r| r.contains(&i)) && !edited.iter().any(|d| d["uri"] == at["uri"] && d["range"]["start"]["line"] == *line) {
-                    out.push(format!("{}:{}", f.strip_prefix(e.root()).unwrap_or(f).display(), line.as_u64().unwrap_or(0) + 1));
+                let range = text::range(&text, start, r.end);
+                let line = &range["start"]["line"];
+                let known = corrected.iter().any(|c| c.contains(&r.start)) || edited.iter().any(|d| d["uri"] == uri.as_str() && d["range"]["start"]["line"] == *line);
+                if before.ends_with(part_of_name) || behind.starts_with(part_of_name) || known {
+                    continue;
+                }
+                // `"exports": {"./a": ..}` is the name that others use.
+                if is_package && behind.trim_start_matches(|c: char| c != '"' && c != '\n').strip_prefix('"').is_some_and(|b| b.trim_start().starts_with(':')) {
+                    continue;
+                }
+                // `lib` can be anything, `./lib` and `lib/a.js` are the folder.
+                let in_files = || before.rfind('[').is_some_and(|i| before[..i].trim_end().trim_end_matches(':').trim_end().ends_with("\"files\"") && !before[i..].contains(']'));
+                if is_vague && !behind.starts_with('/') && !word.starts_with("./") && !in_files() {
+                    continue;
+                }
+                // npm runs scripts in the folder of the package. Other tools start at the top or beside their file.
+                let dir = f.parent().filter(|d| from(d)).or_else(|| Some(e.root()).filter(|d| !is_package && from(d)));
+                let other = f.parent().is_some_and(|d| d != e.root() && !is_package && d.join(word).exists() && e.root().join(word).exists());
+                match dir {
+                    Some(dir) if !is_new_language(m) && !other && !inside => {
+                        let new = relative(dir, &m.new);
+                        let new = if word.starts_with('.') { &new } else { new.strip_prefix("./").unwrap_or(&new) };
+                        let new = if r.len() < tail.len() { new.rsplit_once('.').map_or(new, |(s, _)| s) } else { new };
+                        commonjs::add_edit(edit, &uri, json!({"range": range, "newText": new}));
+                        corrected.push(start..r.end);
+                    }
+                    _ if r.len() < tail.len() || is_vague => {}
+                    _ => out.push(format!("{}:{}", f.strip_prefix(e.root()).unwrap_or(f).display(), line.as_u64().unwrap_or(0) + 1)),
                 }
             }
         }

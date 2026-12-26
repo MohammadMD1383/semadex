@@ -36,19 +36,53 @@ pub fn is_guessed(config: &Path) -> bool {
 }
 
 /// Whether a problem is one with any options: a name, a member or a file that isn't there. Not the
-/// names that test frameworks bring along.
+/// names that test frameworks and runtimes bring along.
 pub fn is_certain(problem: &Value) -> bool {
-    const GLOBALS: [&str; 11] = ["expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
+    const GLOBALS: [&str; 20] = ["__dirname", "__filename", "require", "module", "exports", "process", "Buffer", "Deno", "Bun", "expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
     let message = problem["message"].as_str().unwrap_or("");
     match problem["code"].as_i64() {
         Some(2304 | 2552) => !GLOBALS.iter().any(|g| message.contains(&format!("'{g}'"))),
         Some(2305 | 2551 | 2554 | 2555 | 2614 | 2724) => true,
         // A package can be missing on purpose.
-        Some(2307) => message.contains("'."),
+        // A bundler knows what `./App.vue` is.
+        Some(2307) => message.split('\'').nth(1).filter(|n| n.starts_with('.')).is_some_and(|n| {
+            let ending = Path::new(n).extension().and_then(|e| e.to_str());
+            ending.is_none_or(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"))
+        }),
         Some(_) => false,
         // A warning of the engine's own.
         None => true,
     }
+}
+
+/// Leaves only what the options have no say in, and makes the rest warnings.
+pub fn mark_guesses(file: &Path, problems: &mut Vec<Value>) {
+    // What a test reads is wrong on purpose, or a part of something.
+    let is_sample = file.iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "fixtures" | "fixture" | "testfixtures" | "testdata"));
+    let code = |d: &Value| d["code"].as_i64().unwrap_or(0);
+    // Without a package's types much that is right looks wrong.
+    let lacks_types = problems.iter().any(|d| matches!(code(d), 2307 | 2882 | 7016) && !is_certain(d));
+    problems.retain_mut(|d| {
+        let serious = d["severity"] == 1;
+        // Those of JavaScript with types in it start at 8000.
+        if !serious || (8000..9000).contains(&code(d)) {
+            return true;
+        }
+        if is_sample || is_certain(d) {
+            return !is_sample;
+        }
+        // Syntax is looked at on its own. The others are about options: which modules, how strict,
+        // which names there are.
+        let by_options = matches!(code(d), 0..2000 | 5000..8000 | 2307 | 2393 | 2451 | 2564 | 2580..=2584 | 2591..=2593 | 2792 | 2834 | 2835 | 2882 | 2304 | 2552);
+        if by_options || lacks_types {
+            return false;
+        }
+        d["severity"] = json!(2);
+        let message = d["message"].as_str().unwrap_or("");
+        let (first, more) = message.split_at(message.find('\n').unwrap_or(message.len()));
+        d["message"] = json!(format!("{first} (a guess: this file is in no tsconfig.json){more}"));
+        true
+    });
 }
 
 fn is_typescript(file: &Path) -> bool {
