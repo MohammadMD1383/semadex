@@ -470,6 +470,12 @@ impl Workspace {
 
     /// Reads `file:line:column`, `file:line:name`, or a symbol such as `Type`, `Type#member` or `pkg.Type`.
     pub fn locate(&self, given: &str, cwd: &Path) -> Result<Place> {
+        self.locate_kind(given, cwd, |_| true)
+    }
+
+    /// The same for a question that only some kinds of symbols can have an answer to: they win over
+    /// others of the same name, such as a type over the field that is called like it.
+    pub fn locate_kind(&self, given: &str, cwd: &Path, fits: fn(u64) -> bool) -> Result<Place> {
         // Candidates carry their signature after two spaces; pasted back whole they still work.
         let given = given.split("  ").next().unwrap_or(given);
         if let Some((file, line, last)) = split_position(given) {
@@ -486,15 +492,26 @@ impl Workspace {
             return Ok(Place { path, line: line - 1, character: text::to_utf16(l, col) });
         }
         // `src/a.ts#Foo.bar`: a symbol of one file, for languages without qualified names.
-        let mut found = match given.split_once('#').map(|(f, n)| (self.resolve_path(f, cwd), n)) {
-            Some((Ok(path), name)) => self.find_in_file(&path, name)?,
-            _ => self.find_symbol(given)?,
+        let (file, name) = match given.split_once('#').map(|(f, n)| (self.resolve_path(f, cwd), n)) {
+            Some((Ok(path), name)) => (Some(path), name),
+            _ => (None, given),
         };
+        let mut found = match &file {
+            Some(path) => self.find_in_file(path, name)?,
+            None => self.find_symbol(name)?,
+        };
+        if found.len() > 1 && found.iter().any(|h| fits(h.kind)) {
+            found.retain(|h| fits(h.kind));
+        }
         match found.len() {
             0 => {
-                let mut m = format!("no symbol `{given}`; `semadex search` finds partial names");
-                self.failures().iter().for_each(|f| m += &format!("\nnote: {f}"));
-                Err(Error::not_found(m))
+                let alike = self.similar(file.as_deref(), name).unwrap_or_default();
+                let hint = if alike.is_empty() { "`semadex search` finds partial names" } else { "did you mean one of these?" };
+                let notes: String = self.failures().iter().map(|f| format!("\nnote: {f}\n")).collect();
+                let m = format!("no symbol `{given}`; {notes}{hint}");
+                let mut e = Error::not_found(m);
+                e.candidates = alike;
+                Err(e)
             }
             1 => Ok(found.remove(0).place),
             n => {
@@ -541,6 +558,60 @@ impl Workspace {
         let s = self.session_for(path)?;
         self.members(&s, path, &q, &mut hits)?;
         self.narrow(vec![(s, hits)], &q)
+    }
+
+    /// Symbols of the project that somebody may have meant by a name that nothing has: those of the
+    /// same name elsewhere, as for `res.redirect` where `res` is no type, else those spelled alike.
+    fn similar(&self, file: Option<&Path>, given: &str) -> Result<Vec<String>> {
+        const MOST: usize = 5;
+        let q = SymbolQuery::parse(given)?;
+        let want = q.name().to_lowercase();
+        let far = (want.chars().count() / 4).clamp(1, 3);
+        let mut found: Vec<(usize, String)> = Vec::new();
+        // A member is looked for in its type, wherever that is.
+        let mut files: Vec<PathBuf> = file.iter().map(|f| f.to_path_buf()).collect();
+        if let (None, Some(outer)) = (file, q.outer()) {
+            files = self.find_query(&outer)?.into_iter().map(|h| h.place.path).collect();
+            files.dedup();
+        }
+        for path in &files {
+            let s = self.session_for(path)?;
+            s.open(path)?;
+            let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
+            let mut all = Vec::new();
+            collect(&tree, "", &mut all);
+            for m in all {
+                let name = last_part(&m.name);
+                let d = text::distance(&want, &name.to_lowercase());
+                if d <= far && let Some(line) = m.at["line"].as_u64() {
+                    found.push((d, format!("{}:{}:{name}", self.shown(path), line + 1)));
+                }
+            }
+        }
+        if found.is_empty() {
+            // Engines look for the letters in this order, so a wrong one near the end needs the shorter question.
+            let start: String = q.name().chars().take(want.chars().count().div_ceil(2).max(3)).collect();
+            for ask in [q.name(), &start] {
+                for s in self.all_sessions()? {
+                    let list = s.query("workspace/symbol", json!({"query": ask}))?;
+                    for x in list.as_array().into_iter().flatten().filter(|x| self.is_own(x)) {
+                        let name = last_part(name_of(x));
+                        let d = text::distance(&want, &name.to_lowercase());
+                        let mut hits = Vec::new();
+                        if d <= far && self.add_hit(&mut hits, x["location"]["uri"].as_str(), &x["location"]["range"]["start"], &name) {
+                            found.extend(hits.pop().map(|h| (d, h.label)));
+                        }
+                    }
+                }
+                if !found.is_empty() {
+                    break;
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        let best = found.first().map_or(0, |f| f.0);
+        Ok(found.into_iter().filter(|f| f.0 == best).map(|f| f.1).take(MOST).collect())
     }
 
     fn members(&self, s: &Session, path: &Path, q: &SymbolQuery, hits: &mut Vec<Hit>) -> Result<()> {
@@ -717,10 +788,12 @@ impl Workspace {
         path.is_some_and(|p| self.spec_for(&p).is_some_and(|e| e.id == s.spec.id))
     }
 
-    /// Whether a symbol is of the project and not of a library.
+    /// Whether a symbol is of the project and not of a library, which may lie in the project's folder.
     pub fn is_own(&self, symbol: &Value) -> bool {
         let at = &symbol["location"];
-        !at["range"].is_null() && at["uri"].as_str().and_then(text::path_of).is_some_and(|p| p.starts_with(&self.root))
+        let library = |c: std::path::Component| c.as_os_str().to_str().is_some_and(|c| crate::trace::LIBRARIES.contains(&c));
+        !at["range"].is_null()
+            && at["uri"].as_str().and_then(text::path_of).is_some_and(|p| p.strip_prefix(&self.root).is_ok_and(|p| !p.components().any(library)))
     }
 
     /// Finds a member in the files of its type, else in those of the supertypes it is inherited from.
@@ -925,6 +998,11 @@ fn bare(name: &str) -> &str {
 
 /// Number of the LSP symbol kind.
 const CONSTRUCTOR: u64 = 9;
+
+/// Class, enum, interface, struct or type parameter, by the numbers of the protocol.
+pub fn is_type(kind: u64) -> bool {
+    matches!(kind, 5 | 10 | 11 | 23 | 26)
+}
 
 struct Hit {
     /// What to type to mean this one, then two spaces and its signature.

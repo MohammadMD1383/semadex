@@ -3,7 +3,7 @@
 //! Few tools with short descriptions: every one of them costs the agent context in every turn.
 
 use crate::error::Error;
-use crate::{daemon, render};
+use crate::{daemon, render, text as texts};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ const TOOLS: [Tool; 14] = [
     Tool {
         name: "related",
         about: "Code related to a symbol: usages (refs), callers, callees, implementations (impl), supertypes (supers), subtypes (subs), commits that changed it (history), where its value comes from and goes (flow).",
-        schema: || schema(json!({"at": text(AT), "what": choice(&["refs", "callers", "callees", "impl", "supers", "subs", "history", "flow"]), "patch": flag("history with diffs"), "limit": limit()}), &["at", "what"]),
+        schema: || schema(json!({"at": text(AT), "what": choice(&["refs", "callers", "callees", "impl", "supers", "subs", "history", "flow"]), "patch": flag("history with diffs"), "from": flag("flow: only where it comes from"), "to": flag("flow: only where it goes"), "limit": limit()}), &["at", "what"]),
         writes: false,
     },
     Tool {
@@ -190,6 +190,35 @@ fn list() -> Value {
     json!({"tools": tools})
 }
 
+/// The value of a parameter in the type that the tool wants. Some clients write numbers, flags and lists as
+/// text; what is of no use is refused, since a parameter that is passed over makes a tool do something else.
+fn as_asked(name: &str, wanted: &Value, v: Value) -> crate::error::Result<Value> {
+    let kind = wanted["type"].as_str().unwrap_or("");
+    let read = |t: &str| serde_json::from_str::<Value>(t).unwrap_or_else(|_| json!(t));
+    let v = match (kind, &v) {
+        ("integer" | "boolean", Value::String(t)) => read(t),
+        ("string", Value::Number(_)) => json!(v.to_string()),
+        ("array", Value::String(t)) => match read(t) {
+            list @ Value::Array(_) => list,
+            _ if matches!(name, "args" | "command") => json!(texts::words(t)),
+            _ => json!([t]),
+        },
+        _ => v,
+    };
+    let fits = match kind {
+        "integer" => v.is_u64(),
+        "boolean" => v.is_boolean(),
+        "string" => v.is_string(),
+        "array" => v.as_array().is_some_and(|l| l.iter().all(Value::is_string)),
+        _ => true,
+    };
+    match (fits || v.is_null(), kind) {
+        (true, _) => Ok(v),
+        (_, "array") => Err(Error::usage(format!("`{name}` must be a list of strings"))),
+        _ => Err(Error::usage(format!("`{name}` must be of type {kind}"))),
+    }
+}
+
 fn call(home: &Path, params: &Value) -> Result<Value, String> {
     let name = params["name"].as_str().unwrap_or("");
     let tool = TOOLS.iter().find(|t| t.name == name).ok_or_else(|| format!("unknown tool `{name}`"))?;
@@ -200,11 +229,15 @@ fn call(home: &Path, params: &Value) -> Result<Value, String> {
     let run = || {
         let known = (tool.schema)();
         if let Some(k) = args.as_object().and_then(|a| a.keys().find(|k| known["properties"].get(k).is_none())) {
-            return Err(Error::usage(format!("`{name}` takes no `{k}`")));
+            let all: Vec<&str> = known["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+            return Err(Error::usage(format!("`{name}` takes no `{k}`, only {}", all.join(", "))));
+        }
+        let mut args = args.clone();
+        for (k, v) in args.as_object_mut().into_iter().flatten() {
+            *v = as_asked(k, &known["properties"][k], v.take())?;
         }
         let project = args["project"].as_str().map_or(home.to_owned(), |p| home.join(p));
         let project = project.canonicalize().map_err(|e| Error::io(project.display(), e))?;
-        let mut args = args.clone();
         args["cwd"] = json!(project);
         // Only values of the tool's own list reach the daemon as an operation.
         let op = match known["properties"]["what"]["enum"].as_array() {
@@ -298,6 +331,23 @@ pub fn serve(home: PathBuf) -> crate::error::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parameter_written_as_text_is_understood_or_refused() {
+        let tool = |n: &str| (TOOLS.iter().find(|t| t.name == n).unwrap().schema)()["properties"].clone();
+        let (run, fixes, check) = (tool("run"), tool("fixes"), tool("check"));
+        let ok = |p: &Value, k: &str, v: Value| as_asked(k, &p[k], v).unwrap();
+        assert_eq!(ok(&run, "args", json!("a.py -k 'x or y'")), json!(["a.py", "-k", "x or y"]));
+        assert_eq!(ok(&run, "args", json!("[\"a b\"]")), json!(["a b"]));
+        assert_eq!(ok(&check, "paths", json!("my file.py")), json!(["my file.py"]));
+        assert_eq!(ok(&fixes, "pick", json!("2")), json!(2));
+        assert_eq!(ok(&fixes, "apply", json!("true")), json!(true));
+        assert_eq!(ok(&fixes, "pick", Value::Null), Value::Null);
+        for (k, v) in [("pick", json!("two")), ("pick", json!(-1)), ("apply", json!("maybe")), ("at", json!(["a"]))] {
+            assert!(as_asked(k, &fixes[k], v).is_err(), "{k}");
+        }
+        assert!(as_asked("args", &run["args"], json!([1])).is_err());
+    }
 
     #[test]
     fn the_tool_list_stays_small() {

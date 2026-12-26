@@ -501,9 +501,20 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
     Ok(failed as i32)
 }
 
+/// The task that was asked for as if it were a command, such as `semadex unused`.
+fn task_meant(e: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let Some(ContextValue::String(given)) = e.get(ContextKind::InvalidSubcommand) else { return None };
+    let known = |given: &str| semadex::plugin::discover().0.iter().any(|p| p.tasks.iter().any(|t| t.name == given));
+    (e.kind() == ErrorKind::InvalidSubcommand && known(given)).then(|| given.clone())
+}
+
 fn main() {
     let cli = Cli::try_parse().unwrap_or_else(|e| {
-        let _ = e.print();
+        match task_meant(&e) {
+            Some(t) => eprintln!("`{t}` is a task: semadex run {t}"),
+            None => drop(e.print()),
+        }
         std::process::exit(if e.use_stderr() { 3 } else { 0 })
     });
     let as_json = cli.json;

@@ -64,12 +64,16 @@ name = "test"
 when = "go.work"
 command = ["go", "test", "-fullpath", "work"]
 problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+counts = ['\[no tests to run\]$', '^(?P<passed>ok)\s+\S+\s', '^(?P<failed>FAIL)\t\S+']
+counted = "packages"
 
 [[task]]
 name = "test"
 when = "go.mod"
 command = ["go", "test", "-fullpath", "./..."]
 problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+counts = ['\[no tests to run\]$', '^(?P<passed>ok)\s+\S+\s', '^(?P<failed>FAIL)\t\S+']
+counted = "packages"
 
 # The rules the project chose, else those of the Go team. `check` runs these and more.
 
