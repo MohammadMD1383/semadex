@@ -1,0 +1,97 @@
+// Writes what the build's libraries are: a line of JSON for each thing, to the file OUTPUT. With OUTDATED it looks up
+// the newest version of each that a build file names.
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedDependencyResult
+
+gradle.projectsEvaluated { g ->
+    if (g.parent != null) return
+    def output = new File('@OUTPUT@')
+    def unstable = ~/(?i).*([.-](alpha|beta|b|rc|cr|m|milestone|eap|snapshot|dev|preview|pre|ea|pr|incubating)[.\-]?\d*([.\-+].*)?|\+.*|-[0-9a-f]{7,}.*)$/
+    def nameOf = { id ->
+        if (id instanceof ModuleComponentIdentifier) return [id.group + ':' + id.module, id.version]
+        if (id instanceof ProjectComponentIdentifier) return ['project ' + id.projectPath, '']
+        return [id.displayName, '']
+    }
+    def scopeOf = { String name ->
+        def n = name.toLowerCase()
+        if (n == 'compileclasspath' || n == 'jvmcompileclasspath' || n == 'debugcompileclasspath') return 'compile'
+        if (n == 'runtimeclasspath' || n == 'jvmruntimeclasspath' || n == 'debugruntimeclasspath') return 'runtime'
+        if (n.endsWith('annotationprocessor') || n.startsWith('kapt') && n != 'kapt' || n == 'kspkotlinprocessorclasspath') return 'processor'
+        if (n.contains('release') || n.contains('metadata')) return null
+        if (n.endsWith('compileclasspath') || n.endsWith('runtimeclasspath')) return n.contains('test') ? 'test' : n.contains('compile') ? 'compile' : 'runtime'
+        return null
+    }
+    // The settings may ask for one project after another.
+    g.rootProject.allprojects { p ->
+        p.tasks.register('semadexLibraries') { t ->
+            if (p.parent != null) t.mustRunAfter(p.parent.tasks.named('semadexLibraries'))
+            t.doLast {
+                def lines = []
+                def direct = [:]
+                def newest = { configurations, name, version ->
+                    def found = null
+                    def isUnstable = version ==~ unstable
+                    try {
+                        def asked = configurations.detachedConfiguration(p.dependencies.create(name + ':+'))
+                        asked.transitive = false
+                        asked.resolutionStrategy.componentSelection.all { s ->
+                            if (!isUnstable && s.candidate.version ==~ unstable) s.reject('unstable')
+                            // The newest one is asked first. Whether it fits this build is another question.
+                            else if (found == null) found = s.candidate.version
+                        }
+                        asked.incoming.resolutionResult.root
+                    } catch (ignored) {
+                    }
+                    found
+                }
+                def add = { configuration, scope ->
+                    def root = configuration.incoming.resolutionResult.root
+                    def seen = [] as HashSet
+                    def queue = [root] as ArrayDeque
+                    while (!queue.isEmpty()) {
+                        def from = queue.poll()
+                        if (!seen.add(from.id)) continue
+                        def (own, ownVersion) = nameOf(from.id)
+                        from.dependencies.each { d ->
+                            if (d.constraint) return
+                            def asked = d.requested.hasProperty('version') ? d.requested.version : ''
+                            if (d instanceof ResolvedDependencyResult) {
+                                def (name, version) = nameOf(d.selected.id)
+                                lines << [module: p.path, scope: scope, from: from.is(root) ? '' : own, to: name, version: version, asked: asked]
+                                if (from.is(root) && version) direct[name] = version
+                                queue.add(d.selected)
+                            } else {
+                                lines << [module: p.path, scope: scope, from: from.is(root) ? '' : own, to: d.requested.displayName, failed: String.valueOf(d.failure?.message)]
+                            }
+                        }
+                    }
+                }
+                p.configurations.matching { it.canBeResolved }.toList().each { c ->
+                    def scope = scopeOf(c.name)
+                    if (scope == null) return
+                    try {
+                        add(c, scope)
+                    } catch (e) {
+                        lines << [module: p.path, scope: scope, from: '', to: c.name, failed: String.valueOf(e.message)]
+                    }
+                }
+                def libraries = direct
+                direct = [:]
+                try {
+                    def plugins = p.buildscript.configurations.findByName('classpath')
+                    if (plugins != null) add(plugins, 'plugin')
+                } catch (ignored) {
+                }
+                if (@OUTDATED@) {
+                    libraries.each { name, version -> lines << [newest: name, version: version, found: newest(p.configurations, name, version)] }
+                    direct.each { name, version -> lines << [newest: name, version: version, found: newest(p.buildscript.configurations, name, version), plugin: true] }
+                }
+                synchronized (output) {
+                    output.append(lines.collect { JsonOutput.toJson(it) + '\n' }.join(''), 'UTF-8')
+                }
+            }
+        }
+    }
+}

@@ -292,6 +292,36 @@ impl<'db> Inferrer<'db> {
                 local = None;
             }
         }
+        // semadex: nor is one of a `(T) -> R` given what is no `T`.
+        if let Some(found) = local
+            && self.local_kind(found) != LocalKind::Function
+            && let Ty::Function(function) = self.local_type(found)
+            && function
+                .parameters
+                .iter()
+                .any(|parameter| matches!(parameter, Ty::TypeParameter { .. }))
+        {
+            let levels = self.simple_levels(name, callee.start_byte());
+            if self.any_shape_fits(&levels, name, arguments) {
+                self.type_pending(arguments);
+                let is_other = |(argument, parameter): (&Argument<'_>, &Ty)| {
+                    matches!(
+                        (&argument.value, parameter),
+                        (
+                            ArgumentValue::Typed {
+                                ty: Ty::Class(_) | Ty::Function(_),
+                                ..
+                            },
+                            Ty::TypeParameter { .. }
+                        )
+                    )
+                };
+                let mut given = arguments.iter().zip(&function.parameters);
+                if given.any(is_other) {
+                    local = None;
+                }
+            }
+        }
         // semadex: nor is one that can't be called at all (`val index =
         // index(key)`).
         if let Some(found) = local
@@ -747,12 +777,19 @@ impl<'db> Inferrer<'db> {
         receiver: Ty,
         function: SyntaxNode<'_>,
         right: SyntaxNode<'_>,
+        right_type: Option<Ty>,
     ) -> Ty {
         let name = self.name(function);
         let mut arguments = vec![Argument {
             name: None,
             label: None,
-            value: ArgumentValue::Pending(right),
+            value: match right_type {
+                Some(ty) => ArgumentValue::Typed {
+                    ty,
+                    integer_literal: false,
+                },
+                None => ArgumentValue::Pending(right),
+            },
             spread: false,
             trailing: false,
             written: Some(right),
@@ -1284,6 +1321,15 @@ impl<'db> Inferrer<'db> {
                         _ => true,
                     })
                 }
+                // `C.first()` with `C : Map<K, V>` isn't a list's.
+                (Ty::Class(_), Ty::TypeParameter { parameter, .. }) => {
+                    let value = receiver.clone().non_null();
+                    let bounds = self.types.type_parameter_bounds(*parameter);
+                    bounds.iter().all(|bound| match bound {
+                        Ty::Class(_) => self.may_extend(&value, bound),
+                        _ => true,
+                    })
+                }
                 _ => true,
             },
         }
@@ -1307,13 +1353,15 @@ impl<'db> Inferrer<'db> {
         if !self.may_extend(&value, declared) {
             return None;
         }
-        Some(Candidate {
+        let candidate = Candidate {
             callable: Callable::Function(location),
             signature,
             substitution: self.imported_substitution(location),
             receiver: Some(value),
             dispatch: None,
-        })
+        };
+        // semadex: `Range<Instant>.random()` isn't an `IntRange`'s.
+        (!self.is_for_other_arguments(&candidate, receiver)).then_some(candidate)
     }
 
     /// semadex: a function imported from an object may be of a generic class

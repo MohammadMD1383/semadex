@@ -4199,32 +4199,14 @@ fn unsupported_fragments_are_rejected_before_running() {
         ),
         ("final int k = 1; k++;", "final variable `k`"),
         ("for (final int n : nums) n++;", "final variable `n`"),
-        ("Runnable r = () -> touch();", "lambdas"),
-        ("list.forEach(x -> touch());", "lambdas"),
-        ("Runnable r = Main::touch;", "method references"),
-        ("Object o = new Object() { };", "anonymous classes"),
-        ("switch (count) { case 3: touch(); }", "`switch`"),
-        ("int x = switch (count) { default -> 1; };", "`switch`"),
-        ("try { touch(); } finally { }", "`try`"),
-        ("synchronized (list) { touch(); }", "`synchronized`"),
-        ("throw new RuntimeException();", "`throw`"),
-        ("assert yes();", "`assert`"),
-        ("outer: while (true) { break outer; }", "labels"),
         ("while (true) { break outer; }", "labels"),
-        ("class Local { }", "local type declarations"),
-        ("record Pair(int a) { }", "local type declarations"),
         ("@interface Note { }", "local type declarations"),
         ("{ @interface Note { } }", "local type declarations"),
         ("int _ = 1;", "unnamed variables"),
+        ("list.forEach(x -> count = 1);", "count"),
         ("count + 1; count", "`count + 1` is not a statement"),
         ("while (yes()) count + 1;", "`count + 1` is not a statement"),
         ("for (count; yes(); ) { }", "`count` is not a statement"),
-        ("if (list instanceof List l) touch();", "pattern variables"),
-        ("self.new Inner();", "outer.new Inner()"),
-        (
-            "int[][] m = new int[2][];",
-            "array dimensions without a length",
-        ),
         ("var a = 1, b = 2;", "`var`"),
         ("var count = count + 1;", "`var`"),
         ("break;", "`break` outside of a loop"),
@@ -4587,11 +4569,7 @@ fn only_evaluate_requests_run_fragments() {
             "Assignment is not supported (change variables in the Variables view)",
         ),
         ("count++", "Increment and decrement are not supported"),
-        ("() -> 1", "Lambdas and method references are not supported"),
-        (
-            "switch (count) { default -> 1; }",
-            "Switch expressions are not supported",
-        ),
+        ("() -> 1", "javac: cannot infer type for local variable"),
         ("count +", "Syntax error in the expression: "),
         ("twice(count", "Syntax error in the expression: "),
         ("count nums", "Syntax error in the expression: "),
@@ -4809,6 +4787,155 @@ public class ShopTest {
     assert!(client
         .output
         .contains("failed: java.lang.NullPointerException"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// semadex: lambdas and the like are compiled and loaded into the program, where they may use what is private.
+#[test]
+fn evaluates_what_only_the_compiler_can() {
+    const SHOP: &str = r#"package demo;
+
+import java.util.*;
+
+public class Shop {
+    private int sold = 2;
+    enum Color { RED, GREEN }
+    static class Item {
+        private String name;
+        private int price;
+        private Color color;
+        private Item(String name, int price, Color color) {
+            this.name = name;
+            this.price = price;
+            this.color = color;
+        }
+        String name() { return name; }
+    }
+
+    private int twice(int n) { return n * 2; }
+
+    <T extends Comparable<T>> void best(List<T> all, T first) {
+        System.out.println(all.size()); // generic
+    }
+
+    void run() {
+        List<Item> items = Arrays.asList(new Item("a", 1, Color.RED), new Item("b", 5, Color.GREEN));
+        class Local { int v = 4; }
+        Local local = new Local();
+        System.out.println(items.size() + local.v); // instance
+        Runnable r = new Runnable() {
+            int own = 9;
+            @Override public void run() {
+                System.out.println(own + items.size()); // anonymous
+            }
+        };
+        r.run();
+        best(Arrays.asList(3, 9), 4);
+    }
+
+    interface Named {
+        String name();
+        default String hi() {
+            return "hi " + name(); // default
+        }
+    }
+
+    public static void main(String[] args) {
+        int[] nums = {3, 1, 2};
+        System.out.println(nums.length); // static
+        new Shop().run();
+        Named n = () -> "bob";
+        n.hi();
+        System.out.println("last line");
+    }
+}
+"#;
+    let jdk = require_jdk!();
+    let dir = temp_dir("compiled");
+    let source = dir.join("src/demo/Shop.java");
+    write(&source, SHOP);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.Shop", "projectRoot": dir, "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let stops = [
+        "// static",
+        "// instance",
+        "// anonymous",
+        "// generic",
+        "// default",
+    ];
+    let lines: Vec<Value> = stops
+        .iter()
+        .map(|stop| json!({"line": line_of(SHOP, stop)}))
+        .collect();
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": lines}),
+    );
+    client.request("configurationDone", json!({}));
+    let expected: [&[(&str, &str)]; 5] = [
+        &[
+            ("Arrays.stream(nums).map(n -> n * 2).sum()", "12"),
+            // Not imported in the file
+            ("IntStream.of(nums).mapToObj(n -> n).collect(Collectors.toList()).size()", "3"),
+        ],
+        &[
+            ("items.stream().filter(i -> i.price > 3).count()", "1"),
+            ("items.stream().mapToInt(i -> twice(i.price) + this.sold).sum()", "16"),
+            ("items.stream().map(Item::name).findFirst().get()", "\"a\""),
+            ("items.stream().map(i -> new Item(i.name + 1, 2, null)).findFirst().get().name", "\"a1\""),
+            ("items.forEach(i -> sold += i.price)", "void"),
+            ("sold", "8"),
+            ("new Comparator<Item>() { public int compare(Item a, Item b) { return b.price - a.price; } }.compare(items.get(0), items.get(1))", "4"),
+            ("Object o = items; if (o instanceof List<?> l) { return l.size(); } return -1;", "2"),
+            ("items instanceof ArrayList l && l.isEmpty()", "false"),
+            ("int r = 0; try { r = 1 / r; } catch (ArithmeticException e) { r = 7; } finally { r++; } r", "8"),
+            ("outer: while (true) { while (true) { break outer; } } 5", "5"),
+            ("class Pair { int a = 3; } new Pair().a", "3"),
+            ("int[][] m = new int[2][]; m.length", "2"),
+            ("synchronized (items) { sold = 9; } sold", "9"),
+            ("int r = 0; switch (items.get(1).color) { case RED: r = 1; break; case GREEN: r = 2; } r", "2"),
+        ],
+        &[("IntStream.range(0, 3).map(i -> i + this.own + items.size()).sum()", "36")],
+        &[("all.stream().mapToInt(t -> t.compareTo(first)).sum()", "0")],
+        &[("Stream.of(1).map(x -> name() + x).findAny().get()", "\"bob1\"")],
+    ];
+    for (at, texts) in expected.into_iter().enumerate() {
+        let thread = client.wait_stopped("breakpoint");
+        for (text, value) in texts {
+            let (frame, ..) = client.top_frame(thread);
+            assert_eq!(client.evaluate(frame, text), *value, "{text}");
+        }
+        if at == 1 {
+            let (frame, ..) = client.top_frame(thread);
+            for (text, message) in [
+                (
+                    "items.stream().map(i -> i.nope).count()",
+                    "javac: cannot find symbol, symbol: variable nope",
+                ),
+                (
+                    "items.stream().map(i -> local.v).count()",
+                    "has no name outside of its method",
+                ),
+                (
+                    "items.stream().mapToInt(i -> i.price / 0).sum()",
+                    "java.lang.ArithmeticException: / by zero",
+                ),
+            ] {
+                let error = evaluate_error(&mut client, frame, text);
+                assert!(error.contains(message), "{text}: {error}");
+            }
+        }
+        client.request("continue", json!({"threadId": thread}));
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("last line"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }

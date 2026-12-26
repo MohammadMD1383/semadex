@@ -7716,6 +7716,66 @@ class Main {
         );
     }
 
+    /// semadex: JEP 530. The compiler of JDK 27 gives the same errors.
+    #[test]
+    fn constants_are_dominated_by_their_value_from_java_26_on() {
+        let text = r#"
+class Main {
+    void ints(int j) {
+        switch (j) { case float f -> {} case 16_777_216 -> {} default -> {} }
+        switch (j) { case float f -> {} case 16_777_217 -> {} default -> {} }
+        switch (j) { case short s -> {} case 42 -> {} default -> {} }
+        switch (j) { case short s -> {} case 70000 -> {} default -> {} }
+        switch (j) { case short s when s > 1 -> {} case 43 -> {} default -> {} }
+        switch (j) { case int a -> {} case float b -> {} }
+        switch (j) { case byte b -> {} case short s -> {} case int i -> {} }
+    }
+    void others(char c, long l, double x) {
+        switch (c) { case byte b -> {} case 'a' -> {} default -> {} }
+        switch (c) { case byte b -> {} case '\u1234' -> {} default -> {} }
+        switch (l) { case int b -> {} case 5L -> {} default -> {} }
+        switch (x) { case float b -> {} case 0.5 -> {} default -> {} }
+        switch (x) { case float b -> {} case 0.1 -> {} default -> {} }
+        switch (x) { case int b -> {} case 1.0 -> {} default -> {} }
+        switch (x) { case int b -> {} case -0.0 -> {} default -> {} }
+    }
+}
+"#;
+        let dominated = |level: u32| {
+            crate::language_level::PREVIEW_OF.set(Some(level));
+            let found = check(text);
+            crate::language_level::PREVIEW_OF.set(None);
+            let of = found
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DominatedCase);
+            of.map(|(_, text)| text).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dominated(26),
+            ["16_777_216", "42", "float b", "'a'", "5L", "0.5", "1.0"]
+        );
+        assert_eq!(dominated(25), Vec::<String>::new());
+    }
+
+    /// semadex: what is unboxed only gets wider.
+    #[test]
+    fn a_boxed_value_is_no_narrower_primitive() {
+        crate::language_level::PREVIEW_OF.set(Some(25));
+        let found = check(
+            r#"
+class Main {
+    boolean a(Integer i) { return i instanceof byte b; }
+    boolean b(Integer i) { return i instanceof long b; }
+    boolean c(Object i) { return i instanceof byte b; }
+    boolean d(int i) { return i instanceof byte b; }
+}
+"#,
+        );
+        crate::language_level::PREVIEW_OF.set(None);
+        let texts: Vec<&str> = found.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts.len(), 1, "{found:?}");
+    }
+
     /// #436：数组值不能赋给基本类型变量（javac: incompatible types: int[] cannot be
     /// converted to int），数组类型的变量、记录的可变参数访问器和普通数组也一样；
     /// 数组自己的类型、Object / Cloneable / Serializable 这些父类型照常可以赋值。
