@@ -101,6 +101,9 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if syntaxErrors(mps[0], types) {
 		types[uri] = onlySyntax(types[uri])
 	}
+	if cache.SemadexCFailed(mps[0]) {
+		types[uri] = withoutC(types[uri])
+	}
 	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
 	if err != nil {
 		return nil, err
@@ -350,7 +353,11 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 	// The widest package per path is the one to analyze; see fileDiagnosticsOf.
 	widest := make(map[metadata.PackagePath]*metadata.Package)
 	mps = slices.DeleteFunc(mps, func(mp *metadata.Package) bool {
-		return !slices.ContainsFunc(mp.CompiledGoFiles, func(u protocol.DocumentURI) bool {
+		files := mp.CompiledGoFiles
+		if len(files) == 0 {
+			files = mp.GoFiles // the C compiler failed
+		}
+		return !slices.ContainsFunc(files, func(u protocol.DocumentURI) bool {
 			rel, err := filepath.Rel(snapshot.View().Root().Path(), u.Path())
 			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) // open files bring theirs
 		})
@@ -387,7 +394,17 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 					types[uri] = onlySyntax(types[uri])
 				}
 			}
-			for _, uri := range mp.CompiledGoFiles {
+			files := mp.CompiledGoFiles
+			if cache.SemadexCFailed(mp) {
+				files = slices.Clone(files)
+				for uri := range types {
+					types[uri] = withoutC(types[uri])
+					if cache.SemadexIsC(uri.Path()) {
+						files = append(files, uri)
+					}
+				}
+			}
+			for _, uri := range files {
 				if _, done := found[uri]; !done && uri.Path() != "" {
 					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
 					if _, ok := all[uri]; !ok {
@@ -426,6 +443,11 @@ func syntaxErrors(mp *metadata.Package, types diagMap) bool {
 	return slices.ContainsFunc(mp.CompiledGoFiles, func(uri protocol.DocumentURI) bool {
 		return slices.ContainsFunc(types[uri], func(d *cache.Diagnostic) bool { return d.Source == cache.ParseError })
 	})
+}
+
+// withoutC leaves out that C names are unknown, because the C code doesn't compile.
+func withoutC(ds []*cache.Diagnostic) []*cache.Diagnostic {
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return strings.HasPrefix(d.Message, "undefined: C.") })
 }
 
 func onlySyntax(ds []*cache.Diagnostic) []*cache.Diagnostic {

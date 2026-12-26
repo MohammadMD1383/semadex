@@ -1,0 +1,108 @@
+// Part of semadex, not of gopls. See engines/go/README.md.
+
+package semadex
+
+import (
+	"fmt"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/tools/gopls/internal/protocol"
+	. "golang.org/x/tools/gopls/internal/test/integration"
+)
+
+const withC = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- num.h --
+// A point.
+typedef struct { int x; int y; } point;
+#define LIMIT 10
+int add(int a, int b);
+int sub(int a, int b);
+-- num.c --
+#include "num.h"
+int add(int a, int b) { return a + b; }
+int sub(int a, int b) { return a - b; }
+-- num.go --
+package m
+
+/*
+#include "num.h"
+static int twice(int n) { return add(n, n); }
+*/
+import "C"
+
+func Sum(a, b int) int { return int(C.add(C.int(a), C.int(b))) }
+
+func Twice(n int) int { return int(C.twice(C.int(n))) }
+
+type Point struct{ p C.point }
+
+func (p *Point) X() int { return int(p.p.x) + C.LIMIT }
+`
+
+func TestC(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	WithOptions(options()).Run(t, withC, func(t *testing.T, env *Env) {
+		env.OpenFile("num.go")
+		check := func(want ...string) {
+			t.Helper()
+			report, err := env.Editor.Server.DiagnosticWorkspace(env.Ctx, &protocol.WorkspaceDiagnosticParams{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, item := range report.Items {
+				if full, ok := item.Value.(protocol.WorkspaceFullDocumentDiagnosticReport); ok {
+					for _, d := range full.Items {
+						got = append(got, fmt.Sprintf("%s:%d %s", env.Sandbox.Workdir.URIToPath(full.URI), d.Range.Start.Line+1, d.MessageString()))
+					}
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		}
+		check()
+
+		for what, want := range map[string]string{
+			`C\.()add`: "num.c:2 num.h:4", `C\.()twice`: "num.go:5", `C\.()point`: "num.h:2", `p\.p\.()x`: "num.h:2", `C\.()LIMIT`: "num.h:3",
+		} {
+			loc := env.RegexpSearch("num.go", what)
+			locs, err := env.Editor.Server.Definition(env.Ctx, &protocol.DefinitionParams{TextDocumentPositionParams: protocol.LocationTextDocumentPositionParams(loc)})
+			var got []string
+			for _, l := range locs {
+				got = append(got, fmt.Sprintf("%s:%d", env.Sandbox.Workdir.URIToPath(l.URI), l.Range.Start.Line+1))
+			}
+			if strings.Join(got, " ") != want {
+				t.Errorf("definition of %s: %v %v, want %s", what, got, err, want)
+			}
+		}
+		if h, _ := env.Hover(env.RegexpSearch("num.go", `C\.()point`)); h == nil || !strings.Contains(h.Value, "} point;\n```\n\nA point.") {
+			t.Errorf("documentation of point: %v", h)
+		}
+		if refs := env.References(env.RegexpSearch("num.go", `C\.()add`)); len(refs) != 4 {
+			t.Errorf("references to add: %v", refs)
+		}
+		if err := env.Editor.Rename(env.Ctx, env.RegexpSearch("num.go", `C\.()add`), "plus"); err == nil || !strings.Contains(err.Error(), "only Go names can be renamed") {
+			t.Errorf("a C name was renamed: %v", err)
+		}
+
+		// The types that cgo writes follow the C code and the names in use.
+		env.RegexpReplace("num.go", `C\.add`, "C.sub")
+		check()
+		env.RegexpReplace("num.go", `add\(n, n\);`, "add(n, n)")
+		check("num.go:5 expected ';' before '}' token")
+		env.RegexpReplace("num.go", `add\(n, n\)`, "add(n, n);")
+		check()
+		env.WriteWorkspaceFile("num.h", "typedef struct { int x; } point;\n#define LIMIT 10\nint add(int a, int b);\n")
+		check("num.go:9 could not determine what C.sub refers to")
+	})
+}

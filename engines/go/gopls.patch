@@ -90,6 +90,32 @@ index 380ebf6..535de05 100644
  	return s
  }
  
+diff --git a/internal/cache/load.go b/internal/cache/load.go
+index 351ffcd..d849122 100644
+--- a/internal/cache/load.go
++++ b/internal/cache/load.go
+@@ -365,8 +365,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
+ 			packages.NeedEmbedFiles |
+ 			packages.LoadMode(packagesinternal.DepsErrors) |
+ 			packages.NeedForTest,
+-		Fset:    nil, // we do our own parsing
+-		Overlay: s.buildOverlays(),
++		Fset:    nil,                           // we do our own parsing
++		Overlay: s.withoutC(s.buildOverlays()), // semadex
+ 		Logf: func(format string, args ...any) {
+ 			if s.view.folder.Options.VerboseOutput {
+ 				event.Log(ctx, fmt.Sprintf(format, args...))
+@@ -592,6 +592,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
+ 		// Filter out parse errors from go list. We'll get them when we
+ 		// actually parse, and buggy overlay support may generate spurious
+ 		// errors. (See TestNewModule_Issue38207.)
++		if found, ok := cErrors(ctx, packagesErr.Msg, mp, snapshot); ok { // semadex
++			diags = append(diags, found...)
++			continue
++		}
+ 		if strings.Contains(packagesErr.Msg, "expected '") {
+ 			continue
+ 		}
 diff --git a/internal/cache/parse_cache.go b/internal/cache/parse_cache.go
 index 51b3c0f..5b26c23 100644
 --- a/internal/cache/parse_cache.go
@@ -243,6 +269,38 @@ index 117190f..f1a1778 100644
  			return v
  		}
  	}
+diff --git a/internal/cache/snapshot.go b/internal/cache/snapshot.go
+index 2394bd2..eba2801 100644
+--- a/internal/cache/snapshot.go
++++ b/internal/cache/snapshot.go
+@@ -861,7 +861,7 @@ func (s *Snapshot) fileWatchingGlobPatterns() set.Set[protocol.RelativePattern]
+ 	}
+ 
+ 	var extensions strings.Builder
+-	extensions.WriteString("go,mod,sum,work,vet")
++	extensions.WriteString("go,mod,sum,work,vet,c,h,cc,cpp,cxx,hh,hpp,hxx,m,mm") // C is for cgo (semadex)
+ 	for _, ext := range s.Options().TemplateExtensions {
+ 		extensions.WriteString(",")
+ 		extensions.WriteString(ext)
+@@ -1765,6 +1765,10 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
+ 		for id := range filePackageIDs {
+ 			directIDs[id] = directIDs[id] || invalidateMetadata // may insert 'false'
+ 		}
++		for _, id := range s.cChanged(uri) { // semadex
++			directIDs[id] = true
++			needsDiagnosis = true
++		}
+ 
+ 		// contentChanged reports whether the content of
+ 		// the file changed, including by creation or deletion.
+@@ -2215,6 +2219,7 @@ func extractMagicComments(f *ast.File) []string {
+ 			}
+ 		}
+ 	}
++	results = append(results, cOf(f)...) // semadex
+ 	return results
+ }
+ 
 diff --git a/internal/cache/view.go b/internal/cache/view.go
 index a696b08..f1149ec 100644
 --- a/internal/cache/view.go
@@ -535,10 +593,10 @@ index fe318ab..5cfa1b8 100644
  		Edit: *protocol.NewWorkspaceEdit(changes...),
  	})
 diff --git a/internal/server/definition.go b/internal/server/definition.go
-index bc02325..c800b6e 100644
+index bc02325..dff3f1b 100644
 --- a/internal/server/definition.go
 +++ b/internal/server/definition.go
-@@ -35,8 +35,14 @@ func (s *server) Definition(ctx context.Context, params *protocol.DefinitionPara
+@@ -35,8 +35,17 @@ func (s *server) Definition(ctx context.Context, params *protocol.DefinitionPara
  	defer release()
  	switch kind := snapshot.FileKind(fh); kind {
  	case file.Tmpl:
@@ -548,6 +606,9 @@ index bc02325..c800b6e 100644
  		return template.Definition(snapshot, fh, params.Range)
  	case file.Go:
 +		if locs, ok, err := templateDefinition(ctx, snapshot, params); ok || err != nil {
++			return locs, err
++		}
++		if locs, ok, err := cDefinition(ctx, snapshot, fh, params.Range); ok || err != nil {
 +			return locs, err
 +		}
  		return golang.Definition(ctx, snapshot, fh, params.Range)
@@ -602,20 +663,23 @@ index a50d700..8d707ff 100644
  		}
  	}
 diff --git a/internal/server/hover.go b/internal/server/hover.go
-index 7c3284d..b003e8d 100644
+index 7c3284d..1221a00 100644
 --- a/internal/server/hover.go
 +++ b/internal/server/hover.go
-@@ -41,6 +41,9 @@ func (s *server) Hover(ctx context.Context, params *protocol.HoverParams) (_ *pr
+@@ -41,6 +41,12 @@ func (s *server) Hover(ctx context.Context, params *protocol.HoverParams) (_ *pr
  	case file.Mod:
  		return mod.Hover(ctx, snapshot, fh, params.Range)
  	case file.Go:
 +		if h, ok, err := s.templateHover(ctx, snapshot, params); ok || err != nil {
 +			return h, err
 +		}
++		if h, ok, err := cHover(ctx, snapshot, fh, params.Range); ok || err != nil {
++			return h, err
++		}
  		var pkgURL func(path golang.PackagePath, fragment string) protocol.URI
  		if snapshot.Options().LinksInHover == settings.LinksInHover_Gopls {
  			web, err := s.getWeb()
-@@ -54,6 +57,9 @@ func (s *server) Hover(ctx context.Context, params *protocol.HoverParams) (_ *pr
+@@ -54,6 +60,9 @@ func (s *server) Hover(ctx context.Context, params *protocol.HoverParams) (_ *pr
  		}
  		return golang.Hover(ctx, snapshot, fh, params.Range, pkgURL)
  	case file.Tmpl:
@@ -626,10 +690,10 @@ index 7c3284d..b003e8d 100644
  	case file.Work:
  		return work.Hover(ctx, snapshot, fh, params.Range)
 diff --git a/internal/server/references.go b/internal/server/references.go
-index 05eeb6e..b002d8e 100644
+index 05eeb6e..146d1ef 100644
 --- a/internal/server/references.go
 +++ b/internal/server/references.go
-@@ -34,9 +34,22 @@ func (s *server) References(ctx context.Context, params *protocol.ReferenceParam
+@@ -34,9 +34,25 @@ func (s *server) References(ctx context.Context, params *protocol.ReferenceParam
  	defer release()
  	switch snapshot.FileKind(fh) {
  	case file.Tmpl:
@@ -640,6 +704,9 @@ index 05eeb6e..b002d8e 100644
  	case file.Go:
 -		return golang.References(ctx, snapshot, fh, params.Range, params.Context.IncludeDeclaration)
 +		if refs, ok, err := s.templateReferences(ctx, snapshot, params); ok || err != nil {
++			return refs, err
++		}
++		if refs, ok, err := cReferences(ctx, snapshot, fh, params); ok || err != nil {
 +			return refs, err
 +		}
 +		refs, err := golang.References(ctx, snapshot, fh, params.Range, params.Context.IncludeDeclaration)
@@ -654,10 +721,10 @@ index 05eeb6e..b002d8e 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..6ec1fa3 100644
+index e12e915..08f9a23 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -26,6 +26,9 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -26,14 +26,26 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  	}
  	defer release()
  
@@ -667,7 +734,11 @@ index e12e915..6ec1fa3 100644
  	if kind := snapshot.FileKind(fh); kind != file.Go {
  		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
  	}
-@@ -34,6 +37,12 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+ 
++	if err := noCRename(ctx, snapshot, fh, params.Range); err != nil {
++		return nil, err
++	}
+ 	changes, err := golang.Rename(ctx, snapshot, fh, params.Range, params.NewName)
  	if err != nil {
  		return nil, err
  	}
@@ -680,7 +751,7 @@ index e12e915..6ec1fa3 100644
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,6 +62,9 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +65,16 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
@@ -690,6 +761,13 @@ index e12e915..6ec1fa3 100644
  	if kind := snapshot.FileKind(fh); kind != file.Go {
  		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
  	}
+ 
++	if err := noCRename(ctx, snapshot, fh, params.Range); err != nil {
++		return nil, err
++	}
+ 	// Do not return errors here, as it adds clutter.
+ 	// Returning a nil result means there is not a valid rename.
+ 	item, usererr, err := golang.PrepareRename(ctx, snapshot, fh, params.Range)
 diff --git a/internal/server/server.go b/internal/server/server.go
 index 3109084..8d18368 100644
 --- a/internal/server/server.go
