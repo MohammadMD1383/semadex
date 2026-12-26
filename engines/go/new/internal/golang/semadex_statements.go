@@ -383,6 +383,7 @@ func (f *changeFile) statementRefactorings(start, end token.Pos, add func(op, pa
 		if b := wrapper(cur.Node()); b != nil && len(b.List) > 0 {
 			add(opUnwrap, "", "Take the code out of the statement around it")
 		}
+		conditionRefactorings(cur.Node(), add)
 	}
 	if len(f.statements(start, end)) > 0 {
 		add(opSurround, "if true", "Surround with `if condition`, `for ...`, `func`, `go func` or `defer func`")

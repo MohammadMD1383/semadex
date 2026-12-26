@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,6 +60,7 @@ func (s *server) semadexActions(ctx context.Context, snapshot *cache.Snapshot, f
 		return nil
 	}
 	for _, a := range actions {
+		a.Title = strings.Replace(a.Title, "import:  ", "import: ", 1) // of one without a name of its own
 		switch {
 		case golang.SemadexPlaceholder(a.Kind) == "newVar" && golang.SemadexIsNil(ctx, snapshot, fh, rng): // it has no type
 		case a.Kind == settings.GoToggleCompilerOptDetails || a.Kind == settings.GoplsDragonSlayer || a.Kind == settings.GoplsDocFeatures:
@@ -157,6 +159,9 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 		return true, nil
 	}
 	var changes []protocol.DocumentChange
+	if slices.ContainsFunc(data.Arguments, func(a json.RawMessage) bool { return bytes.Contains(a, []byte(`"create_undeclared"`)) }) {
+		ctx = golang.SemadexMayBeUnused(ctx)
+	}
 	ctx = context.WithValue(ctx, collectKey{}, &changes)
 	params := &protocol.ExecuteCommandParams{Command: data.Command.Command, Arguments: data.Arguments}
 	result, err := command.Dispatch(ctx, params, &commandHandler{s: s, params: params})

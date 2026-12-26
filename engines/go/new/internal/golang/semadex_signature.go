@@ -512,7 +512,10 @@ func (c *changeSet) uses(ds []*funcDecl) ([]protocol.Location, error) {
 
 // SemadexChangeSignature gives the function at loc the signature in text.
 func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc protocol.Location, text string) ([]protocol.DocumentChange, error) {
-	c := newChangeSet(ctx, snapshot)
+	return newChangeSet(ctx, snapshot).changeSignature(loc, text)
+}
+
+func (c *changeSet) changeSignature(loc protocol.Location, text string) ([]protocol.DocumentChange, error) {
 	f, err := c.file(loc.URI)
 	if err != nil {
 		return nil, err
