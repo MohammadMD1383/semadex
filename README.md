@@ -342,6 +342,17 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
   place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
   have is no error.
+- `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
+  `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
+  that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
+  must be missing in the code.
+  `run replace '${e:error} == ${x:error}' 'errors.Is($e, $x)'` shows what it would change, with the errors that would
+  bring, and `--apply` writes it. Imports, parentheses and comments are taken care of; generated files, and places
+  where a comment would get lost, stay as they are and are listed. A file or folder limits both, and `--at FILE`
+  settles a name such as `rand` that means several packages. Files for other systems and build tags are included.
+- `run dependencies` shows which packages use which, how often and where first, and folders that need each other, which
+  Go allows although packages can't. `--depth 1` sums up folders, `--cycles` shows only the circles. For a package, file
+  or folder it lists what that uses, inside and outside of the project, and what uses it.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines

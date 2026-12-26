@@ -46,6 +46,7 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 		tasks := map[string]func(context.Context, string, []string) (*taskAnswer, error){
 			"unused":         s.unusedTask,
 			"affected-tests": s.affectedTask,
+			"dependencies":   s.dependenciesTask,
 			"find":           s.findTask,
 			"replace":        s.replaceTask,
 		}

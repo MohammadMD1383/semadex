@@ -108,7 +108,6 @@ func (s *server) shapeTask(ctx context.Context, cwd string, args []string, repla
 	}
 	var found []golang.SemadexFound
 	var changes []protocol.DocumentChange
-	var skipped []string // builds
 	search := func(snapshot *cache.Snapshot, want func(protocol.DocumentURI) bool) error {
 		here, change, err := shape.Search(ctx, snapshot, want)
 		for _, f := range here {
@@ -117,57 +116,18 @@ func (s *server) shapeTask(ctx context.Context, cwd string, args []string, repla
 		found, changes = append(found, here...), append(changes, change...)
 		return err
 	}
-	// The project as it is built here, then files that are only in other builds.
-	project := func(snapshot *cache.Snapshot) error {
-		if err := search(snapshot, asked); err != nil {
-			return err
-		}
-		builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, func(uri protocol.DocumentURI, content []byte) bool { return asked(uri) && shape.Wanted(content) })
-		if err != nil {
-			return err
-		}
-		slices.SortStableFunc(builds, func(a, b *cache.SemadexBuild) int { return len(b.Files) - len(a.Files) })
-		for i, b := range builds {
-			if i >= mostBuilds {
-				skipped = append(skipped, describe(b))
-				continue
-			}
-			if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
-				return search(other, func(uri protocol.DocumentURI) bool { return slices.Contains(b.Files, uri) && asked(uri) })
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
+	where, err := s.everywhere(ctx, func(uri protocol.DocumentURI, content []byte) bool { return asked(uri) && shape.Wanted(content) }, func(snapshot *cache.Snapshot, only func(protocol.DocumentURI) bool) error {
+		return search(snapshot, func(uri protocol.DocumentURI) bool { return only(uri) && asked(uri) })
+	})
+	if err != nil {
+		return nil, err
 	}
-	var modules []*cache.SemadexBuild
-	var snapshots []*cache.Snapshot
-	for _, v := range views {
-		snapshot, release, err := v.Snapshot()
-		if err != nil {
-			return nil, err
-		}
-		defer release() // the changes fit these files
-		snapshots = append(snapshots, snapshot)
-		if err := project(snapshot); err != nil {
-			return nil, err
-		}
-		others, err := s.session.SemadexOtherModules(ctx, v, views)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range others {
-			if err := s.session.SemadexIn(ctx, m, project); err != nil {
-				return nil, err
-			}
-			modules = append(modules, m)
-		}
-	}
+	defer where.release()
 	root := views[0].Root().Path()
-	return s.shapeAnswer(ctx, root, pattern, replaces, apply, found, changes, skipped, snapshots, modules)
+	return s.shapeAnswer(ctx, root, pattern, replaces, apply, found, changes, where)
 }
 
-func (s *server) shapeAnswer(ctx context.Context, root, pattern string, replaces, apply bool, found []golang.SemadexFound, changes []protocol.DocumentChange, skipped []string, snapshots []*cache.Snapshot, modules []*cache.SemadexBuild) (*taskAnswer, error) {
+func (s *server) shapeAnswer(ctx context.Context, root, pattern string, replaces, apply bool, found []golang.SemadexFound, changes []protocol.DocumentChange, where *searched) (*taskAnswer, error) {
 	slices.SortStableFunc(found, func(a, b golang.SemadexFound) int { return cmp.Compare(a.URI, b.URI) })
 	// A name can mean several packages. To look at them all is fine, to change them isn't.
 	means := make(map[string]map[string]int)
@@ -259,7 +219,7 @@ func (s *server) shapeAnswer(ctx context.Context, root, pattern string, replaces
 	case !replaces:
 		fmt.Fprintf(&text, "\n%s\n", places)
 	default:
-		bad, err := s.errorsAfter(ctx, root, changes, snapshots, modules)
+		bad, err := s.errorsAfter(ctx, root, changes, where)
 		if err != nil {
 			return nil, err
 		}
@@ -316,14 +276,85 @@ func (s *server) shapeAnswer(ctx context.Context, root, pattern string, replaces
 	if len(several) > 0 {
 		fmt.Fprintf(&text, "a name means several things here; choose one with\n%s\n", strings.Join(several, "\n"))
 	}
-	if len(skipped) > 0 {
-		fmt.Fprintf(&text, "not searched: files only for %s\n", strings.Join(skipped, ", "))
+	if len(where.skipped) > 0 {
+		fmt.Fprintf(&text, "not searched: files only for %s\n", strings.Join(where.skipped, ", "))
 	}
 	return &taskAnswer{len(items) > 0, text.String(), data}, nil
 }
 
+// searched is what [server.everywhere] went through.
+type searched struct {
+	snapshots []*cache.Snapshot // of the usual builds; their files stay as they were until release
+	modules   []*cache.SemadexBuild
+	skipped   []string // rare builds
+	releases  []func()
+}
+
+func (w *searched) release() {
+	for _, f := range w.releases {
+		f()
+	}
+}
+
+// everywhere calls do for the project as it is built here, for its other modules, and for the files
+// that are only in other builds, as far as they are wanted. The files to look at are those that only
+// accepts.
+func (s *server) everywhere(ctx context.Context, wanted func(protocol.DocumentURI, []byte) bool, do func(snapshot *cache.Snapshot, only func(protocol.DocumentURI) bool) error) (_ *searched, err error) {
+	w := &searched{}
+	defer func() {
+		if err != nil {
+			w.release()
+		}
+	}()
+	project := func(snapshot *cache.Snapshot) error {
+		if err := do(snapshot, func(protocol.DocumentURI) bool { return true }); err != nil {
+			return err
+		}
+		builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+		if err != nil {
+			return err
+		}
+		slices.SortStableFunc(builds, func(a, b *cache.SemadexBuild) int { return len(b.Files) - len(a.Files) })
+		for i, b := range builds {
+			if i >= mostBuilds {
+				w.skipped = append(w.skipped, describe(b))
+				continue
+			}
+			if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+				return do(other, func(uri protocol.DocumentURI) bool { return slices.Contains(b.Files, uri) })
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	views := s.usualViews()
+	for _, v := range views {
+		snapshot, release, err := v.Snapshot()
+		if err != nil {
+			return nil, err
+		}
+		w.releases = append(w.releases, release)
+		w.snapshots = append(w.snapshots, snapshot)
+		if err := project(snapshot); err != nil {
+			return nil, err
+		}
+		others, err := s.session.SemadexOtherModules(ctx, v, views)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range others {
+			if err := s.session.SemadexIn(ctx, m, project); err != nil {
+				return nil, err
+			}
+			w.modules = append(w.modules, m)
+		}
+	}
+	return w, nil
+}
+
 // errorsAfter returns the errors that changes bring to the project, in all builds.
-func (s *server) errorsAfter(ctx context.Context, root string, changes []protocol.DocumentChange, snapshots []*cache.Snapshot, modules []*cache.SemadexBuild) (out []string, _ error) {
+func (s *server) errorsAfter(ctx context.Context, root string, changes []protocol.DocumentChange, where *searched) (out []string, _ error) {
 	add := func(all []string, with string) {
 		for _, e := range all {
 			if !slices.ContainsFunc(out, func(o string) bool { return strings.HasPrefix(o, e) }) {
@@ -362,12 +393,12 @@ func (s *server) errorsAfter(ctx context.Context, root string, changes []protoco
 		}
 		return nil
 	}
-	for _, snapshot := range snapshots {
+	for _, snapshot := range where.snapshots {
 		if err := project(snapshot); err != nil {
 			return nil, err
 		}
 	}
-	for _, m := range modules {
+	for _, m := range where.modules {
 		if err := s.session.SemadexIn(ctx, m, project); err != nil {
 			return nil, err
 		}

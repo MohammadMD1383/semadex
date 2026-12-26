@@ -25,6 +25,8 @@ at build time. No copy of gopls is kept here:
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
 | `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
+| `golang/semadex_shape.go`, `server/semadex_shape.go` | `run find` and `run replace`: patterns are Go code with placeholders, compared with syntax trees and types. The result of a replacement is compiled before it is shown. |
+| `golang/semadex_dependencies.go`, `server/semadex_dependencies.go` | `run dependencies` |
 | `golang/semadex_template.go`, `server/semadex_template.go` | Templates. It follows `*template.Template` values through the program to learn which files make up a set and what type of data each gets. What it can't follow gives no error. |
 | `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. For those the compiler only looks for errors, and what it said is remembered until a file changes. |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
