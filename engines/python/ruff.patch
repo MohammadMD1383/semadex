@@ -250,10 +250,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..f58f033
+index 0000000..538d302
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,353 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -484,6 +484,46 @@ index 0000000..f58f033
 +            })
 +        }
 +        _ => None,
++    }
++}
++
++/// For each type that an expression can have, the classes that its objects are of, by file and
++/// name. None where that isn't known.
++pub fn classes<'db>(
++    model: &SemanticModel<'db>,
++    expr: &ast::Expr,
++) -> Option<Vec<Vec<(File, &'db ast::name::Name)>>> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let of_class = |class: ClassLiteral<'db>| {
++        class
++            .iter_mro(db)
++            .filter_map(|base| match base {
++                ClassBase::Class(class) => {
++                    let class = class.class_literal(db);
++                    Some((class.file(db), class.name(db)))
++                }
++                _ => None,
++            })
++            .collect::<Vec<_>>()
++    };
++    let one = |ty: Type<'db>| match ty {
++        Type::Dynamic(_) | Type::Never | Type::Divergent(_) => None,
++        // An object that stands for a class or function is of none of the classes one asks for.
++        Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_) => Some(Vec::new()),
++        Type::TypeVar(var) => {
++            let bound = var.typevar(db).upper_bound(db, env)?;
++            class_of(db, env, bound).map(of_class)
++        }
++        Type::Intersection(all) => {
++            let classes: Vec<_> = all.positive(db).iter().filter_map(|ty| class_of(db, env, *ty)).collect();
++            (!classes.is_empty()).then(|| classes.into_iter().flat_map(of_class).collect())
++        }
++        ty => Some(class_of(db, env, ty).map(of_class).unwrap_or_default()),
++    };
++    match expr.inferred_type(model)?.resolve_type_alias(db) {
++        Type::Union(all) => all.elements(db).iter().map(|ty| one(*ty)).collect(),
++        ty => Some(vec![one(ty)?]),
 +    }
 +}
 +
