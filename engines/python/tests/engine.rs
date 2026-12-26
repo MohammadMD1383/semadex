@@ -17,6 +17,10 @@ struct Engine {
 impl Engine {
     /// Starts in a new project with these files.
     fn new(name: &str, files: &[(&str, &str)]) -> Engine {
+        Self::with(name, files, &[])
+    }
+
+    fn with(name: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Engine {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&root);
         for (path, text) in files {
@@ -26,6 +30,7 @@ impl Engine {
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_semadex-python"))
             .current_dir(&root)
+            .envs(variables.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -925,6 +930,43 @@ fn projects_of_a_repository_know_each_other() {
     let now = changed(&e, &edit);
     assert_eq!(now["libs/app/src/app/main.py"], app.replace("make", "build"));
     assert_eq!(now["libs/app/src/app/docs.py"], docs.replace("tools.make", "tools.build").replace("[`make`]", "[`build`]").replace("buildr", "maker"));
+}
+
+#[test]
+fn a_large_project_is_checked_in_parts() {
+    let modules: Vec<(String, String)> = (0..60).map(|n| (format!("shop/m{n}.py"), format!("from shop.m{} import C as B\n\nclass C(B):\n    def f{n}(self): return self.f0()\n\nC().f0().gone{n}\n", n / 2))).collect();
+    let mut files = vec![("pyproject.toml", PROJECT), ("shop/__init__.py", "")];
+    files.extend(modules.iter().skip(1).map(|(p, t)| (p.as_str(), t.as_str())));
+    files.push(("shop/m0.py", "class C:\n    def f0(self) -> int: return 1\n"));
+    let paths: Vec<&str> = files.iter().map(|(p, _)| *p).filter(|p| p.ends_with(".py")).collect();
+    let mut e = Engine::new("whole", &files);
+    let whole = e.found(&paths, 1);
+    assert!(whole.len() >= 59, "{whole:?}");
+    let mut e = Engine::with("parts", &files, &[("SEMADEX_PYTHON_MB", "1")]);
+    assert_eq!(e.found(&paths, 1), whole);
+    // The next time, only what may have changed is checked again.
+    let uris: Vec<String> = paths.iter().map(|p| e.uri(p)).collect();
+    let mut known: std::collections::BTreeMap<String, (String, Vec<String>)> = Default::default();
+    let mut ask = |e: &mut Engine| {
+        let previous: Vec<Value> = known.iter().map(|(u, (id, _))| json!({"uri": u, "value": id})).collect();
+        let r = e.ask("workspace/diagnostic", json!({"previousResultIds": previous, "files": uris}));
+        let mut again = 0;
+        for f in r["items"].as_array().unwrap().iter().filter(|f| f["kind"] == "full") {
+            again += 1;
+            known.insert(f["uri"].as_str().unwrap().to_string(), (f["resultId"].as_str().unwrap().to_string(), lines(&f["items"], 1)));
+        }
+        (again, known.values().flat_map(|(_, l)| l.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(ask(&mut e).1.len(), whole.len());
+    assert_eq!(ask(&mut e).0, 0);
+    let now = "class C:\n    def f0(self): return self\n    gone2 = gone3 = 1\n";
+    e.change("shop/m0.py", now);
+    let after = ask(&mut e).1;
+    let mut fresh = Engine::new("fresh", &files);
+    fresh.change("shop/m0.py", now);
+    let expected = fresh.found(&paths, 1);
+    assert_eq!(after.len(), expected.len());
+    assert!(after.len() < whole.len(), "{after:?}");
 }
 
 #[test]

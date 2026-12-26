@@ -661,7 +661,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - A name that doesn't exist comes with the one that was probably meant, and `fixes` changes it.
 - Several projects in one repository, such as `libs/core` and `libs/openai`, know each other: usages, renames and subclasses go through all
   of them, and each keeps its own settings, environment and `tests` folder. LangChain's 2,693 files take 7 seconds and 0.7 GB.
-- Very large projects are checked in parts, so that they fit into a small machine: Home Assistant's 15,000 files take 1.6 GB instead of 5.
+- Very large projects are checked in parts, so that they fit into a small machine: Home Assistant's 22,000 files take 1.6 GB instead of 5.
   `SEMADEX_PYTHON_MB` sets what the engine may take; without it, that depends on the memory of the machine.
 - `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
   and the operators, and counts the places where the type is unknown.
