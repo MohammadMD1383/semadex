@@ -81,9 +81,12 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         name_projects(ws, v);
     }
     let mut notes: Vec<String> = c.note_uncovered().into_iter().collect();
-    for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
-        if !notes.contains(&note) {
-            notes.push(note);
+    for s in ws.sessions() {
+        for note in s.client.take_notes() {
+            let note = from_root(&ws.root, &s.root, &note);
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
         }
     }
     match &mut answer {
@@ -98,6 +101,26 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         _ => {}
     }
     answer
+}
+
+/// An engine names files from the root of its own project, and who reads it stands in the one around it.
+fn from_root(root: &Path, project: &Path, said: &str) -> String {
+    let Ok(inside) = project.strip_prefix(root) else { return said.to_owned() };
+    if inside.as_os_str().is_empty() {
+        return said.to_owned();
+    }
+    let around = |c: char| c.is_whitespace() || "`'\"(),;".contains(c);
+    let whole = |word: &str| {
+        let file = word.split(':').next().unwrap_or("");
+        let there = file.contains(['/', '.']) && !file.starts_with(['/', '.']) && project.join(file).exists() && !root.join(file).exists();
+        if there { format!("{}/{word}", inside.display()) } else { word.to_owned() }
+    };
+    said.split_inclusive(around)
+        .map(|part| {
+            let word = part.trim_end_matches(around);
+            whole(word) + &part[word.len()..]
+        })
+        .collect()
 }
 
 /// Says of every result which project it is in, if not all are in the root's.
@@ -2214,6 +2237,17 @@ fn indentation(content: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_name_files_from_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, project) = (dir.path(), dir.path().join("libs/core"));
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/a.py"), "").unwrap();
+        let note = "not changed: src/a.py:19, src/b.py:2, `src/a.py`, version 1.2";
+        assert_eq!(from_root(root, &project, note), "not changed: libs/core/src/a.py:19, src/b.py:2, `libs/core/src/a.py`, version 1.2");
+        assert_eq!(from_root(&project, &project, note), note);
+    }
 
     #[test]
     fn the_smallest_declaration_wins() {
