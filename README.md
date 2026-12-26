@@ -52,6 +52,19 @@ have it. By hand:
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```
 
+## Skill for agents
+
+`semadex setup AGENT` also gives the agent a [skill](https://agentskills.io): when to use semadex, how to work with
+it, every command, and a file for each language of the project. Nobody has to write or update it. It is made from the
+commands, MCP tools and plugins themselves, and semadex rewrites it when a new version or a plugin arrives, with the
+next question in the project. In a project it can be committed: everybody gets the same text, and a newer version is
+never replaced by an older one.
+
+- `semadex skill` prints it, and `semadex skill DIR` writes it for an agent that `setup` doesn't know.
+- `setup --no-skill` leaves it out, and `setup --remove` takes it away again.
+- To write your own, delete the line `<!-- Written by semadex …`. The file then stays as it is.
+- Where the variable `CI` is set, skills are not rewritten.
+
 ## Debugging
 
 `debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows

@@ -228,11 +228,28 @@ pub fn text(op: &str, v: &Value) -> String {
                     (false, Some(true)) => "removed",
                     (false, _) => "not connected",
                 };
-                let _ = writeln!(o, "{}  {state}  {}", s(i, "agent"), s(i, "file"));
+                let skill = if s(i, "skill").is_empty() { String::new() } else { format!("  skill {}", s(i, "skill")) };
+                let _ = writeln!(o, "{}  {state}  {}{skill}", s(i, "agent"), s(i, "file"));
+                if !s(i, "own_skill").is_empty() {
+                    let _ = writeln!(o, "note: the skill in {} is not from semadex and stays as it is", s(i, "own_skill"));
+                }
             }
             if items(v).any(|i| i["changed"] == Value::Bool(true)) {
                 o.push_str("restart the agent to use it\n");
             }
+        }
+        "skill" => {
+            for (n, f) in v["files"].as_array().into_iter().flatten().enumerate() {
+                let _ = write!(o, "{}{}", if n > 0 { "\n" } else { "" }, s(f, "text"));
+            }
+        }
+        "skill_written" => {
+            let what = match s(v, "state") {
+                "changed" => "wrote",
+                "current" => "up to date:",
+                _ => "left alone, because it is not from semadex:",
+            };
+            let _ = writeln!(o, "{what} {}", s(v, "dir"));
         }
         "removed" => {
             let _ = writeln!(o, "removed {}", s(v, "removed"));

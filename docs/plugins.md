@@ -33,6 +33,7 @@ schema = 1              # this document
 id = "go"
 name = "Go"
 version = "0.1.0"
+notes = ["`check` covers all build tags."]    # optional: what an agent should know, see Skill
 
 [[engine]]              # any number
 id = "go"
@@ -86,6 +87,15 @@ check the language has, the real compiler if there is one, without producing art
 An engine's own task arrives as the request `semadex/task` with `{task, args, cwd}`: the name, the
 words after it, and the caller's folder. The answer is `{ok, text, data}`: whether it succeeded, the
 text to print, and the same as JSON for `--json`. An error is shown as wrong usage.
+
+## Skill
+
+semadex writes a skill for agents, with one file per plugin that comes from this manifest: the files it is for,
+`check`, the tasks with their `about`, the programs it debugs, and `notes`. So a new task needs only an `about`.
+`notes` are for what an agent would otherwise get wrong, one or two sentences each: what has to be installed, what is
+slow the first time, what a refactoring takes as `--name`. Commands in it, written as `` `semadex …` ``, are run
+through the command line parser by the tests, so one that no longer exists fails there. The file changes when the
+plugin's `version` or its text does.
 
 ## Debuggers
 
