@@ -7,13 +7,17 @@ use crate::dependencies;
 use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
+use crate::generate;
 use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
+use crate::libraries::{self, Question};
+use crate::new_test;
 use crate::plugin::{CoreTask, Coverage};
 use crate::profile;
 use crate::session::{self, Reports, Session};
 use crate::settings::{Level, Settings};
+use crate::shape;
 use crate::stubs;
 use crate::text;
 use crate::unused;
@@ -1092,6 +1096,15 @@ impl Call<'_> {
             }
         }
         actions.sort_by_key(|a| !is_quick(a));
+        let at = (start.0 as u64, start.1 as u64);
+        let test = match path.extension().and_then(|e| e.to_str()) {
+            Some("java" | "kt") if start.0 == end.0 => {
+                let (_, content, tree) = self.read(&path)?;
+                new_test::wanted(&self.ws.root, &path, &content, &tree, at).map(|w| (w, content))
+            }
+            _ => None,
+        };
+        actions.extend(test.as_ref().map(|(w, _)| new_test::action(w)));
         let actions = some(actions, || {
             let reasons = refused.iter().map(|a| format!("\n{}: {}", a["title"].as_str().unwrap_or(""), a["disabled"]["reason"].as_str().unwrap_or("")));
             format!("no fixes offered here{}", reasons.collect::<String>())
@@ -1120,6 +1133,9 @@ impl Call<'_> {
                 return Err(Error::usage(format!("{} makes nothing that could be named", a["title"])));
             }
             a["data"]["newName"] = json!(name);
+        }
+        if let (Some((w, content)), true) = (&test, a["data"]["newTest"] == json!(true)) {
+            a["edit"] = new_test::change(w, content, a["data"]["newName"].as_str().unwrap_or(""))?;
         }
         let declaration = a["data"]["declaration"].clone();
         if a.get("edit").is_none() {
@@ -1606,6 +1622,15 @@ impl Call<'_> {
         v
     }
 
+    /// `run replace` of Java and Kotlin, with the errors that it brought.
+    fn replace_shape(&self, args: &[String]) -> Result<Value> {
+        let shape::Outcome { mut answer, change } = shape::run(self.ws, self.cwd(), true, args)?;
+        if let Some(change) = change {
+            self.write_planned(change.plan, &change.engines, &change.near, &mut answer)?;
+        }
+        Ok(answer)
+    }
+
     fn run_task(&self) -> Result<Value> {
         let t = self.ws.task(self.need("task")?)?;
         let args: Vec<String> =
@@ -1617,7 +1642,14 @@ impl Call<'_> {
                 CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Generate => generate::run(self.ws, &args)?,
+                CoreTask::Packages => libraries::run(self.ws, Question::Packages, &args)?,
+                CoreTask::Why => libraries::run(self.ws, Question::Why, &args)?,
+                CoreTask::Outdated => libraries::run(self.ws, Question::Outdated, &args)?,
+                CoreTask::Audit => libraries::run(self.ws, Question::Audit, &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Find => shape::run(self.ws, self.cwd(), false, &args)?.answer,
+                CoreTask::Replace => self.replace_shape(&args)?,
                 CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
             };
             v["task"] = json!(t.name);
@@ -1645,8 +1677,12 @@ impl Call<'_> {
     /// Writes what a task wants changed, and adds to its answer what that broke.
     fn write_for(&self, s: &Arc<Session>, v: &mut Value) -> Result<()> {
         let plan = Plan::from_workspace_edit(&v["edit"])?;
+        self.write_planned(plan, std::slice::from_ref(s), &self.ws.root, v)
+    }
+
+    fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.finish_checked(plan, std::slice::from_ref(s), &self.ws.root)?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.finish_checked(plan, engines, near)?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {

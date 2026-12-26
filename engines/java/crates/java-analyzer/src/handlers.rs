@@ -927,6 +927,79 @@ pub fn uses(snap: Snapshot, params: lsp_ext::UsesParams) -> anyhow::Result<lsp_e
     Ok(lsp_ext::UsesResult { targets, files })
 }
 
+/// semadex: code of a shape, and what it would be with another one.
+pub fn shape(snap: Snapshot, params: lsp_ext::ShapeParams) -> anyhow::Result<lsp_ext::ShapeResult> {
+    let wrong = |error: String| lsp_ext::ShapeResult {
+        error: Some(error),
+        files: Vec::new(),
+    };
+    let known = match ide::check_shape(&params.pattern, params.new.as_deref()) {
+        Ok(known) => known,
+        Err(error) => return Ok(wrong(error)),
+    };
+    if let Some((name, _)) = params.types.iter().find(|(name, _)| !known.contains(name)) {
+        return Ok(wrong(format!("the pattern has no `${name}`")));
+    }
+    let asked = ide::Shape {
+        pattern: params.pattern,
+        types: params.types,
+        meanings: params.meanings,
+    };
+    let uris = params.uris.iter();
+    let files: Vec<FileId> = uris.filter_map(|uri| snap.file_id(uri).ok()).collect();
+    let mut result = lsp_ext::ShapeResult::default();
+    let Some(new) = &params.new else {
+        for (file, hits) in of_all(&snap, files, |all, file| all.shape_hits(file, &asked))? {
+            let Some(uri) = snap.url(file).filter(|_| !hits.is_empty()) else {
+                continue;
+            };
+            let doc = snap.doc(file)?;
+            let places = hits.into_iter().map(|hit| lsp_ext::ShapePlace {
+                range: doc.range(hit.range),
+                meanings: hit.meanings,
+                new: None,
+            });
+            result.files.push(lsp_ext::FileShapes {
+                uri,
+                places: places.collect(),
+                left: Vec::new(),
+                edits: Vec::new(),
+                unknown: Vec::new(),
+            });
+        }
+        return Ok(result);
+    };
+    for (file, change) in of_all(&snap, files, |all, file| {
+        all.shape_change(file, &asked, new)
+    })? {
+        let change = match change {
+            Ok(change) => change,
+            Err(error) => return Ok(wrong(error)),
+        };
+        let is_empty = change.places.is_empty() && change.left.is_empty();
+        let Some(uri) = snap.url(file).filter(|_| !is_empty) else {
+            continue;
+        };
+        let doc = snap.doc(file)?;
+        let places = change.places.into_iter();
+        let places = places.map(|(range, new)| lsp_ext::ShapePlace {
+            range: doc.range(range),
+            meanings: Vec::new(),
+            new: Some(new),
+        });
+        let left = change.left.into_iter();
+        let edits = change.edits.iter();
+        result.files.push(lsp_ext::FileShapes {
+            uri,
+            places: places.collect(),
+            left: left.map(|(range, why)| (doc.range(range), why)).collect(),
+            edits: edits.map(|edit| proto::text_edit(&doc, edit)).collect(),
+            unknown: change.unknown,
+        });
+    }
+    Ok(result)
+}
+
 pub fn workspace_diagnostic(
     snap: Snapshot,
     params: lsp::WorkspaceDiagnosticParams,

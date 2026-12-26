@@ -11,7 +11,9 @@
 
 mod agent;
 mod breakpoints;
+mod class_patch;
 mod command;
+mod compiled;
 mod completions;
 mod decompiled;
 mod eval;

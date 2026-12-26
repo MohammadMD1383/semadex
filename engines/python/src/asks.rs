@@ -70,14 +70,23 @@ pub fn about(db: &ProjectDatabase, file: File, at: TextSize) -> Value {
     json!({"contents": {"kind": "markdown", "value": plain(&shown)}})
 }
 
-/// Takes back the backslashes that ty puts before what Markdown would read as marks.
+/// Takes back the backslashes that ty puts before what Markdown would read as marks, and makes
+/// fences as short as they can be.
 fn plain(markdown: &str) -> String {
-    let mut is_code = false;
     let mut out = String::with_capacity(markdown.len());
-    for line in markdown.split_inclusive('\n') {
-        is_code ^= line.trim_start().starts_with("```");
-        if is_code {
-            out.push_str(line);
+    let mut lines = markdown.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let fence = line.trim_start();
+        let ticks = fence.len() - fence.trim_start_matches('`').len();
+        if ticks >= 3 {
+            let end = &fence[..ticks];
+            let code: Vec<&str> = lines.by_ref().take_while(|l| l.trim() != end).collect();
+            let code = code.concat();
+            let short = if code.contains("```") { end } else { "```" };
+            let code = without_scopes(&code);
+            let code = code.trim_end();
+            let newline = if code.is_empty() { "" } else { "\n" };
+            out.push_str(&format!("{short}{}{code}{newline}{short}\n", &fence[ticks..]));
             continue;
         }
         let mut chars = line.chars().peekable();
@@ -90,6 +99,18 @@ fn plain(markdown: &str) -> String {
         }
     }
     out
+}
+
+/// ty writes `T'return` for a type variable that belongs to a function which is returned.
+fn without_scopes(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find("'return") {
+        let is_scope = rest[..at].ends_with(|c: char| c == '_' || c.is_alphanumeric()) && !rest[at + 7..].starts_with(|c: char| c == '\'' || c == '_' || c.is_alphanumeric());
+        out.push_str(&rest[..if is_scope { at } else { at + 7 }]);
+        rest = &rest[at + 7..];
+    }
+    out + rest
 }
 
 /// `textDocument/implementation`, without the class or method that was asked about.
@@ -124,4 +145,16 @@ pub fn supertypes(db: &ProjectDatabase, file: File, at: TextSize) -> Value {
             "range": text::range(db, file, full), "selectionRange": text::range(db, file, name)}))
     });
     json!(items.collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain;
+
+    #[test]
+    fn shows_text_as_it_was_written() {
+        assert_eq!(plain("a\\_b\n\n```````python\n    x = 1\n\n```````\nend"), "a_b\n\n```python\n    x = 1\n```\nend");
+        assert_eq!(plain("````md\n```\ncode\n```\n````\n"), "````md\n```\ncode\n```\n````\n");
+        assert_eq!(plain("```python\nf(x: T_f'return, y: Literal['return'])\n```\n"), "```python\nf(x: T_f, y: Literal['return'])\n```\n");
+    }
 }

@@ -46,6 +46,7 @@ mod cmd {
     pub const M_LINE_TABLE: (u8, u8) = (6, 1);
     pub const M_VARIABLE_TABLE: (u8, u8) = (6, 2);
     pub const M_BYTECODES: (u8, u8) = (6, 3);
+    pub const M_VARIABLE_TABLE_WITH_GENERIC: (u8, u8) = (6, 5);
     pub const OR_REFERENCE_TYPE: (u8, u8) = (9, 1);
     pub const OR_GET_VALUES: (u8, u8) = (9, 2);
     pub const OR_SET_VALUES: (u8, u8) = (9, 3);
@@ -1195,6 +1196,32 @@ impl Vm {
             .borrow_mut()
             .insert((class, method), vars.clone());
         Ok(vars)
+    }
+
+    /// semadex: of the variables with a generic type: slot, start, type with its arguments.
+    pub fn generic_variable_signatures(
+        &self,
+        class: u64,
+        method: u64,
+    ) -> anyhow::Result<Vec<(i32, u64, String)>> {
+        let mut w = self.writer();
+        w.ref_type(class).method(method);
+        let data = self.send(cmd::M_VARIABLE_TABLE_WITH_GENERIC, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        let _arg_count = r.i32()?;
+        let mut out = Vec::new();
+        for _ in 0..r.count()? {
+            let start = r.u64()?;
+            let _name = r.string()?;
+            let _signature = r.string()?;
+            let generic = r.string()?;
+            let _length = r.i32()?;
+            let slot = r.i32()?;
+            if !generic.is_empty() {
+                out.push((slot, start, generic));
+            }
+        }
+        Ok(out)
     }
 
     pub fn static_values(&self, class: u64, fields: &[u64]) -> anyhow::Result<Vec<Value>> {

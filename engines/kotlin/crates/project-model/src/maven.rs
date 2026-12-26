@@ -694,6 +694,7 @@ impl ResolvedModule {
             .iter()
             .flat_map(|pom| &pom.source_directories)
             .collect();
+        let has_code = directory.join("src").is_dir();
         let directories_of = |code: Code| -> Vec<PathBuf> {
             let configured = configured
                 .iter()
@@ -703,7 +704,9 @@ impl ResolvedModule {
                 .iter()
                 .map(|language| directory.join("src").join(code.name()).join(language))
                 .chain(configured)
-                .filter(|path| path.is_dir())
+                // semadex: one that the build has yet to write is told of.
+                .filter(|path| path.is_dir() || has_code && path.starts_with(&build_directory))
+                .chain(generated_directories(&build_directory, code))
                 .collect();
             dedup_keeping_order(&mut directories);
             directories
@@ -731,6 +734,22 @@ impl ResolvedModule {
             libraries: Libraries::Unknown,
         }
     }
+}
+
+/// semadex: what the plugins of a build have written, each in a folder of its
+/// own.
+fn generated_directories(build_directory: &Path, code: Code) -> Vec<PathBuf> {
+    let parent = build_directory.join(match code {
+        Code::Main => "generated-sources",
+        Code::Test => "generated-test-sources",
+    });
+    let entries = std::fs::read_dir(parent).into_iter().flatten().flatten();
+    let mut directories: Vec<PathBuf> = entries
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    directories.sort();
+    directories
 }
 
 fn dedup_keeping_order(paths: &mut Vec<PathBuf>) {
@@ -998,7 +1017,7 @@ mod tests {
         directory(&root.join("api/src/main/kotlin"));
         directory(&root.join("api/src/test/kotlin"));
         directory(&root.join("api/target/generated-sources/openapi"));
-        // Under Maven's own output, but no source directory configures it.
+        // No POM says where a plugin of its own writes.
         directory(&root.join("api/target/generated-sources/annotations"));
         write(
             &root.join("core/pom.xml"),
@@ -1099,7 +1118,8 @@ mod tests {
                     "main".to_owned(),
                     vec![
                         root.join("api/src/main/kotlin"),
-                        root.join("api/target/generated-sources/openapi")
+                        root.join("api/target/generated-sources/openapi"),
+                        root.join("api/target/generated-sources/annotations"),
                     ]
                 ),
                 ("test".to_owned(), vec![root.join("api/src/test/kotlin")]),
@@ -1109,7 +1129,13 @@ mod tests {
         assert_eq!(
             directories_of("core"),
             [
-                ("main".to_owned(), vec![root.join("core/src/main/java")]),
+                (
+                    "main".to_owned(),
+                    vec![
+                        root.join("core/src/main/java"),
+                        root.join("core/target/generated-sources/openapi"),
+                    ]
+                ),
                 (
                     "test".to_owned(),
                     vec![

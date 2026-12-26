@@ -16,6 +16,8 @@ pub(super) enum Operation {
     Comparison,
     /// `a ?: chain`.
     Elvis,
+    /// semadex: `a to chain`.
+    Infix,
 }
 
 impl Operation {
@@ -26,6 +28,7 @@ impl Operation {
             }
             "comparison_expression" | "equality_expression" => Some(Operation::Comparison),
             "elvis_expression" => Some(Operation::Elvis),
+            "infix_expression" if named_children(node).count() == 3 => Some(Operation::Infix),
             _ => None,
         }
     }
@@ -52,6 +55,8 @@ pub(super) fn operator_function(node: SyntaxNode<'_>) -> Option<&'static str> {
 pub(super) struct MisparsedChain<'tree> {
     pub(super) operation: Operation,
     pub(super) leading: SyntaxNode<'tree>,
+    /// semadex: the name of an infix call.
+    pub(super) function: Option<SyntaxNode<'tree>>,
 }
 
 fn is_postfix(node: SyntaxNode<'_>) -> bool {
@@ -85,12 +90,19 @@ pub(super) fn misparsed_chain(node: SyntaxNode<'_>) -> Option<MisparsedChain<'_>
         return None;
     }
     let leading = named_children(base).next()?;
-    Some(MisparsedChain { operation, leading })
+    let function = matches!(operation, Operation::Infix)
+        .then(|| named_children(base).nth(1))
+        .flatten();
+    Some(MisparsedChain {
+        operation,
+        leading,
+        function,
+    })
 }
 
 /// The operand that really starts the chain whose receiver or callee is
 /// `base`, when the grammar put a whole operation there.
 pub(super) fn chain_operand(base: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     Operation::of(base)?;
-    named_children(base).nth(1)
+    named_children(base).last()
 }

@@ -27,6 +27,7 @@ mod progress;
 mod pull_diagnostics;
 mod semantic_tokens;
 mod settings;
+mod shape;
 #[cfg(test)]
 mod tests;
 mod uses;
@@ -678,6 +679,16 @@ struct GlobalState {
     /// The questions about downloading a JDK the client hasn't answered.
     jdk_questions: FxHashMap<RequestId, jdk_download::JdkQuestion>,
     downloading_jdk: bool,
+}
+
+/// semadex: whether a build of Gradle or Maven writes such a file.
+fn is_generated(path: &std::path::Path) -> bool {
+    let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
+    parts.windows(2).any(|pair| match pair[0] {
+        "build" => pair[1] == "generated",
+        "target" => pair[1].starts_with("generated-"),
+        _ => false,
+    })
 }
 
 impl GlobalState {
@@ -1657,6 +1668,8 @@ impl GlobalState {
             if syntax::Language::of_path(&path).is_none() {
                 continue;
             }
+            // semadex: the first of what a build writes to a folder.
+            model_changed |= !is_source && is_generated(&path) && path.is_file();
             let is_open = self
                 .vfs
                 .file_id(&path)
@@ -1901,7 +1914,9 @@ impl GlobalState {
     /// semadex: `semadex/note` when libraries are missing. The Java engine
     /// says it in the same words, so a project with both is told once.
     fn say_what_is_not_checked(&self, asked: Option<&std::path::Path>) {
-        if let Some(message) = self.model.missing_libraries_note(asked) {
+        let libraries = self.model.missing_libraries_note(asked);
+        let sources = self.model.missing_sources_note();
+        for message in libraries.into_iter().chain(sources) {
             let note = Notification::new(
                 "semadex/note".to_owned(),
                 serde_json::json!({ "message": message }),
@@ -2642,6 +2657,7 @@ const KNOWN_METHODS: &[&str] = &[
     "textDocument/diagnostic",
     "workspace/diagnostic",
     java_stubs::METHOD,
+    shape::METHOD,
     uses::METHOD,
     "workspace/executeCommand",
     "workspace/willRenameFiles",

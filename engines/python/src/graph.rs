@@ -8,6 +8,7 @@ mod tests;
 mod unused;
 
 pub use affected::tests_for;
+pub use unused::NOT_OFFERED;
 pub use tests::is_test_file;
 
 use crate::imports::{self, ProjectFiles, Source, absolute, package_of};
@@ -15,7 +16,7 @@ use crate::moving::{is_init, module_at, roots};
 use crate::{members, scopes, signature, text};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
-use ruff_db::source::{line_index, source_text};
+use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
@@ -154,7 +155,7 @@ struct Found {
 }
 
 fn line_of(db: &ProjectDatabase, file: File, at: TextSize) -> usize {
-    line_index(db, file).line_index(at).get()
+    text::line(db, file, at)
 }
 
 fn is_main_check(e: &Expr) -> bool {
@@ -798,6 +799,7 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
             "profile" => crate::profile::run(db, &args, &cwd)?,
             "import-cycles" => crate::cycles::run(db, &args, &cwd)?,
             "dependencies" => crate::dependencies::run(db, &args, &cwd)?,
+            "api-diff" => crate::api_diff::run(db, &args, &cwd)?,
             task @ ("find" | "replace") => {
                 let (ok, text, data, own) = crate::shape::run(db, task, &args, &cwd)?;
                 edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());

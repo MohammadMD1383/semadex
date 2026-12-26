@@ -200,6 +200,24 @@ fn is_build_file(path: &Path) -> bool {
     ) || name == "maven.config" && path.parent().and_then(Path::file_name) == Some(".mvn".as_ref())
 }
 
+/// semadex: whether a build of Gradle or Maven writes such a file.
+fn is_generated(path: &Path) -> bool {
+    let mut parts = path.iter().filter_map(|part| part.to_str()).peekable();
+    while let Some(part) = parts.next() {
+        let is_output = match part {
+            "build" => parts.peek() == Some(&"generated"),
+            "target" => parts
+                .peek()
+                .is_some_and(|next| next.starts_with("generated-")),
+            _ => false,
+        };
+        if is_output {
+            return true;
+        }
+    }
+    false
+}
+
 /// 重新导入之后 VFS 里不再属于新工程的文件：新加载的源文件、配置文件和依赖库物化出来的文件
 /// 除外。打开着的文件也会列出来：调用方只清掉它的磁盘内容，覆盖层保留，编辑器关闭时按删除处理。
 fn stale_paths(
@@ -1251,13 +1269,13 @@ impl GlobalState {
             lsp_types::request::WorkspaceDiagnosticRequest::METHOD,
         ]
         .contains(&request.method.as_str());
-        if let Some(message) = asks_for_problems.then(|| self.gaps.note()).flatten() {
+        if asks_for_problems {
             // semadex: what these problems leave out.
-            let note = Notification::new(
-                "semadex/note".to_owned(),
-                serde_json::json!({ "message": message }),
-            );
-            self.send_to(client, Message::Notification(note));
+            for message in self.gaps.notes() {
+                let params = serde_json::json!({ "message": message });
+                let note = Notification::new("semadex/note".to_owned(), params);
+                self.send_to(client, Message::Notification(note));
+            }
         }
         self.req_queue()
             .incoming
@@ -1551,6 +1569,7 @@ impl GlobalState {
             .on::<lsp_ext::Move>(Tier::Normal, handlers::move_edit)
             .on::<lsp_ext::FindUsages>(Tier::Normal, handlers::find_usages)
             .on::<lsp_ext::Uses>(Tier::Background, handlers::uses)
+            .on::<lsp_ext::Shape>(Tier::Background, handlers::shape)
             .on::<crate::tools::Task>(Tier::Background, crate::tools::run)
             .finish();
     }
@@ -1928,6 +1947,13 @@ impl GlobalState {
                 if contents.is_none() && self.vfs_mut().file_id(&path).is_none() {
                     continue;
                 }
+                // semadex: the first or last of what a build writes to a folder.
+                let root = self.project.source_root_of(&path).map(|(_, root)| root);
+                reload |= is_generated(&path)
+                    && match root {
+                        Some(root) => contents.is_none() && !root.path.is_dir(),
+                        None => contents.is_some(),
+                    };
                 self.vfs_mut().set_disk_contents(&path, contents);
             }
         }

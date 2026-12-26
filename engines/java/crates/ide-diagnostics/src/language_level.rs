@@ -37,7 +37,22 @@ pub(crate) fn primitive_patterns_enabled(db: &dyn Db, file: SourceFile) -> bool 
     level_of(db, file).is_some_and(|level| level.preview_enabled())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// semadex: tests of preview features have no JDK of that version.
+    pub(crate) static PREVIEW_OF: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
+    #[cfg(test)]
+    if let Some(level) = PREVIEW_OF.get() {
+        return Some(Level {
+            level,
+            preview: true,
+            jdk: Some(level),
+            module: None,
+        });
+    }
     let ws = workspace(db);
     let project = ws.project(db);
     let class_paths = ws.class_paths(db);

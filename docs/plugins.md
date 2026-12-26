@@ -82,6 +82,7 @@ watch = ["go.sum", "*.tmpl"]              # further files the engine must hear a
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
 together = true                           # optional: one engine for all roots of a project, started in the innermost folder with all of them
+generated = ["build/generated"]            # folders beside each file of `roots` where builds write source: the engine hears of it although git ignores it
 restart = ["build/compile_commands.json"]  # paths below the root that the engine reads only when it starts: a change starts a new one
 open-first = true                         # the engine reads the project only when a file is opened, so open one first
 open-changed = true                       # the engine hears of changes only in open files, so open what changed; after many, or when a file is gone, a new one starts
@@ -116,7 +117,8 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 early = true                              # optional: the engine can do it while it still loads the project
 anywhere = true                           # optional: it needs no project, such as a question about a library
 core = "dependencies"                     # optional: semadex answers in place of the engine; also "unused",
-                                          # "affected-tests", "coverage" and "profile". They know Java and Kotlin only
+                                          # "affected-tests", "coverage", "profile", "generate", "packages", "why", "outdated",
+                                          # "audit", "find" and "replace". They know Java and Kotlin only
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so

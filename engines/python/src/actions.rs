@@ -1,6 +1,6 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, extract, inline, lint, members, relocate, signature, text};
+use crate::{check, extract, inline, lint, members, relocate, signature, text, turn};
 use ruff_db::files::File;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
@@ -26,11 +26,16 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
     if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
         let range = text::offsets(db, file, &params["range"]);
         let offers = salsa::attach(db, || {
+            // Code of two cells can't become one.
+            if text::is_across_cells(db, file, range) {
+                return vec![];
+            }
             let mut all = extract::offers(db, file, range);
             all.extend(inline::offers(db, file, range));
             all.extend(signature::offer(db, file, range));
             all.extend(members::offers(db, file, range));
             all.extend(relocate::offer(db, file, range));
+            all.extend(turn::offers(db, file, range));
             all
         });
         out.extend(offers.into_iter().map(|o| o.action(uri, &params["range"])));
@@ -40,7 +45,7 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
         && wants("source.organizeImports")
         && let Some(now) = lint::organize_imports(db, file)
     {
-        out.push(json!({"title": "Organize imports", "kind": "source.organizeImports", "edit": edit(uri, text::replace_all(db, file, &now))}));
+        out.push(json!({"title": "Organize imports", "kind": "source.organizeImports", "edit": edit(uri, now)}));
     }
     json!(out)
 }
@@ -87,6 +92,7 @@ pub fn resolved(context: &Context, mut action: Value) -> Result<Value, String> {
         }
         Some(what @ (inline::VARIABLE | inline::FUNCTION)) => Ok((inline::done(db, file, range, what)?, None)),
         Some(what @ (members::UP | members::DOWN | members::SUPERCLASS | members::PROTOCOL | members::DELETE)) => Ok((members::done(db, file, range, what, name)?, None)),
+        Some(what @ (turn::FUNCTION | turn::METHOD | turn::INVERT | turn::DATACLASS | turn::OBJECT | turn::ALIAS)) => turn::done(db, file, range, what, name),
         _ => Err("this is not offered here any more".to_string()),
     })?;
     if let Some(note) = note {

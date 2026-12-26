@@ -230,7 +230,8 @@ reported in it (diagnostics.md).
    `${basedir}`, `${project.build.directory}` and the `<properties>` of the
    POM and its parents; a path using anything else, or a directory that
    doesn't exist, is left out. A source directory under the build
-   directory is generated (as under Gradle's `build/`).
+   directory is generated (as under Gradle's `build/`). So is every folder in
+   `generated-sources` and `generated-test-sources`, configured or not.
 
    A module has what its own POM declares and what its parents in the
    build declare — `groupId`, `<properties>`, `<dependencies>`, source

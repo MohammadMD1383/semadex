@@ -6,6 +6,7 @@
 use crate::{certain, lint, text};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticTag, Severity, SubDiagnostic};
 use ruff_db::files::{File, FileRange};
+use ruff_db::source::source_text;
 use ruff_diagnostics::Applicability;
 use ruff_text_size::Ranged;
 use serde_json::{Value, json};
@@ -27,6 +28,14 @@ pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     if !known.iter().any(Diagnostic::is_invalid_syntax) {
         for d in lint::check(db, file) {
             out.push(of_ruff(db, file, &d));
+        }
+    }
+    if source_text(db, file).is_notebook() {
+        for d in &mut out {
+            let at = text::offset(db, file, &d["range"]["start"]);
+            if let (Some(n), Some(m)) = (text::cell(db, file, at), d["message"].as_str()) {
+                d["message"] = json!(format!("{m} (cell {n})"));
+            }
         }
     }
     out.sort_by_key(|d| (d["range"]["start"]["line"].as_u64(), d["range"]["start"]["character"].as_u64()));
@@ -68,7 +77,11 @@ fn of_ty(db: &ProjectDatabase, file: File, d: &Diagnostic, level: Severity) -> V
     for a in d.secondary_annotations() {
         note(a.get_message().unwrap_or(""), at(a));
     }
-    for s in d.sub_diagnostics() {
+    let is_import = d.id().as_str() == "import-not-found";
+    if is_import {
+        message += &certain::why_missing(db, file, d.range().unwrap_or_default());
+    }
+    for s in d.sub_diagnostics().iter().filter(|s| !is_import || s.concise_message().to_str().starts_with("Did you mean")) {
         match s.primary_annotation() {
             Some(a) => note(&s.concise_message().to_str(), at(a)),
             None if is_useful(s) => message += &format!("\n{}", s.concise_message()),

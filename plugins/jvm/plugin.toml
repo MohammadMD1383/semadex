@@ -9,7 +9,10 @@ notes = [
   '''Before an upgrade, `semadex run api-diff com.example:lib:1.0 com.example:lib:2.0` tells what breaks callers.''',
   '''A failing test stops where it fails, without any breakpoint: `semadex debug start -- ./gradlew test --tests CartTest`.''',
   '''After a change, `semadex run affected-tests` names the tests that can notice it, nearest first, and the command that runs them. `semadex run coverage --since HEAD` runs them and lists changed lines that none of them ran. `semadex run unused` lists code that nothing uses.''',
-  '''Kotlin code that a build step generates (KSP, protobuf) is unknown until the build ran once.''',
+  '''`fixes` on the name of a class or function offers "Create a test": the file, framework and names follow the tests that are there.''',
+  '''`semadex run find '$a.equals(null)'` finds code by its shape, and `semadex run replace '$a.equals(null)' '$a == null'` rewrites it by meaning, with its imports; add `--apply` to write it.''',
+  '''Code that a build step writes (KSP, annotation processors, protobuf) is unknown until it ran: `semadex run generate` runs only those steps.''',
+  '''`semadex run why guava` tells what brings a library in, `semadex run outdated` which have a newer version and the line to change, and `semadex run audit` which are known to be vulnerable.''',
   '''`fixes` on the name of a function or method changes its signature with all calls. `--name 'b, a, int count = 1'` (Kotlin: `count: Int = 1`) keeps the parameters that are named, in that order, and gives calls the value of a new one.''',
   '''`fixes` on the name of a Java class or member moves it: `--name` is a package, a class, or for an instance method one of its parameters or fields.''',
 ]
@@ -21,6 +24,7 @@ languages = { java = "java" }
 packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
+generated = ["build/generated", "target/generated-sources", "target/generated-test-sources"]
 exclude = ['/src/[^/]+/resources/']
 # Without this, projects of more than 3,000 files are left out of whole-project checks.
 initialization-options = { diagnostics = { workspace = true }, kotlinStubs = "{stubs}" }
@@ -34,6 +38,7 @@ languages = { kt = "kotlin", kts = "kotlin" }
 packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties"]
+generated = ["build/generated", "target/generated-sources", "target/generated-test-sources"]
 exclude = ['/src/[^/]+/resources/']
 # Says "ready" once and stays open; it is not work in progress.
 ignore-progress = ["kotlin-analyzer/ready"]
@@ -116,6 +121,49 @@ name = "affected-tests"
 engine = "java"
 core = "affected-tests"
 about = "Tests that can notice a change, by default what git shows as changed: [FILE[:LINE]..] [--since COMMIT]"
+
+# `$x` stands for any expression, type or statement, `$$$x` for any number of them.
+[[task]]
+name = "find"
+engine = "java"
+core = "find"
+about = "'PATTERN' [PATH..] [--where x=TYPE] [--at FILE[:LINE]]: code of a shape, such as '$a.equals(null)' or 'new Thread($$$a)'; $$$x stands for any number of arguments or statements"
+
+[[task]]
+name = "replace"
+engine = "java"
+core = "replace"
+about = "'PATTERN' 'NEW' [PATH..] [--where x=TYPE] [--at FILE[:LINE]] [--apply]: rewrite code of a shape, such as '$a.equals(null)' '$a == null'; imports follow"
+
+[[task]]
+name = "generate"
+engine = "java"
+core = "generate"
+about = "Has Gradle or Maven write the sources that the build makes (KSP, kapt, annotation processors, protobuf, OpenAPI), without the rest of the build: [-- GRADLE-OR-MAVEN-ARGS]"
+
+[[task]]
+name = "packages"
+engine = "java"
+core = "packages"
+about = "The libraries of a Gradle or Maven build, with the versions it chose: [PART-OF-A-NAME] [--module M] [--plugins] [--all] [-- GRADLE-OR-MAVEN-ARGS]"
+
+[[task]]
+name = "why"
+engine = "java"
+core = "why"
+about = "Which modules and libraries need a library, and the version each asks for: LIBRARY [--module M] [--all]"
+
+[[task]]
+name = "outdated"
+engine = "java"
+core = "outdated"
+about = "Libraries and plugins of the build that have a newer version, with the line that sets it: [PART-OF-A-NAME] [--module M]"
+
+[[task]]
+name = "audit"
+engine = "java"
+core = "audit"
+about = "Known vulnerabilities of the libraries (OSV), and the version that fixes them; fails if there are any: [PART-OF-A-NAME] [--severity low|moderate|high|critical] [--module M] [--plugins]"
 
 [[task]]
 name = "coverage"

@@ -109,7 +109,7 @@ impl<'a> SourceOrderVisitor<'a> for Reader<'_> {
 }
 
 /// The names in `__all__`. None without one, or if some of it can't be read here.
-fn offered(body: &[Stmt]) -> Option<Vec<String>> {
+pub fn offered(body: &[Stmt]) -> Option<Vec<String>> {
     let is_all = |e: &Expr| matches!(e, Expr::Name(n) if n.id == "__all__");
     let mut out: Option<Vec<String>> = None;
     for s in body {
@@ -191,7 +191,7 @@ impl Names {
             return k.clone();
         }
         // The tree is not kept: a search reads many files once.
-        let parsed = ruff_python_parser::parse_unchecked_source(source_text(db, file).as_str(), ast::PySourceType::Python);
+        let parsed = ruff_python_parser::parse_unchecked_source(source_text(db, file).as_str(), if source_text(db, file).is_notebook() { ast::PySourceType::Ipynb } else { ast::PySourceType::Python });
         let is_init = file.path(db).as_str().rsplit('/').next().is_some_and(|n| n.starts_with("__init__."));
         let known = Arc::new(read(&parsed.syntax().body, module(), is_init));
         self.files.lock().unwrap().insert(file, known.clone());

@@ -910,6 +910,61 @@ pub struct FileUses {
     pub overrides: Vec<(u32, u32, Option<[u32; 3]>)>,
 }
 
+/// semadex: `semadex/shape`: code of a shape in some files, or what the files would be with another
+/// shape there.
+pub enum Shape {}
+
+impl lsp_types::request::Request for Shape {
+    type Params = ShapeParams;
+    type Result = ShapeResult;
+    const METHOD: &'static str = "semadex/shape";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShapeParams {
+    pub uris: Vec<Url>,
+    pub pattern: String,
+    /// What replaces the code; without it, the code is only found.
+    #[serde(default)]
+    pub new: Option<String>,
+    /// Placeholders and the types they have to have.
+    #[serde(default)]
+    pub types: Vec<(String, String)>,
+    /// What names of the pattern have to mean.
+    #[serde(default)]
+    pub meanings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ShapeResult {
+    /// What is wrong with the pattern or its replacement; nothing was looked for then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Files that have such code.
+    pub files: Vec<FileShapes>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FileShapes {
+    pub uri: Url,
+    pub places: Vec<ShapePlace>,
+    /// Places that can't change, and why.
+    pub left: Vec<(lsp_types::Range, String)>,
+    pub edits: Vec<lsp_types::TextEdit>,
+    /// Names of the new code that nothing or several things have.
+    pub unknown: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShapePlace {
+    pub range: lsp_types::Range,
+    /// The names of the pattern and what they mean here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meanings: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<String>,
+}
+
 /// 服务器在 `capabilities.experimental` 里声明了它，说明 [`FindUsages`] 的 `scope: "all"`
 /// 会搜索类路径上全部依赖库的类，而不只是用户打开的库源码。
 pub const FIND_USAGES_IN_LIBRARIES: &str = "java-analyzer/findUsagesInLibraries";
