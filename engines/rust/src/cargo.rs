@@ -935,6 +935,14 @@ impl Collector<'_> {
             // About the crate as a whole.
             None => (src.to_owned(), json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})),
         };
+        // No file of the project shows it, but nothing that needs the crate is checked.
+        if severity == 1 && !path.starts_with(self.root) {
+            let from = format!("{} does not compile", krate(&path));
+            if !self.report.gaps.iter().any(|g| g.starts_with(&from)) {
+                let line = range["start"]["line"].as_u64().unwrap_or(0) + 1;
+                self.report.gaps.push(format!("{from}, and what needs it is not checked: {}:{line}: {head}", path.display()));
+            }
+        }
         let mut message = head.to_owned();
         if let Some(l) = primary.and_then(|s| s["label"].as_str())
             && !l.is_empty()
@@ -1108,6 +1116,12 @@ fn same(a: &str, b: &str) -> bool {
     a == b || bare(a) == bare(b)
 }
 
+/// The library a file outside of the project belongs to: the folder above its `src`.
+fn krate(file: &Path) -> String {
+    let folder = file.ancestors().skip(1).find(|d| d.ends_with("src")).and_then(Path::parent).or(file.parent());
+    format!("the library `{}`", folder.and_then(Path::file_name).unwrap_or_default().to_string_lossy())
+}
+
 /// A range as numbers, which have an order.
 fn corners(r: &Value) -> [u64; 4] {
     ["/start/line", "/start/character", "/end/line", "/end/character"].map(|p| r.pointer(p).and_then(Value::as_u64).unwrap_or(0))
@@ -1131,7 +1145,7 @@ fn range(s: &Value) -> Value {
 }
 
 /// Without `.` and `..`, which paths in `#[path]` and `include!` bring in.
-fn normal(p: &Path) -> PathBuf {
+pub fn normal(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {

@@ -323,14 +323,22 @@ impl Session {
             // A debugger that is killed leaves its breakpoints in the program, which would die of them.
             let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": false})), Duration::from_secs(5));
             let mut c = lock(&d.child);
+            let mut gone = false;
             for _ in 0..500 {
-                if !matches!(c.try_wait(), Ok(None)) {
-                    return;
+                gone = !matches!(c.try_wait(), Ok(None));
+                if gone {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let _ = c.kill();
-            let _ = c.wait();
+            if !gone {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            // LLDB can leave it stopped, as if by Ctrl-Z.
+            if let Some(pid) = lock(&self.state).process {
+                go_on(pid);
+            }
             return;
         }
         let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": true})), Duration::from_millis(400));
@@ -371,6 +379,7 @@ impl Session {
         let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or("."));
         let program = target::running(pid).ok_or_else(|| format!("there is no process {pid}, or it belongs to another user"))?;
         self.attached.store(true, Ordering::SeqCst);
+        lock(&self.state).process = Some(pid);
         let t = target::Target { program, cwd: cwd.clone(), ..Default::default() };
         self.start(&installed()?, &cwd, t, std::env::vars().collect(), Some(pid)).map_err(may_not)?;
         self.event("initialized", json!({}));
@@ -746,7 +755,10 @@ impl Session {
         let body = &m["body"];
         match m["event"].as_str().unwrap_or("") {
             "stopped" => return self.stopped(body.clone()),
-            "process" => lock(&self.state).process = body["systemProcessId"].as_u64(),
+            "process" => {
+                let known = &mut lock(&self.state).process;
+                *known = body["systemProcessId"].as_u64().or(*known);
+            }
             "breakpoint" => {
                 let b = &body["breakpoint"];
                 if let (Some(id), true) = (b["id"].as_u64(), b["line"].is_u64())
@@ -894,6 +906,14 @@ impl Session {
         stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit))
             && !self.attached.load(Ordering::SeqCst)
             && message(&s.said).is_none()
+    }
+}
+
+/// Lets a program go on if it is stopped.
+fn go_on(pid: u64) {
+    let o = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
+    if o.is_ok_and(|o| o.stdout.trim_ascii_start().starts_with(b"T")) {
+        let _ = Command::new("kill").args(["-CONT", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
 

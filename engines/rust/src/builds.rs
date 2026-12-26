@@ -93,6 +93,8 @@ pub struct Builds {
 #[derive(Default)]
 struct Known {
     left_out: HashSet<PathBuf>,
+    /// Crates that never compiled, by package and target.
+    unbuilt: Vec<(String, String)>,
     features: HashSet<String>,
 }
 
@@ -139,6 +141,14 @@ impl Builds {
         let features = m["crate_features"].as_object().into_iter().flatten();
         let k = Arc::new(Known {
             left_out: std::fs::read_to_string(list).unwrap_or_default().lines().map(PathBuf::from).collect(),
+            unbuilt: m["not_indexed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                // The tests in a crate are one more way to compile it.
+                .filter(|n| n["tests"] != json!(true) || matches!(n["kind"].as_str(), Some("test" | "bench" | "example")))
+                .filter_map(|n| Some((n["package"].as_str()?.to_owned(), n["target"].as_str()?.to_owned())))
+                .collect(),
             features: features
                 .flat_map(|(c, l)| l.as_array().into_iter().flatten().filter_map(move |f| Some(format!("{c}/{}", f.as_str()?))))
                 .collect(),
@@ -411,15 +421,60 @@ impl Engine {
         !compiles("ridx", None) && !self.builds().iter().any(|b| compiles(&b.name, b.settings.target.as_deref()))
     }
 
+    /// Crates whose code is in no answer, because they never compiled.
+    pub fn never_built(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.builds.known(self.root(), "ridx").unbuilt.iter().map(|(_, t)| format!("`{t}`")).collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Says where a name stands in crates that never compiled, because they or what they need are broken.
+    fn note_unbuilt(&self, name: &str, unbuilt: &[(String, String)], told: &BTreeSet<(String, u64, u64)>) {
+        if unbuilt.is_empty() {
+            return;
+        }
+        let targets = crate::cargo::targets(self.root());
+        let is_broken = |t: &crate::cargo::Target| unbuilt.iter().any(|(p, n)| *p == t.package_name && *n == t.written);
+        let mut found = Vec::new();
+        for f in text::files_below(self.root()).filter(|f| f.extension().is_some_and(|e| e == "rs")) {
+            let Some(package) = targets.iter().filter(|t| f.starts_with(&t.package)).max_by_key(|t| t.package.as_os_str().len()) else {
+                continue;
+            };
+            let mut of_file = targets.iter().filter(|t| t.package == package.package && t.kind != "custom-build").peekable();
+            let own = targets.iter().find(|t| t.root == f);
+            if !own.map_or_else(|| of_file.peek().is_some() && of_file.all(&is_broken), is_broken) {
+                continue;
+            }
+            let Ok(t) = self.content(&f) else { continue };
+            for i in names(&t, name) {
+                let at = text::position(&t, i);
+                if !told.contains(&key(&json!(text::uri(&f)), &at)) {
+                    found.push(format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), at["line"].as_u64().unwrap_or(0) + 1));
+                }
+            }
+        }
+        if !found.is_empty() {
+            let more = if found.len() > SHOWN { format!(" and {} more", found.len() - SHOWN) } else { String::new() };
+            let places = found[..found.len().min(SHOWN)].join(", ");
+            self.left_out(&format!(
+                "`{name}` also stands in crates that were never compiled, because of errors in them or in what they need: {places}{more}. `check --all` tells the errors"
+            ));
+        }
+    }
+
     /// Says where the name of an item also stands in code that no build compiles, so that nobody relies on an answer
     /// that can't know about it.
     pub fn note_uncompiled(&self, method: &str, p: &Value, answer: &Value) {
-        if !matches!(method, "textDocument/references" | "textDocument/rename") {
+        let calls = method == "callHierarchy/incomingCalls";
+        if !calls && !matches!(method, "textDocument/references" | "textDocument/rename") {
             return;
         }
-        let Ok(file) = Self::file_of(p) else { return };
+        let (uri, at) =
+            if calls { (&p["item"]["uri"], &p["item"]["selectionRange"]["start"]) } else { (&p["textDocument"]["uri"], &p["position"]) };
+        let Some(file) = uri.as_str().and_then(text::path_of) else { return };
         let Ok(content) = self.content(&file) else { return };
-        let name = text::word_at(&content, text::offset(&content, &p["position"]));
+        let name = text::word_at(&content, text::offset(&content, at));
         if name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             return;
         }
@@ -428,6 +483,10 @@ impl Engine {
         let builds = self.builds();
         let mut known = vec![(None, self.builds.known(self.root(), "ridx"))];
         known.extend(builds.iter().map(|b| (b.settings.target.clone(), self.builds.known(self.root(), &b.name))));
+        self.note_unbuilt(name, &known[0].1.unbuilt, &told);
+        if calls {
+            return;
+        }
         let mut found: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
         for f in text::files_below(self.root()).filter(|f| f.extension().is_some_and(|e| e == "rs")) {
             let Ok(t) = self.content(&f) else { continue };

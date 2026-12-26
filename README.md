@@ -548,6 +548,10 @@ Known gaps:
 Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.101.0
 with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
 
+- Without Cargo it works for single files built with `rustc`, for scripts with their `Cargo.toml` at the top, and for
+  projects described by a `rust-project.json`, the file that rust-analyzer reads. `rules_rust` of Bazel and `rust-project` of
+  Buck2 write one; the message says how when it is missing. Files are read, changed, tested and debugged where they
+  are. Behind the scenes a copy in `~/.cache/semadex/rust` gives Cargo what it needs.
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
   when a file was not checked, because no target includes it or a crate it needs is broken.
 - `check` reads `Cargo.toml` too. What Cargo says, warnings included, is put on its line, also when Cargo stops there and
@@ -656,6 +660,8 @@ Known gaps:
   they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
+- With `rust-project.json`, libraries and their build variables are as exact as that file is, and code that the other
+  build tool generates has to be there. A library that doesn't compile is named. Write the file again when dependencies change.
 - LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
   the arguments it gets. GDB follows both.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
