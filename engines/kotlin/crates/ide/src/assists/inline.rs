@@ -194,8 +194,23 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
         return Err("nothing uses it, but computing its value may do something".to_owned());
     }
     // A value read from a variable is another one after an assignment to that.
+    let within = ancestors(declaration)
+        .find(|n| n.kind() == "function_declaration")
+        .unwrap_or(declaration);
     for part in names(value) {
         let Some((id, local)) = context.local(part) else {
+            let text = context.text(part);
+            let changed = context.declaration(part).is_some()
+                && names(within).any(|n| {
+                    n.start_byte() > declaration.end_byte()
+                        && context.text(n) == text
+                        && is_written(&context.parse, TextRange::of(n))
+                });
+            if changed {
+                return Err(format!(
+                    "its value comes from `{text}`, which changes later"
+                ));
+            }
             continue;
         };
         let root = context.parse.root();
@@ -213,7 +228,17 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
         }
     }
     // Only what is read from a plain name is known to be the same the next time.
-    let is_plain = names(value).count() <= 1 && names(value).all(is_unqualified);
+    let is_plain = names(value).count() <= 1
+        && names(value).all(|n| {
+            // A property of the class can change, or be computed, so a check of it doesn't last.
+            let is_fixed = context.declaration(n).is_none_or(|d| {
+                let tree = hir::item_tree(context.db, d.container);
+                let item = tree.item(d.item);
+                !matches!(item.kind, ItemKind::Property { mutable: true })
+                    && !item.modifiers.contains(Modifiers::OPEN)
+            });
+            is_unqualified(n) && is_fixed
+        });
     if uses.len() > 1
         && !is_plain
         && context
@@ -403,7 +428,18 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
             .node_at(used.range)
             .ok_or("a use of it wasn't found")?;
         if ancestors(node).any(|n| n.kind() == "import_header") {
-            changes.remove_line(used.file, used.range)?;
+            // The import can be for others of the same name too.
+            let text = there.text(node);
+            let is_shared = names(there.parse.root()).any(|n| {
+                there.text(n) == text
+                    && !ancestors(n).any(|above| above.kind() == "import_header")
+                    && !uses
+                        .iter()
+                        .any(|u| u.file == used.file && u.range == TextRange::of(n))
+            });
+            if !is_shared {
+                changes.remove_line(used.file, used.range)?;
+            }
             continue;
         }
         for part in body.statements.iter().copied().chain(body.value) {
@@ -411,13 +447,89 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
                 changes.import_for(context, part, used.file)?;
             }
         }
-        let edits = call(context, &there, &body, parameters, node)?;
+        let outside = beside_object(context, &body, &there, node, &mut changes)?;
+        let edits = call(context, &there, &body, parameters, node, outside)?;
         edits
             .into_iter()
             .for_each(|edit| changes.edit(used.file, edit));
     }
     changes.edit(own, removed(context, declaration));
     Ok(changes.finish())
+}
+
+/// What the body names of an object it is in, with the name of the object where the call is
+/// outside of that.
+fn beside_object(
+    context: &Context<'_>,
+    body: &Body<'_>,
+    there: &Context<'_>,
+    place: SyntaxNode<'_>,
+    changes: &mut Changes<'_, '_>,
+) -> Result<Vec<(TextRange, String)>, String> {
+    use hir::ClassKind::{CompanionObject, Object};
+    let map = hir::file_item_source_map(context.db, context.source);
+    let tree = hir::file_item_tree(context.db, context.source);
+    let mut out = Vec::new();
+    let parts = body.statements.iter().copied().chain(body.value);
+    for n in parts.flat_map(names).filter(|n| is_unqualified(*n)) {
+        let declaration = context.declaration(n);
+        let is_declared = declaration.is_some_and(|d| {
+            let tree = hir::item_tree(context.db, d.container);
+            tree.item(d.item).name.to_string() == context.text(n)
+        });
+        if !is_declared && ["values", "valueOf", "entries"].contains(&context.text(n)) {
+            // What every enum has is known by its name inside of the enum only.
+            let around = ancestors(n).find(|above| {
+                syntax::named_children(*above).any(|c| c.kind() == "enum_class_body")
+            });
+            let range = around.map(TextRange::of);
+            let is_inside = there.file() == context.file()
+                && range.is_some_and(|r| r.contains_range(TextRange::of(place)));
+            if range.is_some() && !is_inside && context.local(n).is_none() {
+                return Err(format!(
+                    "it uses `{}` of the enum it is in; write the name of the enum before it first",
+                    context.text(n)
+                ));
+            }
+        }
+        let Some(declaration) = declaration.filter(|d| d.file() == Some(context.source)) else {
+            continue;
+        };
+        let item = tree.item(declaration.item);
+        let object = item.parent.filter(|p| {
+            let kind = tree.item(*p).kind;
+            matches!(kind, ItemKind::Class(Object | CompanionObject))
+        });
+        let Some(object) = object else {
+            continue;
+        };
+        let range = map.ranges(object).range;
+        let is_inside =
+            there.file() == context.file() && range.contains_range(TextRange::of(place));
+        // Named from outside, it has an import that goes along.
+        if is_inside || !range.contains_range(TextRange::of(n)) {
+            continue;
+        }
+        let text = context.text(n);
+        if item.visibility == hir::Visibility::Private {
+            return Err(format!("it uses `{text}`, which is private to its object"));
+        }
+        let mut path = vec![text.to_owned()];
+        let mut above = Some(object);
+        while let Some(class) = above {
+            let class = tree.item(class);
+            if !matches!(class.kind, ItemKind::Class(CompanionObject)) {
+                path.insert(0, class.name.to_string());
+            }
+            above = class.parent;
+        }
+        let edit = put(n, &path.join("."), true);
+        out.push((edit.range, edit.new_text));
+        if let Some(import) = there.import_of(declaration) {
+            changes.import(there.file(), import);
+        }
+    }
+    Ok(out)
 }
 
 /// One call replaced by what the function does.
@@ -427,6 +539,7 @@ fn call(
     body: &Body<'_>,
     parameters: FunctionValueParameters<'_>,
     name: SyntaxNode<'_>,
+    outside: Vec<(TextRange, String)>,
 ) -> Result<Vec<TextEdit>, String> {
     let line = there.parse.text()[..name.start_byte()]
         .matches('\n')
@@ -529,7 +642,7 @@ fn call(
     if makes_object && !(entries.is_empty() && object.is_none()) {
         return Err("it makes an object, in which names would mean something else".to_owned());
     }
-    let mut codes: Vec<(TextRange, String)> = Vec::new();
+    let mut codes = outside;
     for (entry, value) in entries.iter().zip(values.into_iter().flatten()) {
         let (code, atom, effects) = value;
         let parameter = entry
@@ -642,6 +755,18 @@ fn call(
             return Err(at(&format!(
                 "is on `{object}`, which would be computed {count} times"
             )));
+        }
+    }
+
+    // Locals come before what the names meant where the function is.
+    let hiding = there.scope_at(name).unwrap_or_default().locals;
+    for n in parts.iter().flat_map(|p| names(*p)) {
+        let text = context.text(n);
+        let is_kept = is_unqualified(n)
+            && context.declaration(n).is_some()
+            && !codes.iter().any(|(range, _)| *range == TextRange::of(n));
+        if is_kept && hiding.iter().any(|local| local.name.to_string() == text) {
+            return Err(at(&format!("is where `{text}` has another meaning")));
         }
     }
 

@@ -193,7 +193,7 @@ pub(super) fn relocate(
                 ));
             }
             for import in &imports {
-                out.push_str(&format!("import {}\n", syntax::names::escaped_path(import)));
+                out.push_str(&crate::diagnostics::imports::import_line(import));
             }
             if !imports.is_empty() {
                 out.push('\n');

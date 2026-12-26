@@ -43,9 +43,9 @@ pub enum Qualifier {
 pub(super) struct Probe {
     /// The offset (in the probed text) the name to capture contains.
     pub(super) offset: u32,
-    /// Where a placeholder was inserted, and its length: positions after
+    /// Where text was inserted, in order, and its length: positions after
     /// it map back by that much to the file's own.
-    pub(super) inserted: Option<(u32, u32)>,
+    pub(super) inserted: Vec<(u32, u32)>,
     pub(super) captured: Option<CompletionScope>,
 }
 
@@ -58,6 +58,41 @@ pub fn completion_scope(
     offset: u32,
     inserted: bool,
 ) -> Option<CompletionScope> {
+    let inserted = inserted.then_some((offset, PLACEHOLDER.len() as u32));
+    probed_scope(db, file, text, offset, inserted.into_iter().collect())
+}
+
+/// semadex: the type of the expression at `range` of `file`, with the smart
+/// casts there.
+pub fn expression_type(
+    db: &dyn SourceDatabase,
+    file: SourceFile,
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> Option<Ty> {
+    let end = format!(").{PLACEHOLDER}");
+    let before = &text[..range.start];
+    let probed = format!(
+        "{before}({}{end}{}",
+        &text[range.clone()],
+        &text[range.end..]
+    );
+    let end_at = range.end as u32 + 1;
+    let inserted = vec![(range.start as u32, 1), (end_at, end.len() as u32)];
+    let scope = probed_scope(db, file, probed.into(), end_at + 2, inserted)?;
+    match scope.qualifier? {
+        Qualifier::Value(ty) if !ty.has_unknown_part() && !ty.is_error() => Some(ty),
+        _ => None,
+    }
+}
+
+fn probed_scope(
+    db: &dyn SourceDatabase,
+    file: SourceFile,
+    text: Arc<str>,
+    offset: u32,
+    inserted: Vec<(u32, u32)>,
+) -> Option<CompletionScope> {
     if file.language(db) != Language::Kotlin {
         return None;
     }
@@ -65,7 +100,7 @@ pub fn completion_scope(
     let mut inferrer = Inferrer::new(db, file, &parse);
     inferrer.probe = Some(Probe {
         offset,
-        inserted: inserted.then_some((offset, PLACEHOLDER.len() as u32)),
+        inserted,
         captured: None,
     });
     // Only the declaration around the cursor is walked: its scope is all a
@@ -126,10 +161,8 @@ impl Inferrer<'_> {
 
     /// A position in the probed text as a position in the file's own text.
     pub(super) fn original_offset(&self, offset: u32) -> u32 {
-        match self.probe.as_ref().and_then(|probe| probe.inserted) {
-            Some((at, length)) if offset >= at + length => offset - length,
-            Some((at, _)) if offset > at => at,
-            _ => offset,
-        }
+        let inserted = self.probe.iter().flat_map(|probe| &probe.inserted);
+        let before = inserted.map(|(at, length)| offset.saturating_sub(*at).min(*length));
+        offset - before.sum::<u32>()
     }
 }

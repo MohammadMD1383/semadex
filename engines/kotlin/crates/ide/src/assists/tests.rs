@@ -472,6 +472,184 @@ fun f(b: B): B? {
 }
 
 #[test]
+fn a_property_that_can_change_is_checked_in_a_variable() {
+    let code = "\
+class B(var next: B?, val last: B?) {
+    fun f(): B? {
+        val after = next
+        if (after != null) return g(after)
+        val end = last
+        if (end != null) return g(end)
+        return null
+    }
+    fun h(): B? {
+        val old = next
+        next = null
+        return old
+    }
+    fun g(b: B) = b
+}
+";
+    assert!(one(code, "after", "inline").starts_with("refused: it is compared with `null`"));
+    assert!(one(code, "end", "inline").contains("if (last != null) return g(last)"));
+    assert!(one(code, "old", "inline").contains("`next`, which changes later"));
+}
+
+#[test]
+fn what_an_object_names_is_named_with_it_outside() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+
+object Limits {
+    const val LEAST = 8
+    fun tell(n: Int): String = \"$n is not $LEAST\"
+    fun own() = tell(1)
+}
+//- /app/b/Other.kt
+package b
+import a.Limits
+
+fun use(x: Int) = Limits.tell(x)
+";
+    assert_eq!(
+        after(files, "tell", "inline", None),
+        "package a\n\nobject Limits {\n    const val LEAST = 8\n    fun own() = \"${1} is not $LEAST\"\n}\npackage b\nimport a.Limits\n\nfun use(x: Int) = \"${x} is not ${Limits.LEAST}\"\n"
+    );
+}
+
+#[test]
+fn an_interface_names_the_classes_inside_of_the_class() {
+    let code = "\
+class Store {
+    class Row(val n: Int)
+    fun first(rows: List<Row>): Row = rows.first()
+    val last = Row(1)
+}
+";
+    let after = one(code, "Store", "extract.interface");
+    let interface = "\
+interface StoreApi {
+    fun first(rows: List<Store.Row>): Store.Row
+    val last: Store.Row
+}";
+    assert!(after.contains(interface), "{after}");
+}
+
+#[test]
+fn a_type_whose_name_is_taken_is_written_in_full() {
+    let files = "\
+//- /app/a/Reply.kt
+package a
+class Reply
+//- /app/b/Reply.kt
+package b
+class Reply { class Builder }
+//- /app/a/Main.kt
+package a
+fun wrap(reply: Reply) {
+    val result = b.Reply.Builder()
+}
+";
+    let after = after(files, "result", "type.add", None);
+    assert!(
+        after.contains("package a\nfun wrap(reply: Reply) {\n    val result: b.Reply.Builder = "),
+        "{after}"
+    );
+}
+
+#[test]
+fn an_import_of_several_functions_stays_when_one_is_replaced() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+object All {
+    fun make(x: Int) = x
+    fun make(x: String) = x
+}
+//- /app/c/Other.kt
+package c
+import a.All.make
+
+fun use() { make(1); make(\"\") }
+";
+    let after = after(files, "make", "inline", None);
+    assert!(
+        after.contains("import a.All.make\n\nfun use() { 1; make("),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_member_called_without_its_object_has_a_type() {
+    let code = "\
+class Lines {
+    fun next(): String = \"\"
+    fun all() {
+        val line = next()
+        val more = line
+    }
+}
+";
+    assert!(one(code, "val line", "type.add").contains("val line: String = next()"));
+}
+
+#[test]
+fn a_function_stays_where_its_names_mean_something_else() {
+    let code = "\
+class Tool(val params: List<String>)
+fun Tool.has(key: String): Boolean = params.contains(key)
+fun Tool.use(params: Int): Boolean = has(\"\")
+";
+    let why = one(code, "has", "inline");
+    assert!(why.contains("`params` has another meaning"), "{why}");
+    let code = "\
+enum class Code {
+    A;
+    companion object {
+        fun first() = values()
+    }
+}
+fun use() = Code.first()
+";
+    let why = one(code, "first", "inline");
+    assert!(why.contains("`values` of the enum"), "{why}");
+}
+
+#[test]
+fn a_function_of_two_interfaces_binds_all_of_both() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+interface One { fun stop() }
+interface Two { fun stop() }
+class Both : One, Two { override fun stop() {} }
+class First : One { override fun stop() {} }
+class Second : Two { override fun stop() {} }
+";
+    let after = after(files, "stop", "signature", Some("n: Int = 7"));
+    assert_eq!(after.matches("stop(n: Int)").count(), 5, "{after}");
+}
+
+#[test]
+fn an_import_with_another_name_goes_along() {
+    let line = crate::diagnostics::imports::import_line("a.in.B as C");
+    assert_eq!(line, "import a.`in`.B as C\n");
+}
+
+#[test]
+fn an_argument_after_any_number_of_others_is_named() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+fun put(vararg names: String) {}
+fun use() = put(\"a\", \"b\")
+";
+    let after = after(files, "put", "signature", Some("names, n: Int = 7"));
+    assert!(after.contains("put(\"a\", \"b\", n = 7)"), "{after}");
+}
+
+#[test]
 fn an_override_of_something_unknown_stays() {
     let code = "class A : Missing() {\n    override fun made(a: Int): Int = a\n}\n";
     assert_eq!(

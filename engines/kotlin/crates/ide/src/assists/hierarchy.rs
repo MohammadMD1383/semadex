@@ -142,8 +142,31 @@ struct Head {
     imports: Vec<String>,
 }
 
+/// `Outer.` for the name of a class inside of `Outer`.
+fn class_around(context: &Context<'_>, name: SyntaxNode<'_>) -> Option<String> {
+    let path = hir::Path::new([hir::Name::new(context.text(name))]);
+    let found = hir::resolve_type_path(context.db, context.source, &path, name.start_byte());
+    let hir::Resolution::Declaration(found) = found else {
+        return None;
+    };
+    // One that is imported by its name needs no more than the import.
+    if found.file() != Some(context.source) {
+        return None;
+    }
+    let tree = hir::item_tree(context.db, found.container);
+    let mut out = String::new();
+    let mut above = tree.item(found.item).parent;
+    while let Some(class) = above {
+        out.insert_str(0, &format!("{}.", tree.item(class).name));
+        above = tree.item(class).parent;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The head as it is written in `there`.
 fn head(
     context: &Context<'_>,
+    there: &Context<'_>,
     node: SyntaxNode<'_>,
     location: ItemLocation,
 ) -> Result<Head, String> {
@@ -156,7 +179,7 @@ fn head(
         if ty.has_unknown_part() || ty.is_error() {
             return Err(format!("the type of `{}` isn't known", item.name));
         }
-        let (text, needed) = context.written(ty);
+        let (text, needed) = there.written(ty);
         imports.extend(needed);
         Ok(text)
     };
@@ -181,6 +204,18 @@ fn head(
         text = context.parse.text()[keyword.start_byte()..end]
             .trim_end()
             .to_owned();
+        // Classes inside of the class are named with it from outside.
+        let head = syntax::named_children(node).filter(|n| n.kind() != "function_body");
+        let mut nested: Vec<(usize, String)> = head
+            .flat_map(syntax::descendants)
+            .filter(|n| n.kind() == "type_identifier" && n.prev_named_sibling().is_none())
+            .filter(|n| n.start_byte() >= keyword.start_byte())
+            .filter_map(|n| Some((n.start_byte(), class_around(context, n)?)))
+            .collect();
+        nested.sort();
+        for (at, around) in nested.into_iter().rev() {
+            text.insert_str(at - keyword.start_byte(), &around);
+        }
         let is_value = body.is_some_and(|body| syntax::has_token(body, "="));
         if is_value && super::extract::written_result(node).is_none() {
             let signature = types.signature(hir::Callable::Function(location));
@@ -367,7 +402,7 @@ fn interface(
         if chosen.as_ref().is_some_and(|c| !c.contains(&name.as_str())) {
             continue;
         }
-        let head = head(context, *member, *location)?;
+        let head = head(context, context, *member, *location)?;
         let from = context.indent(member.start_byte());
         lines.push(format!(
             "{inner}{}",
@@ -554,7 +589,7 @@ fn pulled_up(
                 name_of(context, other)
             ));
         }
-        let head = head(context, member.node, member.location)?;
+        let head = head(context, &there, member.node, member.location)?;
         let word = match (is_interface, item.visibility) {
             (true, _) => "",
             (false, Visibility::Protected) => "protected abstract ",

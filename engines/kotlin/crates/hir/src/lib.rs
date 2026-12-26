@@ -44,7 +44,9 @@ pub use hir_ty::infer::{
     TypeMismatch, TypeOperationFinding, TypeOperationKind, UnresolvedName, UnsafeCall, WhenFinding,
     declaration_type, infer_file,
 };
-pub use hir_ty::infer::{CompletionScope, PLACEHOLDER, Qualifier, completion_scope};
+pub use hir_ty::infer::{
+    CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type,
+};
 pub use hir_ty::infer::{LocalFinding, local_findings};
 pub use hir_ty::members::{Member, Types};
 pub use hir_ty::opt_in::{OptInUse, opt_in_uses};

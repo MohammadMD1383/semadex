@@ -463,6 +463,8 @@ fn pass(
                 false => parts.push(text.clone()),
             }
         }
+        // It would take what follows too.
+        by_name |= old[i].vararg;
     }
     let end = lambda.filter(|_| !stays).map_or(0, |l| l.end_byte());
     let (range, before) = match list {

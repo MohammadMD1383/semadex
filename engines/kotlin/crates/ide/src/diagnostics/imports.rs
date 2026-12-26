@@ -495,16 +495,7 @@ impl ImportPlacement {
 
     /// The edit importing each of `qualified`, in that order.
     pub(crate) fn edit_all(&self, qualified: &[String]) -> TextEdit {
-        let import: String = qualified
-            .iter()
-            .map(|qualified| match qualified.split_once(" as ") {
-                // semadex: an import that a refactoring takes along.
-                Some((path, alias)) => {
-                    format!("import {} as {alias}\n", syntax::names::escaped_path(path))
-                }
-                None => format!("import {}\n", syntax::names::escaped_path(qualified)),
-            })
-            .collect();
+        let import: String = qualified.iter().map(|path| import_line(path)).collect();
         let line_break = if self.unterminated { "\n" } else { "" };
         let new_text = match self.anchor {
             ImportAnchor::LastImport => format!("{line_break}{import}"),
@@ -518,6 +509,16 @@ impl ImportPlacement {
             new_text,
         }
     }
+}
+
+/// semadex: the line that imports `path`, which can be `a.B as C` when a
+/// refactoring takes an import along.
+pub(crate) fn import_line(path: &str) -> String {
+    let (path, alias) = match path.split_once(" as ") {
+        Some((path, alias)) => (path, format!(" as {alias}")),
+        None => (path, String::new()),
+    };
+    format!("import {}{alias}\n", syntax::names::escaped_path(path))
 }
 
 /// The qualified names a missing name of the file needs imported, where

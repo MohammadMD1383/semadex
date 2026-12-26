@@ -265,17 +265,7 @@ impl<'db> Context<'db> {
     /// The type of an expression, with the smart casts there.
     fn type_of(&self, expression: SyntaxNode<'_>) -> Option<Ty> {
         let range = TextRange::of(expression).as_range();
-        let text = self.parse.text();
-        let before = &text[..range.start];
-        let probe = format!("{before}({}).{}", &text[range.clone()], hir::PLACEHOLDER);
-        let offset = probe.len() - hir::PLACEHOLDER.len();
-        let probed = format!("{probe}{}", &text[range.end..]);
-        let scope =
-            hir::completion_scope(self.db, self.source, probed.into(), offset as u32, false)?;
-        match scope.qualifier? {
-            hir::Qualifier::Value(ty) if !ty.has_unknown_part() && !ty.is_error() => Some(ty),
-            _ => None,
-        }
+        hir::expression_type(self.db, self.source, self.parse.text(), range)
     }
 
     /// What is visible at a name: the locals with their smart casts, and the receivers.
@@ -289,6 +279,10 @@ impl<'db> Context<'db> {
         let mut text = String::new();
         let mut imports = Vec::new();
         for part in hir::display_type_parts(self.db, ty) {
+            if let Some(package) = part.class.and_then(|class| self.package_to_say(class)) {
+                text.push_str(&format!("{package}.{}", part.text));
+                continue;
+            }
             text.push_str(&part.text);
             if let Some(import) = part.class.and_then(|class| self.import_of(class)) {
                 imports.push(import);
@@ -296,6 +290,31 @@ impl<'db> Context<'db> {
         }
         // `T!`, a type of Java, can't be written.
         (text.replace('!', ""), imports)
+    }
+
+    /// The package of a class whose name means another one here, so an import would change what
+    /// is written already.
+    fn package_to_say(&self, class: ItemLocation) -> Option<String> {
+        let tree = hir::item_tree(self.db, class.container);
+        let mut item = class.item;
+        while let Some(parent) = tree.item(item).parent {
+            item = parent;
+        }
+        let path = hir::Path::new([tree.item(item).name]);
+        match hir::resolve_type_path(self.db, self.source, &path, self.range.start as usize) {
+            hir::Resolution::Declaration(found)
+                if found.item != item || found.container != class.container =>
+            {
+                let there = hir::item_tree(self.db, found.container);
+                // A class of the default imports gives way to an import.
+                let is_default = hir::DEFAULT_IMPORT_PACKAGES
+                    .iter()
+                    .chain(hir::PLATFORM_DEFAULT_IMPORT_PACKAGES)
+                    .any(|package| *package == there.package.to_string());
+                (!is_default && !tree.package.is_root()).then(|| tree.package.to_string())
+            }
+            _ => None,
+        }
     }
 
     /// What to import to name a top-level declaration here, unless that is possible already.
