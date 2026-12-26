@@ -67,7 +67,7 @@ pub fn only(root: &Path, tool: &str, tests: &[Test]) -> Vec<String> {
     };
     let fits = |p: &String| p.len() < LONGEST;
     if let Some(p) = Some(of(true)).filter(fits).or_else(|| Some(of(false)).filter(fits)) {
-        args.extend(["--filter".into(), p.replace("(^|\\\\)(::", "(")]);
+        args.extend(["--filter".into(), p.replace("(^|\\\\)(::", "(::")]);
     }
     args
 }

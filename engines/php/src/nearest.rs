@@ -155,7 +155,12 @@ fn nearest(wrong: &str, all: Vec<Meant>) -> Vec<Meant> {
         .collect();
     // What starts alike is rather meant.
     let differs = |m: &Meant| lower.chars().next() != m.name.to_lowercase().chars().next();
-    near.sort_by_cached_key(|(far, m)| (*far, differs(m), m.shown.len(), m.shown.clone()));
+    // So is what only a letter is missing from, or doubled in.
+    let changes = |m: &Meant| {
+        let name = m.name.to_lowercase();
+        !(is_part(&lower, &name) || is_part(&name, &lower))
+    };
+    near.sort_by_cached_key(|(far, m)| (*far, differs(m), changes(m), m.shown.len(), m.shown.clone()));
     near.dedup_by(|a, b| a.1.shown == b.1.shown);
     let Some(best) = near.first().map(|n| n.0) else { return Vec::new() };
     near.retain(|n| n.0 == best);
@@ -164,6 +169,12 @@ fn nearest(wrong: &str, all: Vec<Meant>) -> Vec<Meant> {
     }
     near.truncate(3);
     near.into_iter().map(|n| n.1).collect()
+}
+
+/// Whether `long` has all letters of `short` in their order.
+fn is_part(short: &str, long: &str) -> bool {
+    let mut rest = long.chars();
+    short.chars().all(|c| rest.any(|l| l == c))
 }
 
 /// The words of `get_user_name` or `getUserName` in the order of the alphabet, if they are several.
