@@ -2090,6 +2090,17 @@ fn lint_follows_what_the_project_sets() {
 }
 
 #[test]
+fn a_public_name_follows_a_move_only_where_a_pattern_makes_it() {
+    let package = |exports: &str| format!(r#"{{"name": "@own/lib", "exports": {exports}}}"#);
+    let config = r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "types": [], "paths": {"@own/lib/*": ["./src/*.ts"]}}}"#;
+    for (exports, edits) in [(r#"{"./package.json": "./package.json", "./*": "./dist/*.js"}"#, 1), (r#"{"./deep/x": "./dist/deep/x.js", "./*": "./dist/*.js"}"#, 0)] {
+        let mut e = Engine::on(&[("package.json", &package(exports)), ("tsconfig.json", config), ("src/deep/x.ts", "export const x = 1\n"), ("test/x.ts", "import { x } from '@own/lib/deep/x'\nx\n")]);
+        let found = moved(&mut e, "src/deep/x.ts", "src/deep/y.ts");
+        assert_eq!(found.iter().filter(|f| f.contains("@own/lib/deep/y")).count(), edits, "{found:?}");
+    }
+}
+
+#[test]
 fn what_tsrs_leaves_out_follows_a_move_too() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "jsx": "react-jsx", "types": []}}"#),
@@ -2133,6 +2144,7 @@ fn an_open_file_keeps_its_place_in_the_project() {
         ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}, "include": ["src"]}"#),
         ("src/context.ts", "export interface Map {}\n"),
         ("src/index.ts", "export type { Map } from './context'\n"),
+        ("src/more/0/add.ts", "declare module '../../context' {\n  interface Map { zero: 1 }\n}\nexport {}\n"),
         ("src/more/a/add.ts", "interface A { a: 1 }\ndeclare module '../../context' {\n  interface Map extends A {}\n}\nexport {}\n"),
         ("src/more/a/use.ts", "import type { Map } from '../../context'\nimport './add'\nexport const a = (m: Map) => m.a\n"),
         ("src/more/b/add.ts", "declare module '../..' {\n  interface Map { b: 1 }\n}\nexport {}\n"),
