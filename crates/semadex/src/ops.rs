@@ -137,7 +137,7 @@ impl Call<'_> {
             "impl" => self.implementations(),
             "refs" => self.refs(),
             "doc" => self.doc(),
-            "body" => self.body(),
+            "body" => self.body().map(|b| self.readable(b)),
             "complete" => self.complete(),
             "signature" => self.signature(),
             "expand" => self.expand(),
@@ -334,7 +334,8 @@ impl Call<'_> {
         let (p, line, ch) = self.ws.unstub(p, line as usize - 1, ch);
         let line = line as u64 + 1;
         let l = lines.get(&p, line as usize - 1).unwrap_or("");
-        json!({"path": self.ws.shown(&p), "line": line, "col": text::from_utf16(l, ch), "text": l.trim()})
+        let col = text::from_utf16(l, ch);
+        json!({"path": self.ws.shown(&p), "line": line, "col": col, "text": text::around(l, col)})
     }
 
     fn location_list(&self, answer: &Value) -> Vec<Value> {
@@ -907,6 +908,25 @@ impl Call<'_> {
         let content = s.open(path)?;
         let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
         Ok((s, content, tree))
+    }
+
+    /// What fits into a head: lines of a normal length, and not a whole book of them.
+    fn readable(&self, mut body: Value) -> Value {
+        const MOST: usize = 40_000;
+        if self.params["limit"] == json!(0) {
+            return body;
+        }
+        let code = text::narrow(body["code"].as_str().unwrap_or(""));
+        let mut end = code.len();
+        if end > MOST {
+            end = code.char_indices().map(|(i, _)| i).take_while(|i| *i <= MOST).last().unwrap_or(0);
+            end = code[..end].rfind('\n').unwrap_or(end);
+            let shown = code[..end].lines().count() as u64;
+            let from = body["line"].as_u64().unwrap_or(1);
+            body["notices"] = json!([format!("this ends at line {} of {}; --limit 0 shows all", from + shown - 1, body["end"])]);
+        }
+        body["code"] = json!(code[..end]);
+        body
     }
 
     fn source(&self, place: &Place, content: &str, tree: &Value) -> Option<Value> {
@@ -1560,7 +1580,7 @@ impl Call<'_> {
         let files: Vec<String> = plan.paths().map(|p| self.ws.shown(&if apply { plan.after(p) } else { p.to_owned() })).collect();
         let moved: Vec<Value> = plan.moved().iter().map(|(from, to)| json!({"from": self.ws.shown(from), "to": self.ws.shown(to)})).collect();
         let moved = if moved.is_empty() { Value::Null } else { json!(moved) };
-        Ok(tidy(json!({"moved": moved, "files": files, "applied": apply, "diff": plan.diff(&self.ws.root)})))
+        Ok(tidy(json!({"moved": moved, "files": files, "applied": apply, "diff": text::narrow(&plan.diff(&self.ws.root))})))
     }
 
     /// The file or folder that `at` names, when it is one. A bare word is a symbol.

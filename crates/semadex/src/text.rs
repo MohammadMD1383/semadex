@@ -9,6 +9,30 @@ pub fn line(text: &str, n: usize) -> Option<&str> {
     text.split('\n').nth(n).map(|l| l.strip_suffix('\r').unwrap_or(l))
 }
 
+/// A line without the space around it and, if it is very long as in minified code, only what is around a column.
+pub fn around(line: &str, col: usize) -> String {
+    const BEFORE: usize = 100;
+    const MOST: usize = 300;
+    let short = line.trim();
+    if short.len() <= MOST || short.chars().nth(MOST).is_none() {
+        return short.to_owned();
+    }
+    let from = col.saturating_sub(BEFORE + 1);
+    let part: String = if line.is_ascii() { line[from.min(line.len())..].chars().take(MOST).collect() } else { line.chars().skip(from).take(MOST).collect() };
+    let more = from + part.len() < line.len();
+    format!("{}{}{}", if from > 0 { "… " } else { "" }, part.trim(), if more { " …" } else { "" })
+}
+
+/// Text whose very long lines are cut.
+pub fn narrow(text: &str) -> String {
+    const MOST: usize = 1000;
+    let cut = |l: &str| match l.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{} … ({} more characters)", &l[..at], l[at..].chars().count()),
+        None => l.to_owned(),
+    };
+    text.split('\n').map(cut).collect::<Vec<_>>().join("\n")
+}
+
 /// 1-based character column to a 0-based UTF-16 one.
 pub fn to_utf16(line: &str, col: usize) -> usize {
     line.chars().take(col.saturating_sub(1)).map(char::len_utf16).sum()
@@ -16,6 +40,10 @@ pub fn to_utf16(line: &str, col: usize) -> usize {
 
 /// 0-based UTF-16 column to a 1-based character one.
 pub fn from_utf16(line: &str, col: usize) -> usize {
+    // A line of minified code can have thousands of names.
+    if line.is_ascii() {
+        return col.min(line.len()) + 1;
+    }
     let mut units = 0;
     line.chars()
         .take_while(|c| {
