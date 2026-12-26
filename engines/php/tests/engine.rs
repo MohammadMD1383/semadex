@@ -34,7 +34,7 @@ impl Engine {
         let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let mut e = Engine { child, to, from, root, next: 0 };
         let uri = e.uri("");
-        e.ask("initialize", json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
+        e.ask("initialize", json!({"processId": null, "clientInfo": {"name": "semadex"}, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
             "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"]}}, "window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
                 "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": []}}, "dataSupport": true, "resolveSupport": {"properties": ["edit"]}}, "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
         e.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
@@ -650,6 +650,29 @@ fn a_change_in_one_file_reaches_the_others() {
     assert!(one(&mut e).contains("make() not found"));
     e.edit("src/Box.php", &lid);
     assert!(!one(&mut e).contains("not found"));
+}
+
+#[test]
+fn a_change_in_an_included_file_reaches_the_page() {
+    let page = "<?php\nrequire_once __DIR__ . '/setup.php';\n$box->open();\nrequire_once __DIR__ . '/late.php';\n$lid->shut();\n";
+    let classes = "<?php\nnamespace App;\nclass Box {}\nclass Lid { function open() {} }\n";
+    let (boxed, lid) = ("<?php\n$box = new App\\Box;\n", "<?php\n$box = new App\\Lid;\n");
+    let mut e = Engine::new("includes", &[COMPOSER, ("src/Box.php", classes), ("src/Page.php", page), ("src/setup.php", boxed)]);
+    let all = |e: &mut Engine| e.ask("workspace/diagnostic", json!({"previousResultIds": []})).to_string();
+    assert!(all(&mut e).contains("open() not found") || all(&mut e).contains("'open' not found"));
+    e.change("src/setup.php", lid);
+    assert!(!all(&mut e).contains("open"));
+    // The same with the page open, and then a file that was not there.
+    e.open("src/Page.php");
+    e.change("src/setup.php", boxed);
+    assert!(e.errors("src/Page.php").iter().any(|l| l.contains("open")));
+    e.change("src/setup.php", lid);
+    assert!(!e.errors("src/Page.php").iter().any(|l| l.contains("open")));
+    let late = e.root.join("src/late.php");
+    std::fs::write(late, "<?php\n$lid = new App\\Lid;\n").unwrap();
+    let uri = e.uri("src/late.php");
+    e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 1}]}}));
+    assert!(e.errors("src/Page.php").iter().any(|l| l.contains("shut")));
 }
 
 const MISSING: &str = r#"<?php

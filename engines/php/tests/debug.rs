@@ -215,6 +215,10 @@ try {
     let mut d = Debugger::new("throws", &[("a.php", code)], &["php", "a.php"], &[]);
     let (t, at) = d.stop();
     assert!(at.starts_with("exception {closure") && at.ends_with(":3 Mine: no 2"), "{at}");
+    // What PHP prints and where it stops come by different ways, in any order.
+    while d.output.is_empty() {
+        d.next();
+    }
     assert_eq!(d.output, "caught\n");
     assert_eq!(d.go("continue", t), "ended");
 }

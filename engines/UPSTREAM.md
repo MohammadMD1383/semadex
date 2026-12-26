@@ -47,6 +47,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   `rename/namespace/names.rs` decides for each name of a file what it becomes in a move, for classes and
   folders alike, also where a class and a namespace share a name or only part of a namespace moves. A
   move that can't be made whole is an error, not a warning beside it.
+  `forward_walk/includes.rs`: what an included file leaves behind is kept for the whole project, a file gets only
+  the variables that it names, and a `require_once` of a file that has certainly run does nothing. For semadex
+  (`Backend::serves_semadex`) a check doesn't wait for more typing, and nothing is computed ahead of time.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
