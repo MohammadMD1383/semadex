@@ -267,6 +267,11 @@ impl Session {
         answer
     }
 
+    /// The change that a code action makes. An engine may compile it first.
+    pub fn resolve_action(&self, action: Value) -> Result<Value> {
+        self.client.request_within("codeAction/resolve", action, Duration::from_secs(self.spec.load_timeout))
+    }
+
     pub fn query(&self, method: &str, params: Value) -> Result<Value> {
         self.client.request(method, params)
     }

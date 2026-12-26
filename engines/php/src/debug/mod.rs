@@ -530,7 +530,12 @@ impl Adapter {
                 Event::Php(j, r) if i == j && r.name == "response" && r.get("transaction_id") == id => {
                     let Some(e) = r.child("error") else { return Ok(r) };
                     let why = e.child("message").map(Node::text).unwrap_or_default();
-                    return Err(why.trim_start_matches("error evaluating code: ").to_owned());
+                    return Err(match why.strip_prefix("error evaluating code") {
+                        // Before Xdebug 3.3 that is all it says.
+                        Some("") => "the code failed; Xdebug tells why from version 3.3 on".into(),
+                        Some(more) => more.trim_start_matches(": ").to_owned(),
+                        None => why.to_owned(),
+                    });
                 }
                 Event::PhpGone(j) if i == j => {
                     self.later.push_back(e);

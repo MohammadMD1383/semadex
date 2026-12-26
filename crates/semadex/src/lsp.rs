@@ -4,12 +4,12 @@ use crate::error::{Error, Result};
 use crate::plugin::EngineSpec;
 use crate::text;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ struct Incoming {
     /// Progress tokens that have begun and not ended.
     busy: HashSet<String>,
     last_progress: Option<Instant>,
+    /// What the engine is loading, by progress token: the title and how far it is.
+    loading: BTreeMap<String, (String, String)>,
     /// Pushed diagnostics by URI, with a counter that goes up with each push.
     pushed: HashMap<String, (u64, Value)>,
     /// What the engine wanted to tell its user, such as a build file it could not read.
@@ -45,6 +47,7 @@ pub struct Client {
     next: AtomicI64,
     pub capabilities: Value,
     name: String,
+    load_timeout: Duration,
     started: Instant,
 }
 
@@ -83,7 +86,7 @@ fn token(v: &Value) -> String {
     v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())
 }
 
-fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
+fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String], background: &[String]) {
     while let Some(m) = read(&mut out) {
         let id = m.get("id").filter(|i| !i.is_null());
         let Some(method) = m["method"].as_str() else {
@@ -117,7 +120,27 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
                 if ignore.iter().any(|i| t.starts_with(i.as_str())) {
                     continue;
                 }
-                match p["value"]["kind"].as_str() {
+                let v = &p["value"];
+                let far = || match (v["message"].as_str().unwrap_or("").trim(), v["percentage"].as_u64()) {
+                    ("", Some(n)) => format!("{n}%"),
+                    (m, _) => m.to_owned(),
+                };
+                match v["kind"].as_str() {
+                    Some("begin") => {
+                        let title = v["title"].as_str().unwrap_or("loading").trim().to_owned();
+                        inc.loading.insert(t.clone(), (title, far()));
+                    }
+                    Some("end") => drop(inc.loading.remove(&t)),
+                    _ => {
+                        if let Some(l) = inc.loading.get_mut(&t).filter(|_| !far().is_empty()) {
+                            l.1 = far();
+                        }
+                    }
+                }
+                if background.iter().any(|i| t.starts_with(i.as_str())) {
+                    continue;
+                }
+                match v["kind"].as_str() {
                     Some("begin") => drop(inc.busy.insert(t)),
                     Some("end") => drop(inc.busy.remove(&t)),
                     _ => {}
@@ -177,14 +200,15 @@ impl Client {
             stdin: Mutex::new(child.stdin.take().unwrap()),
         });
         let out = BufReader::new(child.stdout.take().unwrap());
-        let (s, ignore) = (shared.clone(), spec.ignore_progress.clone());
-        std::thread::spawn(move || serve(&s, out, &ignore));
+        let (s, ignore, background) = (shared.clone(), spec.ignore_progress.clone(), spec.background_progress.clone());
+        std::thread::spawn(move || serve(&s, out, &ignore, &background));
         let mut c = Client {
             child: Mutex::new(child),
             shared,
             next: AtomicI64::new(1),
             capabilities: Value::Null,
             name: spec.id.clone(),
+            load_timeout: Duration::from_secs(spec.load_timeout),
             started: Instant::now(),
         };
         let uri = crate::text::uri(root);
@@ -255,9 +279,22 @@ impl Client {
         if !self.alive() || send(&self.shared.stdin, json!({"id": id, "method": method, "params": params})).is_err() {
             return Err(self.gone());
         }
-        rx.recv_timeout(limit).map_err(|e| {
+        let begin = Instant::now();
+        let answer = loop {
+            match rx.recv_timeout(limit.min(Duration::from_secs(5))) {
+                Err(RecvTimeoutError::Timeout) => {
+                    // The answer may need what is still being loaded.
+                    let limit = if self.loading().is_some() { limit.max(self.load_timeout) } else { limit };
+                    if begin.elapsed() >= limit {
+                        break Err(RecvTimeoutError::Timeout);
+                    }
+                }
+                a => break a,
+            }
+        };
+        answer.map_err(|e| {
             self.shared.pending.lock().unwrap().remove(&id);
-            if e == std::sync::mpsc::RecvTimeoutError::Disconnected {
+            if e == RecvTimeoutError::Disconnected {
                 return self.gone();
             }
             let _ = self.notify("$/cancelRequest", json!({"id": id}));
@@ -286,6 +323,17 @@ impl Client {
             }
             inc = self.shared.changed.wait_timeout(inc, SETTLE).unwrap().0;
         }
+    }
+
+    /// What the engine is loading and how far it is, in words.
+    pub fn loading(&self) -> Option<String> {
+        let inc = self.shared.incoming.lock().unwrap();
+        let all: Vec<String> = inc
+            .loading
+            .values()
+            .map(|(title, far)| if far.is_empty() { title.clone() } else { format!("{title}: {far}") })
+            .collect();
+        (!all.is_empty()).then(|| all.join(", "))
     }
 
     pub fn notices(&self) -> Vec<String> {

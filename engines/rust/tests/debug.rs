@@ -56,7 +56,7 @@ impl Adapter {
         std::fs::write(root.join("src/lib.rs"), lib).unwrap();
         std::fs::write(
             root.join("src/main.rs"),
-            "fn main() {\n    println!(\"{:?}\", std::env::args().nth(1));\n    std::process::exit(3);\n}\n",
+            "fn main() {\n    println!(\"{:?}\", std::env::args().nth(1));\n    let colors = std::io::IsTerminal::is_terminal(&std::io::stdout());\n    eprintln!(\"colors: {colors}\");\n    std::process::exit(3);\n}\n",
         )
         .unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_rust-engine"));
@@ -209,7 +209,113 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
         let mut a = Adapter::with(LIB, lldb);
         a.start(&["cargo", "run", "--", "one two"], json!([]));
         assert_eq!(a.event("exited")["exitCode"], json!(3));
-        assert!(a.output("stdout").contains("Some(\"one two\")"));
+        let (out, err) = (a.output("stdout"), a.output("stderr"));
+        assert!(out.contains("Some(\"one two\")"), "lldb: {lldb}, {out:?}");
+        // GDB passes both on as one. On macOS it is always LLDB.
+        let both = if lldb || cfg!(target_os = "macos") { &err } else { &out };
+        assert!(both.contains("colors: false"), "lldb: {lldb}, {out:?} {err:?}");
+    }
+}
+
+#[test]
+fn a_step_goes_into_closures_that_the_library_calls() {
+    let lib = "\
+pub fn sum(v: &[u32]) -> u32 {
+    let by = 3;
+    let all: u32 = v.iter().map(|x| {
+        let y = x * by;
+        y + 1
+    }).sum();
+    all
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sums() {
+        assert_eq!(super::sum(&[1, 2]), 11);
+    }
+}
+";
+    for lldb in [false, true] {
+        let mut a = Adapter::with(lib, lldb);
+        a.start(&["cargo", "test", "sums"], json!([{"line": 2}]));
+        let mut thread = a.event("stopped")["threadId"].clone();
+        let mut lines = Vec::new();
+        for _ in 0..12 {
+            a.ask("stepIn", json!({"threadId": thread}));
+            let s = a.event("stopped");
+            assert_eq!(s["reason"], json!("step"), "{s}");
+            thread = s["threadId"].clone();
+            let (function, line, _) = a.place(&thread);
+            lines.push((function.contains("closure"), line));
+            if line > 6 {
+                break;
+            }
+        }
+        lines.dedup();
+        let inside: Vec<u64> = lines.iter().filter(|l| l.0).map(|l| l.1).filter(|l| [4, 5].contains(l)).collect();
+        assert_eq!(inside, [4, 5, 4, 5], "lldb: {lldb}, {lines:?}");
+        // The compiler may have nothing for the line with `all`.
+        assert!(lines.last().is_some_and(|l| !l.0 && l.1 > 6), "lldb: {lldb}, {lines:?}");
+    }
+}
+
+const LOOP: &str = "\
+pub fn tick(n: u32) -> u32 {
+    let twice = n * 2;
+    std::hint::black_box(twice)
+}
+#[cfg(target_os = \"linux\")]
+pub fn allow() {
+    // Where Linux lets only parents debug.
+    unsafe extern \"C\" {
+        fn prctl(option: i32, who: usize) -> i32;
+    }
+    unsafe { prctl(0x59616d61, usize::MAX) };
+}
+#[cfg(not(target_os = \"linux\"))]
+pub fn allow() {}
+";
+
+#[test]
+fn a_running_program_is_joined_and_let_go() {
+    for (lldb, stopped) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut a = Adapter::with(LOOP, lldb);
+        let main = "fn main() {\n    shop::allow();\n    let mut n = 0;\n    while n < 3000 {\n        n += 1;\n        shop::tick(n);\n        \
+            println!(\"{n}\");\n        std::thread::sleep(std::time::Duration::from_millis(10));\n    }\n}\n";
+        std::fs::write(a.root.join("src/main.rs"), main).unwrap();
+        assert!(Command::new("cargo").args(["build", "-q"]).current_dir(&a.root).status().unwrap().success());
+        let mut p = Command::new(a.root.join("target/debug/shop")).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = BufReader::new(p.stdout.take().unwrap()).lines().map(|l| l.unwrap().parse::<u32>().unwrap());
+        assert_eq!(said.next(), Some(1));
+
+        a.ask("initialize", json!({}));
+        let attached = a.send("attach", json!({"pid": p.id(), "cwd": a.root}));
+        a.event("initialized");
+        let source = json!({"path": a.root.join("src/lib.rs")});
+        a.ask("setBreakpoints", json!({"source": source, "breakpoints": [{"line": 3}]}));
+        a.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
+        a.ask("configurationDone", json!({}));
+        let _ = attached;
+        let s = a.event("stopped");
+        assert_eq!(s["reason"], json!("breakpoint"), "{s}");
+        let (function, line, v) = a.place(&s["threadId"]);
+        assert_eq!((function.as_str(), line), ("shop::tick", 3));
+        let n: u32 = v["n"].as_str().unwrap().parse().unwrap();
+        assert_eq!(v["twice"], json!((n * 2).to_string()));
+        a.ask("continue", json!({"threadId": s["threadId"]}));
+        let again = a.event("stopped");
+        assert_eq!(a.place(&again["threadId"]).2["n"], json!((n + 1).to_string()));
+
+        if !stopped {
+            a.ask("setBreakpoints", json!({"source": source, "breakpoints": []}));
+            a.ask("continue", json!({"threadId": again["threadId"]}));
+        }
+        drop(a);
+        assert!(said.any(|m| m > n + 20), "it runs on");
+        assert!(p.try_wait().unwrap().is_none());
+        p.kill().unwrap();
+        p.wait().unwrap();
     }
 }
 

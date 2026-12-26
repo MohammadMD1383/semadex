@@ -1,0 +1,33 @@
+name: Go engine
+on:
+  push:
+    branches: [main]
+    paths: ["engines/go/**", "scripts/build-engines.sh", ".github/workflows/go-engine.yml"]
+  pull_request:
+    paths: ["engines/go/**", "scripts/build-engines.sh", ".github/workflows/go-engine.yml"]
+permissions:
+  contents: read
+# A new push ends the checks of the one before: there are few Macs, and the newest state has all changes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+jobs:
+  go-engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+      - run: scripts/build-engines.sh go
+      - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex ./internal/analysis/unclosed ./internal/server ./internal/golang
+        working-directory: engines/go/target/gopls
+      - run: go vet . && go test -timeout 4m .
+        working-directory: engines/go/debug
+      - run: go vet . && go test -timeout 4m .
+        working-directory: engines/go/nil

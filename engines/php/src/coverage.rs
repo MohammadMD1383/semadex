@@ -174,17 +174,24 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
     std::fs::create_dir(&ini).and_then(|()| std::fs::write(ini.join("semadex.ini"), settings)).map_err(|e| e.to_string())?;
     // An empty part stands for the folder PHP was built with.
     let before = std::env::var("PHP_INI_SCAN_DIR").unwrap_or_default();
-    let mut c = Command::new("php");
-    c.current_dir(root).env("PHP_INI_SCAN_DIR", format!("{before}:{}", ini.display()));
-    c.env("XDEBUG_MODE", "coverage").env_remove("XDEBUG_CONFIG");
-    c.args(["-d", "memory_limit=-1", tool, "--coverage-clover"]).arg(&clover);
-    if !says_what_counts(root, &asked.rest) {
-        for path in own_code(root, "autoload") {
-            c.arg("--coverage-filter").arg(path);
+    let count_with = |filter: &str| {
+        let mut c = Command::new("php");
+        c.current_dir(root).env("PHP_INI_SCAN_DIR", format!("{before}:{}", ini.display()));
+        c.env("XDEBUG_MODE", "coverage").env_remove("XDEBUG_CONFIG");
+        c.args(["-d", "memory_limit=-1", tool, "--coverage-clover"]).arg(&clover);
+        if !says_what_counts(root, &asked.rest) {
+            for path in own_code(root, "autoload") {
+                c.arg(filter).arg(path);
+            }
         }
+        c.args(&asked.rest);
+        finish(c, end)
+    };
+    let mut said = count_with("--coverage-filter")?;
+    if [&said.out, &said.err].iter().any(|s| s.contains("option --coverage-filter")) {
+        // Its name before PHPUnit 9.3.
+        said = count_with("--whitelist")?;
     }
-    c.args(&asked.rest);
-    let said = finish(c, end)?;
     let said_all = format!("{}\n{}", said.out.trim(), said.err.trim());
     let text = std::fs::read_to_string(&clover).unwrap_or_default();
     if text.is_empty() {

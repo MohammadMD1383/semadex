@@ -199,9 +199,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 	// Those with the most files first; what is left is mostly rare processors.
 	slices.SortStableFunc(builds, func(a, b *cache.SemadexBuild) int { return len(b.Files) - len(a.Files) })
 	for i, b := range builds {
-		if !b.Named || i >= mostBuilds {
-			// Nobody says that the project works there. Some have a file for the rest that breaks
-			// the build on purpose.
+		if i >= mostBuilds {
 			for _, uri := range b.Files {
 				if fh, err := snapshot.ReadFile(ctx, uri); err == nil {
 					if all[uri], err = outsideBuild(ctx, snapshot, fh, nil, false); err != nil {
@@ -227,7 +225,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				if err != nil {
 					return err
 				}
-				if len(mps) == 0 || metadata.IsCommandLineArguments(mps[0].ID) || b.NeedsC(other, mps[0].ID) {
+				if len(mps) == 0 || metadata.IsCommandLineArguments(mps[0].ID) {
 					fh, err := other.ReadFile(ctx, uri)
 					if err != nil {
 						return err
@@ -239,8 +237,9 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				}
 				within[uri] = mps[0]
 				packages[mps[0].ID] = true
-				widest := mps[len(mps)-1]
-				analyze[widest.ID] = widest
+				if widest := mps[len(mps)-1]; b.Named && !other.SemadexAssumesC(ctx, mps[0].ID) {
+					analyze[widest.ID] = widest
+				}
 			}
 			found, err := other.PackageDiagnostics(ctx, slices.Collect(maps.Keys(packages))...)
 			if err != nil {
@@ -256,12 +255,24 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 					ds = onlySyntax(ds)
 				}
 				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, analysis[uri]))
-				report.own[uri] = slices.DeleteFunc(slices.Clone(ds), onPurpose)
+				ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return onPurpose(d) || !b.Named && missing(d) })
+				report.own[uri] = withoutUnknownC(ctx, other, mp, ds)
+				if report.own[uri], err = noC(ctx, other, uri, report.own[uri]); err != nil {
+					return err
+				}
+			}
+			if !b.Named {
+				found = nil
 			}
 			for uri, ds := range found {
 				if slices.Contains(b.Files, uri) || strings.HasSuffix(string(uri), "_test.go") {
 					continue
 				}
+				var mp *metadata.Package // none for go.mod
+				if mps, err := other.MetadataForFile(ctx, uri, false); err == nil && len(mps) > 0 {
+					mp = mps[0]
+				}
+				ds = withoutUnknownC(ctx, other, mp, ds)
 				for _, d := range ds {
 					if d.Severity != protocol.SeverityError || onPurpose(d) {
 						continue
@@ -271,7 +282,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 					report.shared[uri] = append(report.shared[uri], &here)
 				}
 			}
-			return report.remember(ctx, other, slices.Collect(maps.Keys(analyze)))
+			return report.remember(ctx, other, slices.Collect(maps.Keys(packages)))
 		})
 		if err != nil {
 			return err
@@ -382,6 +393,28 @@ func (r *buildReport) addTo(all diagMap) {
 // with the name of another package, or none that can be built.
 func onPurpose(d *cache.Diagnostic) bool {
 	return d.Source == cache.ListError || d.Code == "MismatchedPkgName"
+}
+
+// missing reports whether an error says that something isn't there. In a build that no file asks for by
+// name, nobody says that the project works. Some have a file for the rest that breaks it on purpose.
+func missing(d *cache.Diagnostic) bool {
+	switch d.Code {
+	case "UndeclaredName", "UndeclaredImportedName", "MissingFieldOrMethod", "MissingLitField", "BrokenImport", "InvalidIfaceAssign", "MissingInitBody":
+		return true
+	}
+	return false
+}
+
+// withoutUnknownC leaves out errors that only say that C names are unknown in a build without a C
+// compiler for its system: those of the package itself, and those that a library would declare.
+func withoutUnknownC(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	if len(ds) == 0 || len(snapshot.View().EnvOverlay()) == 0 {
+		return ds
+	}
+	library := mp != nil && snapshot.SemadexLacksC(ctx, mp)
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		return library && missing(d) || strings.Contains(d.Message, "invalid type") || strings.Contains(d.Message, "build constraints exclude all Go files")
+	})
 }
 
 // declaredInGo turns a rename that starts in an assembly file into one of the Go declaration.
