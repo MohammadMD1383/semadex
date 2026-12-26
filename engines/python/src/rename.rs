@@ -156,7 +156,13 @@ fn kind_at<'a>(s: &'a Source, at: TextRange) -> Kind<'a> {
 impl Rename<'_> {
     /// Everything that ty connects with the name at a place.
     fn follow(&mut self, file: File, at: TextSize) {
-        for r in ty_ide::rename(self.db, self.db.program_file(file), at, self.new).into_iter().flatten() {
+        self.follow_all(&[(file, at)]);
+    }
+
+    /// One search for all of them, as each reads the whole project.
+    fn follow_all(&mut self, starts: &[(File, TextSize)]) {
+        let starts: Vec<_> = starts.iter().map(|(f, at)| (self.db.program_file(*f), *at)).collect();
+        for r in ty_ide::rename_all(self.db, &starts) {
             let place = (r.file(), r.range());
             // An operand of `import a.b` and the like may say something else.
             if &source_text(self.db, r.file()).as_str()[r.range()] == self.old.as_str() {
@@ -330,14 +336,10 @@ impl Rename<'_> {
         if let Some(title) = line.outside {
             return Err(format!("`{title}.{old}`, which it overrides, is not part of the project"));
         }
-        for c in &line.classes {
-            for at in given_at(self.db, c, &old) {
-                if !self.found.contains(&(c.file, at)) {
-                    self.follow(c.file, at.start());
-                    self.found.insert((c.file, at));
-                }
-            }
-        }
+        let all = line.classes.iter().flat_map(|c| given_at(self.db, c, &old).into_iter().map(|r| (c.file, r)));
+        let more: Vec<_> = all.filter(|p| !self.found.contains(p)).collect();
+        self.follow_all(&more.iter().map(|(f, r)| (*f, r.start())).collect::<Vec<_>>());
+        self.found.extend(more);
         self.classes = line.classes;
         self.heirs = line.heirs;
         let says_so = |c: &Place| {
@@ -390,6 +392,7 @@ impl Rename<'_> {
             let Some(class) = found.class.filter(|_| !function.name.starts_with("__")) else { continue };
             let method = function.name.as_str();
             let line = relatives(self.db, vec![Place { file: f, name: class.name.range() }], |c| !given_at(self.db, c, method).is_empty());
+            let mut more = Vec::new();
             // Where one of them is not part of the project, its name stays, as it may do anyway.
             for m in line.classes.iter().flat_map(|c| given_at(self.db, c, method).into_iter().map(|r| Place { file: c.file, name: r })) {
                 let s = Source::new(self.db, m.file);
@@ -397,9 +400,10 @@ impl Rename<'_> {
                 if let Some(p) = f.function.parameters.iter().find(|p| p.name().as_str() == self.old)
                     && !self.found.contains(&(m.file, p.name().range()))
                 {
-                    self.follow(m.file, p.name().start());
+                    more.push((m.file, p.name().start()));
                 }
             }
+            self.follow_all(&more);
         }
         for (f, r) in self.places() {
             let s = Source::new(self.db, f);

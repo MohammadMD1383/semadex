@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo DevToolsSecurity -enable; which -a python3 lldb gdb || true
       - run: |
-          pip3 download --break-system-packages --no-deps -d /tmp/w debugpy==1.8.23 && mkdir -p /tmp/d && (cd /tmp/d && unzip -q /tmp/w/*.whl)
+          /usr/bin/python3 -m pip download --no-deps -d /tmp/w debugpy==1.8.23 && mkdir -p /tmp/d && (cd /tmp/d && unzip -q /tmp/w/*.whl)
           printf 'import time\nn = 0\nwhile n < 100000:\n    n += 1\n    time.sleep(0.02)\n' > /tmp/a.py
           cat > /tmp/try.sh <<'X'
           "$1" /tmp/a.py & p=$!
@@ -32,7 +32,8 @@ jobs:
           a.run_python_code($p, 'open(bytes(%s).decode(),bytes([119]).decode()).close()' % list(b'/tmp/worked'), connect_debugger_tracing=True, show_debug_info=1)
           "
           sleep 2; ls -la /tmp/worked
+          rm -f /tmp/worked; time lldb --batch -p $p -o "expression -l c -t 10000000 -- (int)Py_IsInitialized()" -o "bt" -o "image list -b" -o detach 2>&1 | head -60
           codesign -dv --entitlements - "$1" 2>&1 | head -20
           kill $p
           X
-          for p in $(which python3) /usr/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 $(ls -d $HOME/hostedtoolcache/Python/*/arm64/bin/python3 | head -2); do [ -x "$p" ] && bash /tmp/try.sh "$p" 2>&1; done; true
+          for p in /opt/homebrew/bin/python3 $HOME/hostedtoolcache/Python/3.12*/arm64/bin/python3; do [ -x "$p" ] && bash /tmp/try.sh "$p" 2>&1; done; true

@@ -22,10 +22,17 @@ index 29cb91a..629f530 100644
      pub fn deprecated(&self) -> bool {
          self.member.as_ref().is_some_and(|member| member.deprecated)
 diff --git a/crates/ty_ide/src/lib.rs b/crates/ty_ide/src/lib.rs
-index c46e14c..be9e398 100644
+index c46e14c..803bbcf 100644
 --- a/crates/ty_ide/src/lib.rs
 +++ b/crates/ty_ide/src/lib.rs
-@@ -64,7 +64,9 @@ pub use semantic_tokens::{
+@@ -58,13 +58,15 @@ pub use inlay_hints::{
+ };
+ pub use markup::MarkupKind;
+ pub use references::ReferencesMode;
+-pub use rename::{can_rename, rename};
++pub use rename::{can_rename, rename, rename_all};
+ pub use selection_range::selection_range;
+ pub use semantic_tokens::{
      SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokens, semantic_tokens,
  };
  pub use signature_help::{ParameterDetails, SignatureDetails, SignatureHelpInfo, signature_help};
@@ -36,6 +43,107 @@ index c46e14c..be9e398 100644
  pub use type_hierarchy::{
      TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_subtypes, type_hierarchy_supertypes,
  };
+diff --git a/crates/ty_ide/src/references.rs b/crates/ty_ide/src/references.rs
+index 3b93c30..4827e6e 100644
+--- a/crates/ty_ide/src/references.rs
++++ b/crates/ty_ide/src/references.rs
+@@ -10,7 +10,7 @@
+ //! * Members can be visible outside the module, even when assigned inside a function.
+ //! * Parameters can also have cross-file references through keyword argument labels.
+ 
+-use crate::goto::{Definitions, GotoTarget, property_getter_definitions};
++use crate::goto::{Definitions, GotoTarget, find_goto_target, property_getter_definitions};
+ use crate::{Db, ReferenceKind, ReferenceTarget};
+ use rayon::prelude::*;
+ use ruff_db::files::File;
+@@ -22,7 +22,7 @@ use ruff_python_ast::{
+     visitor::source_order::{SourceOrderVisitor, TraversalSignal},
+ };
+ use ruff_python_trivia::NameMatcher;
+-use ruff_text_size::Ranged;
++use ruff_text_size::{Ranged, TextSize};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use smallvec::SmallVec;
+ use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
+@@ -141,6 +141,59 @@ pub(crate) fn references(
+     )
+ }
+ 
++/// Finds in one search what refers to any of several definitions of the same name.
++pub(crate) fn references_of_all(
++    db: &dyn Db,
++    starts: &[(ProgramFile<'_>, TextSize)],
++    mode: ReferencesMode,
++) -> Vec<ReferenceTarget> {
++    let mut found: Option<(ProgramFile<'_>, String)> = None;
++    let mut target_definitions = FxHashSet::default();
++    let (mut is_externally_visible_symbol, mut is_parameter) = (false, false);
++    for (file, offset) in starts {
++        let module = parsed_module(db, file.python_file(db)).load(db);
++        let model = SemanticModel::new(db, *file);
++        let Some(goto_target) = find_goto_target(&model, &module, *offset) else {
++            continue;
++        };
++        let Some(definitions) = goto_target
++            .definitions(&model, mode.to_import_alias_resolution())
++            .and_then(|definitions| definitions.goto_declaration(&model, &goto_target))
++        else {
++            continue;
++        };
++        is_externally_visible_symbol |= has_any_external_visible_definitions(db, &definitions);
++        is_parameter |= definitions.iter().any(|resolved| {
++            resolved
++                .definition()
++                .is_some_and(|definition| definition.kind(db).is_parameter_def())
++        });
++        target_definitions.extend(definitions.iter().cloned());
++        if found.is_none() {
++            found = goto_target.to_string().map(|text| (*file, text.to_string()));
++        }
++    }
++    let Some((file, target_text)) = found else {
++        return Vec::new();
++    };
++    let search = LocalReferenceSearch {
++        target_text: &target_text,
++        matcher: NameMatcher::new(&target_text),
++        target_definitions,
++        import_alias_resolution: mode.to_import_alias_resolution(),
++        fixture_resolution: None,
++    };
++    references_for_search(
++        db,
++        file,
++        &search,
++        mode,
++        is_externally_visible_symbol,
++        is_parameter,
++    )
++    .unwrap_or_default()
++}
++
+ fn references_for_search(
+     db: &dyn Db,
+     file: ProgramFile<'_>,
+diff --git a/crates/ty_ide/src/rename.rs b/crates/ty_ide/src/rename.rs
+index 4fc5503..7b39705 100644
+--- a/crates/ty_ide/src/rename.rs
++++ b/crates/ty_ide/src/rename.rs
+@@ -89,6 +89,14 @@ pub fn rename(
+     references(db, file, &goto_target, rename_mode)
+ }
+ 
++/// The places to rename for several definitions of one name, such as a method and its overrides.
++pub fn rename_all(
++    db: &dyn Db,
++    starts: &[(ProgramFile<'_>, TextSize)],
++) -> Vec<ReferenceTarget> {
++    crate::references::references_of_all(db, starts, ReferencesMode::RenameMultiFile)
++}
++
+ /// Helper function to check if a file is included in the project.
+ fn is_file_in_project(db: &dyn Db, file: File) -> bool {
+     file.path(db).is_system_virtual_path() || db.project().files(db).contains(file)
 diff --git a/crates/ty_ide/src/symbols.rs b/crates/ty_ide/src/symbols.rs
 index 014e419..037dda9 100644
 --- a/crates/ty_ide/src/symbols.rs
