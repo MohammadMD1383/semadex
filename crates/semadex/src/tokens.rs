@@ -91,9 +91,21 @@ pub fn read(text: &str, ext: &str) -> Vec<Token> {
         }
         let comment = rest.starts_with(b"/*");
         let kind = if comment {
-            i = after(i + 2, "*/");
+            // They nest in Rust and Kotlin.
+            let mut depth = 1;
+            i += 2;
+            while depth > 0 && i < b.len() {
+                match &b[i..] {
+                    [b'*', b'/', ..] => (depth, i) = (depth - 1, i + 2),
+                    [b'/', b'*', ..] if matches!(ext, "rs" | "kt" | "kts") => (depth, i) = (depth + 1, i + 2),
+                    _ => i += 1,
+                }
+            }
             Kind::Sign
-        } else if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") {
+        } else if let Some(end) = (ext == "rs").then(|| raw_text(rest)).flatten() {
+            i = end.map_or(b.len(), |n| i + n);
+            Kind::Constant
+        } else if ext != "rs" && (rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''")) {
             i = after(i + 3, &text[i..i + 3]);
             Kind::Constant
         } else if c == b'\'' && ext == "rs" && rest.get(1).is_some_and(|c| letter(*c)) && rest.get(2) != Some(&b'\'') {
@@ -134,6 +146,33 @@ pub fn read(text: &str, ext: &str) -> Vec<Token> {
     out
 }
 
+/// Of Rust's `r"\"`, `br#"a"#`, `b"x"` and `b'x'`, the length up to the end of it, `None` if there is no end.
+fn raw_text(rest: &[u8]) -> Option<Option<usize>> {
+    let word = rest.iter().take(3).take_while(|c| c.is_ascii_lowercase()).count();
+    let raw = match &rest[..word] {
+        b"r" | b"br" | b"cr" => true,
+        b"b" | b"c" => false,
+        _ => return None,
+    };
+    let signs = if raw { rest[word..].iter().take_while(|c| **c == b'#').count() } else { 0 };
+    let open = word + signs;
+    let quote = *rest.get(open)?;
+    if quote != b'"' && (raw || quote != b'\'' || &rest[..word] != b"b") {
+        return None;
+    }
+    let mut i = open + 1;
+    while i < rest.len() {
+        if !raw && rest[i] == b'\\' {
+            i += 2;
+        } else if rest[i] == quote && rest[i + 1..].iter().take_while(|c| **c == b'#').count() >= signs {
+            return Some(Some(i + 1 + signs));
+        } else {
+            i += 1;
+        }
+    }
+    Some(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +184,7 @@ mod tests {
     #[test]
     fn comments_and_texts_are_told_from_code() {
         assert_eq!(words("a // b\n/* c\n */ d?.e(\"/* x\", 'y\\'') == 1.5", "ts"), ["a", "d", "?.", "e", "(", "\"/* x\"!", ",", "'y\\''!", ")", "==", "1!", ".", "5!"]);
+        assert_eq!(words(r##"r"\" r#"a"b"# b'"' b"\"" r#type c"x" /* a /* b */ c */ ''"##, "rs").join(" "), r##"r"\"! r#"a"b"#! b'"'! b"\""! r # type c"x"! ''!"##);
         assert_eq!(words("fn f<'a>(x: &'a str) { 'b' }", "rs").join(" "), "fn f < ' a > ( x : & ' a str ) { 'b'! }");
         assert_eq!(words("# no\nx = '''a\n''' // 2", "py"), ["x", "=", "'''a\n'''!", "/", "/", "2!"]);
         assert_eq!(read("a\n\"\"\"\n\n\"\"\"\nb", "kt").iter().map(|t| t.line).collect::<Vec<_>>(), [1, 2, 5]);

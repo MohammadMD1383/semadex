@@ -129,12 +129,17 @@ impl Adapter {
     }
 
     fn start(&mut self, command: &[&str], breakpoints: Value) {
+        self.start_with(command, &[("src/lib.rs", breakpoints)]);
+    }
+
+    fn start_with(&mut self, command: &[&str], breakpoints: &[(&str, Value)]) {
         self.ask("initialize", json!({}));
         let launch = json!({"command": command, "cwd": self.root, "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap()}});
         let launched = self.send("launch", launch);
         self.event("initialized");
-        let source = json!({"path": self.root.join("src/lib.rs")});
-        self.ask("setBreakpoints", json!({"source": source, "breakpoints": breakpoints}));
+        for (file, at) in breakpoints {
+            self.ask("setBreakpoints", json!({"source": {"path": self.root.join(file)}, "breakpoints": at}));
+        }
         self.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
         self.ask("configurationDone", json!({}));
         let _ = launched;
@@ -215,6 +220,52 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
         let both = if lldb || cfg!(target_os = "macos") { &err } else { &out };
         assert!(both.contains("colors: false"), "lldb: {lldb}, {out:?} {err:?}");
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn programs_that_a_test_starts_are_followed() {
+    let mut a = Adapter::new(LIB);
+    let run = "\
+use std::process::Command;
+fn run(word: &str) -> Option<i32> {
+    let mut code = Command::new(\"true\").status().unwrap().code();
+    code = Command::new(env!(\"CARGO_BIN_EXE_shop\")).arg(word).status().unwrap().code();
+    code
+}
+#[test]
+fn one() {
+    assert_eq!(run(\"one\"), Some(3));
+}
+#[test]
+fn two() {
+    assert_eq!(run(\"two\"), Some(3));
+}
+";
+    std::fs::create_dir(a.root.join("tests")).unwrap();
+    std::fs::write(a.root.join("tests/cli.rs"), run).unwrap();
+    let both = [("tests/cli.rs", json!([{"line": 3}])), ("src/main.rs", json!([{"line": 2}]))];
+    a.start_with(&["cargo", "test", "--test", "cli"], &both);
+    for word in ["one", "two"] {
+        let thread = a.event("stopped")["threadId"].clone();
+        let (function, line, v) = a.place(&thread);
+        assert_eq!((function.as_str(), line, &v["word"]), ("cli::run", 3, &json!(format!("{word:?}"))));
+        // A step goes over a program without a breakpoint, though GDB stops at its start and end.
+        a.ask("next", json!({"threadId": thread}));
+        let s = a.event("stopped");
+        assert_eq!((s["reason"].clone(), a.place(&s["threadId"]).1), (json!("step"), 4), "{s}");
+        a.ask("continue", json!({"threadId": thread}));
+        let s = a.event("stopped");
+        let (function, line, _) = a.place(&s["threadId"]);
+        assert_eq!((s["reason"].clone(), function.as_str(), line), (json!("breakpoint"), "shop::main", 2), "{s}");
+        a.ask("next", json!({"threadId": s["threadId"]}));
+        let s = a.event("stopped");
+        assert_eq!(a.place(&s["threadId"]).1, 3);
+        a.ask("continue", json!({"threadId": s["threadId"]}));
+    }
+    assert_eq!(a.event("exited")["exitCode"], json!(0));
+    let out = a.output("stdout");
+    assert!(out.contains("2 passed") && !out.contains("Reading symbols") && !out.contains("executing new"), "{out}");
 }
 
 #[test]
@@ -353,12 +404,13 @@ pub fn look(items: &[Item], text: &str) -> usize {
     let shared = Arc::new(Mutex::new(vec![1u8]));
     let cell = (Cell::new(3u8), RefCell::new("r".to_string()));
     let counted: Rc<str> = "rc".into();
+    let bytes: Rc<[u8]> = Rc::from([1u8, 2, 3]);
     let part = &three.2[..1];
     let shape: Box<dyn Shape> = Box::new(Wrap(8));
     let path = std::path::PathBuf::from("/tmp/x");
     std::hint::black_box((&small, &minus, &large, &half, &letter, &yes, &unit, &three, &nested, &quoted, &some, &none));
     std::hint::black_box((&no_text, &first, &bad, &kinds, &levels, &map, &set, &tree, &letters, &ring, &count, &shared));
-    std::hint::black_box((&cell, &counted, &part, &shape, &path));
+    std::hint::black_box((&cell, &counted, &bytes, &part, &shape, &path));
     text.len() // here
 }
 #[cfg(test)]
@@ -375,7 +427,17 @@ mod tests {
 
 #[test]
 fn lldb_shows_values_as_rust_writes_them() {
-    let mut a = Adapter::with(VALUES, true);
+    values_look_like_rust(true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn gdb_shows_values_as_rust_writes_them() {
+    values_look_like_rust(false);
+}
+
+fn values_look_like_rust(lldb: bool) {
+    let mut a = Adapter::with(VALUES, lldb);
     let line = VALUES.lines().position(|l| l.ends_with("// here")).unwrap() + 1;
     a.start(&["cargo", "test", "looks"], json!([{"line": line}]));
     let s = a.event("stopped");
@@ -408,6 +470,7 @@ fn lldb_shows_values_as_rust_writes_them() {
         ("shared", "Arc(Mutex([1]))"),
         ("cell", "(Cell(3), RefCell(\"r\"))"),
         ("counted", "Rc(\"rc\")"),
+        ("bytes", "Rc([1, 2, 3])"),
         ("part", "\"s\""),
         ("shape", "Box(Wrap(8))"),
         ("path", "\"/tmp/x\""),

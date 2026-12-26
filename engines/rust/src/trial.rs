@@ -110,6 +110,9 @@ pub fn compile(w: &Workspace, before: &Report, root: &Path, mut texts: Texts) ->
         for (f, p) in &new {
             // Only code that came into a file can lack something there.
             if let Some((at, range, line)) = p.import().filter(|i| i.0 == *f && texts.contains_key(f)) {
+                // What stood there keeps its indentation.
+                let indent = range["start"]["character"].as_u64().unwrap_or(0) as usize;
+                let line = if line.ends_with('\n') { format!("{line}{}", " ".repeat(indent)) } else { line.clone() };
                 let edit = json!({"range": range, "newText": line});
                 let of_file = missing.entry(at).or_default();
                 if !of_file.contains(&edit) {
