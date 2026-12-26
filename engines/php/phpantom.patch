@@ -11003,10 +11003,10 @@ index 9550f46..bd219c5 100644
              (!crate::stubs::is_stub_uri(uri) && !self.is_library_uri_under(uri, &vendor_prefixes))
 diff --git a/src/references/uses.rs b/src/references/uses.rs
 new file mode 100644
-index 0000000..39eddb1
+index 0000000..3bd8341
 --- /dev/null
 +++ b/src/references/uses.rs
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,148 @@
 +//! Everything the files of a project name, for questions about all of it: what nothing uses, and
 +//! what a change can reach.
 +
@@ -11021,7 +11021,7 @@ index 0000000..39eddb1
 +use crate::text_position::{line_starts, position_in};
 +
 +/// What a name in the code means.
-+#[derive(Debug, Clone, PartialEq, Eq)]
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 +pub enum Used {
 +    /// A class, by its full name.
 +    Class(String),
@@ -11041,7 +11041,7 @@ index 0000000..39eddb1
 +    },
 +}
 +
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 +pub enum MemberUse {
 +    Method,
 +    Property,
@@ -11058,10 +11058,15 @@ index 0000000..39eddb1
 +}
 +
 +impl Backend {
-+    /// Hands what each file of the project names to `each`, on all cores.
++    /// Hands what each file of the project names to `each`, on all cores. Without `members` no
++    /// object's class is looked for, which takes most of the time.
 +    ///
 +    /// Call it after [`Self::project_ready`], where blocking is allowed.
-+    pub fn uses_of_whole_project(&self, each: &(dyn Fn(FileUses<'_>) + Sync)) {
++    pub fn uses_of_whole_project(
++        &self,
++        members: bool,
++        each: &(dyn Fn(FileUses<'_>) + Sync),
++    ) {
 +        let mut uris = self.indexed_uris();
 +        self.retain_workspace_diagnostic_uris(&mut uris);
 +        uris.retain(|uri| !self.is_resource_uri(uri));
@@ -11078,7 +11083,7 @@ index 0000000..39eddb1
 +                            continue;
 +                        };
 +                        let uses = crate::util::catch_panic_unwind_safe("uses", uri, None, || {
-+                            self.uses_of_file(uri, &text)
++                            self.uses_of_file(uri, &text, members)
 +                        });
 +                        each(FileUses { uri, text: &text, uses: uses.unwrap_or_default() });
 +                    }
@@ -11094,7 +11099,7 @@ index 0000000..39eddb1
 +        drop(crate::PurgeThreadHeapOnDrop::All);
 +    }
 +
-+    fn uses_of_file(&self, uri: &str, text: &Arc<String>) -> Vec<(u32, Used)> {
++    fn uses_of_file(&self, uri: &str, text: &Arc<String>, members: bool) -> Vec<(u32, Used)> {
 +        let Some(symbol_map) = self.symbol_map_for(uri) else {
 +            return Vec::new();
 +        };
@@ -11103,14 +11108,16 @@ index 0000000..39eddb1
 +        };
 +        let starts = line_starts(text);
 +        let position = |offset: u32| position_in(text, &starts, offset as usize);
-+        let receivers = self.resolve_member_receivers(
-+            uri,
-+            &symbol_map,
-+            text,
-+            source,
-+            &position,
-+            ReceiverWalk::WholeFile,
-+        );
++        let receivers = members.then(|| {
++            self.resolve_member_receivers(
++                uri,
++                &symbol_map,
++                text,
++                source,
++                &position,
++                ReceiverWalk::WholeFile,
++            )
++        });
 +        let names = SpanFqnResolver::new(self, uri);
 +        let mut uses = Vec::new();
 +        for (index, span) in symbol_map.spans.iter().enumerate() {
@@ -11126,9 +11133,10 @@ index 0000000..39eddb1
 +                SymbolKind::ConstantReference { name, is_definition: false } => {
 +                    Used::Constant(normalize_fqn(&names.fqn(name, name.starts_with('\\'), span.start)))
 +                }
-+                SymbolKind::MemberAccess { member_name, docblock_ref, .. } => Used::Member {
++                SymbolKind::MemberAccess { member_name, docblock_ref, .. } if members => Used::Member {
 +                    owners: receivers
-+                        .resolved_access(index)
++                        .as_ref()
++                        .and_then(|r| r.resolved_access(index))
 +                        .map(|(_, owners)| owners.iter().map(|o| normalize_fqn(o)).collect())
 +                        .unwrap_or_default(),
 +                    name: member_name.to_string(),
@@ -13012,10 +13020,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..1f2cf12
+index 0000000..f2acadd
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,251 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -13103,6 +13111,26 @@ index 0000000..1f2cf12
 +    /// [`Self::is_built_in_class`], for a name in any case.
 +    pub fn brings_class(&self, name: &str) -> bool {
 +        self.class_named(name).is_some_and(|c| self.is_built_in_class(&c.fqn()))
++    }
++
++    /// The file that declares a class, in the project or a package, as a URI.
++    pub fn file_of_class(&self, name: &str) -> Option<String> {
++        let name = self.class_named(name)?.fqn();
++        self.symbols.fqn_uri_index.read().get(name.as_str()).cloned()
++    }
++
++    /// Whether PHP or one of its extensions has a function of this name, whoever else declares it.
++    pub fn brings_function(&self, name: &str) -> bool {
++        self.stub_function_index.read().contains_key(name)
++    }
++
++    /// The file of a package or of the project that declares a function, as a path.
++    pub fn file_of_function(&self, name: &str) -> Option<std::path::PathBuf> {
++        if let Some(path) = self.symbols.autoload_function_index.read().get(name) {
++            return Some(path.clone());
++        }
++        let known = self.symbols.global_functions.read().get(name).map(|(uri, _)| uri.clone())?;
++        known.parse::<tower_lsp_server::gen_lsp_types::Uri>().ok()?.to_file_path().ok()
 +    }
 +
 +    /// Whether PHP or one of its extensions brings the class.

@@ -2,6 +2,7 @@
 //! change can reach. What a file declares comes from its syntax, what a name in it means from PHPantom.
 
 mod affected;
+mod dependencies;
 mod read;
 mod unused;
 
@@ -107,25 +108,14 @@ fn key(name: &str, sort: Sort) -> (String, Sort) {
 impl Graph {
     pub fn of(b: &Backend, root: &Path) -> Graph {
         let read = Mutex::new(Vec::new());
-        b.uses_of_whole_project(&|f| {
+        b.uses_of_whole_project(true, &|f| {
             let one = Read { uri: f.uri.to_owned(), text: f.text.to_owned(), source: Source::of(f.text), uses: f.uses };
             read.lock().unwrap_or_else(|e| e.into_inner()).push(one);
         });
         let mut read = read.into_inner().unwrap_or_else(|e| e.into_inner());
         read.sort_by(|a, b| a.uri.cmp(&b.uri));
-        let path = |uri: &str| uri.parse::<tower_lsp_server::gen_lsp_types::Uri>().ok().and_then(|u| u.to_file_path().ok()).unwrap_or_default();
-        let files: Vec<PathBuf> = read.iter().map(|r| path(&r.uri)).collect();
-        let dev = crate::coverage::own_code(root, "autoload-dev");
-        let own = crate::coverage::own_code(root, "autoload");
-        let of_tests = files
-            .iter()
-            .map(|f| {
-                let below = f.strip_prefix(root).unwrap_or(f);
-                let folder = || below.parent().is_some_and(|p| p.components().any(|c| ["test", "tests", "spec"].iter().any(|t| c.as_os_str().eq_ignore_ascii_case(t))));
-                dev.iter().any(|d| f.starts_with(d)) && !own.iter().any(|d| f.starts_with(d) && !dev.iter().any(|e| e.starts_with(d) && f.starts_with(e)))
-                    || folder() && !own.iter().any(|d| d != root && f.starts_with(d))
-            })
-            .collect();
+        let files: Vec<PathBuf> = read.iter().map(|r| path_of(&r.uri)).collect();
+        let of_tests = only_of_tests(root, files.iter().map(PathBuf::as_path));
         let mut g = Graph {
             root: root.to_owned(),
             files,
@@ -592,8 +582,44 @@ impl Graph {
     }
 }
 
+fn path_of(uri: &str) -> PathBuf {
+    uri.parse::<tower_lsp_server::gen_lsp_types::Uri>().ok().and_then(|u| u.to_file_path().ok()).unwrap_or_default()
+}
+
+/// Which files only tests need.
+fn only_of_tests<'a>(root: &Path, files: impl Iterator<Item = &'a Path>) -> Vec<bool> {
+    let dev = crate::coverage::own_code(root, "autoload-dev");
+    let own = crate::coverage::own_code(root, "autoload");
+    files
+        .map(|f| {
+            let below = f.strip_prefix(root).unwrap_or(f);
+            let folder = || below.parent().is_some_and(|p| p.components().any(|c| ["test", "tests", "spec"].iter().any(|t| c.as_os_str().eq_ignore_ascii_case(t))));
+            dev.iter().any(|d| f.starts_with(d)) && !own.iter().any(|d| f.starts_with(d) && !dev.iter().any(|e| e.starts_with(d) && f.starts_with(e)))
+                || folder() && !own.iter().any(|d| d != root && f.starts_with(d))
+        })
+        .collect()
+}
+
 fn is_of_php(b: &Backend, class: &str) -> bool {
     b.brings_class(class)
+}
+
+pub async fn dependencies(b: &Backend, args: Vec<String>, cwd: PathBuf) -> Result<Value, String> {
+    let asked = dependencies::Asked::read(&args)?;
+    if !b.project_ready().await {
+        return Err("the engine is stopping".into());
+    }
+    tokio::task::block_in_place(|| {
+        let near = asked.about().and_then(|a| cwd.join(a).canonicalize().ok()).unwrap_or_else(|| cwd.clone());
+        dependencies::run(b, &asked, &project_of(b, &near), &cwd)
+    })
+}
+
+/// The project that a file or folder is in.
+fn project_of(b: &Backend, near: &Path) -> PathBuf {
+    let root = near.ancestors().find(|d| d.join("composer.json").is_file()).map(Path::to_owned);
+    let root = root.or_else(|| b.workspace_root().read().clone()).unwrap_or_else(|| near.to_owned());
+    root.canonicalize().unwrap_or(root)
 }
 
 pub async fn run(b: &Backend, unused: bool, args: Vec<String>, cwd: PathBuf) -> Result<Value, String> {
@@ -607,8 +633,7 @@ pub async fn run(b: &Backend, unused: bool, args: Vec<String>, cwd: PathBuf) -> 
             *p = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
         }
         let near = asked.paths.first().map_or(cwd.as_path(), PathBuf::as_path);
-        let root = near.ancestors().find(|d| d.join("composer.json").is_file()).map_or_else(|| b.workspace_root().read().clone().unwrap_or(cwd.clone()), Path::to_owned);
-        let root = root.canonicalize().unwrap_or(root);
+        let root = project_of(b, near);
         let g = Graph::of(b, &root);
         if unused { g.unused(&asked) } else { g.affected(&asked) }
     })

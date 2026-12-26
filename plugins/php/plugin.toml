@@ -225,6 +225,11 @@ name = "affected-tests"
 engine = "php"
 about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
 
+[[task]]
+name = "dependencies"
+engine = "php"
+about = "[NAMESPACE|PATH] [--depth N] [--cycles] [--tests]: which namespaces use which, their cycles, and packages that composer.json lacks or doesn't need; for one, every place"
+
 # Composer's scripts, those of the names above aside.
 [[task]]
 name = "{script}"

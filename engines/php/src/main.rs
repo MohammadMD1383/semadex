@@ -183,6 +183,7 @@ async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
         Some("profile") => tokio::task::spawn_blocking(move || profile::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
         Some("unused") => graph::run(b, true, args, cwd).await,
         Some("affected-tests") => graph::run(b, false, args, cwd).await,
+        Some("dependencies") => graph::dependencies(b, args, cwd).await,
         Some("api-diff") => api_diff::run(b, args, cwd).await,
         other => Err(format!("no task `{}`", other.unwrap_or(""))),
     };

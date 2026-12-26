@@ -263,6 +263,9 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `run unused` lists classes, functions, methods, properties and constants that nothing uses, and those
   only tests use. What a library offers counts as used; `--public` lists that as well. What a string, a
   computed name, a template or a call on an object of unknown type may mean is only counted; `--json` names it.
+- `run dependencies` tells which namespaces use which and which packages, every cycle between them with the
+  use that is easiest to give up, and packages that `composer.json` lacks or doesn't need. Give it a
+  namespace, a file or a folder, and it lists every place where that and the rest use each other.
 - `run profile bin/import.php` or `run profile vendor/bin/phpunit` runs it and tells which functions and
   lines take the time. It needs Xdebug 3.
 - `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells

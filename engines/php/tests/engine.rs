@@ -1617,3 +1617,54 @@ fn tests_of_pest_can_be_affected() {
     let text = told["text"].as_str().unwrap();
     assert!(text.contains("totals") && !text.contains("alone"), "{told:#}");
 }
+
+#[test]
+fn dependencies_and_cycles_are_told() {
+    let installed = r#"{"packages": [
+        {"name": "acme/log", "type": "library", "autoload": {"psr-4": {"Acme\\Log\\": "src/"}}, "install-path": "../acme/log"},
+        {"name": "acme/clock", "type": "library", "autoload": {"psr-4": {"Acme\\Clock\\": ""}}, "install-path": "../acme/clock"},
+        {"name": "acme/idle", "type": "library", "autoload": {"psr-4": {"Acme\\Idle\\": ""}}, "install-path": "../acme/idle"}]}"#;
+    let mut e = Engine::new(
+        "dependencies",
+        &[
+            ("composer.json", r#"{"name": "a/b", "type": "project", "require": {"php": ">=8", "acme/log": "*", "acme/idle": "*"}, "autoload": {"psr-4": {"App\\": "src/"}}}"#),
+            ("vendor/composer/installed.json", installed),
+            ("vendor/acme/log/src/Log.php", "<?php\nnamespace Acme\\Log;\nclass Log {}\n"),
+            ("vendor/acme/clock/Clock.php", "<?php\nnamespace Acme\\Clock;\nclass Clock {}\n"),
+            ("vendor/acme/idle/Idle.php", "<?php\nnamespace Acme\\Idle;\nclass Idle {}\n"),
+            ("src/Shop/Cart.php", "<?php\nnamespace App\\Shop;\nuse Acme\\Log\\Log;\nuse App\\Mail\\Mailer;\nuse App\\Money\\Price;\nclass Cart {\n    public function a(Mailer $m, Log $l): Price { return new Price(add(1)); }\n}\n"),
+            ("src/Shop/helpers.php", "<?php\nfunction add(int $n): int { return strlen('a') + $n; }\n"),
+            ("src/Mail/Mailer.php", "<?php\nnamespace App\\Mail;\nuse App\\Shop\\Cart;\nuse Acme\\Clock\\Clock;\nclass Mailer {\n    /** @param \\App\\Money\\Price $p */\n    public function b($p): ?Cart { new Clock(); new Cart(); return null; }\n}\n"),
+            ("src/Money/Price.php", "<?php\nnamespace App\\Money;\nclass Price { public function __construct(public int $n) { add($n); } }\n"),
+        ],
+    );
+    let root = e.root.display().to_string();
+    let told = e.ask("semadex/task", json!({"task": "dependencies", "args": [], "cwd": root}));
+    let data = &told["data"];
+    let group = |name: &str| data["groups"].as_array().unwrap().iter().find(|g| g["name"] == name).unwrap_or_else(|| panic!("{name}: {told:#}"));
+    assert_eq!(group("App\\Shop")["files"], 2, "{told:#}");
+    assert_eq!(
+        group("App\\Shop")["uses"],
+        json!([{"name": "App\\Money", "count": 2, "first": "src/Shop/Cart.php:7"}, {"name": "App\\Mail", "count": 1, "first": "src/Shop/Cart.php:7"}]),
+        "{told:#}"
+    );
+    assert_eq!(group("App\\Mail")["uses"], json!([{"name": "App\\Shop", "count": 2, "first": "src/Mail/Mailer.php:7"}]), "{told:#}");
+    // The function lies beside `Cart`.
+    let rarest: Vec<&Value> = data["cycles"].as_array().unwrap().iter().map(|c| &c["rarest"]).collect();
+    assert_eq!(
+        rarest,
+        [
+            &json!({"from": "App\\Money", "to": "App\\Shop", "places": ["src/Money/Price.php:3 add"]}),
+            &json!({"from": "App\\Shop", "to": "App\\Mail", "places": ["src/Shop/Cart.php:7 App\\Mail\\Mailer"]})
+        ],
+        "{told:#}"
+    );
+    assert_eq!(data["composer"]["not_required"], json!([{"name": "acme/clock", "in_require_dev": false, "first": "src/Mail/Mailer.php:7", "uses": "Acme\\Clock\\Clock"}]), "{told:#}");
+    assert_eq!(data["composer"]["not_named"], json!([{"name": "acme/idle", "tests_name_it": false}]), "{told:#}");
+    for about in ["App\\Mail", "src/Mail"] {
+        let told = e.ask("semadex/task", json!({"task": "dependencies", "args": [about], "cwd": root}));
+        assert_eq!(told["data"]["used_by"], json!([{"name": "App\\Shop", "count": 1, "places": [{"at": "src/Shop/Cart.php:7", "name": "App\\Mail\\Mailer"}]}]), "{told:#}");
+    }
+    let told = e.try_ask("semadex/task", json!({"task": "dependencies", "args": ["App\\Nope"], "cwd": root})).unwrap_err();
+    assert!(told.contains("no namespace, file or folder"), "{told}");
+}
