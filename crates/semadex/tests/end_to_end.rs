@@ -1170,6 +1170,10 @@ fn a_change_tells_the_warnings_it_brings() {
     p.write("soft.toy", "def shared\nuse gone\nuse lent\n");
     let out = p.ok(&["rename", "shared.toy", "shared.txt", "--apply"]);
     assert!(out.contains("\nno new errors\n1 new warning:\nsoft.toy:3:5: warning: `lent` is not declared"), "{out}");
+    p.write("shared.toy", "def lent\n");
+    p.write("soft.toy", &format!("def shared\n{}", "use lent\n".repeat(7)));
+    let out = p.ok(&["rename", "shared.toy", "away.txt", "--apply"]);
+    assert!(out.contains("\n7 new warnings:\n") && out.ends_with("\nand 2 more; `check --changed` shows them\n"), "{out}");
     // Those that were there are no news.
     assert!(!p.ok(&["rename", "soft.toy:1:shared", "common", "--apply"]).contains("warning"));
 }

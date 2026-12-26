@@ -143,7 +143,7 @@ An engine's own task arrives as the request `semadex/task` with `{task, args, cw
 words after it, and the caller's folder. The answer is `{ok, text, data}`: whether it succeeded, the
 text to print, and the same as JSON for `--json`. An error is shown as wrong usage. A task that changes
 files can leave the writing to semadex: with `edit`, a `WorkspaceEdit`, all files are written or none, and
-new errors in them are added to the answer.
+new errors and warnings in them are added to the answer.
 
 ## Skill
 
