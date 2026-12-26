@@ -524,13 +524,16 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- `fixes` on the trait's name in `impl Trait for Type` overrides default members: `--name "size_hint, count"`. Without
+  names it lists what there is.
 - `fixes` on a method pulls it up. From `impl Type` it goes into a trait that the type implements in the same file: the
   trait declares it, its code goes to `impl Trait for Type`, and the trait is imported where the method is called. From
   `impl Trait for Type` its body goes into the trait, for every implementor. It refuses and names the place when another
   implementor would lack something, or `dyn Trait` would no longer work.
 - When `semadex rename` moves the file or folder of a module, its `mod` line, all paths and imports, the `super` paths
   in it and `include_str!` follow, `net/` goes along with `net.rs`, and what it could see only because of its place
-  becomes `pub(crate)`. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
+  becomes `pub(crate)`. Where the new folder has no module yet, `mod shop;` and `src/shop.rs` are made, or `mod.rs` where
+  the project does it so. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
   where the new parent is compiled under other conditions, or `#[macro_use]` or `#[path]` ties the module to its place.
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
@@ -549,7 +552,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   it uses [samply](https://github.com/mstange/samply) (`cargo install --locked samply`) and tells neither memory nor
   the system's share.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
-  use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
+  use the files you give or a line of one (`src/size.rs:52`), with the `cargo test` command for each group and the way
+  from the test to the change. Calls are followed through traits and macros,
   and through programs that a test starts.
 - `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
   each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
@@ -565,7 +569,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
-  has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:
@@ -591,8 +596,8 @@ Known gaps:
   they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
-- The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
-  itself with the arguments it gets.
+- LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
+  the arguments it gets. GDB follows both.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
 

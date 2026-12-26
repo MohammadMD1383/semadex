@@ -404,12 +404,13 @@ pub fn look(items: &[Item], text: &str) -> usize {
     let shared = Arc::new(Mutex::new(vec![1u8]));
     let cell = (Cell::new(3u8), RefCell::new("r".to_string()));
     let counted: Rc<str> = "rc".into();
+    let bytes: Rc<[u8]> = Rc::from([1u8, 2, 3]);
     let part = &three.2[..1];
     let shape: Box<dyn Shape> = Box::new(Wrap(8));
     let path = std::path::PathBuf::from("/tmp/x");
     std::hint::black_box((&small, &minus, &large, &half, &letter, &yes, &unit, &three, &nested, &quoted, &some, &none));
     std::hint::black_box((&no_text, &first, &bad, &kinds, &levels, &map, &set, &tree, &letters, &ring, &count, &shared));
-    std::hint::black_box((&cell, &counted, &part, &shape, &path));
+    std::hint::black_box((&cell, &counted, &bytes, &part, &shape, &path));
     text.len() // here
 }
 #[cfg(test)]
@@ -426,7 +427,17 @@ mod tests {
 
 #[test]
 fn lldb_shows_values_as_rust_writes_them() {
-    let mut a = Adapter::with(VALUES, true);
+    values_look_like_rust(true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn gdb_shows_values_as_rust_writes_them() {
+    values_look_like_rust(false);
+}
+
+fn values_look_like_rust(lldb: bool) {
+    let mut a = Adapter::with(VALUES, lldb);
     let line = VALUES.lines().position(|l| l.ends_with("// here")).unwrap() + 1;
     a.start(&["cargo", "test", "looks"], json!([{"line": line}]));
     let s = a.event("stopped");
@@ -459,6 +470,7 @@ fn lldb_shows_values_as_rust_writes_them() {
         ("shared", "Arc(Mutex([1]))"),
         ("cell", "(Cell(3), RefCell(\"r\"))"),
         ("counted", "Rc(\"rc\")"),
+        ("bytes", "Rc([1, 2, 3])"),
         ("part", "\"s\""),
         ("shape", "Box(Wrap(8))"),
         ("path", "\"/tmp/x\""),

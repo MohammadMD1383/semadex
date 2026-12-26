@@ -964,6 +964,8 @@ fn is_chatter(text: &str) -> bool {
     ]
     .iter()
     .any(|c| t.starts_with(c))
+        || t.contains("in read in CU, but not in symtab")
+        || t.contains("in address map, but not in symtab")
         || t.starts_with("process ") && t.contains(" is executing new program: ")
 }
 

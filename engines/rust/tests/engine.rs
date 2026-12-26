@@ -831,6 +831,22 @@ fn a_module_moves_with_its_file() {
     assert!(user.contains("basket::Cart::new()") && !user.contains("shop"), "{user}");
     let p = ask(&e, "src/base.rs", "src/base/base.rs");
     assert!(e.answer("workspace/willRenameFiles", p)["error"]["message"].as_str().unwrap().contains("into itself"));
+
+    // Where no module is yet, the ones on the way are made.
+    let r = e.ask("workspace/willRenameFiles", ask(&e, "src/user.rs", "src/people/all/user.rs"));
+    let made: Vec<&Value> = r["documentChanges"].as_array().unwrap().iter().filter(|c| c["kind"] == "create").map(|c| &c["uri"]).collect();
+    assert_eq!(made, [&json!(e.uri("src/people.rs")), &json!(e.uri("src/people/all.rs"))], "{r}");
+    std::fs::create_dir_all(e.root.join("src/people/all")).unwrap();
+    for f in ["src/people.rs", "src/people/all.rs"] {
+        std::fs::write(e.root.join(f), "").unwrap();
+    }
+    for f in ["src/lib.rs", "src/people.rs", "src/people/all.rs"] {
+        let text = e.edited(&r, f);
+        std::fs::write(e.root.join(f), text).unwrap();
+    }
+    std::fs::rename(e.root.join("src/user.rs"), e.root.join("src/people/all/user.rs")).unwrap();
+    let out = std::process::Command::new("cargo").args(["check", "--offline", "-q"]).current_dir(&e.root).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), e.text("src/lib.rs"));
 }
 
 #[test]

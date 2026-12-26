@@ -482,6 +482,17 @@ impl Engine {
         if method == "textDocument/references" && a.as_array().is_none_or(Vec::is_empty) {
             a = self.asked_at_use(ridx, &p)?;
         }
+        if method == "textDocument/references"
+            && p["context"]["includeDeclaration"] != json!(true)
+            && a.as_array().is_some_and(|l| !l.is_empty())
+        {
+            // What a derive makes of an item stands where the item does.
+            let ask = json!({"textDocument": p["textDocument"], "position": p["position"]});
+            let d = ridx.request("textDocument/definition", ask, LIMIT).unwrap_or_default();
+            let place = |l: &Value| (nested::uri_of(l).clone(), nested::start_of(l).clone());
+            let own: Vec<_> = if d.is_array() { d.as_array().into_iter().flatten().map(place).collect() } else { vec![place(&d)] };
+            a.as_array_mut().expect("seen").retain(|l| !own.contains(&place(l)));
+        }
         let item = &p["item"];
         if method == "callHierarchy/incomingCalls"
             && a.as_array().is_none_or(Vec::is_empty)
@@ -508,6 +519,11 @@ impl Engine {
             for (from, to) in ["core", "alloc", "std", "test", "proc_macro"].map(|c| (format!("{c}::rust::library::{c}::src"), c)) {
                 *t = t.replace(&from, to);
             }
+        }
+        if method == "textDocument/completion" {
+            // `p.arc` for `Arc::new(p)` is for people who type; among the members it only misleads.
+            let list = if a.is_array() { a.as_array_mut() } else { a["items"].as_array_mut() };
+            list.into_iter().for_each(|l| l.retain(|i| i["kind"] != json!(15)));
         }
         if method == "textDocument/documentSymbol" {
             mark_impls(&mut a);
@@ -858,6 +874,11 @@ impl Engine {
                         let on_macro = content[text::name_end(&content, text::offset(&content, &p["range"]["start"]))..].starts_with('!');
                         more.retain(|a| !(is(a, "inline_call") && !ours || is(a, "inline_macro") && !(ours && on_macro)));
                     }
+                    // rust-analyzer takes the first expression in what surrounds the range.
+                    let selected = &content[text::offset(&content, &p["range"]["start"])..text::offset(&content, &p["range"]["end"])];
+                    if !selected.trim().is_empty() && !is_expression(selected) {
+                        more.retain(|a| !["extract_variable", "extract_constant", "extract_static"].iter().any(|i| is(a, i)));
+                    }
                     out.extend(more);
                 }
                 Err(e) => {
@@ -876,7 +897,10 @@ impl Engine {
 
     /// Whether the name at a place is declared in this project.
     fn is_ours(&self, ridx: &Server, p: &Value) -> bool {
-        let ask = json!({"textDocument": p["textDocument"], "position": p["range"]["start"]});
+        self.is_ours_at(ridx, json!({"textDocument": p["textDocument"], "position": p["range"]["start"]}))
+    }
+
+    fn is_ours_at(&self, ridx: &Server, ask: Value) -> bool {
         let Ok(d) = ridx.request("textDocument/definition", ask, LIMIT) else {
             return false;
         };
@@ -1017,11 +1041,7 @@ impl Engine {
             let range = |e: &moving::Edit| json!({"start": text::position(&content, e.at.0), "end": text::position(&content, e.at.1)});
             write(f, edits.iter().map(|e| json!({"range": range(e), "newText": e.text})).collect());
         }
-        if let Some((f, content)) = &moved.created {
-            let start = json!({"line": 0, "character": 0});
-            write(f, vec![json!({"range": {"start": start, "end": start}, "newText": content})]);
-            changes.insert(0, json!({"kind": "create", "uri": text::uri(f)}));
-        }
+        changes.extend(moved.created.iter().flat_map(created));
         action["edit"] = json!({"documentChanges": changes});
         Ok(action)
     }
@@ -1047,6 +1067,7 @@ impl Engine {
                 let edits: Vec<Value> = edits.iter().map(|e| json!({"range": range(e), "newText": e.text})).collect();
                 changes.push(json!({"textDocument": {"uri": text::uri(f), "version": null}, "edits": edits}));
             }
+            changes.extend(moved.created.iter().flat_map(created));
             along.extend(moved.along.iter().map(|(a, b)| json!({"kind": "rename", "oldUri": text::uri(a), "newUri": text::uri(b)})));
         }
         changes.extend(along);
@@ -1097,6 +1118,12 @@ impl Engine {
         let file = action["data"]["file"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let w = self.workspace(&file).ok_or_else(|| failure("this file is in no Cargo project"))?;
         let content = self.content(&file)?;
+        let mut action = action;
+        if action["data"]["id"] == json!(analyzer::OVERRIDE) {
+            let asked = &action["data"]["analyzer"]["data"]["codeActionParams"];
+            let ask = json!({"textDocument": asked["textDocument"], "position": asked["range"]["start"]});
+            action["data"]["library"] = json!(!self.is_ours_at(self.ridx()?, ask));
+        }
         self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)
     }
 
@@ -1180,6 +1207,17 @@ fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value
     let to = to.strip_prefix(root).unwrap_or(&to).display().to_string();
     let data = json!({"move": {"textDocument": p["textDocument"], "position": text::position(content, start)}, "newName": to});
     Some(json!({"title": format!("Move `{name}` to another module, a file or a path like `crate::a::b`"), "kind": MOVE, "data": data}))
+}
+
+fn is_expression(code: &str) -> bool {
+    !matches!(syn::parse_str::<syn::Expr>(code.trim().trim_end_matches(';')), Err(_) | Ok(syn::Expr::Let(_)))
+}
+
+/// What makes a file with this text.
+fn created((f, content): &(PathBuf, String)) -> [Value; 2] {
+    let start = json!({"line": 0, "character": 0});
+    let edits = json!([{"range": {"start": start, "end": start}, "newText": content}]);
+    [json!({"kind": "create", "uri": text::uri(f)}), json!({"textDocument": {"uri": text::uri(f), "version": null}, "edits": edits})]
 }
 
 /// Where the name at a place begins.

@@ -36,7 +36,7 @@ impl Facades {
             for p in all.get(krate).into_iter().flatten() {
                 let has = match &p.name {
                     // The way there can be another than the module where it stands.
-                    Some(n) => n == name && path.starts_with(krate) && (p.by != krate || p.from == place),
+                    Some(n) => n == name && (p.from == place || path.starts_with(krate) && p.by != krate),
                     None => p.from == place,
                 };
                 if has && p.by != place && !out.contains(&p.by) && !known.contains(&p.by) {

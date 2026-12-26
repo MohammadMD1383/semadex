@@ -22,13 +22,70 @@ def semadex_cap(c):
     c.__init__ = capped
 
 
+def semadex_concrete(value, counted=False):
+    """What is behind a `dyn Trait`, by the debug information of its table of functions."""
+    try:
+        gdb.set_convenience_variable("semadex_dyn", value)
+        kind = gdb.parse_and_eval("*$semadex_dyn").type
+    except gdb.error:
+        return None
+    start = int(value["pointer"])
+    if counted:
+        # The two counts of an `Rc` or `Arc` stand before it.
+        start += max(16, int(value["vtable"].dereference()[2]))
+    return gdb.Value(start).cast(kind.pointer()).dereference()
+
+
+class SemadexDyn:
+    def __init__(self, value):
+        self.value = value
+
+    def to_string(self):
+        return None
+
+    def children(self):
+        inner = semadex_concrete(self.value)
+        # Tables of the standard library have no such information.
+        yield "value", inner if inner is not None else self.value["pointer"].dereference()
+
+
+def semadex_dyn(value):
+    t = value.type.strip_typedefs()
+    if t.code == gdb.TYPE_CODE_STRUCT and "dyn " in (t.name or "") and [f.name for f in t.fields()] == ["pointer", "vtable"]:
+        return SemadexDyn(value)
+
+
+gdb.pretty_printers.append(semadex_dyn)
+
+
+def semadex_counted(c):
+    init = c.__init__
+
+    def wrapped(s, value, *more, **named):
+        init(s, value, *more, **named)
+        pointer = value["ptr"]["pointer"]
+        name = pointer.type.name or ""
+        if name.endswith("Inner<str>") or "Inner<[" in name:
+            data = s._ptr["data" if s._is_atomic else "value"]
+            of = data.type.target() if data.type.code == gdb.TYPE_CODE_ARRAY else data.type
+            count = int(pointer["length"])
+            s._value = data.address.cast(of.array(count - 1).pointer()).dereference() if count else data
+        if "Inner<dyn " in name:
+            inner = semadex_concrete(pointer, True)
+            if inner is not None:
+                s._value = inner
+
+    c.__init__ = wrapped
+
+
 try:
     import gdb_providers
 
     for c in list(vars(gdb_providers).values()):
         if isinstance(c, type) and c.__module__ == "gdb_providers":
             semadex_cap(c)
-except ImportError:
+    semadex_counted(gdb_providers.StdRcProvider)
+except (ImportError, AttributeError):
     pass
 
 

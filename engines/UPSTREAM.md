@@ -286,7 +286,8 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
   Apache-2.0, Copyright Alexander Panasenko. It answers navigation, completion and rename from an
   index that rustc writes, so it is tied to one version of the compiler.
   `ridx.patch` adds: `workspace/symbol` for `name#` lists every kind of item, exact names first, where it
-  otherwise leaves functions out as soon as a type matches. A check that left a target without an index is
+  otherwise leaves functions out as soon as a type matches; `name#*` looks in libraries too. `derive(PartialEq)` leads to
+  that trait and not to the compiler's own markers, and tuples, `()` and closures are `Clone` and `Copy`. A check that left a target without an index is
   not repeated until something changed. `ridx/definitions` answers for many places of a file at once. `ridx/structuralReplace` can list its matches, looks into the arguments
   of macros such as `assert!`, ignores trailing commas, writes names of the standard library so that they
   resolve, and settles more names by the context file. It is also adapted to the version of Rust in `rust/toolchain`;
