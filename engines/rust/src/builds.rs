@@ -532,7 +532,7 @@ fn add_calls(all: &mut Value, more: Value) {
 }
 
 /// Where a name stands in the code of a file, and not in its comments or strings.
-fn names(t: &str, name: &str) -> Vec<usize> {
+pub fn names(t: &str, name: &str) -> Vec<usize> {
     fn look(tokens: TokenStream, name: &str, out: &mut Vec<usize>) {
         for t in tokens {
             match t {

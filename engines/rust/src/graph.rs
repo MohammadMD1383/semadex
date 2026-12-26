@@ -7,7 +7,7 @@ use crate::{Engine, LIMIT, cargo, child::Answer, coverage, failure, moving, text
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 
@@ -18,6 +18,30 @@ const SHARED: usize = 8;
 
 /// Line and column, counted from 1 and in characters.
 type Place = (u32, u32);
+type Reach = HashMap<String, [HashSet<String>; 2]>;
+
+/// What a question is about: a file or folder, or some lines of a file.
+struct Asked {
+    path: PathBuf,
+    lines: Option<(u32, u32)>,
+}
+
+impl Asked {
+    /// `FILE`, `FILE:LINE` or `FILE:LINE-LINE`.
+    fn of(cwd: &Path, written: &str) -> Result<Asked, Value> {
+        let whole = cwd.join(written);
+        if let Ok(path) = whole.canonicalize() {
+            return Ok(Asked { path, lines: None });
+        }
+        if let Some((file, lines)) = written.rsplit_once(':') {
+            let (a, b) = lines.split_once('-').unwrap_or((lines, lines));
+            if let (Ok(a), Ok(b), Ok(path)) = (a.parse(), b.parse(), cwd.join(file).canonicalize()) {
+                return Ok(Asked { path, lines: Some((a, b)) });
+            }
+        }
+        Err(failure(format!("no file `{written}`; write FILE, FILE:LINE or FILE:LINE-LINE")))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -64,6 +88,8 @@ struct Word {
     in_macro: bool,
     /// Written so that it is hardly a variable.
     item_like: bool,
+    /// `name!`
+    bang: bool,
 }
 
 #[derive(Default)]
@@ -328,9 +354,10 @@ impl Reader<'_> {
                     let text = w.to_string();
                     let called =
                         matches!(all.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+                    let bang = is(i + 1, '!') && !is(i + 2, '=');
                     let item_like = called
                         || is(i + 1, ':') && is(i + 2, ':')
-                        || is(i + 1, '!')
+                        || bang
                         || text.starts_with(char::is_uppercase)
                         || i > 1 && is(i - 1, ':') && is(i - 2, ':');
                     self.source.words.push(Word {
@@ -338,6 +365,7 @@ impl Reader<'_> {
                         text: text.trim_start_matches("r#").to_owned(),
                         in_macro,
                         item_like,
+                        bang,
                     });
                 }
                 _ => {}
@@ -392,6 +420,7 @@ impl Graph {
             unread,
         };
         g.link(e, &sources)?;
+        g.keep_to_packages(&cargo::within_reach(root));
         Ok(g)
     }
 
@@ -411,11 +440,15 @@ impl Graph {
                 by_name.entry(x.name.rsplit("::").next().unwrap_or("").trim_start_matches("r#").to_owned()).or_default().push(n);
             }
         }
+        // `format!` is not the function `format`; a macro of a crate for macros is a function there.
+        let fits: Vec<bool> = self.nodes.iter().map(|n| n.kind == Kind::Macro || n.root).collect();
+        let named =
+            |w: &Word| -> Vec<usize> { by_name.get(&w.text).into_iter().flatten().copied().filter(|&n| !w.bang || fits[n]).collect() };
         let parts: HashSet<&str> = sources.iter().flat_map(|s| s.names.iter().map(String::as_str)).collect();
         let numbers: HashMap<PathBuf, usize> = self.files.iter().enumerate().map(|(i, f)| (f.clone(), i)).collect();
         // The traits of this project that an `impl` is of.
         let mut known_trait: HashMap<usize, usize> = HashMap::new();
-        let mut unknown: Vec<(usize, &str)> = Vec::new();
+        let mut unknown: Vec<(usize, &Word)> = Vec::new();
         for (file, s) in sources.iter().enumerate() {
             let words: Vec<&Word> = s.words.iter().filter(|w| by_name.contains_key(&w.text) || parts.contains(w.text.as_str())).collect();
             if words.is_empty() {
@@ -431,21 +464,21 @@ impl Graph {
                 let number = |i: usize| d[i].as_u64().unwrap_or(0) as u32;
                 if let (true, Some(from)) = (w.in_macro && w.item_like, from) {
                     // One macro can use several of one name.
-                    self.perhaps[from].extend(by_name.get(&w.text).into_iter().flatten());
+                    self.perhaps[from].extend(named(w));
                 }
                 let to: Vec<usize> = if d.is_array() {
                     there[number(0) as usize].and_then(|f| self.at(&by_file, f, (number(1), number(2)))).into_iter().collect()
                 } else if w.in_macro && w.item_like {
                     // What the index doesn't know may be any item of that name.
-                    by_name.get(&w.text).filter(|all| all.len() <= SHARED).cloned().unwrap_or_default()
+                    Some(named(w)).filter(|all| all.len() <= SHARED).unwrap_or_default()
                 } else {
                     let Some(from) = from else { continue };
                     if w.at == self.nodes[from].at {
                         self.nodes[from].built = false;
                     } else {
-                        unknown.push((from, &w.text));
+                        unknown.push((from, w));
                         if w.item_like {
-                            self.perhaps[from].extend(by_name.get(&w.text).into_iter().flatten());
+                            self.perhaps[from].extend(named(w));
                         }
                     }
                     Vec::new()
@@ -480,8 +513,8 @@ impl Graph {
             self.nodes[p].built = own.peek().is_none() || own.any(|n| self.nodes[n].built);
         }
         // Code that isn't built uses whatever has the name.
-        for (from, name) in unknown.into_iter().filter(|u| !self.nodes[u.0].built) {
-            self.uses[from].extend(by_name.get(name).filter(|all| all.len() <= SHARED).into_iter().flatten().filter(|to| **to != from));
+        for (from, w) in unknown.into_iter().filter(|u| !self.nodes[u.0].built) {
+            self.uses[from].extend(Some(named(w)).filter(|all| all.len() <= SHARED).into_iter().flatten().filter(|to| *to != from));
         }
         for n in 0..self.nodes.len() {
             // Only conditions allow two of one name.
@@ -523,6 +556,24 @@ impl Graph {
             }
         }
         Ok(())
+    }
+
+    /// Drops what was found by name alone where the other can't use it.
+    fn keep_to_packages(&mut self, reach: &Reach) {
+        let packages: Vec<String> =
+            (0..self.files.len()).map(|f| self.package(f).map_or(String::new(), |t| t.package_name.clone())).collect();
+        let of_tests: Vec<bool> = (0..self.files.len()).map(|f| self.of_tests(f)).collect();
+        let can = |a: usize, b: usize| {
+            // Only the files of `tests/` use what is there.
+            if of_tests[self.nodes[b].file] && !of_tests[self.nodes[a].file] {
+                return false;
+            }
+            let (a, b) = (&packages[self.nodes[a].file], &packages[self.nodes[b].file]);
+            a == b || reach.get(a).is_none_or(|r| r[1].contains(b))
+        };
+        // An `impl` is a use the other way round, by its trait or its type.
+        let kept = |from: usize, all: &BTreeSet<usize>| all.iter().copied().filter(|&to| can(from, to) || can(to, from)).collect();
+        self.uses = self.uses.iter().enumerate().map(|(n, all)| kept(n, all)).collect();
     }
 
     /// Some target of the package that a file is in.
@@ -593,7 +644,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     let args: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let cwd = Path::new(p["cwd"].as_str().unwrap_or("/"));
     let unused = p["task"] == "unused";
-    let (mut paths, mut since, mut public) = (Vec::new(), None, false);
+    let (mut asked, mut since, mut public) = (Vec::new(), None, false);
     let mut all = args.iter();
     while let Some(a) = all.next() {
         match *a {
@@ -603,12 +654,13 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
             }
             "--json" | "--yaml" => return Err(failure(format!("`{a}` goes before the task: `semadex {a} run ..`"))),
             a if a.starts_with("--") => return Err(failure(format!("no option `{a}`"))),
-            a => {
-                let p = cwd.join(a);
-                paths.push(p.canonicalize().map_err(|x| failure(format!("{}: {x}", p.display())))?);
-            }
+            a => asked.push(Asked::of(cwd, a)?),
         }
     }
+    if p["task"] != "affected-tests" && asked.iter().any(|a| a.lines.is_some()) {
+        return Err(failure("name whole files or folders, without a line"));
+    }
+    let paths: Vec<PathBuf> = asked.iter().map(|a| a.path.clone()).collect();
     let near = paths.first().map_or(cwd, PathBuf::as_path);
     let near = if near.is_dir() { near.join("Cargo.toml") } else { near.to_owned() };
     let w = e
@@ -624,7 +676,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     if p["task"] == "dependencies" {
         return Ok(g.dependencies(e, &w.root, &paths));
     }
-    if unused { Ok(g.unused(e, &w.root, &paths, public)) } else { g.affected(e, &w.root, &paths, since.as_deref()) }
+    if unused { Ok(g.unused(e, &w.root, &paths, public)) } else { g.affected(e, &w.root, &asked, since.as_deref()) }
 }
 
 fn shown(e: &Engine, f: &Path) -> String {
@@ -738,22 +790,35 @@ impl Graph {
         json!({"ok": true, "text": text.join("\n").trim_end(), "data": {"unused": data(&nothing), "only_tests": data(&tests), "dependencies": idle, "public_not_listed": open, "not_built": other, "unsure": unsure}})
     }
 
-    fn affected(&self, e: &Engine, root: &Path, paths: &[PathBuf], since: Option<&str>) -> Answer {
+    fn affected(&self, e: &Engine, root: &Path, asked: &[Asked], since: Option<&str>) -> Answer {
         let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); self.files.len()];
         self.nodes.iter().enumerate().for_each(|(n, x)| by_file[x.file].push(n));
         let mut changed: BTreeSet<usize> = BTreeSet::new();
         let mut elsewhere: Vec<String> = Vec::new();
-        for p in paths {
+        // The innermost item, or all that stand on the line.
+        let on_line = |i: usize, l: u32| -> Vec<usize> {
+            let on: Vec<usize> = by_file[i].iter().copied().filter(|&n| self.nodes[n].from.0 <= l && l <= self.nodes[n].to.0).collect();
+            on.iter().copied().filter(|n| !on.iter().any(|m| self.nodes[*m].parent == Some(*n))).collect()
+        };
+        for a in asked {
             let mut any = false;
-            for (i, _) in self.files.iter().enumerate().filter(|(_, f)| f.starts_with(p)) {
-                changed.extend(&by_file[i]);
+            for (i, _) in self.files.iter().enumerate().filter(|(_, f)| f.starts_with(&a.path)) {
                 any = true;
+                let Some((first, last)) = a.lines else {
+                    changed.extend(&by_file[i]);
+                    continue;
+                };
+                let before = changed.len();
+                changed.extend((first..=last).flat_map(|l| on_line(i, l)));
+                if changed.len() == before {
+                    return Err(failure(format!("{}: there is no item on line {first}", shown(e, &a.path))));
+                }
             }
             if !any {
-                elsewhere.push(shown(e, p));
+                elsewhere.push(shown(e, &a.path));
             }
         }
-        if paths.is_empty() {
+        if asked.is_empty() {
             for (f, lines) in coverage::changed(root, since.unwrap_or("HEAD"), true)? {
                 let Some(i) = self.files.iter().position(|x| *x == f) else {
                     elsewhere.push(shown(e, &f));
@@ -763,10 +828,7 @@ impl Graph {
                     None => changed.extend(&by_file[i]),
                     Some(lines) => {
                         for l in lines {
-                            // The innermost item, or all that stand on the line.
-                            let on: Vec<usize> =
-                                by_file[i].iter().copied().filter(|&n| self.nodes[n].from.0 <= l && l <= self.nodes[n].to.0).collect();
-                            changed.extend(on.iter().filter(|n| !on.iter().any(|m| self.nodes[*m].parent == Some(**n))));
+                            changed.extend(on_line(i, l));
                         }
                     }
                 }
@@ -777,13 +839,13 @@ impl Graph {
             return Err(failure(format!("no Rust item changed since {since}; name files, or a commit with --since")));
         }
         let users = self.users();
-        let reached = Graph::reach(&users, changed.iter().copied());
+        let reached = self.noticed(&users, &changed, &cargo::within_reach(root));
         // By the arguments of `cargo test` that run them.
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut total = 0;
         for n in (0..self.nodes.len()).filter(|&n| self.is_test(n)) {
             total += 1;
-            if reached.contains(&n) {
+            if reached.contains_key(&n) {
                 groups.entry(self.command(n)).or_default().push(n);
             }
         }
@@ -793,7 +855,8 @@ impl Graph {
         for (command, tests) in &groups {
             text.push(format!("{command}  ({})", tests.len()));
             for &n in tests.iter().take(left) {
-                text.push(format!("  {}:{}  {}", shown(e, &self.files[self.nodes[n].file]), self.nodes[n].at.0, self.nodes[n].name));
+                let by = self.way(&reached, n).map(|w| format!("  by {w}")).unwrap_or_default();
+                text.push(format!("  {}:{}  {}{by}", shown(e, &self.files[self.nodes[n].file]), self.nodes[n].at.0, self.nodes[n].name));
             }
             if tests.len() > left {
                 text.push(format!("  … and {} more", tests.len() - left));
@@ -809,12 +872,57 @@ impl Graph {
         e.left_out("changes in Cargo.toml, in build scripts and in files that are read when the program runs are not followed, nor are examples in documentation");
         let groups: Vec<Value> = groups
             .iter()
-            .map(|(c, all)| json!({"command": c, "tests": all.iter().map(|&n| json!({"file": shown(e, &self.files[self.nodes[n].file]), "line": self.nodes[n].at.0, "name": self.nodes[n].name})).collect::<Vec<_>>()}))
+            .map(|(c, all)| json!({"command": c, "tests": all.iter().map(|&n| json!({"file": shown(e, &self.files[self.nodes[n].file]), "line": self.nodes[n].at.0, "name": self.nodes[n].name, "by": self.way(&reached, n)})).collect::<Vec<_>>()}))
             .collect();
         let items: Vec<&str> = changed.iter().map(|&n| self.nodes[n].name.as_str()).collect();
         Ok(
             json!({"ok": true, "text": text.join("\n").trim(), "data": {"count": count, "tests": total, "changed": items, "groups": groups}}),
         )
+    }
+
+    /// What uses the changed items, each with the next step towards one of them.
+    fn noticed(&self, users: &[BTreeSet<usize>], changed: &BTreeSet<usize>, reach: &Reach) -> HashMap<usize, usize> {
+        let name = |n: usize| self.package(self.nodes[n].file).map_or("", |t| t.package_name.as_str());
+        let mut by_package: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        changed.iter().for_each(|&n| by_package.entry(name(n)).or_default().push(n));
+        let mut out = HashMap::new();
+        for (package, first) in by_package {
+            let mut seen: HashMap<usize, usize> = first.iter().map(|&n| (n, n)).collect();
+            let mut open: VecDeque<usize> = first.into();
+            while let Some(n) = open.pop_front() {
+                for &m in &users[n] {
+                    if let Entry::Vacant(v) = seen.entry(m) {
+                        v.insert(n);
+                        open.push_back(m);
+                    }
+                }
+            }
+            // A trait can lead to packages that know nothing of the changed one.
+            seen.retain(|&n, _| name(n) == package || reach.get(name(n)).is_none_or(|r| r[1].contains(package)));
+            seen.into_iter().for_each(|(n, next)| {
+                out.entry(n).or_insert(next);
+            });
+        }
+        out
+    }
+
+    /// What is between a test and the changed item, by name.
+    fn way(&self, next: &HashMap<usize, usize>, test: usize) -> Option<String> {
+        let mut names: Vec<&str> = Vec::new();
+        let mut n = test;
+        while let Some(&m) = next.get(&n).filter(|m| **m != n) {
+            let name = self.nodes[m].name.as_str();
+            if !name.is_empty() && names.last() != Some(&name) {
+                names.push(name);
+            }
+            n = m;
+        }
+        let shown = match names.len() {
+            0 => return None,
+            1..=4 => names.join(", "),
+            more => format!("{}, {}, .. {} more .., {}", names[0], names[1], more - 3, names[more - 1]),
+        };
+        Some(shown)
     }
 
     /// What runs the target that a test is in.

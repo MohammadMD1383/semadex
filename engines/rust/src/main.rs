@@ -17,6 +17,7 @@ mod manifest;
 
 mod builds;
 mod early;
+mod facade;
 mod moving;
 mod nested;
 mod profile;
@@ -43,6 +44,8 @@ pub const TOOLCHAIN: &str = include_str!("../toolchain").trim_ascii();
 const LOADING: &str = "rust-engine/load";
 /// How many re-exports of a name are looked into.
 const MOST_IMPORTS: usize = 40;
+/// So many places are asked whether they use an item of a library.
+const MOST_USES: usize = 300;
 /// The core gives up after 60 seconds.
 const LIMIT: Duration = Duration::from_secs(50);
 
@@ -83,6 +86,7 @@ struct Engine {
     analyzer: Mutex<Analyzer>,
     nested: nested::Nested,
     builds: builds::Builds,
+    facades: facade::Facades,
     /// Taken by the build whose index is made.
     turn: Mutex<()>,
     /// Itself, for work that goes on after an answer.
@@ -124,6 +128,7 @@ fn main() {
         owners: Default::default(),
         nested: Default::default(),
         builds: Default::default(),
+        facades: Default::default(),
         turn: Default::default(),
         me: Default::default(),
         platforms: Default::default(),
@@ -448,12 +453,22 @@ impl Engine {
         let ridx = self.ridx()?;
         self.prepare(ridx, method, &p)?;
         let mut p = p;
+        if matches!(method, "textDocument/references" | "textDocument/implementation")
+            && Self::file_of(&p).is_ok_and(|f| !f.starts_with(self.root()))
+        {
+            // ridx knows what the project uses of a library, and answers from there.
+            match self.first_use(ridx, &p) {
+                Some(used) => p = used,
+                None if method == "textDocument/references" => return Ok(json!([])),
+                None => {}
+            }
+        }
         let name = p["query"].as_str().unwrap_or("").to_lowercase();
         if method == "workspace/symbol"
             && let Some(q) = p["query"].as_str().filter(|q| !q.is_empty() && !q.contains("::"))
         {
-            // Functions too, and not only when no type matches.
-            p["query"] = json!(format!("{q}#"));
+            // Functions too, and not only when no type matches. Of libraries only what is called exactly so.
+            p["query"] = json!(format!("{q}#*"));
         }
         if method == "workspace/symbol" && !name.is_empty() {
             self.load_declaring(ridx, |n| n.to_lowercase() == name);
@@ -467,7 +482,21 @@ impl Engine {
         if method == "textDocument/references" && a.as_array().is_none_or(Vec::is_empty) {
             a = self.asked_at_use(ridx, &p)?;
         }
+        let item = &p["item"];
+        if method == "callHierarchy/incomingCalls"
+            && a.as_array().is_none_or(Vec::is_empty)
+            && item["uri"].as_str().and_then(text::path_of).is_some_and(|f| !f.starts_with(self.root()))
+        {
+            // Of a function of a library ridx knows only the usages.
+            let ask = json!({"textDocument": {"uri": item["uri"]}, "position": item["selectionRange"]["start"],
+                "context": {"includeDeclaration": false}});
+            a = self.holders(ridx, self.root(), &self.asked("textDocument/references", ask)?, true);
+        }
         self.note_uncompiled(method, &p, &a);
+        if let (true, Some(l)) = (matches!(method, "textDocument/implementation" | "typeHierarchy/subtypes"), a.as_array_mut()) {
+            let own = |l: &Value| nested::uri_of(l).as_str().and_then(text::path_of).is_some_and(|f| f.starts_with(self.root()));
+            l.sort_by_key(|l| !own(l));
+        }
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
@@ -476,6 +505,9 @@ impl Engine {
         {
             // How many usages there are is `refs`' business.
             *t = t.lines().filter(|l| !l.starts_with("**Blast Radius:**")).collect::<Vec<_>>().join("\n");
+            for (from, to) in ["core", "alloc", "std", "test", "proc_macro"].map(|c| (format!("{c}::rust::library::{c}::src"), c)) {
+                *t = t.replace(&from, to);
+            }
         }
         if method == "textDocument/documentSymbol" {
             mark_impls(&mut a);
@@ -485,6 +517,18 @@ impl Engine {
             let Value::Array(all) = &mut a else {
                 return Ok(a);
             };
+            all.iter_mut().for_each(mend_path);
+            // What a macro makes stands nowhere, and would hide a library's item of that name.
+            all.retain(|s| {
+                let own = s["location"]["uri"].as_str().and_then(text::path_of).filter(|f| f.starts_with(self.root()));
+                let (Some(t), Some(n)) = (own.and_then(|f| self.content(&f).ok()), s["name"].as_str()) else { return true };
+                let there = text::word_at(&t, text::offset(&t, &s["location"]["range"]["start"]));
+                there.is_empty() || there == n || !matches!(s["kind"].as_u64(), Some(6 | 12 | 26))
+            });
+            // A trait and the macro that derives it have one name, and the trait is meant.
+            let key = |s: &Value| (s["name"].clone(), s["containerPath"].clone());
+            let traits: Vec<_> = all.iter().filter(|s| s["kind"] == json!(11)).map(key).collect();
+            all.retain(|s| s["kind"] != json!(13) || !traits.contains(&key(s)));
             // `Mutex` also gives `MaxChunkLengthExceeded`, whose letters come in that order.
             let holds = |s: &Value| s["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&name));
             if all.iter().any(holds) {
@@ -494,9 +538,10 @@ impl Engine {
             let mut lines = HashMap::new();
             let mut import = |s: &Value| s["containerPath"].as_str().is_some_and(|c| c.contains("{use#")) || is_use(s, &mut lines);
             let declared: Vec<Value> = all.iter().filter(|s| !import(s)).map(|s| s["name"].clone()).collect();
-            let (uses, rest): (Vec<Value>, Vec<Value>) = all.drain(..).partition(|s| declared.contains(&s["name"]) && import(s));
+            let (mut uses, rest): (Vec<Value>, Vec<Value>) = all.drain(..).partition(|s| declared.contains(&s["name"]) && import(s));
             *all = rest;
-            // They make a name known in one more module.
+            // They make a name known in one more module. What a crate passes on at its root counts most.
+            uses.sort_by_key(|u| u["containerPath"].as_str().unwrap_or("").matches("::").count());
             for u in uses.iter().filter(|u| u["name"].as_str().is_some_and(|n| n.to_lowercase() == name)).take(MOST_IMPORTS) {
                 let place = &u["location"];
                 let ask = json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"]});
@@ -508,18 +553,62 @@ impl Engine {
                 let (to, line) = (first(&to)["uri"].clone(), first(&to)["range"]["start"]["line"].clone());
                 if let Some(s) = all.iter_mut().find(|s| s["location"]["uri"] == to && s["location"]["range"]["start"]["line"] == line) {
                     match s["data"]["alsoIn"].as_array_mut() {
-                        Some(l) => l.push(json!(module)),
+                        Some(l) if !l.contains(&json!(module)) => l.push(json!(module)),
+                        Some(_) => {}
                         None => s["data"] = json!({"alsoIn": [module]}),
                     }
                 }
             }
             for s in all {
+                let known: Vec<String> =
+                    s["data"]["alsoIn"].as_array().into_iter().flatten().filter_map(|m| Some(m.as_str()?.to_owned())).collect();
+                if let (Some(n), Some(path)) = (s["name"].as_str(), s["containerPath"].as_str())
+                    && n.to_lowercase() == name
+                    && s["location"]["uri"].as_str().and_then(text::path_of).is_some_and(|f| !f.starts_with(self.root()))
+                {
+                    let mut more = self.facades.others(self.root(), n, path, &known);
+                    // A function of a type is known wherever the type is.
+                    if let Some((outer, of)) = path.rsplit_once("::").filter(|(_, of)| of.starts_with(char::is_uppercase)) {
+                        more.extend(self.facades.others(self.root(), of, outer, &[]).into_iter().map(|m| format!("{m}::{of}")));
+                    }
+                    if !more.is_empty() {
+                        s["data"]["alsoIn"] = json!(known.into_iter().chain(more).collect::<Vec<_>>());
+                    }
+                }
                 if s["containerPath"].as_str().is_some_and(|c| !c.is_empty()) {
                     s["containerName"] = json!(s["containerPath"].as_str().unwrap_or("").split("::{use#").next());
                 }
             }
         }
         Ok(a)
+    }
+
+    /// A place of the project that uses what is declared at a place of a library, as the same question.
+    fn first_use(self: &Arc<Self>, ridx: &Server, p: &Value) -> Option<Value> {
+        let file = Self::file_of(p).ok()?;
+        let content = self.content(&file).ok()?;
+        let name = text::word_at(&content, text::offset(&content, &p["position"]));
+        let mut left = MOST_USES;
+        for f in text::files_below(self.root()).filter(|f| !name.is_empty() && f.extension().is_some_and(|e| e == "rs")) {
+            let Ok(t) = self.content(&f) else { continue };
+            for at in builds::names(&t, name) {
+                let mut ask = p.clone();
+                ask["textDocument"] = json!({"uri": text::uri(&f)});
+                ask["position"] = text::position(&t, at);
+                let place = json!({"textDocument": ask["textDocument"], "position": ask["position"]});
+                let d = self.ask_builds(ridx, "textDocument/definition", &place).unwrap_or_default();
+                let d = if d.is_array() { &d[0] } else { &d };
+                let same = d["range"]["start"]["line"] == p["position"]["line"];
+                if same && d["uri"].as_str().and_then(text::path_of).is_some_and(|to| to == file) {
+                    return Some(ask);
+                }
+                left -= 1;
+                if left == 0 {
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     /// The usages of what a place uses, where ridx knows none of that place: in code that `cfg` leaves out, or inside
@@ -1097,6 +1186,21 @@ fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value
 fn name_start(content: &str, at: &Value) -> usize {
     let at = text::offset(content, at);
     content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + content[i..].chars().next().map_or(1, char::len_utf8))
+}
+
+/// ridx takes the path of the standard library's files for modules, and nobody writes `core` or `alloc` where `std` has
+/// the same.
+fn mend_path(s: &mut Value) {
+    let Some(path) = s["containerPath"].as_str().map(str::to_owned) else { return };
+    let mut parts: Vec<&str> = path.split("::").collect();
+    if parts.get(1..5).is_some_and(|p| p[0] == "rust" && p[1] == "library" && p[3] == "src") {
+        parts.drain(1..5);
+    }
+    let own = |s: &Value| s["location"]["uri"].as_str().is_some_and(|u| u.contains("/library/"));
+    if own(s) && matches!(parts[0], "core" | "alloc") {
+        s["data"] = json!({"alsoIn": [std::iter::once("std").chain(parts[1..].iter().copied()).collect::<Vec<_>>().join("::")]});
+    }
+    s["containerPath"] = json!(parts.join("::"));
 }
 
 const SIGNATURE: &str = "refactor.rewrite.signature";

@@ -1761,9 +1761,12 @@ pub fn severity_rank(s: &str) -> Result<usize> {
         .ok_or_else(|| Error::usage(format!("unknown severity `{s}`; use error, warning, info or hint")))
 }
 
+/// By file and line, those of the project before those of libraries, which have a full path.
 fn sort_locations(v: &mut Vec<Value>) {
-    let key = |x: &Value| (x["path"].as_str().unwrap_or("").to_owned(), x["line"].as_u64(), x["col"].as_u64());
-    v.sort_by_key(key);
+    v.sort_by_key(|x| {
+        let path = x["path"].as_str().unwrap_or("").to_owned();
+        (Path::new(&path).is_absolute(), path, x["line"].as_u64(), x["col"].as_u64())
+    });
     v.dedup();
 }
 

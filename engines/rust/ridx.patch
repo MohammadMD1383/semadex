@@ -1,3 +1,21 @@
+diff --git a/crates/ridx-driver/src/hir_visitor.rs b/crates/ridx-driver/src/hir_visitor.rs
+index b2c1c65..7b29901 100644
+--- a/crates/ridx-driver/src/hir_visitor.rs
++++ b/crates/ridx-driver/src/hir_visitor.rs
+@@ -212,6 +212,13 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'tcx> {
+     }
+ 
+     fn visit_path(&mut self, path: &hir::Path<'tcx>, hir_id: HirId) {
++        // `#[derive(PartialEq)]` also implements `StructuralPartialEq`, with the same span: the name written there is
++        // the trait's that was asked for.
++        if let (true, Res::Def(hir::def::DefKind::Trait, did)) = (self.in_derived_impl, path.res) {
++            if matches!(self.tcx.item_name(did).as_str(), "StructuralPartialEq" | "TrivialClone") {
++                return;
++            }
++        }
+         let span = if let Some(last_seg) = path.segments.last() { last_seg.ident.span } else { path.span };
+         // A trait function named by a path in a body (`From::from`, `Default::default()`) is the implementation the
+         // arguments select, as for a method call. Paths a macro or a desugaring wrote (a derive's
 diff --git a/crates/ridx-driver/src/macro_extract.rs b/crates/ridx-driver/src/macro_extract.rs
 index 71eb5c4..da77c1a 100644
 --- a/crates/ridx-driver/src/macro_extract.rs
@@ -456,10 +474,10 @@ index 71aca1b..337c059 100644
  
      /// Finds all references to the symbol at cursor location across the workspace, including
 diff --git a/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs b/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
-index c84630c..f03c97a 100644
+index c84630c..f1f26fd 100644
 --- a/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
 +++ b/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
-@@ -52,16 +52,33 @@ impl WorkspaceIndex {
+@@ -52,16 +52,44 @@ impl WorkspaceIndex {
          found
      }
  
@@ -480,6 +498,17 @@ index c84630c..f03c97a 100644
 +        Vec::new()
 +    }
 +
++    /// Those of `name#`, and what libraries call exactly so too, also when the workspace has a match (`name#*`).
++    fn search_everywhere<'a>(&'a self, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
++        let mut found = self.search_every_kind(query, limit);
++        let place = |s: &WorkspaceSymbol<'a>| (s.resolved_path(), s.span.start_line(), s.span.start_col());
++        let known: std::collections::HashSet<_> = found.iter().map(place).collect();
++        let more = self.collect_ra_matches(&get_or_build_ws_defs(self, false), false, true, query, limit * 4);
++        let more: Vec<_> = more.into_iter().filter(|s| !known.contains(&place(s))).collect();
++        found.splice(0..0, more);
++        found
++    }
++
      /// rust-analyzer searches types first and all symbols only when no type matches.
      fn search_ra_defs<'a>(&'a self, cached: &CachedWsDefs, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
 -        let types = self.collect_ra_matches(cached, true, query, limit);
@@ -496,7 +525,7 @@ index c84630c..f03c97a 100644
          let (mut out, mut sources) = (Vec::new(), Sources::default());
          let entries = if only_types { &cached.types_by_name } else { &cached.all_by_name };
          // One item compiled into several units (lib, lib test, bin) is one symbol: dedupe on the file it resolves to.
-@@ -71,7 +88,7 @@ impl WorkspaceIndex {
+@@ -71,7 +99,7 @@ impl WorkspaceIndex {
          let skip_dunder = !query.starts_with("__");
          for &entry in entries {
              let name = entry_name(self, entry);
@@ -505,10 +534,13 @@ index c84630c..f03c97a 100644
                  continue;
              }
              let mut symbol = self.ws_symbol_at(entry);
-@@ -135,6 +152,9 @@ impl WorkspaceIndex {
+@@ -135,6 +163,12 @@ impl WorkspaceIndex {
      /// query or a path query (`a::b`) keeps the local-first substring search. A raw name is found with and without its
      /// `r#`.
      pub fn search_workspace_symbols<'a>(&'a self, query: &str, limit: usize) -> Vec<WorkspaceSymbol<'a>> {
++        if let Some(name) = query.strip_suffix("#*").filter(|n| !n.is_empty() && !n.contains("::")) {
++            return self.search_everywhere(name, limit);
++        }
 +        if let Some(name) = query.strip_suffix('#').filter(|n| !n.is_empty() && !n.contains("::")) {
 +            return self.search_every_kind(name, limit);
 +        }
@@ -885,6 +917,28 @@ index f8e189b..ee6a7da 100644
      if put_aside(base_out_dir, builds.as_deref(), &mut deleted).is_some() {
          deleted.bytes = builds.iter().map(PathBuf::as_path).chain([base_out_dir]).map(|dir| delete(&dir.join(ASIDE))).sum();
      }
+diff --git a/crates/ridx/src/live/v5_trait_solve.rs b/crates/ridx/src/live/v5_trait_solve.rs
+index 9d3968d..e34deac 100644
+--- a/crates/ridx/src/live/v5_trait_solve.rs
++++ b/crates/ridx/src/live/v5_trait_solve.rs
+@@ -308,6 +308,17 @@ impl<'w> RidxV5ItemDb<'w> {
+                 {
+                     return true;
+                 }
++                // The compiler gives a tuple the trait when all its parts have it: no `impl` says so. Of a closure it
++                // depends on what it captures, which is not known here.
++                match arena.kind(cur) {
++                    InferTyKind::Tuple(parts) => {
++                        let mut of = InlineTyBuf::new();
++                        arena.slice(parts).iter().for_each(|&t| of.push(t));
++                        return of.as_slice().iter().all(|&t| self.v5_solve_obligation_rec(trait_gid, t, &[], arena, vars, allow_ambig_self_var, depth + 1));
++                    }
++                    InferTyKind::Closure { .. } => return true,
++                    _ => {}
++                }
+             }
+             Some(l) if l.is_fn_trait() => {
+                 let mut fn_cur = cur;
 diff --git a/crates/ridx/src/lsp/editing/safe_delete_fresh.rs b/crates/ridx/src/lsp/editing/safe_delete_fresh.rs
 index 48be77b..2d04042 100644
 --- a/crates/ridx/src/lsp/editing/safe_delete_fresh.rs
@@ -1850,6 +1904,41 @@ index 50fdffb..5c9e53a 100644
  }
  
  struct RootState {
+diff --git a/crates/ridx/src/lsp/symbols/mod.rs b/crates/ridx/src/lsp/symbols/mod.rs
+index ccfce14..9a1b699 100644
+--- a/crates/ridx/src/lsp/symbols/mod.rs
++++ b/crates/ridx/src/lsp/symbols/mod.rs
+@@ -25,6 +25,7 @@ pub fn handle_workspace_symbol<'a>(msg: &Value, workspaces: impl Iterator<Item =
+     let mut results = Vec::new();
+     let mut seen = std::collections::HashSet::new();
+ 
++    let limit = if query.ends_with("#*") { LIBRARY_SYMBOL_LIMIT } else { WORKSPACE_SYMBOL_LIMIT };
+     for ws in workspaces {
+         // rust-analyzer's default `workspace.symbol.search.limit`.
+         let symbols = ws.search_workspace_symbols(query, WORKSPACE_SYMBOL_LIMIT);
+@@ -65,11 +66,11 @@ pub fn handle_workspace_symbol<'a>(msg: &Value, workspaces: impl Iterator<Item =
+                 "containerPath": container_path(s.path, s.crate_name, crate_root, |c| crates.contains(c))
+             }));
+ 
+-            if results.len() >= WORKSPACE_SYMBOL_LIMIT {
++            if results.len() >= limit {
+                 break;
+             }
+         }
+-        if results.len() >= WORKSPACE_SYMBOL_LIMIT {
++        if results.len() >= limit {
+             break;
+         }
+     }
+@@ -77,6 +78,8 @@ pub fn handle_workspace_symbol<'a>(msg: &Value, workspaces: impl Iterator<Item =
+     json!(results)
+ }
+ 
++/// Of `name#*`, which lists what every library calls so.
++const LIBRARY_SYMBOL_LIMIT: usize = 1024;
+ const WORKSPACE_SYMBOL_LIMIT: usize = 128;
+ 
+ /// The LSP kind rust-analyzer's symbol index gives an item: associated functions are functions, associated types
 diff --git a/rust-toolchain.toml b/rust-toolchain.toml
 index bc68590..ca48129 100644
 --- a/rust-toolchain.toml

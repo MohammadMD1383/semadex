@@ -358,6 +358,26 @@ pub fn workspace_of(file: &Path) -> Option<PathBuf> {
     Some(if found.is_absolute() { found } else { &manifest }.parent()?.to_owned())
 }
 
+/// What Cargo knows about a workspace and all it needs, as far as it is on disk.
+pub fn everything(root: &Path) -> Value {
+    let ask = |more: &[&str]| -> Option<Value> {
+        let o = command("cargo")
+            .args(["metadata", "--all-features", "--offline", "--format-version=1"])
+            .args(more)
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .stderr(Stdio::null())
+            .output();
+        o.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok())
+    };
+    // What only other platforms need was perhaps never loaded.
+    let host = || {
+        let o = command("rustc").arg("-vV").current_dir(root).output().ok()?;
+        String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.strip_prefix("host: ")).map(str::to_owned)
+    };
+    ask(&[]).or_else(|| ask(&["--filter-platform", &host()?])).unwrap_or_default()
+}
+
 pub fn packages(root: &Path) -> Vec<Value> {
     let o = command("cargo")
         .args(["metadata", "--no-deps", "--offline", "--format-version=1", "--manifest-path"])
@@ -383,12 +403,7 @@ pub struct Dependency {
 /// it may call. Those that only tests name are there too, if they are not among those of tests.
 pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
     // With the crates themselves, whose names may differ from those of their packages.
-    let o = command("cargo")
-        .args(["metadata", "--all-features", "--offline", "--format-version=1", "--manifest-path"])
-        .arg(root.join("Cargo.toml"))
-        .stderr(Stdio::null())
-        .output();
-    let known: Value = o.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    let known = everything(root);
     let all = known["packages"].as_array().map_or(&[][..], Vec::as_slice);
     let members = known["workspace_members"].as_array().map_or(&[][..], Vec::as_slice);
     let nodes = known["resolve"]["nodes"].as_array().map_or(&[][..], Vec::as_slice);
