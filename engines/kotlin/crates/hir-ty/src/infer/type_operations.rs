@@ -443,9 +443,9 @@ impl Inferrer<'_> {
             "navigation_expression" => {
                 let is_reference = syntax::has_token(operand, "::");
                 let receiver_certain = named_children(operand).next().is_some_and(|receiver| {
-                    self.examinable(receiver)
-                        || self.class_examinable(receiver)
-                            && last_name(operand).is_some_and(|name| self.is_same_for_all(name))
+                    let name = last_name(operand);
+                    let same = name.is_some_and(|name| self.is_same_for_all(name));
+                    self.examinable_as(receiver, same)
                 });
                 !is_reference
                     && receiver_certain
@@ -591,11 +591,12 @@ impl Inferrer<'_> {
         else {
             return false;
         };
+        // Asked once: a chain of calls asks this of each call before.
+        let same_for_all = self.is_same_for_all(name);
         let receiver_certain = match callee.kind() {
-            "navigation_expression" => named_children(callee).next().is_some_and(|receiver| {
-                self.examinable(receiver)
-                    || self.class_examinable(receiver) && self.is_same_for_all(name)
-            }),
+            "navigation_expression" => named_children(callee)
+                .next()
+                .is_some_and(|receiver| self.examinable_as(receiver, same_for_all)),
             _ => true,
         };
         let gives_class = || {
@@ -621,10 +622,8 @@ impl Inferrer<'_> {
                 || class_only && is_function && gives_class()
                 || is_function
                     && callee.kind() == "navigation_expression"
-                    && self.is_decided_by_receiver(location)
-                    && named_children(callee)
-                        .next()
-                        .is_some_and(|receiver| self.examinable(receiver)))
+                    && !same_for_all
+                    && self.is_decided_by_receiver(location))
     }
 
     /// semadex: whether what a generic extension gives follows from what it

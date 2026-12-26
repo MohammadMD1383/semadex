@@ -2158,6 +2158,13 @@ pub fn will_rename_files(
 
     let mut changes_list = Vec::new();
     if !moves.is_empty() {
+        // semadex: an agent can still change its mind.
+        if snap.config.symbol_resolve {
+            let lost = snap.analysis.lost_visibility(&moves)?;
+            if !lost.is_empty() {
+                return Err(UserError(lost_places(&snap, &lost)?).into());
+            }
+        }
         // The client moves the file regardless of the result, so return the best-effort
         // edits even when the dialog checks would refuse the move.
         let renamed = renames
@@ -2222,6 +2229,35 @@ pub fn will_rename_files(
         document_changes: None,
         change_annotations: None,
     }))
+}
+
+/// semadex: one line for each place that keeps files where they are.
+fn lost_places(snap: &Snapshot, lost: &[ide::LostVisibility]) -> anyhow::Result<String> {
+    const SHOWN: usize = 20;
+    let mut text = "these could not be seen after the move; make them public first:".to_owned();
+    for one in lost.iter().take(SHOWN) {
+        let path = snap.url(one.file).and_then(|url| url.to_file_path().ok());
+        let path = path.unwrap_or_default();
+        let position = snap.doc(one.file)?.position(one.offset);
+        let line = format!(
+            "\n{}:{} uses `{}` from {}",
+            path.display(),
+            position.line + 1,
+            one.name,
+            if one.package.is_empty() {
+                "no package".to_owned()
+            } else {
+                format!("package `{}`", one.package)
+            }
+        );
+        if !text.ends_with(&line) {
+            text.push_str(&line);
+        }
+    }
+    if lost.len() > SHOWN {
+        text.push_str(&format!("\nand {} more", lost.len() - SHOWN));
+    }
+    Ok(text)
 }
 
 /// `java-analyzer/classFile`：class 文件 → 可以打开的源码文件。

@@ -10821,6 +10821,11 @@ fn refactorings_with_a_name_reach_the_client_that_asks() {
         ("src/app/Greeter.java", GREETER),
         ("src/app/Main.java", main),
         ("src/app/Alone.java", alone),
+        ("src/app/Alone2.java", "package app;\n\nclass Alone2 { }\n"),
+        (
+            "src/app/Friend.java",
+            "package app;\nclass Friend {\n    /** {@link Alone} */ Object no; Alone alone;\n}\n",
+        ),
     ]);
     let edits = json!({ "textDocument": { "codeAction": { "resolveSupport": { "properties": ["edit"] } } } });
     let mut plain = Client::start(&project.root, edits.clone());
@@ -10856,7 +10861,25 @@ fn refactorings_with_a_name_reach_the_client_that_asks() {
     assert!(refused["edit"].is_null(), "{refused}");
     assert!(refused["disabled"]["reason"].is_string(), "{refused}");
 
-    let url = project.url("src/app/Alone.java");
+    // A client of this kind is told what a move would hide, instead of getting half a change.
+    let to = project.url("src/other/Alone.java");
+    let from = project.url("src/app/Alone.java");
+    let files = json!({ "files": [{ "oldUri": from, "newUri": to }] });
+    // The other files are read a moment after the open one.
+    let error = polling().into_iter().find_map(|()| {
+        let id = client.send_request("workspace/willRenameFiles", files.clone());
+        let error = client.wait_response(&id).error;
+        if error.is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        error
+    });
+    let error = error.expect("a refusal");
+    assert!(error.message.contains("Friend.java:3"), "{}", error.message);
+    assert!(error.message.contains("uses `Alone`"), "{}", error.message);
+
+    let alone = "package app;\n\nclass Alone2 { }\n";
+    let url = project.url("src/app/Alone2.java");
     client.open(&url, alone);
     let actions = code_actions_at(&mut client, &url, alone, "Alone");
     let deleted = client.request_raw("codeAction/resolve", of(&actions, "delete"));

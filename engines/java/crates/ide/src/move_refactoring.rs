@@ -28,6 +28,7 @@ use crate::{
         class_at, class_source, has_modifier, insertion, line_indent, member_removal,
         target_has_field_named, ClassAt, HierarchyWarning,
     },
+    lost_visibility::names,
     navigation::definition_at,
     rename::SourceChange,
     FilePosition,
@@ -152,7 +153,7 @@ fn same_nest(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
     outermost_class(db, a).binary_name(db) == outermost_class(db, b).binary_name(db)
 }
 
-fn package_of(db: &dyn Db, class: ClassId) -> String {
+pub(crate) fn package_of(db: &dyn Db, class: ClassId) -> String {
     class_data(db, class)
         .map(|data| data.package().replace('/', "."))
         .unwrap_or_default()
@@ -183,7 +184,7 @@ fn accessible(db: &dyn Db, def: &Definition, from: ClassId) -> bool {
     }
 }
 
-fn container_data_is_interface(db: &dyn Db, def: &Definition) -> bool {
+pub(crate) fn container_data_is_interface(db: &dyn Db, def: &Definition) -> bool {
     def.container_class()
         .and_then(|class| class_data(db, class))
         .is_some_and(|data| data.is_interface())
@@ -1306,7 +1307,7 @@ fn check_still_visible(
                 continue;
             }
             for user in ide_db::search::find_references(db, &def) {
-                if inside(user.file_id, user.range) {
+                if inside(user.file_id, user.range) || !names(db, sema, &user, &def) {
                     continue;
                 }
                 let from = enclosing_class_at(db, sema, user.file_id, user.range, &mut roots);
@@ -1407,7 +1408,7 @@ fn check_decl_access(
     Ok(())
 }
 
-fn enclosing_class_at(
+pub(crate) fn enclosing_class_at(
     db: &dyn Db,
     sema: &Semantics<'_>,
     file_id: crate::FileId,

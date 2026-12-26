@@ -128,7 +128,8 @@ pub fn moved(dir: &Path, source: &Path, target: &Path, text: &str) -> Vec<(PathB
 }
 
 /// The package a file of Java or Kotlin is in.
-fn package_of(text: &str) -> String {
+/// `a.b` where the first line of code is `package a.b`.
+pub fn package_of(text: &str) -> String {
     let line = text.lines().find_map(|l| l.trim_start().strip_prefix("package "));
     line.unwrap_or("").chars().take_while(|c| *c != ';' && *c != '/').filter(|c| !c.is_whitespace() && *c != '`').collect()
 }

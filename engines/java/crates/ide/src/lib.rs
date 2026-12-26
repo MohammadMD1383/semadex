@@ -33,6 +33,7 @@ mod introduce_parameter_object_tests;
 #[cfg(test)]
 mod invert_boolean_tests;
 mod library;
+mod lost_visibility;
 mod module_names;
 mod move_class;
 mod move_refactoring;
@@ -74,6 +75,7 @@ pub use ide_completion::{
     CompletionConfig, CompletionItem, CompletionItemKind, CompletionList,
     CompletionResolve as DefKey,
 };
+pub use lost_visibility::LostVisibility;
 pub use views::{ViewCandidate, ViewReference};
 
 pub use ide_db::{editorconfig::EditorConfig, QueryExecutions, SymbolKind, TextEdit};
@@ -1257,6 +1259,11 @@ impl Analysis {
         renamed: &rustc_hash::FxHashMap<FileId, (String, String)>,
     ) -> Cancellable<SourceChange> {
         self.with_db(|db| move_class::move_and_rename_files(db, moves, renamed))
+    }
+
+    /// semadex: the uses that `move_files` would break because they can't see each other any more.
+    pub fn lost_visibility(&self, moves: &[(FileId, String)]) -> Cancellable<Vec<LostVisibility>> {
+        self.with_db(|db| lost_visibility::lost_visibility(db, moves))
     }
 
     /// 和 `move_files` 相同，但先检查全限定引用、包私有类型和默认包等无法安全改写的用法。

@@ -39,6 +39,9 @@ pub struct EngineSpec {
     /// Extensions that others use too: such files belong to the engine only below one of `roots`.
     #[serde(default)]
     pub shared: Vec<String>,
+    /// Files name their package as in `package a.b` and lie in the folder `a/b` of a source root.
+    #[serde(default)]
+    pub packages: bool,
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,
@@ -107,6 +110,9 @@ pub struct TaskSpec {
     /// The engine can do it before it has loaded the project.
     #[serde(default)]
     pub early: bool,
+    /// The engine can do it where the project has nothing of its language, such as a question about a library.
+    #[serde(default)]
+    pub anywhere: bool,
     /// What it does and takes, for the list of tasks.
     #[serde(default)]
     pub about: Option<String>,
