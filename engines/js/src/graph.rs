@@ -215,6 +215,12 @@ pub fn units_of(path: &Path, text: &str) -> Vec<parse::Unit> {
     parse::parse(path, text).units
 }
 
+/// Whether a file on disk exports what is declared at a line of it.
+pub fn exports(path: &Path, line: usize, name: &str) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    parse::parse(path, &text).exports.iter().any(|x| x.is_at(line, name))
+}
+
 impl Graph {
     /// `projects` has the source files by the config that each belongs to.
     pub fn new(root: &Path, projects: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Graph {
@@ -357,9 +363,11 @@ impl Graph {
     fn named(&self, dir: &Path, s: &str, config: bool) -> Vec<usize> {
         let relative = s.strip_prefix('/').unwrap_or(s);
         if !s.contains(['*', '{']) {
-            let exact = s.starts_with("./") || s.starts_with("../") || stem(Path::new(s)).is_some();
+            if !(s.starts_with("./") || s.starts_with("../") || stem(Path::new(s)).is_some()) {
+                return Vec::new();
+            }
             let bases = [Some(dir), self.packages.dir_of(dir), Some(self.root.as_path())];
-            let mut all = bases.into_iter().flatten().filter(|_| exact).filter_map(|b| probe(&self.index, &b.join(relative)));
+            let mut all = bases.into_iter().flatten().filter_map(|b| probe(&self.index, &b.join(relative)));
             return all.next().filter(|i| self.files[*i].code).into_iter().collect();
         }
         // Tools name whole folders for many reasons. Code does it to load them.
