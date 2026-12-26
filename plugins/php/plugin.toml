@@ -125,40 +125,84 @@ problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P
 [[task]]
 name = "verify"
 when = "composer.json"
-command = ["sh", "-c", '''
-n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
+command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
 problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "verify"
 when = "*.php"
-command = ["sh", "-c", '''
-n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
+command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
 problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "syntax"
 when = "composer.json"
-command = ["sh", "-c", '''
-n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
+command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
 problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "syntax"
 when = "*.php"
-command = ["sh", "-c", '''
-n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 |
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l "$@" || exit 1' sh''']
+command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
+find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
+xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
 problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "install"
 when = "composer.json"
 command = ["composer", "install", "--no-interaction", "--no-progress"]
+
+[[task]]
+name = "packages"
+when = "composer.json"
+command = ["composer", "show", "--no-ansi"]
+show = true
+
+[[task]]
+name = "why"
+when = "composer.json"
+command = ["composer", "why", "--no-ansi"]
+show = true
+
+[[task]]
+name = "why-not"
+when = "composer.json"
+command = ["composer", "why-not", "--no-ansi"]
+show = true
+
+[[task]]
+name = "outdated"
+when = "composer.json"
+command = ["composer", "outdated", "--no-ansi"]
+show = true
+
+[[task]]
+name = "audit"
+when = "composer.json"
+command = ["composer", "audit", "--no-ansi"]
+show = true
+
+[[task]]
+name = "coverage"
+engine = "php"
+about = "[PATH..] [--since COMMIT] [-- PHPUNIT-ARGS]: lines that no test runs, or only those changed since a commit; needs PCOV or Xdebug"
+
+[[task]]
+name = "api-diff"
+engine = "php"
+about = "[OLD] NEW [--used] [--all]: what changed for callers and subclasses between two versions of a package, and where your code uses it; each a folder, `vendor/name` as installed, or `vendor/name:version` to download; OLD is the installed one if left out"
+
+# Composer's scripts, those of the names above aside.
+[[task]]
+name = "{script}"
+scripts = "composer.json"
+when = "composer.json"
+command = ["composer", "run-script", "--no-ansi", "{script}", "--"]
+problems = ['^(?P<file>[^\s:][^:]*\.php):(?P<line>\d+)(?::(?P<col>\d+))?: ?(?P<message>.+)$']

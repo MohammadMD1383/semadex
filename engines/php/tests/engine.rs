@@ -783,3 +783,28 @@ fn members_move_with_their_usages_or_not_at_all() {
     assert!(moved.contains("join(Two $two, int $n): int { return $this->size + $two->k + $n; }"), "{moved}");
     assert!(moved.contains(": $a") && moved.contains(": $b"), "{moved}");
 }
+
+#[test]
+fn what_a_new_version_breaks_is_told_with_its_usages() {
+    let old = "<?php\nnamespace Acme;\ninterface Job { public function run(int $n); }\nclass Tool {\n    public function cut(string $a) {}\n    public function dig() {}\n}\n";
+    let new = "<?php\nnamespace Acme;\ninterface Job { public function run(int $n): void; }\nclass Tool {\n    public function cut(string $a, int $deep) {}\n}\n";
+    let used = "<?php\nnamespace App;\nclass Work implements \\Acme\\Job {\n    public function run(int $n) { (new \\Acme\\Tool)->cut('a'); }\n}\n";
+    let package = r#"{"name": "acme/tool", "autoload": {"psr-4": {"Acme\\": "src/"}}}"#;
+    let installed = r#"{"packages": [{"name": "acme/tool", "version": "1.0.0", "install-path": "../acme/tool", "autoload": {"psr-4": {"Acme\\": "src/"}}}]}"#;
+    let files = [
+        COMPOSER,
+        ("src/Work.php", used),
+        ("vendor/composer/installed.json", installed),
+        ("vendor/acme/tool/composer.json", package),
+        ("vendor/acme/tool/src/all.php", old),
+        ("new/composer.json", package),
+        ("new/src/all.php", new),
+    ];
+    let mut e = Engine::new("api-diff", &files);
+    let root = e.root.display().to_string();
+    let told = e.ask("semadex/task", json!({"task": "api-diff", "args": ["acme/tool", "new"], "cwd": root}));
+    let row = |name: &str, what: &str, used: &[&str]| json!({"name": name, "what": what, "used_in": used});
+    let callers = [row("Acme\\Tool::cut()", "needs one more argument, int $deep", &["src/Work.php:4"]), row("Acme\\Tool::dig()", "method is gone", &[])];
+    assert_eq!(told["data"]["breaks_callers"], json!(callers), "{told}");
+    assert_eq!(told["data"]["breaks_subclasses"], json!([row("Acme\\Job::run()", "returns void, was anything", &["src/Work.php:4"])]), "{told}");
+}

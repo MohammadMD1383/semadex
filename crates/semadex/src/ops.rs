@@ -1074,7 +1074,7 @@ impl Call<'_> {
 
     fn tasks(&self) -> Value {
         // An engine's own tasks run anywhere, but are only listed where the engine has a project.
-        let here = |engine: &str| self.ws.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.ws.root.join(r).exists()));
+        let here = |engine: &str| self.ws.has_project_of(engine);
         let all = self.ws.tasks();
         let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
         let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();

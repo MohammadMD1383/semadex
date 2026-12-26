@@ -182,6 +182,13 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
+- `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
+  Composer; each script in `composer.json` is a task too.
+- `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
+  changed since then. It needs PCOV or Xdebug.
+- `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells
+  what breaks callers and what breaks subclasses, and where your code uses it (`--used` for only
+  that). Types that only a comment gives are not compared.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
