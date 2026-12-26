@@ -79,6 +79,8 @@ impl Types<'_> {
                     Fit::Unknown
                 }
             }
+            // semadex: a text or a number is no function.
+            (Ty::Class(value), Ty::Function(_)) if self.is_final(value.class) => Fit::No,
             (Ty::Class(_), Ty::Function(_)) => Fit::Unknown,
             (Ty::Class(value_class), Ty::Class(expected_class)) => {
                 self.class_fits(value_class, expected_class)

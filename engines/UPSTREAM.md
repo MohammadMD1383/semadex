@@ -165,6 +165,10 @@ List every change to engine code here, so upstream fixes can still be merged.
     (`own_field_of_local_class`), lambdas whose result the target widens (`widen_to_target`), `collect(toList())` as
     an argument of an argument (`collects_wider`), overloads that differ only in classes of missing libraries
     (`members.rs`, `same_signature`).
+  - More errors in `kotlin/crates/hir-ty/src/`: extensions called on what may be null (`infer/narrowing.rs`), what
+    `first()` of a list gives (`infer/call.rs`, `is_same_further_up`), arguments that differ in their type arguments
+    (`check_only_choice`), a text where a function goes (`infer/fit.rs`), private members that hide inherited ones
+    (`declaration_checks.rs`).
   - From mockk, Exposed, http4k and kotest, in `kotlin/crates/`: `hir-ty/src/infer/`: `::topLevel`, values of a type parameter
     that is a function, classes that extend a function type (`members.rs`, `function_supertype`), local infix
     functions, parameters called on a receiver, context parameters, `var`s of an object literal, members imported

@@ -395,6 +395,11 @@ impl Inferrer<'_> {
                     "string_literal" | "integer_literal" | "boolean_literal" | "real_literal"
                 )
                 && !self.in_uncertain_scope()
+            // semadex: a text where a function goes, whatever that takes.
+            || !from_java
+                && matches!((actual, expected), (Ty::Class(_), Ty::Function(_)))
+                && self.types.fits(&actual.clone().non_null(), expected) == Fit::No
+                && self.examinable(value)
             || !from_java && self.number_mismatch(value, actual, expected)
             || self.null_mismatch(value, actual, expected)
     }
@@ -513,9 +518,12 @@ impl Inferrer<'_> {
             }
             Some("unsigned_literal") => from != to && (from == "ULong" || !to.starts_with('U')),
             Some("long_literal" | "real_literal") => from != to,
-            Some("simple_identifier" | "navigation_expression" | "call_expression") => {
-                from != to && self.examinable(value)
-            }
+            Some(
+                "simple_identifier"
+                | "navigation_expression"
+                | "call_expression"
+                | "indexing_expression",
+            ) => from != to && self.examinable(value),
             _ => false,
         }
     }

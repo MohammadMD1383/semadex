@@ -2053,8 +2053,9 @@ fn type_arguments_are_judged_by_declared_variance() {
     // `List<out E>`, `Map<K, out V>`, `Sink<in T>`: an argument of an `out`
     // parameter must fit, one of an `in` parameter be fitted. An invariant
     // parameter's isn't judged: a use-site projection (`Box<out Animal>`)
-    // isn't kept. Nor is a call's argument: a candidate whose parameter's
-    // type arguments don't fit makes the compiler look further out.
+    // isn't kept. A call's argument is when no other function could be meant
+    // (semadex): one whose parameter's type arguments don't fit makes the
+    // compiler look further out.
     check_diagnostics(
         r#"
 //- /app/b/Use.kt
@@ -2098,6 +2099,8 @@ fun returned(cars: List<Car>): List<Dog> = cars
             ..crate::DiagnosticsConfig::default()
         },
         expect![[r#"
+            [type-mismatch] 22: Argument type mismatch: expected `List<Dog>`, actual `List<Car>`
+            [type-mismatch] 24: Argument type mismatch: expected `List<Dog>`, actual `List<Dog?>`
             [type-mismatch] 29: Initializer type mismatch: expected `Sink<Animal>`, actual `Sink<Dog>`
             [type-mismatch] 30: Initializer type mismatch: expected `Map<String, Dog>`, actual `Map<String, Car>`
             [type-mismatch] 31: Initializer type mismatch: expected `List<List<Dog>>`, actual `List<List<Car>>`
@@ -6480,6 +6483,57 @@ fun use(m: MutableMap<String, Any?>, l: MutableList<CharSequence>, n: Int?) {
 }
 
 /// semadex: code of well-known projects that compiles, cut down to what was reported wrongly.
+#[test]
+fn extensions_functions_and_type_arguments_that_do_not_fit() {
+    let fixture = r#"
+//- /app/b/Lib.kt
+package b
+interface Many<out T>
+interface Row<out T> : Many<T>
+fun <T> Many<T>.head(): T = TODO()
+fun <T> Row<T>.head(): T = TODO()
+fun <T> Many<T>.keep(predicate: (T) -> Boolean): Many<T> = this
+fun String.cut(): String = this
+fun String?.orNone(): String = this ?: ""
+fun String.shown(): String = this
+fun String?.shown(): String = this ?: ""
+val String.end: Int get() = 0
+open class Problem(val message: String?)
+interface Root { fun paths(): String }
+//- /app/b/Use.kt
+package b
+class Names(val all: Row<String>?, val sizes: Row<Int>)
+fun element(names: Row<String>): Int = names.head()
+fun fine(names: Row<String>): String = names.head()
+fun cut(name: String?) = name.cut()
+fun chained(names: Names?) = names?.all.head()
+fun last(name: String?) = name.end
+fun taken(name: String?) = name.orNone() + name.shown() + name?.cut()
+fun checked(name: String?) = if (name != null) name.cut() else ""
+fun filtered(names: Row<String>) = names.keep("a")
+fun make(all: Row<String>, sizes: Row<Int>) = Names(sizes, all)
+fun made(all: Row<String>, sizes: Row<Int>) = Names(all, sizes)
+class Bytes(val data: List<Int>) { operator fun get(at: Int): Byte = data[at] }
+class Failure(message: Int) : Problem(message)
+class Told(message: String) : Problem(message)
+class Folder : Root { private fun paths(): String = "" }
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+            [return-type-mismatch] 3: Return type mismatch: expected `Int`, actual `String`
+            [unsafe-call] 5: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`
+            [unsafe-call] 6: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `Row<String>?`
+            [unsafe-call] 7: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`
+            [type-mismatch] 10: Argument type mismatch: expected `(T) -> Boolean`, actual `String`
+            [type-mismatch] 11: Argument type mismatch: expected `Row<String>?`, actual `Row<Int>`
+            [type-mismatch] 11: Argument type mismatch: expected `Row<Int>`, actual `Row<String>`
+            [return-type-mismatch] 13: Return type mismatch: expected `Byte`, actual `Int`
+            [type-mismatch] 14: Argument type mismatch: expected `String?`, actual `Int`
+            [missing-override] 16: `paths` hides a member of supertype `Root` and needs `override`"#]],
+    );
+}
+
 #[test]
 fn what_well_known_projects_write_is_right() {
     let cases = [

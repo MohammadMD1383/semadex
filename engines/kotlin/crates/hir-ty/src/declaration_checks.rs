@@ -138,13 +138,11 @@ fn member_finding(
                 member: item.name,
             })
         }
-        (false, Some(hidden)) if item.visibility != Visibility::Private => {
-            Some(DeclarationFinding::HiddenMember {
-                name,
-                member: item.name,
-                owner: owner_name(db, *hidden),
-            })
-        }
+        (false, Some(hidden)) => Some(DeclarationFinding::HiddenMember {
+            name,
+            member: item.name,
+            owner: owner_name(db, *hidden),
+        }),
         _ => None,
     }
 }

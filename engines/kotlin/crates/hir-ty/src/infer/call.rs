@@ -9,6 +9,7 @@ use hir_def::ItemLocation;
 use hir_def::item_tree::{ItemKind, Modifiers, Signature};
 use hir_def::resolver::Resolution;
 use intern::{Name, Path};
+use rustc_hash::FxHashMap;
 use syntax::{SyntaxNode, has_token, named_children};
 
 use super::declarations::Inferrer;
@@ -19,7 +20,7 @@ use super::{ArgumentMismatch, Certainty, LocalId, LocalKind, NameSite, Reference
 use crate::lower::{TypeScope, lower_type};
 use crate::members::{Member, class_substitution};
 use crate::signature::{Callable, CallableSignature, ParameterSignature};
-use crate::ty::{FunctionType, Nullability, Substitution, Ty, TypeParameterId};
+use crate::ty::{ClassType, FunctionType, Nullability, Substitution, Ty, TypeParameterId};
 
 /// An argument of a call, typed when the call's resolution needs it.
 pub(super) struct Argument<'tree> {
@@ -93,6 +94,8 @@ struct CallSite<'tree, 'call> {
 /// How far resolving a call has got through its levels.
 #[derive(Default)]
 struct ResolutionProgress {
+    /// semadex: the one that was taken, when no other had its shape.
+    only: Option<Shaped>,
     /// The declaration of every candidate with the name, of any level.
     seen: Vec<ItemLocation>,
     /// The arguments are typed: by the first level whose shape fits.
@@ -1377,7 +1380,7 @@ impl<'db> Inferrer<'db> {
         // semadex: private ones of other classes only when nothing else fits, and
         // so those that say it of themselves.
         let mut private = Vec::new();
-        for level in &levels {
+        for (index, level) in levels.iter().enumerate() {
             let shaped = self.shaped_candidates(level, call, arguments, &mut progress.seen);
             let (hidden, shaped): (Vec<Shaped>, Vec<Shaped>) =
                 shaped.into_iter().partition(|one| {
@@ -1391,6 +1394,12 @@ impl<'db> Inferrer<'db> {
                 continue;
             }
             if let Some(result) = self.resolve_level(shaped, call, arguments, &mut progress) {
+                let further = if private.is_empty() {
+                    &levels[index + 1..]
+                } else {
+                    &levels
+                };
+                self.check_only_choice(call, &site, further, arguments, progress);
                 return Some(result);
             }
         }
@@ -1403,6 +1412,40 @@ impl<'db> Inferrer<'db> {
             return None;
         }
         Some(self.resolve_failed(call, &site, arguments, progress))
+    }
+
+    /// semadex: judges the arguments of a call that one function takes by their
+    /// classes, not by what those hold (a `List<String>` for a `List<Long>`):
+    /// when none `further` out could be meant instead.
+    fn check_only_choice(
+        &mut self,
+        call: &CallSite<'_, '_>,
+        site: &NameSite,
+        further: &[Level],
+        arguments: &[Argument<'_>],
+        mut progress: ResolutionProgress,
+    ) {
+        let Some(only) = progress.only.take() else {
+            return;
+        };
+        let is_only = self.surely_rejects(&only.candidate, &only.parameter_of, arguments)
+            && progress.seen.len() == 1
+            && self.lookup_certainty(call.name, site) == Certainty::Certain
+            && self.declaring_classes_written_whole(&progress.seen)
+            && self.imported_names_known(call.name)
+            && further.iter().all(|level| {
+                self.shaped_candidates(level, call, arguments, &mut progress.seen)
+                    .iter()
+                    .all(|other| other.candidate.callable == only.candidate.callable)
+            });
+        if is_only {
+            self.check_arguments(
+                &only.candidate,
+                &only.parameter_of,
+                arguments,
+                call.type_arguments,
+            );
+        }
     }
 
     /// semadex: whether every other function is preferred to this one.
@@ -1483,6 +1526,7 @@ impl<'db> Inferrer<'db> {
                 }
             }
             self.record_chosen(call, &only, arguments, &result);
+            progress.only = Some(only);
             return Some(result);
         }
         if !progress.arguments_typed {
@@ -1513,13 +1557,23 @@ impl<'db> Inferrer<'db> {
             .iter()
             .map(|shaped| self.taken_types(shaped))
             .collect();
+        let generics: Vec<Vec<TypeParameterId>> = applicable
+            .iter()
+            .map(|shaped| shaped.candidate.signature.type_parameters.clone())
+            .collect();
         let best = self.most_specific(applicable, arguments);
         if let [only] = &best[..] {
             // Chosen among several by specificity, which isn't
             // modelled as fully as the compiler's.
             let guessed = self.receiver_is_guessed(only);
             let own = self.taken_types(only);
-            let is_surely_best = only.candidate.signature.type_parameters.is_empty()
+            let is_generic = !only.candidate.signature.type_parameters.is_empty();
+            let is_surely_closest = is_generic
+                && self.arguments_fit(only, arguments) == Fit::Yes
+                && taken.iter().zip(&generics).all(|(other, generics)| {
+                    *other == own || self.is_same_further_up(&own, other, generics)
+                });
+            let is_surely_best = !is_generic
                 && self.arguments_fit(only, arguments) == Fit::Yes
                 && taken.iter().all(|other| {
                     other.iter().zip(&own).all(|(other, own)| {
@@ -1531,7 +1585,7 @@ impl<'db> Inferrer<'db> {
                                 && self.types.fits(own, other) == Fit::Yes
                     })
                 });
-            let several_applicable = several_applicable && !is_surely_best;
+            let several_applicable = several_applicable && !is_surely_best && !is_surely_closest;
             self.mark_call_certainty(call.name_node, !several_applicable && !guessed);
             if let Some(name_node) = call.name_node
                 && is_one_class
@@ -1578,6 +1632,30 @@ impl<'db> Inferrer<'db> {
                     .substitute(&shaped.candidate.substitution)
             }))
             .collect()
+    }
+
+    /// semadex: whether `other` takes what `own` does, but on a supertype of
+    /// its receiver: `Iterable<T>.first()` beside `List<T>.first()`.
+    fn is_same_further_up(&self, own: &[Ty], other: &[Ty], generics: &[TypeParameterId]) -> bool {
+        let ([receiver, own @ ..], [further @ Ty::Class(class), other @ ..]) = (own, other) else {
+            return false;
+        };
+        let Some(receiver) = self.types.as_supertype(receiver, class.class) else {
+            return false;
+        };
+        let mut names = FxHashMap::default();
+        let nullability = class.nullability;
+        let receiver = Ty::Class(ClassType {
+            nullability,
+            ..receiver
+        });
+        let mut is_same = |own: &Ty, other: &Ty| is_renamed(own, other, generics, &mut names);
+        is_same(&receiver, further)
+            && own.len() == other.len()
+            && own
+                .iter()
+                .zip(other)
+                .all(|(own, other)| is_same(own, other))
     }
 
     /// semadex: whether an extension was taken although its receiver may not
@@ -1712,7 +1790,9 @@ impl<'db> Inferrer<'db> {
                 continue;
             };
             let declared = self.declared_for(candidate, &parameter.ty, type_arguments);
-            let independent = !declared.has_type_parameter() && !declared.is_unknown();
+            // semadex: nothing but a function goes where one is wanted.
+            let independent = matches!(declared, Ty::Function(_))
+                || !declared.has_type_parameter() && !declared.is_unknown();
             let named_vararg = parameter.vararg && argument.name.is_some();
             if named_vararg || argument.spread || !independent {
                 continue;
@@ -1809,7 +1889,7 @@ impl<'db> Inferrer<'db> {
                 let is_array = parameter.vararg && argument.name.is_some();
                 !argument.spread
                     && !is_array
-                    && !declared.has_type_parameter()
+                    && (matches!(declared, Ty::Function(_)) || !declared.has_type_parameter())
                     && self.is_certain_mismatch(written, ty, &declared)
             })
     }
@@ -2930,6 +3010,40 @@ fn name_site(receiver: &Typed) -> NameSite {
         Typed::Value(receiver_type) => NameSite::Member(receiver_type.clone()),
         Typed::Class(class) => NameSite::Static(*class),
         Typed::Package(_) => NameSite::Package,
+    }
+}
+
+/// semadex: whether `other` is `own` with other names for its type
+/// parameters, `generics`; `names` has what each stands for so far.
+fn is_renamed(
+    own: &Ty,
+    other: &Ty,
+    generics: &[TypeParameterId],
+    names: &mut FxHashMap<TypeParameterId, Ty>,
+) -> bool {
+    match (own, other) {
+        (
+            Ty::TypeParameter { nullability, .. },
+            Ty::TypeParameter {
+                parameter,
+                nullability: other_nullability,
+            },
+        ) if generics.contains(parameter) => {
+            nullability == other_nullability
+                && names.entry(*parameter).or_insert_with(|| own.clone()) == own
+        }
+        (Ty::Class(own), Ty::Class(other)) => {
+            own.class == other.class
+                && own.nullability == other.nullability
+                && own.arguments.len() == other.arguments.len()
+                && own
+                    .arguments
+                    .iter()
+                    .zip(&other.arguments)
+                    .all(|(own, other)| is_renamed(own, other, generics, names))
+        }
+        (Ty::Unknown | Ty::Error, _) => false,
+        _ => own == other,
     }
 }
 
