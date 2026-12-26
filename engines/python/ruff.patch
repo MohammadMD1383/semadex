@@ -344,6 +344,44 @@ index 91fffc7..83b6104 100644
 +    }
 +    Ok(bytes.iter().map(|b| char::from(*b)).collect())
 +}
+diff --git a/crates/ruff_workspace/src/options.rs b/crates/ruff_workspace/src/options.rs
+index 8da0bd3..c7e07b7 100644
+--- a/crates/ruff_workspace/src/options.rs
++++ b/crates/ruff_workspace/src/options.rs
+@@ -5,14 +5,12 @@ use serde::de::{self};
+ use serde::{Deserialize, Deserializer, Serialize};
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::path::PathBuf;
+-use std::str::FromStr;
+ use strum::IntoEnumIterator;
+ use unicode_normalization::UnicodeNormalization;
+ 
+ use crate::settings::LineEnding;
+ use ruff_formatter::IndentStyle;
+ use ruff_graph::Direction;
+-use ruff_linter::RUFF_PKG_VERSION;
+ 
+ use ruff_linter::line_width::{IndentWidth, LineLength};
+ use ruff_linter::rules::flake8_import_conventions::settings::BannedAliases;
+@@ -614,15 +612,9 @@ pub struct LintOptions {
+     pub future_annotations: Option<bool>,
+ }
+ 
+-pub(crate) fn validate_required_version(required_version: &RequiredVersion) -> anyhow::Result<()> {
+-    let ruff_pkg_version = pep440_rs::Version::from_str(RUFF_PKG_VERSION)
+-        .expect("RUFF_PKG_VERSION is not a valid PEP 440 version specifier");
+-    if !required_version.contains(&ruff_pkg_version) {
+-        return Err(anyhow::anyhow!(
+-            "Required version `{required_version}` does not match the running version \
+-            `{RUFF_PKG_VERSION}`"
+-        ));
+-    }
++/// This is not the Ruff that the project installs, so the version doesn't matter here.
++#[expect(clippy::unnecessary_wraps)]
++pub(crate) fn validate_required_version(_: &RequiredVersion) -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
 diff --git a/crates/ty_ide/src/all_symbols.rs b/crates/ty_ide/src/all_symbols.rs
 index 29cb91a..629f530 100644
 --- a/crates/ty_ide/src/all_symbols.rs

@@ -229,6 +229,10 @@ fn what_only_contradicts_types_is_a_warning() {
 #[test]
 fn what_well_known_projects_write_is_right() {
     let cases: &[(&str, &str)] = &[
+        // Flask: an example in a folder without `__init__.py` that has the name of the package it needs.
+        ("examples/celery/app.py", "from celery import Celery\nimport celery\n\ncelery.Celery\n"),
+        // Home Assistant: an annotation that says something else than what the function returns.
+        ("says.py", "def ids(n) -> list[int]:\n    return {n}\n\nids(1).intersection({2})\n"),
         // Flask, Django: a test writes the module first.
         ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
         // tornado: the runner sends what was waited for.
@@ -367,7 +371,7 @@ fn says_why_a_module_is_missing() {
         "`missing_one`: missing-one is in `dependencies` of pyproject.toml, and isn't installed",
         "`missing_two`: missing-two is in the extra `web` of pyproject.toml, and isn't installed",
         "`missing_three`: missing-three is in the group `docs` of pyproject.toml, and isn't installed",
-        "`missing_four`: it isn't installed",
+        "`missing_four`: it isn't installed, and this project has no environment here",
         "`json.nothing`: `json` is there, and has no such part",
     ]);
 }
@@ -967,6 +971,18 @@ fn a_large_project_is_checked_in_parts() {
     let expected = fresh.found(&paths, 1);
     assert_eq!(after.len(), expected.len());
     assert!(after.len() < whole.len(), "{after:?}");
+}
+
+#[test]
+fn without_an_environment_nobody_knows_what_is_installed() {
+    let code = "import django, sqlparse, jsno\nimport shop.gone\n";
+    let needs = "[project]\nname = \"a\"\nversion = \"1\"\ndependencies = [\"django\"]\n[tool.ruff]\nrequired-version = \">=99\"\n";
+    let mut e = Engine::new("no_environment", &[("pyproject.toml", needs), ("a.py", code), ("shop/__init__.py", "")]);
+    let found = e.found(&["a.py", "pyproject.toml"], 1);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].contains("jsno") && found[1].contains("shop.gone"), "{found:?}");
+    let warned = e.found(&["a.py"], 2);
+    assert!(warned.iter().any(|w| w.contains("`sqlparse`: it isn't installed, and this project has no environment here")), "{warned:?}");
 }
 
 #[test]
