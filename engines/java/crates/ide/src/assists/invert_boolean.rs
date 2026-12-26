@@ -135,7 +135,10 @@ fn error(message: String) -> RefactorProblem {
     }
 }
 
-fn target(db: &dyn Db, position: FilePosition) -> Option<(Definition, InvertBooleanKind)> {
+pub(crate) fn target(
+    db: &dyn Db,
+    position: FilePosition,
+) -> Option<(Definition, InvertBooleanKind)> {
     let file = position_file(db, position)?;
     let (_, def) = definition_at(db, file, position.offset)?;
     let kind = match &def {
@@ -227,7 +230,7 @@ fn unsupported(db: &dyn Db, def: &Definition, kind: InvertBooleanKind) -> Option
 }
 
 /// 建议的新名字：`enabled` → `notEnabled`，`isReady` → `isNotReady`，反过来也一样。
-fn suggest_name(name: &str) -> String {
+pub(crate) fn suggest_name(name: &str) -> String {
     let after = |prefix: &str| {
         name.strip_prefix(prefix)
             .filter(|rest| rest.starts_with(char::is_uppercase))
@@ -402,8 +405,12 @@ impl Inverter<'_> {
         };
         if node.kind() == SyntaxKind::NAME {
             if let Some(declarator) = ast::VariableDeclarator::cast(parent) {
-                let in_field =
-                    declarator.syntax().parent().map(|p| p.kind()) == Some(SyntaxKind::FIELD_DECL);
+                // semadex: a final field gets its value somewhere else.
+                let field = declarator.syntax().parent().and_then(ast::FieldDecl::cast);
+                let in_field = field.is_some_and(|field| {
+                    let modifiers = field.modifier_list();
+                    !modifiers.is_some_and(|m| m.has(SyntaxKind::FINAL_KW))
+                });
                 match declarator.initializer() {
                     Some(init) => self.values.push((file_id, init.syntax().text_range())),
                     // 字段的默认值是 false，反过来要显式写成 true；局部变量一定先赋值才读
@@ -436,7 +443,32 @@ impl Inverter<'_> {
                 return;
             }
         }
+        // semadex: a result that nobody takes stays as it is.
+        if self.is_dropped(file_id, &usage) {
+            return;
+        }
         self.read(file_id, &usage);
+    }
+
+    fn is_dropped(&self, file_id: FileId, usage: &ast::Expr) -> bool {
+        let Some(parent) = usage.syntax().parent() else {
+            return false;
+        };
+        match parent.kind() {
+            SyntaxKind::EXPR_STMT | SyntaxKind::FOR_INIT | SyntaxKind::FOR_UPDATE => true,
+            SyntaxKind::LAMBDA_EXPR => {
+                let file = base_db::source_file(self.db, file_id);
+                let lambda = ast::LambdaExpr::cast(parent).map(ast::Expr::LambdaExpr);
+                file.zip(lambda)
+                    .and_then(|(file, lambda)| {
+                        let ty = hir::Semantics::new(self.db).type_of_expr(file, &lambda)?;
+                        let platform = hir::Platform::of_file(self.db, file);
+                        hir::functional_method(self.db, platform, &ty)
+                    })
+                    .is_some_and(|method| hir::method_sig(self.db, method.id).ret == Ty::Void)
+            }
+            _ => false,
+        }
     }
 
     fn write(&mut self, file_id: FileId, assign: &ast::AssignExpr) {

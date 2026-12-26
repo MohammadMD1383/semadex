@@ -487,7 +487,9 @@ fn move_one(
                 .unwrap_or(user_package.as_str());
 
             // import 里的旧名字换成新名字（`import a.Foo;`、`import static a.Foo.BAR;`、`import a.Foo.Inner;`）
+            // semadex: `import a.Foo.Inner;` doesn't bring `Foo`.
             let mut imported = false;
+            let mut imports_part = false;
             let mut explicit: FxHashSet<String> = FxHashSet::default();
             for import in user_cu.imports() {
                 if import.is_module() {
@@ -502,7 +504,10 @@ fn move_one(
                     Some(rest) if rest.is_empty() || rest.starts_with('.') => rest,
                     _ => continue,
                 };
-                imported = true;
+                match rest.is_empty() {
+                    true => imported = true,
+                    false => imports_part = true,
+                }
                 if new_package.is_empty() {
                     // 默认包里的类无法被 import；留给用户处理
                     continue;
@@ -512,8 +517,14 @@ fn move_one(
                     format!("{new_fqn}{rest}"),
                 ));
             }
+            let simple_ref = refs.iter().any(|reference| {
+                reference.file_id == user_id
+                    && name_ref_at(db, user, reference.range)
+                        .is_some_and(|name_ref| is_simple_name_ref(&name_ref))
+            });
             // 原来同包、不需要 import 的使用者（它自己也被移动时按移动后的包算）
             if !imported
+                && (!imports_part || simple_ref)
                 && user_package == old_package
                 && user_new_package != new_package
                 && !new_package.is_empty()
@@ -534,11 +545,6 @@ fn move_one(
                     && import
                         .name()
                         .is_some_and(|import_name| import_name.text() == new_package)
-            });
-            let simple_ref = refs.iter().any(|reference| {
-                reference.file_id == user_id
-                    && name_ref_at(db, user, reference.range)
-                        .is_some_and(|name_ref| is_simple_name_ref(&name_ref))
             });
             if on_demand
                 && simple_ref

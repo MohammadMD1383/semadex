@@ -6535,8 +6535,59 @@ class Folder : Root { private fun paths(): String = "" }
 }
 
 #[test]
+fn parts_functions_and_casts_that_do_not_fit() {
+    let fixture = r#"
+//- /app/b/Lib.kt
+package b
+class Node(val size: Int)
+class Two(val name: String, val node: Node) {
+    operator fun component1(): String = name
+    operator fun component2(): Node = node
+}
+fun put(node: Node, name: String) {}
+fun <T> T.taken(block: (T) -> Unit): T = this
+//- /app/b/Use.kt
+package b
+fun parts(two: Two) { val (name, node) = two; put(name, node) }
+fun right(two: Two) { val (name, node) = two; put(node, name) }
+fun value(node: Node) = node.taken(Node(1))
+fun function(size: Int, part: (Int) -> Int) { put(part, "a") }
+fun cast(value: Any): Int = (value as? Node)?.size
+fun branches(name: String): Boolean = when (name) { "a" -> "x"; else -> true }
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+        [type-mismatch] 2: Argument type mismatch: expected `Node`, actual `String`
+        [type-mismatch] 2: Argument type mismatch: expected `String`, actual `Node`
+        [type-mismatch] 4: Argument type mismatch: expected `(T) -> Unit`, actual `Node`
+        [type-mismatch] 5: Argument type mismatch: expected `Node`, actual `(Int) -> Int`
+        [return-type-mismatch] 6: Return type mismatch: expected `Int`, actual `Int?`
+        [return-type-mismatch] 7: Return type mismatch: expected `Boolean`, actual `String`"#]],
+    );
+}
+
+#[test]
 fn what_well_known_projects_write_is_right() {
     let cases = [
+        (
+            "a parameter in the superclass's arguments isn't the member of its name",
+            r#"
+//- /app/Use.kt
+package app
+class Client
+abstract class Base(val made: Client) { val client: Client = made }
+class Mine(client: (Int) -> Client, version: Int) : Base(client(version))
+open class Socket { open fun onClose(status: Int) {} }
+class Listening : Socket() {
+    val onClose: (String) -> Unit = {}
+    fun close(status: String) = onClose(status)
+}
+fun Any?.whenPresent(block: (Any?) -> Unit) = block(this)
+fun give(value: Any?): Any? = value
+fun use() = give { 1 }
+"#,
+        ),
         (
             "guards of a when",
             r#"

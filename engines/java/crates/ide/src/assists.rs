@@ -44,9 +44,11 @@ pub(crate) use extract_interface::{extract_interface_edit, extract_interface_inf
 pub use extract_interface::{
     ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem, RefactorSeverity,
 };
-pub(crate) use invert_boolean::{invert_boolean_edit, invert_boolean_info};
+pub(crate) use invert_boolean::{
+    invert_boolean_edit, invert_boolean_info, suggest_name as inverted_name, target as boolean_at,
+};
 pub use invert_boolean::{InvertBooleanInfo, InvertBooleanKind};
-pub(crate) use refactor::group_edits;
+pub(crate) use refactor::{group_edits, list_element_removal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssistKind {

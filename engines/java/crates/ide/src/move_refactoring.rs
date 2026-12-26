@@ -560,6 +560,14 @@ fn is_source_destination(db: &dyn Db, class: ClassId) -> bool {
     })
 }
 
+/// semadex: whether `name` is a class whose source is known.
+pub(crate) fn is_source_class(db: &dyn Db, near: crate::FileId, name: &str) -> bool {
+    let sema = Semantics::new(db);
+    class_by_qualified_name(db, crate::platform_at(db, near), &sema, name)
+        .and_then(|class| class_data(db, class))
+        .is_some_and(|data| data.is_source)
+}
+
 fn class_by_qualified_name(
     db: &dyn Db,
     platform: hir::Platform,
@@ -1012,9 +1020,14 @@ fn decl_insert_at(decl: &SyntaxNode, slice_start: TextSize) -> usize {
         if let Some(annotation) = modifiers.annotations().last() {
             return rel_offset(slice_start, annotation.syntax().text_range().end());
         }
-        return rel_offset(slice_start, modifiers.syntax().text_range().start());
     }
-    rel_offset(slice_start, decl.text_range().start())
+    // semadex: after the comments that belong to it.
+    let first = decl
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| !t.kind().is_trivia() && t.kind() != SyntaxKind::DOC_COMMENT);
+    let start = first.map_or(decl.text_range().start(), |t| t.text_range().start());
+    rel_offset(slice_start, start)
 }
 
 fn slice_pos(slice_start: TextSize, offset: usize) -> TextSize {
@@ -1205,6 +1218,119 @@ fn insert_decl_text(
         ))
     })?;
     builder.add(db, target.file, TextEdit::replace(range, replacement));
+    // semadex: the constants of an enum end with a `;` before other members.
+    if let Some(body) = target.decl.body() {
+        let tokens = || {
+            let all = body.syntax().children_with_tokens();
+            all.filter(|e| !e.kind().is_trivia())
+        };
+        let is_enum = tokens().any(|e| e.kind() == SyntaxKind::ENUM_CONSTANT);
+        if is_enum && !tokens().any(|e| e.kind() == SyntaxKind::SEMICOLON) {
+            let last = tokens().filter(|e| e.kind() != SyntaxKind::R_CURLY).last();
+            if let Some(last) = last {
+                let end = last.text_range().end();
+                builder.add(db, target.file, TextEdit::insert(end, ";".to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// semadex: whether everything in `moved` and everything that uses it from outside can still see
+/// each other once it is in `package`, in the class `nest` or in none.
+fn check_still_visible(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    moved: &SyntaxNode,
+    package: &str,
+    nest: Option<ClassId>,
+) -> Result<(), String> {
+    let inside =
+        |file_id, range| file_id == file.file_id(db) && moved.text_range().contains_range(range);
+    let mut classes = Vec::new();
+    for decl in moved.descendants().filter_map(ast::TypeDecl::cast) {
+        classes.extend(sema.class_of_decl(file, &decl));
+    }
+    // What it uses of the package that it leaves.
+    for name_ref in moved.descendants().filter_map(ast::NameRef::cast) {
+        let Some(def) = sema.classify_name_ref(file, &name_ref) else {
+            continue;
+        };
+        let owner = match &def {
+            Definition::Class(class) => Some(*class),
+            Definition::Field(_) | Definition::Method(_) => def.container_class(),
+            _ => None,
+        };
+        let Some(owner) = owner.filter(|owner| !classes.contains(owner)) else {
+            continue;
+        };
+        if container_data_is_interface(db, &def) || package_of(db, owner) == package {
+            continue;
+        }
+        let hidden = match definition_flags(db, &def).visibility() {
+            Visibility::Package => true,
+            Visibility::Protected => {
+                let mut from = classes.iter().chain(&nest);
+                !from.any(|c| is_subclass_of(db, *c, owner))
+            }
+            _ => false,
+        };
+        if hidden {
+            return Err(format!(
+                "it uses `{}`, which `{package}` can't see",
+                name_ref.text()
+            ));
+        }
+    }
+    // What others use of its members.
+    let mut roots = FxHashMap::default();
+    for class in classes {
+        let Some(data) = class_data(db, class).filter(|data| !data.is_interface()) else {
+            continue;
+        };
+        let fields = data.fields.iter().enumerate().map(|(idx, field)| {
+            let idx = idx as u32;
+            (field.flags, Definition::Field(hir::FieldId { class, idx }))
+        });
+        let methods = data.methods.iter().enumerate().map(|(idx, method)| {
+            let idx = idx as u32;
+            (
+                method.flags,
+                Definition::Method(hir::MethodId { class, idx }),
+            )
+        });
+        for (flags, def) in fields.chain(methods) {
+            let visibility = flags.visibility();
+            if visibility == Visibility::Public || flags.contains(Modifiers::SYNTHETIC) {
+                continue;
+            }
+            for user in ide_db::search::find_references(db, &def) {
+                if inside(user.file_id, user.range) {
+                    continue;
+                }
+                let from = enclosing_class_at(db, sema, user.file_id, user.range, &mut roots);
+                let seen = match visibility {
+                    Visibility::Private => {
+                        from.is_some_and(|c| nest.is_some_and(|nest| same_nest(db, c, nest)))
+                    }
+                    Visibility::Protected if from.is_some_and(|c| is_subclass_of(db, c, class)) => {
+                        true
+                    }
+                    // An import has no class around it.
+                    _ => from.is_none_or(|c| package_of(db, c) == package),
+                };
+                if !seen {
+                    let name = def.name(db).unwrap_or_default();
+                    let user = base_db::source_file(db, user.file_id);
+                    let place = user.map(|f| f.name(db).to_string()).unwrap_or_default();
+                    return Err(format!(
+                        "`{place}` uses `{name}`, which it could not see then"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1536,6 +1662,33 @@ fn rewrite_static_refs(
         Some(root)
     };
 
+    // semadex: `{@link Owner#member}` and `{@link #member}` name the new owner.
+    let (_, own_range) = decl_with_doc(&source.text, moved_decl);
+    for reference in ide_db::search::find_references_with_docs(db, def) {
+        let own = reference.file_id == source.file.file_id(db)
+            && own_range.contains_range(reference.range);
+        let (Some(file), Some(root)) = (
+            base_db::source_file(db, reference.file_id).filter(|_| !own),
+            root_for(db, reference.file_id),
+        ) else {
+            continue;
+        };
+        let in_doc = root
+            .token_at_offset(reference.range.start())
+            .right_biased()
+            .is_some_and(|token| token.kind() == SyntaxKind::DOC_COMMENT);
+        let before = &file.text(db)[..usize::from(reference.range.start())];
+        let Some(before) = before.strip_suffix('#').filter(|_| in_doc) else {
+            continue;
+        };
+        let start = before.trim_end_matches(|c: char| c.is_alphanumeric() || "_$.".contains(c));
+        let range = TextRange::new(
+            TextSize::from(start.len() as u32),
+            TextSize::from(before.len() as u32),
+        );
+        builder.add(db, file, TextEdit::replace(range, qualified(target, db)));
+    }
+
     for reference in &refs {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             continue;
@@ -1834,6 +1987,9 @@ fn static_member_edit(
         )));
     }
     check_decl_access(db, &sema, source.file, &decl_syntax, &def, target_class).map_err(fail)?;
+    let package = package_of(db, target_class);
+    let nest = Some(target_class);
+    check_still_visible(db, &sema, source.file, &decl_syntax, &package, nest).map_err(fail)?;
 
     let (mut text, range) = decl_with_doc(&source.text, &decl_syntax);
     let slice_start = range.start();
@@ -1854,6 +2010,15 @@ fn static_member_edit(
     // destination is an interface (its members are implicitly public) or the source is
     // one (in a class the modifier must be written out).
     let flags = definition_flags(db, &def);
+    // semadex: only its own class can give a final field its value.
+    if let Movable::StaticField { decl, .. } = movable {
+        let blank = decl.declarators().any(|d| d.initializer().is_none());
+        if blank && has_modifier(&ast::Member::FieldDecl(decl.clone()), SyntaxKind::FINAL_KW) {
+            return Err(fail(format!(
+                "`{member_name}` gets its value in a static block, which stays where it is"
+            )));
+        }
+    }
     let widen = target_data.is_interface()
         || (source.class_data_is_interface(db) && !target_data.is_interface())
         || (flags.visibility() == Visibility::Private
@@ -1866,6 +2031,23 @@ fn static_member_edit(
     if widen {
         if let Some(edit) = visibility_edit(&text, &decl_syntax, slice_start, Visibility::Public) {
             edits.push(edit);
+        }
+    }
+    // semadex: a constant of an interface is static and final without saying so.
+    if let Movable::StaticField { decl, .. } = movable {
+        let member = ast::Member::FieldDecl(decl.clone());
+        let missing: String = [
+            ("static ", SyntaxKind::STATIC_KW),
+            ("final ", SyntaxKind::FINAL_KW),
+        ]
+        .iter()
+        .filter(|(_, kind)| !has_modifier(&member, *kind))
+        .map(|(word, _)| *word)
+        .collect();
+        let from_interface = source.class_data_is_interface(db) && !target_data.is_interface();
+        if let Some(ty) = decl.ty().filter(|_| from_interface) {
+            let at = TextRange::empty(ty.syntax().text_range().start());
+            edits.push((at, missing));
         }
     }
     apply_slice_edits(&mut text, slice_start, edits);
@@ -2049,6 +2231,8 @@ fn package_edit(
             "The file is already in this package"
         )));
     }
+    let whole = base_db::parse(db, at.file).syntax_node();
+    check_still_visible(db, &sema, at.file, &whole, destination, None).map_err(fail)?;
     let mut change =
         crate::move_class::move_to_package_checked(db, at.file.file_id(db), destination)?;
     let rename = package_rename(db, at.file, &current, destination).map_err(fail)?;
@@ -2137,7 +2321,6 @@ fn rewrite_type_refs(
     moved_file: SourceFile,
     dest: &TypeDest,
     builder: &mut Builder,
-    warnings: &mut Vec<HierarchyWarning>,
 ) {
     let def = Definition::Class(moved);
     let refs = ide_db::search::find_references_with_docs(db, &def);
@@ -2155,20 +2338,17 @@ fn rewrite_type_refs(
             .entry(reference.file_id)
             .or_insert_with(|| base_db::parse(db, file).syntax_node());
         let text = file.text(db);
-        // In a doc comment? Warn instead of guessing the segment structure.
         let token_at = root
             .token_at_offset(reference.range.start())
             .right_biased()
             .or_else(|| root.token_at_offset(reference.range.start()).left_biased());
         if token_at.is_some_and(|token| token.kind() == SyntaxKind::DOC_COMMENT) {
-            warnings.push(warning(
-                base_db::trs!(
-                    "文档注释里的引用需要手动更新",
-                    "A Javadoc reference needs a manual update"
-                ),
-                reference.file_id,
-                reference.range,
-            ));
+            // semadex: the whole name stands there; what follows it stays.
+            let before = &text[..usize::from(reference.range.start())];
+            let own = before.trim_end_matches(|c: char| c.is_alphanumeric() || "_$.".contains(c));
+            let start = TextSize::from(own.len() as u32);
+            let range = TextRange::new(start, reference.range.end());
+            builder.add(db, file, TextEdit::replace(range, dest.qualified.clone()));
             continue;
         }
         if let Some(import) = root
@@ -2197,6 +2377,19 @@ fn rewrite_type_refs(
                         }
                         break;
                     }
+                }
+                // semadex: a type that is in no other one is no static member.
+                let keyword = import
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .find(|t| t.kind() == SyntaxKind::STATIC_KW);
+                if let Some(keyword) =
+                    keyword.filter(|_| suffix.is_empty() && dest.container.is_none())
+                {
+                    let from = keyword.text_range().start();
+                    let range = TextRange::new(from, name_range.start());
+                    builder.add(db, file, TextEdit::replace(range, String::new()));
                 }
                 builder.add(
                     db,
@@ -2374,6 +2567,9 @@ fn type_to_class_edit(
         target_class,
     )
     .map_err(fail)?;
+    let package = package_of(db, target_class);
+    let moved = at.decl.syntax();
+    check_still_visible(db, &sema, at.file, moved, &package, Some(target_class)).map_err(fail)?;
     check_outer_instance_refs(db, &sema, at)?;
     check_refs_can_access_target(
         db,
@@ -2416,7 +2612,7 @@ fn type_to_class_edit(
         }
     }
     apply_slice_edits(&mut text, slice_start, edits);
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     remove_decl(&mut builder, db, at.file, &at.text, at.decl.syntax());
     add_imports_for_nodes(
         db,
@@ -2442,7 +2638,6 @@ fn type_to_class_edit(
         at.file,
         &dest,
         &mut builder,
-        &mut warnings,
     );
     Ok((builder.finish(), warnings))
 }
@@ -2477,6 +2672,24 @@ fn check_outer_instance_refs(
             }
         }
     }
+    // semadex: what the enclosing classes inherit is theirs too, and so are their inner classes.
+    let mut outers = vec![outer];
+    while let Some(next) = outers
+        .last()
+        .and_then(|class| class_data(db, *class)?.outer.clone())
+        .and_then(|name| {
+            sema.class_by_binary_name(hir::Platform::of_class(db, outer), name.as_str())
+        })
+    {
+        outers.push(next);
+    }
+    let inherited = |class: ClassId| {
+        class != at.class
+            && !hir::all_supers(db, at.class).contains(&class)
+            && outers
+                .iter()
+                .any(|outer| hir::all_supers(db, *outer).contains(&class))
+    };
     for name_ref in at
         .decl
         .syntax()
@@ -2486,7 +2699,39 @@ fn check_outer_instance_refs(
         let Some(def) = sema.classify_name_ref(at.file, &name_ref) else {
             continue;
         };
-        if def.container_class() != Some(outer) {
+        let made = match def {
+            Definition::Class(class) => Some(class),
+            Definition::Method(method) if name_ref.text() != "this" => {
+                let own = class_data(db, method.class);
+                own.and_then(|d| d.methods.get(method.idx as usize).map(|m| m.is_constructor))
+                    .filter(|made| *made)
+                    .map(|_| method.class)
+            }
+            _ => None,
+        };
+        if let Some(class) = made {
+            let is_inner = class != at.class
+                && class_data(db, class).is_some_and(|data| {
+                    data.kind == hir::ClassKind::Class && !data.flags.is_static()
+                })
+                && class_data(db, class)
+                    .and_then(|data| data.outer.clone())
+                    .is_some_and(|name| outers.iter().any(|o| *o.binary_name(db) == *name));
+            if is_inner {
+                return Err(fail(format!(
+                    "`{}` needs the enclosing instance of this inner class",
+                    name_ref.text()
+                )));
+            }
+            continue;
+        }
+        let owner = def.container_class();
+        let qualified = name_ref.syntax().parent().is_some_and(|p| {
+            ast::FieldAccess::can_cast(p.kind())
+                || ast::MethodCall::cast(p).is_some_and(|call| call.receiver().is_some())
+        });
+        let is_theirs = owner.is_some_and(|c| outers.contains(&c) || (!qualified && inherited(c)));
+        if !is_theirs {
             continue;
         }
         let flags = definition_flags(db, &def);
@@ -2717,6 +2962,8 @@ fn type_to_new_file_edit(
     )
     .map_err(fail)?;
     check_new_file_access(db, &sema, at)?;
+    let own = package_of(db, at.class);
+    check_still_visible(db, &sema, at.file, at.decl.syntax(), &own, None).map_err(fail)?;
     let simple = class_data(db, at.class)
         .map(|data| data.name.to_string())
         .unwrap_or_default();
@@ -2801,7 +3048,7 @@ fn type_to_new_file_edit(
     };
     let content = format!("{package_line}{imports_block}{decl_text}");
     let mut builder = Builder::default();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     remove_decl(&mut builder, db, at.file, &at.text, at.decl.syntax());
     builder
         .creates
@@ -2820,7 +3067,6 @@ fn type_to_new_file_edit(
         at.file,
         &dest,
         &mut builder,
-        &mut warnings,
     );
     Ok((builder.finish(), warnings))
 }
@@ -4036,7 +4282,13 @@ fn instance_method_edit(
                     .is_some_and(|found| found.syntax().text_range() == reference.range)
             })
             .map(|call| call.syntax().text_range());
-        if is_nested_call(reference.file_id, reference.range)
+        // semadex: `this::method` says nothing of the other object.
+        let in_reference = name_ref
+            .syntax()
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::METHOD_REF);
+        if in_reference
+            || is_nested_call(reference.file_id, reference.range)
             || contains_nested_call(reference.file_id, reference.range, own_call_range)
         {
             warnings.push(warning(

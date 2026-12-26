@@ -251,7 +251,7 @@ fn file_moves_to_another_package() {
 //- /app/Dog.java
 package app;
 public class Dog {
-    int bark() { return 1; }
+    public int bark() { return 1; }
 }
 //- /app/Main.java
 package app;

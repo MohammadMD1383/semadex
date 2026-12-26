@@ -38,6 +38,9 @@ mod move_class;
 mod move_refactoring;
 #[cfg(test)]
 mod move_refactoring_tests;
+mod named_refactorings;
+#[cfg(test)]
+mod named_refactorings_tests;
 mod navigation;
 mod references;
 mod rename;
@@ -112,6 +115,7 @@ pub use crate::{
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     module_names::locate_module_declaration,
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
+    named_refactorings::{NamedChange, NamedRefactoring},
     navigation::{NavFile, NavigationTarget},
     references::{
         AccessKind, FindUsages, HighlightedRange, LibraryTarget, ReferenceItem, UsageKind,
@@ -1019,6 +1023,20 @@ impl Analysis {
         name: &str,
     ) -> Cancellable<Result<SourceChange, String>> {
         self.with_db(|db| assists::with_name(db, range, assist, name))
+    }
+
+    /// semadex: the refactorings of the declaration at a place that are told what to do by a name.
+    pub fn named_refactorings(&self, position: FilePosition) -> Cancellable<Vec<NamedRefactoring>> {
+        self.with_db(|db| named_refactorings::offered(db, position))
+    }
+
+    pub fn named_change(
+        &self,
+        position: FilePosition,
+        id: &str,
+        name: Option<&str>,
+    ) -> Cancellable<Result<NamedChange, String>> {
+        self.with_db(|db| named_refactorings::change(db, position, id, name))
     }
 
     /// 提取接口对话框的数据：候选接口名、包和可以提取的方法。

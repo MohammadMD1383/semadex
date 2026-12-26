@@ -79,8 +79,7 @@ impl Types<'_> {
                     Fit::Unknown
                 }
             }
-            // semadex: a text or a number is no function.
-            (Ty::Class(value), Ty::Function(_)) if self.is_final(value.class) => Fit::No,
+            (Ty::Class(value), Ty::Function(_)) if self.is_no_function(value) => Fit::No,
             (Ty::Class(_), Ty::Function(_)) => Fit::Unknown,
             (Ty::Class(value_class), Ty::Class(expected_class)) => {
                 self.class_fits(value_class, expected_class)
@@ -88,6 +87,18 @@ impl Types<'_> {
             (_, Ty::Nothing { .. }) => Fit::No,
             _ => Fit::Unknown,
         }
+    }
+
+    /// semadex: whether no value of `class` is a function. An `Any` may be one
+    /// that a smart cast tells.
+    fn is_no_function(&self, class: &ClassType) -> bool {
+        !self.is_any(class)
+            && self.hierarchy_complete(class.class)
+            && self.function_supertype(class).is_none()
+            && !self
+                .all_supertypes(class)
+                .iter()
+                .any(|supertype| self.may_be_function_type(supertype))
     }
 
     /// semadex: whether no function value is one of `class`: a Kotlin class

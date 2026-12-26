@@ -504,6 +504,24 @@ impl<'db> Inferrer<'db> {
         self.result.unsafe_calls.push(call);
     }
 
+    pub(super) fn argument_mismatch_count(&self) -> usize {
+        self.result.argument_mismatches.len()
+    }
+
+    /// semadex: takes back what was said of a call that means something else:
+    /// the calls after the first `kept`, and its `arguments`.
+    pub(super) fn retract_mismatches(
+        &mut self,
+        kept: usize,
+        arguments: &[super::call::Argument<'_>],
+    ) {
+        self.result.argument_mismatches.truncate(kept);
+        for written in arguments.iter().filter_map(|argument| argument.written) {
+            let start = written.start_byte() as u32;
+            self.result.type_mismatches.remove(&start);
+        }
+    }
+
     pub(super) fn record_type_mismatch(
         &mut self,
         start: u32,
@@ -1333,7 +1351,14 @@ impl<'db> Inferrer<'db> {
         for child in named_children(node) {
             match child.kind() {
                 "primary_constructor" => self.constructor_parameters(child),
-                "delegation_specifier" | "delegation_specifiers" => self.delegation(child),
+                "delegation_specifier" | "delegation_specifiers" => {
+                    // semadex: there is no `this` of the class yet, only the
+                    // statics of a Java superclass.
+                    let has_statics = is_local || self.extends_java(node);
+                    let this = (!has_statics).then(|| self.receivers.pop()).flatten();
+                    self.delegation(child);
+                    self.receivers.extend(this);
+                }
                 "class_body" | "enum_class_body" => self.class_body(child),
                 _ => {}
             }
@@ -1345,6 +1370,15 @@ impl<'db> Inferrer<'db> {
         for _ in 0..pushed {
             self.pop_receiver();
         }
+    }
+
+    fn extends_java(&self, class: SyntaxNode<'_>) -> bool {
+        self.item_of(class).is_some_and(|class| {
+            self.types
+                .all_supertypes(&self.types.self_type(class))
+                .iter()
+                .any(|supertype| crate::members::is_java(self.db, supertype.class))
+        })
     }
 
     fn remember_local_class(&mut self, class: SyntaxNode<'_>) {
@@ -1988,14 +2022,21 @@ impl<'db> Inferrer<'db> {
                         }
                     }
                 }
-                "multi_variable_declaration" => self.destructure(child, &value_type, kind),
+                "multi_variable_declaration" => self.destructure(child, &value_type, kind, certain),
                 _ => {}
             }
         }
     }
 
-    /// `(a, b)` of a value: each gets its `componentN()`.
-    pub(super) fn destructure(&mut self, node: SyntaxNode<'_>, value: &Ty, kind: LocalKind) {
+    /// `(a, b)` of a value: each gets its `componentN()`. semadex: whose types
+    /// are the compiler's when the value's is, `certain`.
+    pub(super) fn destructure(
+        &mut self,
+        node: SyntaxNode<'_>,
+        value: &Ty,
+        kind: LocalKind,
+        certain: bool,
+    ) {
         let variables: Vec<SyntaxNode<'_>> = named_children(node)
             .filter(|child| child.kind() == "variable_declaration")
             .collect();
@@ -2026,12 +2067,16 @@ impl<'db> Inferrer<'db> {
                     receiver: value.clone(),
                 });
             }
+            let certain = certain || written.is_some();
             let ty = written.or(given).unwrap_or(Ty::Unknown);
             if let Some(name) =
                 named_children(variable).find(|part| part.kind() == "simple_identifier")
                 && self.text(name) != "_"
             {
-                self.declare_node(name, ty, kind);
+                let local = self.declare_node(name, ty.clone(), kind);
+                if certain {
+                    self.mark_certain_if_known(local, &ty);
+                }
             }
         }
     }

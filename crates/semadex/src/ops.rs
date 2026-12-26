@@ -964,6 +964,7 @@ impl Call<'_> {
             }
             a["data"]["newName"] = json!(name);
         }
+        let declaration = a["data"]["declaration"].clone();
         if a.get("edit").is_none() {
             a = s.query("codeAction/resolve", a)?;
         }
@@ -973,7 +974,26 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
+        if !declaration.is_null() {
+            self.refuse_foreign_uses(&s, &path, &declaration)?;
+        }
         self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, std::slice::from_ref(&s), &path)
+    }
+
+    /// The engine changes only its own language, so code of the other one must not use the declaration.
+    fn refuse_foreign_uses(&self, s: &Arc<Session>, path: &Path, declaration: &Value) -> Result<()> {
+        let Some((_, writer)) = self.ws.pair(s)? else {
+            return Ok(());
+        };
+        let p = json!({"textDocument": {"uri": text::uri(path)}, "position": declaration, "context": {"includeDeclaration": false}});
+        let uses = writer.query("textDocument/references", p)?;
+        let foreign = |u: &Value| s.spec.language_of(&text::path_of(u["uri"].as_str()?)?).is_none().then(|| u.clone());
+        let Some(first) = uses.as_array().into_iter().flatten().find_map(foreign) else {
+            return Ok(());
+        };
+        let place = self.location(&first["uri"], &first["range"], &mut Lines::default());
+        let (file, line) = (place["path"].as_str().unwrap_or(""), &place["line"]);
+        Err(Error::usage(format!("{file}:{line} uses it and would not be changed with it")))
     }
 
     /// Like `finish`, and says what the change broke in the files it touched.

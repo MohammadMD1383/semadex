@@ -182,6 +182,17 @@ List every change to engine code here, so upstream fixes can still be merged.
     `project-model/src/generators.rs`: modules whose build writes sources, for a build that can't be asked;
     `convention.rs`: platform tests see `commonTest`. `ide/src/diagnostics/`: names that a missing library or an
     unbuilt source may have.
+- `java/crates/ide/src/named_refactorings.rs`, `change_signature/written.rs`: the refactorings that editors have
+  dialogs for (change signature, parameter object, move, push down, pull up, extract superclass, invert boolean), and safe
+  delete, take their input as one line of text. `java-analyzer/src/handlers.rs` offers them as code actions to semadex only.
+  What applying them at random to real projects and compiling showed is corrected in `change_signature.rs`,
+  `move_refactoring.rs`, `move_class.rs`, `hierarchy_refactor.rs`, `extract_superclass.rs` and `assists/invert_boolean.rs`:
+  calls through method references, `super` calls of overrides, visibility after a move, Javadoc references, blank finals,
+  imports of nested classes, abstract members that subclasses would lack. Three of upstream's own tests moved a method
+  that others then could not see; their methods are `public` now.
+- `kotlin/crates/hir-ty/src/infer/`: more errors: the parts of `val (a, b) = …`, arguments of generic functions, a class
+  where a function goes and the reverse, nullable results of `as?`. A property of function type is called when the
+  function of its name doesn't take the arguments, and a class has no `this` in its superclass's arguments.
 - `kotlin/crates/hir-ty/src/infer/call.rs` (`value_before_reference`): the bare name in `name::function` can be a value, so a
   rename and a search for usages see it.
 - `java/crates/java-analyzer/src/handlers.rs` (`diagnostics_of_all`): the check of a whole project uses up to four threads.

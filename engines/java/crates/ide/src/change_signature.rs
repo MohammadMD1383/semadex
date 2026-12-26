@@ -37,6 +37,7 @@ use syntax::{
 };
 
 mod parameter_object;
+mod written;
 
 use parameter_object::Pack;
 pub(crate) use parameter_object::{
@@ -45,6 +46,7 @@ pub(crate) use parameter_object::{
 pub use parameter_object::{
     IntroduceParameterObjectKind, IntroduceParameterObjectRequest, ParameterObjectInfo,
 };
+pub(crate) use written::{change_to, signature};
 
 use crate::{
     navigation::{all_subclasses, diamond_anonymous_overrides_by_key},
@@ -812,7 +814,7 @@ pub(crate) fn change_signature(
     if old.is_ctor != new.is_ctor || old.same_as(&new) {
         return None;
     }
-    let change = Refactoring::new(db, file, &decl, &old, &new).and_then(|r| r.run());
+    let change = Refactoring::new(db, file, &decl, &old, &new, false).and_then(|r| r.run());
     if change.as_ref().is_ok_and(|c| c.is_empty()) {
         return None;
     }
@@ -1031,7 +1033,7 @@ pub(crate) fn change_signature_edit(
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
 ) -> Result<SourceChange, String> {
-    change_signature_edit_with(db, position, request, None)
+    change_signature_edit_with(db, position, request, None, false)
 }
 
 /// `pack` 不为空时是 Introduce Parameter Object：请求里新增的那个形参由 `pack` 里的实参打包而成。
@@ -1040,6 +1042,8 @@ fn change_signature_edit_with(
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
     pack: Option<&Pack>,
+    // semadex: a parameter of another name is another one, never a renamed one.
+    by_name: bool,
 ) -> Result<SourceChange, String> {
     let file = base_db::source_file(db, position.file_id)
         .ok_or_else(|| base_db::tr!("找不到这个文件", "The file could not be found"))?;
@@ -1157,6 +1161,7 @@ fn change_signature_edit_with(
     }
     let mapping_of = |new: &Sig| match pack {
         Some(pack) => pack.mapping(old.params.len()),
+        None if by_name => written::same_names(&old.params, &new.params),
         None => map_params(&old.params, &new.params),
     };
     // 已有形参上的注解和 `final` 不在对话框里，重建声明时按名字 / 位置保留。
@@ -1209,7 +1214,10 @@ fn change_signature_edit_with(
         .unwrap_or_else(|| header.end());
     let range = TextRange::new(header.start(), end);
     let current = &file.text(db)[usize::from(range.start())..usize::from(range.end())];
-    let mut refactoring = Refactoring::new(db, file, &decl, &old, &new)?;
+    let mut refactoring = Refactoring::new(db, file, &decl, &old, &new, true)?;
+    if by_name {
+        refactoring.mapping = mapping.clone();
+    }
     if let Some(pack) = pack {
         refactoring.mapping = mapping;
         refactoring.pack = Some(pack.clone());
@@ -1256,6 +1264,8 @@ impl<'a> Refactoring<'a> {
         decl: &SyntaxNode,
         old: &'a Sig,
         new: &'a Sig,
+        // semadex: whether the declaration still has the old signature.
+        untouched: bool,
     ) -> Result<Refactoring<'a>, String> {
         let not_found = || {
             base_db::tr!(
@@ -1287,7 +1297,10 @@ impl<'a> Refactoring<'a> {
         let private = method_data.flags.visibility() == Visibility::Private;
         let overridable = !method_data.is_constructor && !method_data.flags.is_static() && !private;
         let mut family = vec![method];
-        if overridable {
+        if overridable && untouched {
+            let all = crate::rename::method_family(db, method);
+            family.extend(all.into_iter().filter(|m| *m != method));
+        } else if overridable {
             family.extend(old_family(db, method, &old.name, &old_tys));
         }
         for member in &family[1..] {
@@ -1444,10 +1457,15 @@ impl<'a> Refactoring<'a> {
                 continue;
             }
             for ctor in ctors {
-                if ctor
+                // semadex: the call is in a statement of the body.
+                let calls = ctor
                     .syntax()
-                    .children()
-                    .any(|node| node.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+                    .descendants()
+                    .filter(|node| node.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL);
+                let own = Some(ctor.clone());
+                if calls
+                    .map(|call| call.ancestors().find_map(ast::ConstructorDecl::cast))
+                    .any(|of| of == own)
                 {
                     continue;
                 }
@@ -1836,10 +1854,23 @@ impl<'a> Refactoring<'a> {
         }
         for file in self.search_files() {
             db.unwind_if_revision_cancelled();
-            if !file.text(db).contains("->") {
+            let text = file.text(db);
+            if !text.contains("->") && !text.contains("::") {
                 continue;
             }
             let root = base_db::parse(db, file).syntax_node();
+            // semadex: what a method reference stands for takes the old parameters.
+            for reference in root.descendants().filter_map(ast::MethodRef::cast) {
+                let offset = reference.syntax().text_range().start();
+                let expr = ast::Expr::MethodRef(reference);
+                let method = self.sema.type_of_expr(file, &expr).and_then(|ty| {
+                    hir::functional_method(db, hir::Platform::of_file(db, file), &ty)
+                });
+                let is_ours = method.is_some_and(|m| self.family.contains(&m.id));
+                if is_ours && !self.params_unchanged() {
+                    return Err(method_ref_error(db, file, offset));
+                }
+            }
             for lambda in root.descendants().filter_map(ast::LambdaExpr::cast) {
                 let expr = ast::Expr::LambdaExpr(lambda.clone());
                 let Some(ty) = self.sema.type_of_expr(file, &expr) else {
@@ -2631,6 +2662,15 @@ impl<'a> Refactoring<'a> {
         let name = &self.new.params[j].name;
         let ty = &self.new_tys[j];
         let offset = call.text_range().start();
+        // semadex: an override hands on what it is given.
+        let file_id = file.file_id(db);
+        let in_override = self
+            .rewritten_decls
+            .iter()
+            .any(|(f, range)| *f == file_id && range.contains(offset));
+        if in_override && call.text().to_string().starts_with("super.") {
+            return name.clone();
+        }
         // 对话框为新增形参填的默认值优先
         if let Some(default) = &self.new.params[j].default {
             if !default.trim().is_empty() {
@@ -2638,12 +2678,7 @@ impl<'a> Refactoring<'a> {
             }
         }
         // 在一个同样加上了这个形参的覆写方法里（比如 `super.f(...)`）：直接传它
-        let file_id = file.file_id(db);
-        if self
-            .rewritten_decls
-            .iter()
-            .any(|(f, range)| *f == file_id && range.contains(offset))
-        {
+        if in_override {
             return name.clone();
         }
         if let Some(body) = self.sema.body_of(file, call) {

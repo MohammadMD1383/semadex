@@ -378,7 +378,7 @@ pub(crate) fn introduce_parameter_object_edit(
         exceptions: old.throws.clone().unwrap_or_default(),
     };
     let mut change =
-        change_signature_edit_with(db, position, &signature, Some(&pack)).map_err(fail)?;
+        change_signature_edit_with(db, position, &signature, Some(&pack), false).map_err(fail)?;
     let text = class_text(
         &root,
         &old.params,
