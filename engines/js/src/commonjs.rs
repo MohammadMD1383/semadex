@@ -48,14 +48,21 @@ fn declared_in_js(e: &Engine, p: &Value) -> Result<Option<(String, Vec<Value>)>,
         twins.extend(twin.map(|(_, name)| json!({"uri": uri, "range": text::range(&source, name, name + word.len())})));
     }
     declared.extend(twins);
-    let js = !word.is_empty() && declared.iter().any(|d| d["uri"].as_str().is_some_and(is_js));
+    // What ECMAScript modules export, TypeScript finds by itself.
+    let mut asked = declared.iter().filter_map(|d| d["uri"].as_str()).filter(|u| is_js(u));
+    let js = !word.is_empty() && asked.any(|u| e.text(u).is_some_and(|t| t.contains("exports") || !crate::untyped::pairs(u, &t, Some(&word)).is_empty()));
     Ok(js.then_some((word, declared)))
 }
 
 /// Mentions of `word` in JavaScript files that resolve to one of `declared` and are not `known`.
 fn missing(e: &Engine, word: &str, declared: &[Value], known: &[Value]) -> Result<Vec<Value>, Value> {
     let mut out = Vec::new();
-    for file in e.files_mentioning(word) {
+    // Asking for each mention in, say, the test data of a formatter would take minutes.
+    let mut files = e.files_connected(word);
+    files.extend(declared.iter().filter_map(|d| text::path_of(d["uri"].as_str()?)));
+    files.sort();
+    files.dedup();
+    for file in files {
         let uri = text::uri(&file);
         let Some(source) = e.text(&uri).filter(|_| is_js(&uri)) else { continue };
         for at in text::mentions(&source, word) {

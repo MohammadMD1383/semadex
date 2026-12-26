@@ -8,7 +8,7 @@ use crate::{Engine, failure, text};
 use serde_json::Value;
 use std::ops::Range;
 use tsrs_ast::{self as ast, Kind, Node};
-use tsrs_checker::TypeFlags;
+use tsrs_checker::{ContextFlags, TypeFlags};
 use tsrs_core::P;
 
 pub const ID: &str = "invert-boolean";
@@ -201,15 +201,37 @@ fn results(f: &File, function: P<Node>, out: &mut Turns) -> Result<(), Refusal> 
     empty.map_or(Ok(()), |l| Err(format!("line {l} returns nothing")))
 }
 
+/// Whether an object goes to a function whose types say nothing about this property of it.
+fn is_handed_out(f: &mut File, property: P<Node>, name: &str) -> bool {
+    let Some(object) = property.parent() else { return false };
+    let mut outer = object;
+    while let Some(p) = outer.parent().filter(|p| {
+        matches!(p.kind(), Kind::PropertyAssignment | Kind::ObjectLiteralExpression | Kind::ArrayLiteralExpression | Kind::ParenthesizedExpression | Kind::ConditionalExpression)
+    }) {
+        outer = p;
+    }
+    let argument = outer.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::NewExpression) && c.expression() != Some(outer));
+    if !argument {
+        return false;
+    }
+    let wanted = f.checker.get_contextual_type_exported(object, ContextFlags::None).filter(|t| !t.flags().intersects(TypeFlags::AnyOrUnknown));
+    let Some(t) = wanted else { return true };
+    let all = if t.flags().intersects(TypeFlags::Union) { t.types().to_vec() } else { vec![t] };
+    !all.into_iter().any(|t| f.checker.get_property_of_type_exported(t, name).is_some())
+}
+
 /// Everything about one mention of the name.
 fn mention(e: &Engine, f: &mut File, n: P<Node>, of: &Target, out: &mut Turns) -> Result<(), Refusal> {
     let Target { new, member, called } = of;
-    let here = || place(e, f, n);
-    let rename = |text: &str| Edit { at: f.start(n)..f.end(n), text: text.to_owned() };
     let Some(p) = n.parent() else { return Ok(()) };
     if n.kind() == Kind::StringLiteral {
-        return Err(format!("{} names it in a text", here()));
+        return Err(format!("{} names it in a text", place(e, f, n)));
     }
+    if *member && matches!(p.kind(), Kind::PropertyAssignment | Kind::ShorthandPropertyAssignment) && is_handed_out(f, p, n.text()) {
+        return Err(format!("{} hands it to code that reads it by its name, and that isn't known here", place(e, f, n)));
+    }
+    let here = || place(e, f, n);
+    let rename = |text: &str| Edit { at: f.start(n)..f.end(n), text: text.to_owned() };
     match p.kind() {
         Kind::ImportSpecifier | Kind::ExportSpecifier => {
             if f.slice(p).contains(" as ") {
@@ -337,6 +359,9 @@ pub fn invert(e: &Engine, uri: &str, start: &Value, usages: &Usages, new: &str) 
     .ok_or_else(gone)?;
     let mut out = Vec::new();
     for (file, places) in &usages.files {
+        if file.contains("/node_modules/") || !file.starts_with("file:") {
+            return Err(failure("a package declares it, which can't be changed here"));
+        }
         let edits = with_file(e, file, |f| {
             let mut turns = Turns::default();
             let nodes: Vec<P<Node>> = places.iter().filter_map(|p| super::node_at(f, &bytes(f.text, p))).collect();

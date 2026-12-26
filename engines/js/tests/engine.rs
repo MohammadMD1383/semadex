@@ -1412,6 +1412,14 @@ fn a_boolean_means_the_opposite() {
     let now = across(&[("a.ts", &files[0].1.replace("«»", "")), files[1]], "a.ts", "isOpen", "Invert boolean", "isClosed").unwrap();
     assert_eq!(now["a.ts"], "export function isClosed(n: number): boolean {\n  if (n > 3) return false;\n  return n !== 1;\n}\n");
     assert_eq!(now["b.ts"], "import { isClosed } from \"./a\";\nexport const x = !isClosed(1) ? 1 : 2;\nexport const y = isClosed(2);\n");
+
+    let refused = |code: &str| across(&[("a.ts", code), ("node_modules/lib/index.d.ts", "export function set(o: { open: boolean }): void;\n"), ("node_modules/lib/package.json", r#"{"name": "lib", "types": "index.d.ts"}"#)], "a.ts", "open", "Invert boolean", "closed").unwrap_err();
+    assert!(refused("declare const lib: any;\nlib.set({ open: true });\n").contains("isn't known here"));
+    assert!(refused("function set(name: string, o: {}) { return [name, o]; }\nset(\"a\", { open: true });\n").contains("isn't known here"));
+    assert!(refused("import { set } from \"lib\";\nset({ open: true });\n").contains("a package"));
+    let own = "function set(o: string | { open: boolean }) { return o; }\nset({ open: true });\n";
+    let now = across(&[("a.ts", own)], "a.ts", "open", "Invert boolean", "closed").unwrap();
+    assert_eq!(now["a.ts"], "function set(o: string | { closed: boolean }) { return o; }\nset({ closed: false });\n");
 }
 
 #[test]
@@ -2785,6 +2793,15 @@ fn a_require_can_be_selected() {
     let range = json!({"start": {"line": 0, "character": 10}, "end": {"line": 0, "character": 17}});
     let r = e.answer("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.js")}, "range": range, "context": {"diagnostics": []}}));
     assert!(r["error"].is_null(), "{r}");
+}
+
+#[test]
+fn types_in_comments_are_no_statements() {
+    let code = "«/** @typedef {{ a: 1 }} A */\n\n/** @type {A} */\nconst x = { a: 1 };\nx.a;\n»x;\n";
+    let out = refactor("a.js", code, "Extract to function in module").unwrap();
+    assert!(out.starts_with("/** @typedef {{ a: 1 }} A */\n\nconst x = fresh();") && out.contains("    /** @type {A} */\n    const x = { a: 1 };\n    x.a;\n"), "{out}");
+    let between = "«const x = 1;\n/** @typedef {{ a: 1 }} A */\nx;\n»/** @type {A} */\nexport let y;\n";
+    assert!(refactor("a.js", between, "Extract").unwrap_err().contains("declares types"));
 }
 
 #[test]

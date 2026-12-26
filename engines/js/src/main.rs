@@ -443,11 +443,20 @@ impl Engine {
         self.projects.lock().unwrap().all_mentioning(self.root(), word)
     }
 
+    /// Those of them that can have the name from another file.
+    pub fn files_connected(&self, word: &str) -> Vec<PathBuf> {
+        self.projects.lock().unwrap().connected(self.root(), word)
+    }
+
     /// Loads the projects that mention the name at a position.
     pub fn load_projects_around(&self, p: &Value) {
         let Some(t) = p["textDocument"]["uri"].as_str().and_then(|u| self.text(u)) else { return };
         let word = text::word_at(&t, text::offset(&t, &p["position"]));
-        self.load_projects_with(word, true);
+        // What a script declares is there for all other scripts.
+        let is_script = !["import", "export", "require"].iter().any(|w| t.contains(w));
+        if !word.is_empty() {
+            self.load(|projects| projects.mentioning(self.root(), word, true, is_script));
+        }
         // Another project may know it by another name only.
         self.load(|projects| projects.by_other_names(self.root(), word));
     }
@@ -458,7 +467,7 @@ impl Engine {
         if word.is_empty() {
             return;
         }
-        self.load(|projects| projects.mentioning(self.root(), word, whole));
+        self.load(|projects| projects.mentioning(self.root(), word, whole, true));
     }
 
     /// Loads the projects of some files.
