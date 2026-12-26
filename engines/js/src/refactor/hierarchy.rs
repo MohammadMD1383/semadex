@@ -316,6 +316,12 @@ pub struct Code {
     pub removed: Vec<Edit>,
 }
 
+impl Code {
+    pub fn first(&self) -> Option<&str> {
+        self.fields.iter().chain(&self.methods).next().map(String::as_str)
+    }
+}
+
 /// The members as they stand in a class whose members have this indentation.
 pub fn code(f: &mut File, c: &Chosen, indent: &str) -> Result<Code, Refusal> {
     let names = c.names(f);

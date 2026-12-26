@@ -1361,6 +1361,25 @@ fn members_go_to_the_classes_below() {
 }
 
 #[test]
+fn a_method_needs_no_object() {
+    let a = "export class A {\n  /** Why. */\n  private async b(n: number) {\n    return n;\n  }\n\n  c() {\n    return [1].map(this.b);\n  }\n\n  sum(a: number) {\n    return a + 1;\n  }\n\n  static join(a: string) {\n    return a + \"!\";\n  }\n}\n";
+    let files = [("a.ts", a), ("b.ts", "import type { A } from \"./a\";\nexport const x = (a: { a: A }) => a.a.sum(1);\n"), ("c.ts", "import { A } from \"./a\";\nexport const x = A.join(\"\");\n")];
+    let now = across(&files, "a.ts", "b(n", "Make '", "").unwrap();
+    assert!(now["a.ts"].contains("  /** Why. */\n  private static async b(n: number)") && now["a.ts"].contains(".map(A.b)"), "{now:?}");
+    let now = across(&files, "a.ts", "sum(", "Make '", "").unwrap();
+    assert!(now["a.ts"].contains("  static sum(a: number)"), "{now:?}");
+    assert_eq!(now["b.ts"], "import { A } from \"./a\";\nexport const x = (a: { a: A }) => A.sum(1);\n");
+    let now = across(&files, "a.ts", "join", "Convert static", "").unwrap();
+    assert!(now["a.ts"].ends_with("    return a + 1;\n  }\n}\n\nexport function join(a: string) {\n  return a + \"!\";\n}\n"), "{now:?}");
+    assert_eq!(now["c.ts"], "import { join } from \"./a\";\nexport const x = join(\"\");\n");
+    let refused = |a: &str, name: &str| across(&[("a.ts", a)], "a.ts", name, "Make '", "").unwrap_err();
+    assert_eq!(refused(a, "c()"), "line 8 uses `this`");
+    assert!(refused("interface I { b(): void }\nclass A implements I {\n  b() {}\n}\n", "b() {}").contains("`I` asks for it"));
+    assert!(refused("class A {\n  b() {}\n}\nclass B extends A {\n  b() {}\n}\n", "b() {}").contains("a.ts:5 declares it too"));
+    assert!(refused("class A {\n  b() {}\n}\nnew A().b();\n", "b() {}").contains("does something"));
+}
+
+#[test]
 fn a_boolean_means_the_opposite() {
     let files = [
         ("a.ts", "export function «»isOpen(n: number): boolean {\n  if (n > 3) return true;\n  return n === 1;\n}\n"),

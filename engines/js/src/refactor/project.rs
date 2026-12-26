@@ -5,6 +5,7 @@
 use super::extract::{above, begins_line};
 use super::fixes::at;
 use super::scope::{self, Facts};
+use super::statics;
 use super::{Edit, File, Refactoring, inline_function, invert, prototype, Refusal, bytes, changes, offset, with_file};
 use crate::{Answer, Engine, commonjs, failure, text};
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ pub const OBJECT: &str = "one-object";
 pub const CLASS: &str = "to-class";
 
 pub fn offered(f: &mut File, range: &Range<usize>, name: Option<&str>) -> Vec<Refactoring> {
-    let mut out: Vec<Refactoring> = invert::offered(f, range, name).into_iter().collect();
+    let mut out: Vec<Refactoring> = invert::offered(f, range, name).into_iter().chain(statics::offered(f, range)).collect();
     let Some(n) = name_at(f, range) else { return out };
     let what = f.slice(n);
     let add = |title: String, kind, id: &str, new_name, outcome: Result<(), Refusal>| Refactoring { title, kind, id: id.into(), new_name, outcome: outcome.map(|()| Vec::new()) };
@@ -141,6 +142,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
         INLINE => inline_function::inline(e, uri, &start, &usages)?,
         CLASS => prototype::convert(e, uri, &start, &usages)?,
         invert::ID => invert::invert(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
+        statics::STATIC | statics::FUNCTION => statics::convert(e, uri, &start, &usages, id)?,
         OBJECT => to_object(e, uri, &start, &usages)?,
         _ => signature(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
     };

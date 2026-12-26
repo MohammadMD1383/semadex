@@ -326,7 +326,8 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
   `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
-  interface (from a class), extract members to a new superclass or pull them up to the one there is, push them down to the subclasses, invert a boolean,
+  interface (from a class), extract members to a new superclass or pull them up to the one there is, push them down to the subclasses, make a method
+  static, turn a static method into a function, invert a boolean,
   take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
   `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property

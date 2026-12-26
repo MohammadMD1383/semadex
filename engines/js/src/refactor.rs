@@ -30,6 +30,7 @@ mod rewrite;
 pub mod rules;
 mod scope;
 pub mod shape;
+mod statics;
 mod suspect;
 mod types;
 pub mod typescript;
@@ -342,7 +343,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     if id == exports::ID {
         return Some(exports::resolve(e, action));
     }
-    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS | invert::ID) {
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS | invert::ID | statics::STATIC | statics::FUNCTION) {
         return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {
