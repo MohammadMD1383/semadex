@@ -42,6 +42,9 @@ pub struct Session {
     /// Where the stubs this engine reads are, if it reads any.
     pub stubs_dir: Option<PathBuf>,
     pub stubs: Mutex<crate::stubs::State>,
+    /// What the last check of the whole project gave by URI, with the engine's name for it: asked
+    /// again, the engine says which of it still holds and works out only the rest.
+    pub reports: Mutex<HashMap<String, (Value, Vec<Value>)>>,
 }
 
 /// Every file under `root` that git would show and `keep` accepts.
@@ -97,6 +100,7 @@ impl Session {
             loaded_mb: Default::default(),
             stubs_dir,
             stubs: Default::default(),
+            reports: Default::default(),
         })
     }
 
@@ -216,17 +220,33 @@ impl Session {
         }
         let limit = Duration::from_secs(self.spec.load_timeout);
         let files: Vec<String> = files.iter().map(|f| text::uri(f)).collect();
-        let params = json!({"previousResultIds": [], "files": files});
+        let mut reports = std::mem::take(&mut *self.reports.lock().unwrap());
+        let previous: Vec<Value> = reports.iter().map(|(uri, (id, _))| json!({"uri": uri, "value": id})).collect();
+        let params = json!({"previousResultIds": previous, "files": files});
         let mut r = self.client.request_within("workspace/diagnostic", params, limit)?;
+        let mut kept = HashMap::new();
         let mut out: HashMap<String, Option<Vec<Value>>> = HashMap::new();
         for f in r["items"].as_array_mut().into_iter().flatten() {
-            let Some(uri) = f["uri"].as_str().map(text::own_uri) else { continue };
-            if let Value::Array(items) = f["items"].take() {
+            let Some(theirs) = f["uri"].as_str().map(str::to_owned) else { continue };
+            let uri = text::own_uri(&theirs);
+            let id = f["resultId"].take();
+            let known = reports.remove(&theirs).filter(|_| f["kind"] == "unchanged");
+            if let Some((_, items)) = known {
+                out.entry(uri).or_default().get_or_insert_default().extend(items.iter().cloned());
+                kept.insert(theirs, (id, items));
+            } else if let Value::Array(items) = f["items"].take() {
+                // A file told of twice has no single name for what was found.
+                if !id.is_string() || kept.remove(&theirs).is_some() {
+                    out.entry(uri).or_default().get_or_insert_default().extend(items);
+                    continue;
+                }
+                kept.insert(theirs, (id, items.clone()));
                 out.entry(uri).or_default().get_or_insert_default().extend(items);
             } else if f["kind"] == "unchanged" {
                 out.entry(uri).or_default();
             }
         }
+        *self.reports.lock().unwrap() = kept;
         Ok(Some(out))
     }
 

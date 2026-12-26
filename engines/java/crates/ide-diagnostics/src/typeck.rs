@@ -7309,7 +7309,16 @@ fn implicit_super_calls(
     let has_no_arg = sup_data
         .constructors()
         .any(|(_, ctor)| ctor.params.is_empty() || (ctor.is_varargs() && ctor.params.len() == 1));
-    if has_no_arg {
+    // semadex: those it can choose may be private in a class elsewhere
+    let hidden = has_no_arg
+        && hir::outermost_class(db, class) != hir::outermost_class(db, sup)
+        && sup_data
+            .constructors()
+            .filter(|(_, ctor)| {
+                ctor.params.is_empty() || (ctor.is_varargs() && ctor.params.len() == 1)
+            })
+            .all(|(_, ctor)| ctor.flags.visibility() == Visibility::Private);
+    if has_no_arg && !hidden {
         return;
     }
     let Some(body) = decl.body() else {
@@ -7345,6 +7354,19 @@ fn implicit_super_calls(
     };
     // 注解多的类扫一遍不便宜，所以放在确定有隐式调用之后
     if ranges.is_empty() || lombok_hides_constructors(db, class, sup, &sup_data, decl) {
+        return;
+    }
+    if hidden {
+        let owner = &sup_data.name;
+        let message = base_db::tr!(
+            "`{owner}()` 是 `{owner}` 的私有构造器，这里不能访问",
+            "`{owner}()` has private access in `{owner}`; it is called here as `super()`"
+        );
+        out.extend(
+            ranges
+                .into_iter()
+                .map(|range| error(range, DiagnosticCode::InaccessibleMember, message.clone())),
+        );
         return;
     }
     let message = base_db::tr!(
@@ -8425,6 +8447,8 @@ fn field_modifier_checks(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
             (SyntaxKind::VOLATILE_KW, "volatile"),
             (SyntaxKind::TRANSIENT_KW, "transient"),
         ]);
+    } else {
+        candidates.push((SyntaxKind::ABSTRACT_KW, "abstract"));
     }
     candidates.extend([
         (SyntaxKind::NATIVE_KW, "native"),
@@ -8793,6 +8817,7 @@ fn constructor_modifier_checks(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagno
             (SyntaxKind::STATIC_KW, "static"),
             (SyntaxKind::FINAL_KW, "final"),
             (SyntaxKind::NATIVE_KW, "native"),
+            (SyntaxKind::ABSTRACT_KW, "abstract"),
             (SyntaxKind::STRICTFP_KW, "strictfp"),
         ]
     };

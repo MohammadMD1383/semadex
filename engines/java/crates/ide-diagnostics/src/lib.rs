@@ -835,6 +835,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         DiagnosticCode::UnresolvedField
                     },
                 ),
+                InferDiagnosticKind::VoidArgument => (
+                    base_db::tr!(
+                        "这里不能用 `void`：这个调用不返回值",
+                        "`void` is not allowed here: this call gives no value"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
                 InferDiagnosticKind::NotAnArray { ty } => (
                     base_db::tr!(
                         "`{ty}` 不是数组类型，不能用下标访问",
@@ -13180,6 +13187,59 @@ class Main extends Base {
         assert_eq!(
             found,
             ["f", "g", "f", "initialized", "initialized"],
+            "{diags:?}"
+        );
+    }
+
+    /// semadex: found by planting mistakes in commons-lang and comparing with javac.
+    #[test]
+    fn type_variables_voids_and_hidden_constructors_are_judged() {
+        let diags = check(
+            r#"
+abstract class Shape { public abstract Shape() { } public abstract int size; }
+class Hidden { private Hidden() {} static class Inside extends Hidden { } }
+class Outside extends Hidden { }
+class Sink<E> { void add(E e) {} }
+interface Holder<T> { void set(Integer v); }
+abstract class Held<T> implements Holder<T> { @Override public void set(T v) {} }
+class Use<T extends Comparable<T>, U, V extends U, I extends Integer> {
+    void none() {}
+    void print(Object o) {}
+    void take(T t) {}
+    float f(U u) { return u; }
+    void bad(Sink<U> sink, T t, U u, char[] c, Sink<? super T> any) {
+        sink.add(t);
+        take(u);
+        any.add(u);
+        print(none());
+        if (null) {}
+        if (none()) {}
+        if (c) {}
+        boolean a = c == 5;
+        boolean b = t != 6;
+    }
+    int good(Sink<U> sink, T t, V v, I i, Sink<? super T> any, char[] c) {
+        sink.add(v);
+        take(t);
+        any.add(t);
+        boolean a = i == 5 || c == null || v == null;
+        long wide = i;
+        return i;
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code != DiagnosticCode::UnusedLocal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Shape", "size", "Outside", "Override", "u", "add", "take", "add", "none()",
+                "null", "none()", "c", "c == 5", "t != 6"
+            ],
             "{diags:?}"
         );
     }

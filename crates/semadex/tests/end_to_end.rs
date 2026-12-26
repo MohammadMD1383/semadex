@@ -196,6 +196,12 @@ fn a_large_check_finds_what_single_checks_find() {
     assert!(out.contains("unlisted.toy:1:5: error: `nothing` is not declared"), "{out}");
     assert!(out.contains("n7.toy:2:5: error: `missing7` is not declared"), "{out}");
     assert!(out.contains("\n31 errors in 33 files; certain errors only, `semadex verify`"), "{out}");
+    // The engine only says that nothing changed.
+    assert_eq!(p.run(&["check", "--all"]).1, out);
+    p.write("n7.toy", "def n7\nuse n8\n");
+    let (_, out, _) = p.run(&["check", "--all"]);
+    assert!(!out.contains("missing7") && out.contains("missing8"), "{out}");
+    assert!(out.contains("\n30 errors in 33 files;"), "{out}");
 }
 
 #[test]

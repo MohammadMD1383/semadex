@@ -476,10 +476,13 @@ impl<'db> Inferrer<'db> {
             .iter()
             .enumerate()
             .all(|(index, _)| self.is_fully_known(&self.receiver_type(index)));
+        if *site == NameSite::Constructor {
+            return Certainty::Certain;
+        }
         let site_known = match site {
             NameSite::Member(receiver) => self.is_fully_known(receiver),
             NameSite::Static(class) => self.types.hierarchy_complete(*class),
-            NameSite::Scope | NameSite::Package => true,
+            NameSite::Scope | NameSite::Package | NameSite::Constructor => true,
         };
         if receivers_known && site_known {
             Certainty::Certain
@@ -1277,10 +1280,18 @@ impl<'db> Inferrer<'db> {
             match descendant.kind() {
                 "delegation_specifier" => self.delegation(descendant),
                 "constructor_invocation" => {
-                    for arguments in
-                        named_children(descendant).filter(|child| child.kind() == "value_arguments")
-                    {
-                        self.walk_arguments(arguments);
+                    let written = named_children(descendant)
+                        .find(|child| child.kind() == "user_type")
+                        .map(|written| (written, self.written_type(written)));
+                    match &written {
+                        Some((name, Ty::Class(class))) => {
+                            let last = named_children(*name)
+                                .filter(|part| part.kind() == "type_identifier")
+                                .last();
+                            let name = last.unwrap_or(*name);
+                            self.construct(name, class.class, &class.arguments, descendant);
+                        }
+                        _ => self.walk_arguments_in(descendant),
                     }
                 }
                 "explicit_delegation" => {
@@ -1303,12 +1314,13 @@ impl<'db> Inferrer<'db> {
     }
 
     fn enum_entry(&mut self, node: SyntaxNode<'_>) {
-        for child in named_children(node) {
-            match child.kind() {
-                "value_arguments" => self.walk_arguments(child),
-                "class_body" => self.class_body(child),
-                _ => {}
-            }
+        let class = self.enclosing_class(node);
+        match (named_children(node).next(), class) {
+            (Some(name), Some(class)) => self.construct(name, class, &[], node),
+            _ => self.walk_arguments_in(node),
+        }
+        for body in named_children(node).filter(|child| child.kind() == "class_body") {
+            self.class_body(body);
         }
     }
 
@@ -1318,10 +1330,21 @@ impl<'db> Inferrer<'db> {
             match child.kind() {
                 "function_value_parameters" => self.parameters(child),
                 "constructor_delegation_call" => {
-                    for arguments in
-                        named_children(child).filter(|part| part.kind() == "value_arguments")
-                    {
-                        self.walk_arguments(arguments);
+                    let own = self.enclosing_class(node);
+                    let target = match own {
+                        Some(class) if has_token(child, "super") => {
+                            let own_type = self.types.self_type(class);
+                            self.types
+                                .direct_supertypes(&own_type)
+                                .into_iter()
+                                .find(|class| !self.types.constructors(class.class).is_empty())
+                        }
+                        Some(class) => Some(self.types.self_type(class)),
+                        None => None,
+                    };
+                    match target {
+                        Some(class) => self.construct(child, class.class, &class.arguments, child),
+                        None => self.walk_arguments_in(child),
                     }
                 }
                 "statements" | "block" => {
@@ -1931,6 +1954,20 @@ impl<'db> Inferrer<'db> {
             && let Ty::Function(function) = &mut self.result.locals[id.0 as usize].ty
         {
             function.result = result;
+        }
+    }
+
+    /// semadex: the class whose body `node` is written in.
+    fn enclosing_class(&self, node: SyntaxNode<'_>) -> Option<ItemLocation> {
+        let class = std::iter::successors(node.parent(), SyntaxNode::parent)
+            .find(|parent| parent.kind() == "class_declaration")?;
+        self.item_of(class)
+    }
+
+    /// semadex: walks the arguments of a constructor nothing is known of.
+    fn walk_arguments_in(&mut self, node: SyntaxNode<'_>) {
+        for arguments in named_children(node).filter(|part| part.kind() == "value_arguments") {
+            self.walk_arguments(arguments);
         }
     }
 

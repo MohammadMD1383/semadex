@@ -6312,3 +6312,110 @@ public class J { public static String name() { return null; } }
             [return-type-mismatch] 9: Return type mismatch: expected `Double`, actual `String!`"#]],
     );
 }
+
+#[test]
+fn what_constructors_elements_and_variables_are_given() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+enum class Sev { BREAKING, FINE }
+enum class Rule(val sev: Sev, val n: Int = 1) { A(Sev.FINE), B(), C(7), D(Sev.FINE, "x"), E, F(Sev.FINE) { override fun toString() = "" }; }
+enum class Plain { X(1), Y }
+open class Par(val a: Int, b: String) { constructor(x: Boolean) : this(1, "a") }
+class Ch1 : Par("a", 1)
+class Ch2 : Par(1)
+class Ch3(p: String) : Par(p, p)
+class Ch4 : Par { constructor() : super(1) ; constructor(i: Int) : super(i, "a") ; constructor(s: String) : this() ; constructor(l: Long) : this(l, 2) }
+val ob = object : Par("q") {}
+interface If {
+ private fun f(): Int
+ val k: Int
+ private val z: Int }
+interface Sp { val kind: Int; fun go(a: Int): Int }
+class Im : Sp { val kind: Int = 1; fun go(a: Int): Int = 1 }
+fun idx(a: IntArray, m: MutableMap<String, Int>, l: MutableList<Int>, r: Array<String>) {
+    a[1] = "zz"; a["b"] = 1
+    m["a"] = "b"
+    m["a"] = null
+    l[0] = "x"
+    r[0] = 1
+    r[0] = null
+    m["a"] = 2; l[1] = 1
+}
+fun vars(h: Int, l: List<Int>) {
+    var best = h
+    best = "zz"
+    var flag = true
+    flag = null
+    var sum = 0L
+    sum = 1
+    sum = "a"
+    var s = l.size
+    s = 1.5
+    var t = "a"
+    t = null
+    var q = l.first()
+    q = "x"
+}
+const val CN = null
+"#,
+        expect![[r#"
+            [argument-mismatch] 3: No `B` takes these arguments
+            [type-mismatch] 3: Argument type mismatch: expected `Sev`, actual `Int`
+            [type-mismatch] 3: Argument type mismatch: expected `Int`, actual `String`
+            [argument-mismatch] 3: No `E` takes these arguments
+            [argument-mismatch] 4: No `X` takes these arguments
+            [argument-mismatch] 6: None of the 2 `Par` overloads takes these arguments
+            [argument-mismatch] 7: None of the 2 `Par` overloads takes these arguments
+            [argument-mismatch] 8: None of the 2 `Par` overloads takes these arguments
+            [argument-mismatch] 9: No constructor takes the arguments of `super(1)`
+            [argument-mismatch] 9: No constructor takes the arguments of `this(l, 2)`
+            [argument-mismatch] 10: None of the 2 `Par` overloads takes these arguments
+            [invalid-declaration] 12: Function `f` needs a body: it is private
+            [invalid-declaration] 14: Abstract property `z` can't be private
+            [missing-override] 16: `kind` hides a member of supertype `Sp` and needs `override`
+            [missing-override] 16: `go` hides a member of supertype `Sp` and needs `override`
+            [type-mismatch] 18: Assignment type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 19: Assignment type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 20: Assignment type mismatch: expected `Int`, actual `Nothing?`
+            [type-mismatch] 21: Assignment type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 22: Assignment type mismatch: expected `String`, actual `Int`
+            [type-mismatch] 23: Assignment type mismatch: expected `String`, actual `Nothing?`
+            [type-mismatch] 28: Assignment type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 30: Assignment type mismatch: expected `Boolean`, actual `Nothing?`
+            [type-mismatch] 33: Assignment type mismatch: expected `Long`, actual `String`
+            [type-mismatch] 35: Assignment type mismatch: expected `Int`, actual `Double`
+            [type-mismatch] 37: Assignment type mismatch: expected `String`, actual `Nothing?`
+            [type-mismatch] 39: Assignment type mismatch: expected `Int`, actual `String`
+            [invalid-declaration] 41: A constant can't be a `Nothing?`: only primitive types and `String` are allowed"#]],
+    );
+}
+
+#[test]
+fn constructors_elements_and_variables_given_what_they_take() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+abstract class Base<T>(val first: T, vararg more: Int, val make: (T) -> Int = { 1 })
+class Text : Base<String>("a", 1, 2, make = { it.length })
+class Named(s: String) : Base<String>(first = s)
+object One : Base<Int>(1)
+enum class Level(val weight: Int = 0) { LOW, HIGH(2), OTHER() { override fun toString() = "" } }
+open class Plain
+class Child() : Plain() { constructor(a: Int) : this() }
+class Oneline { fun a() {} override fun toString() = "" }
+interface Shown { private fun shown(): Int = 1 }
+fun use(m: MutableMap<String, Any?>, l: MutableList<CharSequence>, n: Int?) {
+    m["a"] = null
+    l[0] = "a"
+    var a: Any = 1
+    a = "b"
+    var c = n
+    c = null
+}
+"#,
+        expect![""],
+    );
+}

@@ -1161,6 +1161,10 @@ impl Inferrer<'_> {
                     super::MismatchSite::Assignment,
                     &required,
                 );
+                let expected = match &target_type {
+                    Ty::Unknown => Some(&required),
+                    _ => expected,
+                };
                 self.required(value, expected, requirement)
             }
             None => self.expression(value, expected),
@@ -1168,6 +1172,35 @@ impl Inferrer<'_> {
         if is_plain {
             self.narrow_assigned(target, &ty);
         }
+    }
+
+    /// semadex: what `indexed[…] = value` takes, of Kotlin's arrays, lists and maps.
+    fn element_wanted(&self, indexed: SyntaxNode<'_>) -> Option<Ty> {
+        let name = match indexed.kind() {
+            "simple_identifier" => indexed,
+            "navigation_expression" => super::type_operations::last_name(indexed)?,
+            _ => return None,
+        };
+        if !self.examinable(indexed) {
+            return None;
+        }
+        let ty = self.recorded_at(name)?.ty;
+        let class = ty.class()?;
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        let spelled = tree.item(class.class.item).name;
+        let element = match (tree.package.to_string().as_str(), spelled.as_str()) {
+            ("kotlin", "Array") => class.arguments.first()?.clone(),
+            ("kotlin", primitive) => {
+                let element = primitive.strip_suffix("Array")?;
+                match self.types.builtin(element) {
+                    Ty::Class(class) => Ty::Class(class),
+                    _ => return None,
+                }
+            }
+            ("kotlin.collections", "MutableList" | "MutableMap") => class.arguments.last()?.clone(),
+            _ => return None,
+        };
+        (!element.is_unknown() && !element.has_type_parameter()).then_some(element)
     }
 
     /// `x = value` makes a local `var` what was assigned: `var t: T? =
@@ -1198,8 +1231,9 @@ impl Inferrer<'_> {
 
     /// The type an assignment's target writes: a local or property
     /// declared with one. One inferred from an initializer isn't judged
-    /// (a branch's common type here may not be the compiler's), nor is a
-    /// smart cast.
+    /// (a branch's common type here may not be the compiler's) unless it is
+    /// certain, nor is a smart cast. semadex: and what an element of an array,
+    /// a list or a map is.
     fn written_target_type(&self, target: SyntaxNode<'_>) -> Option<Ty> {
         let children: Vec<SyntaxNode<'_>> = named_children(target).collect();
         let name = match children[..] {
@@ -1216,6 +1250,9 @@ impl Inferrer<'_> {
                 }
                 only
             }
+            [indexed, suffix] if suffix.kind() == "indexing_suffix" => {
+                return self.element_wanted(indexed);
+            }
             [receiver, suffix] if suffix.kind() == "navigation_suffix" => {
                 if !self.examinable(receiver) {
                     return None;
@@ -1226,7 +1263,8 @@ impl Inferrer<'_> {
         };
         match self.recorded_at(name)?.reference {
             Reference::Local(local) => {
-                let declared = self.local_declaration_writes_type(local);
+                let declared = self.local_declaration_writes_type(local)
+                    || self.certain_locals.contains(&local);
                 declared.then(|| self.local_declared_type(local))
             }
             Reference::Declaration(location) => {

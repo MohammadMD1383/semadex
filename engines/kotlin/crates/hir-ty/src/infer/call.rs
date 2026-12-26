@@ -84,6 +84,8 @@ struct Candidate {
 struct CallSite<'tree, 'call> {
     name_node: Option<SyntaxNode<'tree>>,
     name: Name,
+    /// semadex: where a call that fits none is shown without a `name_node`.
+    shown: Option<SyntaxNode<'tree>>,
     type_arguments: &'call [Ty],
     expected: Option<&'call Ty>,
 }
@@ -146,6 +148,8 @@ enum Level {
     Extensions { receiver: Ty, level: usize },
     /// Constructors of a class.
     Constructors(ItemLocation),
+    /// semadex: only those: `: Base(…)`, `this(…)`, an enum's entry.
+    Constructing(ItemLocation),
     /// Top-level functions (no receiver) from one of the file's levels.
     TopLevelFunctions(usize),
     /// Java static methods and nested classes' constructors.
@@ -765,6 +769,10 @@ impl<'db> Inferrer<'db> {
                 });
             }
         }
+        // semadex: before what is imported (`: Base(getDefault())`).
+        for class in self.static_scopes.iter().rev() {
+            levels.push(Level::InheritedStatics(*class));
+        }
         match self.resolve_type_path_at(&Path::new([name]), offset) {
             Resolution::Declaration(class) => levels.push(Level::Constructors(class)),
             Resolution::Ambiguous(classes) => {
@@ -779,9 +787,6 @@ impl<'db> Inferrer<'db> {
         }
         for index in (0..self.receivers.len()).rev() {
             levels.push(Level::JavaMembers(self.receiver_type(index)));
-        }
-        for class in self.static_scopes.iter().rev() {
-            levels.push(Level::InheritedStatics(*class));
         }
         levels
     }
@@ -863,6 +868,7 @@ impl<'db> Inferrer<'db> {
                 .into_iter()
                 .flat_map(|class| self.constructor_candidates(class))
                 .collect(),
+            Level::Constructing(class) => self.constructor_candidates(*class),
             Level::Constructors(class) => self.constructor_level_candidates(*class),
             Level::TopLevelFunctions(level) => {
                 let levels = self.top_level(name);
@@ -1163,14 +1169,53 @@ impl<'db> Inferrer<'db> {
         let call = CallSite {
             name_node,
             name,
+            shown: None,
             type_arguments,
             expected,
         };
+        self.resolve_site(&call, site, levels, arguments)
+    }
+
+    /// semadex: judges what a constructor is given that isn't called like a
+    /// function: a superclass's, `this(…)`, `super(…)`, an enum entry's.
+    pub(super) fn construct(
+        &mut self,
+        name_node: SyntaxNode<'_>,
+        class: ItemLocation,
+        type_arguments: &[Ty],
+        given: SyntaxNode<'_>,
+    ) {
+        let (mut arguments, _) = self.arguments_of(given);
+        let name = hir_def::item_tree(self.db, class.container)
+            .item(class.item)
+            .name;
+        let known = type_arguments.iter().all(|given| !given.is_unknown());
+        let call = CallSite {
+            name_node: None,
+            name,
+            shown: (known && !self.is_multiplatform(class)).then_some(name_node),
+            type_arguments: if known { type_arguments } else { &[] },
+            expected: None,
+        };
+        let levels = vec![Level::Constructing(class)];
+        let result = self.resolve_site(&call, NameSite::Constructor, levels, &mut arguments);
+        if result.is_none() {
+            self.type_remaining(&mut arguments);
+        }
+    }
+
+    fn resolve_site(
+        &mut self,
+        call: &CallSite<'_, '_>,
+        site: NameSite,
+        levels: Vec<Level>,
+        arguments: &mut [Argument<'_>],
+    ) -> Option<Ty> {
         let mut progress = ResolutionProgress::default();
         // semadex: private ones of other classes only when nothing else fits.
         let mut private = Vec::new();
         for level in &levels {
-            let shaped = self.shaped_candidates(level, &call, arguments, &mut progress.seen);
+            let shaped = self.shaped_candidates(level, call, arguments, &mut progress.seen);
             let (hidden, shaped): (Vec<Shaped>, Vec<Shaped>) = shaped
                 .into_iter()
                 .partition(|one| self.is_private_elsewhere(one.candidate.callable.location()));
@@ -1180,19 +1225,19 @@ impl<'db> Inferrer<'db> {
             if shaped.is_empty() {
                 continue;
             }
-            if let Some(result) = self.resolve_level(shaped, &call, arguments, &mut progress) {
+            if let Some(result) = self.resolve_level(shaped, call, arguments, &mut progress) {
                 return Some(result);
             }
         }
         for shaped in private {
-            if let Some(result) = self.resolve_level(shaped, &call, arguments, &mut progress) {
+            if let Some(result) = self.resolve_level(shaped, call, arguments, &mut progress) {
                 return Some(result);
             }
         }
         if progress.seen.is_empty() {
             return None;
         }
-        Some(self.resolve_failed(&call, &site, arguments, progress))
+        Some(self.resolve_failed(call, &site, arguments, progress))
     }
 
     /// A level's candidates the arguments' shape fits (their count, names,
@@ -1437,7 +1482,7 @@ impl<'db> Inferrer<'db> {
                 })
         };
         let operator = arguments.first().and_then(|argument| argument.operator);
-        if let Some(name_node) = call.name_node.or(operator)
+        if let Some(name_node) = call.name_node.or(call.shown).or(operator)
             && lookup_certain
             && (no_shape_fits || none_fits(self))
         {

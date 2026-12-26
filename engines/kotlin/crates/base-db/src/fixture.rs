@@ -414,6 +414,7 @@ interface List<out E> : Collection<E> {
 interface MutableList<E> : List<E> {
     fun add(element: E): Boolean
 }
+interface MutableMap<K, V> : Map<K, V>
 interface Map<K, out V> {
     fun get(key: K): V?
     interface Entry<out K, out V> {

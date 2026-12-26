@@ -153,7 +153,7 @@ fn missing_names(
         let wanted = match &unresolved.site {
             NameSite::Scope => Wanted::Value,
             NameSite::Member(receiver) => Wanted::Extension(receiver.clone()),
-            NameSite::Static(_) | NameSite::Package => Wanted::Inside,
+            NameSite::Static(_) | NameSite::Package | NameSite::Constructor => Wanted::Inside,
         };
         missing.push((unresolved.range, unresolved.name, wanted));
     }

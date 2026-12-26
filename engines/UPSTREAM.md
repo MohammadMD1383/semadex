@@ -129,6 +129,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   whose superclass throws is reported at its class, as javac does, no longer where it is called. What
   `this(…)` and `super(…)` are given can't use the instance, below Java 25 too. A lambda needs its
   locals to have a value. Protected members in `new Base<>(…) { }` are no error.
+  Type variables and arrays are judged against primitives, and as arguments (`infer/expr.rs`, `variables_reject`); a
+  call that gives nothing is no argument; `super()` may be private; `abstract` on a constructor or field;
+  `@Override` beside a type variable (`ide-db/src/overrides.rs`, `never_the_same`).
 - `kotlin/crates/hir-ty/src/rules.rs`, `rules/`, `kotlin/crates/ide/src/diagnostics/{mod,facts}.rs`: errors of the compiler
   that upstream doesn't report: visibility, declarations that conflict or can't be, overrides, supertypes,
   type arguments, `suspend` calls, construction, labels. In `infer/`: numbers, conditions, lambdas,
@@ -137,7 +140,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   extension of their name (`call.rs`, `declarations.rs`). Also there: annotation arguments, values and objects that
   can't be called (a local that can't no longer hides a function of its name), what an operator is given, and
   literals that are no element of the collection wanted (`listOf(1)`), comparisons of what is never equal, `val`s that `++` and `+=` change, calls of local functions and
-  function values, and more values whose type is certain (`type_operations.rs`). `base-db/src/fixture.rs`: more of the small standard library.
+  function values, and more values whose type is certain (`type_operations.rs`), what superclass constructors, `this(…)`, `super(…)` and enum entries
+  are given (`construct` in `call.rs`), elements of arrays, lists and maps that are assigned (`element_wanted`). `base-db/src/fixture.rs`: more of the small standard library.
 
 - `kotlin/crates/syntax/src/lib.rs`: declarations that follow a `}` on the same line are parsed.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read

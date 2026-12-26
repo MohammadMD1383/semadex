@@ -4092,6 +4092,24 @@ impl InferCtx<'_> {
             })
             .collect();
 
+        for (arg, expr) in args.iter().zip(&arg_exprs) {
+            let mut inner = expr.clone();
+            while let ast::Expr::ParenExpr(paren) = &inner {
+                let Some(e) = paren.expr() else { break };
+                inner = e;
+            }
+            if matches!(arg, Arg::Ty(Ty::Void))
+                && !self.suppress_unresolved
+                && matches!(inner, ast::Expr::MethodCall(_))
+                && self.is_certain_call(&inner)
+            {
+                self.diagnostic(
+                    expr.syntax().text_range(),
+                    InferDiagnosticKind::VoidArgument,
+                );
+            }
+        }
+
         // 访问得到的构造器里有适用、无歧义的就选它，访问不到的不参与决议（JLS 15.9.3）；
         // 否则按全部候选决议，结果和以前一样。下面判断"选择是否确定"仍看全部候选。
         let mut resolved = accessible_ctors
@@ -4392,17 +4410,48 @@ impl InferCtx<'_> {
                     && !accessor
                     && self.is_known_lombok_construction(call.method, arg_list);
                 let may_be_incomplete = lombok_generated && !accessor && !construction;
-                if !call.applicable
-                    && !may_be_incomplete
-                    && !lambda_reported
-                    && self.inapplicable_is_certain(
+                // semadex: a type variable counts as fitting when overloads are chosen;
+                // `take(u)` for `void take(T t)` fits none all the same
+                let variables_reject = || {
+                    let is_variable = |ty: &Ty| {
+                        matches!(
+                            ty,
+                            Ty::TypeParam(_) | Ty::Wildcard(crate::ty::Wildcard::Capture { .. })
+                        )
+                    };
+                    let given = args
+                        .iter()
+                        .any(|arg| matches!(arg, Arg::Ty(ty) if is_variable(ty)));
+                    let wanted = candidates.iter().any(|candidate| {
+                        let params = &method_sig(db, candidate.id).params;
+                        params
+                            .iter()
+                            .any(|param| is_variable(&param.subst(&candidate.subst)))
+                    });
+                    (given || wanted)
+                        && candidates.iter().all(|candidate| {
+                            self.candidate_rejects(
+                                candidate,
+                                &method_sig(db, candidate.id),
+                                &args,
+                                &arg_exprs,
+                                &call_receiver,
+                                explicit_type_args,
+                            )
+                        })
+                };
+                let fits_none = if call.applicable {
+                    variables_reject()
+                } else {
+                    self.inapplicable_is_certain(
                         &candidates,
                         &args,
                         &arg_exprs,
                         &call_receiver,
                         explicit_type_args,
                     )
-                {
+                };
+                if !may_be_incomplete && !lambda_reported && fits_none {
                     let shown = |method_ref: &str| -> String {
                         args.iter()
                             .map(|arg| match arg {
@@ -6429,6 +6478,15 @@ impl InferCtx<'_> {
         // `==` / `!=` 两边都是引用类型、至少有一个是数组：数组不是"简单类型"，单独按
         // 引用类型的可比较性（JLS 15.21.3）判断。含基本类型的一侧仍走上面的 primitive_ref，
         // 数组和基本类型的比较保持原来的行为（不在这里下结论）。
+        // semadex: `c == 5` (`char[] c`), `t != 5` (`T t`): neither an array nor a
+        // type variable whose bounds are no wrapper gives a primitive value
+        let never_unboxes = |ty: &Ty, e: Option<ast::Expr>| {
+            matches!(ty, Ty::Array(_) | Ty::TypeParam(_))
+                && e.is_some_and(|e| self.generic_mismatch(ty, &Ty::BOOLEAN, &e))
+        };
+        let never_equal_primitive = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+            && (lhs.is_primitive() && never_unboxes(rhs, expr.rhs())
+                || rhs.is_primitive() && never_unboxes(lhs, expr.lhs()));
         let array_ref_eq = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
             && (matches!(lhs, Ty::Array(_)) || matches!(rhs, Ty::Array(_)))
             && !lhs.is_primitive()
@@ -6442,7 +6500,7 @@ impl InferCtx<'_> {
             (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
                 && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
         };
-        let ok = if has_void || primitive_vs_null {
+        let ok = if has_void || primitive_vs_null || never_equal_primitive {
             false
         } else if operands_known {
             self.binary_operands_ok(op.kind(), lhs, rhs)

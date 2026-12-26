@@ -124,8 +124,46 @@ fn soft_keywords_as_names(text: &str) -> std::borrow::Cow<'_, str> {
 /// after it on the same line (`constructor(a: Int) { } constructor(b: Long)`),
 /// which Kotlin doesn't need and the grammar does.
 fn with_separated_declarations(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
-    const DECLARATIONS: &[&str] = &["constructor", "fun", "val", "var", "class", "init"];
+    const DECLARATIONS: &[&str] = &[
+        "constructor",
+        "fun",
+        "val",
+        "var",
+        "class",
+        "init",
+        "object",
+        "interface",
+    ];
+    const MODIFIERS: &[&str] = &[
+        "override",
+        "private",
+        "protected",
+        "internal",
+        "public",
+        "open",
+        "abstract",
+        "final",
+        "suspend",
+        "inline",
+        "operator",
+        "infix",
+        "tailrec",
+        "lateinit",
+        "const",
+        "data",
+        "inner",
+        "enum",
+        "sealed",
+        "companion",
+    ];
     let is_declaration = |after: &str| {
+        let mut after = after;
+        while let Some(rest) = MODIFIERS
+            .iter()
+            .find_map(|modifier| after.strip_prefix(modifier)?.strip_prefix(' '))
+        {
+            after = rest.trim_start_matches(' ');
+        }
         DECLARATIONS.iter().any(|keyword| {
             after
                 .strip_prefix(keyword)

@@ -31,7 +31,12 @@ pub(super) fn diagnostics(
             let is_name = name
                 .chars()
                 .all(|c| c.is_alphanumeric() || "_`$ ".contains(c));
+            let delegated = ["this", "super"].into_iter().any(|called| {
+                name.strip_prefix(called)
+                    .is_some_and(|rest| rest.trim_start().starts_with('('))
+            });
             let message = match mismatch.candidates.len() {
+                _ if delegated => format!("No constructor takes the arguments of `{name}`"),
                 _ if !is_name => format!("The operator doesn't take the right side of `{name}`"),
                 0 | 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),

@@ -218,7 +218,15 @@ fn main() {
             "textDocument/completion" => words.iter().filter(|w| w.declares).map(|w| json!({"label": w.name, "kind": 3})).collect(),
             "textDocument/diagnostic" => json!({"kind": "full", "items": problems(&words, &uri)}),
             "workspace/diagnostic" => {
-                let report = |uri: &String| json!({"uri": uri, "version": null, "kind": "full", "items": problems(&words, uri)});
+                let report = |uri: &String| {
+                    let items = problems(&words, uri);
+                    let id = json!(items).to_string();
+                    let known = json!({"uri": uri, "value": id});
+                    if p["previousResultIds"].as_array().is_some_and(|all| all.contains(&known)) {
+                        return json!({"uri": uri, "version": null, "kind": "unchanged", "resultId": id});
+                    }
+                    json!({"uri": uri, "version": null, "kind": "full", "resultId": id, "items": items})
+                };
                 // The core has to ask about this file by itself.
                 let listed = |uri: &&String| !uri.ends_with("/unlisted.toy");
                 json!({"items": files.0.keys().filter(listed).map(report).collect::<Vec<_>>()})

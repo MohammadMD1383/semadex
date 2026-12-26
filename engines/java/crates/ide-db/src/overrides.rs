@@ -212,6 +212,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                     exact,
                 });
             } else if !candidate.flags.is_static()
+                && !(!erase && never_the_same(db, platform, src.params, &super_params))
                 && (src
                     .params
                     .iter()
@@ -267,6 +268,18 @@ fn raw_supertypes_of_chain(db: &dyn Db, class: ClassId, raw: &mut rustc_hash::Fx
             }
         }
     }
+}
+
+/// semadex: one of the parameters is another class (or primitive) in the other
+/// method even with every type variable replaced by its bound: neither
+/// overrides the other (JLS 8.4.2).
+fn never_the_same(db: &dyn Db, platform: hir::Platform, own: &[Ty], sup: &[Ty]) -> bool {
+    own.iter().zip(sup).any(|(own, sup)| {
+        let (own, sup) = (own.erasure(db, platform), sup.erasure(db, platform));
+        !own.contains_unknown()
+            && !sup.contains_unknown()
+            && own.display_qualified(db) != sup.display_qualified(db)
+    })
 }
 
 pub fn erase_if(db: &dyn Db, platform: hir::Platform, ty: Ty, erase: bool) -> Ty {
