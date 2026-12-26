@@ -76,7 +76,7 @@ never replaced by an older one.
 `debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows
 the place, the code, the variables and the calls. The program then waits for the next command:
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
-`file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
+`file:12` or the name of a function, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
 program that runs already, so far for Java, Kotlin, Go, Rust, PHP, Python, Node.js, Deno and Chrome, and
 `debug stop` lets that one go on.
@@ -87,7 +87,9 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions and statements. Lambdas, `switch`, `try` and classes in them are compiled with the program's own
-  JDK, and may use private members: `eval 'items.stream().filter(i -> i.price > 3).count()'`. In Kotlin code it also takes `item?.price`, `list[0]`, `a == b` and extension receivers.
+  JDK, and may use private members: `eval 'items.stream().filter(i -> i.price > 3).count()'`. In Kotlin code
+  it takes all of Kotlin: `eval 'items.map { it.name }.sorted()'`. The compiler that Gradle or Maven has downloaded does
+  what goes beyond simple expressions, which takes some seconds the first time in a place.
   `debug attach PID` joins a JVM that was started with
   `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`, also from `JAVA_TOOL_OPTIONS`.
 - **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
@@ -454,11 +456,23 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
-  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+  `vendor`, `add`, `remove`, `packages`, `outdated`, `why`, `run` and `package-api` call the project's own Go.
+  `lint` is golangci-lint where the project configures it.
+- `run tests` runs a file, a folder, a test by name or by its line (`store/get_test.go:31`, also a subtest), or with
+  `--affected` or `--since main` only what a change can break, and tells just what failed: the place, what the test said
+  and for a panic the calls in your code. `--times 20` finds tests that fail now and then, and says how often.
+- `run coverage` runs the tests and lists for each file the lines that none of them ran; `--since main` looks only at the
+  lines that changed. With a path or a commit it runs only the tests that can get there.
+- `run audit` tells which known vulnerabilities the code can reach, by which calls, and the version that mends them.
+  govulncheck is built in. It asks vuln.go.dev for the list, and sends no code there.
+- `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
+  your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
+  compares your own module with its last tag, or `--since COMMIT`, for the next version number.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
-  that the files ask for, and references, renames and refactorings reach them. A rename on Linux
+  that the files ask for, and references, renames and refactorings reach them. Where a system breaks much of the
+  project, that is one line, as it may not be meant for it. A rename on Linux
   changes the Windows file too.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
@@ -489,12 +503,13 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
-  git shows as changed, since a commit (`--since`), or of files you name. It follows calls and
+  git shows as changed, since a commit (`--since`), or of files or `FILE:LINE` you name. It follows calls and
   not only packages, so it often names a few tests where go would run all.
 - `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  error, surround with or take out of `if`, `for` and functions. Inlining the only use of a variable removes the
+  variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 
 Known gaps:

@@ -168,7 +168,8 @@ impl Definition {
         } else {
             node
         };
-        ast::doc_comment_text(&doc_owner)
+        // semadex: a decompiled class has none, but its source may be known.
+        ast::doc_comment_text(&doc_owner).or_else(|| self.library_doc_comment(db))
     }
 
     /// 依赖库 / JDK 里的定义：文档注释来自源码包（`src.zip`、sources jar）。

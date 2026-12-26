@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::graph::{At, Decl, Graph, Kind};
-use crate::history::{changed, git};
+use crate::history::{base_of, changed, git};
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -20,19 +20,26 @@ const USAGE: &str = "usage: affected-tests [FILE[:LINE]..] [--since COMMIT]";
 
 /// The lines that are not as in `base`, from 0. A place where lines are gone counts as the lines around it.
 pub fn changed_lines(root: &Path, path: &Path, base: &str) -> Result<Vec<(u32, u32)>> {
-    let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
-    let diff = git(root, &["diff", "-U0", "--no-ext-diff", "--no-color", base, "--", &shown])?;
-    if diff.is_empty() {
-        // New, and git doesn't have it yet.
+    let Some(hunks) = hunks(root, path, base)? else {
         return Ok(vec![(0, u32::MAX)]);
+    };
+    Ok(hunks.into_iter().map(|(from, n)| if n == 0 { (from.saturating_sub(1), from) } else { (from - 1, from + n - 2) }).collect())
+}
+
+/// Where a file differs from `base`: a line counted from 1, and how many there are (none where
+/// some were removed). `None` for a file that is new and that git doesn't have yet.
+pub fn hunks(root: &Path, path: &Path, base: &str) -> Result<Option<Vec<(u32, u32)>>> {
+    let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
+    let diff = git(root, &["diff", "-U0", "--no-ext-diff", "--no-color", &base_of(root, base)?, "--", &shown])?;
+    if diff.is_empty() {
+        return Ok(None);
     }
     let hunk = |l: &str| {
         let new = l.strip_prefix("@@ ")?.split(' ').nth(1)?.strip_prefix('+')?;
         let (from, n) = new.split_once(',').unwrap_or((new, "1"));
-        let (from, n): (u32, u32) = (from.parse().ok()?, n.parse().ok()?);
-        Some(if n == 0 { (from.saturating_sub(1), from) } else { (from - 1, from + n - 2) })
+        Some((from.parse().ok()?, n.parse().ok()?))
     };
-    Ok(diff.lines().filter_map(hunk).collect())
+    Ok(Some(diff.lines().filter_map(hunk).collect()))
 }
 
 fn is_test(g: &Graph, d: usize) -> bool {

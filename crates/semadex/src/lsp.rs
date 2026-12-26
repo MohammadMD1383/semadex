@@ -241,6 +241,11 @@ impl Client {
         !matches!(self.capabilities.get(provider), None | Some(Value::Null | Value::Bool(false)))
     }
 
+    /// Whether a provider says `true` about something more that it can do.
+    pub fn supports_also(&self, provider: &str, what: &str) -> bool {
+        self.capabilities.get(provider).is_some_and(|p| p[what] == true)
+    }
+
     fn gone(&self) -> Error {
         Error::internal(format!("engine `{}` stopped unexpectedly; the next query starts it again", self.name))
     }

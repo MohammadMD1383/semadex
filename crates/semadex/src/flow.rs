@@ -763,7 +763,8 @@ impl Source {
                 let several = index > 0 && self.is(&["go", "py", "pyi"]);
                 Some(Ok((v, several.then_some(index))))
             }
-            "," if self.is(&["go", "py", "pyi"]) && self.outer[name] == self.outer[start] => {
+            // Not among arguments: `f(a, strict=True)` gives `a` nothing.
+            "," if self.is(&["go", "py", "pyi"]) && self.outer[name] == self.outer[start] && (self.outer[name] == NONE || self.w(self.outer[name]) == "{") => {
                 let is = (i..self.all.len()).take_while(|x| *x == i || !self.begins(*x)).find(|x| matches!(self.w(*x), "=" | ":=") && self.outer[*x] == self.outer[name])?;
                 let index = (start..name).filter(|x| self.w(*x) == "," && self.outer[*x] == self.outer[name]).count();
                 Some(Ok((is + 1..self.end(is + 1), Some(index))))
@@ -1784,6 +1785,8 @@ mod tests {
         assert_eq!(way("go", text, "size", false), ["8 returned by load()", "  12 assigned to count", "    13 passed to libPrint() of a library"]);
         let text = "class Cart:\n    def __init__(self, total=0):\n        self.sum = total\n\n    def read(self):\n        def inner():\n            return 9\n        return self.sum\n\ndef main():\n    c = Cart(total=5)\n    seen = c.read() if c else None\n    libprint(seen)\n";
         assert_eq!(way("py", text, "seen", true), ["12 assigned from read()", "  8 returned from sum", "    3 assigned from total", "      11 passed to Cart: a constant `5`", "      2 default: a constant `0`", "12 assigned: a constant `None`"]);
+        let text = "def main():\n    fault = libFault()\n    libEnd(fault, strict=True)\n    fault, other = 1, 2\n";
+        assert_eq!(way("py", text, "fault", true), ["2 assigned: what a library returns `libFault`", "4 assigned: a constant `1`"]);
     }
 
     #[test]

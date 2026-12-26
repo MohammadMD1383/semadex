@@ -23,7 +23,7 @@ use crate::text;
 use crate::unused;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,16 @@ struct View {
     name: Option<String>,
 }
 
+/// Some engines have an error for the callers of what is no function, or the subtypes of what is no
+/// type, where others find nothing.
+fn nothing_if_unfit(answer: Result<Value>) -> Result<Value> {
+    const UNFIT: [&str; 4] = ["is not a function", "not a type", "not a method", "not an interface"];
+    match answer {
+        Err(e) if UNFIT.iter().any(|u| e.message.contains(u)) => Ok(Value::Null),
+        other => other,
+    }
+}
+
 /// The place and message of a problem, and its quick fixes.
 type Fixable = (Value, Vec<Value>);
 
@@ -52,10 +62,12 @@ pub struct Call<'a> {
     pub ws: &'a Workspace,
     pub params: &'a Value,
     settings: OnceCell<Settings>,
+    /// Whether a name can only mean a type.
+    types: Cell<bool>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params, settings: OnceCell::new() };
+    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false) };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
@@ -158,6 +170,11 @@ fn actions_for(s: &Session, path: &Path, range: &Value, context: Value) -> Resul
 
 fn is_quick(action: &Value) -> bool {
     action["kind"].as_str().unwrap_or("").starts_with("quickfix")
+}
+
+/// Whether an action only makes a tool say nothing.
+fn suppresses(action: &Value) -> bool {
+    action["title"].as_str().unwrap_or("").starts_with("Suppress ")
 }
 
 /// 1-based line of an LSP position.
@@ -282,7 +299,7 @@ impl Call<'_> {
 
     /// Resolves `at` and opens its file in the right engine.
     fn at(&self) -> Result<(Arc<Session>, Place, Value)> {
-        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let place = self.ws.locate_kind(self.need("at")?, self.cwd(), if self.types.get() { workspace::is_type } else { |_| true })?;
         let s = self.ws.session_for(&place.path)?;
         s.open(&place.path)?;
         let p = json!({"textDocument": {"uri": text::uri(&place.path)}, "position": text::position(place.line, place.character)});
@@ -440,7 +457,12 @@ impl Call<'_> {
                 }
                 let own = self.ws.is_own(&sym);
                 // Two engines may know one library class; the first that can place it will do.
-                let same = |f: &&mut Found| !own && !f.own && ["name", "containerName"].iter().all(|k| f.by[0].1[*k] == sym[*k]);
+                // One of the project is at one place, whatever they call what is around it.
+                let same = |f: &&mut Found| {
+                    let other = &f.by[0].1;
+                    let place = |s: &Value| (s["location"]["uri"].clone(), s["location"]["range"]["start"].clone());
+                    own == f.own && if own { place(other) == place(&sym) && last_part(workspace::name_of(other)) == last_part(workspace::name_of(&sym)) } else { ["name", "containerName"].iter().all(|k| other[*k] == sym[*k]) }
+                };
                 match found.iter_mut().find(same) {
                     Some(f) => f.by.push((s.clone(), sym)),
                     None => found.push(Found { own, by: vec![(s.clone(), sym)] }),
@@ -595,7 +617,7 @@ impl Call<'_> {
         for v in views.into_iter().filter(|v| v.session.client.supports(provider)) {
             let mut p = v.params;
             more.as_object().into_iter().flatten().for_each(|(k, x)| p[k] = x.clone());
-            match v.session.query(method, p)? {
+            match nothing_if_unfit(v.session.query(method, p))? {
                 Value::Array(a) => all.extend(a),
                 Value::Null => {}
                 one => all.push(one),
@@ -607,7 +629,7 @@ impl Call<'_> {
     fn implementations(&self) -> Result<Value> {
         let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
         let items = self.location_list(&json!(all));
-        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || format!("nothing implements or overrides `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
     fn refs(&self) -> Result<Value> {
@@ -635,9 +657,31 @@ impl Call<'_> {
             }
         }
         self.require(&s, "hoverProvider")?;
-        let t = markup(&s.query("textDocument/hover", p)?["contents"]);
+        let mut t = markup(&s.query("textDocument/hover", p.clone())?["contents"]);
         if t.trim().is_empty() {
             return Err(Error::not_found("there is no symbol at this place"));
+        }
+        // Another engine may know the text of what this one only knows compiled.
+        let has_text = |t: &str| {
+            let mut in_code = false;
+            plain(t).lines().any(|l| {
+                let fence = l.starts_with("```");
+                in_code ^= fence;
+                !in_code && !fence && !l.trim().is_empty() && !l.starts_with("in `") && !l.starts_with("Returns here: ") && !l.starts_with("---") && !(l.starts_with('*') && l.ends_with('*'))
+            })
+        };
+        if !has_text(&t)
+            && let Some((path, start)) = self.declaration(&s, &p)?
+            && !path.starts_with(&self.ws.root)
+        {
+            let writer = self.ws.session_for(&path)?;
+            if writer.spec.id != s.spec.id {
+                writer.open(&path)?;
+                let more = markup(&writer.query("textDocument/hover", json!({"textDocument": {"uri": text::uri(&path)}, "position": start}))?["contents"]);
+                if has_text(&more) {
+                    t = more;
+                }
+            }
         }
         Ok(json!({"path": self.ws.shown(&place.path), "line": place.line + 1, "doc": plain(&t)}))
     }
@@ -708,7 +752,7 @@ impl Call<'_> {
     /// Asks one operation about one place.
     fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
         let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
-        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.answer(op);
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.answer(op);
         let all = match answer {
             Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
             Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
@@ -734,31 +778,69 @@ impl Call<'_> {
     }
 
     fn complete(&self) -> Result<Value> {
-        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let mut place = self.ws.locate(self.need("at")?, self.cwd());
+        // Text on a line of its own needs no column.
+        let line = if place.is_err() && self.str("expr").is_some() { self.ws.locate_range(self.need("at")?, self.cwd()).ok().flatten() } else { None };
+        let is_line = line.is_some();
+        if let Some(r) = line {
+            place = Ok(Place { path: r.path, line: r.start.0, character: r.start.1 });
+        }
+        let mut place = place?;
+        // In a function given by its name, what counts is what its code can see. One of a single line is split for it.
+        let mut split = None;
+        if self.str("expr").is_some()
+            && !is_line
+            && workspace::split_position(self.need("at")?).is_none()
+            && let Ok(body) = self.body()
+            && let (Some(line), Some(code)) = (body["line"].as_u64(), body["code"].as_str())
+            && let Some(inside) = crate::debug::first_statement(code, place.path.extension().and_then(|e| e.to_str()).unwrap_or(""))
+        {
+            place = Place { line: line as usize - 1 + inside.0, character: 0, ..place };
+            split = inside.1;
+        }
         let s = self.ws.session_for(&place.path)?;
         self.require(&s, "completionProvider")?;
         let uri = text::uri(&place.path);
-        let ask = |line: usize, character: usize| {
-            s.query("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": text::position(line, character), "context": {"triggerKind": 1}}))
+        // The answer, and what is wrong with the name before the dot if there is none.
+        let ask = |line: usize, character: usize, before: &str| {
+            let answer = s.query("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": text::position(line, character), "context": {"triggerKind": 1}}))?;
+            let is_empty = [&answer, &answer["items"]].iter().all(|l| l.as_array().is_none_or(Vec::is_empty));
+            let owner = before.strip_suffix(&trailing_word(before)).and_then(|b| b.strip_suffix('.')).map(trailing_word).unwrap_or_default();
+            if !is_empty || owner.is_empty() || !owner.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                return Ok((answer, None));
+            }
+            let at = character.saturating_sub(trailing_word(before).encode_utf16().count() + 2);
+            let hover = s.query("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": text::position(line, at)})).unwrap_or_default();
+            let known = !hover["contents"].is_null();
+            Ok((answer, Some(match trailing_word(before).as_str() {
+                _ if !known => format!("`{owner}` is not known here"),
+                "" => format!("nothing to complete: the type of `{owner}` has no members, or was not found"),
+                typed => format!("`{owner}` has nothing that starts with `{typed}`, or its type was not found"),
+            })))
         };
-        let (answer, typed) = match self.str("expr") {
+        let ((answer, wrong), typed) = match self.str("expr") {
             // Completes text that is not in the file, as if typed on a line of its own.
             Some(expr) => {
                 let content = s.open(&place.path)?;
                 let at = text::offset(&content, &text::position(place.line, 0));
                 let indent = text::indent_at(&content, at);
                 let expr = &format!("{indent}{}", expr.replace('\n', &format!("\n{indent}")));
-                let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
-                let row = place.line + expr.matches('\n').count();
+                let (draft, before) = match split {
+                    None => (format!("{}{expr}\n{}", &content[..at], &content[at..]), 0),
+                    // Python wants what follows to be as far in.
+                    Some(byte) => (format!("{}\n    {expr}\n    {indent}{}", &content[..at + byte], content[at + byte..].trim_start_matches(' ')), 1),
+                };
+                let expr = &if split.is_some() { format!("    {expr}") } else { expr.clone() };
+                let row = place.line + before + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
-                (s.with_draft(&place.path, &draft, || ask(row, col))?, trailing_word(expr))
+                (s.with_draft(&place.path, &draft, || ask(row, col, expr))?, trailing_word(expr))
             }
             None => {
                 let content = s.open(&place.path)?;
                 let l = text::line(&content, place.line).unwrap_or("");
                 let col = text::from_utf16(l, place.character) - 1;
                 let before: String = l.chars().take(col).collect();
-                (ask(place.line, place.character)?, trailing_word(&before))
+                (ask(place.line, place.character, &before)?, trailing_word(&before))
             }
         };
         let list = if answer.is_array() { &answer } else { &answer["items"] };
@@ -778,7 +860,7 @@ impl Call<'_> {
                     "deprecated": (i["deprecated"] == json!(true)).then_some(true)}))
             })
             .collect();
-        some(items, || "nothing to complete here".into()).and_then(|i| self.page(i))
+        some(items, || wrong.unwrap_or_else(|| "nothing to complete here".into())).and_then(|i| self.page(i))
     }
 
     fn signature(&self) -> Result<Value> {
@@ -816,13 +898,14 @@ impl Call<'_> {
     }
 
     fn hierarchy(&self, family: &str, step: &str, side: &str) -> Result<Value> {
+        self.types.set(family == "typeHierarchy");
         let views = self.views()?;
         let provider = format!("{family}Provider");
         self.require(&views[0].session, &provider)?;
         let prepare = format!("textDocument/prepare{}{}", family[..1].to_uppercase(), &family[1..]);
         let mut start = Vec::new();
         for v in views.into_iter().filter(|v| v.session.client.supports(&provider)) {
-            let found = v.session.query(&prepare, v.params)?;
+            let found = nothing_if_unfit(v.session.query(&prepare, v.params))?;
             start.extend(found.as_array().into_iter().flatten().map(|i| (v.session.clone(), i.clone())));
         }
         let mut lines = Lines::default();
@@ -845,7 +928,8 @@ impl Call<'_> {
             }
         }
         sort_locations(&mut items);
-        some(items, || format!("no {} of `{}`", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        let hint = if step == "incomingCalls" { "; `refs` lists all usages" } else { "" };
+        some(items, || format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
     /// Files named by the call, those git says changed, or all of them.
@@ -1050,7 +1134,8 @@ impl Call<'_> {
         for d in on_lines(found, line, line) {
             let mut own: Vec<Value> = Vec::new();
             for a in actions_for(s, path, &d["range"], json!({"diagnostics": [d], "only": ["quickfix"]}))? {
-                if a.get("disabled").is_some() || !is_quick(&a) {
+                // To say nothing any more is no repair; `fixes` has it last.
+                if a.get("disabled").is_some() || !is_quick(&a) || suppresses(&a) {
                     continue;
                 }
                 // What is offered again is about the line, or the problem before.
@@ -1095,7 +1180,13 @@ impl Call<'_> {
                 }
             }
         }
-        actions.sort_by_key(|a| !is_quick(a));
+        // Whoever selects code wants to move it.
+        let extracts = |a: &Value| start != end && a["kind"].as_str().unwrap_or("").starts_with("refactor.extract");
+        actions.sort_by_key(|a| match () {
+            () if extracts(a) => 0,
+            () if is_quick(a) => 1 + usize::from(suppresses(a)),
+            () => 3,
+        });
         let at = (start.0 as u64, start.1 as u64);
         let test = match path.extension().and_then(|e| e.to_str()) {
             Some("java" | "kt") if start.0 == end.0 => {
@@ -1159,7 +1250,12 @@ impl Call<'_> {
             }
             return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
         }
-        self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, std::slice::from_ref(&s), &path)
+        let mut plan = Plan::from_workspace_edit(&a["edit"])?;
+        plan.drop_unchanged();
+        if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
+            return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
+        }
+        self.finish_checked(plan, std::slice::from_ref(&s), &path)
     }
 
     /// Changes the code of the language that reads the stubs along with a declaration that they are
@@ -1460,6 +1556,12 @@ impl Call<'_> {
         if let Some(from) = self.file_or_folder(self.need("at")?, &to) {
             return self.rename_file(&from, &to);
         }
+        // A bare word that is a folder here, unless the project also has a symbol of that name.
+        let at = self.need("at")?;
+        let own = || self.ws.places(at).is_ok_and(|l| l.iter().any(|p| p.path.starts_with(&self.ws.root)));
+        if !at.contains([':', '#', '/']) && self.cwd().join(at).is_dir() && self.cwd().starts_with(&self.ws.root) && !own() {
+            return self.rename_file(&self.cwd().join(at), &to);
+        }
         if let Some(package) = self.package_named(self.need("at")?) {
             return self.rename_package(&package, &to);
         }
@@ -1564,10 +1666,19 @@ impl Call<'_> {
             self.require(&s, "documentFormattingProvider")?;
             let content = s.open(f)?;
             let options = indentation(&content);
-            match s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(f)}, "options": options})) {
+            let answer = match self.changed_ranges(&s, f, &content)? {
+                Some(ranges) => format_ranges(&s, f, &ranges, &options),
+                None => s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(f)}, "options": options})),
+            };
+            match answer {
                 Ok(e) => plan.edit(f, e.as_array().map_or(&[], Vec::as_slice))?,
                 // Often a syntax error. The other files don't have to wait until it is gone.
                 Err(e) if matches!(e.kind, Kind::Usage) => {
+                    // A file known by its whole name, such as `Cargo.toml`, is no code, and nobody asked for it alone.
+                    let named = f.file_name().and_then(|n| n.to_str()).is_some_and(|n| s.spec.languages.contains_key(n));
+                    if named && (files.len() > 1 || self.flag("changed")) {
+                        continue;
+                    }
                     let message = format!("{}: {}", self.ws.shown(f), e.message);
                     if files.len() == 1 {
                         return Err(Error::usage(message));
@@ -1583,6 +1694,20 @@ impl Call<'_> {
             v["refused"] = json!(refused);
         }
         Ok(v)
+    }
+
+    /// With `--changed`, the lines of a file that differ, if its formatter can keep to them.
+    fn changed_ranges(&self, s: &Session, path: &Path, content: &str) -> Result<Option<Vec<Value>>> {
+        if !self.flag("changed") || !s.client.supports("documentRangeFormattingProvider") {
+            return Ok(None);
+        }
+        let Some(hunks) = affected::hunks(&self.ws.root, path, self.str("base").unwrap_or("HEAD"))? else {
+            return Ok(None);
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        let end = |line: u32| lines.get(line as usize).map_or(0, |l| l.encode_utf16().count());
+        let range = |(from, n): (u32, u32)| json!({"start": text::position(from as usize - 1, 0), "end": text::position((from + n) as usize - 2, end(from + n - 2))});
+        Ok(Some(hunks.into_iter().filter(|(_, n)| *n > 0).map(range).collect()))
     }
 
     fn imports(&self) -> Result<Value> {
@@ -1614,7 +1739,7 @@ impl Call<'_> {
         let shown = all.iter().filter(|t| self.ws.is_here(t));
         let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
         let mut v = json!({"total": items.len(), "items": items});
-        let folders = self.ws.folders_with_scripts();
+        let folders = self.ws.folders_with_tasks();
         if !folders.is_empty() {
             v["more_folders"] = json!(folders.len().saturating_sub(self.limit()));
             v["folders"] = folders.into_iter().take(self.limit()).map(|(dir, tasks)| json!({"dir": dir, "tasks": tasks})).collect();
@@ -1632,27 +1757,31 @@ impl Call<'_> {
     }
 
     fn run_task(&self) -> Result<Value> {
-        let t = self.ws.task(self.need("task")?)?;
+        let t = self.ws.task(self.need("task")?, self.cwd())?;
         let args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         if let Some(own) = t.core {
             let begin = Instant::now();
+            // The build can be in a folder.
+            let build = if own.builds() { Some(self.ws.build_root(self.cwd())?).filter(|d| *d != self.ws.root) } else { None };
+            let of_build = build.map(|d| Workspace::new(d, None));
+            let ws = of_build.as_ref().unwrap_or(self.ws);
             let mut v = match own {
                 CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
                 CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
-                CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
-                CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
-                CoreTask::Generate => generate::run(self.ws, &args)?,
-                CoreTask::Packages => libraries::run(self.ws, Question::Packages, &args)?,
-                CoreTask::Why => libraries::run(self.ws, Question::Why, &args)?,
-                CoreTask::Outdated => libraries::run(self.ws, Question::Outdated, &args)?,
-                CoreTask::Audit => libraries::run(self.ws, Question::Audit, &args)?,
+                CoreTask::Coverage => coverage::run(ws, self.cwd(), &args)?,
+                CoreTask::Profile => profile::run(ws, self.cwd(), &args)?,
+                CoreTask::Generate => generate::run(ws, &args)?,
+                CoreTask::Packages => libraries::run(ws, Question::Packages, &args)?,
+                CoreTask::Why => libraries::run(ws, Question::Why, &args)?,
+                CoreTask::Outdated => libraries::run(ws, Question::Outdated, &args)?,
+                CoreTask::Audit => libraries::run(ws, Question::Audit, &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Find => shape::run(self.ws, self.cwd(), false, &args)?.answer,
                 CoreTask::Replace => self.replace_shape(&args)?,
                 CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
             };
-            v["task"] = json!(t.name);
+            v["task"] = json!(of_build.as_ref().map_or(t.name.clone(), |b| format!("{}:{}", self.ws.shown(&b.root), t.name)));
             v["seconds"] = json!((begin.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             return Ok(v);
         }
@@ -1682,7 +1811,7 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.finish_checked(plan, engines, near)?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.finish_checked(plan, engines, near)?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {
@@ -1797,12 +1926,13 @@ pub fn severity_rank(s: &str) -> Result<usize> {
         .ok_or_else(|| Error::usage(format!("unknown severity `{s}`; use error, warning, info or hint")))
 }
 
-/// By file and line, those of the project before those of libraries, which have a full path.
+/// Those of the project first: paths outside of it are absolute.
 fn sort_locations(v: &mut Vec<Value>) {
-    v.sort_by_key(|x| {
-        let path = x["path"].as_str().unwrap_or("").to_owned();
-        (Path::new(&path).is_absolute(), path, x["line"].as_u64(), x["col"].as_u64())
-    });
+    let key = |x: &Value| {
+        let path = x["path"].as_str().unwrap_or("");
+        (std::path::Path::new(path).is_absolute(), path.to_owned(), x["line"].as_u64(), x["col"].as_u64())
+    };
+    v.sort_by_key(key);
     v.dedup();
 }
 
@@ -1821,6 +1951,23 @@ fn names_match(query: &str, symbol: &Value) -> bool {
     let plain = |s: &str| s.replace("::", ".").replace(['\\', '#', '$', '/'], ".");
     let have = format!(".{}.{}", plain(symbol["containerName"].as_str().unwrap_or("")), last_part(symbol["name"].as_str().unwrap_or("")));
     have.ends_with(&format!(".{}", plain(query).trim_start_matches('.')))
+}
+
+/// Formats some lines of a file and leaves the others.
+fn format_ranges(s: &Session, path: &Path, ranges: &[Value], options: &Value) -> Result<Value> {
+    if s.client.supports_also("documentRangeFormattingProvider", "rangesSupport") {
+        return s.query("textDocument/rangesFormatting", json!({"textDocument": {"uri": text::uri(path)}, "ranges": ranges, "options": options}));
+    }
+    let mut edits: Vec<Value> = Vec::new();
+    for range in ranges {
+        let more = s.query("textDocument/rangeFormatting", json!({"textDocument": {"uri": text::uri(path)}, "range": range, "options": options}))?;
+        let at = |p: &Value| (p["line"].as_u64(), p["character"].as_u64());
+        // Lines next to each other can ask for the same thing.
+        let is_new = |e: &Value, before: &[Value]| before.iter().all(|b| at(&b["range"]["end"]) <= at(&e["range"]["start"]) && b["range"] != e["range"] || at(&e["range"]["end"]) <= at(&b["range"]["start"]) && b["range"] != e["range"]);
+        let more: Vec<Value> = more.as_array().into_iter().flatten().filter(|e| is_new(e, &edits)).cloned().collect();
+        edits.extend(more);
+    }
+    Ok(json!(edits))
 }
 
 /// Formatting options read off the file itself.

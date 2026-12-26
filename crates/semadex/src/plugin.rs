@@ -148,6 +148,11 @@ impl CoreTask {
         use CoreTask::*;
         matches!(self, Coverage | Profile | Generate | Packages | Why | Outdated | Audit | Duplicates)
     }
+
+    /// Whether it starts the project's Gradle or Maven.
+    pub fn builds(self) -> bool {
+        self.is_of_caller() && !matches!(self, CoreTask::Duplicates | CoreTask::Profile)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,6 +187,14 @@ pub struct TaskSpec {
     /// How many lines after a problem belong to it, unless an empty line or another problem comes first.
     #[serde(default)]
     pub details: usize,
+    /// Regular expressions with some of the groups `passed`, `failed`, `skipped` and `total`, which tell
+    /// how many tests ran. The numbers of all lines are added up; a group that is no number counts as
+    /// one. The first expression that fits a line wins, and one without groups says that no test ran.
+    #[serde(default)]
+    pub counts: Vec<String>,
+    /// What `counts` counts, if not tests.
+    #[serde(default)]
+    pub counted: Option<String>,
     /// A JSON file in the project root with an object `scripts`, or `x.json#tasks` for one with
     /// another name. The task stands for one task for
     /// each of them, and `{script}` in `name` and `command` for its name.

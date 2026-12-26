@@ -189,6 +189,28 @@ fn libraries_are_found_by_name() {
 }
 
 #[test]
+fn a_name_that_is_a_little_wrong_gets_a_hint() {
+    let p = Project::new();
+    p.write("c.toy", "def compute_total\n");
+    let (code, _, err) = p.run(&["refs", "compute_totl"]);
+    assert_eq!(code, 1);
+    assert!(err.starts_with("no symbol `compute_totl`; did you mean one of these?\n  c.toy:1:compute_total"), "{err}");
+    let (_, _, err) = p.run(&["refs", "unrelated"]);
+    assert!(err.contains("`semadex search` finds partial names"), "{err}");
+    let (code, _, err) = p.run(&["ask", "a"]);
+    assert_eq!((code, err.as_str()), (3, "`ask` is a task: semadex run ask\n"));
+}
+
+#[test]
+fn the_projects_own_symbol_goes_before_one_of_a_library_in_its_folder() {
+    let p = Project::new();
+    std::fs::create_dir_all(p.root.join("vendor")).unwrap();
+    p.write("vendor/x.toy", "def one\ndef other\n");
+    assert!(p.ok(&["def", "one"]).starts_with("a.toy:1:"));
+    assert!(p.ok(&["def", "other"]).starts_with("vendor/x.toy:2:"));
+}
+
+#[test]
 fn exit_codes_are_the_contract() {
     let p = Project::new();
     p.write("c.toy", "def two\n");
@@ -460,6 +482,24 @@ fn a_file_that_cannot_be_formatted_does_not_stop_the_others() {
 }
 
 #[test]
+fn formatting_what_changed_leaves_the_other_lines() {
+    let p = Project::new();
+    p.write("a.toy", "def   one\ndef   two\ndef   three\ndef   four\n");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=Toy", "-c", "user.email=toy@localhost", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").args(who).args(args).current_dir(&p.root).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    p.write("a.toy", "def   one\ndef   zwei\ndef   four\ndef   five\n");
+    p.write("new.toy", "def   six\n");
+    p.ok(&["format", "--changed", "--apply"]);
+    assert_eq!(p.read("a.toy"), "def   one\ndef zwei\ndef   four\ndef five\n");
+    assert_eq!(p.read("new.toy"), "def six\n");
+}
+
+#[test]
 fn a_task_of_a_language_that_is_not_here_is_refused() {
     let p = Project::new();
     for file in ["toy.root", "a.toy", "b.toy"] {
@@ -624,6 +664,11 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
     assert_eq!(code, 1);
     assert!(err.contains("could not start engine `absent`"), "{err}");
     assert!(p.ok(&["check", "--all"]).contains("1 files have no working plugin"));
+    // One that can't be read is named, too.
+    std::fs::write(dir.join("plugin.toml"), manifest.replace("schema = 1", "schema = 1\nnews = 2")).unwrap();
+    p.ok(&["stop"]);
+    let (_, _, err) = p.run(&["outline", "stray.zzz"]);
+    assert!(err.contains("a plugin can't be read") && err.contains("unknown field `news`"), "{err}");
 }
 
 #[test]
@@ -656,7 +701,9 @@ fn an_upgrade_ends_the_old_daemon_and_running_mcp_servers_go_on() {
     let p = Project::new();
     let exe = p.dir.path().join("semadex");
     let install = || {
-        std::fs::copy(env!("CARGO_BIN_EXE_semadex"), exe.with_extension("new")).unwrap();
+        // Not by this process: programs that other tests start meanwhile would hold the file open for writing, and it
+        // could not be run.
+        assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_semadex")).arg(exe.with_extension("new")).status().unwrap().success());
         std::fs::rename(exe.with_extension("new"), &exe).unwrap();
     };
     install();
@@ -987,4 +1034,40 @@ fn an_agent_gets_a_skill_that_stays_up_to_date() {
     assert!(p.ok(&["skill", "other"]).starts_with("wrote "));
     assert!(p.ok(&["skill", "other"]).starts_with("up to date: "));
     assert!(p.root.join("other/semadex/SKILL.md").exists());
+}
+
+#[test]
+fn what_changed_is_known_before_the_first_commit() {
+    let p = Project::new();
+    let (_, _, err) = p.run(&["check", "--changed"]);
+    assert!(err.contains("is in no git repository") && !err.contains("usage:"), "{err}");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&p.root).status().unwrap().success());
+    let all = p.run(&["check", "--all"]).1;
+    assert_eq!(p.run(&["check", "--changed"]).1, all);
+    assert!(std::process::Command::new("git").args(["add", "a.toy"]).current_dir(&p.root).status().unwrap().success());
+    assert_eq!(p.run(&["check", "--changed"]).1, all);
+}
+
+#[test]
+fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
+    let p = Project::new();
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let task = |name: &str| format!("[[task]]\nname = \"{name}\"\nwhen = \"other.toml\"\nshow = true\ncommand = [\"echo\", \"other {name}\"]\n");
+    let manifest = format!(
+        "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[engine]]\nid = \"other\"\ncommand = [\"false\"]\nlanguages = {{ other = \"other\" }}\nroots = [\"other.toml\"]\n{}{}",
+        task("build"),
+        task("test")
+    );
+    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    std::fs::create_dir_all(p.root.join("svc/deep")).unwrap();
+    p.write("svc/other.toml", "");
+    let (code, _, err) = p.run(&["run", "build"]);
+    assert!(code == 1 && err.contains("the root has no task `build`; folders do: svc:build"), "{err}");
+    assert!(p.ok(&["tasks"]).ends_with("run as `svc:build`:\nsvc  build, test\n"));
+    // The root has a `test` of its own, which is not what is meant here.
+    let inside = |task: &str| p.ok(&["--project", "svc/deep", "run", task]);
+    assert!(inside("build").starts_with("other build\nsvc:build ok in "));
+    assert!(inside("test").starts_with("other test\nsvc:test ok in "));
+    assert!(p.run(&["run", "test"]).1.contains("a.toy:1"));
 }

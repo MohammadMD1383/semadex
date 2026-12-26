@@ -49,6 +49,7 @@ name = "test"
 when = "Cargo.toml"
 command = ["cargo", "test", "--workspace", "--message-format=short"]
 problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+counts = ['^test result: .*? (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<skipped>\d+) ignored']
 details = 8
 
 [[task]]

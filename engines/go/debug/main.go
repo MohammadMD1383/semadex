@@ -45,7 +45,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	p := &proxy{out: out, delve: near, dir: dir, asked: make(map[int]*dap.EvaluateRequest), pauses: make(map[int]bool)}
+	p := &proxy{out: out, delve: near, dir: dir, asked: make(map[int]*dap.EvaluateRequest), pauses: make(map[int]bool),
+		setting: make(map[int][]string), conditions: make(map[int]*condition)}
 	done := make(chan struct{})
 	go func() {
 		p.answers()
@@ -68,6 +69,15 @@ type proxy struct {
 	writes    sync.Mutex // for delve
 	delve     net.Conn
 	dir       string // for what it builds
+
+	setting    map[int][]string   // conditions of breakpoints that Delve has not confirmed yet, by request
+	conditions map[int]*condition // of breakpoints, by their number
+}
+
+type condition struct {
+	text   string
+	line   int
+	failed bool // it could not be evaluated, and has not stopped the program since
 }
 
 // requests passes on what the client asks. `launch` and `attach` are translated.
@@ -114,6 +124,16 @@ func (p *proxy) requests(in *os.File) {
 			}
 			request.Arguments, _ = json.Marshal(config)
 			m, _ = json.Marshal(request)
+		}
+		var points dap.SetBreakpointsRequest
+		if request.Command == "setBreakpoints" && json.Unmarshal(m, &points) == nil {
+			var texts []string
+			for _, b := range points.Arguments.Breakpoints {
+				texts = append(texts, b.Condition)
+			}
+			p.mu.Lock()
+			p.setting[points.Seq] = texts
+			p.mu.Unlock()
 		}
 		if request.Command == "pause" {
 			p.insist(request.Seq, m)
@@ -230,6 +250,19 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 			}
 			m, _ = json.Marshal(failed)
 		}
+	case head.Command == "setBreakpoints":
+		var set dap.SetBreakpointsResponse
+		p.mu.Lock()
+		texts := p.setting[head.RequestSeq]
+		delete(p.setting, head.RequestSeq)
+		if json.Unmarshal(m, &set) == nil && len(set.Body.Breakpoints) == len(texts) {
+			for i, b := range set.Body.Breakpoints {
+				if texts[i] != "" {
+					p.conditions[b.Id] = &condition{text: texts[i], line: b.Line}
+				}
+			}
+		}
+		p.mu.Unlock()
 	case head.Command == "evaluate":
 		var answer dap.EvaluateResponse
 		if json.Unmarshal(m, &answer) != nil {
@@ -332,6 +365,60 @@ func raised(frames []dap.StackFrame) int {
 	return n
 }
 
+var unknownName = regexp.MustCompile(`could not find symbol value for (\w+)|could not find symbol (\w+)`)
+
+// stopped says whether a stop is only there because a condition could not be evaluated, as its names
+// are not known yet or a pointer is nil. That counts as not fulfilled, and the program goes on.
+func (p *proxy) stopped(m []byte) (skip bool) {
+	var stop dap.StoppedEvent
+	if json.Unmarshal(m, &stop) != nil {
+		return false
+	}
+	changed := func(id int, c *condition, message string) {
+		c.failed = message != ""
+		p.tell(&dap.BreakpointEvent{Event: event("breakpoint"), Body: dap.BreakpointEventBody{Reason: "changed", Breakpoint: dap.Breakpoint{Id: id, Verified: true, Line: c.line, Message: message}}})
+	}
+	for _, id := range stop.Body.HitBreakpointIds {
+		if c := p.conditionOf(id); c != nil && c.failed {
+			changed(id, c, "")
+		}
+	}
+	why, ok := strings.CutPrefix(stop.Body.Text, "error evaluating expression: ")
+	if !ok || stop.Body.Reason != "exception" {
+		return false
+	}
+	p.mu.Lock()
+	of := make(map[int]*condition)
+	for id, c := range p.conditions {
+		if name := unknownName.FindStringSubmatch(why); len(p.conditions) == 1 || name != nil && strings.Contains(c.text, name[1]+name[2]) {
+			of[id] = c
+		}
+	}
+	p.mu.Unlock()
+	for id, c := range of {
+		if !c.failed {
+			message := "the condition could not be evaluated at least once, which counts as not fulfilled: " + why
+			if unknownName.MatchString(why) {
+				message += ". Is the name only declared on this line? Then take the next one"
+			}
+			changed(id, c, message)
+		}
+	}
+	on := &dap.ContinueRequest{Request: dap.Request{ProtocolMessage: dap.ProtocolMessage{Seq: ours, Type: "request"}, Command: "continue"}, Arguments: dap.ContinueArguments{ThreadId: stop.Body.ThreadId}}
+	next, err := json.Marshal(on)
+	if err != nil {
+		return false
+	}
+	go p.pass(next)
+	return true
+}
+
+func (p *proxy) conditionOf(id int) *condition {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conditions[id]
+}
+
 // answers passes on what Delve says.
 func (p *proxy) answers() {
 	r := bufio.NewReader(p.delve)
@@ -350,6 +437,9 @@ func (p *proxy) answers() {
 			case event.Body.Category == "console": // its own remarks
 				continue
 			}
+		}
+		if event.Event.Event == "stopped" && p.stopped(m) {
+			continue
 		}
 		var head dap.Response
 		if json.Unmarshal(m, &head) == nil && head.Type == "response" {

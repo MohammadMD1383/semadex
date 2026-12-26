@@ -43,18 +43,21 @@ name = "test"
 when = "vendor/bin/pest"
 command = ["php", "vendor/bin/pest", "--teamcity"]
 problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+counts = ['''^##teamcity\[testCount count='(?P<total>\d+)' ''', '''^##teamcity\[(?P<failed>testFailed) ''', '''^##teamcity\[(?P<skipped>testIgnored) ''', '^No tests executed!']
 
 [[task]]
 name = "test"
 when = "vendor/bin/phpunit"
 command = ["php", "vendor/bin/phpunit", "--teamcity"]
 problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+counts = ['''^##teamcity\[testCount count='(?P<total>\d+)' ''', '''^##teamcity\[(?P<failed>testFailed) ''', '''^##teamcity\[(?P<skipped>testIgnored) ''', '^No tests executed!']
 
 [[task]]
 name = "test"
 when = "vendor/bin/simple-phpunit"
 command = ["php", "vendor/bin/simple-phpunit", "--teamcity"]
 problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+counts = ['''^##teamcity\[testCount count='(?P<total>\d+)' ''', '''^##teamcity\[(?P<failed>testFailed) ''', '''^##teamcity\[(?P<skipped>testIgnored) ''', '^No tests executed!']
 
 # Style: Pint, PHP-CS-Fixer, PHP_CodeSniffer, Mago.
 

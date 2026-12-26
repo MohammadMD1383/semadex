@@ -155,7 +155,8 @@ fn main() {
                 let stubs = p["initializationOptions"]["stubs"].as_str().map(PathBuf::from);
                 let lib = root.parent().unwrap().join("lib");
                 library = format!("file://{}/", lib.display());
-                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir())].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
+                let vendor = root.join("vendor");
+                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir()), Some(vendor).filter(|v| v.is_dir())].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
                     if f.path().extension().is_some_and(|e| *e == *extension) {
                         files.load(&format!("file://{}", f.path().display()));
                     }
@@ -165,7 +166,7 @@ fn main() {
                 }
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
-                    "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true, "documentFormattingProvider": true,
+                    "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true, "documentFormattingProvider": true, "documentRangeFormattingProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true},
                     "workspace": {"fileOperations": {"willRename": {"filters": []}}},
                     "experimental": {"expandMacro": true, "newErrors": true}}})
@@ -318,6 +319,12 @@ fn main() {
                 let line = files.0[&uri].lines().next().unwrap_or("").to_owned();
                 let neat = line.split_whitespace().collect::<Vec<_>>().join(" ");
                 json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": line.len()}}, "newText": neat}])
+            }
+            "textDocument/rangeFormatting" => {
+                let at = |end: &str| m["params"]["range"][end]["line"].as_u64().unwrap_or(0) as usize;
+                let lines = files.0[&uri].lines().enumerate().skip(at("start")).take(at("end") + 1 - at("start"));
+                let neat = |(n, line): (usize, &str)| json!({"range": {"start": {"line": n, "character": 0}, "end": {"line": n, "character": line.len()}}, "newText": line.split_whitespace().collect::<Vec<_>>().join(" ")});
+                lines.map(neat).collect()
             }
             "exit" => return,
             _ => Value::Null,

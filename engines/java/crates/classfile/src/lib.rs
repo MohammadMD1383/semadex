@@ -9,6 +9,7 @@
 mod cache;
 pub mod code;
 mod container;
+mod jdk_sources;
 mod jimage;
 mod reader;
 pub mod signature;
@@ -21,6 +22,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
+pub use crate::jdk_sources::{fetching, jdk_source};
 pub use crate::sources::read_source;
 pub use crate::{
     container::{
@@ -417,6 +419,11 @@ impl ClassPath {
         self.containers.get(idx).map(|c| c.path())
     }
 
+    /// semadex: which of the versions in the file the container is, see [`ClassContainer::variant`].
+    pub fn container_variant_at(&self, idx: usize) -> Option<String> {
+        self.containers.get(idx).map(|c| c.variant())
+    }
+
     /// 磁盘路径为 `path` 的容器下标。路径按字面规整（去掉 `.` / `..`）后比较：
     /// `java-analyzer.toml` 里的 `../lib/x.jar` 和客户端拿到的绝对路径指的是同一个 jar。
     pub fn container_index(&self, path: &std::path::Path) -> Option<u32> {
@@ -566,6 +573,25 @@ mod tests {
         bytes.extend(4u16.to_be_bytes());
         bytes.extend([0; 8]);
         bytes
+    }
+
+    #[test]
+    fn an_annotation_that_only_ct_sym_has_is_left_out() {
+        let bytes = simple_class_bytes("a/B");
+        let mut annotated = bytes[..8].to_vec();
+        annotated.extend(7u16.to_be_bytes());
+        let after_constants = bytes.len() - 14;
+        annotated.extend(&bytes[10..after_constants]);
+        for text in ["RuntimeInvisibleAnnotations", "Ljdk/Profile+Annotation;"] {
+            annotated.push(1);
+            annotated.extend((text.len() as u16).to_be_bytes());
+            annotated.extend(text.as_bytes());
+        }
+        annotated.extend(&bytes[after_constants..bytes.len() - 2]);
+        annotated.extend([0, 1, 0, 5, 0, 0, 0, 6, 0, 1, 0, 6, 0, 0]);
+        let class = code::parse_class_code(&annotated).unwrap();
+
+        assert!(class.annotations.is_empty(), "{:?}", class.annotations);
     }
 
     #[test]

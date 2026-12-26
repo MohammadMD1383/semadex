@@ -327,6 +327,73 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 // 提取方法
 // ---------------------------------------------------------------------------
 
+/// semadex: whether a loop around the code comes back to a variable that lives longer than a round.
+fn is_used_by_next_round(
+    root: &SyntaxNode,
+    anchor: &SyntaxNode,
+    selection: TextRange,
+    declared: TextRange,
+    refs: &[Reference],
+) -> bool {
+    let mut part = anchor.clone();
+    for around in anchor.ancestors().skip(1) {
+        let is_loop = matches!(
+            around.kind(),
+            SyntaxKind::WHILE_STMT | SyntaxKind::DO_WHILE_STMT | SyntaxKind::FOR_STMT
+        ) || around.kind() == SyntaxKind::FOREACH_STMT
+            && !around.text_range().contains_range(declared);
+        if is_loop
+            && !selection.contains_range(around.text_range())
+            && !part.text_range().contains_range(declared)
+        {
+            let whole = around.text_range();
+            let mut elsewhere = refs
+                .iter()
+                .filter(|r| whole.contains_range(r.range) && !selection.contains_range(r.range));
+            if elsewhere.next().is_some() || !is_written_first(root, selection, refs) {
+                return true;
+            }
+        }
+        part = around;
+    }
+    false
+}
+
+/// semadex: whether nothing after the statement runs once it has run (JLS 14.22). Unlike the
+/// rules of the language it says yes only where that is certain.
+fn leaves(statement: &SyntaxNode) -> bool {
+    let block = |node: &SyntaxNode| {
+        let mut statements = node.children().filter(|n| ast::Stmt::can_cast(n.kind()));
+        statements.any(|s| leaves(&s))
+    };
+    let child = |node: &SyntaxNode, kind| node.children().find(|n| n.kind() == kind);
+    match statement.kind() {
+        SyntaxKind::BLOCK => block(statement),
+        SyntaxKind::TRY_STMT => {
+            let last = child(statement, SyntaxKind::FINALLY_CLAUSE);
+            if last.is_some_and(|f| child(&f, SyntaxKind::BLOCK).is_some_and(|b| block(&b))) {
+                return true;
+            }
+            let catches = statement
+                .children()
+                .filter(|n| n.kind() == SyntaxKind::CATCH_CLAUSE)
+                .filter_map(|c| child(&c, SyntaxKind::BLOCK));
+            let mut blocks = child(statement, SyntaxKind::BLOCK)
+                .into_iter()
+                .chain(catches);
+            blocks.all(|b| block(&b))
+        }
+        SyntaxKind::IF_STMT => {
+            let branches = statement
+                .children()
+                .filter(|n| ast::Stmt::can_cast(n.kind()));
+            branches.clone().count() == 2 && branches.into_iter().all(|b| leaves(&b))
+        }
+        _ => ast::Stmt::cast(statement.clone())
+            .is_some_and(|s| hir::can_complete_normally(&s) == Some(false)),
+    }
+}
+
 /// 被提取的代码与外界交换的局部变量。
 struct Flow {
     /// 在选区之前声明、选区里用到的：变成形参 `(类型, 名字)`
@@ -335,6 +402,8 @@ struct Flow {
     output: Option<(String, String, bool)>,
     /// 形参和返回值的类型：写进新方法的签名，要补上 import
     types: Vec<Ty>,
+    /// semadex: variables from outside that get their first value here, to be declared again.
+    first_values: Vec<(String, String)>,
 }
 
 /// Whether a local variable has a value from its declaration. A loop or a pattern gives one too.
@@ -386,12 +455,22 @@ fn is_written_first(root: &SyntaxNode, selection: TextRange, refs: &[Reference])
         && inside.filter(|r| whole.contains_range(r.range)).count() == 1
 }
 
-fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) -> Option<Flow> {
-    let body = ctx.sema.body_of(ctx.file, anchor)?;
+///
+/// semadex: `leaves` says that nothing after the code runs, so it has no value to hand over.
+/// The error is the reason why it can't be extracted.
+fn analyze_flow(
+    ctx: &AssistCtx<'_>,
+    selection: TextRange,
+    anchor: &SyntaxNode,
+    leaves: bool,
+) -> Result<Flow, String> {
+    let unknown_type = |name: &str| format!("the type of `{name}` is not known");
+    let body = ctx.sema.body_of(ctx.file, anchor).ok_or("")?;
     let infer = hir::infer(ctx.db, body);
     let mut params = Vec::new();
     let mut outputs = Vec::new();
     let mut types = Vec::new();
+    let mut first_values = Vec::new();
 
     for data in infer.locals() {
         if matches!(
@@ -410,7 +489,7 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         let declared_inside = selection.contains_range(data.decl_range);
 
         if declared_inside {
-            if used_after {
+            if used_after && !leaves {
                 outputs.push((data.ty.clone(), data.name.to_string(), true));
             }
             continue;
@@ -419,7 +498,7 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
             continue;
         }
         if data.ty.contains_unknown() || matches!(data.ty, Ty::Null | Ty::Intersection(_)) {
-            return None;
+            return Err(unknown_type(&data.name));
         }
         // semadex: one that has no value before can't be passed.
         let before = |r: &Reference| r.range.start() < selection.start();
@@ -436,18 +515,25 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         }
         types.push(data.ty.clone());
         let written_inside = refs.iter().filter(inside).any(|r| r.kind.is_write());
-        if written_inside && used_after {
+        if written_inside && first_value {
+            first_values.push((data.ty.display(ctx.db), data.name.to_string()));
+        }
+        let used_after = used_after
+            || is_used_by_next_round(&ctx.root, anchor, selection, data.decl_range, &refs);
+        if written_inside && used_after && !leaves {
             outputs.push((data.ty.clone(), data.name.to_string(), false));
         }
     }
-    if outputs.len() > 1 {
-        return None;
+    if let [.., (_, one, _), (_, other, _)] = &outputs[..] {
+        return Err(format!(
+            "a method gives back one value, but `{one}` and `{other}` are both used afterwards"
+        ));
     }
     let output = match outputs.pop() {
-        Some((ty, _, _))
+        Some((ty, name, _))
             if ty.contains_unknown() || matches!(ty, Ty::Null | Ty::Intersection(_)) =>
         {
-            return None;
+            return Err(unknown_type(&name));
         }
         Some((ty, name, declared)) => {
             let text = ty.display(ctx.db);
@@ -457,15 +543,35 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         None => None,
     };
     params.sort();
-    Some(Flow {
+    Ok(Flow {
         params: params.into_iter().map(|(_, ty, name)| (ty, name)).collect(),
         output,
         types,
+        first_values,
     })
 }
 
 /// 选区里有没有会跳到选区之外的控制流。
-fn escapes_selection(nodes: &[SyntaxNode], selection: TextRange) -> bool {
+fn returns_from_method(nodes: &[SyntaxNode], selection: TextRange) -> bool {
+    nodes
+        .iter()
+        .flat_map(|n| n.descendants())
+        .filter(|n| n.kind() == SyntaxKind::RETURN_STMT)
+        .any(|node| {
+            !node
+                .ancestors()
+                .take_while(|a| selection.contains_range(a.text_range()))
+                .any(|a| {
+                    matches!(
+                        a.kind(),
+                        SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY | SyntaxKind::METHOD_DECL
+                    )
+                })
+        })
+}
+
+/// semadex: the `break`, `continue` or `yield` of something around the code.
+fn escapes_selection(nodes: &[SyntaxNode], selection: TextRange) -> Option<SyntaxKind> {
     let within = |node: &SyntaxNode, kinds: &[SyntaxKind]| {
         node.ancestors()
             .skip(1)
@@ -488,9 +594,8 @@ fn escapes_selection(nodes: &[SyntaxNode], selection: TextRange) -> bool {
     nodes
         .iter()
         .flat_map(|n| n.descendants())
-        .any(|node| match node.kind() {
-            SyntaxKind::RETURN_STMT => !within(&node, FUNCTIONS),
-            SyntaxKind::YIELD_STMT => !within(&node, &[SyntaxKind::SWITCH_EXPR]),
+        .find(|node| match node.kind() {
+            SyntaxKind::YIELD_STMT => !within(node, &[SyntaxKind::SWITCH_EXPR]),
             SyntaxKind::CONTINUE_STMT | SyntaxKind::BREAK_STMT => {
                 // 带标签的跳转不分析，直接放弃
                 let labeled = node
@@ -499,12 +604,13 @@ fn escapes_selection(nodes: &[SyntaxNode], selection: TextRange) -> bool {
                     || node
                         .children()
                         .any(|c| matches!(c.kind(), SyntaxKind::NAME_REF | SyntaxKind::NAME));
-                let targets_inside = within(&node, LOOPS)
-                    || (node.kind() == SyntaxKind::BREAK_STMT && within(&node, SWITCHES));
-                labeled || (!targets_inside && !within(&node, FUNCTIONS))
+                let targets_inside = within(node, LOOPS)
+                    || (node.kind() == SyntaxKind::BREAK_STMT && within(node, SWITCHES));
+                labeled || (!targets_inside && !within(node, FUNCTIONS))
             }
             _ => false,
         })
+        .map(|node| node.kind())
 }
 
 /// 提取出来的方法的 `throws` 子句和它需要的 import。
@@ -658,10 +764,7 @@ fn enclosing_callable(node: &SyntaxNode) -> Option<(SyntaxNode, bool, Option<Str
             // 构造器里提取出来的代码可能在 `this(...)` 之前运行，保守地不支持显式构造器调用
             return Some((ancestor, false, throws));
         }
-        if matches!(
-            ancestor.kind(),
-            SyntaxKind::CLASS_BODY | SyntaxKind::LAMBDA_EXPR
-        ) {
+        if ancestor.kind() == SyntaxKind::CLASS_BODY {
             return None;
         }
     }
@@ -692,6 +795,20 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(selection) = trimmed_selection(ctx) else {
         return;
     };
+    match method_from(ctx, selection) {
+        Ok(assist) => out.push(assist),
+        // Nothing is said where there is nothing to extract.
+        Err(reason) if reason.is_empty() => {}
+        Err(reason) => ctx.refuse(
+            base_db::trs!("提取为方法", "Extract method"),
+            AssistKind::RefactorExtract,
+            reason,
+        ),
+    }
+}
+
+/// semadex: the assist, or why there can't be one.
+fn method_from(ctx: &AssistCtx<'_>, selection: TextRange) -> Result<Assist, String> {
     // semadex: a method with this name may be there already.
     let taken: Vec<String> = ctx
         .enclosing_class()
@@ -708,70 +825,60 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let name = ctx.name.unwrap_or(&name);
 
     // 两种形态：选中若干条完整的语句，或选中一个表达式
-    let covering = match ctx.root.covering_element(selection) {
-        syntax::SyntaxElement::Node(node) => node,
-        syntax::SyntaxElement::Token(token) => match token.parent() {
-            Some(node) => node,
-            None => return,
-        },
-    };
-    let statements: Vec<SyntaxNode> = if covering.kind() == SyntaxKind::BLOCK
-        && covering.text_range() != selection
-    {
-        covering
-            .children()
-            .filter(|n| ast::Stmt::can_cast(n.kind()) && selection.contains_range(n.text_range()))
-            .collect()
-    } else {
-        covering
-            .ancestors()
-            .take_while(|n| n.text_range() == selection)
-            .filter(|n| {
-                ast::Stmt::can_cast(n.kind())
-                    && n.parent().is_some_and(|p| p.kind() == SyntaxKind::BLOCK)
-            })
-            .take(1)
-            .collect()
-    };
-
-    let exact_statements = match (statements.first(), statements.last()) {
-        (Some(first), Some(last)) => {
-            first.text_range().start() == selection.start()
-                && last.text_range().end() == selection.end()
-        }
-        _ => false,
-    };
-
-    if exact_statements {
+    let statements = selected_statements(ctx, selection);
+    if !statements.is_empty() {
         let first = &statements[0];
-        let Some((callable, is_static, throws)) = enclosing_callable(first) else {
-            return;
-        };
-        if escapes_selection(&statements, selection) {
-            return;
+        let (callable, is_static, throws) =
+            enclosing_callable(first).ok_or("only the code of a method can be moved to another")?;
+        if let Some(kind) = escapes_selection(&statements, selection) {
+            let word = match kind {
+                SyntaxKind::YIELD_STMT => "yield",
+                SyntaxKind::BREAK_STMT => "break",
+                _ => "continue",
+            };
+            return Err(format!(
+                "`{word}` belongs to a loop or `switch` around the code"
+            ));
         }
         if statements
             .iter()
             .flat_map(|n| n.descendants())
             .any(|n| n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
         {
-            return;
+            return Err("only a constructor can call another constructor".to_owned());
         }
-        // Nothing after a `throw` needs a value, unlike after a call.
-        let throws_away = statements
-            .last()
-            .is_some_and(|s| s.kind() == SyntaxKind::THROW_STMT);
-        if throws_away || assigns_final_field(ctx, &statements) {
-            return;
+        if assigns_final_field(ctx, &statements) {
+            return Err("only a constructor can set a final field".to_owned());
         }
-        let Some(flow) = analyze_flow(ctx, selection, first) else {
-            return;
-        };
+        let returned = returned_by(&callable, &statements, selection)?;
+        // A `finally` around the code still runs.
+        let in_try = first
+            .ancestors()
+            .take_while(|n| *n != callable)
+            .any(|n| n.kind() == SyntaxKind::TRY_STMT && n != *first);
+        let flow = analyze_flow(ctx, selection, first, returned.is_some() && !in_try)?;
+        if let (Some(_), Some((_, name, _))) = (&returned, &flow.output) {
+            return Err(format!(
+                "it returns from the method, and a `finally` around it may use `{name}`"
+            ));
+        }
         let modifiers = extracted_modifiers(ctx, &callable, is_static);
 
         let args: Vec<&str> = flow.params.iter().map(|(_, name)| name.as_str()).collect();
         let call = format!("{name}({})", args.join(", "));
         let (ret_ty, call_stmt, tail) = match &flow.output {
+            _ if returned.is_some() => {
+                let returned = returned.unwrap_or_default();
+                let call = match (returned.ty.as_str(), returned.goes_on) {
+                    ("void", true) => format!("{call};"),
+                    ("void", false) if statements[0].parent().is_some_and(|p| holds_many(&p)) => {
+                        format!("{call};\n{}return;", ctx.indent_at(selection.start()))
+                    }
+                    ("void", false) => format!("{{ {call}; return; }}"),
+                    _ => format!("return {call};"),
+                };
+                (returned.ty, call, None)
+            }
             None => ("void".to_owned(), format!("{call};"), None),
             Some((ty, var, true)) => (ty.clone(), format!("{ty} {var} = {call};"), Some(var)),
             Some((ty, var, false)) => (ty.clone(), format!("{var} = {call};"), Some(var)),
@@ -782,22 +889,17 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let stmt_indent = ctx.indent_at(selection.start());
         let selected = &ctx.text[usize::from(selection.start())..usize::from(selection.end())];
         let mut body = reindent(selected, &stmt_indent, &body_indent);
-        // semadex: a variable that gets its first value here.
-        if let Some((ty, var, false)) = &flow.output {
-            if !flow.params.iter().any(|(_, name)| name == var) {
-                body.insert_str(0, &format!("{body_indent}{ty} {var};\n"));
-            }
+        for (ty, var) in flow.first_values.iter().rev() {
+            body.insert_str(0, &format!("{body_indent}{ty} {var};\n"));
         }
         if let Some(var) = tail {
             body.push_str(&format!("\n{body_indent}return {var};"));
         }
-        let Some((throws, mut imports)) = extracted_throws(ctx, &statements, selection, throws)
-        else {
-            return;
-        };
+        let (throws, mut imports) = extracted_throws(ctx, &statements, selection, throws)
+            .ok_or("it throws a caught exception again")?;
         let signature: Vec<&Ty> = flow.types.iter().collect();
         if !add_signature_imports(ctx, &signature, &callable, &mut imports) {
-            return;
+            return Err(TAKEN_NAME.to_owned());
         }
         let signature_types: Vec<&str> = flow
             .params
@@ -822,39 +924,37 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         ];
         edits.extend(imports);
         edits.sort_by_key(|e| e.range.start());
-        out.push(
-            ctx.assist(
+        return Ok(ctx
+            .assist(
                 "extract_method",
                 base_db::trs!("提取为方法", "Extract method"),
                 AssistKind::RefactorExtract,
                 edits,
             )
-            .named(name),
-        );
-        return;
+            .named(name));
     }
 
     // 表达式
-    let Some(expr) = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, selection) else {
-        return;
-    };
-    if expr.syntax().text_range() != selection {
-        return;
-    }
-    let Some(parent) = expr.syntax().parent() else {
-        return;
-    };
+    let expr = syntax::algo::find_node_at_range::<ast::Expr>(&ctx.root, selection)
+        .filter(|expr| expr.syntax().text_range() == selection)
+        .ok_or_else(
+            || match enclosing_callable(&covering_node(&ctx.root, selection)) {
+                Some((callable, ..)) if callable.text_range() != selection => {
+                    "the range is neither whole statements nor one expression".to_owned()
+                }
+                _ => String::new(),
+            },
+        )?;
+    let parent = expr.syntax().parent().ok_or("")?;
     if parent.kind() == SyntaxKind::ASSIGN_EXPR
         && parent.first_child().as_ref() == Some(expr.syntax())
     {
-        return;
+        return Err("it is what gets the value".to_owned());
     }
     if assigns_final_field(ctx, &[expr.syntax().clone()]) {
-        return;
+        return Err("only a constructor can set a final field".to_owned());
     }
-    let Some((callable, is_static, throws)) = enclosing_callable(expr.syntax()) else {
-        return;
-    };
+    let (callable, is_static, throws) = enclosing_callable(expr.syntax()).ok_or("")?;
     let ret = match ctx.sema.type_of_expr(ctx.file, &expr) {
         Some(ty)
             if !ty.contains_unknown()
@@ -862,27 +962,25 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         {
             ty
         }
-        _ => return,
+        Some(Ty::Void) => return Err("it has no value".to_owned()),
+        _ => return Err("the type of the expression is not known".to_owned()),
     };
     let ret_ty = ret.display(ctx.db);
-    let Some(flow) = analyze_flow(ctx, selection, expr.syntax()) else {
-        return;
-    };
+    let flow = analyze_flow(ctx, selection, expr.syntax(), false)?;
     let modifiers = extracted_modifiers(ctx, &callable, is_static);
     // 表达式里声明的模式变量 / 被赋值的外部变量无法带出来
-    if flow.output.is_some() {
-        return;
+    if let Some((_, name, _)) = &flow.output {
+        return Err(format!("it gives `{name}` a value that is used afterwards"));
     }
     let args: Vec<&str> = flow.params.iter().map(|(_, name)| name.as_str()).collect();
     let method_indent = ctx.indent_at(callable.text_range().start());
     let body = format!("{method_indent}    return {};", expr.syntax().text());
     let nodes = [expr.syntax().clone()];
-    let Some((throws, mut imports)) = extracted_throws(ctx, &nodes, selection, throws) else {
-        return;
-    };
+    let (throws, mut imports) = extracted_throws(ctx, &nodes, selection, throws)
+        .ok_or("it throws a caught exception again")?;
     let signature: Vec<&Ty> = flow.types.iter().chain([&ret]).collect();
     if !add_signature_imports(ctx, &signature, &callable, &mut imports) {
-        return;
+        return Err(TAKEN_NAME.to_owned());
     }
     let signature_types: Vec<&str> = flow
         .params
@@ -907,15 +1005,118 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ];
     edits.extend(imports);
     edits.sort_by_key(|e| e.range.start());
-    out.push(
-        ctx.assist(
+    Ok(ctx
+        .assist(
             "extract_method",
             base_db::trs!("提取为方法", "Extract method"),
             AssistKind::RefactorExtract,
             edits,
         )
-        .named(name),
-    );
+        .named(name))
+}
+
+/// semadex: what a method made of code that ends the method around it gives back.
+#[derive(Default)]
+struct Returned {
+    ty: String,
+    /// Whether nothing is left to do after the call.
+    goes_on: bool,
+}
+
+const TAKEN_NAME: &str = "a type of the signature can't be imported, as its name is taken";
+
+/// semadex: how the `return`s in the code become those of a method of its own. `None` if code
+/// after it runs.
+fn returned_by(
+    callable: &SyntaxNode,
+    statements: &[SyntaxNode],
+    selection: TextRange,
+) -> Result<Option<Returned>, String> {
+    let returns = returns_from_method(statements, selection);
+    let always = statements.iter().any(leaves);
+    if !returns && !always {
+        return Ok(None);
+    }
+    let in_lambda = statements[0]
+        .ancestors()
+        .take_while(|n| n != callable)
+        .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR);
+    if in_lambda {
+        return Err("it returns from a lambda".to_owned());
+    }
+    let ty = match ast::MethodDecl::cast(callable.clone()) {
+        None => "void".to_owned(),
+        Some(method) => method
+            .return_type()
+            .map_or_else(|| "void".to_owned(), |ty| ty.syntax().text().to_string()),
+    };
+    // Nothing follows up to the end of the method.
+    let is_last = |node: &SyntaxNode| {
+        let mut after = node.siblings(syntax::Direction::Next).skip(1);
+        !after.any(|n| ast::Stmt::can_cast(n.kind()))
+    };
+    let goes_on = statements.last().is_some_and(is_last)
+        && statements[0]
+            .parent()
+            .and_then(|block| block.parent())
+            .is_some_and(|p| p == *callable);
+    if !always && !(goes_on && ty == "void") {
+        return Err("it returns from the method in some cases and goes on in others".to_owned());
+    }
+    Ok(Some(Returned { ty, goes_on }))
+}
+
+/// Whether statements can be put next to each other in the node.
+fn holds_many(node: &SyntaxNode) -> bool {
+    matches!(node.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE)
+}
+
+fn covering_node(root: &SyntaxNode, range: TextRange) -> SyntaxNode {
+    match root.covering_element(range) {
+        syntax::SyntaxElement::Node(node) => node,
+        syntax::SyntaxElement::Token(token) => token.parent().unwrap_or_else(|| root.clone()),
+    }
+}
+
+/// semadex: the statements that the range has whole, if there is nothing but comments besides.
+fn selected_statements(ctx: &AssistCtx<'_>, selection: TextRange) -> Vec<SyntaxNode> {
+    let covering = covering_node(&ctx.root, selection);
+    // One statement may be all there is in what is around it.
+    let whole = covering
+        .ancestors()
+        .take_while(|n| n.text_range() == selection)
+        .filter(|n| ast::Stmt::can_cast(n.kind()))
+        .filter(|n| {
+            n.parent().is_some_and(|p| {
+                holds_many(&p) || n.kind() != SyntaxKind::BLOCK && ast::Stmt::can_cast(p.kind())
+            })
+        })
+        .last();
+    if let Some(whole) = whole {
+        return vec![whole];
+    }
+    if !holds_many(&covering) || covering.text_range() == selection {
+        return Vec::new();
+    }
+    let mut statements = Vec::new();
+    for element in covering.children_with_tokens() {
+        let Some(shared) = element.text_range().intersect(selection) else {
+            continue;
+        };
+        if shared.is_empty() || element.kind().is_trivia() {
+            continue;
+        }
+        match element {
+            syntax::SyntaxElement::Node(node)
+                if ast::Stmt::can_cast(node.kind())
+                    && selection.contains_range(node.text_range()) =>
+            {
+                statements.push(node);
+            }
+            _ => return Vec::new(),
+        }
+    }
+    statements
 }
 
 /// 新方法签名里的类型按简单名写出：把需要的 import 并进 `imports`。有类型只能写全限定名时

@@ -126,6 +126,10 @@ impl Shared {
                 let id = p["breakpoint"]["id"].as_u64();
                 if let Some(b) = s.breakpoints.iter_mut().find(|b| b.id.is_some() && b.id == id) {
                     b.bound = p["breakpoint"]["verified"].as_bool().unwrap_or(false).then(|| p["breakpoint"]["line"].as_u64().unwrap_or(b.line));
+                    // Such as a condition that can't be evaluated there. For one that isn't loaded yet it says no more than that.
+                    if b.bound.is_some() {
+                        b.why = p["breakpoint"]["message"].as_str().filter(|m| !m.is_empty()).map(str::to_owned);
+                    }
                 }
             }
             "output" if p["category"] != "telemetry" => {
@@ -299,16 +303,25 @@ fn finish(ws: &Workspace, p: &Value, program: &Arc<Program>) -> Result<Value> {
     v
 }
 
-/// `file:12`, `file:12 if n > 3`, `file:12 log n, total`, or both.
+/// `file:12`, `file:12 if n > 3`, `file:12 log n, total`, or both. A function in place of `file:12` stands for its first statement.
 fn breakpoints(ws: &Workspace, p: &Value) -> Result<Vec<Breakpoint>> {
     let cwd = Path::new(p["cwd"].as_str().unwrap_or("/"));
     let mut out = Vec::new();
     for given in p["at"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let (place, condition, log) = parts(given);
-        let bad = || Error::usage(format!("`{given}` is no breakpoint; write file:12, file:12 if n > 3, or file:12 log n, total"));
-        let (file, line) = place.rsplit_once(':').ok_or_else(bad)?;
-        let line: u64 = line.parse().map_err(|_| bad())?;
-        let file = ws.resolve_path(file, cwd)?;
+        let bad = || Error::usage(format!("`{given}` is no breakpoint; write file:12, a function, file:12 if n > 3, or file:12 log n, total"));
+        let numbered = place.rsplit_once(':').and_then(|(file, line)| Some((file, line.parse::<u64>().ok()?)));
+        let (file, line) = match numbered {
+            Some((file, line)) => (ws.resolve_path(file, cwd)?, line),
+            None if place.is_empty() || place.contains(' ') => return Err(bad()),
+            None => {
+                let body = crate::ops::run(ws, "body", &json!({"at": place, "cwd": cwd}))?;
+                let (Some(file), Some(line), Some(code)) = (body["path"].as_str(), body["line"].as_u64(), body["code"].as_str()) else { return Err(bad()) };
+                let file = ws.root.join(file);
+                let inside = first_statement(code, file.extension().and_then(|e| e.to_str()).unwrap_or(""));
+                (file, line + inside.map(|i| i.0).ok_or_else(|| Error::usage(format!("`{place}` is no function with a body; name a function, or write file:12")))? as u64)
+            }
+        };
         let content = crate::session::read(&file)?;
         if text::line(&content, (line as usize).wrapping_sub(1)).is_none() {
             return Err(Error::usage(format!("{} has no line {line}", ws.shown(&file))));
@@ -317,6 +330,76 @@ fn breakpoints(ws: &Workspace, p: &Value) -> Result<Vec<Breakpoint>> {
         out.push(Breakpoint { file, line, condition: owned(condition), log: owned(log), id: None, bound: None, why: None, reached: false });
     }
     Ok(out)
+}
+
+/// The line in the code of a function, from 0, that its first statement is on. If that is the line where the body
+/// begins, also the byte in it where the statements can start.
+pub fn first_statement(code: &str, extension: &str) -> Option<(usize, Option<usize>)> {
+    let (python, rust) = (matches!(extension, "py" | "pyi"), extension == "rs");
+    let lines: Vec<&str> = code.lines().map(str::trim).collect();
+    // From a place in a line without its indentation to one in the line itself.
+    let column = |i: usize, at: usize| code.lines().nth(i).map_or(0, |l| l.len() - l.trim_start().len()) + at;
+    // Where the code at nesting 0 opens a block or, in Python, ends its head.
+    let (mut depth, mut quote, mut head) = (0i32, None, None);
+    let (mut arrow, mut equals) = (None, None);
+    let mut started = !python;
+    for (i, l) in lines.iter().enumerate() {
+        started |= l.starts_with("def ") || l.starts_with("async def ");
+        let mut chars = l.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            match (quote, c) {
+                (Some(_), '\\') => drop(chars.next()),
+                (Some(q), c) => quote = (q != c).then_some(q),
+                (None, '#') if python => break,
+                (None, '/') if !python && matches!(chars.peek(), Some((_, '/' | '*'))) => break,
+                (None, '*') if !python && at == 0 => break,
+                (None, '"' | '`') => quote = Some(c),
+                // `'a` is a lifetime in Rust, and `'a'` a character.
+                (None, '\'') if !rust || l[at + 1..].starts_with('\\') || l[at + 1..].chars().nth(1) == Some('\'') => quote = Some(c),
+                (None, '{') if !python && depth == 0 => {
+                    head = Some((i, at + 1));
+                    depth += 1;
+                }
+                (None, ':') if python && started && depth == 0 => {
+                    head = Some((i, at + 1));
+                    break;
+                }
+                (None, '=') if depth == 0 && matches!(chars.peek(), Some((_, '>'))) => {
+                    arrow = arrow.or(Some((i, at + 2)));
+                }
+                (None, '=') if depth == 0 && matches!(chars.peek(), None | Some((_, ' '))) => equals = equals.or(Some((i, at + 1))),
+                (None, '(' | '[' | '{') => depth += 1,
+                (None, ')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+        }
+        if python && head.is_some() {
+            break;
+        }
+        // A text in quotes ends on its line, except in backticks.
+        quote = quote.filter(|q| *q == '`');
+    }
+    let (at, col) = match head {
+        Some(h) => h,
+        // `val size get() = n` and `(a) => a + 1`
+        None => return arrow.or(equals).filter(|_| !python).map(|(i, at)| (i, Some(column(i, at)))),
+    };
+    let before = lines[..at].join(" ") + " " + &lines[at][..col];
+    let is_type = |w: &str| matches!(w, "class" | "interface" | "struct" | "enum" | "trait" | "object" | "impl" | "module" | "namespace");
+    if !python && before.split('(').next()?.split_whitespace().any(is_type) {
+        return None;
+    }
+    let comment = |l: &str| l.is_empty() || l.starts_with("//") || l.starts_with("/*") || l.starts_with('*') && !python || l.starts_with('#');
+    if !comment(lines[at][col..].trim()) {
+        return Some((at, Some(column(at, col))));
+    }
+    let mut next = (at + 1..lines.len()).filter(|i| !comment(lines[*i]));
+    let first = next.next()?;
+    let text = lines[first].trim_start_matches(['r', 'R', 'u', 'U', 'f', 'b']);
+    let Some(q) = ["\"\"\"", "\'\'\'", "\"", "\'"].into_iter().find(|q| python && text.starts_with(q)) else { return Some((first, None)) };
+    // The documentation of a function is no statement.
+    let last = if text[q.len()..].contains(q) { first } else { (first + 1..lines.len()).find(|i| lines[*i].contains(q))? };
+    next.find(|i| *i > last).or(Some(first)).map(|i| (i, None))
 }
 
 fn parts(given: &str) -> (&str, Option<&str>, Option<&str>) {
@@ -641,6 +724,29 @@ fn code(file: &Path, line: usize) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_stops_at_its_first_statement() {
+        let brace = |c: &str| first_statement(c, if c.contains("fn ") { "rs" } else { "ts" }).map(|s| s.0);
+        assert_eq!(brace("func (c *C) JSON(code int, obj interface{}) {\n\n\t// why\n\tc.Render(code)\n}"), Some(3));
+        assert_eq!(brace("total(a: {x: number}): {y: number} {\n  return {y: a.x}\n}"), Some(1));
+        assert_eq!(brace("fn len(&self) -> usize { self.n }"), Some(0));
+        assert_eq!(brace("fn of<'a>(s: &'a str) -> &'a str\nwhere\n    T: X,\n{\n    if s.contains('{') {\n    }\n    s\n}"), Some(4));
+        assert_eq!(brace("const f = (a) =>\n  a + 1"), Some(0));
+        assert_eq!(brace("@Get({\"a\"})\npublic int size() {\n    return 1;\n}"), Some(2));
+        assert_eq!(brace("class A {\n  int b;\n}"), None);
+        assert_eq!(brace("int size();"), None);
+        let python = |c: &str| first_statement(c, "py").map(|s| s.0);
+        assert_eq!(python("@app.get(\"/a:b\")\ndef f(\n    a: int = 1,\n) -> dict[str, int]:\n    \"\"\"What\n\n    more\n    \"\"\"\n    return {}"), Some(8));
+        assert_eq!(python("def f(a): return a"), Some(0));
+        assert_eq!(python("def f(a):\n    'one'\n    # two\n    return a"), Some(3));
+        // Where a statement could be put before the first.
+        assert_eq!(first_statement("  int total() { return 1; }", "java"), Some((0, Some(15))));
+        assert_eq!(first_statement("fun total(n: Int = 1) = items.sum()", "kt"), Some((0, Some(23))));
+        assert_eq!(first_statement("const f = (a = 1) => a", "ts"), Some((0, Some(20))));
+        assert_eq!(first_statement("def f(a): return a", "py"), Some((0, Some(9))));
+        assert_eq!(python("class A:\n    b = 1"), None);
+    }
 
     #[test]
     fn a_breakpoint_is_read() {

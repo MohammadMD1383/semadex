@@ -78,7 +78,7 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     if matches!(op, "run" | "tasks") {
         let ws = Workspace::new(root.to_owned(), None);
         let here = |t: TaskSpec| t.core.map_or(t.engine.is_none(), CoreTask::is_of_caller);
-        if op == "tasks" || here(ws.task(params["task"].as_str().unwrap_or(""))?) {
+        if op == "tasks" || here(ws.task(params["task"].as_str().unwrap_or(""), params["cwd"].as_str().map_or(&*ws.root, Path::new))?) {
             return ops::run(&ws, op, params);
         }
     }
