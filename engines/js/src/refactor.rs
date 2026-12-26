@@ -15,6 +15,7 @@ mod members;
 mod modules;
 mod moving;
 pub use moving::package;
+mod pattern;
 mod project;
 mod promises;
 pub mod prototype;
@@ -23,6 +24,7 @@ mod requires;
 mod rewrite;
 mod rules;
 mod scope;
+pub mod shape;
 mod types;
 pub mod typescript;
 

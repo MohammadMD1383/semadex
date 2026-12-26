@@ -755,6 +755,38 @@ fn chains_of_promises_become_async_functions() {
 }
 
 #[test]
+fn code_is_found_and_replaced_by_its_shape() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext"}}"#),
+        ("lib.ts", "export const isEmpty = (a: unknown[]) => a.length === 0;\nexport const none = (a: unknown[], b = 0) => a.length === b;\nexport const other = 1;\n"),
+        ("a.ts", "import { isEmpty } from \"./lib\";\nexport const f = (x: number[] | null) => isEmpty(x || []) && !isEmpty([isEmpty([])]);\n"),
+        ("b.ts", "import { isEmpty, other } from './lib'\nexport const g = [other, isEmpty(\n  [1], // one\n), isEmpty(/* two */ [2])]\n"),
+        ("c.ts", "function isEmpty(a: unknown[]) { return !a }\nexport const h = isEmpty([]);\nexport const s = (a: string, b: number[]) => a.indexOf(\"x\") !== -1 || b.indexOf(1) !== -1;\n"),
+        ("d.ts", "import { none } from \"./lib\";\nexport const n = none([]);\n"),
+    ]);
+    let root = e.root.clone();
+    let mut run = |task: &str, args: &[&str]| e.ask("semadex/task", json!({"task": task, "args": args, "cwd": root}));
+    let found = run("find", &["isEmpty($a)"]);
+    let text = found["text"].as_str().unwrap();
+    assert!(text.contains("a.ts:2:42  isEmpty(x || [])") && text.contains("`isEmpty` has 2 meanings here:\n  c.ts:1, in 1 place: --at c.ts\n  lib.ts:1, in 5 places: --at a.ts"), "{text}");
+    assert_eq!(run("find", &["isEmpty($a)", "--at", "c.ts"])["data"]["count"], 1);
+    assert_eq!(run("find", &["$a.indexOf($b) !== -1"])["data"]["count"], 2);
+    assert_eq!(run("find", &["$a.indexOf($b) !== -1", "--where", "a=string"])["data"]["matches"][0]["text"], "a.indexOf(\"x\") !== -1");
+    let done = run("replace", &["isEmpty($a)", "none($a)", "--at", "a.ts", "--apply"]);
+    let text = done["text"].as_str().unwrap();
+    assert!(text.contains("no new errors") && text.contains("b.ts:4: there is a comment in it"), "{text}");
+    let read = |f: &str| std::fs::read_to_string(e.root.join(f)).unwrap();
+    assert_eq!(read("a.ts"), "import { none } from \"./lib\";\nexport const f = (x: number[] | null) => none(x || []) && !none([none([])]);\n");
+    assert_eq!(read("b.ts"), "import { isEmpty, other, none } from './lib'\nexport const g = [other, none([1], // one\n), isEmpty(/* two */ [2])]\n");
+    let mut run = |task: &str, args: &[&str]| e.ask("semadex/task", json!({"task": task, "args": args, "cwd": root}));
+    run("replace", &["none($a)", "$a.length === 0", "a.ts", "--apply"]);
+    run("replace", &["export const s = $f;", "", "--apply"]);
+    let read = |f: &str| std::fs::read_to_string(e.root.join(f)).unwrap();
+    assert_eq!(read("a.ts"), "export const f = (x: number[] | null) => (x || []).length === 0 && !([[].length === 0].length === 0);\n");
+    assert_eq!(read("c.ts"), "function isEmpty(a: unknown[]) { return !a }\nexport const h = isEmpty([]);\n");
+}
+
+#[test]
 fn an_export_changes_its_form_everywhere() {
     let convert = |files: &[(&str, &str)], name: &str| across(files, "a.ts", name, "Convert", "made");
     let files = [

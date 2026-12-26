@@ -205,6 +205,13 @@ uses the whole object. It also lists the packages in each
   first turns functions that build objects (`A.prototype.b = ..`, `util.inherits(A, B)`) into classes. Without
   `--apply` it only lists them, with what is in the way: a call without `new`, or code that goes through the
   prototype. For one function there is "Convert to a class" among the refactorings.
+- `run find '$a.indexOf($b) !== -1'` lists code by its shape, however it is laid out. `$a` is one expression, type,
+  statement or name, and `$$$a` any number of arguments, statements or attributes; the same name twice means the
+  same code twice. `run replace '$a.indexOf($b) !== -1' '$a.includes($b)'` shows what it would change, and with
+  `--apply` writes it, with the imports it needs, and reports new errors. Names mean what they mean in the project:
+  `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
+  `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
+  `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
   take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with

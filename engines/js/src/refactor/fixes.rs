@@ -101,7 +101,7 @@ fn fixes(f: &mut File, code: i64, message: &str, n: P<Node>, range: Range<usize>
 }
 
 /// Code taken out, with its line when nothing else is on it.
-fn gone(f: &File, range: &Range<usize>) -> Edit {
+pub fn gone(f: &File, range: &Range<usize>) -> Edit {
     let (start, end) = (f.line_start(range.start), f.line_end(range.end));
     let alone = f.text[start..range.start].trim().is_empty() && f.text[range.end..end].trim().is_empty();
     let next = f.text[end..].find('\n').map_or(f.text.len(), |i| end + i + 1);
@@ -763,7 +763,7 @@ fn element(f: &File, all: &[P<Node>], n: P<Node>) -> Option<Edit> {
     Some(Edit { at, text: String::new() })
 }
 
-fn import(f: &File, n: P<Node>) -> Option<Edit> {
+pub fn import(f: &File, n: P<Node>) -> Option<Edit> {
     let whole = ast::find_ancestor(n, |n| n.kind() == Kind::ImportDeclaration)?;
     let clause = whole.import_clause()?;
     let named = clause.as_import_clause().named_bindings;

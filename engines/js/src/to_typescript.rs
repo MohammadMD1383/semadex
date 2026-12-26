@@ -170,7 +170,7 @@ fn to_classes(e: &Engine, files: &[PathBuf]) -> Result<Vec<String>, Value> {
 }
 
 /// Writes the changes of an edit, and says which files they are in.
-fn write(e: &Engine, edit: &Value) -> Result<Vec<Value>, Value> {
+pub fn write(e: &Engine, edit: &Value) -> Result<Vec<Value>, Value> {
     let docs = edit["documentChanges"].as_array().into_iter().flatten().map(|d| (d["textDocument"]["uri"].as_str().unwrap_or("").to_owned(), &d["edits"]));
     let simple = edit["changes"].as_object().into_iter().flatten().map(|(u, edits)| (u.clone(), edits));
     let mut texts: BTreeMap<PathBuf, String> = BTreeMap::new();
