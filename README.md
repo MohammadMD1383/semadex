@@ -219,7 +219,7 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `check` knows how many arguments PHP's own functions and methods take, and tells constants that nothing
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
-  type of an argument handed back, the values an argument takes, calls that never return.
+  type of an argument handed back, the values an argument takes or a call gives, calls that never return.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
@@ -248,6 +248,10 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   moves it: a static member, constant or function to the class that `--name` gives, an instance
   method to the class of one of its parameters. "Introduce parameter" on a selected constant value
   makes it the default of a new parameter.
+- "Extract a superclass" on selected members moves them to a new abstract class, in a file of its own
+  where Composer finds it. It refuses what would need something that stays behind. On the name of a
+  class it makes an empty one, to pull methods up to. Inherited properties come first where code
+  lists them, as in `json_encode`.
 - "Encapsulate" on a public property makes it private and turns every use into a call of a new getter or
   setter. What reads all public properties at once, such as `json_encode`, no longer sees it.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
