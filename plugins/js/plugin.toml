@@ -28,6 +28,12 @@ attach = { processId = "{pid}" }
 # --build also checks the projects a tsconfig.json only references, which --project would skip.
 [[task]]
 name = "verify"
+when = ".pnp.cjs"
+command = ["yarn", "run", "-T", "tsc", "--build", "--noEmit", "--pretty", "false"]
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$']
+
+[[task]]
+name = "verify"
 when = "tsconfig.json"
 command = ["npx", "--no-install", "tsc", "--build", "--noEmit", "--pretty", "false"]
 problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$']
@@ -73,6 +79,37 @@ problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>
 name = "install"
 when = "yarn.lock"
 command = ["yarn", "install"]
+
+# Yarn 2 and later, which has no list of outdated packages.
+[[task]]
+name = "packages"
+when = ".yarnrc.yml"
+command = ["yarn", "info", "--all"]
+show = true
+
+[[task]]
+name = "audit"
+when = ".yarnrc.yml"
+command = ["yarn", "npm", "audit", "--all"]
+show = true
+
+[[task]]
+name = "packages"
+when = "yarn.lock"
+command = ["yarn", "list", "--depth=0"]
+show = true
+
+[[task]]
+name = "outdated"
+when = "yarn.lock"
+command = ["yarn", "outdated"]
+show = true
+
+[[task]]
+name = "audit"
+when = "yarn.lock"
+command = ["yarn", "audit"]
+show = true
 
 [[task]]
 name = "{script}"

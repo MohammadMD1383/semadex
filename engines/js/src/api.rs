@@ -30,10 +30,19 @@ fn package(name: &str) -> &str {
     name.match_indices('/').nth(slashes - 1).map_or(name, |(i, _)| &name[..i])
 }
 
+/// The packages below a folder that list this one. It can be installed for them alone.
+fn users(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let walk = ignore::WalkBuilder::new(dir).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
+    let lists = |p: &Path| p.ends_with("package.json") && std::fs::read_to_string(p).is_ok_and(|t| t.contains(&format!("\"{name}\":")));
+    let mut out: Vec<PathBuf> = walk.flatten().map(ignore::DirEntry::into_path).filter(|p| lists(p)).filter_map(|p| p.parent().map(Path::to_owned)).collect();
+    out.sort();
+    out
+}
+
 pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     let Some((&from, names)) = args.split_first() else { return Err(failure("which package? `package-api rxjs`, `package-api rxjs mergeMap`")) };
     let from = from.strip_prefix("node:").unwrap_or(from);
-    let file = resolve(e.root(), cwd, from).ok_or_else(|| {
+    let file = resolve(e.root(), cwd, from).or_else(|| users(cwd, package(from)).iter().find_map(|d| resolve(e.root(), d, from))).ok_or_else(|| {
         failure(format!("`{from}` is not installed in {}, or has no entry of this name", cwd.display()))
     })?;
     let uri = text::uri(&file);

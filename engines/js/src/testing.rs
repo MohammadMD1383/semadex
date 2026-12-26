@@ -1,6 +1,7 @@
 //! Runs tests with the project's own runner and tells what failed: the test, the place and the
 //! message, in place of everything that runners print.
 
+use crate::pnp;
 use crate::graph::{TESTS, is_test_name};
 use crate::tasks::{affected_files, count, options, place};
 use crate::{Answer, Engine, failure};
@@ -348,10 +349,6 @@ fn declared(file: &Path, title: &str) -> Option<usize> {
 
 // Running
 
-fn binary(root: &Path, dir: &Path, name: &str) -> Option<PathBuf> {
-    dir.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("node_modules/.bin").join(name)).find(|p| p.exists())
-}
-
 struct Ran {
     results: Option<Results>,
     output: String,
@@ -370,7 +367,7 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
     }
     let mut c = match r.kind {
         Kind::Node => Command::new("node"),
-        k => Command::new(binary(root, &r.dir, k.name()).ok_or_else(|| failure(format!("{} is not installed; `semadex run install` does it", k.name())))?),
+        k => pnp::program(root, &r.dir, k.name()).ok_or_else(|| failure(format!("{} is not installed; `semadex run install` does it", k.name())))?,
     };
     match r.kind {
         Kind::Vitest => c.args(["run", "--reporter=json", &format!("--outputFile={to}")]).args(&r.flags),
@@ -390,6 +387,10 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
     }
     if files.is_empty() { c.args(&r.paths) } else { c.args(files) };
     c.envs(r.env.iter().map(|(k, v)| (k, v))).env("CI", "true").env("NO_COLOR", "1").env("FORCE_COLOR", "0");
+    if r.kind == Kind::Node && let Some(o) = pnp::node_options(&r.dir) {
+        let before = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        c.env("NODE_OPTIONS", format!("{o} {before}").trim());
+    }
     c.current_dir(&r.dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
