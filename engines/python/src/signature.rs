@@ -101,23 +101,21 @@ fn shown(all: &[Parameter]) -> Vec<String> {
 
 /// A function definition, where it stands.
 #[derive(Clone)]
-struct Place {
-    file: File,
-    name: TextRange,
+pub struct Place {
+    pub file: File,
+    pub name: TextRange,
 }
 
-struct Found<'a> {
-    function: &'a ast::StmtFunctionDef,
-    class: Option<&'a ast::StmtClassDef>,
-    is_nested: bool,
+pub struct Found<'a> {
+    pub function: &'a ast::StmtFunctionDef,
+    pub class: Option<&'a ast::StmtClassDef>,
 }
 
 /// The function whose name is at this place.
-fn function_at<'a>(body: &'a [Stmt], at: TextRange) -> Option<Found<'a>> {
+pub fn function_at<'a>(body: &'a [Stmt], at: TextRange) -> Option<Found<'a>> {
     struct Finder<'a> {
         at: TextRange,
         classes: Vec<&'a ast::StmtClassDef>,
-        depth: usize,
         found: Option<Found<'a>>,
     }
     impl<'a> SourceOrderVisitor<'a> for Finder<'a> {
@@ -128,22 +126,21 @@ fn function_at<'a>(body: &'a [Stmt], at: TextRange) -> Option<Found<'a>> {
             match node {
                 AnyNodeRef::StmtFunctionDef(f) if f.name.range().contains_range(self.at) || self.at.contains_range(f.name.range()) => {
                     let class = self.classes.last().copied().filter(|c| c.body.iter().any(|s| s.range() == f.range()));
-                    self.found = Some(Found { function: f, class, is_nested: self.depth > 0 });
+                    self.found = Some(Found { function: f, class });
                 }
-                AnyNodeRef::StmtFunctionDef(_) => self.depth += 1,
                 AnyNodeRef::StmtClassDef(c) => self.classes.push(c),
                 _ => {}
             }
             TraversalSignal::Traverse
         }
     }
-    let mut f = Finder { at, classes: vec![], depth: 0, found: None };
+    let mut f = Finder { at, classes: vec![], found: None };
     body.iter().for_each(|s| f.visit_stmt(s));
     f.found
 }
 
 /// A selected line counts as its first name after `def`.
-fn chosen(s: &Source, range: TextRange) -> TextRange {
+pub fn chosen(s: &Source, range: TextRange) -> TextRange {
     let line = TextRange::new(s.line_start(range.start()), s.line_end(range.start()));
     let words = s.str(line);
     match words.trim_start().strip_prefix("async ").unwrap_or(words.trim_start()).strip_prefix("def ") {
@@ -156,11 +153,11 @@ fn chosen(s: &Source, range: TextRange) -> TextRange {
     }
 }
 
-fn is_method(f: &Found) -> bool {
+pub fn is_method(f: &Found) -> bool {
     f.class.is_some() && !decorators(f.function).any(|(n, _)| n == "staticmethod")
 }
 
-fn decorators(f: &ast::StmtFunctionDef) -> impl Iterator<Item = (&str, TextRange)> {
+pub fn decorators(f: &ast::StmtFunctionDef) -> impl Iterator<Item = (&str, TextRange)> {
     f.decorator_list.iter().map(|d| {
         let mut e = &d.expression;
         if let Expr::Call(c) = e {
@@ -323,8 +320,8 @@ fn is_compatible(old: &[Parameter], new: &[New]) -> bool {
 }
 
 /// Functions that share one signature, and what they are called by.
-struct Family {
-    members: Vec<Place>,
+pub struct Family {
+    pub members: Vec<Place>,
     /// Classes whose constructor it is.
     built: Vec<Place>,
 }
@@ -333,7 +330,7 @@ fn same_place(a: &Place, b: &Place) -> bool {
     a.file == b.file && a.name == b.name
 }
 
-fn family(db: &ProjectDatabase, s: &Source, f: &Found) -> Result<Family, String> {
+pub fn family(db: &ProjectDatabase, s: &Source, f: &Found) -> Result<Family, String> {
     let own = Place { file: s.file, name: f.function.name.range() };
     let Some(class) = f.class else { return Ok(Family { members: vec![own], built: vec![] }) };
     let name = f.function.name.as_str();
@@ -657,7 +654,7 @@ fn call_at(s: &Source, range: TextRange, plan: &Plan, builds: bool, is_easy: boo
 }
 
 /// Places that only talk about a function.
-fn is_only_named(parent: Option<AnyNodeRef>) -> bool {
+pub fn is_only_named(parent: Option<AnyNodeRef>) -> bool {
     match parent {
         Some(AnyNodeRef::StmtExpr(_) | AnyNodeRef::StmtDelete(_) | AnyNodeRef::ExprCompare(_)) => true,
         // `f.cache_clear()`, `f.short_description = "…"`.
@@ -801,7 +798,7 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
     Ok(away)
 }
 
-fn is_constant(text: &str) -> bool {
+pub fn is_constant(text: &str) -> bool {
     match ruff_python_parser::parse_expression(text) {
         Ok(p) => match p.expr() {
             Expr::UnaryOp(u) => u.operand.is_literal_expr(),
@@ -874,7 +871,7 @@ fn rewrite_definition(s: &Source, f: &Found, plan: &Plan, wish: &Wish, dropped: 
 }
 
 /// `x.name(…)` where nothing tells what `x` is.
-fn unknown_receivers(db: &ProjectDatabase, name: &str, known: &FxHashSet<(File, TextRange)>) -> Vec<String> {
+pub fn unknown_receivers(db: &ProjectDatabase, name: &str, known: &FxHashSet<(File, TextRange)>) -> Vec<String> {
     struct Finder<'a, 's, 'db> {
         s: &'s Source<'db>,
         name: &'a str,

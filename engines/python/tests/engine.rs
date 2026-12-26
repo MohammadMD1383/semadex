@@ -587,6 +587,73 @@ fn a_value_gets_a_name() {
     assert_eq!(p, "def f(a, *b, times=60) -> int:\n    return a * times\n\nf(1, 2)\n");
 }
 
+#[test]
+fn a_variable_goes_where_it_is_read() {
+    let v = |n: &str, code: &str| extracted(n, "Inline the variable", code, "");
+    assert_eq!(v("i1", "def f(a):\n    |b = a + 1\n    return b * 2, [b]\n").unwrap(), "def f(a):\n    return (a + 1) * 2, [a + 1]\n");
+    assert_eq!(v("i2", "def f(a):\n    b = a.c()\n    if |b:\n        a.d()\n").unwrap(), "def f(a):\n    if a.c():\n        a.d()\n");
+    let why = v("i3", "def f(a):\n    |b = a.c\n    a.d()\n    return b\n").unwrap_err();
+    assert!(why.contains("a.py:3: what happens there"), "{why}");
+    let why = v("i4", "def f(a):\n    |b = a\n    a = 2\n    return b\n").unwrap_err();
+    assert!(why.contains("a.py:3: `a` gets another value"), "{why}");
+    let why = v("i5", "def f(a):\n    |b = a()\n    return b, b\n").unwrap_err();
+    assert!(why.contains("2 times"), "{why}");
+    let why = v("i6", "def f(a):\n    |b = \"x\"\n    return f\"{b}\"\n").unwrap_err();
+    assert!(why.contains("can't stand in the string"), "{why}");
+}
+
+#[test]
+fn a_function_goes_where_it_is_called() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("a.py", "import json\n\n\ndef |area(w, h=2):\n    \"\"\"Doc.\"\"\"\n    return w * h + len(json.dumps(w))\n\n\ndef other(x):\n    return -area(x + 1 if x else 2), area(h=x, w=3)\n"),
+        ("b.py", "from a import area, other\n\nprint(area(2), other)\n"),
+    ];
+    let why = refactored("j1", &files, "Inline `area`", "").unwrap_err();
+    assert!(why.contains("a.py:10: `x + 1 if x else 2` would be computed 2 times"), "{why}");
+    let files = [files[0], (files[1].0, &files[1].1.replace("x + 1 if x else 2", "x")), files[2]];
+    let now = refactored("j2", &files, "Inline `area`", "").unwrap();
+    assert_files(&now, &[
+        ("a.py", "import json\n\n\ndef other(x):\n    return -(x * 2 + len(json.dumps(x))), 3 * x + len(json.dumps(3))\n".replace(", 3 * x + len(json.dumps(3))", ", (3 * x + len(json.dumps(3)))").as_str()),
+        ("b.py", "from a import other\nimport json\n\nprint(2 * 2 + len(json.dumps(2)), other)\n"),
+    ]);
+    let one = |n: &str, code: &str| extracted(n, "Inline `go`", code, "");
+    let now = one("j3", "class A:\n    def |go(self, xs, n=1):\n        total = 0\n        for x in xs:\n            # Adds.\n            total += x * self.k\n        n += 1\n        return total + n\n\n    def use(self, total):\n        if total:\n            y = self.go([total])\n            return y\n").unwrap();
+    assert_eq!(now, "class A:\n    def use(self, total):\n        if total:\n            xs = [total]\n            n = 1\n            total_2 = 0\n            for x in xs:\n                # Adds.\n                total_2 += x * self.k\n            n += 1\n            y = total_2 + n\n            return y\n");
+    let why = one("j4", "def |go(a):\n    print(a)\n    return a\n\nx = go(1) + 1\n").unwrap_err();
+    assert!(why.contains("a.py:5: its code is more than one expression"), "{why}");
+    let why = one("j5", "def |go(a): return a\n\nmap(go, [])\n").unwrap_err();
+    assert!(why.contains("a.py:3: `go` is not called there"), "{why}");
+}
+
+#[test]
+fn members_move_between_classes() {
+    let code = "class A:\n    k = 1\n\n    def go(self): ...\n\n\nclass B(A):\n    n = 2\n\n    # Runs.\n    def |go(self):\n        return self.k\n\n    def last(self):\n        return self.n\n\n\nclass C(A):\n    pass\n";
+    let now = extracted("p1", "Pull `go` up into `A`", code, "").unwrap();
+    assert_eq!(now, "class A:\n    k = 1\n\n    # Runs.\n    def go(self):\n        return self.k\n\n\nclass B(A):\n    n = 2\n\n    def last(self):\n        return self.n\n\n\nclass C(A):\n    pass\n");
+    let why = extracted("p2", "Pull `last`", &code.replace('|', "").replace("def last", "def |last"), "").unwrap_err();
+    assert!(why.contains("a.py:15: `self.n` belongs to `B`"), "{why}");
+    let now = extracted("p3", "Push `k` down", "class A:\n    |k = 1\n\n\nclass B(A):\n    def f(self): return self.k\n\n\nclass C(A): ...\n", "").unwrap();
+    assert_eq!(now, "class A:\n    pass\n\n\nclass B(A):\n    def f(self): return self.k\n    k = 1\n\n\nclass C(A): \n    k = 1\n".replace("self.k\n    k", "self.k\n\n    k"));
+    let why = extracted("p4", "Push `k` down", "class A:\n    |k = 1\n\nclass B(A): ...\n\nA().k\n", "").unwrap_err();
+    assert!(why.contains("a.py:6: `k` is used on `A` itself"), "{why}");
+    let now = extracted("p5", "Extract a superclass", "class A(dict):\n    x = 1\n\n    def |f(self) -> int: return 1\n", "Base").unwrap();
+    assert_eq!(now, "class Base(dict):\n    def f(self) -> int: return 1\n\n\nclass A(Base):\n    x = 1\n");
+    let now = extracted("p6", "Extract a protocol", "class A(dict):\n    async def |f(self, a: int) -> int: return 1\n", "Can").unwrap();
+    assert_eq!(now, "from typing import Protocol\n\nclass Can(Protocol):\n    async def f(self, a: int) -> int: ...\n\n\nclass A(dict):\n    async def f(self, a: int) -> int: return 1\n");
+}
+
+#[test]
+fn only_what_nothing_uses_is_deleted() {
+    let files = [("pyproject.toml", PROJECT), ("a.py", "def |f(): return f\n\n\ndef g(): ...\n"), ("b.py", "from a import f, g\n")];
+    let now = refactored("d1", &files, "Delete `f`", "").unwrap();
+    assert_files(&now, &[("a.py", "def g(): ...\n"), ("b.py", "from a import g\n")]);
+    let why = refactored("d2", &[files[0], files[1], ("b.py", "from a import f\n\nf()\n")], "Delete `f`", "").unwrap_err();
+    assert!(why.contains("b.py:3"), "{why}");
+    let why = refactored("d3", &[files[0], files[1], ("b.py", "import a\n\ngetattr(a, 'f')\n")], "Delete `f`", "").unwrap_err();
+    assert!(why.contains("b.py:3"), "{why}");
+}
+
 fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
     let uri = e.uri(path);
     let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));

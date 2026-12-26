@@ -33,9 +33,12 @@ impl Change {
         {
             let all = &mut self.edits.entry(path.to_path_buf()).or_insert((file, vec![])).1;
             // Two projects can say the same about a file.
-            all.extend(edits);
-            all.sort_by(|a, b| (a.0.start(), a.0.end(), &a.1).cmp(&(b.0.start(), b.0.end(), &b.1)));
-            all.dedup();
+            for e in edits {
+                if !all.contains(&e) {
+                    all.push(e);
+                }
+            }
+            all.sort_by_key(|(r, _)| (r.start(), r.end()));
         }
     }
 

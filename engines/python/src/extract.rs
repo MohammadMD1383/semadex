@@ -23,7 +23,7 @@ pub const EVERYWHERE: &str = "extract variable everywhere";
 pub const CONSTANT: &str = "extract constant";
 pub const PARAMETER: &str = "extract parameter";
 
-enum Selected<'a> {
+pub enum Selected<'a> {
     Statements(&'a [Stmt]),
     Expression(&'a Expr),
 }
@@ -96,24 +96,24 @@ fn selected<'a>(s: &'a Source, range: TextRange) -> Option<Selected<'a>> {
 }
 
 /// What is around a piece of code.
-struct Around<'a> {
+pub struct Around<'a> {
     /// The functions that it is in, the innermost first.
-    functions: Vec<&'a ast::StmtFunctionDef>,
+    pub functions: Vec<&'a ast::StmtFunctionDef>,
     /// The class that the outermost of them is a method of.
-    class: Option<&'a ast::StmtClassDef>,
+    pub class: Option<&'a ast::StmtClassDef>,
     /// The class body that the code itself is in.
-    is_in_class_body: bool,
+    pub is_in_class_body: bool,
     /// The statement of the module.
-    top: &'a Stmt,
+    pub top: &'a Stmt,
     /// The innermost statement, and the list that it is in.
-    statement: &'a Stmt,
+    pub statement: &'a Stmt,
     /// Variables of lambdas and comprehensions around it.
-    inner: FxHashSet<String>,
-    in_lambda: bool,
-    in_comprehension: bool,
+    pub inner: FxHashSet<String>,
+    pub in_lambda: bool,
+    pub in_comprehension: bool,
 }
 
-fn around<'a>(s: &'a Source, at: TextRange) -> Option<Around<'a>> {
+pub fn around<'a>(s: &'a Source, at: TextRange) -> Option<Around<'a>> {
     let node = covering_node(s.parsed.syntax().into(), at);
     let nodes: Vec<AnyNodeRef<'a>> = node.ancestors().collect();
     // Of several statements, the first one.
@@ -154,7 +154,7 @@ fn around<'a>(s: &'a Source, at: TextRange) -> Option<Around<'a>> {
 }
 
 /// The innermost statement around a place.
-fn innermost(body: &[Stmt], at: TextRange) -> Option<&Stmt> {
+pub fn innermost(body: &[Stmt], at: TextRange) -> Option<&Stmt> {
     struct Finder<'a>(TextRange, Option<&'a Stmt>);
     impl<'a> SourceOrderVisitor<'a> for Finder<'a> {
         fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
@@ -173,7 +173,7 @@ fn innermost(body: &[Stmt], at: TextRange) -> Option<&Stmt> {
 }
 
 /// The variables of these functions, their parameters included.
-fn variables(functions: &[&ast::StmtFunctionDef]) -> Names {
+pub fn variables(functions: &[&ast::StmtFunctionDef]) -> Names {
     let mut all = Names::default();
     for f in functions {
         all.extend(f.parameters.iter().map(|p| p.name().to_string()));
@@ -184,15 +184,15 @@ fn variables(functions: &[&ast::StmtFunctionDef]) -> Names {
 
 /// What the code itself does, without the functions defined in it.
 #[derive(Default)]
-struct Does {
-    awaits: Option<TextRange>,
-    yields: Option<TextRange>,
-    returns: Option<TextRange>,
-    declares: Option<TextRange>,
-    needs_class: bool,
-    reads_locals: Option<TextRange>,
-    sets_in_expression: bool,
-    calls: bool,
+pub struct Does {
+    pub awaits: Option<TextRange>,
+    pub yields: Option<TextRange>,
+    pub returns: Option<TextRange>,
+    pub declares: Option<TextRange>,
+    pub needs_class: bool,
+    pub reads_locals: Option<TextRange>,
+    pub sets_in_expression: bool,
+    pub calls: bool,
 }
 
 impl<'a> SourceOrderVisitor<'a> for Does {
@@ -225,7 +225,7 @@ impl<'a> SourceOrderVisitor<'a> for Does {
     }
 }
 
-fn does(code: &Selected) -> Does {
+pub fn does(code: &Selected) -> Does {
     let mut d = Does::default();
     match code {
         Selected::Statements(b) => b.iter().for_each(|s| d.visit_stmt(s)),
@@ -341,9 +341,10 @@ fn free_name(s: &Source, a: &Around, name: &str) -> String {
 }
 
 /// Every name in the outermost function around the code, and those of the module.
-fn mentioned(s: &Source, a: &Around) -> FxHashSet<String> {
+pub fn mentioned(s: &Source, a: &Around) -> FxHashSet<String> {
     let mut all: FxHashSet<String> = scopes::bound(s.body()).into_iter().map(|(n, _)| n).collect();
-    let b = crate::imports::bindings(std::slice::from_ref(a.top));
+    let near = a.functions.last().and_then(|f| innermost(std::slice::from_ref(a.top), f.name.range())).unwrap_or(a.top);
+    let b = crate::imports::bindings(std::slice::from_ref(near));
     all.extend(b.made);
     all.extend(b.mentioned);
     all
@@ -367,20 +368,20 @@ fn whole(s: &Source, e: &Expr) -> TextRange {
 }
 
 /// The value as it can stand after `=` or `return`, with the lines of a longer one held together.
-fn standing(s: &Source, e: &Expr) -> String {
+pub fn standing(s: &Source, e: &Expr) -> String {
     let text = s.str(e.range());
     let is_whole = !text.contains('\n') || ruff_python_parser::parse_module(&format!("x = {text}\n")).is_ok_and(|p| p.syntax().body.len() == 1);
     let is_bare = matches!(e, Expr::Generator(g) if !g.parenthesized) || e.is_named_expr();
     if is_whole && !is_bare { text.to_string() } else { format!("({text})") }
 }
 
-fn indent_of<'s>(s: &'s Source, at: TextSize) -> Option<&'s str> {
+pub fn indent_of<'s>(s: &'s Source, at: TextSize) -> Option<&'s str> {
     let before = s.str(TextRange::new(s.line_start(at), at));
     before.chars().all(|c| c == ' ' || c == '\t').then_some(before)
 }
 
 /// Where the value is only computed at times, and so can't move in front of the statement.
-fn is_conditional(s: &Source, e: &Expr) -> Option<&'static str> {
+pub fn is_conditional(s: &Source, e: &Expr) -> Option<&'static str> {
     let node = covering_node(s.parsed.syntax().into(), e.range());
     let at = e.range();
     for n in node.ancestors() {
@@ -522,7 +523,7 @@ fn same(s: &Source, e: &Expr, a: &Around) -> Vec<TextRange> {
 }
 
 /// Whether a statement may change what attributes and items hold.
-fn changes_objects(b: &Stmt) -> bool {
+pub fn changes_objects(b: &Stmt) -> bool {
     struct Finder(bool);
     impl<'a> SourceOrderVisitor<'a> for Finder {
         fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
@@ -541,7 +542,7 @@ fn changes_objects(b: &Stmt) -> bool {
 }
 
 /// The statements among which this one stands.
-fn list_of<'a>(s: &'a Source, statement: &Stmt) -> Option<&'a [Stmt]> {
+pub fn list_of<'a>(s: &'a Source, statement: &Stmt) -> Option<&'a [Stmt]> {
     struct Finder<'a>(TextRange, Option<&'a [Stmt]>);
     impl<'a> SourceOrderVisitor<'a> for Finder<'a> {
         fn visit_body(&mut self, body: &'a [Stmt]) {
@@ -558,6 +559,19 @@ fn list_of<'a>(s: &'a Source, statement: &Stmt) -> Option<&'a [Stmt]> {
     f.1
 }
 
+/// Whether the value is the same whenever it is computed, and nobody can change it.
+fn is_fixed(e: &Expr) -> bool {
+    match e {
+        Expr::Name(_) => true,
+        Expr::UnaryOp(u) => is_fixed(&u.operand),
+        Expr::BinOp(b) => is_fixed(&b.left) && is_fixed(&b.right),
+        Expr::BoolOp(b) => b.values.iter().all(is_fixed),
+        Expr::Compare(c) => c.operands.iter().all(is_fixed),
+        Expr::Tuple(t) => t.elts.iter().all(is_fixed),
+        _ => e.is_literal_expr(),
+    }
+}
+
 /// Refuses a value that needs more than what the module has above the place.
 fn refuse_local(s: &Source, e: &Expr, a: &Around) -> Result<(), String> {
     let own = variables(&a.functions);
@@ -572,9 +586,8 @@ fn refuse_local(s: &Source, e: &Expr, a: &Around) -> Result<(), String> {
 fn constant(s: &Source, e: &Expr, a: &Around, name: &str) -> Result<Edits, String> {
     refuse_no_value(s, e)?;
     refuse_taken(s, a, name)?;
-    let d = does(&Selected::Expression(e));
-    if d.calls || d.awaits.is_some() || d.yields.is_some() {
-        return Err("it is computed each time".to_string());
+    if !is_fixed(e) {
+        return Err("it may have another value each time".to_string());
     }
     refuse_local(s, e, a)?;
     let start = above_of(s, a.top);
@@ -593,8 +606,8 @@ fn parameter(s: &Source, e: &Expr, a: &Around, name: &str) -> Result<(TextRange,
     refuse_taken(s, a, name)?;
     refuse_local(s, e, a)?;
     let f = a.functions.first().ok_or("it is not in a function")?;
-    if does(&Selected::Expression(e)).calls {
-        return Err("it would be computed only once".to_string());
+    if !is_fixed(e) {
+        return Err("it may have another value each time".to_string());
     }
     let offer = crate::signature::offer(s.db, s.file, f.name.range()).ok_or("its parameters can't change")?;
     let now = offer.new_name.unwrap_or_default();

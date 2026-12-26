@@ -398,12 +398,40 @@ fn moved(db: &ProjectDatabase, file: File, range: TextRange, to: &str, types_apa
     Ok(change)
 }
 
+/// `import` lines that give a module the names that another one has at its top.
+pub fn bring(from: (&Source, &str, bool), to: (&Source, &str, bool), names: &[&str]) -> Result<Vec<String>, String> {
+    let ((s, module, s_init), (t, into, t_init)) = (from, to);
+    let imports = imports_of(s.body(), package_of(module, s_init));
+    let package = package_of(into, t_init);
+    let there = imports_of(t.body(), package);
+    let bound = scopes::bound(t.body());
+    let mut lines = Vec::new();
+    for n in names {
+        let own: Vec<&Import> = imports.iter().filter(|i| i.bound() == *n).collect();
+        let is_relative = imports.iter().any(|i| i.is_relative);
+        let wanted = match own.as_slice() {
+            [] => Import { module: module.to_string(), name: Some(n.to_string()), alias: None, is_relative, for_types: false, range: TextRange::default(), n: 0 },
+            [one] => (*one).clone(),
+            _ => return Err(format!("`{n}` is imported more than once in {module}")),
+        };
+        if wanted.module == into && wanted.name.as_deref() == Some(n) || there.iter().any(|i| i.is_same(&wanted) && !i.for_types) {
+            continue;
+        }
+        if let Some((_, at)) = bound.iter().find(|(b, _)| b == n) {
+            return Err(format!("{} means something else by `{n}`", t.place(at.start())));
+        }
+        lines.push(wanted.line(package));
+    }
+    lines.dedup();
+    Ok(lines)
+}
+
 fn unique(frees: &[Free]) -> Vec<&Free> {
     let mut seen = FxHashSet::default();
     frees.iter().filter(|f| seen.insert(f.name.as_str())).collect()
 }
 
-fn sorted(mut edits: Edits) -> Edits {
+pub fn sorted(mut edits: Edits) -> Edits {
     edits.sort_by_key(|(r, _)| (r.start(), r.end()));
     edits
 }
@@ -461,7 +489,7 @@ fn still_named<'n>(db: &ProjectDatabase, s: &Source, from: &str, stays: &[&Stmt]
 }
 
 /// The names in `__all__`.
-fn listed(s: &Stmt) -> Vec<&str> {
+pub fn listed(s: &Stmt) -> Vec<&str> {
     let value = match s {
         Stmt::Assign(a) if matches!(a.targets.as_slice(), [Expr::Name(n)] if n.id == "__all__") => &*a.value,
         Stmt::AugAssign(a) if matches!(&*a.target, Expr::Name(n) if n.id == "__all__") => &*a.value,
@@ -480,7 +508,7 @@ fn listed(s: &Stmt) -> Vec<&str> {
 }
 
 /// The lines and the empty ones that would be left over.
-fn without_gap(s: &Source, region: TextRange) -> TextRange {
+pub fn without_gap(s: &Source, region: TextRange) -> TextRange {
     let all = s.text.as_str();
     let after = &all[region.end().to_usize()..];
     let empty: usize = after.split_inclusive('\n').take_while(|l| l.trim().is_empty()).map(str::len).sum();

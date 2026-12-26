@@ -1,6 +1,6 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, extract, lint, relocate, signature, text};
+use crate::{check, extract, inline, lint, members, relocate, signature, text};
 use ruff_db::files::File;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
@@ -27,7 +27,9 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
         let range = text::offsets(db, file, &params["range"]);
         let offers = salsa::attach(db, || {
             let mut all = extract::offers(db, file, range);
+            all.extend(inline::offers(db, file, range));
             all.extend(signature::offer(db, file, range));
+            all.extend(members::offers(db, file, range));
             all.extend(relocate::offer(db, file, range));
             all
         });
@@ -83,6 +85,8 @@ pub fn resolved(context: &Context, mut action: Value) -> Result<Value, String> {
         Some(what @ (extract::FUNCTION | extract::VARIABLE | extract::EVERYWHERE | extract::CONSTANT | extract::PARAMETER)) => {
             Ok((extract::done(db, file, range, what, name)?, None))
         }
+        Some(what @ (inline::VARIABLE | inline::FUNCTION)) => Ok((inline::done(db, file, range, what)?, None)),
+        Some(what @ (members::UP | members::DOWN | members::SUPERCLASS | members::PROTOCOL | members::DELETE)) => Ok((members::done(db, file, range, what, name)?, None)),
         _ => Err("this is not offered here any more".to_string()),
     })?;
     if let Some(note) = note {
