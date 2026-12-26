@@ -56,10 +56,10 @@ struct Debugger {
     counts: Mutex<HashMap<u64, u64>>,
 }
 
-/// A breakpoint that is decided here and not by the debugger.
 /// How long after the end of the program its output is waited for.
 const LAST_WORDS: Duration = Duration::from_millis(150);
 
+/// A breakpoint that is decided here and not by the debugger.
 #[derive(Clone)]
 struct Special {
     condition: Option<String>,
@@ -90,6 +90,8 @@ struct Session {
     stepping: AtomicBool,
     scope: AtomicU64,
     ended: AtomicBool,
+    /// The program ran before we came, and goes on after us.
+    attached: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -209,16 +211,17 @@ pub fn main() {
         stepping: AtomicBool::new(false),
         scope: AtomicU64::new(OURS),
         ended: AtomicBool::new(false),
+        attached: AtomicBool::new(false),
     });
     let mut input = std::io::stdin().lock();
     while let Some(m) = read(&mut input) {
         let command = m["command"].as_str().unwrap_or("").to_owned();
         match command.as_str() {
             // Takes as long as cargo does. Meanwhile the user may give up.
-            "launch" => {
+            "launch" | "attach" => {
                 let s = s.clone();
                 std::thread::spawn(move || {
-                    let r = s.launch(&m["arguments"]);
+                    let r = if m["command"] == json!("attach") { s.attach(&m["arguments"]) } else { s.launch(&m["arguments"]) };
                     let failed = r.is_err();
                     s.answer(&m, r);
                     if failed {
@@ -270,6 +273,20 @@ impl Session {
     fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
         let Some(d) = self.debugger.get() else { return };
+        if self.attached.load(Ordering::SeqCst) {
+            // A debugger that is killed leaves its breakpoints in the program, which would die of them.
+            let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": false})), Duration::from_secs(5));
+            let mut c = lock(&d.child);
+            for _ in 0..500 {
+                if !matches!(c.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+            return;
+        }
         let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": true})), Duration::from_millis(400));
         if let Some(p) = lock(&self.state).process {
             // With what it started: both debuggers give it a group of its own.
@@ -296,16 +313,34 @@ impl Session {
         let program = installed()?;
         self.event("progressStart", json!({"progressId": "build", "title": "Building"}));
         let t = target::find(&command, &cwd, &env, |l| self.event("progressUpdate", json!({"progressId": "build", "message": l})));
-        let ready = t.and_then(|t| self.start(&program, &cwd, t, env));
+        let ready = t.and_then(|t| self.start(&program, &cwd, t, env, None));
         self.event("progressEnd", json!({"progressId": "build"}));
         ready?;
         self.event("initialized", json!({}));
         Ok(json!({}))
     }
 
+    fn attach(self: &Arc<Self>, p: &Value) -> Result<Value, String> {
+        let pid = p["pid"].as_u64().ok_or("`pid` is missing")?;
+        let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or("."));
+        let program = target::running(pid).ok_or_else(|| format!("there is no process {pid}, or it belongs to another user"))?;
+        self.attached.store(true, Ordering::SeqCst);
+        let t = target::Target { program, cwd: cwd.clone(), ..Default::default() };
+        self.start(&installed()?, &cwd, t, std::env::vars().collect(), Some(pid)).map_err(may_not)?;
+        self.event("initialized", json!({}));
+        Ok(json!({}))
+    }
+
     /// Starts the debugger with the program loaded, so that breakpoints find their place. The program runs
     /// from `configurationDone` on.
-    fn start(self: &Arc<Self>, backend: &Backend, cwd: &Path, t: target::Target, mut env: Vec<(String, String)>) -> Result<(), String> {
+    fn start(
+        self: &Arc<Self>,
+        backend: &Backend,
+        cwd: &Path,
+        t: target::Target,
+        mut env: Vec<(String, String)>,
+        pid: Option<u64>,
+    ) -> Result<(), String> {
         if self.ended.load(Ordering::SeqCst) {
             return Err("ended".into());
         }
@@ -335,6 +370,10 @@ impl Session {
             // Each version takes the list, only later ones an object.
             launch["env"] = env.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
             files = Some(dir);
+            if let Some(pid) = pid {
+                launch["pid"] = json!(pid);
+                launch["stopOnEntry"] = json!(false);
+            }
         } else {
             c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
             // Steps go through the user's code.
@@ -354,6 +393,9 @@ impl Session {
             }
             c.args(["-i", "dap"]).arg(&t.program);
             launch["env"] = env.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
+            if let Some(pid) = pid {
+                launch = json!({"pid": pid});
+            }
         }
         let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
@@ -393,7 +435,7 @@ impl Session {
         let mut refused = None;
         if lldb {
             // It gets ready once it knows the program.
-            refused = Some(d.begin("launch", launch));
+            refused = Some(d.begin(if pid.is_some() { "attach" } else { "launch" }, launch));
         } else {
             let _ = LAUNCH.set(launch);
         }
@@ -455,8 +497,17 @@ impl Session {
                 if d.lldb {
                     d.request(command, json!({}))?;
                     if let Some(l) = lock(&d.launched).take() {
-                        d.finish(l, LIMIT)?;
+                        d.finish(l, LIMIT).map_err(may_not)?;
                     }
+                    return Ok(json!({}));
+                }
+                if self.attached.load(Ordering::SeqCst) {
+                    let there = d.begin("attach", LAUNCH.get().cloned().unwrap_or_default());
+                    let _ = d.begin(command, json!({}));
+                    d.finish(there, LIMIT).map_err(may_not)?;
+                    // It stopped for that, and is to go on.
+                    let threads = d.request("threads", json!({}))?;
+                    d.request("continue", json!({"threadId": threads["threads"][0]["id"].as_u64().unwrap_or(1)}))?;
                     return Ok(json!({}));
                 }
                 // Some versions of GDB run the program on `launch`, and later ones here. Both have the breakpoints by now.
@@ -625,6 +676,9 @@ impl Session {
         if let Some(b) = body.as_object_mut() {
             b.remove("description");
         }
+        if body["reason"] == json!("attach") {
+            return;
+        }
         let hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
         let (panic, special) = {
             let s = lock(&self.state);
@@ -633,7 +687,11 @@ impl Session {
         if panic {
             self.panicked.store(true, Ordering::SeqCst);
             body["reason"] = json!("exception");
-            body["text"] = json!(self.panic_message());
+            body["text"] = json!(if self.attached.load(Ordering::SeqCst) {
+                "panic; its message is where the program writes its errors".to_owned()
+            } else {
+                self.panic_message()
+            });
             return self.event("stopped", body);
         }
         self.panicked.store(false, Ordering::SeqCst);
@@ -687,6 +745,16 @@ impl Session {
             std::thread::sleep(Duration::from_millis(30));
         }
         "panic".into()
+    }
+}
+
+/// Adds how to allow it to the system's refusal to debug a process.
+fn may_not(why: String) -> String {
+    let refused = ["not permitted", "ermission denied", "not allowed", "attach failed"].iter().any(|w| why.contains(w));
+    match () {
+        _ if !refused => why,
+        _ if cfg!(target_os = "macos") => format!("{why}; `sudo DevToolsSecurity -enable` allows debugging"),
+        _ => format!("{why}; Linux may allow this only to root, or to all after `sudo sysctl kernel.yama.ptrace_scope=0`"),
     }
 }
 

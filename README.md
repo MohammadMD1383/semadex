@@ -413,7 +413,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
-  has allowed debugging.
+  has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - To index other features or another target, put this into `Cargo.toml`:
 
   ```toml

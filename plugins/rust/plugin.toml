@@ -31,6 +31,7 @@ command = ["{plugin}/bin/rust-engine", "debug"]
 programs = ["cargo"]
 files = ["rs"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+attach = { pid = "{pid}", cwd = "{cwd}" }
 
 # Cargo's short format: src/main.rs:3:7: error[E0308]: message
 # A failed test:        thread 'tests::adds' (123) panicked at src/lib.rs:9:5:

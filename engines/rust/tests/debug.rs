@@ -213,6 +213,65 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
     }
 }
 
+const LOOP: &str = "\
+pub fn tick(n: u32) -> u32 {
+    let twice = n * 2;
+    std::hint::black_box(twice)
+}
+#[cfg(target_os = \"linux\")]
+pub fn allow() {
+    // Where Linux lets only parents debug.
+    unsafe extern \"C\" {
+        fn prctl(option: i32, who: usize) -> i32;
+    }
+    unsafe { prctl(0x59616d61, usize::MAX) };
+}
+#[cfg(not(target_os = \"linux\"))]
+pub fn allow() {}
+";
+
+#[test]
+fn a_running_program_is_joined_and_let_go() {
+    for (lldb, stopped) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut a = Adapter::with(LOOP, lldb);
+        let main = "fn main() {\n    shop::allow();\n    let mut n = 0;\n    while n < 3000 {\n        n += 1;\n        shop::tick(n);\n        \
+            println!(\"{n}\");\n        std::thread::sleep(std::time::Duration::from_millis(10));\n    }\n}\n";
+        std::fs::write(a.root.join("src/main.rs"), main).unwrap();
+        assert!(Command::new("cargo").args(["build", "-q"]).current_dir(&a.root).status().unwrap().success());
+        let mut p = Command::new(a.root.join("target/debug/shop")).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = BufReader::new(p.stdout.take().unwrap()).lines().map(|l| l.unwrap().parse::<u32>().unwrap());
+        assert_eq!(said.next(), Some(1));
+
+        a.ask("initialize", json!({}));
+        let attached = a.send("attach", json!({"pid": p.id(), "cwd": a.root}));
+        a.event("initialized");
+        let source = json!({"path": a.root.join("src/lib.rs")});
+        a.ask("setBreakpoints", json!({"source": source, "breakpoints": [{"line": 3}]}));
+        a.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
+        a.ask("configurationDone", json!({}));
+        let _ = attached;
+        let s = a.event("stopped");
+        assert_eq!(s["reason"], json!("breakpoint"), "{s}");
+        let (function, line, v) = a.place(&s["threadId"]);
+        assert_eq!((function.as_str(), line), ("shop::tick", 3));
+        let n: u32 = v["n"].as_str().unwrap().parse().unwrap();
+        assert_eq!(v["twice"], json!((n * 2).to_string()));
+        a.ask("continue", json!({"threadId": s["threadId"]}));
+        let again = a.event("stopped");
+        assert_eq!(a.place(&again["threadId"]).2["n"], json!((n + 1).to_string()));
+
+        if !stopped {
+            a.ask("setBreakpoints", json!({"source": source, "breakpoints": []}));
+            a.ask("continue", json!({"threadId": again["threadId"]}));
+        }
+        drop(a);
+        assert!(said.any(|m| m > n + 20), "it runs on");
+        assert!(p.try_wait().unwrap().is_none());
+        p.kill().unwrap();
+        p.wait().unwrap();
+    }
+}
+
 const VALUES: &str = r#"
 use std::cell::{Cell, RefCell};
 use std::collections::*;
