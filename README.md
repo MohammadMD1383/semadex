@@ -76,7 +76,7 @@ never replaced by an older one.
 `debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows
 the place, the code, the variables and the calls. The program then waits for the next command:
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
-`file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
+`file:12` or the name of a function, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
 program that runs already, so far for Java, Kotlin, Go, Rust, PHP, Python, Node.js, Deno and Chrome, and
 `debug stop` lets that one go on.
