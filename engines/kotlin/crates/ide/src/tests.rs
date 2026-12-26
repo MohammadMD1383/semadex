@@ -6577,9 +6577,9 @@ fn a_long_chain_of_calls_is_checked_in_time() {
     );
     check_errors(
         &fixture,
-        expect![[
-            r#"[return-type-mismatch] 3: Return type mismatch: expected `String`, actual `Int`"#
-        ]],
+        expect![[r#"
+            [return-type-mismatch] 3: Return type mismatch: expected `String`, actual `Int`
+            [return-type-mismatch] 4: Return type mismatch: expected `String`, actual `Int`"#]],
     );
 }
 
@@ -7165,4 +7165,174 @@ println("hello")
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn what_calls_with_lambdas_and_pairs_give_is_known() {
+    let fixture = r#"
+//- /app/b/Library.kt
+package b
+class Row(val name: String?, val size: Int)
+fun up(text: String): String = text
+fun size(value: Int): Int = value
+//- /app/b/Use.kt
+package b
+fun length(row: Row): Int = row.name?.let { it.length }
+fun text(row: Row): Int = row.let { it.name }
+fun held(rows: List<Row>): List<String> = rows.map { it.size }
+fun inside(row: Row): String = with(row) { size }
+fun paired(row: Row): Pair<String, Int> = row.name to row.size
+fun made(row: Row): Pair<Int, Int> = Pair(up("a"), row.size)
+fun sum(row: Row): Byte = row.size + 1
+fun named(row: Row) = row.name.let(::up)
+fun other(row: Row) = row.size.let(::up)
+// right
+fun length2(row: Row): Int? = row.name?.let { it.length }
+fun number(row: Row): Long = row.let { 1 }
+fun wide(rows: List<Row>): List<Any?> = rows.map { it.size }
+fun pair(row: Row): Pair<Any, Any?> = row.size to row.name
+fun long(row: Row): Pair<Long, Int?> = Pair(1, row.size)
+fun checked(row: Row): String { val name = row.name; return if (name != null) name.let(::up) else "" }
+fun chosen(row: Row): Int = row.size.let(::size)
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+        [return-type-mismatch] 2: Return type mismatch: expected `Int`, actual `Int?`
+        [return-type-mismatch] 3: Return type mismatch: expected `Int`, actual `String?`
+        [return-type-mismatch] 4: Return type mismatch: expected `List<String>`, actual `List<Int>`
+        [return-type-mismatch] 5: Return type mismatch: expected `String`, actual `Int`
+        [return-type-mismatch] 6: Return type mismatch: expected `Pair<String, Int>`, actual `Pair<String?, Int>`
+        [return-type-mismatch] 7: Return type mismatch: expected `Pair<Int, Int>`, actual `Pair<String, Int>`
+        [return-type-mismatch] 8: Return type mismatch: expected `Byte`, actual `Int`
+        [type-mismatch] 9: Argument type mismatch: expected `(String?) -> R`, actual `(String) -> String`
+        [type-mismatch] 10: Argument type mismatch: expected `(Int) -> R`, actual `(String) -> String`"#]],
+    );
+}
+
+#[test]
+fn a_function_that_is_not_infix_is_no_infix_call() {
+    let fixture = r#"
+//- /app/b/Use.kt
+package b
+class Field
+class Name { fun plus(other: Any?): Name = this }
+infix fun Name.plus(field: Field): Field = field
+fun wanted(field: Field) {}
+fun use(name: Name, field: Field) = wanted(name plus field)
+"#;
+    check_errors(fixture, expect![[""]]);
+}
+
+#[test]
+fn what_is_looked_for_in_a_collection_is_of_its_type() {
+    let fixture = r#"
+//- /lib/kotlin/collections/More.kt
+package kotlin.collections
+interface MutableSet<E> : Collection<E> { fun add(element: E): Boolean }
+operator fun <T> Iterable<T>.contains(element: T): Boolean = true
+operator fun <K, V> Map<out K, V>.get(key: K): V? = null
+operator fun <K, V> MutableMap<K, V>.set(key: K, value: V) {}
+//- /app/b/Use.kt
+package b
+fun has(names: List<String>, size: Int) = size in names
+fun read(sizes: Map<String, Int>, size: Int) = sizes[size]
+fun write(sizes: MutableMap<String, Int>, key: String?) { sizes[key] = 1 }
+fun add(names: MutableSet<String>) { names.add(null) }
+fun right(names: List<String>, sizes: MutableMap<String, Int>, any: Any) {
+    any in names
+    "a" in names
+    sizes["a"]
+    sizes["a"] = 1
+}
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+        [type-mismatch] 2: Argument type mismatch: expected `String`, actual `Int`
+        [type-mismatch] 3: Argument type mismatch: expected `String`, actual `Int`
+        [type-mismatch] 4: Argument type mismatch: expected `String`, actual `String?`
+        [type-mismatch] 5: Argument type mismatch: expected `String`, actual `Nothing?`"#]],
+    );
+}
+
+#[test]
+fn objects_and_classes_in_functions_override_what_they_have_to() {
+    let fixture = r#"
+//- /app/b/Listener.kt
+package b
+interface Listener<T> { val name: String; fun on(event: T); fun off() {} }
+abstract class Base : Listener<Int> { override val name: String = "" }
+//- /app/b/Use.kt
+package b
+val nothing = object : Listener<String> { override val name: String = "" }
+val wrong = object : Listener<String> {
+    override val name: String = ""
+    override fun on(event: Int) {}
+}
+fun use(other: Listener<Int>) {
+    val hidden = object : Base() { fun on(event: Int) {} }
+    class Local : Base()
+    class Named(override val name: String) : Listener<Int> { override fun on(event: Int) {}
+        override fun gone() {} }
+}
+// right
+fun right(other: Listener<Int>) {
+    val a = object : Listener<String> { override val name = ""; override fun on(event: String) {} }
+    val b = object : Listener<Int> by other { override fun off() {} }
+    val c = object : Base(), Listener<Int> { override fun on(event: Int) {}
+        fun on(event: String) {} }
+    abstract class Local : Base()
+    class Whole : Local() { override fun on(event: Int) {} }
+    class Generic<T> : Listener<T> { override val name = ""; override fun on(event: T) {} }
+}
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+        [abstract-member-not-implemented] 2: This `object` doesn't implement abstract member `on` of `Listener`
+        [abstract-member-not-implemented] 3: This `object` doesn't implement abstract member `on` of `Listener`
+        [nothing-to-override] 5: `on` overrides nothing
+        [missing-override] 8: `on` hides a member of supertype `Listener` and needs `override`
+        [abstract-member-not-implemented] 9: Class `Local` isn't abstract and doesn't implement abstract member `on` of `Listener`
+        [nothing-to-override] 11: `gone` overrides nothing"#]],
+    );
+}
+
+#[test]
+fn calls_that_no_function_or_more_than_one_takes() {
+    let fixture = r#"
+//- /app/b/Library.kt
+package b
+fun over(value: String?) = 1
+fun over(value: Int?) = 2
+fun <T : Comparable<T>> largest(first: T, second: T): T = first
+open class Money : Comparable<Money> { override fun compareTo(other: Money): Int = 0 }
+class Coin : Money()
+class Note : Money()
+//- /java/b/Worker.java
+package b;
+public class Worker {
+    public String getName() { return ""; }
+    public void setName(String name) {}
+}
+//- /app/b/Use.kt
+package b
+fun two() = over(null)
+fun one(size: Int?) = over(size)
+fun compared() = largest("a", 1)
+fun same() = largest(Coin(), Note())
+fun left(name: String?): String { name.let { return it } }
+fun leftRight(name: String?): String? { name.let { return it } }
+fun set(worker: Worker) { worker.name = 1 }
+fun setRight(worker: Worker) { worker.name = "a" }
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+            [argument-mismatch] 2: 2 `over` overloads take these arguments and none is the closest
+            [argument-mismatch] 4: No `largest` takes these arguments
+            [return-type-mismatch] 6: Return type mismatch: expected `String`, actual `String?`
+            [type-mismatch] 8: Assignment type mismatch: expected `String!`, actual `Int`"#]],
+    );
 }

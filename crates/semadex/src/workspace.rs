@@ -80,7 +80,7 @@ impl Workspace {
                 .iter()
                 .map(|s| {
                     // More than one owner means a query is running on it.
-                    let busy = Arc::strong_count(s) > 1;
+                    let busy = Arc::strong_count(s) > 1 || s.client.loading().is_some();
                     let mb = crate::memory::of_tree(s.client.pid());
                     if !busy {
                         let _ = s.loaded_mb.compare_exchange(0, mb, Relaxed, Relaxed);

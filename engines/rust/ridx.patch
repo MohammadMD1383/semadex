@@ -1,5 +1,338 @@
+diff --git a/crates/ridx-driver/src/macro_extract.rs b/crates/ridx-driver/src/macro_extract.rs
+index 71eb5c4..da77c1a 100644
+--- a/crates/ridx-driver/src/macro_extract.rs
++++ b/crates/ridx-driver/src/macro_extract.rs
+@@ -16,8 +16,8 @@ use std::collections::HashMap;
+ use ridx_format::{IndexWriter, MacroDelim, MacroEdition, RawMacroDef, MACRO_FLAG_BUILTIN, MACRO_FLAG_EXPORTED, MACRO_FLAG_LOCAL_INNER, MACRO_FLAG_MACRO_RULES};
+ use rustc_ast::ast::MacroDef;
+ use rustc_ast::token::Delimiter;
+-use rustc_hir::attrs::AttributeKind;
+-use rustc_hir::{self as hir, Attribute};
++use rustc_attr_ir::{Attribute, AttributeKind};
++use rustc_hir as hir;
+ use rustc_metadata::creader::{CStore, LoadedMacro};
+ use rustc_middle::ty::TyCtxt;
+ use rustc_span::def_id::{DefId, LocalDefId};
+diff --git a/crates/ridx-driver/src/main.rs b/crates/ridx-driver/src/main.rs
+index f319cc5..30667ec 100644
+--- a/crates/ridx-driver/src/main.rs
++++ b/crates/ridx-driver/src/main.rs
+@@ -15,6 +15,7 @@
+ extern crate rustc_abi;
+ extern crate rustc_ast;
+ extern crate rustc_ast_pretty;
++extern crate rustc_attr_ir;
+ extern crate rustc_driver;
+ extern crate rustc_hir;
+ extern crate rustc_interface;
+@@ -227,7 +228,7 @@ pub fn run_driver_with_env(mut args: Vec<String>, env: DriverEnv) -> Result<(),
+     let is_query = args.iter().any(|a| a == "-vV" || a == "-V" || a == "--version" || a == "-h" || a == "--help" || a == "--print" || a.starts_with("--print="));
+ 
+     if is_query {
+-        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut NoopCallbacks));
++        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(&args, &mut NoopCallbacks));
+         return res.map_err(|_| ());
+     }
+ 
+@@ -250,7 +251,7 @@ fn compile_crate(mut args: Vec<String>, mut env: DriverEnv) -> Result<(), ()> {
+     }
+     let build_script = matches!(crate_name_arg, Some("build_script_build" | "build_script_main"));
+     if build_script && !local_package {
+-        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut NoopCallbacks));
++        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(&args, &mut NoopCallbacks));
+         return res.map_err(|_| ());
+     }
+ 
+@@ -281,7 +282,7 @@ fn compile_crate(mut args: Vec<String>, mut env: DriverEnv) -> Result<(), ()> {
+ 
+ #[allow(clippy::result_unit_err)]
+ pub fn run_with_callbacks<C: Callbacks + Send>(args: &[String], callbacks: &mut C) -> Result<(), ()> {
+-    let res = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(args, callbacks));
++    let res = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(args, callbacks));
+     res.map_err(|_| ())
+ }
+ 
+diff --git a/crates/ridx-driver/src/notes.rs b/crates/ridx-driver/src/notes.rs
+index 1bf0753..df031a8 100644
+--- a/crates/ridx-driver/src/notes.rs
++++ b/crates/ridx-driver/src/notes.rs
+@@ -14,7 +14,7 @@
+ 
+ use super::*;
+ use ridx_format::{raw_names, RawNote, NOTE_CALL_ARGS, NOTE_LAYOUT};
+-use rustc_middle::ty::{GenericArgsRef, Ty, TypingEnv};
++use rustc_middle::ty::{GenericArgs, Ty, TypingEnv};
+ 
+ /// `ty` printed with its paths cut to their last segment, as rust-analyzer prints types; closures as `{closure}`.
+ pub(crate) fn short_ty<'tcx>(ty: Ty<'tcx>) -> String {
+@@ -26,7 +26,7 @@ pub(crate) fn short_ty<'tcx>(ty: Ty<'tcx>) -> String {
+ 
+ /// `` `T` = `String`, `A` = `Global` `` for a call of `def_id` with `args`; `None` when it has no type or const
+ /// parameters (lifetimes and `Self` are not listed) or an argument is not known.
+-pub(crate) fn call_args_text<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, args: GenericArgsRef<'tcx>) -> Option<String> {
++pub(crate) fn call_args_text<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, args: GenericArgs<'tcx>) -> Option<String> {
+     if args.is_empty() || args.has_infer() || args.references_error() {
+         return None;
+     }
+@@ -69,7 +69,7 @@ pub(crate) fn layout_text<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<
+     let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         let layout = tcx.layout_of(env.as_query_input(ty)).ok()?;
+         let drops = ty.needs_drop(tcx, env);
+-        Some((layout.size.bytes(), layout.align.abi.bytes(), drops))
++        Some((layout.size.bytes(), layout.align.bytes(), drops))
+     }))
+     .ok()
+     .flatten()?;
+diff --git a/crates/ridx-driver/src/owner.rs b/crates/ridx-driver/src/owner.rs
+index 3efc127..516b6da 100644
+--- a/crates/ridx-driver/src/owner.rs
++++ b/crates/ridx-driver/src/owner.rs
+@@ -11,7 +11,7 @@
+ //! Canonical owner type and generic trait bound resolution for `.ridx` format v3.
+ 
+ use crate::item_path::item_path;
+-use rustc_middle::ty::TyCtxt;
++use rustc_middle::ty::{CallerBoundsIterator, TyCtxt};
+ 
+ /// Resolves the canonical owner path string for an inferred expression or pattern type.
+ ///
+@@ -71,7 +71,7 @@ pub fn resolve_owner_from_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'
+ pub fn resolve_owner_from_param<'tcx>(tcx: TyCtxt<'tcx>, param_ty: rustc_middle::ty::ParamTy, param_env: rustc_middle::ty::ParamEnv<'tcx>) -> Option<String> {
+     let mut candidate_traits = Vec::new();
+ 
+-    for clause in param_env.caller_bounds() {
++    for clause in param_env.caller_bounds().all_clauses(tcx).iter() {
+         if let rustc_middle::ty::ClauseKind::Trait(trait_pred) = clause.kind().skip_binder() {
+             let self_ty = trait_pred.self_ty();
+             if let rustc_middle::ty::TyKind::Param(p) = self_ty.kind() {
+diff --git a/crates/ridx-driver/src/tests/macro_defs.rs b/crates/ridx-driver/src/tests/macro_defs.rs
+index 35f629c..6bebc65 100644
+--- a/crates/ridx-driver/src/tests/macro_defs.rs
++++ b/crates/ridx-driver/src/tests/macro_defs.rs
+@@ -255,7 +255,7 @@ pub fn passthrough_pm(input: TokenStream) -> TokenStream {
+     let probe_src = temp_dir.join("probe_sys_g8.rs");
+     fs::write(&probe_src, "pub fn noop() {}\n").unwrap();
+     let mut chk = SysrootG8Check(false);
+-    rustc_driver::run_compiler(
++    rustc_driver::compiler_entrypoint(
+         &[
+             "rustc".into(),
+             probe_src.to_str().unwrap().into(),
+diff --git a/crates/ridx-driver/src/tests/uses_and_vis.rs b/crates/ridx-driver/src/tests/uses_and_vis.rs
+index 22c19e9..64af043 100644
+--- a/crates/ridx-driver/src/tests/uses_and_vis.rs
++++ b/crates/ridx-driver/src/tests/uses_and_vis.rs
+@@ -247,7 +247,7 @@ pub fn scoped_fn() -> u32 {
+     let probe_src = temp_dir.join("probe_sys.rs");
+     fs::write(&probe_src, "pub fn noop() {}\n").unwrap();
+     let mut chk = SysrootG7Check(false);
+-    rustc_driver::run_compiler(
++    rustc_driver::compiler_entrypoint(
+         &[
+             "rustc".into(),
+             probe_src.to_str().unwrap().into(),
+diff --git a/crates/ridx-driver/src/ty_lower/bounds.rs b/crates/ridx-driver/src/ty_lower/bounds.rs
+index a33fa8e..f922c73 100644
+--- a/crates/ridx-driver/src/ty_lower/bounds.rs
++++ b/crates/ridx-driver/src/ty_lower/bounds.rs
+@@ -35,7 +35,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             match pred.skip_binder() {
+                 ty::ExistentialPredicate::Trait(tr) => {
+                     let trait_def = self.lower_def(tr.def_id, writer);
+-                    let (args, exprs) = self.lower_generic_args(tr.args, writer);
++                    let (args, exprs) = self.lower_generic_args(tr.args.as_slice(), writer);
+                     owned_bounds.push(OwnedBound { trait_did: tr.def_id, trait_def, args, exprs, assocs: Vec::new(), is_maybe: false });
+                 }
+                 ty::ExistentialPredicate::AutoTrait(auto_did) => {
+@@ -63,7 +63,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let trait_ref = alias_ty.trait_ref(self.tcx);
+                     let trait_def = self.lower_def(trait_ref.def_id, writer);
+                     let self_ty = self.lower_ty(alias_ty.self_ty(), writer);
+-                    let trait_args_slice = if trait_ref.args.len() > 1 { &trait_ref.args[1..] } else { &[] };
++                    let trait_args_slice = if trait_ref.args.len() > 1 { &trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (owned_args, exprs) = self.lower_generic_args(trait_args_slice, writer);
+                     let raw_args = build_raw_generic_args(&owned_args, &exprs);
+                     writer.intern_ty(RawTy::Assoc { trait_def, name: name.as_str(), self_ty, trait_args: &raw_args })
+@@ -87,7 +87,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+         }
+     }
+ 
+-    fn lower_item_bounds_as_opaque(&mut self, def_id: DefId, args: ty::GenericArgsRef<'tcx>, writer: &mut IndexWriter) -> TyId {
++    fn lower_item_bounds_as_opaque(&mut self, def_id: DefId, args: ty::GenericArgs<'tcx>, writer: &mut IndexWriter) -> TyId {
+         if self.alias_stack.contains(&def_id) {
+             return writer.intern_ty(RawTy::Unknown);
+         }
+@@ -110,7 +110,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                         continue;
+                     }
+                     let trait_def = self.lower_def(trait_did, writer);
+-                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args[1..] } else { &[] };
++                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (b_args, exprs) = self.lower_generic_args(args_slice, writer);
+                     owned_bounds.push(OwnedBound { trait_did, trait_def, args: b_args, exprs, assocs: Vec::new(), is_maybe });
+                 }
+diff --git a/crates/ridx-driver/src/ty_lower/generics.rs b/crates/ridx-driver/src/ty_lower/generics.rs
+index 68d1227..0993854 100644
+--- a/crates/ridx-driver/src/ty_lower/generics.rs
++++ b/crates/ridx-driver/src/ty_lower/generics.rs
+@@ -157,7 +157,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let flags = base_flags | if is_pos { 0 } else { WHERE_FLAG_NEGATIVE };
+                     let lhs_ty = self.lower_ty(tp.self_ty(), writer);
+                     let trait_def = self.lower_def(trait_did, writer);
+-                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args[1..] } else { &[] };
++                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (args, exprs) = self.lower_generic_args(args_slice, writer);
+                     owned_preds.push(OwnedPred::TraitBound { lhs_ty, trait_def, args, exprs, flags });
+                 }
+@@ -165,7 +165,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let trait_did = hp.trait_ref.def_id;
+                     let lhs_ty = self.lower_ty(hp.self_ty(), writer);
+                     let trait_def = self.lower_def(trait_did, writer);
+-                    let args_slice = if hp.trait_ref.args.len() > 1 { &hp.trait_ref.args[1..] } else { &[] };
++                    let args_slice = if hp.trait_ref.args.len() > 1 { &hp.trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (args, exprs) = self.lower_generic_args(args_slice, writer);
+                     owned_preds.push(OwnedPred::TraitBound { lhs_ty, trait_def, args, exprs, flags: base_flags | WHERE_FLAG_CONST });
+                 }
+@@ -175,7 +175,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                             let self_ty = self.lower_ty(pp.projection_term.self_ty(), writer);
+                             let trait_did = self.tcx.parent(assoc_did);
+                             let trait_def = self.lower_def(trait_did, writer);
+-                            let args_slice = if pp.projection_term.args.len() > 1 { &pp.projection_term.args[1..] } else { &[] };
++                            let args_slice = if pp.projection_term.args.len() > 1 { &pp.projection_term.args.as_slice()[1..] } else { &[] };
+                             let (args, exprs) = self.lower_generic_args(args_slice, writer);
+                             let rhs_ty = pp.term.as_type().map(|t| self.lower_ty(t, writer));
+                             owned_preds.push(OwnedPred::ProjectionEq { self_ty, trait_def, args, exprs, assoc_name: sym.to_string(), rhs_ty, flags: base_flags });
+@@ -220,7 +220,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let ty_or_default = if has_default && !is_self { Some(self.lower_ty(self.tcx.type_of(p.def_id).skip_binder(), writer)) } else { None };
+                     owned_params.push(OwnedParam { def_index, name: p.name.to_string(), param_idx, kind: GenericParamKind::Type, ty_or_default, flags });
+                 }
+-                ty::GenericParamDefKind::Const { has_default } => {
++                ty::GenericParamDefKind::Const { has_default, .. } => {
+                     let flags = if has_default { GENERIC_PARAM_FLAG_HAS_DEFAULT } else { 0 };
+                     let const_ty = self.lower_ty(self.tcx.type_of(p.def_id).skip_binder(), writer);
+                     owned_params.push(OwnedParam { def_index, name: p.name.to_string(), param_idx, kind: GenericParamKind::Const, ty_or_default: Some(const_ty), flags });
+diff --git a/crates/ridx-driver/src/ty_lower/impls.rs b/crates/ridx-driver/src/ty_lower/impls.rs
+index dfed197..37341aa 100644
+--- a/crates/ridx-driver/src/ty_lower/impls.rs
++++ b/crates/ridx-driver/src/ty_lower/impls.rs
+@@ -41,7 +41,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             let hdr = self.tcx.impl_trait_header(impl_did);
+             let tr = hdr.trait_ref.skip_binder();
+             let t_def = self.lower_def(tr.def_id, writer);
+-            let args_after_self = if tr.args.is_empty() { &[][..] } else { &tr.args[1..] };
++            let args_after_self = if tr.args.is_empty() { &[][..] } else { &tr.args.as_slice()[1..] };
+             let (oa, ex) = self.lower_generic_args(args_after_self, writer);
+             let mut fl = IMPL_FLAG_TRAIT;
+             match hdr.polarity {
+diff --git a/crates/ridx-driver/src/ty_lower/mod.rs b/crates/ridx-driver/src/ty_lower/mod.rs
+index c3651e3..1d05146 100644
+--- a/crates/ridx-driver/src/ty_lower/mod.rs
++++ b/crates/ridx-driver/src/ty_lower/mod.rs
+@@ -23,7 +23,6 @@ use std::collections::HashMap;
+ 
+ use crate::item_path::{compiler_path, item_path};
+ use ridx_format::{FloatTyWidth, FnAbiKind, IndexWriter, IntTyWidth, RawGenericArg, RawTy, RawTyDef, TyDefId, TyId, TyMutability, UintTyWidth, LIFETIME_ELIDED, LIFETIME_STATIC};
+-use rustc_middle::ty::consts::ConstExt;
+ use rustc_middle::ty::{self, FloatTy, IntTy, Mutability, Ty, TyCtxt, TyKind, UintTy};
+ use rustc_span::def_id::{CrateNum, DefId};
+ 
+@@ -129,13 +128,13 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             }
+             TyKind::Adt(adt_def, args) => {
+                 let def = self.lower_def(adt_def.did(), writer);
+-                let (owned_args, exprs) = self.lower_generic_args(args, writer);
++                let (owned_args, exprs) = self.lower_generic_args(args.as_slice(), writer);
+                 let raw_args = build_raw_generic_args(&owned_args, &exprs);
+                 writer.intern_ty(RawTy::Adt { def, args: &raw_args })
+             }
+             TyKind::FnDef(did, args) => {
+                 let def = self.lower_def(did, writer);
+-                let (owned_args, exprs) = self.lower_generic_args(args.skip_binder(), writer);
++                let (owned_args, exprs) = self.lower_generic_args(args.skip_binder().as_slice(), writer);
+                 let raw_args = build_raw_generic_args(&owned_args, &exprs);
+                 writer.intern_ty(RawTy::FnDef { def, args: &raw_args })
+             }
+diff --git a/crates/ridx-driver/src/ty_lower/uses.rs b/crates/ridx-driver/src/ty_lower/uses.rs
+index e7f6e56..431980f 100644
+--- a/crates/ridx-driver/src/ty_lower/uses.rs
++++ b/crates/ridx-driver/src/ty_lower/uses.rs
+@@ -15,6 +15,7 @@
+ use std::collections::HashMap;
+ 
+ use ridx_format::{IndexWriter, ItemVis, RawUse, TyDefId, UseOwner, UsePrimTy, USE_FLAG_EXTERN_CRATE, USE_FLAG_GLOB, USE_FLAG_PRELUDE, USE_FLAG_REEXPORT, USE_FLAG_UNDERSCORE};
++use rustc_attr_ir::{Attribute, AttributeKind};
+ use rustc_hir as hir;
+ use rustc_hir::def::{DefKind, Res};
+ use rustc_middle::middle::resolve::{ModChild, Reexport};
+@@ -22,7 +23,7 @@ use rustc_middle::ty::{self, FloatTy, IntTy, TyCtxt, UintTy};
+ use rustc_span::def_id::{CrateNum, DefId, LocalDefId, CRATE_DEF_ID, LOCAL_CRATE};
+ use rustc_span::edition::Edition;
+ use rustc_span::hygiene::{AstPass, ExpnKind};
+-use rustc_span::symbol::{kw, sym, Ident};
++use rustc_span::symbol::{kw, Ident};
+ 
+ use super::fields::def_visibility;
+ use super::TcxTypeLowerer;
+@@ -207,7 +208,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                             flags |= USE_FLAG_GLOB;
+                             let is_prelude = owner == UseOwner::CrateRoot
+                                 && (matches!(item.span.ctxt().outer_expn_data().kind, ExpnKind::AstPass(AstPass::StdImports))
+-                                    || tcx.hir_attrs(item.hir_id()).iter().any(|a| a.has_name(sym::prelude_import)));
++                                    || tcx.hir_attrs(item.hir_id()).iter().any(|a| matches!(a, Attribute::Parsed(AttributeKind::PreludeImport))));
+                             if is_prelude {
+                                 flags |= USE_FLAG_PRELUDE;
+                             }
+@@ -277,7 +278,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             }
+         }
+ 
+-        let no_implicit_prelude = tcx.hir_attrs(hir::CRATE_HIR_ID).iter().any(|a| a.has_name(sym::no_implicit_prelude));
++        let no_implicit_prelude = tcx.hir_attrs(hir::CRATE_HIR_ID).iter().any(|a| matches!(a, Attribute::Parsed(AttributeKind::NoImplicitPrelude)));
+         if !emitted_prelude && !no_implicit_prelude {
+             if let Some(prelude_did) = std_imports_cnum.and_then(|c| resolve_edition_prelude_did(tcx, c)) {
+                 let target_def = self.lower_def(prelude_did, writer);
+diff --git a/crates/ridx-format/src/large_unit.rs b/crates/ridx-format/src/large_unit.rs
+index 54890f8..d85a84d 100644
+--- a/crates/ridx-format/src/large_unit.rs
++++ b/crates/ridx-format/src/large_unit.rs
+@@ -13,7 +13,7 @@ use std::fs::{self, File};
+ use std::path::{Path, PathBuf};
+ 
+ pub fn lock_path(root: &Path) -> PathBuf {
+-    root.join("target/ridx/.large-unit.lock")
++    crate::index_dir(&root, "").join(".large-unit.lock")
+ }
+ 
+ /// A generated feature matrix can produce a multi-megabyte Cargo response file
+diff --git a/crates/ridx-format/src/lib.rs b/crates/ridx-format/src/lib.rs
+index 457676b..281cb5a 100644
+--- a/crates/ridx-format/src/lib.rs
++++ b/crates/ridx-format/src/lib.rs
+@@ -44,6 +44,22 @@ pub use ty_arena::{
+ pub use workspace::*;
+ pub use writer::{IndexWriter, PlaceInMacro, RawDefinition, RawMacroDef, RawNote, RawReference, RawType};
+ 
++/// The folder in `target` where a workspace's index is. Indexes for several platforms or sets of features each have their
++/// own, and a server that answers from one.
++pub fn index_name() -> &'static str {
++    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    NAME.get_or_init(|| std::env::var("RIDX_INDEX_NAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "ridx".into()))
++}
++
++/// The index of the workspace at `root`, or with `_cargo` or `-direct` what is built for it.
++pub fn index_dir(root: &std::path::Path, part: &str) -> std::path::PathBuf {
++    root.join("target").join(format!("{}{part}", index_name()))
++}
++
++pub fn is_index_dir(dir: &std::path::Path) -> bool {
++    dir.file_name().is_some_and(|n| n == index_name()) && dir.parent().is_some_and(|p| p.ends_with("target"))
++}
++
+ /// `=1` in the driver's environment: no build script or procedural macro is executed while indexing (prod-code,
+ /// m=20739).
+ pub const NO_BUILD_ENV: &str = "RIDX_NO_BUILD_SCRIPTS";
 diff --git a/crates/ridx-format/src/workspace/cursor_path.rs b/crates/ridx-format/src/workspace/cursor_path.rs
-index 6bd3bc1..b1e7557 100644
+index 6bd3bc1..32a1bdd 100644
 --- a/crates/ridx-format/src/workspace/cursor_path.rs
 +++ b/crates/ridx-format/src/workspace/cursor_path.rs
 @@ -196,12 +196,46 @@ pub(super) fn is_in_string_or_comment(lines: &[&str], target_line: usize, target
@@ -49,6 +382,52 @@ index 6bd3bc1..b1e7557 100644
          let full = self.source_file_path(file);
          let disk = full.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
          let Some(recorded) = self.source_hash_for_file(file) else { return disk };
+@@ -217,7 +251,7 @@ impl WorkspaceIndex {
+     pub fn source_snapshot(&self, file: Option<&Path>, recorded: u64) -> Option<String> {
+         let name = format!("{recorded:016x}.rs");
+         let near_index = self.root_dir.iter().flat_map(|d| d.ancestors().take(4)).map(|d| d.join("sources").join(&name));
+-        let near_file = file.iter().flat_map(|f| f.ancestors().skip(1)).map(|d| d.join("target/ridx/sources").join(&name));
++        let near_file = file.iter().flat_map(|f| f.ancestors().skip(1)).map(|d| crate::index_dir(&d, "").join("sources").join(&name));
+         let snapshot = near_index.chain(near_file).find(|p| p.is_file())?;
+         std::fs::read_to_string(snapshot).ok()
+     }
+diff --git a/crates/ridx-format/src/workspace/discover.rs b/crates/ridx-format/src/workspace/discover.rs
+index 9565e52..6a0b49e 100644
+--- a/crates/ridx-format/src/workspace/discover.rs
++++ b/crates/ridx-format/src/workspace/discover.rs
+@@ -191,7 +191,7 @@ impl WorkspaceIndex {
+             }
+         }
+ 
+-        let mut candidates = vec![cur.join("target/ridx"), cur.join("../target/ridx")];
++        let mut candidates = vec![crate::index_dir(&cur, ""), crate::index_dir(&cur.join(".."), "")];
+         let mut nearest_pkg = None;
+         let mut enclosing_ws = None;
+         for anc in cur.ancestors() {
+@@ -209,7 +209,7 @@ impl WorkspaceIndex {
+             }
+         }
+         if let Some(ws_root) = enclosing_ws.or(nearest_pkg) {
+-            let ws_target = ws_root.join("target/ridx");
++            let ws_target = crate::index_dir(&ws_root, "");
+             if !candidates.contains(&ws_target) {
+                 candidates.push(ws_target);
+             }
+diff --git a/crates/ridx-format/src/workspace/mod.rs b/crates/ridx-format/src/workspace/mod.rs
+index aa5ca5a..e0b3793 100644
+--- a/crates/ridx-format/src/workspace/mod.rs
++++ b/crates/ridx-format/src/workspace/mod.rs
+@@ -386,7 +386,9 @@ impl WorkspaceIndex {
+ /// (Cargo's or Mitts' unpacked packages, Rustup toolchains, standard library).
+ pub fn is_external_dependency_path(path: &Path) -> bool {
+     let path_str = path.to_string_lossy().replace('\\', "/");
+-    ["/.rustup/toolchains/", "/lib/rustlib/", "/target/ridx/dependencies/"].iter().any(|c| path_str.contains(c)) || crate::in_source_cache(path)
++    ["/.rustup/toolchains/", "/lib/rustlib/", "/target/ridx/dependencies/"].iter().any(|c| path_str.contains(c))
++        || path_str.contains(&format!("/target/{}/dependencies/", crate::index_name()))
++        || crate::in_source_cache(path)
+ }
+ 
+ #[cfg(test)]
 diff --git a/crates/ridx-format/src/workspace/navigation/search.rs b/crates/ridx-format/src/workspace/navigation/search.rs
 index 71aca1b..337c059 100644
 --- a/crates/ridx-format/src/workspace/navigation/search.rs
@@ -136,8 +515,113 @@ index c84630c..f03c97a 100644
          let query = &*crate::raw_names::shown(query);
          if !query.is_empty() && !query.contains("::") {
              return self.search_workspace_symbols_like_ra(query, limit);
+diff --git a/crates/ridx-format/src/workspace/open.rs b/crates/ridx-format/src/workspace/open.rs
+index ea4ee66..aa83ade 100644
+--- a/crates/ridx-format/src/workspace/open.rs
++++ b/crates/ridx-format/src/workspace/open.rs
+@@ -45,7 +45,7 @@ impl WorkspaceIndex {
+             let parent = p.parent().unwrap_or_else(|| Path::new(""));
+             let meta = Self::load_file_metadata(p, parent, reader.crate_name(), reader.unit_key(), reader.generation(), &embedded);
+             let is_dep = meta.source_root.is_some() && meta.target_kind.map(|k| k.is_lib()).unwrap_or(true);
+-            let ws_root = p.parent().and_then(|parent| if parent.ends_with("target/ridx") { parent.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()) } else { None });
++            let ws_root = p.parent().and_then(|parent| if crate::is_index_dir(parent) { parent.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()) } else { None });
+             let readers = vec![reader];
+             let paths = vec![p.to_path_buf()];
+             let mtimes = vec![mtime];
+@@ -101,7 +101,7 @@ impl WorkspaceIndex {
+         }
+ 
+         // If directory, check target/ridx subfolder first if it exists
+-        let search_dir = if p.is_dir() && p.join("target/ridx").is_dir() { p.join("target/ridx") } else { p.to_path_buf() };
++        let search_dir = if p.is_dir() && crate::index_dir(&p, "").is_dir() { crate::index_dir(&p, "") } else { p.to_path_buf() };
+ 
+         // Check if an active build variant manifest exists
+         let (scan_dir, mut manifest_info) = Self::resolve_open_manifest(&search_dir)?;
+@@ -294,7 +294,7 @@ impl WorkspaceIndex {
+         let workspace_root =
+             manifest_ws_root.or_else(
+                 || {
+-                    if scan_dir.ends_with("target/ridx") {
++                    if crate::is_index_dir(&scan_dir) {
+                         scan_dir.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+                     } else {
+                         Some(p.to_path_buf())
+diff --git a/crates/ridx/src/cli/resolve.rs b/crates/ridx/src/cli/resolve.rs
+index b47acbb..c4d81f9 100644
+--- a/crates/ridx/src/cli/resolve.rs
++++ b/crates/ridx/src/cli/resolve.rs
+@@ -52,7 +52,7 @@ pub(crate) fn find_manifest_for_path(p: &Path) -> Option<(PathBuf, ridx_format::
+     let mut candidate_dirs = Vec::new();
+     if p.is_dir() {
+         candidate_dirs.push(p.to_path_buf());
+-        candidate_dirs.push(p.join("target/ridx"));
++        candidate_dirs.push(ridx_format::index_dir(&p, ""));
+         let mut cur = p.parent();
+         while let Some(parent) = cur {
+             candidate_dirs.push(parent.to_path_buf());
+@@ -306,7 +306,7 @@ pub(crate) fn try_resolve_index_and_target(arg1: String, arg2: Option<String>) -
+                 };
+                 if let Some(p) = path_cand {
+                     if let Some(enclosing) = find_enclosing_workspace(&p) {
+-                        let target_ridx = enclosing.join("target/ridx");
++                        let target_ridx = ridx_format::index_dir(&enclosing, "");
+                         if target_ridx.exists() {
+                             Some(target_ridx)
+                         } else {
+diff --git a/crates/ridx/src/cli/scip_cmd.rs b/crates/ridx/src/cli/scip_cmd.rs
+index 334c9b6..3c66598 100644
+--- a/crates/ridx/src/cli/scip_cmd.rs
++++ b/crates/ridx/src/cli/scip_cmd.rs
+@@ -67,7 +67,7 @@ pub fn cmd_scip(options: IndexOptions, no_index: bool, output: PathBuf) {
+     let ws = ws.unwrap_or_else(|e| fail(format!("no index of {}: {e}", root.display())));
+     let exporting = Instant::now();
+     let done = export(&ws, &root, &output).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", output.display())));
+-    let dir = published.as_ref().map(|p| p.base_out_dir.clone()).or_else(|| ws.workspace_root().map(|r| r.join("target/ridx")));
++    let dir = published.as_ref().map(|p| p.base_out_dir.clone()).or_else(|| ws.workspace_root().map(|r| ridx_format::index_dir(&r, "")));
+     if dir.as_deref().is_some_and(is_unfinished) {
+         eprintln!("  warning: the last run of `ridx index` was stopped; the file can lack crates until the next one ends");
+     }
+diff --git a/crates/ridx/src/indexer/direct/after_cargo.rs b/crates/ridx/src/indexer/direct/after_cargo.rs
+index 0842a55..7de7ab7 100644
+--- a/crates/ridx/src/indexer/direct/after_cargo.rs
++++ b/crates/ridx/src/indexer/direct/after_cargo.rs
+@@ -39,7 +39,7 @@ pub(crate) fn record(variant_out_dir: &Path, work_dir: &Path, since: SystemTime,
+     let (dependencies_of, rdeps_of) = build_workspace_dependency_graphs(&units);
+     let units: HashMap<String, UnitEntry> = units.into_iter().map(|(t, n, a, e, f, p)| (t, (n, a, e, f, p))).collect();
+     let upstream = upstream_of(&units, &dependencies_of);
+-    let records = Records::new(&work_dir.join("target/ridx-direct"));
++    let records = Records::new(&ridx_format::index_dir(&work_dir, "-direct"));
+     let recorded: HashMap<&str, Recorded> = units.iter().map(|(unit, (.., sidecar))| (unit.as_str(), records.read(unit, sidecar))).collect();
+     let sources: HashMap<&str, u64> = units.iter().map(|(unit, (.., own, _))| (unit.as_str(), sources_digest(own))).collect();
+     // One number for all it compiled.
+diff --git a/crates/ridx/src/indexer/direct/cutoff.rs b/crates/ridx/src/indexer/direct/cutoff.rs
+index cc1fced..4abee4c 100644
+--- a/crates/ridx/src/indexer/direct/cutoff.rs
++++ b/crates/ridx/src/indexer/direct/cutoff.rs
+@@ -89,7 +89,7 @@ pub(crate) struct Cutoff<'a> {
+ 
+ impl<'a> Cutoff<'a> {
+     pub(crate) fn new(run: Run<'a>) -> Self {
+-        let states = States::read(run.units, upstream_of(run.units, run.dependencies_of), &run.records, &run.work_dir.join("target/ridx-direct/deps"));
++        let states = States::read(run.units, upstream_of(run.units, run.dependencies_of), &run.records, &ridx_format::index_dir(&run.work_dir, "-direct").join("deps"));
+         let depended_on: HashSet<&str> = run.dependencies_of.values().flatten().map(String::as_str).filter(|unit| run.units.contains_key(*unit)).collect();
+         let (mut before, mut now) = (HashMap::new(), HashMap::new());
+         for unit in &depended_on {
+diff --git a/crates/ridx/src/indexer/direct/for_session.rs b/crates/ridx/src/indexer/direct/for_session.rs
+index a13f57d..9fa40b1 100644
+--- a/crates/ridx/src/indexer/direct/for_session.rs
++++ b/crates/ridx/src/indexer/direct/for_session.rs
+@@ -42,7 +42,7 @@ pub(crate) fn libraries(variant_out_dir: &Path, work_dir: &Path, held: &HashSet<
+     let (dependencies_of, _) = build_workspace_dependency_graphs(&crates);
+     let units: HashMap<String, UnitEntry> = crates.into_iter().map(|(unit, name, args, env, hashes, record)| (unit, (name, args, env, hashes, record))).collect();
+     let upstream = upstream_of(&units, &dependencies_of);
+-    let direct_dir = work_dir.join("target/ridx-direct");
++    let direct_dir = ridx_format::index_dir(&work_dir, "-direct");
+     let states = States::read(&units, upstream.clone(), &Records::new(&direct_dir), &direct_dir.join("deps"));
+     let file = |unit: &String| units.get(unit).filter(|(_, args, ..)| is_lib(args)).map(|(name, args, ..)| file_stem(name, args));
+     // A library beside the index, for targets behind features, can be of the crate of a buffer: only what uses it says something.
 diff --git a/crates/ridx/src/indexer/direct/mod.rs b/crates/ridx/src/indexer/direct/mod.rs
-index 83f7258..9b7a49d 100644
+index 83f7258..8bfd26f 100644
 --- a/crates/ridx/src/indexer/direct/mod.rs
 +++ b/crates/ridx/src/indexer/direct/mod.rs
 @@ -21,6 +21,7 @@ pub mod graph;
@@ -160,6 +644,15 @@ index 83f7258..9b7a49d 100644
          return None;
      }
      let left = Unfinished::of(variant_out_dir).unwrap_or_default();
+@@ -157,7 +159,7 @@ pub fn try_direct_crate_indexing(
+     }
+     // A text the compiler could not read was no change of its unit's index. Taken back, it is none now, and what the unit
+     // depends on may have changed meanwhile.
+-    let direct_dir = work_dir.join("target/ridx-direct");
++    let direct_dir = ridx_format::index_dir(&work_dir, "-direct");
+     let records = views::Records::new(&direct_dir);
+     let unread = records.unread();
+     let taken_back: HashSet<String> = workspace_crates.iter().map(|unit| &unit.0).filter(|unit| unread.contains(*unit) && !changed_units.contains(*unit)).cloned().collect();
 @@ -179,6 +181,11 @@ pub fn try_direct_crate_indexing(
          return Some(PublishedVariant { base_out_dir: base_out_dir.to_path_buf(), variant_out_dir: variant_out_dir.to_path_buf(), variant_id: variant_id.to_string() });
      }
@@ -284,10 +777,41 @@ index 895c212..4d53526 100644
      Snapshot { places, at }
  }
  
+diff --git a/crates/ridx/src/indexer/kept_files.rs b/crates/ridx/src/indexer/kept_files.rs
+index 0549516..487d630 100644
+--- a/crates/ridx/src/indexer/kept_files.rs
++++ b/crates/ridx/src/indexer/kept_files.rs
+@@ -41,7 +41,7 @@ impl KeptFiles {
+     /// The one of the indexes in `base_out_dir`. `cargo_target_dir` serves those in other directories too, and no run knows
+     /// of them.
+     pub(super) fn new(builder: IndexBuilder, cargo_target_dir: &Path, base_out_dir: &Path, work_dir: &Path) -> Self {
+-        let own = work_dir.join("target/ridx");
++        let own = ridx_format::index_dir(&work_dir, "");
+         let name = if base_out_dir == own.canonicalize().unwrap_or(own) {
+             KEEP_DIR_NAME.to_string()
+         } else {
 diff --git a/crates/ridx/src/indexer/orchestrate.rs b/crates/ridx/src/indexer/orchestrate.rs
-index be649d2..7b135e6 100644
+index be649d2..f0bac84 100644
 --- a/crates/ridx/src/indexer/orchestrate.rs
 +++ b/crates/ridx/src/indexer/orchestrate.rs
+@@ -73,7 +73,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
+                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(d)
+             }
+         }
+-        None => work_dir.join("target/ridx"),
++        None => ridx_format::index_dir(&work_dir, ""),
+     };
+     if let Err(e) = fs::create_dir_all(&base_out_dir) {
+         return Err(format!("failed to create output directory {:?}: {e}", base_out_dir));
+@@ -128,7 +128,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
+     let previous_variant = active_before.clone().filter(|d| d != &variant_out_dir);
+ 
+     let cargo_cache_id = super::feature_graph::compute_shared_cargo_cache_id(profile_name, effective_target.as_deref());
+-    let cargo_target_dir = work_dir.join("target/ridx_cargo").join(super::no_build::scoped(&cargo_cache_id));
++    let cargo_target_dir = ridx_format::index_dir(&work_dir, "_cargo").join(super::no_build::scoped(&cargo_cache_id));
+     let _ = fs::create_dir_all(&cargo_target_dir);
+     // Before this run takes anything from it: another run may look now for what nothing used. The index another state had
+     // until now is used for the last time.
 @@ -169,6 +169,7 @@ fn run(opts: IndexOptions, cache_dir: &Path) -> Result<PublishedVariant, String>
      // untracked when the check ends, may be a target the check did not see. Taken only here, so a save the fast path
      // indexes does not walk the workspace (review of PR #31).
@@ -304,68 +828,356 @@ index be649d2..7b135e6 100644
      // The sources no unit compiled: an edit of one later is no change for the fast path.
      if complete {
          super::direct::untracked::record_after_cargo(&variant_out_dir, &base_out_dir, &work_dir, &sources_before);
+diff --git a/crates/ridx/src/indexer/session.rs b/crates/ridx/src/indexer/session.rs
+index 3ab3217..5fe23b4 100644
+--- a/crates/ridx/src/indexer/session.rs
++++ b/crates/ridx/src/indexer/session.rs
+@@ -43,7 +43,7 @@ fn published_variant(manifest: &[u8]) -> Result<String, String> {
+ }
+ 
+ fn build_session_index_with(driver: &Path, root: &Path, session_dir: &Path, buffers: &[(PathBuf, String)]) -> Result<SessionOutput, String> {
+-    let base = root.join("target/ridx");
++    let base = ridx_format::index_dir(&root, "");
+     // The published index is taken under its lock, released before compiling: a run of `ridx index` replaces shards
+     // and sidecars in the variant before it publishes the manifest, so without the lock the copy could mix two of its
+     // generations (review of 11310378). While a run holds it, no session is built (`BUSY`); the run's end reschedules.
+@@ -105,7 +105,7 @@ fn build_session_index_with(driver: &Path, root: &Path, session_dir: &Path, buff
+     if let Some(why) = units.iter().find_map(|u| libraries::gone(&u.name, &u.args, root)) {
+         return Err(libraries_gone(&base, &manifest, &why));
+     }
+-    let ctx = Ctx { driver, root, variant: &variant, list_file: &list_file, deps: session_dir.join("direct/deps"), incr: root.join("target/ridx-direct/incremental"), turn };
++    let ctx = Ctx { driver, root, variant: &variant, list_file: &list_file, deps: session_dir.join("direct/deps"), incr: ridx_format::index_dir(&root, "-direct").join("incremental"), turn };
+     fs::create_dir_all(&ctx.deps).and_then(|_| fs::create_dir_all(&ctx.incr)).map_err(|e| format!("direct directory: {e}"))?;
+ 
+     // Compiled in waves, each unit once the edited libraries it uses are done, side by side within a wave (a file of
+@@ -137,7 +137,7 @@ fn build_session_index_with(driver: &Path, root: &Path, session_dir: &Path, buff
+             .iter()
+             .map(|u| {
+                 // As the last run would compile it.
+-                let direct = root.join("target/ridx-direct/deps");
++                let direct = ridx_format::index_dir(&root, "-direct").join("deps");
+                 let incremental = incremental_dir(&u.args, root, &ctx.incr);
+                 let mut args = vec![u.args.first().cloned().unwrap_or_default()];
+                 args.extend(sanitize_compiler_args_for_direct(&u.args, &direct, incremental, &libraries.here));
+diff --git a/crates/ridx/src/indexer/source_snapshots.rs b/crates/ridx/src/indexer/source_snapshots.rs
+index 6411b04..3676b37 100644
+--- a/crates/ridx/src/indexer/source_snapshots.rs
++++ b/crates/ridx/src/indexer/source_snapshots.rs
+@@ -184,7 +184,7 @@ pub(crate) fn prune_source_snapshots(base_out_dir: &Path) {
+ /// the nearest index directory above it.
+ pub fn compiled_source_snapshot(file: &str, hash: u64) -> Option<String> {
+     let name = snapshot_name(hash);
+-    Path::new(file).ancestors().skip(1).map(|d| snapshot_dir(&d.join("target/ridx")).join(&name)).find(|p| p.is_file()).and_then(|p| fs::read_to_string(p).ok())
++    Path::new(file).ancestors().skip(1).map(|d| snapshot_dir(&ridx_format::index_dir(&d, "")).join(&name)).find(|p| p.is_file()).and_then(|p| fs::read_to_string(p).ok())
+ }
+ 
+ /// The lines of a file not open here, from the text it was compiled from (recorded as `hash`) to the text on disk:
+diff --git a/crates/ridx/src/indexer/unused.rs b/crates/ridx/src/indexer/unused.rs
+index f8e189b..ee6a7da 100644
+--- a/crates/ridx/src/indexer/unused.rs
++++ b/crates/ridx/src/indexer/unused.rs
+@@ -96,7 +96,7 @@ pub(crate) fn clean(base_out_dir: &Path, cache_dir: &Path) -> Deleted {
+         return deleted;
+     }
+     // Beside an index that is where it is by default. One elsewhere may be in the directory of another workspace.
+-    let builds = base_out_dir.ends_with("target/ridx").then(|| base_out_dir.with_file_name("ridx_cargo"));
++    let builds = ridx_format::is_index_dir(base_out_dir).then(|| base_out_dir.with_file_name(format!("{}_cargo", ridx_format::index_name())));
+     if put_aside(base_out_dir, builds.as_deref(), &mut deleted).is_some() {
+         deleted.bytes = builds.iter().map(PathBuf::as_path).chain([base_out_dir]).map(|dir| delete(&dir.join(ASIDE))).sum();
+     }
+diff --git a/crates/ridx/src/lsp/editing/safe_delete_fresh.rs b/crates/ridx/src/lsp/editing/safe_delete_fresh.rs
+index 48be77b..2d04042 100644
+--- a/crates/ridx/src/lsp/editing/safe_delete_fresh.rs
++++ b/crates/ridx/src/lsp/editing/safe_delete_fresh.rs
+@@ -160,7 +160,7 @@ fn inventory(indexed: &HashSet<PathBuf>) -> Option<Inventory> {
+         match super::cargo_meta::layout(f).ok()? {
+             Some(l) => {
+                 inv.skip.push(l.target_dir.clone());
+-                inv.skip.push(l.root.join("target/ridx"));
++                inv.skip.push(ridx_format::index_dir(&l.root, ""));
+                 inv.members.extend(l.packages.iter().cloned());
+                 found.push(l.root);
+                 found.extend(l.packages);
 diff --git a/crates/ridx/src/lsp/editing/ssr/macros.rs b/crates/ridx/src/lsp/editing/ssr/macros.rs
 new file mode 100644
-index 0000000..de509db
+index 0000000..4b47c19
 --- /dev/null
 +++ b/crates/ridx/src/lsp/editing/ssr/macros.rs
-@@ -0,0 +1,58 @@
-+//! Macro calls whose arguments are expressions, seen as plain calls: `assert_eq!(a.b(), 1)` is parsed as
-+//! `assert_eq (a.b(), 1)` and `vec![a, b]` as `    [a, b]`, with every place where it was.
+@@ -0,0 +1,276 @@
++//! Macro calls seen as plain code, with every place where it was: `assert_eq!(a.b(), 1)` is parsed as
++//! `assert_eq (a.b(), 1)`, `vec![a, b]` as `    [a, b]`, and `cfg! { fn f() {} }` as the items in it. Of a call that
++//! is no Rust as a whole, such as `select! { x = a.b() => c() }`, the parts that are expressions stay, as statements.
 +
-+use ridx_syntax::{lex, parse, TokenKind as T};
++use ridx_syntax::{lex, parse, Token, TokenKind as T};
++use std::ops::Range;
 +
-+/// Macros of the standard library and of widely used crates that take expressions, separated by commas.
-+const CALLS: &[&str] = &[
-+    "anyhow", "assert", "assert_eq", "assert_ne", "bail", "dbg", "debug", "debug_assert", "debug_assert_eq", "debug_assert_ne", "ensure", "eprint", "eprintln", "error",
-+    "format", "format_args", "info", "log", "panic", "print", "println", "todo", "trace", "unimplemented", "unreachable", "warn", "write", "writeln",
-+];
++/// The first argument is an expression, the others are not.
++const PATTERNS: &[&str] = &["matches", "assert_matches", "debug_assert_matches"];
++/// Where a call is split until its parts are expressions.
++const SEPARATORS: [&[&str]; 3] = [&[",", ";"], &["=>", "=", "<-"], &[":"]];
 +
-+/// `text` with those macro calls written as calls, as far as they parse as such.
-+pub(crate) fn as_calls(text: &str) -> String {
-+    let toks: Vec<_> = lex(text).into_iter().filter(|t| !t.is_trivia()).collect();
-+    let mut out = text.to_string();
-+    for (i, w) in toks.windows(3).enumerate() {
-+        let [name, bang, open] = w else { continue };
-+        let what = name.text(text);
-+        if name.kind != T::Ident || bang.text(text) != "!" {
-+            continue;
++/// `text` with its macro calls written as code, as far as they have any.
++pub(crate) fn as_code(text: &str) -> String {
++    let errors = |t: &str| parse(t).errors().count();
++    let all = Calls::new(text).written(true);
++    if errors(&all) <= errors(text) { all } else { Calls::new(text).written(false) }
++}
++
++const FUNCTION: &[u8] = b"fn f()";
++
++struct Calls<'t> {
++    text: &'t str,
++    toks: Vec<Token>,
++    out: Vec<u8>,
++}
++
++impl<'t> Calls<'t> {
++    fn new(text: &'t str) -> Calls<'t> {
++        Calls { text, toks: lex(text).into_iter().filter(|t| !t.is_trivia()).collect(), out: text.as_bytes().to_vec() }
++    }
++
++    fn word(&self, i: usize) -> &'t str {
++        self.toks.get(i).map_or("", |t| t.text(self.text))
++    }
++
++    fn blank(&mut self, r: Range<usize>) {
++        for b in &mut self.out[r] {
++            if *b != b'\n' {
++                *b = b' ';
++            }
 +        }
-+        let (gone, close) = match open.text(text) {
-+            "(" if CALLS.contains(&what) => (bang.start as usize..bang.end as usize, ')'),
-+            "[" if what == "vec" => (name.start as usize..bang.end as usize, ']'),
-+            _ => continue,
-+        };
-+        // Where the call ends: the closing token of the same kind and depth.
++    }
++
++    fn bytes(&self, toks: Range<usize>) -> Range<usize> {
++        self.toks[toks.start].start as usize..self.toks[toks.end - 1].end as usize
++    }
++
++    /// Index of the token that closes the group opened at `open`.
++    fn closing(&self, open: usize) -> Option<usize> {
 +        let mut depth = 0usize;
-+        let end = toks[i + 2..].iter().find_map(|t| {
-+            match t.text(text) {
++        (open..self.toks.len()).find(|&i| {
++            match self.word(i) {
 +                "(" | "[" | "{" => depth += 1,
-+                ")" | "]" | "}" => {
-+                    depth -= 1;
-+                    return (depth == 0).then_some(t.end as usize);
++                ")" | "]" | "}" => depth = depth.saturating_sub(1),
++                _ => {}
++            }
++            depth == 0
++        })
++    }
++
++    /// `parts`: also calls that are no Rust as a whole.
++    fn written(mut self, parts: bool) -> String {
++        let mut i = 0;
++        while i + 2 < self.toks.len() {
++            let what = self.word(i);
++            if !(self.toks[i].kind == T::Ident && self.word(i + 1) == "!") {
++                i += 1;
++                continue;
++            }
++            if what == "macro_rules" {
++                // Its name, then its rules, which are no code yet.
++                i = self.closing(i + 3).unwrap_or(i) + 1;
++                continue;
++            }
++            let Some(end) = matches!(self.word(i + 2), "(" | "[" | "{").then(|| self.closing(i + 2)).flatten() else {
++                i += 1;
++                continue;
++            };
++            // What is inside may hold calls of its own.
++            let open = i + 2;
++            if !self.call(i, open, end, parts) {
++                i = end;
++            } else {
++                i = open;
++            }
++            i += 1;
++        }
++        String::from_utf8(self.out).unwrap_or_else(|_| self.text.to_string())
++    }
++
++    /// Writes one call as code. Whether calls inside it are to be looked at.
++    fn call(&mut self, name: usize, open: usize, close: usize, parts: bool) -> bool {
++        let bang = self.bytes(name + 1..name + 2);
++        let inside = self.bytes(open..close + 1);
++        let (group, body) = (&self.text[inside.clone()], &self.text[inside.start + 1..inside.end - 1]);
++        let is = |code: String| parse(&code).errors().next().is_none();
++        // With the path before the name: `tokio::select!`.
++        let mut first = name;
++        while first >= 3 && self.word(first - 1) == ":" && self.word(first - 2) == ":" && self.toks[first - 3].kind == T::Ident {
++            first -= 3;
++        }
++        let head = self.bytes(first..name + 2);
++        if PATTERNS.contains(&self.word(name)) {
++            let end = self.split(open + 1..close, SEPARATORS[0]).into_iter().next().map_or(open + 1, |r| r.end);
++            if end < close {
++                self.blank(self.bytes(end..close));
++            }
++            self.blank(bang);
++            return true;
++        }
++        match self.word(open) {
++            "(" if is(format!("fn f() {{ f{group}; }}")) => self.blank(bang),
++            "[" if is(format!("fn f() {{ {group}; }}")) => self.blank(head),
++            "{" if self.starts_item(open + 1) && is(body.to_string()) => {
++                self.blank(head);
++                self.blank(inside.start..inside.start + 1);
++                self.blank(inside.end - 1..inside.end);
++            }
++            "{" if is(format!("fn f() {{ {group} }}")) => self.blank(head),
++            _ if parts && self.in_function(first) => {
++                self.blank(head);
++                self.group(open, close);
++            }
++            // Where only items can be, in a function, if there is room to write one.
++            _ if parts && head.len() >= FUNCTION.len() => {
++                self.blank(head.clone());
++                self.out[head.start..head.start + FUNCTION.len()].copy_from_slice(FUNCTION);
++                self.group(open, close);
++                // The `;` after `m!(..)` stands for nothing now.
++                if self.word(open) != "{" && self.word(close + 1) == ";" {
++                    self.blank(self.bytes(close + 1..close + 2));
++                }
++            }
++            _ => return parts,
++        }
++        true
++    }
++
++    fn starts_item(&self, i: usize) -> bool {
++        const FIRST: &[&str] = &["#", "pub", "fn", "impl", "struct", "enum", "mod", "use", "trait", "const", "static", "type", "unsafe", "async", "extern", "macro_rules"];
++        FIRST.contains(&self.word(i))
++    }
++
++    /// Whether the token stands where a statement or an expression can: in no module, `impl` or the like.
++    fn in_function(&self, at: usize) -> bool {
++        let mut depth = 0usize;
++        for i in (0..at).rev() {
++            match self.word(i) {
++                "}" | ")" | "]" => depth += 1,
++                "(" | "[" | "{" if depth > 0 => depth -= 1,
++                "(" | "[" => return true,
++                "{" => {
++                    // Back over the head of what it opens.
++                    let head = (0..i).rev().map(|j| self.word(j)).take_while(|w| !matches!(*w, "{" | "}" | ";"));
++                    let mut head = head.peekable();
++                    if head.peek().is_none() {
++                        return true;
++                    }
++                    return !head.any(|w| matches!(w, "mod" | "impl" | "trait" | "struct" | "enum" | "union" | "extern")) || (0..i).rev().map(|j| self.word(j)).take_while(|w| !matches!(*w, "{" | "}" | ";")).any(|w| w == "fn");
 +                }
 +                _ => {}
 +            }
-+            None
-+        });
-+        let Some(end) = end.filter(|&e| text[..e].ends_with(close)) else { continue };
-+        let call = format!("fn f() {{ {}{}; }}", if close == ')' { "f" } else { "" }, &text[open.start as usize..end]);
-+        if parse(&call).errors().next().is_none() {
-+            out.replace_range(gone.clone(), &" ".repeat(gone.len()));
++        }
++        false
++    }
++
++    /// A group in braces, with a statement for each part.
++    fn group(&mut self, open: usize, close: usize) {
++        let (a, b) = (self.bytes(open..open + 1).start, self.bytes(close..close + 1).start);
++        (self.out[a], self.out[b]) = (b'{', b'}');
++        if open + 1 < close {
++            self.part(open + 1..close, 0);
 +        }
 +    }
-+    out
++
++    /// Leaves what is code in these tokens, and nothing else.
++    fn part(&mut self, r: Range<usize>, level: usize) {
++        if r.is_empty() {
++            return;
++        }
++        let code = &self.text[self.bytes(r.clone())];
++        if parse(&format!("fn f() {{ ({code}); }}")).errors().next().is_none() {
++            return;
++        }
++        for (l, separators) in SEPARATORS.iter().enumerate().skip(level) {
++            let all = self.split(r.clone(), separators);
++            if all.len() < 2 {
++                continue;
++            }
++            for (i, part) in all.iter().enumerate() {
++                let next = all.get(i + 1).map_or(r.end, |n| n.start);
++                if part.end < next {
++                    let gap = self.bytes(part.end..next);
++                    self.blank(gap.clone());
++                    self.out[gap.start] = b';';
++                }
++                self.part(part.clone(), if l == 0 { 1 } else { l });
++            }
++            return;
++        }
++        // No code by itself, but groups in it may have some.
++        let mut i = r.start;
++        while i < r.end {
++            match self.closing(i).filter(|&c| c > i && c < r.end) {
++                Some(c) => {
++                    self.group(i, c);
++                    i = c + 1;
++                }
++                None => {
++                    self.blank(self.bytes(i..i + 1));
++                    i += 1;
++                }
++            }
++        }
++    }
++
++    /// The parts of these tokens between separators that are in no group.
++    fn split(&self, r: Range<usize>, separators: &[&str]) -> Vec<Range<usize>> {
++        let mut out = Vec::new();
++        let (mut from, mut i) = (r.start, r.start);
++        while i < r.end {
++            if let Some(c) = self.closing(i).filter(|&c| c > i) {
++                i = c + 1;
++                continue;
++            }
++            // An operator is several tokens without a space.
++            let mut end = i + 1;
++            while end < r.end && self.is_operator(i) && self.is_operator(end) && self.toks[end].start == self.toks[end - 1].end {
++                end += 1;
++            }
++            let sign = &self.text[self.bytes(i..end)];
++            if separators.contains(&sign) {
++                out.push(from..i);
++                from = end;
++            }
++            i = end;
++        }
++        out.push(from..r.end);
++        out
++    }
++
++    fn is_operator(&self, i: usize) -> bool {
++        self.word(i).chars().all(|c| "=<>!:+-*/%^&|.".contains(c))
++    }
 +}
 +
 +#[cfg(test)]
 +mod tests {
-+    use super::as_calls;
++    use super::as_code;
++    use ridx_syntax::parse;
 +
 +    #[test]
 +    fn test_places_stay_where_they_are() {
-+        let text = "fn f() { assert_eq!(a.b(), vec![1, 2]); other!(x); info!(target: \"x\", \"y\"); }";
-+        assert_eq!(as_calls(text), "fn f() { assert_eq (a.b(),     [1, 2]); other!(x); info!(target: \"x\", \"y\"); }");
++        let short = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
++        let mut wrong = Vec::new();
++        for (text, code) in [
++            ("fn f() { assert_eq!(a.b(), vec![1, 2]); info!(target: \"x\", \"y\"); }", "fn f() { assert_eq (a.b(),     [1, 2]);      {target; \"x\"; \"y\"}; }"),
++            ("a::cfg! { fn f() { x!(1) } }", "          fn f() { x (1) }  "),
++            ("fn f() { t::select! { _ = a.b() => c(1), else => { d.e(); } } }", "fn f() {            { _ ; a.b() ;  c(1);     ;  { d.e(); } } }"),
++            ("fn f() { json!({\"a\": b.c(), \"d\": [e!(1)]}) }", "fn f() {      {{\"a\"; b.c(); \"d\"; [e (1)]}} }"),
++            ("fn f() { lazy! { static ref A: B = c.d(); } }", "fn f() {       { ; B ; c.d(); } }"),
++            ("fn f() { matches!(a.b(), Some(c) if d) }", "fn f() { matches (a.b()              ) }"),
++            ("a::lazy! { static ref A: B = c.d(); }", "fn f() { ; B ; c.d(); }"),
++            ("m! { a: B = c.d(); }", "m! { a: B = c.d(); }"),
++            ("macro_rules! m { ($a:expr) => { x!($a) } }", "macro_rules! m { ($a:expr) => { x!($a) } }"),
++        ] {
++            let new = as_code(text);
++            assert_eq!(new.len(), text.len());
++            if parse(&new).errors().next().is_some() || short(&new) != short(code) {
++                wrong.push(new);
++            }
++        }
++        assert!(wrong.is_empty(), "{wrong:#?}");
 +    }
 +}
 diff --git a/crates/ridx/src/lsp/editing/ssr/matcher.rs b/crates/ridx/src/lsp/editing/ssr/matcher.rs
@@ -387,46 +1199,67 @@ index fff2c89..5b7d361 100644
  }
  
 diff --git a/crates/ridx/src/lsp/editing/ssr/mod.rs b/crates/ridx/src/lsp/editing/ssr/mod.rs
-index 9a6a550..998baf6 100644
+index 9a6a550..39acb67 100644
 --- a/crates/ridx/src/lsp/editing/ssr/mod.rs
 +++ b/crates/ridx/src/lsp/editing/ssr/mod.rs
-@@ -14,6 +14,7 @@
+@@ -12,8 +12,9 @@
+ //! in rust-analyzer's syntax, over the workspace's sources (or the file `scope`), as one whole-file replacement per
+ //! file it changes (prod-code, issue #39). Matching is on syntax trees, not text: a call over three lines matches,
  //! a comment does not. A path or method name of the pattern must resolve, in each match, to what it resolves to in
- //! the file `textDocument` (the context). Matches inside macro calls are not rewritten.
+-//! the file `textDocument` (the context). Matches inside macro calls are not rewritten.
++//! the file `textDocument` (the context). Macro calls are searched where they hold code (`macros.rs`).
  
 +mod macros;
  mod matcher;
  mod resolve;
  mod rule;
-@@ -90,6 +91,10 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -65,9 +66,11 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+     if !fresh(&context_path, &context_text) {
+         return Err(LspError::invalid_params(format!("{context} changed since it was indexed: save it and let the index catch up, or give another context file")));
+     }
++    // Files that the index doesn't know, because this build leaves them out.
++    let also = p["also"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|u| ridx_format::canonicalize_best_effort(std::path::Path::new(&uri_to_path(u))));
+     let files: Vec<PathBuf> = match p["scope"].as_str().filter(|s| !s.is_empty()) {
+         Some(scope) => vec![ridx_format::canonicalize_best_effort(std::path::Path::new(&uri_to_path(scope)))],
+-        None => hashes.keys().cloned().collect(),
++        None => hashes.keys().cloned().chain(also.filter(|f| !hashes.contains_key(f))).collect(),
+     };
+     let readings: Vec<Parsed> = rule.readings.iter().filter_map(Parsed::new).collect();
+     if readings.is_empty() {
+@@ -90,6 +93,11 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
      // A source names every identifier of the pattern a match must spell as the pattern does, or it holds no match: a
      // path's qualifiers may be spelled otherwise (`f` for `longmod::f`: review of f193e5be).
      let words: Vec<Vec<&str>> = readings.iter().map(|r| required_words(&r.pat, r.pat_root)).collect();
 +    // `matches: true`: each match with its place and its new text, instead of whole files.
 +    let listed = p["matches"].as_bool() == Some(true);
 +    let mut list = Vec::new();
++    let mut unsure = Vec::new();
 +    let in_macros = readings.iter().all(|r| !r.pat.descendants(r.pat_root).any(|n| r.pat.kind(n) == K::MacroCall));
      let mut changes = Vec::new();
      for path in files {
          let Some(text) = text_of(&path, ov) else { continue };
-@@ -97,9 +102,22 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -97,9 +105,26 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
              continue;
          }
          let file = path.to_string_lossy().into_owned();
 -        let tree = parse(&text);
 -        let mut run = Run { readings: &readings, tree: &tree, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0 };
-+        let shown = if in_macros { macros::as_calls(&text) } else { text.clone() };
++        let shown = if in_macros { macros::as_code(&text) } else { text.clone() };
 +        let tree = parse(&shown);
 +        let mut run =
-+            Run { readings: &readings, tree: &tree, text: &text, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0, depth: 0, found: Vec::new() };
++            Run { readings: &readings, tree: &tree, text: &text, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0, depth: 0, found: Vec::new(), known: hashes.contains_key(&path), unsure: false };
          let new_text = run.rewrite(tree.root(), true)?;
++        if run.unsure {
++            unsure.push(path_to_uri(&file));
++        }
 +        if listed {
 +            run.found.sort_by_key(|(r, depth, _)| (r.start, *depth));
 +            let lines = Lines::new(&text);
++            let known = run.known;
 +            list.extend(run.found.iter().map(|(r, depth, new)| {
 +                json!({
 +                    "uri": path_to_uri(&file), "range": { "start": lines.place(r.start), "end": lines.place(r.end) },
-+                    "text": &text[r.clone()], "newText": new, "inside": *depth > 0,
++                    "text": &text[r.clone()], "newText": new, "inside": *depth > 0, "indexed": known,
 +                })
 +            }));
 +            continue;
@@ -434,12 +1267,12 @@ index 9a6a550..998baf6 100644
          if run.count > 0 && new_text != text {
              // The document's own end, its last line and that line's UTF-16 length, not a line past it (ocr review of
              // aae092ef).
-@@ -114,7 +132,15 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -114,7 +139,15 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
              }));
          }
      }
 -    Ok(json!({ "documentChanges": changes }))
-+    Ok(if listed { json!({ "matches": list }) } else { json!({ "documentChanges": changes }) })
++    Ok(if listed { json!({ "matches": list, "unsure": unsure }) } else { json!({ "documentChanges": changes }) })
 +}
 +
 +/// How a match writes what is around the last name of a replacement's path, when a path of the pattern is of the
@@ -451,7 +1284,7 @@ index 9a6a550..998baf6 100644
  }
  
  /// The names of a pattern that must resolve as written: each outermost path that is no placeholder, each method name.
-@@ -170,15 +196,38 @@ fn indexed_hashes(ws: &WorkspaceIndex) -> BTreeMap<PathBuf, u64> {
+@@ -170,15 +203,42 @@ fn indexed_hashes(ws: &WorkspaceIndex) -> BTreeMap<PathBuf, u64> {
      out
  }
  
@@ -487,10 +1320,14 @@ index 9a6a550..998baf6 100644
 +    depth: usize,
 +    /// The matches: where, how deep in others, and the new text.
 +    found: Vec<(std::ops::Range<usize>, usize, String)>,
++    /// Whether the index knows the file.
++    known: bool,
++    /// It doesn't, and something there looks like the pattern.
++    unsure: bool,
  }
  
  impl Run<'_, '_, '_> {
-@@ -187,15 +236,19 @@ impl Run<'_, '_, '_> {
+@@ -187,15 +247,19 @@ impl Run<'_, '_, '_> {
          if !root {
              if let Some((reading, bound)) = self.matched(id)? {
                  self.count += 1;
@@ -512,7 +1349,7 @@ index 9a6a550..998baf6 100644
          let mut out = String::new();
          let mut at = range.start;
          for child in tree.children(id).collect::<Vec<_>>() {
-@@ -204,11 +257,11 @@ impl Run<'_, '_, '_> {
+@@ -204,11 +268,11 @@ impl Run<'_, '_, '_> {
              if r.start < at || r.is_empty() || tree.kind(child) == K::MacroCall {
                  continue;
              }
@@ -526,7 +1363,17 @@ index 9a6a550..998baf6 100644
          Ok(out)
      }
  
-@@ -230,7 +283,7 @@ impl Run<'_, '_, '_> {
+@@ -224,13 +288,17 @@ impl Run<'_, '_, '_> {
+             }
+             for name in &bound.names {
+                 let Some(target) = self.targets.of(&name.pattern, name.method).map_err(LspError::invalid_params)? else { continue };
++                if !self.known {
++                    self.unsure = true;
++                    continue 'readings;
++                }
+                 if !self.fresh {
+                     return Err(LspError::invalid_params(format!(
+                         "{} changed since it was indexed, so what its `{}` resolves to is not known: save it and let the index catch up",
                          self.file, name.pattern
                      )));
                  }
@@ -535,7 +1382,7 @@ index 9a6a550..998baf6 100644
                      continue 'readings;
                  }
              }
-@@ -247,7 +300,7 @@ impl Run<'_, '_, '_> {
+@@ -247,7 +315,7 @@ impl Run<'_, '_, '_> {
              let text = self.rewrite(*node, false)?;
              // Grouped as the text it becomes: a capture rewritten may bind less tightly than it did (review of
              // f193e5be: `0 - $a` of a `saturating_neg` of one).
@@ -544,7 +1391,7 @@ index 9a6a550..998baf6 100644
              values.insert(name.clone(), (text, prec));
          }
          let r = &self.readings[reading];
-@@ -267,6 +320,9 @@ impl Run<'_, '_, '_> {
+@@ -267,18 +335,23 @@ impl Run<'_, '_, '_> {
                      if n.written != n.pattern {
                          edits.push((rep.range(id), n.written.clone()));
                      }
@@ -554,6 +1401,22 @@ index 9a6a550..998baf6 100644
                  } else if rep.parent(id).is_none_or(|p| rule::placeholder_of(rep, p).is_none()) {
                      // A path only the replacement writes names here what it names in the context, or it is written from
                      // the crate root: `new` of `old($x) ==>> new($x)` may name nothing, or another `new`, in this file
+                     // (ocr review of 5bc919ae).
+                     if let Some(target) = self.targets.of_replacement(&spelled).map_err(LspError::invalid_params)? {
+-                        if !self.fresh {
++                        if !self.known {
++                            self.unsure = true;
++                        } else if !self.fresh {
+                             return Err(LspError::invalid_params(format!(
+                                 "{} changed since it was indexed, so what `{spelled}` names in it is not known: save it and let the index catch up",
+                                 self.file
+                             )));
+                         }
+-                        if !resolve::named_in(self.ws, self.file, self.tree, at, &spelled, &target) {
++                        if self.known && !resolve::named_in(self.ws, self.file, self.tree, at, &spelled, &target) {
+                             let absolute = target
+                                 .absolute(self.ws.crate_name_for_file(self.file))
+                                 .ok_or_else(|| LspError::invalid_params(format!("`{spelled}` of the replacement cannot be named from {}: qualify it", self.file)))?;
 diff --git a/crates/ridx/src/lsp/editing/ssr/resolve.rs b/crates/ridx/src/lsp/editing/ssr/resolve.rs
 index 28b9412..4a464ef 100644
 --- a/crates/ridx/src/lsp/editing/ssr/resolve.rs
@@ -677,7 +1540,7 @@ index 28b9412..4a464ef 100644
          let Some(seg) = tree.children(id).filter(|&c| tree.kind(c) == K::PathSegment).last() else { return false };
          tree.own_tokens(seg)
 diff --git a/crates/ridx/src/lsp/editing/ssr/tests.rs b/crates/ridx/src/lsp/editing/ssr/tests.rs
-index adec702..0923c9d 100644
+index adec702..4bd2b07 100644
 --- a/crates/ridx/src/lsp/editing/ssr/tests.rs
 +++ b/crates/ridx/src/lsp/editing/ssr/tests.rs
 @@ -41,7 +41,7 @@ fn rewritten(rule: &str, src: &str) -> String {
@@ -685,7 +1548,7 @@ index adec702..0923c9d 100644
      let mut targets = resolve::Targets::new(&ws, "/w/src/lib.rs".to_string(), String::new());
      let tree = parse(src);
 -    let mut run = Run { readings: &readings, tree: &tree, ws: &ws, file: "/w/src/lib.rs", fresh: true, targets: &mut targets, count: 0 };
-+    let mut run = Run { readings: &readings, tree: &tree, text: src, ws: &ws, file: "/w/src/lib.rs", fresh: true, targets: &mut targets, count: 0, depth: 0, found: Vec::new() };
++    let mut run = Run { readings: &readings, tree: &tree, text: src, ws: &ws, file: "/w/src/lib.rs", fresh: true, targets: &mut targets, count: 0, depth: 0, found: Vec::new(), known: true, unsure: false };
      run.rewrite(tree.root(), true).unwrap()
  }
  
@@ -698,11 +1561,100 @@ index adec702..0923c9d 100644
      assert_eq!(found("name($a, $a) ==>> twice($a)", src), ["name(3, 3) [a=3]"]);
      assert_eq!(found("$r.unwrap() ==>> $r.expect(\"x\")", "fn f() { a.b().unwrap(); }\n"), ["a.b().unwrap() [r=a.b()]"]);
      assert!(found("$r.unwrap() ==>> x", "fn f() { a.unwrap_or(1); }\n").is_empty(), "another method");
+diff --git a/crates/ridx/src/lsp/file_events.rs b/crates/ridx/src/lsp/file_events.rs
+index 006c754..28e1c47 100644
+--- a/crates/ridx/src/lsp/file_events.rs
++++ b/crates/ridx/src/lsp/file_events.rs
+@@ -20,7 +20,7 @@ pub(super) fn published_lock(root: &Path) -> Option<u64> {
+     struct Manifest {
+         cargo_lock_hash: String,
+     }
+-    let manifest: Manifest = serde_json::from_slice(&std::fs::read(root.join(MANIFEST)).ok()?).ok()?;
++    let manifest: Manifest = serde_json::from_slice(&std::fs::read(manifest(root)).ok()?).ok()?;
+     u64::from_str_radix(&manifest.cargo_lock_hash, 16).ok()
+ }
+ 
+diff --git a/crates/ridx/src/lsp/fresh_loop.rs b/crates/ridx/src/lsp/fresh_loop.rs
+index 4992eee..3c247aa 100644
+--- a/crates/ridx/src/lsp/fresh_loop.rs
++++ b/crates/ridx/src/lsp/fresh_loop.rs
+@@ -66,7 +66,7 @@ fn refresh<W: Write>(
+     let loaded: HashSet<PathBuf> = mr.roots().map(ridx_format::canonicalize_best_effort).collect();
+     let mut added = false;
+     for root in gate.folders.roots().into_iter().chain(lifecycle.reindex.roots()) {
+-        if !loaded.contains(&root) && root.join("target/ridx/ridx_manifest.json").is_file() && mr.add_root(root.clone()) {
++        if !loaded.contains(&root) && ridx_format::index_dir(&root, "").join("ridx_manifest.json").is_file() && mr.add_root(root.clone()) {
+             added = true;
+             if let Some(ws) = mr.all_workspaces().last() {
+                 super::rebase_open_buffers(ws, ov);
+diff --git a/crates/ridx/src/lsp/index_progress.rs b/crates/ridx/src/lsp/index_progress.rs
+index bdfcd68..daf2641 100644
+--- a/crates/ridx/src/lsp/index_progress.rs
++++ b/crates/ridx/src/lsp/index_progress.rs
+@@ -149,7 +149,7 @@ fn name_of(root: &Path) -> String {
+ /// 18/22: serde_derive`, which `reindex_log::index_command` has Cargo write). `None` before the check builds (it
+ /// resolves, downloads), on the direct path without Cargo, and with Mitts, which writes no such line.
+ pub(crate) fn units_built(root: &Path) -> Option<Built> {
+-    let mut log = std::fs::File::open(root.join(super::reindex_log::REINDEX_LOG)).ok()?;
++    let mut log = std::fs::File::open(super::reindex_log::reindex_log(root)).ok()?;
+     let len = log.metadata().ok()?.len();
+     let mut read_from = |at: u64| {
+         let mut text = Vec::new();
+diff --git a/crates/ridx/src/lsp/navigation/inactive.rs b/crates/ridx/src/lsp/navigation/inactive.rs
+index 06b81bd..b56fc87 100644
+--- a/crates/ridx/src/lsp/navigation/inactive.rs
++++ b/crates/ridx/src/lsp/navigation/inactive.rs
+@@ -39,7 +39,7 @@ pub(crate) fn definition(root: &Path, variant: &str, file: &Path, file_text: &st
+ 
+ /// The listed files, when the position is in code this platform does not compile.
+ pub(crate) fn applies(root: &Path, variant: &str, file: &Path, file_text: &str, line: usize, col: u32) -> Option<Vec<PathBuf>> {
+-    let list_file = root.join("target/ridx/variants").join(variant).join(crate::indexer::direct::untracked::KNOWN);
++    let list_file = ridx_format::index_dir(&root, "").join("variants").join(variant).join(crate::indexer::direct::untracked::KNOWN);
+     let list: Vec<PathBuf> = fs::read_to_string(list_file).ok()?.lines().map(PathBuf::from).collect();
+     (list.iter().any(|f| f == file) || inactive_at(file_text, offset_of(file_text, line, col)?)).then_some(list)
+ }
+diff --git a/crates/ridx/src/lsp/navigation/unbuilt.rs b/crates/ridx/src/lsp/navigation/unbuilt.rs
+index b132b39..556d031 100644
+--- a/crates/ridx/src/lsp/navigation/unbuilt.rs
++++ b/crates/ridx/src/lsp/navigation/unbuilt.rs
+@@ -266,11 +266,11 @@ fn unbuilt(root: &Path) -> Arc<Vec<Unbuilt>> {
+ /// The crates of the workspace at `root` that stand in empty, found in Cargo.lock under `cargo_home`; a version the
+ /// index has a shard of built, and is not one of them.
+ pub(crate) fn read_unbuilt(root: &Path, cargo_home: &Path) -> Vec<Unbuilt> {
+-    let stand_ins = crate::indexer::stand_ins::active(&root.join("target/ridx_cargo"));
++    let stand_ins = crate::indexer::stand_ins::active(&ridx_format::index_dir(&root, "_cargo"));
+     if stand_ins.is_empty() {
+         return Vec::new();
+     }
+-    let indexed: HashSet<(String, String)> = fs::read(root.join("target/ridx/ridx_manifest.json"))
++    let indexed: HashSet<(String, String)> = fs::read(ridx_format::index_dir(&root, "").join("ridx_manifest.json"))
+         .ok()
+         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+         .map(|m| {
 diff --git a/crates/ridx/src/lsp/reindex.rs b/crates/ridx/src/lsp/reindex.rs
-index a46af4b..d02584c 100644
+index a46af4b..a7352cc 100644
 --- a/crates/ridx/src/lsp/reindex.rs
 +++ b/crates/ridx/src/lsp/reindex.rs
-@@ -144,7 +144,8 @@ impl Reindexer {
+@@ -24,12 +24,17 @@ use std::time::SystemTime;
+ 
+ use ridx_format::WorkspaceIndex;
+ 
+-use super::reindex_log::{failure_reason, index_command, REINDEX_LOG};
++use super::reindex_log::{failure_reason, index_command, reindex_log};
+ use super::reindex_runs::Runs;
+ 
+ /// What a finished `ridx index` publishes: a root without it has no index.
++#[cfg(test)]
+ const MANIFEST: &str = "target/ridx/ridx_manifest.json";
+ 
++fn manifest(root: &Path) -> PathBuf {
++    ridx_format::index_dir(root, "").join("ridx_manifest.json")
++}
++
+ #[derive(Default)]
+ struct RootState {
+     batch: schedule::Batch,
+@@ -144,7 +149,8 @@ impl Reindexer {
      /// covers yet, a run for it not started, running, or failed (prod-code, m=20734).
      pub fn pending_of(&self, root: &Path) -> bool {
          let roots = self.roots.lock().unwrap_or_else(|e| e.into_inner());
@@ -712,6 +1664,118 @@ index a46af4b..d02584c 100644
      }
  
      /// For `ridx/status`: the files changed that no loaded index covers yet (sorted), and how long the current run of
+@@ -224,7 +230,7 @@ impl Reindexer {
+         // A root whose first index was asked for this session: a save while it runs is one more run after it, and a
+         // save after a run that failed (a compile error, say) tries again.
+         let first_index_asked = self.roots.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&root);
+-        if reindex_off() || !(root.join(MANIFEST).is_file() || first_index_asked) {
++        if reindex_off() || !(manifest(&root).is_file() || first_index_asked) {
+             return;
+         }
+         let content = std::fs::read(&changed).ok().map(|b| ridx_format::fnv1a_64(&b));
+@@ -233,7 +239,7 @@ impl Reindexer {
+             && changed.extension().is_some_and(|e| e == "rs")
+             && !changed.ends_with("build.rs")
+             && std::env::var("RIDX_REINDEX_ON_SAVE").as_deref() != Ok("1")
+-            && root.join(MANIFEST).is_file();
++            && manifest(&root).is_file();
+         if let Some(id) = self.record_mode(&root, Some((changed, content)), defer) {
+             self.spawn(&root, exe, id);
+         }
+@@ -250,7 +256,7 @@ impl Reindexer {
+             let started = std::time::Instant::now();
+             let before = Self::manifest_to_check(&roots, &root);
+             // The run's output goes to `target/ridx/reindex.log`: why a crate did not build stays readable.
+-            let log = root.join(REINDEX_LOG);
++            let log = reindex_log(&root);
+             let _ = log.parent().map(std::fs::create_dir_all);
+             // The run before keeps its log: saves a few seconds apart start a run as one ends, and why that one was slow
+             // was gone by the time anyone looked.
+@@ -261,7 +267,7 @@ impl Reindexer {
+             let Some(ok) = runs.run(command) else { break };
+             let msg = format!("reindexed {} in {:.1} s ({}; log {})", root.display(), started.elapsed().as_secs_f64(), if ok { "ok" } else { "failed" }, log.display());
+             crate::lsp::logger::log_info(&msg);
+-            let unchanged = ok && before.is_some() && before == std::fs::read(root.join(MANIFEST)).ok();
++            let unchanged = ok && before.is_some() && before == std::fs::read(manifest(&root)).ok();
+             let (index, error) = if unchanged {
+                 (None, None)
+             } else if ok {
+@@ -279,7 +285,7 @@ impl Reindexer {
+                 if unchanged {
+                     Self::compare(&roots, &root, registration);
+                 }
+-                let deleted = crate::indexer::unused::clean(&root.join("target/ridx"), &ridx_format::resolve_cache_dir());
++                let deleted = crate::indexer::unused::clean(&ridx_format::index_dir(&root, ""), &ridx_format::resolve_cache_dir());
+                 deleted.told().iter().for_each(|told| crate::lsp::logger::log_info(told));
+                 break;
+             }
+diff --git a/crates/ridx/src/lsp/reindex_log.rs b/crates/ridx/src/lsp/reindex_log.rs
+index debb662..e092598 100644
+--- a/crates/ridx/src/lsp/reindex_log.rs
++++ b/crates/ridx/src/lsp/reindex_log.rs
+@@ -14,8 +14,13 @@ use std::path::Path;
+ use std::process::{Command, Stdio};
+ 
+ /// Where a background run writes its output, under the workspace root.
++#[cfg(test)]
+ pub(crate) const REINDEX_LOG: &str = "target/ridx/reindex.log";
+ 
++pub(crate) fn reindex_log(root: &Path) -> std::path::PathBuf {
++    ridx_format::index_dir(root, "").join("reindex.log")
++}
++
+ /// `ridx index root`, run in the background. Cargo writes its progress line (`Building [==>  ] 18/22: serde_derive`)
+ /// only to a terminal unless told to: in the log it says how far the check is, and the client's progress shows it (a
+ /// first index of a large workspace ran for minutes with nothing moving in Zed's status bar).
+@@ -43,7 +48,7 @@ pub(crate) fn index_command(exe: &Path, root: &Path) -> Command {
+ /// with `--all-features` lost the code behind its features on the first save. Whether build scripts run is the server's
+ /// own setting (`no_build`).
+ fn published_options(root: &Path) -> Vec<String> {
+-    let manifest = std::fs::read(root.join("target/ridx/ridx_manifest.json")).ok();
++    let manifest = std::fs::read(ridx_format::index_dir(&root, "").join("ridx_manifest.json")).ok();
+     let Some(m) = manifest.and_then(|b| serde_json::from_slice::<ridx_format::VariantManifest>(&b).ok()) else { return Vec::new() };
+     let target = crate::indexer::requested_target(m.requested_target.as_deref(), m.target.as_deref(), root);
+     let named = [("package", m.package_filter), ("features", m.features), ("target", target)];
+diff --git a/crates/ridx/src/lsp/reindex_start.rs b/crates/ridx/src/lsp/reindex_start.rs
+index 12e788c..f49263f 100644
+--- a/crates/ridx/src/lsp/reindex_start.rs
++++ b/crates/ridx/src/lsp/reindex_start.rs
+@@ -31,7 +31,7 @@ impl Reindexer {
+ 
+     /// The indexes loaded without a folder of the client's (`--index-path`): checked, never built.
+     pub fn check_loaded(&self, roots: &[PathBuf]) {
+-        for root in roots.iter().filter(|r| r.join(MANIFEST).is_file()) {
++        for root in roots.iter().filter(|r| manifest(r).is_file()) {
+             self.index_at_start(root);
+         }
+     }
+@@ -49,7 +49,7 @@ impl Reindexer {
+     /// Records the first run of `root`: the registration to start it under, or `None` when one was started this session
+     /// or an index chosen elsewhere answers for it.
+     pub(super) fn record_start(&self, root: &Path) -> Option<u64> {
+-        let indexed = root.join(MANIFEST).is_file();
++        let indexed = manifest(root).is_file();
+         if self.is_chosen_elsewhere(root) {
+             return None;
+         }
+@@ -69,7 +69,7 @@ impl Reindexer {
+     /// is replaced by background runs, one elsewhere is not.
+     pub fn answers_from(&self, index_path: Option<&Path>, root: Option<&Path>) {
+         let chosen = index_path.map(ridx_format::canonicalize_best_effort);
+-        let elsewhere = root.filter(|root| chosen.is_some_and(|p| p != *root && p != root.join("target/ridx")));
++        let elsewhere = root.filter(|root| chosen.is_some_and(|p| p != *root && p != ridx_format::index_dir(&root, "")));
+         *self.chosen_elsewhere.lock().unwrap_or_else(|e| e.into_inner()) = elsewhere.map(Path::to_path_buf);
+     }
+ 
+@@ -81,7 +81,7 @@ impl Reindexer {
+     /// lacks a file: the index loaded here has it not, and the check may find it made by the run of another server.
+     pub(super) fn manifest_to_check(roots: &Mutex<HashMap<PathBuf, RootState>>, root: &Path) -> Option<Vec<u8>> {
+         let checking = roots.lock().unwrap_or_else(|e| e.into_inner()).get(root).is_some_and(|st| st.start_check);
+-        let manifest = checking.then(|| std::fs::read(root.join(MANIFEST)).ok()).flatten();
++        let manifest = checking.then(|| std::fs::read(manifest(root)).ok()).flatten();
+         manifest.filter(|manifest| !crate::indexer::shared_cache::lacks_any(manifest, &ridx_format::resolve_cache_dir()))
+     }
+ 
 diff --git a/crates/ridx/src/lsp/ridx_methods.rs b/crates/ridx/src/lsp/ridx_methods.rs
 index 80a8b13..23dc643 100644
 --- a/crates/ridx/src/lsp/ridx_methods.rs
@@ -752,3 +1816,46 @@ index 80a8b13..23dc643 100644
          "ridx/modulePath" => {
              let uri = msg["params"]["textDocument"]["uri"].as_str().ok_or_else(|| LspError::invalid_params("Missing textDocument.uri"))?;
              module_path(ws, &uri_to_path(uri))
+diff --git a/crates/ridx/src/lsp/session_build.rs b/crates/ridx/src/lsp/session_build.rs
+index c91bec5..ccda36a 100644
+--- a/crates/ridx/src/lsp/session_build.rs
++++ b/crates/ridx/src/lsp/session_build.rs
+@@ -71,14 +71,14 @@ impl SessionIndexer {
+             }
+             st.building = true;
+             if !std::mem::replace(&mut st.swept, true) {
+-                crate::lsp::session_loop::sweep_ended_servers(&root.join("target/ridx/sessions"));
++                crate::lsp::session_loop::sweep_ended_servers(&ridx_format::index_dir(&root, "").join("sessions"));
+             }
+             let n = {
+                 let mut c = self.count.lock().unwrap_or_else(|e| e.into_inner());
+                 *c += 1;
+                 *c
+             };
+-            let dir = root.join("target/ridx/sessions").join(format!("{}-{n}", std::process::id()));
++            let dir = ridx_format::index_dir(&root, "").join("sessions").join(format!("{}-{n}", std::process::id()));
+             let (epoch, id, stamp) = (st.epoch, st.id, published_stamp(root));
+             let (root, roots, built) = (root.clone(), Arc::clone(&self.roots), Arc::clone(&self.built));
+             std::thread::spawn(move || {
+diff --git a/crates/ridx/src/lsp/session_index.rs b/crates/ridx/src/lsp/session_index.rs
+index 50fdffb..5c9e53a 100644
+--- a/crates/ridx/src/lsp/session_index.rs
++++ b/crates/ridx/src/lsp/session_index.rs
+@@ -35,7 +35,7 @@ pub struct Snapshot {
+ 
+ /// What the published index of a root was when a session started: its manifest's change time and length.
+ pub(crate) fn published_stamp(root: &Path) -> Option<(SystemTime, u64)> {
+-    std::fs::metadata(root.join("target/ridx/ridx_manifest.json")).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
++    std::fs::metadata(ridx_format::index_dir(&root, "").join("ridx_manifest.json")).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+ }
+ 
+ struct RootState {
+diff --git a/rust-toolchain.toml b/rust-toolchain.toml
+index bc68590..ca48129 100644
+--- a/rust-toolchain.toml
++++ b/rust-toolchain.toml
+@@ -1,3 +1,3 @@
+ [toolchain]
+-channel = "1.100.0"
++channel = "1.101.0"
+ components = ["rustfmt", "clippy", "rustc-dev", "llvm-tools-preview", "rust-src"]

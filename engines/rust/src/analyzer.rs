@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const IDLE: Duration = Duration::from_secs(90);
+pub const IDLE: Duration = Duration::from_secs(90);
 const LOAD: Duration = Duration::from_secs(50);
 const LIMIT: Duration = Duration::from_secs(45);
 
@@ -173,7 +173,7 @@ impl Analyzer {
                 continue;
             }
             let here = |k: &str| text::offset(content, &params["range"][k]);
-            if id == "extract_module" && holds_module_file(content.get(here("start")..here("end")).unwrap_or("")) {
+            if id == "extract_module" && !can_be_module(content.get(here("start")..here("end")).unwrap_or("")) {
                 continue;
             }
             let mut mine = json!({"title": a["title"], "kind": a["kind"], "data": {"analyzer": a, "id": id, "file": params["textDocument"]["uri"]}});
@@ -293,9 +293,9 @@ fn rename_made(edits: &mut [Value], content: &str, old: &str, new: &str, functio
     }
 }
 
-/// Whether moving items elsewhere would leave files of modules behind.
-fn holds_module_file(items: &str) -> bool {
-    items.lines().any(|l| l.trim_end().ends_with(';') && l.split_whitespace().rev().nth(1) == Some("mod"))
+/// Whether this is a list of items, and moving them would leave no files of modules behind.
+fn can_be_module(items: &str) -> bool {
+    syn::parse_file(items).is_ok_and(|f| !f.items.is_empty()) && !items.lines().any(|l| l.trim_end().ends_with(';') && l.split_whitespace().rev().nth(1) == Some("mod"))
 }
 
 /// rust-analyzer also offers constants for values that only exist while the program runs.
@@ -507,7 +507,8 @@ mod tests {
         for (t, ok) in [("const $0A: u8 = 1 + 2;", true), ("const $0A: u8 = self.a;\nx", false), ("const $0A: u8 = 1; self", true)] {
             assert_eq!(is_constant(&json!({"newText": t})), ok, "{t}");
         }
-        assert!(holds_module_file("mod a;") && holds_module_file("fn x() {}\npub(crate) mod b;") && !holds_module_file("mod a { fn b(); }"));
+        assert!(!can_be_module("mod a;") && !can_be_module("fn x() {}\npub(crate) mod b;") && can_be_module("mod a { fn b() {} }"));
+        assert!(!can_be_module("a.b(c)") && !can_be_module(""));
     }
 
     #[test]

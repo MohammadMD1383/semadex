@@ -5,18 +5,18 @@ use std::path::{Component, Path, PathBuf};
 
 /// A position in the generated code, and what it was made from. All count from 0.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Mapping {
-    line: u32,
-    column: u32,
-    source: u32,
-    source_line: u32,
-    source_column: u32,
+pub struct Mapping {
+    pub line: u32,
+    pub column: u32,
+    pub source: u32,
+    pub source_line: u32,
+    pub source_column: u32,
 }
 
 pub struct SourceMap {
     pub sources: Vec<PathBuf>,
     /// In the order of the generated code.
-    mappings: Vec<Mapping>,
+    pub mappings: Vec<Mapping>,
 }
 
 impl SourceMap {
@@ -32,7 +32,8 @@ impl SourceMap {
         SourceMap::in_folder(&std::fs::read_to_string(&file).ok()?, file.parent()?)
     }
 
-    fn in_folder(text: &str, folder: &Path) -> Option<SourceMap> {
+    /// Reads a map that belongs to a file in this folder.
+    pub fn in_folder(text: &str, folder: &Path) -> Option<SourceMap> {
         SourceMap::parse(text, |root, s, _| normal(&folder.join(root).join(percent(s.strip_prefix("file://").unwrap_or(s)))))
     }
 
@@ -84,6 +85,14 @@ impl SourceMap {
         let before = i.checked_sub(1).map(|i| self.mappings[i]).filter(|m| m.line == line);
         let m = before.or_else(|| self.mappings.get(i).copied().filter(|m| m.line == line))?;
         Some((self.sources.get(m.source as usize)?, m.source_line, m.source_column))
+    }
+
+    /// Where a whole line comes from, unless many were packed into it.
+    pub fn line(&self, line: u32) -> Option<(&Path, u32)> {
+        let from = self.mappings.partition_point(|m| m.line < line);
+        let here = || self.mappings[from..].iter().take_while(|m| m.line == line);
+        let (first, last) = (here().map(|m| m.source_line).min()?, here().map(|m| m.source_line).max()?);
+        (last - first <= 5).then_some((self.sources.get(here().next()?.source as usize)?, first))
     }
 
     /// Where the code of a line, or of the next line that has any, went.

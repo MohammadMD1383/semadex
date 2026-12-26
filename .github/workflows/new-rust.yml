@@ -1,0 +1,46 @@
+# Looks once a week for a new release of Rust, tries to move the Rust plugin to it, and opens an issue that says how it went.
+name: New Rust
+on:
+  schedule:
+    - cron: "0 5 * * 6"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: new
+        run: |
+          rustup toolchain install stable --profile minimal
+          version=$(rustc +stable --version | cut -d' ' -f2)
+          title="Move the Rust plugin to Rust $version"
+          known=$(gh issue list --state all --search "\"$title\" in:title" --json number --jq length)
+          if [ "$version" != "$(cat engines/rust/toolchain)" ] && [ "$known" = 0 ]; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "title=$title" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.new.outputs.version
+        env:
+          VERSION: ${{ steps.new.outputs.version }}
+          TITLE: ${{ steps.new.outputs.title }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y gdb lldb
+          if scripts/move-rust.sh "$VERSION" > move.log 2>&1; then
+            said="\`scripts/move-rust.sh $VERSION\` ran through, tests included. What it changed has to be committed."
+          else
+            said="\`scripts/move-rust.sh $VERSION\` stopped. The section on Rust in \`engines/UPSTREAM.md\` tells how to go on."
+          fi
+          {
+            echo "$said"
+            echo
+            echo '```'
+            grep -E '^(error|test result|test .*FAILED)' move.log | sort | uniq -c | head -60 || true
+            tail -5 move.log
+            echo '```'
+          } > body.md
+          gh issue create --title "$TITLE" --label rust --body-file body.md

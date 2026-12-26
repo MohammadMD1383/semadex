@@ -3,14 +3,18 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"go/build/constraint"
-	"io/fs"
+	iofs "io/fs"
+	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
@@ -20,29 +24,25 @@ type SemadexBuild struct {
 	Files []protocol.DocumentURI // that are not in the build asked about
 	Env   []string               // what makes it differ from the usual one
 	Named bool                   // a file asks for its system or tags by name, not only for "not Linux"
-	cgo   map[string]bool        // folders that need a C compiler for that system
 	def   *viewDefinition
 }
 
-// NeedsC reports whether the package, or one it imports, has files that only a C compiler for the
-// system of the build could prepare. Without them much seems to be missing.
-func (b *SemadexBuild) NeedsC(snapshot *Snapshot, id PackageID) bool {
-	if len(b.cgo) == 0 {
+// SemadexAssumesC reports whether the package, or one it imports, uses C names of which nothing is
+// known, because only a C compiler for the system of the build could tell. Their types are missing.
+func (s *Snapshot) SemadexAssumesC(ctx context.Context, id PackageID) bool {
+	if !s.view.assumesC() {
 		return false
 	}
 	seen := make(map[PackageID]bool)
 	var needs func(PackageID) bool
 	needs = func(id PackageID) bool {
-		if seen[id] {
+		mp := s.Metadata(id)
+		if seen[id] || mp == nil || mp.Module == nil {
 			return false
 		}
 		seen[id] = true
-		mp := snapshot.Metadata(id)
-		if mp == nil {
-			return false
-		}
 		for _, uri := range mp.CompiledGoFiles {
-			if b.cgo[uri.DirPath()] {
+			if s.SemadexNoC(ctx, uri) {
 				return true
 			}
 		}
@@ -56,6 +56,44 @@ func (b *SemadexBuild) NeedsC(snapshot *Snapshot, id PackageID) bool {
 	return needs(id)
 }
 
+// SemadexLacksC reports whether the package imports a library that lacks files in this build because
+// they use C.
+func (s *Snapshot) SemadexLacksC(ctx context.Context, mp *metadata.Package) bool {
+	if s.view.compilesC() {
+		return false
+	}
+	for _, id := range mp.DepsByPkgPath {
+		dep := s.Metadata(id)
+		if dep == nil || dep.Module == nil || s.IsWorkspacePackage(id) {
+			continue
+		}
+		for _, uri := range dep.IgnoredFiles {
+			if filepath.Ext(uri.Path()) != ".go" {
+				continue
+			}
+			if fh, err := s.ReadFile(ctx, uri); err == nil {
+				if src, err := fh.Content(); err == nil && importsC.Match(src) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// SemadexNoC reports whether the file uses C names of which nothing is known.
+func (s *Snapshot) SemadexNoC(ctx context.Context, uri protocol.DocumentURI) bool {
+	if !s.view.assumesC() {
+		return false
+	}
+	fh, err := s.ReadFile(ctx, uri)
+	if err != nil {
+		return false
+	}
+	src, err := fh.Content()
+	return err == nil && importsC.Match(src)
+}
+
 // SemadexOtherBuilds returns the builds for the project's files that the snapshot leaves out because
 // of their names or build tags, as far as they are wanted.
 func (s *Session) SemadexOtherBuilds(ctx context.Context, snapshot *Snapshot, wanted func(protocol.DocumentURI, []byte) bool) ([]*SemadexBuild, error) {
@@ -66,9 +104,14 @@ func (s *Session) SemadexOtherBuilds(ctx context.Context, snapshot *Snapshot, wa
 	var builds []*SemadexBuild
 	var failed error
 	needC := make(map[string][]byte)
+	type candidate struct {
+		uri     protocol.DocumentURI
+		content []byte
+	}
+	var candidates []candidate
 	for mod := range view.workspaceModFiles.All() {
 		root := mod.DirPath()
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		err := filepath.WalkDir(root, func(path string, d iofs.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
@@ -99,49 +142,50 @@ func (s *Session) SemadexOtherBuilds(ctx context.Context, snapshot *Snapshot, wa
 			if err != nil {
 				return nil
 			}
-			content := buildConstraintFile(file.Go, src)
-			if view.semadexMatches(path, content) || semadexAlone(content, view.folder.Options.StandaloneTags) || !wanted(uri, src) {
+			content := constraintsAndC(file.Go, src)
+			if view.semadexMatches(path, content) || semadexAlone(content, view.folder.Options.StandaloneTags) {
 				return nil
 			}
-			add := func(b *SemadexBuild) {
-				if _, abroad := b.def.envOverlay["GOOS"]; abroad && importsC.Match(src) {
-					needC[path] = content
-					return
-				}
-				b.Files = append(b.Files, uri)
-				b.Named = b.Named || b.def.semadexNamed(path, content)
+			if importsC.Match(src) {
+				needC[path] = content
 			}
-			for _, b := range builds {
-				if b.def.semadexMatches(path, content) {
-					add(b)
-					return nil
-				}
+			if wanted(uri, src) {
+				candidates = append(candidates, candidate{uri, content})
 			}
-			def := *view.viewDefinition
-			def.envOverlay = nil
-			if !def.semadexMatches(path, content) {
-				if def.envOverlay = def.semadexEnv(path, content); def.envOverlay == nil {
-					return nil // nothing we know of builds it
-				}
-			}
-			builds = append(builds, &SemadexBuild{Env: def.EnvOverlay(), def: &def})
-			add(builds[len(builds)-1])
 			return nil
 		})
 		if err != nil {
 			failed = err
 		}
 	}
+	for _, c := range candidates {
+		path := c.uri.Path()
+		i := slices.IndexFunc(builds, func(b *SemadexBuild) bool { return b.def.semadexMatches(path, c.content) })
+		if i < 0 {
+			def := *view.viewDefinition
+			def.envOverlay = nil
+			if !def.semadexMatches(path, c.content) {
+				if def.envOverlay = def.semadexEnv(path, c.content); def.envOverlay == nil {
+					continue // nothing we know of builds it
+				}
+			}
+			// Files that need C there belong to the project, too.
+			for p, content := range needC {
+				if def.assumeFor(path, c.content, p, content) {
+					break
+				}
+			}
+			i = len(builds)
+			builds = append(builds, &SemadexBuild{Env: def.EnvOverlay(), def: &def})
+		}
+		b := builds[i]
+		b.Files = append(b.Files, c.uri)
+		b.Named = b.Named || b.def.semadexNamed(path, c.content)
+	}
 	for _, b := range builds {
 		slices.Sort(b.Files)
-		b.cgo = make(map[string]bool)
-		for path, content := range needC {
-			if _, abroad := b.def.envOverlay["GOOS"]; abroad && b.def.semadexMatches(path, content) {
-				b.cgo[filepath.Dir(path)] = true
-			}
-		}
 	}
-	return slices.DeleteFunc(builds, func(b *SemadexBuild) bool { return len(b.Files) == 0 }), failed
+	return builds, failed
 }
 
 // SemadexModFiles returns the files that decide about modules and their versions.
@@ -244,10 +288,24 @@ func (d *viewDefinition) semadexNamed(path string, content []byte) bool {
 	names := semadexTags(content, false)
 	names = append(names, strings.Split(strings.TrimSuffix(filepath.Base(path), ".go"), "_")[1:]...)
 	tags, _ := flagTags(d.envOverlay["GOFLAGS"])
-	own := len(tags) > 0 || d.envOverlay["CGO_ENABLED"] != "" || len(d.envOverlay) == 0
+	own := len(tags) > 0 || d.envOverlay["GOOS"] == ""
 	return own || slices.ContainsFunc(names, func(n string) bool {
 		return n == d.GOOS() && n != d.folder.Env.GOOS || n == d.GOARCH() && n != d.folder.Env.GOARCH || n == "unix"
 	})
+}
+
+// SemadexNamed reports whether the snapshot is of the usual build, or of one that the file asks for by
+// name and not only with "not Linux".
+func (s *Snapshot) SemadexNamed(ctx context.Context, uri protocol.DocumentURI) bool {
+	if len(s.view.envOverlay) == 0 {
+		return true
+	}
+	fh, err := s.ReadFile(ctx, uri)
+	if err != nil {
+		return true
+	}
+	src, err := fh.Content()
+	return err != nil || s.view.semadexMatches(uri.Path(), constraintsAndC(file.Go, src)) && s.view.semadexNamed(uri.Path(), buildConstraintFile(file.Go, src))
 }
 
 func (d *viewDefinition) semadexFlags() string {
@@ -261,8 +319,28 @@ func (d *viewDefinition) semadexFlags() string {
 func (d *viewDefinition) semadexMatches(path string, content []byte) bool {
 	tags, _ := flagTags(d.semadexFlags())
 	p := port{d.GOOS(), d.GOARCH()}
-	home := port{d.folder.Env.GOOS, d.folder.Env.GOARCH}
-	return p.matchesWith(path, content, tags, d.folder.Env.CGO_ENABLED != "0" && d.envOverlay["CGO_ENABLED"] != "0" && p == home)
+	return p.matchesC(path, content, tags, d.compilesC() || d.assumesC())
+}
+
+// compilesC reports whether cgo and a C compiler prepare the packages that use C.
+func (d *viewDefinition) compilesC() bool {
+	return d.folder.Env.CGO_ENABLED != "0" && len(d.envOverlay["CGO_ENABLED"]+d.envOverlay["GOOS"]) == 0
+}
+
+// assumesC reports whether the build has files that use C, without a compiler that knows the names.
+func (d *viewDefinition) assumesC() bool { return d.envOverlay["CGO_ENABLED"] == "1" }
+
+// constraintsAndC is buildConstraintFile that also keeps whether the file uses C.
+func constraintsAndC(kind file.Kind, src []byte) []byte {
+	content := buildConstraintFile(kind, src)
+	if kind == file.Go && importsC.Match(src) {
+		content = slices.Concat(content, []byte("\nimport \"C\"\n"))
+	}
+	return content
+}
+
+func (p port) matchesC(path string, content []byte, tags []string, cgo bool) bool {
+	return p.matchesWith(path, content, tags, cgo) && (cgo || !importsC.Match(content))
 }
 
 // semadexEnv returns the environment that puts the file in the build, with as little changed as
@@ -283,8 +361,8 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 	if len(own) > 1 {
 		sets = append(sets, own)
 	}
-	try := func(p port, tags []string, cgo bool) map[string]string {
-		if !p.matchesWith(path, content, slices.Concat(given, tags), cgo) {
+	try := func(p port, tags []string, cgo, assume bool) map[string]string {
+		if !p.matchesC(path, content, slices.Concat(given, tags), cgo || assume) {
 			return nil
 		}
 		env := make(map[string]string)
@@ -292,6 +370,9 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 			env["GOOS"], env["GOARCH"] = p.GOOS, p.GOARCH
 		} else if !cgo {
 			env["CGO_ENABLED"] = "0"
+		}
+		if assume {
+			env["CGO_ENABLED"] = "1"
 		}
 		if len(tags) > 0 {
 			env["GOFLAGS"] = strings.Join(append(slices.Clone(rest), "-tags="+strings.Join(slices.Concat(given, tags), ",")), " ")
@@ -310,21 +391,25 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 		return 2
 	}
 	slices.SortStableFunc(ports, func(a, b port) int { return rank(a) - rank(b) })
-	for _, tags := range sets {
-		if env := try(home, tags, cgo); env != nil {
-			return env
-		}
-		for _, p := range ports {
-			if p == home {
-				continue
+	for _, assume := range []bool{false, true} {
+		for _, tags := range sets {
+			if env := try(home, tags, cgo && !assume, assume); env != nil {
+				return env
 			}
-			if env := try(p, tags, false); env != nil {
+			for _, p := range ports {
+				if p == home {
+					continue
+				}
+				if env := try(p, tags, false, assume); env != nil {
+					return env
+				}
+			}
+		}
+		if cgo && !assume {
+			if env := try(home, nil, false, false); env != nil {
 				return env
 			}
 		}
-	}
-	if cgo {
-		return try(home, nil, false)
 	}
 	return nil
 }
@@ -381,4 +466,128 @@ func SemadexTogether(ctx context.Context, s *Snapshot, a, b protocol.DocumentURI
 		}
 	}
 	return false
+}
+
+// withoutCgo keeps the go command from calling a C compiler that isn't there.
+func (d *viewDefinition) withoutCgo() []string {
+	if d.assumesC() {
+		return []string{"CGO_ENABLED=0"}
+	}
+	return nil
+}
+
+var constraintLine = regexp.MustCompile(`(?m)^//[ \t]*(?:go:build|\+build)[ \t].*$`)
+
+// assumingC makes the go command, which must not run cgo, list the files that use C, by hiding that
+// they do. Only the go command sees these contents.
+func (s *Snapshot) assumingC(overlay map[string][]byte) map[string][]byte {
+	def := s.view.viewDefinition
+	if !def.assumesC() {
+		return overlay
+	}
+	real := *def
+	real.envOverlay = maps.Clone(def.envOverlay)
+	real.envOverlay["CGO_ENABLED"] = "0"
+	folders := make(map[string]map[string][]byte)
+	usesC := make(map[string]bool)
+	for mod := range s.view.workspaceModFiles.All() {
+		filepath.WalkDir(mod.DirPath(), func(path string, d iofs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if path != mod.DirPath() && (name == "node_modules" || strings.HasPrefix(name, ".")) {
+					return iofs.SkipDir
+				}
+				return nil
+			}
+			if filepath.Ext(name) != ".go" {
+				return nil
+			}
+			src, ok := overlay[path]
+			if !ok {
+				if src, err = os.ReadFile(path); err != nil {
+					return nil
+				}
+			}
+			dir := filepath.Dir(path)
+			if folders[dir] == nil {
+				folders[dir] = make(map[string][]byte)
+			}
+			folders[dir][path] = src
+			usesC[dir] = usesC[dir] || importsC.Match(src) && def.semadexMatches(path, constraintsAndC(file.Go, src))
+			return nil
+		})
+	}
+	if overlay == nil {
+		overlay = make(map[string][]byte)
+	}
+	for dir := range usesC {
+		if !usesC[dir] {
+			continue
+		}
+		for path, src := range folders[dir] {
+			content := constraintsAndC(file.Go, src)
+			plain := constraintLine.ReplaceAll(src, []byte("//"))
+			if def.semadexMatches(path, content) {
+				overlay[path] = importsC.ReplaceAllFunc(plain, func(m []byte) []byte {
+					return bytes.Replace(m, []byte(`"C"`), []byte(`_ "unsafe"`), 1)
+				})
+			} else if real.semadexMatches(path, content) {
+				overlay[path] = slices.Concat([]byte("//go:build ignore\n\n"), plain)
+			}
+		}
+	}
+	return overlay
+}
+
+// assumeFor makes the build assume C if the second file, which uses it, is only then in the build,
+// and the first one is also.
+func (d *viewDefinition) assumeFor(path string, content []byte, user string, uses []byte) bool {
+	if d.compilesC() || d.assumesC() || len(d.envOverlay) == 0 {
+		return false
+	}
+	with := *d
+	with.envOverlay = maps.Clone(d.envOverlay)
+	with.envOverlay["CGO_ENABLED"] = "1"
+	if !with.semadexMatches(user, uses) || !with.semadexMatches(path, content) {
+		return false
+	}
+	d.envOverlay = with.envOverlay
+	return true
+}
+
+// assumeC makes the build of a file assume C if other files of its module use it there.
+func (d *viewDefinition) assumeC(ctx context.Context, fs file.Source, uri protocol.DocumentURI, content []byte) {
+	if d.compilesC() || d.assumesC() || len(d.envOverlay) == 0 {
+		return
+	}
+	mod, err := findRootPattern(ctx, uri.Dir(), "go.mod", fs)
+	if err != nil || mod == "" {
+		return
+	}
+	filepath.WalkDir(mod.DirPath(), func(path string, e iofs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := e.Name()
+		if e.IsDir() {
+			if path != mod.DirPath() && (name == "vendor" || name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			return ctx.Err()
+		}
+		if filepath.Ext(name) != ".go" {
+			return nil
+		}
+		fh, err := fs.ReadFile(ctx, protocol.URIFromPath(path))
+		if err != nil {
+			return nil
+		}
+		if src, err := fh.Content(); err == nil && importsC.Match(src) && d.assumeFor(uri.Path(), content, path, constraintsAndC(file.Go, src)) {
+			return filepath.SkipAll
+		}
+		return nil
+	})
 }

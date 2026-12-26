@@ -241,6 +241,27 @@ impl Inferrer<'_> {
         }
     }
 
+    /// semadex: `1 in names`, of Kotlin's own collections.
+    fn check_membership(
+        &mut self,
+        (value, value_type): (SyntaxNode<'_>, &Ty),
+        (container, ty): (SyntaxNode<'_>, &Ty),
+    ) {
+        let held = ["Iterable", "Map"].into_iter().find_map(|name| {
+            let package = crate::lower::KnownPackage::KotlinCollections;
+            let class = crate::lower::builtin(self.db, self.file, package, name, Vec::new());
+            let held = self.types.as_supertype(ty, class.class()?.class)?;
+            held.arguments.first().cloned()
+        });
+        if let Some(held) = held
+            && ty.is_never_null()
+            && self.examinable(container)
+            && self.has_only_own_operator(ty, "contains")
+        {
+            self.check_is_among(value, value_type, &held);
+        }
+    }
+
     /// `x is T` / `x !is T` (and `x in range`, which narrows nothing).
     fn type_check(&mut self, node: SyntaxNode<'_>) -> Narrowing {
         let children: Vec<SyntaxNode<'_>> = named_children(node).collect();
@@ -252,7 +273,8 @@ impl Inferrer<'_> {
         let is_type_check = test != TypeTest::None;
         if !is_type_check {
             for other in rest {
-                self.expression(*other, None);
+                let ty = self.expression(*other, None);
+                self.check_membership((operand, &operand_type), (*other, &ty));
             }
             return Narrowing::default();
         }
@@ -682,6 +704,11 @@ impl Inferrer<'_> {
     /// smart-casts, as it is — with the whole classpath (a missing
     /// library's contract would have narrowed a local).
     pub(super) fn null_knowledge(&self, value: SyntaxNode<'_>) -> NullKnowledge {
+        self.judged
+            .null_knowledge(value, || self.judge_null_knowledge(value))
+    }
+
+    fn judge_null_knowledge(&self, value: SyntaxNode<'_>) -> NullKnowledge {
         let is_local = value.kind() == "simple_identifier"
             && matches!(
                 self.recorded_at(value).map(|resolved| resolved.reference),
@@ -706,6 +733,17 @@ impl Inferrer<'_> {
             && self.examinable(value)
         {
             return NullKnowledge::Followed;
+        }
+        // semadex: `x?.let { … }` too.
+        if value.kind() == "call_expression"
+            && let Some(callee) = named_children(value).next()
+            && callee.kind() == "navigation_expression"
+            && let (Some(receiver), Some(suffix)) =
+                (named_children(callee).next(), named_children(callee).last())
+            && has_token(suffix, "?.")
+            && self.null_knowledge(receiver) == NullKnowledge::Unfollowed
+        {
+            return NullKnowledge::Unfollowed;
         }
         let property_name = match value.kind() {
             "simple_identifier" => Some(value),

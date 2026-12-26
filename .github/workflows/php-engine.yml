@@ -7,9 +7,9 @@ on:
     paths: ["engines/php/**", "plugins/php/**", ".github/workflows/php-engine.yml"]
 permissions:
   contents: read
-# A new push to a pull request ends the checks of the one before.
+# A new push ends the checks of the one before: there are few Macs, and the newest state has all changes.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 jobs:
   test:

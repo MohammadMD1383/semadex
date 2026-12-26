@@ -207,6 +207,16 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read
   as one source set, with the standard library of an installed `kotlinc` or the newest one Gradle or
   Maven downloaded; without any, `semadex/note` says so.
+- `kotlin/crates/hir-ty/src/infer/`: the types of `x?.let { … }`, `list.map { … }`, `Pair(a, b)`, `a to b` and sums are
+  known (`type_operations.rs`, `is_decided_by_arguments`; `judged.rs` keeps it quick), so wrong uses of them are errors.
+  So are keys and values that a collection can't hold, `null` for one, and functions passed by name that don't fit.
+  An infix call takes only `infix` functions.
+- `kotlin/crates/hir-ty/src/{members,infer}/local_classes.rs`: `object : Base { … }` and classes in functions are checked
+  for missing and wrong overrides.
+- `kotlin/crates/hir-ty/src/members.rs`: `MutableList.iterator()` is a `MutableIterator`, and the members of the Java class
+  behind a Kotlin collection are used only where Kotlin has none of the name.
+- `kotlin/crates/hir-def/src/resolver.rs`: a class nested in an interface isn't in scope in what implements it.
+- `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 
 ## Not a fork: `js/`
 
@@ -236,10 +246,26 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
   otherwise leaves functions out as soon as a type matches. A check that left a target without an index is
   not repeated until something changed. `ridx/definitions` answers for many places of a file at once. `ridx/structuralReplace` can list its matches, looks into the arguments
   of macros such as `assert!`, ignores trailing commas, writes names of the standard library so that they
-  resolve, and settles more names by the context file. To move to another version,
-  change the pin, `TOOLCHAIN` in `rust/src/main.rs` and `v` in `scripts/build-engines.sh` together.
+  resolve, and settles more names by the context file. It is also adapted to the version of Rust in `rust/toolchain`;
+  see below for how to move on.
 - [rust-analyzer](https://github.com/rust-lang/rust-analyzer) 2026-12-21, MIT or Apache-2.0. It makes
   the refactorings. The one from rustup is not used: it fails in projects that pin a toolchain
   without that component.
 
 Errors come from the project's own `cargo check`.
+
+### Moving to a new release of Rust
+
+Every six weeks. `.github/workflows/new-rust.yml` looks once a week, tries it, and opens an issue with the result.
+
+1. See whether Rust Intelligence has moved already (`rust-toolchain.toml` in its repository). If so, take its newest
+   commit in `rust/fetch.sh`, and drop from `ridx.patch` what it has now.
+2. `scripts/move-rust.sh 1.102.0` writes the version to `rust/toolchain` and the README, builds everything and runs
+   the tests. Everything else, the workflows included, reads that file.
+3. Mostly it stops in `crates/ridx-driver`, because the compiler's own interfaces changed: 28 errors from 1.100 to
+   1.101, all of them new names or types. The new ones are in the component `rustc-dev`, in
+   `$(rustc +1.102.0 --print sysroot)/lib/rustlib/rustc-src/rust/compiler`. Correct them in a checkout of the pinned
+   commit with `ridx.patch` applied, and write its `git diff` (after `git add -N .`) to `ridx.patch`.
+4. Run the script again. The driver's tests compile items of every kind and compare what it wrote, so they find what
+   changed its meaning and still compiles.
+5. Try some real projects: `semadex check --all`, usages and renames in ripgrep and Tokio give what they gave before.

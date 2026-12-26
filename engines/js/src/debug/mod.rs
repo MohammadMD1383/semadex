@@ -8,7 +8,7 @@
 
 mod browser;
 mod running;
-mod source_map;
+pub mod source_map;
 mod websocket;
 
 use serde_json::{Value, json};
@@ -101,6 +101,23 @@ enum Kind {
     Part,
 }
 
+/// The number of messages that only carry one for a worker. Node takes no larger ones.
+const WRAPPED: i32 = i32::MAX;
+
+/// Node hands on what its workers say inside of messages of its own. A browser says it plainly.
+fn from_worker(m: Value) -> Value {
+    let said = |k: &str| m["params"][k].clone();
+    match m["method"].as_str() {
+        Some("NodeWorker.receivedMessageFromWorker") => {
+            let mut own: Value = said("message").as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+            own["sessionId"] = said("sessionId");
+            own
+        }
+        Some("NodeWorker.detachedFromWorker") => json!({"method": "Target.detachedFromTarget", "params": {"sessionId": said("sessionId")}}),
+        _ => m,
+    }
+}
+
 /// One Node process, or a page in a browser.
 struct Process {
     kind: Kind,
@@ -141,6 +158,8 @@ struct Adapter {
     seq: i64,
     launch: Value,
     child: Option<u32>,
+    /// Breakpoints that were said to have a condition that fails.
+    failing: HashSet<(String, u32)>,
     /// The process attached to, and whether its inspector was opened for us.
     guest: Option<(i32, bool)>,
     dir: PathBuf,
@@ -177,6 +196,7 @@ pub fn serve() {
         seq: 0,
         launch: Value::Null,
         child: None,
+        failing: HashSet::new(),
         guest: None,
         dir: PathBuf::new(),
         logs: 0,
@@ -482,11 +502,12 @@ impl Adapter {
     /// Lets a process that was attached to go on as it was before.
     fn let_go(&mut self) {
         let Some((_, opened)) = self.guest else { return };
-        for i in 0..self.processes.len() {
+        // Workers first, because they are reached through their process.
+        for i in (0..self.processes.len()).rev() {
             if self.processes[i].socket.is_some() && self.processes[i].kind != Kind::Browser {
                 // Without its breakpoints first, or the cleaning up could stop at one.
                 let _ = self.ask(i, "Debugger.disable", json!({}));
-                let _ = self.ask(i, "Runtime.evaluate", json!({"expression": format!("globalThis.__semadex?.leave({opened})"), "silent": true}));
+                let _ = self.ask(i, "Runtime.evaluate", json!({"expression": format!("globalThis.__semadex?.leave({})", opened && self.processes[i].session.is_none()), "silent": true}));
             }
         }
         for i in 0..self.processes.len() {
@@ -622,7 +643,7 @@ impl Adapter {
             let mut r = BufReader::new(&mut reader);
             while let Some(m) = websocket::receive(&mut r) {
                 if let Ok(m) = serde_json::from_str(&m) {
-                    let _ = sender.send(Event::Node(link, m));
+                    let _ = sender.send(Event::Node(link, from_worker(m)));
                 }
             }
             let _ = sender.send(Event::NodeGone(link));
@@ -688,6 +709,16 @@ impl Adapter {
         let i = self.add(Kind::Node, name, link, None, socket);
         self.processes[i].waits = deno;
         self.processes[i].bun = bun;
+        self.begin(i);
+        if self.guest.is_some() && !deno && !bun {
+            // It tells of the workers there are and will be, and new ones wait for us.
+            let _ = self.ask(i, "NodeWorker.enable", json!({"waitForDebuggerOnStart": true}));
+        }
+    }
+
+    /// Readies a process or worker, and lets it run.
+    fn begin(&mut self, i: usize) {
+        let (deno, bun) = (self.processes[i].waits, self.processes[i].bun);
         self.event("thread", json!({"reason": "started", "threadId": i + 1}));
         let first = [
             ("Runtime.enable", json!({})),
@@ -722,7 +753,12 @@ impl Adapter {
         let p = self.processes.get_mut(i).ok_or_else(gone)?;
         let mut m = json!({"id": p.next, "method": method, "params": params});
         if let Some(s) = &p.session {
-            m["sessionId"] = json!(s);
+            if p.kind == Kind::Node {
+                // The answer to this one says nothing, and its number is no one's.
+                m = json!({"id": WRAPPED, "method": "NodeWorker.sendMessageToWorker", "params": {"sessionId": s, "message": m.to_string()}});
+            } else {
+                m["sessionId"] = json!(s);
+            }
         }
         p.next += 1;
         websocket::send(p.socket.as_mut().ok_or_else(gone)?, &m.to_string()).map_err(|_| gone())?;
@@ -826,6 +862,31 @@ impl Adapter {
             "Debugger.paused" => self.paused(i, p),
             "Runtime.bindingCalled" if p["name"] == "__semadexLog" => {
                 self.logged(p["payload"].as_str().unwrap_or(""));
+            }
+            // A condition or a log that can't be worked out. It would be as if the breakpoint was never reached.
+            "Runtime.exceptionThrown" if p["exceptionDetails"]["stackTrace"]["callFrames"][0]["functionName"] == "eval" => {
+                let (d, frames) = (&p["exceptionDetails"], &p["exceptionDetails"]["stackTrace"]["callFrames"]);
+                let (file, line, _) = self.original(i, &frames[1]);
+                let own = frames[0]["url"] == "" && self.breakpoints.iter().any(|b| b.file.to_str() == Some(&file) && !b.condition.is_empty() && b.bound.unwrap_or(b.line) == line);
+                if own && self.failing.insert((file.clone(), line)) {
+                    let why = d["exception"]["description"].as_str().unwrap_or("").lines().next().unwrap_or("").to_owned();
+                    let hint = if why.starts_with("ReferenceError") { ". A function can only see the outer variables that it uses itself" } else { "" };
+                    self.event("output", json!({"category": "stderr", "output": format!("the breakpoint at {file}:{} does not stop, because its condition or log fails: {why}{hint}\n", line + 1)}));
+                }
+            }
+            "NodeWorker.attachedToWorker" => {
+                let (info, id) = (&p["workerInfo"], p["sessionId"].as_str().map(str::to_owned));
+                let Some(socket) = self.processes[i].socket.as_ref().and_then(|s| s.try_clone().ok()) else { return };
+                let name = format!("node worker {} ({})", info["workerId"].as_str().unwrap_or(""), info["url"].as_str().unwrap_or(""));
+                let j = self.add(Kind::Node, name, self.processes[i].link, id, socket);
+                self.processes[j].waits = p["waitingForDebugger"] == true;
+                self.begin(j);
+            }
+            "Target.detachedFromTarget" if self.processes[i].kind == Kind::Node => {
+                let of = |x: &Process| x.session.is_some() && x.session.as_deref() == p["sessionId"].as_str() && x.socket.is_some();
+                if let Some(j) = self.processes.iter().position(of) {
+                    self.node_gone(j);
+                }
             }
             // At its end a process waits for us to leave.
             "Runtime.executionContextDestroyed" | "NodeRuntime.waitingForDisconnect" if self.processes[i].kind == Kind::Node => self.leave(i),
@@ -1066,7 +1127,7 @@ impl Adapter {
 
     /// Runs code while the program runs. `None` if that made it stop somewhere, before it was done.
     fn evaluate(&mut self, code: &str) -> Result<Option<(usize, Value)>, String> {
-        let last = |k: Kind| self.processes.iter().rposition(|p| p.kind == k && p.socket.is_some());
+        let last = |k: Kind| self.processes.iter().rposition(|p| p.kind == k && p.socket.is_some() && (k == Kind::Page || p.session.is_none()));
         let i = last(Kind::Page).or_else(|| last(Kind::Node)).ok_or("nothing that could run it is there yet")?;
         self.active |= self.processes[i].kind == Kind::Page;
         let id = self.send(i, "Runtime.evaluate", json!({"expression": code, "objectGroup": "semadex", "awaitPromise": true, "replMode": code.contains("await "), "userGesture": true, "includeCommandLineAPI": true}))?;

@@ -154,13 +154,13 @@ Only tests use (6):
   internal/shop/shop.go:40 func side
   internal/shop/shop.go:42 func Measure
 2 exported names are unused here, but other modules can use them; --public lists them.
-Not seen: names found at run time through reflection.
+Not seen: names found at run time through reflection, and what is declared only for other systems or build tags.
 `},
 			{"unused", "api --public", `Nothing uses (3):
   api/api.go:6 func Public
   api/api.go:8 type Client
   api/api.go:12 func private
-Not seen: names found at run time through reflection.
+Not seen: names found at run time through reflection, and what is declared only for other systems or build tags.
 `},
 			{"affected-tests", "internal/plugin/plugin.go", `1 test of 5 can notice 1 file:
   go test ./internal/plugin

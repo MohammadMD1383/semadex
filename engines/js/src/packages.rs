@@ -24,16 +24,16 @@ pub struct Unused {
 const SECTIONS: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
 
 /// Parts of a package.json that name packages without using them.
-const LISTS: [&str; 16] = [
+const LISTS: [&str; 17] = [
     "name", "description", "keywords", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "bundledDependencies", "bundleDependencies",
-    "resolutions", "overrides", "catalog", "catalogs", "pnpm", "trustedDependencies",
+    "resolutions", "overrides", "catalog", "catalogs", "pnpm", "trustedDependencies", "exports",
 ];
 
 const CODE: [&str; 13] = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "astro", "mdx", "coffee"];
 /// Files that say nothing of use: pictures, archives, text for people.
-const OTHER: [&str; 30] = [
+const OTHER: &[&str] = &[
     "md", "markdown", "txt", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "svg", "woff", "woff2", "ttf", "otf", "eot", "pdf", "zip", "gz", "tgz", "mp3", "mp4", "webm", "wasm", "map", "snap", "lock",
-    "patch", "csv", "node",
+    "patch", "csv", "node", "go", "rs", "cs", "ex", "exs", "py", "java", "kt", "swift", "dart", "rb", "php", "c", "cc", "cpp", "h",
 ];
 
 /// What stands in front of a plugin's own name. Configs may leave it out.
@@ -43,7 +43,7 @@ const BEFORE: [&str; 26] = [
 ];
 
 /// Programs with another name than their package.
-const PROGRAMS: [(&str, &str); 4] = [("@angular/cli", "ng"), ("@playwright/test", "playwright"), ("@vue/cli-service", "vue-cli-service"), ("npm-run-all", "run-s")];
+const PROGRAMS: [(&str, &str); 5] = [("@angular/cli", "ng"), ("@playwright/test", "playwright"), ("@vue/cli-service", "vue-cli-service"), ("npm-run-all", "run-s"), ("npm-run-all2", "npm-run-all")];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Term {
@@ -97,10 +97,66 @@ fn is_global(types: &Path) -> bool {
     t.contains("declare global") || t.contains("/// <reference path") || !t.lines().any(|l| l.starts_with("export ") || l.starts_with("import ") || l.starts_with("declare module"))
 }
 
-/// Whether what comes next is a module that is loaded, or handed to a function that may do it.
-fn imports(before: &str) -> bool {
-    let before = before.strip_suffix("node_modules/").unwrap_or(before).trim_end_matches(['\'', '"', '`', '!']).trim_end();
-    before.ends_with(['(', '=']) || ["from", "import", "module", "require", "node_modules"].iter().any(|w| before.ends_with(w))
+/// Parts of the names of functions and variables that take the name of a module.
+const LOADERS: [&str; 19] =
+    ["require", "import", "resolve", "load", "mock", "engine", "module", "plugin", "preset", "package", "pkg", "lib", "dep", "external", "peer", "register", "extend", "transform", "use"];
+
+/// The name that the text ends with, as `jest.mock`, in small letters.
+fn name_at_end(s: &str) -> String {
+    s.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$' | '.')).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether what comes next is a module that is loaded, or handed to something that may do it.
+fn imports(before: &str, loads: bool) -> bool {
+    let bare = before.strip_suffix("node_modules/").unwrap_or(before).trim_end_matches(['\'', '"', '`', '!']).trim_end();
+    let named = |s: &str| {
+        let s = s.trim_end();
+        let name = name_at_end(s);
+        LOADERS.iter().any(|w| name.contains(w))
+    };
+    if let Some(call) = bare.strip_suffix('(') {
+        // `import<T>(`
+        return named(call.trim_end().strip_suffix('>').and_then(|c| c.rfind('<').map(|i| &c[..i])).unwrap_or(call));
+    }
+    if let Some(name) = bare.strip_suffix('=') {
+        // `href='color'` is no variable.
+        return !name.ends_with(['=', '!']) && (loads && name.ends_with(' ') || named(name));
+    }
+    ["from", "import", "module", "require", "node_modules"].iter().any(|w| bare.ends_with(w))
+}
+
+/// Whether what comes next in a script or a config is a program to start or a module to load,
+/// and not a word of a sentence.
+fn starts(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or("").trim_end();
+    if line.is_empty() || line.ends_with(['&', '|', ';', '(', '[', '{', '`', '\'', '"', '$', '-', '=', '!', '\\']) || line.ends_with(',') && line.contains('[') {
+        return true;
+    }
+    if let Some(key) = line.strip_suffix(':') {
+        return !key.contains('#');
+    }
+    let word = line.rsplit(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(')).next().unwrap_or("");
+    let known = [
+        "npx", "bunx", "pnpx", "yarn", "pnpm", "bun", "npm", "exec", "dlx", "run", "x", "cross-env", "time", "sudo", "env", "install", "add", "node", "with", "then", "do", "else", "if", "command", "dotenv", "nice", "timeout", "turbo",
+        "lerna", "RUN", "CMD", "ENTRYPOINT",
+    ];
+    known.contains(&word) || word.starts_with('-') || word.contains('=') || word.contains('/') || word.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Whether code hands the text that comes next to the shell.
+fn shell(before: &str) -> bool {
+    let runs = |name: &str| ["exec", "spawn", "fork", "command", "shell", "script"].iter().any(|w| name.contains(w)) || ["run", "sh", "cmd", "bin", "$"].iter().any(|w| name.ends_with(w));
+    let line = before.rsplit('\n').next().unwrap_or("").trim_end();
+    let open = before.trim_end_matches(['\'', '"', '`']);
+    if open.len() == before.len() {
+        // Inside of a text: `exec("npx tsx a.ts")`
+        return line.contains(['\'', '"', '`']) && !line.ends_with(['\'', '"', '`', ',', '(', '[', '{', '-', '=', ':', '$']) && (line.ends_with(['&', ';', '|']) || starts(before) && !line.ends_with(char::is_alphabetic) || ["npx", "bunx", "pnpx", "exec", "dlx", "yarn", "pnpm"].iter().any(|w| line.ends_with(w)));
+    }
+    let open = open.trim_end().trim_end_matches([':', '=']).trim_end();
+    if open.ends_with(['[', ',', '?']) {
+        return line.contains("exec") || line.contains("spawn");
+    }
+    runs(&name_at_end(open.trim_end_matches('(')))
 }
 
 pub fn unused(root: &Path) -> Vec<Unused> {
@@ -153,7 +209,10 @@ pub fn unused(root: &Path) -> Vec<Unused> {
         match &json["bin"] {
             Value::Null if there.is_some() => {}
             Value::Object(all) => all.keys().for_each(|b| add(b, Term::Program)),
-            _ => add(end, Term::Program),
+            _ => {
+                add(end, Term::Program);
+                add(end.trim_end_matches("-cli"), Term::Program);
+            }
         }
         // Where it is not installed: `nest` of `@nestjs/cli`.
         if let Some(scope) = l.name.strip_suffix("/cli").and_then(|n| n.strip_prefix('@')) {
@@ -172,7 +231,7 @@ pub fn unused(root: &Path) -> Vec<Unused> {
     let look = |f: &PathBuf| -> Vec<(usize, Term)> {
         let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let ending = f.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-        let about = name.contains("lock") && !name.contains("block") || name.starts_with("renovate") || name.starts_with("dependabot") || name.starts_with(".pnp.") || name == "pnpm-workspace.yaml" || name == "npm-shrinkwrap.json";
+        let about = name.contains("lock") && !name.contains("block") || name.starts_with("renovate") || name.starts_with("dependabot") || name.starts_with(".pnp.") || name.ends_with("ignore") || name == ".gitattributes" || name == "pnpm-workspace.yaml" || name == "npm-shrinkwrap.json";
         let people = ending.is_empty() && name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.ends_with("file");
         let about = about || people || f.components().any(|c| c.as_os_str() == "ISSUE_TEMPLATE") || ending == "json" && name != "package.json" && f.metadata().is_ok_and(|m| m.len() > 256 << 10);
         if about || OTHER.contains(&ending.as_str()) || f.metadata().is_ok_and(|m| m.len() > 4 << 20) {
@@ -182,6 +241,11 @@ pub fn unused(root: &Path) -> Vec<Unused> {
         if name == "package.json" {
             let Ok(Value::Object(mut all)) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
             LISTS.iter().for_each(|l| drop(all.remove(*l)));
+            // The names of scripts are no programs.
+            if let Some(Value::Object(scripts)) = all.get_mut("scripts") {
+                let all_of_them = std::mem::take(scripts).into_iter().map(|(_, v)| v).collect();
+                all.insert("scripts".to_owned(), Value::Array(all_of_them));
+            }
             text = Value::Object(all).to_string();
         }
         let code = CODE.contains(&ending.as_str());
@@ -189,13 +253,26 @@ pub fn unused(root: &Path) -> Vec<Unused> {
         // Here names stand without quotes, as in `run: tsc`.
         let bare = name == "package.json" || matches!(ending.as_str(), "yml" | "yaml" | "toml" | "sh" | "bash" | "zsh" | "ps1" | "bat" | "") || ending.len() > 8 || name.starts_with("Dockerfile");
         let runs = !code || ["exec", "spawn", "$`", "command"].iter().any(|w| text.contains(w));
+        let loads = ["import(", "require(", "resolve("].iter().any(|w| text.contains(w));
+        // `#` starts a comment there.
+        let hashes = bare && name != "package.json";
         let mut out = Vec::new();
         let b = text.as_bytes();
         for m in finder.find_overlapping_iter(&text) {
             let before = m.start().checked_sub(1).map_or(b' ', |i| b[i]);
             let after = b.get(m.end()).copied().unwrap_or(b' ');
             let part = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'@') || c >= 0x80;
-            if part(before) || part(after) || after == b'.' && b.get(m.end() + 1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            // `a@^1.2`
+            let versioned = after == b'@' && b.get(m.end() + 1).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'^' | b'~' | b'$'));
+            if part(before) || before == b'.' || part(after) && !versioned || after == b'.' && b.get(m.end() + 1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let line = text[..m.start()].rsplit('\n').next().unwrap_or("").trim_start();
+            if hashes && (line.starts_with('#') && !line.starts_with("#!") || line.contains(" # ")) {
+                continue;
+            }
+            // Comments name packages in `@jest-environment a` and `<reference types="a"/>`.
+            if code && (line.starts_with("//") || line.starts_with('*') || line.starts_with("/*")) && !line.contains(['@', '<']) {
                 continue;
             }
             let folder = ["node_modules/", ".bin/"].iter().any(|d| text[..m.start()].ends_with(d));
@@ -203,19 +280,34 @@ pub fn unused(root: &Path) -> Vec<Unused> {
             // `@types/a` does not name `a`.
             let word = &text[m.start()..m.end()];
             // `three` and `open` are words too, and in code only an import is sure to mean the package.
-            let common = word.bytes().all(|c| c.is_ascii_lowercase());
+            let common = word.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            let text_before = &text[..m.start()];
+            let ends = matches!(after, b'\'' | b'"' | b'`' | b'/' | b'?' | b'!');
             let said = if !common {
                 quoted || before != b'/'
             } else if code && !config {
-                quoted && matches!(after, b'\'' | b'"' | b'`' | b'/' | b'?') && imports(&text[..m.start()])
+                (folder || matches!(before, b'\'' | b'"' | b'`' | b'!')) && ends && (after == b'/' || imports(text_before, loads))
+            } else if folder {
+                true
+            } else if quoted {
+                // `"color": true` is an option.
+                let value = text[m.end()..].trim_start_matches(['\'', '"']).trim_start().strip_prefix(':').map(str::trim_start);
+                let option = name != "package.json" && value.is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) || ["true", "false", "null"].iter().any(|w| v.starts_with(w)));
+                // `start:debug` is a script, `npm:debug` a package.
+                let part = before == b':' && !["npm", "plugin", "npx", "jsr"].iter().any(|w| text_before[..text_before.len() - 1].ends_with(w));
+                // In a config file that is code, `(vue` is a variable.
+                !option && !part && (!code || !matches!(before, b'(' | b'=' | b':' | b'~')) && (!bare || ends || starts(text_before))
             } else {
-                quoted || bare && before != b'/' || code && after == b':'
+                bare && before != b'/' && starts(text_before) || code && after == b':'
             };
+            // Known only from inside a longer word or a sentence: `import './a'`.
+            let short = said && config && (!code || !common || ends || after == b':');
+            let program = if folder { true } else if code { before != b'/' && shell(text_before) } else { said || quoted && !common || bare && before != b'/' && (!common || starts(text_before)) };
             for &(i, k) in of_word[m.pattern().as_usize()] {
                 if match k {
                     Term::Name => said,
-                    Term::Short => said && config,
-                    Term::Program => (said || quoted || bare && before != b'/') && runs,
+                    Term::Short => short,
+                    Term::Program => program && runs,
                 } {
                     out.push((i, k));
                 }
@@ -227,8 +319,9 @@ pub fn unused(root: &Path) -> Vec<Unused> {
     let said: Vec<(&PathBuf, Vec<(usize, Term)>)> = std::thread::scope(|s| {
         let look = &look;
         let hands: Vec<_> = files.chunks(files.len().div_ceil(threads).max(1)).map(|part| s.spawn(move || part.iter().map(|f| (f, look(f))).collect::<Vec<_>>())).collect();
-        hands.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        hands.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
+    let locked: Vec<bool> = packages.iter().map(|p| ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"].iter().any(|n| p.dir.join(n).exists())).collect();
     for (f, all) in said {
         if all.is_empty() {
             continue;
@@ -238,7 +331,12 @@ pub fn unused(root: &Path) -> Vec<Unused> {
             // Settings at the top speak of all packages below.
             let l = &listed[i];
             // A package below that has its own speaks of that one.
-            let theirs = of.is_some_and(|o| o != l.package && packages[o].dir != root && packages[o].dir.join("node_modules").join(&l.name).exists());
+            let theirs = of.is_some_and(|o| {
+                let p = &packages[o];
+                let listed = || SECTIONS.iter().any(|s| p.json[*s].get(&l.name).is_some());
+                // One with a lock file is installed by itself.
+                o != l.package && p.dir != root && (locked[o] && listed() || p.dir.join("node_modules").join(&l.name).exists())
+            });
             let here = !theirs && f.starts_with(&packages[l.package].dir) || of.is_none_or(|o| packages[o].dir == root);
             listed[i].used |= here;
         }
@@ -265,7 +363,7 @@ pub fn unused(root: &Path) -> Vec<Unused> {
             // Another package needs it at its side.
             || asked.contains(&(l.package, l.name.clone()))
             || Some(l.package) == root_package && asked.iter().any(|(_, n)| *n == l.name)
-            || base.len() > 2 && settings.contains(base)
+            || base.len() > 2 && (settings.contains(base) || settings.contains(&base.replace('-', "")))
             || match l.name.as_str() {
                 "typescript" => typescript,
                 "tslib" => configs.contains("importHelpers"),
@@ -276,6 +374,9 @@ pub fn unused(root: &Path) -> Vec<Unused> {
                 "sharp" => ["next", "astro"].iter().any(|n| used.contains(&(l.package, (*n).into()))),
                 n if n.starts_with("@vitest/coverage-") => configs.contains("coverage"),
                 "@vitest/ui" => configs.contains("--ui"),
+                // They load the driver that the settings name in their own words.
+                "mysql" | "mysql2" | "pg" | "sqlite3" | "better-sqlite3" | "mssql" | "tedious" | "oracledb" | "mariadb" | "sql.js" =>
+                    ["typeorm", "knex", "sequelize", "@nestjs/typeorm", "@nestjs/sequelize"].iter().any(|n| used.contains(&(l.package, (*n).into()))),
                 n if n.starts_with("karma-") => used.contains(&(l.package, "karma".into())),
                 _ => false,
             };
@@ -335,5 +436,43 @@ mod tests {
         let found: Vec<(String, usize, Option<String>)> = unused(&root).into_iter().map(|u| (u.name, u.line, u.brought_by)).collect();
         let one = |n: &str, l: usize| (n.to_owned(), l, None);
         assert_eq!(found, [one("open", 3), ("gone".to_owned(), 3, Some("asks".to_owned())), one("three", 3), one("@types/gone", 5), one("in-readme", 6), one("in-lock", 6)]);
+    }
+
+    #[test]
+    fn a_word_that_is_also_a_package_is_no_use_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |n: &str, t: &str| {
+            let p = root.join(n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        let words = ["async", "color", "colors", "debug", "marked", "nyc", "open", "request", "tsx", "node-fetch", "three", "concurrently"];
+        let used = ["ejs", "rimraf", "esbuild", "mocha", "vite", "bulma", "glob", "jest-circus", "pug", "chai"];
+        let all: Map<String, Value> = words.iter().chain(&used).map(|n| ((*n).to_owned(), "1".into())).collect();
+        write("package.json", &serde_json::json!({
+            "scripts": {"start:debug": "node a.js", "clean": "rimraf dist && cross-env A=1 mocha"},
+            "exports": {"import": "./open.js"},
+            "devDependencies": all,
+        }).to_string());
+        write(".gitignore", "# nyc test coverage\n.nyc_output\n");
+        write(".github/workflows/a.yml", "# mark the following three lines\nmessage: 'This issue has been marked as stale, open a new one'\nrun: |\n  npx vite build\n  yarn upgrade jest-circus@^27\n");
+        write("settings.json", r#"{"color": true, "concurrently": false}"#);
+        write("src/a.tsx", r##"// In tests node-fetch stands in, — open the file.
+import * as chai from 'chai'
+import { a } from './request'
+el.addEventListener('open', async (request) => { exec(`npx esbuild ${a}`) })
+describe("colors", () => {})
+const files = ["src/a.tsx", "three"], parser = { parser: "tsx" }
+if (x.name === "debug") say(<style href='color' />)
+app.setViewEngine('ejs')
+const load = (await import('glob')).default, styles = [["Bulma", "bulma/css/bulma.css"]]
+const name = "pug"
+"##);
+        let mut found: Vec<String> = unused(&root).into_iter().map(|u| u.name).collect();
+        found.sort();
+        let mut words = words.map(str::to_owned);
+        words.sort();
+        assert_eq!(found, words);
     }
 }

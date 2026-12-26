@@ -382,7 +382,8 @@ pub fn rename_files(e: &Engine, p: &Value) -> Answer {
         // tsrs leaves out modules that some `declare module "./a"` adds to, besides what it never
         // looks at.
         for (start, end) in paths_in(f, &source) {
-            let Some(to) = corrected(&source[start..end], f, names) else { continue };
+            // `..` and `../` are the same folder.
+            let Some(to) = corrected(&source[start..end], f, names).filter(|t| t.trim_end_matches('/') != source[start..end].trim_end_matches('/')) else { continue };
             let range = text::range(&source, start, end);
             if !done.is_some_and(|d| d.contains(&start_of(&range))) {
                 edits.push(json!({"range": range, "newText": to}));
@@ -449,6 +450,9 @@ fn one_edit_each(e: &Engine, edit: &mut Value, names: &Names) {
             let at = |k: &str| text::offset(&source, &new["range"][k]);
             let spec = source.get(at("start")..at("end")).unwrap_or("");
             if is_public(spec, moves) || names.alias(spec, &file).is_some_and(|(_, base, _)| moves.iter().any(|m| base.starts_with(&m.old))) {
+                continue;
+            }
+            if new["newText"].as_str().is_some_and(|n| n.trim_end_matches('/') == spec.trim_end_matches('/')) {
                 continue;
             }
             let wanted = corrected(spec, &file, names);

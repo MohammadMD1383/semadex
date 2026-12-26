@@ -18,6 +18,22 @@ struct Engine {
 
 impl Engine {
     fn on(files: &[(&str, &str)]) -> Engine {
+        let mut e = Engine::loading(files);
+        let mut busy = HashSet::from([json!("rust-engine/load").to_string()]);
+        while !busy.is_empty() {
+            let m = e.read();
+            let token = m["params"]["token"].to_string();
+            match m["params"]["value"]["kind"].as_str() {
+                Some("begin") => drop(busy.insert(token)),
+                Some("end") => drop(busy.remove(&token)),
+                _ => {}
+            }
+        }
+        e
+    }
+
+    /// Without waiting for the index.
+    fn loading(files: &[(&str, &str)]) -> Engine {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let root = dirs[0].path().canonicalize().unwrap();
         for (name, text) in files {
@@ -48,17 +64,6 @@ impl Engine {
             json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}], "capabilities": capabilities}),
         );
         e.send(json!({"method": "initialized", "params": {}}));
-        let mut busy = HashSet::new();
-        loop {
-            let m = e.read();
-            let v = &m["params"]["value"]["kind"];
-            let token = m["params"]["token"].to_string();
-            if *v == json!("begin") {
-                busy.insert(token);
-            } else if *v == json!("end") && busy.remove(&token) && busy.is_empty() {
-                break;
-            }
-        }
         e
     }
 
@@ -327,6 +332,8 @@ fn the_compiler_reports_problems_of_every_target() {
 #[test]
 fn refactorings_take_a_name_and_tell_what_they_broke() {
     let mut e = shop();
+    let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
+    assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
     let (from, to) = (e.at("src/lib.rs", "c.sum() + apple()", 0), e.at("src/lib.rs", "c.sum() + apple()", 17));
     let a = e.actions("src/lib.rs", from, to, &[]);
     let mut a = titled(&a, "Extract into variable").clone();
@@ -344,14 +351,16 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
     let a = e.actions("src/cart.rs", at.clone(), at, &[]);
     let mut a = titled(&a, "Change the signature of `sum`").clone();
     assert_eq!(a["data"]["newName"], "");
+    // A result of another type fits nowhere here.
     a["data"]["newName"] = json!("less: u32 = 0 -> i64");
+    let refused = e.answer("codeAction/resolve", a.clone())["error"]["message"].to_string();
+    assert!(refused.contains("does not compile") && refused.contains("src/lib.rs:25:"), "{refused}");
+    a["data"]["newName"] = json!("less: u32 = 0 -> u32");
     let a = e.ask("codeAction/resolve", a);
-    assert!(e.edited(&a["edit"], "src/cart.rs").contains("pub fn sum(&self, less: u32) -> i64 {"));
+    assert!(e.edited(&a["edit"], "src/cart.rs").contains("pub fn sum(&self, less: u32) -> u32 {"));
     assert!(e.edited(&a["edit"], "src/lib.rs").contains("c.sum(0) + apple()"));
     assert!(e.edited(&a["edit"], "tests/it.rs").contains("default().sum(0), 0"));
 
-    let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
-    assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
     e.problems("src/lib.rs");
     e.write("src/lib.rs", &new);
     assert_eq!(e.ask("semadex/newErrors", near.clone())["items"], json!([]));
@@ -361,6 +370,36 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
         r["items"][0]["items"][0]["message"].as_str().unwrap().lines().next(),
         Some("cannot find value `base` in this scope: not found in this scope")
     );
+}
+
+#[test]
+fn a_change_is_compiled_before_it_is_shown() {
+    let set = "use std::collections::HashSet;\npub struct Set {\n    all: HashSet<u8>,\n}\npub fn few() -> usize {\n    HashSet::from([1, 2]).len()\n}\n\
+        impl Set {\n    pub fn new() -> Set {\n        Set { all: HashSet::new() }\n    }\n}\n";
+    let lib = "mod set;\npub fn a() -> usize {\n    set::few()\n}\npub fn b() {\n    set::Set::new();\n}\n";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("src/lib.rs", lib),
+        ("src/set.rs", set),
+    ]);
+    e.problems("src/lib.rs");
+    let mut inline = |name: &str| {
+        let at = e.at("src/lib.rs", name, 0);
+        let a = e.actions("src/lib.rs", at.clone(), at, &[]);
+        let a = titled(&a, "Inline `").clone();
+        let r = e.answer("codeAction/resolve", a);
+        if r["error"].is_null() { Ok(e.edited(&r["result"]["edit"], "src/lib.rs")) } else { Err(r["error"]["message"].to_string()) }
+    };
+    // What the code needs comes with it.
+    let new = inline("few()").unwrap();
+    assert!(new.contains("use std::collections::HashSet;") && new.contains("HashSet::from([1, 2]).len()"), "{new}");
+    let refused = inline("new()").unwrap_err();
+    assert!(refused.contains("does not compile") && refused.contains("private"), "{refused}");
+    // The project itself was left alone.
+    assert_eq!(std::fs::read_to_string(e.root.join("src/lib.rs")).unwrap(), lib);
+    let o = Command::new("cargo").args(["check", "-v", "--all-targets"]).current_dir(&e.root).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && !said.contains("Checking"), "{said}");
 }
 
 #[test]
@@ -424,6 +463,33 @@ fn a_workspace_beside_the_main_one_is_part_of_the_project() {
 }
 
 #[test]
+fn a_large_workspace_beside_the_main_one_is_indexed_on_the_side() {
+    let lock: String = (0..220).map(|i| format!("[[package]]\nname = \"p{i}\"\nversion = \"0.1.0\"\n\n")).collect();
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\nexclude = [\"apps\"]\n"),
+        ("src/lib.rs", "pub fn go() -> u8 {\n    1\n}\n"),
+        (
+            "apps/Cargo.toml",
+            "[package]\nname = \"apps\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlib = { path = \"..\" }\n[workspace]\n",
+        ),
+        ("apps/Cargo.lock", &format!("version = 4\n\n{lock}")),
+        ("apps/src/main.rs", "fn main() {\n    println!(\"{}\", lib::go());\n}\n"),
+    ]);
+    let mut rename = e.place("src/lib.rs", "go()", 0);
+    rename["newName"] = json!("start");
+    let r = e.answer("textDocument/rename", rename.clone());
+    let why = r["error"]["message"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(why.contains("being indexed for the first time") && why.contains("220 packages"), "{why}");
+    // A question about one of its files waits.
+    let mut uses = e.place("apps/src/main.rs", "go()", 0);
+    uses["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", uses);
+    assert_eq!(e.lines(&r), ["apps/src/main.rs:2"]);
+    let r = e.ask("textDocument/rename", rename);
+    assert!(e.edited(&r, "apps/src/main.rs").contains("lib::start()"), "{r}");
+}
+
+#[test]
 fn an_item_moves_with_its_impls_and_everything_follows() {
     let mut e = Engine::on(&[
         ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
@@ -466,25 +532,33 @@ fn code_is_found_and_replaced_by_its_shape() {
         ("Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         (
             "src/lib.rs",
-            "pub mod new;\npub mod old;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
+            "pub mod new;\npub mod old;\n#[cfg(windows)]\nmod win;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
         ),
         ("src/old.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    a + b\n}\n"),
         ("src/new.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    b + a\n}\n"),
+        ("src/win.rs", "pub fn f() -> u32 {\n    crate::old::sum(1, \"\".trim().len() as u32)\n}\n"),
+        (
+            "tests/own.rs",
+            "macro_rules! both {\n    ($a:pat = $b:expr => $c:block) => {{ let $a = $b; $c }};\n}\n\n#[test]\nfn t() {\n    \
+            both!(x = shape::old::sum(1, 2) => { assert_eq!(x.max(shape::old::sum(3, 4)), 7); });\n}\n",
+        ),
     ]);
     let cwd = e.root.clone();
     let run = |e: &mut Engine, task: &str, args: &[&str]| e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}));
 
     let found = run(&mut e, "find", &["old::sum($a, $b)"]);
     let lines: Vec<u64> = found["result"]["data"]["matches"].as_array().unwrap().iter().map(|m| m["line"].as_u64().unwrap()).collect();
-    assert_eq!(lines, [7, 9, 17], "inside others and in `assert_eq!`, not the comment and not the other `sum`: {found}");
+    assert_eq!(lines, [9, 11, 19, 7, 7], "inside others and in `assert_eq!`, not the comment and not the other `sum`: {found}");
     assert_eq!(run(&mut e, "find", &["$a.len() == 0"])["result"]["data"]["count"], 1);
     assert_eq!(run(&mut e, "find", &["$a.pop()"])["result"]["ok"], false);
     assert_eq!(run(&mut e, "find", &["sum($a, $b)", "--at", "src/new.rs"])["result"]["data"]["count"], 1);
-    assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 3 places"));
+    assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 5 places"));
+    // Also where this build doesn't go, as long as no name has to be looked up.
+    assert_eq!(run(&mut e, "find", &["$a.trim()"])["result"]["data"]["matches"][0]["file"], "src/win.rs");
 
     let before = e.text("src/lib.rs");
     let shown = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a"]);
-    assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(2), before), "only shown");
+    assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(4), before), "only shown");
     let done = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a", "--apply"]);
     assert_eq!(done["result"]["data"]["new_errors"], json!([]), "{done}");
     let after = e.text("src/lib.rs");
@@ -503,7 +577,7 @@ fn lines_that_no_test_runs_are_told() {
     let mut e = Engine::on(&[
         ("Cargo.toml", "[package]\nname = \"runs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         // The one with the LLVM tools, which `build-engines.sh` adds.
-        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\n"),
+        ("rust-toolchain.toml", &format!("[toolchain]\nchannel = \"{}\"\n", include_str!("../toolchain").trim())),
         ("src/lib.rs", "pub fn half(n: u32) -> Option<u32> {\n    if n % 2 == 1 {\n        return None;\n    }\n    Some(n / 2)\n}\n"),
         ("src/main.rs", "fn main() {\n    println!(\"{:?}\", runs::half(3));\n}\n"),
         ("tests/it.rs", "#[test]\nfn even() {\n    assert_eq!(runs::half(4), Some(2));\n}\n"),
@@ -617,6 +691,41 @@ fn a_profile_names_what_takes_the_time() {
     assert_eq!((&a["ok"], &a["data"]["functions"][0]["name"]), (&json!(true), &json!("slow::heavy")), "{a}");
     let a = run(&["--seconds", "1", "run", "--", "forever"]);
     assert_eq!((&a["data"]["stopped"], &a["data"]["seconds"].as_f64().map(|s| s < 3.0)), (&json!(true), &Some(true)), "{a}");
+}
+
+#[test]
+fn packages_and_modules_that_use_each_other_are_listed() {
+    let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{more}");
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"base\"]\nresolver = \"3\"\n"),
+        ("app/Cargo.toml", &package("app", "[dependencies]\nbase = { path = \"../base\" }\n")),
+        ("app/src/main.rs", "fn main() {\n    println!(\"{}\", base::order::total());\n}\n"),
+        ("base/Cargo.toml", &package("base", "")),
+        ("base/src/lib.rs", "pub mod order;\npub mod price;\npub mod tax;\n"),
+        (
+            "base/src/order.rs",
+            "mod line;\npub fn total() -> u32 {\n    line::one() + crate::price::of(1)\n}\npub fn count() -> u32 {\n    1\n}\n",
+        ),
+        ("base/src/order/line.rs", "pub fn one() -> u32 {\n    super::count()\n}\n"),
+        ("base/src/price.rs", "pub fn of(n: u32) -> u32 {\n    n * crate::order::count() + crate::tax::RATE\n}\n"),
+        ("base/src/tax.rs", "pub const RATE: u32 = 2;\n#[test]\nfn rate() {\n    assert!(crate::price::of(1) > RATE);\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let mut run =
+        |args: &[&str]| e.answer("semadex/task", json!({"task": "dependencies", "args": args, "cwd": cwd}))["result"]["data"].take();
+    let a = run(&[]);
+    assert_eq!(
+        a["packages"],
+        json!([{"from": "app", "to": "base", "uses": 1, "file": "app/src/main.rs", "line": 2, "only_tests": false}]),
+        "{a}"
+    );
+    // Neither a module with one inside of it, nor what only a test does.
+    let circle =
+        json!([{"in": "base", "members": ["base::order", "base::price"], "places": ["base/src/order.rs:3", "base/src/price.rs:2"]}]);
+    assert_eq!(a["circles"], circle, "{a}");
+    let a = run(&["base/src/tax.rs"]);
+    assert_eq!((&a["uses"][0]["to"], &a["uses"][0]["only_tests"]), (&json!("base::price"), &json!(true)), "{a}");
+    assert_eq!((&a["used_by"][0]["to"], &a["circles"]), (&json!("base::price"), &json!([])), "{a}");
 }
 
 #[test]
@@ -786,4 +895,85 @@ fn a_manifest_is_checked_and_its_features_renamed() {
     }
     e.write("Cargo.toml", good);
     assert!(of(&mut e, "src/lib.rs").is_empty());
+}
+
+#[test]
+fn every_build_of_a_project_is_covered() {
+    let manifest = "[package]\nname = \"port\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nwin = []\n";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", manifest),
+        (
+            "src/lib.rs",
+            "#[cfg(feature = \"win\")]\n#[path = \"win.rs\"]\nmod sys;\n#[cfg(not(feature = \"win\"))]\n#[path = \"nix.rs\"]\nmod sys;\nuse std::fmt::Debug;\npub struct Handle {\n    pub raw: u32,\n}\nimpl Handle {\n    pub fn close(&self) -> u32 {\n        self.raw\n    }\n}\npub fn open() -> u32 {\n    sys::start(&Handle { raw: 1 })\n}\n#[cfg(feature = \"win\")]\npub fn more(h: &Handle) -> impl Debug {\n    h.close()\n}\n",
+        ),
+        ("src/nix.rs", "use crate::Handle;\npub fn start(h: &Handle) -> u32 {\n    h.close()\n}\n"),
+        ("src/win.rs", "use crate::Handle;\n// close it\npub fn start(h: &Handle) -> u32 {\n    h.close() + 1\n}\n"),
+    ]);
+    // One build: what it leaves out is told.
+    let mut close = e.place("src/lib.rs", "close(", 0);
+    close["context"] = json!({"includeDeclaration": false});
+    let id = e.next;
+    e.next += 1;
+    e.send(json!({"id": id, "method": "textDocument/references", "params": close}));
+    let mut note = String::new();
+    loop {
+        let m = e.read();
+        if m["method"] == json!("semadex/note") {
+            note = m["params"]["message"].as_str().unwrap().to_owned();
+        } else if m["id"] == json!(id) {
+            assert_eq!(e.lines(&m["result"]), ["src/nix.rs:3"]);
+            break;
+        }
+    }
+    assert!(note.contains("not covered: src/lib.rs:21, src/win.rs:4. To"), "{note}");
+    let all = e.problems("src/lib.rs");
+    assert!(all.iter().any(|p| p.contains("unused import")), "{all:?}");
+
+    // Two builds.
+    e.write("Cargo.toml", &format!("{manifest}\n[package.metadata.semadex]\nbuilds = [{{ features = \"all\" }}]\n"));
+    let found = e.ask("textDocument/references", close);
+    assert_eq!(e.lines(&found), ["src/lib.rs:21", "src/nix.rs:3", "src/win.rs:4"]);
+    let place = e.place("src/win.rs", "close() +", 0);
+    let to = e.ask("textDocument/definition", place);
+    assert_eq!(e.lines(&to), ["src/lib.rs:12"]);
+    // The twin of a function is renamed with it, because the same call means both.
+    let mut start = e.place("src/nix.rs", "start(", 0);
+    start["newName"] = json!("begin");
+    let edit = e.ask("textDocument/rename", start);
+    for (f, new) in [("src/nix.rs", "fn begin("), ("src/win.rs", "fn begin("), ("src/lib.rs", "sys::begin(")] {
+        assert!(e.edited(&edit, f).contains(new), "{f}: {edit}");
+    }
+    let win = e.text("src/win.rs").replace("+ 1", "+ h.gone");
+    e.write("src/win.rs", &win);
+    let all = e.problems("src/win.rs");
+    assert!(
+        all.len() == 1 && all[0].starts_with("4 1 no field `gone`") && all[0].contains("in the build with `--all-features`"),
+        "{all:?}"
+    );
+    // What only one build needs is no unused import.
+    e.write("src/win.rs", &win.replace("+ h.gone", "+ 1"));
+    let all = e.problems("src/lib.rs");
+    assert!(all.len() == 1 && all[0].contains("another build of the project does use it"), "{all:?}");
+}
+
+#[test]
+fn some_questions_do_not_wait_for_the_index() {
+    let mut e = Engine::loading(&[
+        ("Cargo.toml", "[package]\nname = \"early\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("src/lib.rs", "pub mod shape;\npub fn area() -> u32 {\n    shape::Square::new().0\n}\n"),
+        ("src/shape.rs", "pub struct Square(pub u32);\nimpl Square {\n    pub fn new() -> Square {\n        Square(1)\n    }\n}\n"),
+    ]);
+    // Whether the index is there by now or not, the answers are the same.
+    for _ in 0..2 {
+        let found = e.ask("workspace/symbol", json!({"query": "new"}));
+        let own = found.as_array().unwrap().iter().find(|s| s["containerPath"] == json!("early::shape::Square"));
+        let own = own.unwrap_or_else(|| panic!("{found}"));
+        assert_eq!((&own["name"], &own["kind"], &own["location"]["range"]["start"]["line"]), (&json!("new"), &json!(12), &json!(2)));
+        let place = e.place("src/shape.rs", "new(", 0);
+        let mut ask = place.clone();
+        ask["context"] = json!({"includeDeclaration": false});
+        // This one waits.
+        let uses = e.ask("textDocument/references", ask);
+        assert_eq!(e.lines(&uses), ["src/lib.rs:3"]);
+    }
 }
