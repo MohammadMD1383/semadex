@@ -10,6 +10,7 @@ mod inline;
 mod members;
 mod quickfix;
 mod relocate;
+mod restructure;
 mod signature;
 #[cfg(test)]
 mod tests;
@@ -97,15 +98,29 @@ struct Context<'db> {
 type Make = fn(&Context<'_>) -> Vec<Offer>;
 
 /// What makes offers, with how their ids start.
-const ASSISTS: [(&[&str], Make); 10] = [
+const ASSISTS: [(&[&str], Make); 13] = [
     (&["fix.", "create."], quickfix::offers),
     (&["implement", "override"], members::offers),
     (
-        &["extract.interface", "pull.up", "push.down"],
+        &[
+            "extract.interface",
+            "extract.superclass",
+            "pull.up",
+            "push.down",
+        ],
         hierarchy::offers,
     ),
     (&["extract.variable"], |c| {
         extract::variable(c).into_iter().collect()
+    }),
+    (&["extract.typealias"], |c| {
+        restructure::type_alias(c).into_iter().collect()
+    }),
+    (&["invert"], |c| {
+        restructure::invert(c).into_iter().collect()
+    }),
+    (&["parameter.object"], |c| {
+        restructure::parameter_object(c).into_iter().collect()
     }),
     (&["extract.constant"], |c| {
         extract::constant(c).into_iter().collect()
@@ -467,6 +482,16 @@ fn overrides_unknown(context: &Context<'_>, item: hir::ItemId) -> Result<(), Str
     Ok(())
 }
 
+/// Whether a member overrides another or is overridden.
+fn is_overridden(context: &Context<'_>, member: ItemLocation) -> bool {
+    let family = hir::override_family(context.db, member);
+    let name = hir::item_tree(context.db, member.container)
+        .item(member.item)
+        .name;
+    family.len() > 1
+        || !crate::references::local_overrides(context.db, &family, name.as_str()).is_empty()
+}
+
 /// More members at the end of a class body.
 fn at_end(context: &Context<'_>, body: SyntaxNode<'_>, code: &str, indent: &str) -> TextEdit {
     let close = body.end_byte() - 1;
@@ -595,7 +620,9 @@ fn reindented(code: &str, start: usize, from: &str, to: &str, literal: &[TextRan
 
 /// The strings of a piece of code that go over several lines.
 fn long_strings(context: &Context<'_>, node: SyntaxNode<'_>) -> Vec<TextRange> {
-    syntax::descendants(node)
+    with_accessors(node)
+        .into_iter()
+        .flat_map(syntax::descendants)
         .filter(|n| n.kind() == "string_literal" && context.text(*n).contains('\n'))
         .map(TextRange::of)
         .collect()
@@ -774,6 +801,29 @@ impl<'a, 'db> Changes<'a, 'db> {
         let (edits, created) = (self.edits, self.created);
         SourceChange { edits, created }
     }
+}
+
+/// A declaration with the accessors of a property that have lines of their own: they stand beside
+/// it in the tree.
+fn with_accessors(node: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+    let mut out = vec![node];
+    let mut next = syntax::next_named_sibling(node);
+    while let Some(accessor) = next
+        .filter(|_| node.kind() == "property_declaration")
+        .filter(|n| matches!(n.kind(), "getter" | "setter"))
+    {
+        out.push(accessor);
+        next = syntax::next_named_sibling(accessor);
+    }
+    out
+}
+
+/// All that belongs to a declaration, but for the comments before it.
+fn whole_range(node: SyntaxNode<'_>) -> TextRange {
+    let end = with_accessors(node)
+        .last()
+        .map_or(node.end_byte(), |n| n.end_byte());
+    TextRange::new(node.start_byte(), end)
 }
 
 /// Where a declaration starts, with the comments that belong to it.

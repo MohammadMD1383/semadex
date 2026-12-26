@@ -225,10 +225,16 @@ fn rewrite(
 
     // A member is one with all it overrides and all that override it.
     let mut family: Vec<(FileId, ItemId)> = Vec::new();
+    let mut local = Vec::new();
     if let (Some(item), false) = (item, is_class) {
         overrides_unknown(context, item)?;
         let own = ItemLocation::in_file(context.source, item);
-        for member in hir::override_family(context.db, own) {
+        let members = hir::override_family(context.db, own);
+        let own_name = hir::file_item_tree(context.db, context.source)
+            .item(item)
+            .name;
+        local = crate::references::local_overrides(context.db, &members, own_name.as_str());
+        for member in members {
             match member.container {
                 ItemContainer::File(file) if file.language(context.db) == hir::Language::Kotlin => {
                     family.push((file.file_id(context.db), member.item));
@@ -251,6 +257,12 @@ fn rewrite(
         let node = node.ok_or("a function that overrides it isn't readable")?;
         redeclare(&there, node, old, &wanted, *file, &mut changes)?;
         declared.push((*file, ranges.name_range));
+    }
+    for overriding in &local {
+        let there = changes.context(overriding.file)?;
+        let node = there.node_at(overriding.range).and_then(|n| n.parent());
+        let node = node.ok_or("a function that overrides it isn't readable")?;
+        redeclare(&there, node, old, &wanted, overriding.file, &mut changes)?;
     }
     let mut calls = Vec::new();
     for (file, range) in declared {
@@ -503,7 +515,7 @@ pub(super) fn delete(context: &Context<'_>) -> Option<Offer> {
         return None;
     }
     let change = || {
-        let own = TextRange::of(declaration);
+        let own = super::whole_range(declaration);
         let mut uses = references(context.db, context.file(), name.start_byte(), false);
         uses.retain(|u| u.file != context.file() || !own.contains_range(u.range));
         let is_outermost = declaration
@@ -516,13 +528,13 @@ pub(super) fn delete(context: &Context<'_>) -> Option<Offer> {
             return Err("the program starts there".to_owned());
         }
         let map = hir::file_item_source_map(context.db, context.source);
-        if let Some(item) = map.item_at(own) {
+        if let Some(item) = map.item_at(TextRange::of(declaration)) {
             not_in_java(context, item)?;
             overrides_unknown(context, item)?;
             let location = ItemLocation::in_file(context.source, item);
             let tree = hir::file_item_tree(context.db, context.source);
             let is_class = matches!(tree.item(item).kind, ItemKind::Class(_));
-            if !is_class && hir::override_family(context.db, location).len() > 1 {
+            if !is_class && super::is_overridden(context, location) {
                 return Err("others override it, or it overrides another".to_owned());
             }
         }

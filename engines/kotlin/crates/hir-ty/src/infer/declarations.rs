@@ -435,6 +435,13 @@ impl<'db> Inferrer<'db> {
             .is_some_and(|narrowed| self.is_unsure(narrowed))
     }
 
+    pub(super) fn record_local_override(&mut self, name: TextRange, overridden: Vec<ItemLocation>) {
+        let is_known = |known: &(TextRange, Box<[ItemLocation]>)| known.0 == name;
+        if !overridden.is_empty() && !self.result.local_overrides.iter().any(is_known) {
+            self.result.local_overrides.push((name, overridden.into()));
+        }
+    }
+
     pub(super) fn record_local_class_finding(
         &mut self,
         finding: crate::declaration_checks::DeclarationFinding,

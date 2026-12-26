@@ -171,7 +171,8 @@ The last column counts the errors that follow from a mistake elsewhere too. What
 - Kotlin refactorings so far: rename, extract to a variable, constant, function, parameter or property,
   inline a variable, property or function, change a signature with all calls, delete what nothing uses,
   move a declaration to another file, implement and override members, and a dozen conversions, such as
-  `if` to `when`, extract an interface, and move members up or down a class. They refuse what would change
+  `if` to `when`, extract an interface or a superclass, move members up or down a class, invert a boolean, put
+  parameters into a class (`--name 'Range(from, to)'`), and give a type a name (`typealias`). They refuse what would change
   the program.
 - `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
   interface, inlines and generates members; `--name` names what it makes.

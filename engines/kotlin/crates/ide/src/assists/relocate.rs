@@ -71,7 +71,7 @@ pub(super) fn relocate(
     };
     let new = qualified(&new_package);
 
-    let own_range = TextRange::of(node);
+    let own_range = super::whole_range(node);
     let mut uses = declaration_occurrences(context.db, location);
     uses.retain(|used| used.file != own || !own_range.contains_range(used.range));
     let is_private = item.visibility == Visibility::Private;
@@ -157,11 +157,13 @@ pub(super) fn relocate(
     let removed = super::inline::removed(context, node);
     let text = context.parse.text();
     let start = first_byte(context, node);
-    let code = text[start..node.end_byte()].to_owned();
+    let code = text[start..own_range.end as usize].to_owned();
     changes.edit(own, removed);
     match to {
         Some(file) => {
-            changes.import_for(context, node, file)?;
+            for part in super::with_accessors(node) {
+                changes.import_for(context, part, file)?;
+            }
             let there = changes.context(file)?;
             let end = there.parse.text().trim_end().len();
             let range = TextRange::new(end, there.parse.text().len());
@@ -184,7 +186,12 @@ pub(super) fn relocate(
             }
         }
         None => {
-            let imports = changes.imports_of(context, node, &new_package)?;
+            let mut imports = Vec::new();
+            for part in super::with_accessors(node) {
+                imports.extend(changes.imports_of(context, part, &new_package)?);
+            }
+            imports.sort();
+            imports.dedup();
             let mut out = String::new();
             if !new_package.is_empty() {
                 out.push_str(&format!(

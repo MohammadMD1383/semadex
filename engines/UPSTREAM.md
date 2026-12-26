@@ -223,6 +223,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   accessor on a line of its own was taken for a script, where names aren't judged (`declarations.rs`, `is_script`).
 - `kotlin/crates/ide/src/diagnostics/`: a missing import is an error, as for the compiler, except where
   generated sources are missing.
+- `kotlin/crates/ide/src/assists/{restructure,hierarchy}.rs`: invert a boolean, put parameters into a class, name a
+  type, extract a superclass. A property that moves or goes takes its accessors on their own lines along.
+- `kotlin/crates/ide/src/{references,goto_definition}.rs`: the name before `=` in a call is the parameter, not the function. A
+  rename follows it into other files, reaches what `object : Base { … }` and classes in functions override
+  (`InferenceResult::local_overrides`) and every platform's `actual`, and keeps an import that others of the name need.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 
 ## Not a fork: `js/`

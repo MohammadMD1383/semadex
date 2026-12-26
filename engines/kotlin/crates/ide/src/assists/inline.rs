@@ -326,7 +326,10 @@ fn same_this(
 pub(super) fn removed(context: &Context<'_>, declaration: SyntaxNode<'_>) -> TextEdit {
     let text = context.parse.text();
     let start = first_byte(context, declaration);
-    let mut range = whole_lines(text, TextRange::new(start, declaration.end_byte()));
+    let mut range = whole_lines(
+        text,
+        TextRange::new(start, super::whole_range(declaration).end as usize),
+    );
     let before = &text[..range.start as usize];
     let after = &text[range.end as usize..];
     let is_first = before.trim_end().ends_with('{') || before.trim().is_empty();
@@ -391,8 +394,7 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
             Modifiers::OPERATOR,
             Modifiers::INFIX,
         ];
-        let family = hir::override_family(context.db, location).len();
-        if family > 1 || bound.iter().any(|m| modifiers.contains(*m)) {
+        if super::is_overridden(context, location) || bound.iter().any(|m| modifiers.contains(*m)) {
             return Err(
                 "it is more than one function: overridden, `expect`, `operator` or `infix`"
                     .to_owned(),
