@@ -672,6 +672,7 @@ impl Rename<'_> {
             let s = Source::new(db, file);
             let mut m = Mentions { s: &s, old: &old, full: &full, is_member, is_home: homes.contains(&file), classes: vec![], edits: vec![], bare: vec![] };
             s.body().iter().for_each(|b| m.visit_stmt(b));
+            s.parsed.tokens(db).iter().filter(|t| t.kind() == ruff_python_ast::token::TokenKind::Comment).for_each(|t| m.paths(t.range()));
             (file, m.edits, m.bare.into_iter().map(|r| (r, s.place(r.start()))).collect::<Vec<_>>())
         });
         let mut bare = Vec::new();
@@ -872,14 +873,28 @@ impl Mentions<'_, '_, '_> {
     }
 
     fn string(&mut self, at: TextRange, content: &str) {
-        if self.full.contains(content) {
-            self.edits.push(TextRange::at(at.end() - text::size(self.old.len()), text::size(self.old.len())));
-        } else if content == self.old {
+        self.paths(at);
+        if content == self.old {
             self.bare.push(at);
         }
     }
 
+    /// `package.module.name` wherever it stands in text, also with more behind it: `patch("shop.Cart.total")`.
+    fn paths(&mut self, at: TextRange) {
+        let text = self.s.str(at);
+        let is_word = |c: char| c == '_' || c.is_alphanumeric();
+        for full in self.full {
+            for (i, _) in text.match_indices(full.as_str()) {
+                let end = i + full.len();
+                if !text[..i].ends_with(|c| is_word(c) || c == '.' || c == '/') && !text[end..].starts_with(is_word) {
+                    self.edits.push(TextRange::at(at.start() + text::size(end - self.old.len()), text::size(self.old.len())));
+                }
+            }
+        }
+    }
+
     fn docstring(&mut self, at: TextRange) {
+        self.paths(at);
         let text = self.s.str(at);
         let mut from = 0;
         while let Some(i) = text[from..].find('`') {
@@ -888,7 +903,9 @@ impl Mentions<'_, '_, '_> {
             from = start + len + 1;
             let inner = &text[start..start + len];
             let path = inner.trim_start_matches(['~', '!', '.']).trim_end_matches("()");
-            if path.ends_with(self.old) && self.means(path) {
+            // `` [`make`][shop.tools.make] ``, as MkDocs writes links.
+            let is_link = || text.get(start + len + 1..).unwrap_or("").strip_prefix("][").is_some_and(|t| self.full.iter().any(|f| t.strip_prefix(f.as_str()).is_some_and(|t| t.starts_with(']'))));
+            if path.ends_with(self.old) && (self.means(path) || path == self.old && is_link()) {
                 let skipped = inner.len() - inner.trim_start_matches(['~', '!', '.']).len();
                 let end = start + skipped + path.len();
                 self.edits.push(TextRange::at(at.start() + text::size(end - self.old.len()), text::size(self.old.len())));

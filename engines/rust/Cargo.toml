@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 syn = { version = "3.0.10", default-features = false, features = ["full", "visit", "parsing", "printing", "clone-impls"] }
 tempfile = "3"
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 framehop = { version = "0.17", default-features = false, features = ["std"] }

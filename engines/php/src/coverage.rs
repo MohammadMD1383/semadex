@@ -2,6 +2,7 @@
 
 use crate::process::{Scratch, finish};
 use serde_json::{Value, json};
+use phpantom_lsp::Backend;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,6 +20,8 @@ type Lines = BTreeMap<u32, u64>;
 struct Asked {
     paths: Vec<PathBuf>,
     since: Option<String>,
+    /// Run every test, also those that can't get to what is asked for.
+    all: bool,
     /// For PHPUnit.
     rest: Vec<String>,
 }
@@ -27,7 +30,11 @@ impl Asked {
     fn read(args: &[String], cwd: &Path) -> Result<Asked, String> {
         let mut asked = Asked::default();
         let mut all = args.iter().peekable();
-        while let Some(a) = all.next_if(|a| *a == "--since" || !a.starts_with('-')) {
+        while let Some(a) = all.next_if(|a| ["--since", "--all"].contains(&a.as_str()) || !a.starts_with('-')) {
+            if *a == "--all" {
+                asked.all = true;
+                continue;
+            }
             if *a == "--since" {
                 asked.since = Some(all.next().ok_or("`--since` needs a commit, such as HEAD")?.to_string());
                 continue;
@@ -170,13 +177,25 @@ fn counts(clover: &str) -> Result<BTreeMap<PathBuf, Lines>, String> {
     Ok(files)
 }
 
-pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
-    let asked = Asked::read(args, cwd)?;
+pub async fn run(b: &Backend, args: Vec<String>, cwd: PathBuf) -> Result<Value, String> {
+    let asked = Asked::read(&args, &cwd)?;
+    let some = !asked.all && asked.rest.is_empty() && (asked.since.is_some() || !asked.paths.is_empty());
+    if some && !b.project_ready().await {
+        return Err("the engine is stopping".into());
+    }
+    tokio::task::block_in_place(|| {
+        let near = asked.paths.first().map_or(cwd.as_path(), PathBuf::as_path);
+        let tests = if some { crate::graph::tests_for(b, near, &asked.paths, asked.since.as_deref()).ok() } else { None };
+        counted(&asked, near, tests)
+    })
+}
+
+/// Counts with these tests, or with all.
+fn counted(asked: &Asked, near: &Path, tests: Option<Vec<crate::testing::Test>>) -> Result<Value, String> {
     let end = Instant::now() + LIMIT;
-    let near = asked.paths.first().map_or(cwd, PathBuf::as_path);
-    let tools = ["vendor/bin/pest", "vendor/bin/phpunit", "vendor/bin/simple-phpunit"];
-    let found = near.ancestors().find_map(|d| tools.iter().find(|t| d.join(t).is_file()).map(|t| (d, *t)));
-    let (root, tool) = found.ok_or("there is no PHPUnit or Pest in vendor/bin here; `composer install` puts it there")?;
+    let (root, tool) = crate::testing::tool_near(near)?;
+    // Without any, all lines are to be told as never run, which only a run of some test does.
+    let chosen = tests.filter(|t| !t.is_empty()).map(|t| (t.len(), crate::testing::only(root, tool, &t)));
     let only = asked.since.as_deref().map(|s| changed(root, s, false)).transpose()?;
 
     let dir = Scratch::new()?;
@@ -196,7 +215,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
                 c.arg(filter).arg(path);
             }
         }
-        c.args(&asked.rest);
+        c.args(chosen.iter().flat_map(|(_, args)| args)).args(&asked.rest);
         finish(c, end)
     };
     let mut said = count_with("--coverage-filter")?;
@@ -221,7 +240,12 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
         }
         is_asked && !lines.is_empty()
     });
-    Ok(told(root, &files, &asked, said.ok, &said_all))
+    let mut told = told(root, &files, asked, said.ok, &said_all);
+    if let Some((n, _)) = chosen {
+        let text = format!("{}\nran only the {n} tests that can get there; `--all` runs every test", told["text"].as_str().unwrap_or(""));
+        told["text"] = text.into();
+    }
+    Ok(told)
 }
 
 fn percent(ran: usize, all: usize) -> String {

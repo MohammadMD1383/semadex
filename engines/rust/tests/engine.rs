@@ -124,7 +124,9 @@ impl Engine {
 
     /// Writes a file and tells the engine, as the core does before a question.
     fn write(&mut self, file: &str, text: &str) {
-        std::fs::write(self.root.join(file), text).unwrap();
+        let path = self.root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
         let uri = self.uri(file);
         self.send(json!({"method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 2}]}}));
     }
@@ -327,6 +329,16 @@ fn the_compiler_reports_problems_of_every_target() {
     assert_eq!(e.edited(&a[0]["edit"], "src/cart.rs"), CART);
     e.write("src/cart.rs", CART);
     assert!(e.problems("src/cart.rs").is_empty());
+
+    // Wrong calls of the project's own macro, for which the compiler names a place in the macro.
+    let lib = LIB.replacen("mod cart", "macro_rules! len { ($a:expr) => { $a.len() } }\nmod cart", 1);
+    assert!(lib.contains("macro_rules! len"));
+    e.write("src/lib.rs", &lib);
+    e.write("src/cart.rs", &format!("{CART}\npub fn wrong() -> [usize; 3] {{\n    [len!(\"a\"), len!(1u8), len!(2u8)]\n}}\n"));
+    let p = e.problems("src/cart.rs");
+    assert!(p.len() == 1 && p[0].contains(" 1 no method named `len` found for type `u8`"), "{p:?}");
+    let p = e.problems("src/lib.rs");
+    assert!(p.iter().any(|p| p.contains("no method named `len`")), "{p:?}");
 }
 
 #[test]
@@ -1127,4 +1139,65 @@ fn some_questions_do_not_wait_for_the_index() {
         let uses = e.ask("textDocument/references", ask);
         assert_eq!(e.lines(&uses), ["src/lib.rs:3"]);
     }
+}
+
+#[test]
+fn files_without_cargo_are_checked_and_changed_where_they_are() {
+    let main = "mod util;\n\nfn main() {\n    println!(\"{}\", util::two());\n}\n";
+    let mut e = Engine::on(&[
+        ("main.rs", main),
+        ("util.rs", "pub fn two() -> u32 {\n    2\n}\n"),
+        (
+            "tool.rs",
+            "#!/usr/bin/env cargo\n---\n[package]\nedition = \"2021\"\n---\nfn help() -> u8 {\n    1\n}\nfn main() {\n    help();\n}\n",
+        ),
+    ]);
+    assert!(e.problems("main.rs").is_empty());
+    assert!(e.problems("tool.rs").is_empty());
+    let mut p = e.place("util.rs", "two", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&r), ["main.rs:4"]);
+    let mut p = e.place("tool.rs", "help", 0);
+    p["newName"] = json!("aid");
+    let r = e.ask("textDocument/rename", p);
+    let new = e.edited(&r, "tool.rs");
+    assert!(new.contains("---\nfn aid()") && new.contains("    aid();"), "{new}");
+
+    // A new module, and a mistake in it.
+    e.write("util/more.rs", "pub fn three() -> u32 {\n    \"3\"\n}\n");
+    e.write("util.rs", "mod more;\npub fn two() -> u32 {\n    more::three()\n}\n");
+    let p = e.problems("util/more.rs");
+    assert!(p.len() == 1 && p[0].starts_with("2 1 mismatched types"), "{p:?}");
+}
+
+#[test]
+fn crates_of_another_build_tool_are_known_from_their_description() {
+    let krate = |name: &str, file: &str, more: &str| {
+        format!(
+            "{{\"display_name\": \"{name}\", \"root_module\": \"{file}\", \"edition\": \"2021\", \"is_workspace_member\": true, {more}}}"
+        )
+    };
+    let crates = [
+        krate("shape", "lib/shape/lib.rs", r#""deps": [], "cfg": ["test", "feature=\"round\"", "special"], "env": {"SHAPE": "circle"}"#),
+        krate("seven", "mac/lib.rs", r#""deps": [], "is_proc_macro": true"#),
+        krate("app", "app/src/main.rs", r#""deps": [{"crate": 0, "name": "form"}, {"crate": 1, "name": "seven"}]"#),
+    ];
+    let mut e = Engine::on(&[
+        ("MODULE.bazel", ""),
+        ("rust-project.json", &format!("{{\"crates\": [{}]}}", crates.join(","))),
+        ("lib/shape/lib.rs", "#[cfg(all(feature = \"round\", special))]\npub fn round() -> &'static str {\n    env!(\"SHAPE\")\n}\n"),
+        (
+            "mac/lib.rs",
+            "use proc_macro::TokenStream;\n#[proc_macro]\npub fn seven(_: TokenStream) -> TokenStream {\n    \"7\".parse().unwrap()\n}\n",
+        ),
+        ("app/src/main.rs", "fn main() {\n    let n: u8 = seven::seven!();\n    println!(\"{} {n}\", form::round());\n}\n"),
+    ]);
+    for f in ["lib/shape/lib.rs", "mac/lib.rs", "app/src/main.rs"] {
+        assert_eq!(e.problems(f), Vec::<String>::new());
+    }
+    let mut p = e.place("lib/shape/lib.rs", "round()", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&r), ["app/src/main.rs:3"]);
 }

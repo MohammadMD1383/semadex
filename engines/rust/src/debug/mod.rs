@@ -64,6 +64,9 @@ struct Debugger {
 /// How long after the end of the program its output is waited for.
 const LAST_WORDS: Duration = Duration::from_millis(150);
 
+/// How long at a panic its message is waited for.
+const PANIC_WORDS: Duration = Duration::from_millis(1500);
+
 /// A breakpoint that is decided here and not by the debugger.
 #[derive(Clone)]
 struct Special {
@@ -320,14 +323,22 @@ impl Session {
             // A debugger that is killed leaves its breakpoints in the program, which would die of them.
             let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": false})), Duration::from_secs(5));
             let mut c = lock(&d.child);
+            let mut gone = false;
             for _ in 0..500 {
-                if !matches!(c.try_wait(), Ok(None)) {
-                    return;
+                gone = !matches!(c.try_wait(), Ok(None));
+                if gone {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let _ = c.kill();
-            let _ = c.wait();
+            if !gone {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            // LLDB can leave it stopped, as if by Ctrl-Z.
+            if let Some(pid) = lock(&self.state).process {
+                go_on(pid);
+            }
             return;
         }
         let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": true})), Duration::from_millis(400));
@@ -368,6 +379,7 @@ impl Session {
         let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or("."));
         let program = target::running(pid).ok_or_else(|| format!("there is no process {pid}, or it belongs to another user"))?;
         self.attached.store(true, Ordering::SeqCst);
+        lock(&self.state).process = Some(pid);
         let t = target::Target { program, cwd: cwd.clone(), ..Default::default() };
         self.start(&installed()?, &cwd, t, std::env::vars().collect(), Some(pid)).map_err(may_not)?;
         self.event("initialized", json!({}));
@@ -524,6 +536,14 @@ impl Session {
                             // The end may be told before the last words.
                             while (is(&m, "exited") || is(&m, "terminated"))
                                 && let Ok(next) = heard.recv_timeout(LAST_WORDS)
+                            {
+                                if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
+                            }
+                            // So may the stop at a panic, before the message of it.
+                            let until = Instant::now() + PANIC_WORDS;
+                            while is(&m, "stopped")
+                                && me.waits_for_message(&m["body"])
+                                && let Ok(next) = heard.recv_timeout(until.saturating_duration_since(Instant::now()))
                             {
                                 if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
                             }
@@ -735,7 +755,10 @@ impl Session {
         let body = &m["body"];
         match m["event"].as_str().unwrap_or("") {
             "stopped" => return self.stopped(body.clone()),
-            "process" => lock(&self.state).process = body["systemProcessId"].as_u64(),
+            "process" => {
+                let known = &mut lock(&self.state).process;
+                *known = body["systemProcessId"].as_u64().or(*known);
+            }
             "breakpoint" => {
                 let b = &body["breakpoint"];
                 if let (Some(id), true) = (b["id"].as_u64(), b["line"].is_u64())
@@ -870,17 +893,27 @@ impl Session {
 
     /// `src/lib.rs:3:9: index out of bounds`. It is written to stderr before the program unwinds.
     fn panic_message(&self) -> String {
-        for _ in 0..50 {
-            {
-                let mut s = lock(&self.state);
-                if let Some(m) = message(&s.said) {
-                    s.said.clear();
-                    return m;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        "panic".into()
+        let said = &mut lock(&self.state).said;
+        let Some(m) = message(said) else { return "panic".into() };
+        said.clear();
+        m
+    }
+
+    /// Whether a stop is at a panic whose message has not arrived yet.
+    fn waits_for_message(&self, stop: &Value) -> bool {
+        let s = lock(&self.state);
+        let hit = |h: &Value| h.as_u64().is_some_and(|h| s.panics.contains(&h));
+        stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit))
+            && !self.attached.load(Ordering::SeqCst)
+            && message(&s.said).is_none()
+    }
+}
+
+/// Lets a program go on if it is stopped.
+fn go_on(pid: u64) {
+    let o = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
+    if o.is_ok_and(|o| o.stdout.trim_ascii_start().starts_with(b"T")) {
+        let _ = Command::new("kill").args(["-CONT", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
 

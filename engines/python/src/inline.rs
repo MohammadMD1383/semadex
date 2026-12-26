@@ -2,11 +2,12 @@
 
 use crate::actions::Offer;
 use crate::extract::{self, Selected, around, does, indent_of, list_of};
-use crate::imports::{Edits, Source};
+use crate::imports::{Edits, ProjectFiles as _, Source};
 use crate::moving::{self, Change, is_init, module_at};
 use crate::signature::{self, decorators, function_at};
 use crate::{cycles, imports, relocate, scopes, text};
 use ruff_db::files::File;
+use ruff_db::source::source_text;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
@@ -15,6 +16,7 @@ use ruff_python_stdlib::builtins::is_python_builtin;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_project::{ProjectDatabase, SemanticDb as _};
+use ty_python_semantic::types::certainty;
 
 pub const VARIABLE: &str = "inline variable";
 pub const FUNCTION: &str = "inline function";
@@ -65,7 +67,7 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
     let s = Source::new(db, file);
     let mut out = Vec::new();
     if let Some(v) = variable_at(&s, range) {
-        let refused = v.and_then(|v| variable(&s, &v)).err();
+        let refused = v.and_then(|v| inlined(db, &s, &v)).err();
         out.push(Offer { what: VARIABLE, title: "Inline the variable".into(), kind: "refactor.inline.variable", new_name: None, refused });
     }
     if let Some(f) = function_at(s.body(), signature::chosen(&s, range))
@@ -85,9 +87,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str) -> R
     let s = Source::new(db, file);
     if what == VARIABLE {
         let v = variable_at(&s, range).ok_or("no variable is selected")??;
-        let mut change = Change::default();
-        change.add(db, file, variable(&s, &v)?);
-        return Ok(change);
+        return inlined(db, &s, &v);
     }
     function(db, &s, range)
 }
@@ -109,15 +109,130 @@ fn reads_objects(e: &Expr) -> bool {
     f.0
 }
 
+/// The change for a variable, with the uses of a module's variable in other files.
+fn inlined(db: &ProjectDatabase, s: &Source, v: &Variable) -> Result<Change, String> {
+    let mut change = Change::default();
+    let own = variable(s, v)?;
+    // Nothing imports a notebook.
+    if v.function.is_none() && !s.text.is_notebook() {
+        elsewhere(db, s, v, &mut change)?;
+    }
+    change.add(db, s.file, own);
+    Ok(change)
+}
+
+/// A value that needs nothing of its module goes to other files too.
+fn elsewhere(db: &ProjectDatabase, s: &Source, v: &Variable, change: &mut Change) -> Result<(), String> {
+    let name = v.name.as_str();
+    if s.body().iter().flat_map(relocate::listed).any(|l| l == name) {
+        return Err(format!("`__all__` offers `{name}` to others"));
+    }
+    if [format!("'{name}'"), format!("\"{name}\"")].iter().any(|q| s.text.as_str().contains(q)) {
+        return Err(format!("`{name}` is in a string of this file, so something may look for it by name"));
+    }
+    let others: Vec<File> = db.project_files().filter(|f| *f != s.file && text::has_word(source_text(db, *f).as_str(), name)).collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    let start = covering_node(s.parsed.syntax().into(), v.statement.range()).node().start();
+    let at = match v.statement {
+        Stmt::Assign(a) => a.targets.first().map_or(start, Ranged::start),
+        _ => start,
+    };
+    let mut by_file: FxHashMap<File, Vec<TextRange>> = FxHashMap::default();
+    let mut known = FxHashSet::default();
+    for r in ty_ide::find_references(db, db.program_file(s.file), at, true).unwrap_or_default() {
+        if known.insert((r.file(), r.range())) && r.file() != s.file {
+            by_file.entry(r.file()).or_default().push(r.range());
+        }
+    }
+    // `patch("package.module.NAME")`.
+    let whole = format!("{}.{name}", imports::last(&module_name(s)));
+    for f in others {
+        let t = Source::new(db, f);
+        let quoted = Strings::with(&t, &whole);
+        if let Some(at) = quoted {
+            return Err(format!("{}: a string names it", t.place(at)));
+        }
+    }
+    if let Some(place) = signature::unknown_receivers(db, name, &known).first() {
+        return Err(format!("{place}: this may be it, but the type before `.{name}` is unknown"));
+    }
+    let value = extract::standing(s, v.value);
+    let needs = scopes::free_in(v.value, s.text.as_str()).into_iter().next();
+    let d = does(&Selected::Expression(v.value));
+    let mut files: Vec<_> = by_file.into_iter().collect();
+    files.sort_by_key(|(f, _)| f.path(db).as_str().to_string());
+    for (file, ranges) in files {
+        let t = Source::new(db, file);
+        let mut edits = Edits::new();
+        for r in ranges {
+            let place = t.place(r.start());
+            if let Some(n) = &needs {
+                return Err(format!("{place}: `{name}` is used there too, and its value needs `{}`, which that file may not have", n.name));
+            }
+            if d.calls || makes_object(v.value) {
+                return Err(format!("{place}: `{name}` is used there too, and its value would be made again"));
+            }
+            let node = covering_node(t.parsed.syntax().into(), r);
+            let all: Vec<AnyNodeRef> = node.ancestors().collect();
+            if let Some(AnyNodeRef::Alias(a)) = all.iter().find(|n| matches!(n, AnyNodeRef::Alias(_))) {
+                if a.asname.is_some() || a.name.range() != r {
+                    return Err(format!("{place}: `{name}` has another name there"));
+                }
+                if t.body().iter().flat_map(relocate::listed).any(|l| l == name) || text::disk_path(db, file).is_some_and(is_init) {
+                    return Err(format!("{place}: that file offers `{name}` to others"));
+                }
+                edits.extend(without_import(&t, r, name)?);
+                continue;
+            }
+            let use_at = all.iter().find_map(|n| match n {
+                AnyNodeRef::ExprAttribute(a) if a.attr.range() == r && a.ctx.is_load() && certainty::module(&t.model, &a.value).is_some() => Some(a.range()),
+                AnyNodeRef::ExprName(n) if n.range() == r && n.ctx.is_load() => Some(r),
+                _ => None,
+            });
+            let use_at = use_at.ok_or_else(|| format!("{place}: `{name}` is more than read there"))?;
+            edits.push((use_at, placed(&t, use_at, &value, v.value)?));
+        }
+        change.add(db, file, edits);
+    }
+    Ok(())
+}
+
+/// Looks for a string with some text.
+struct Strings<'a> {
+    text: &'a str,
+    found: Option<TextSize>,
+}
+
+impl Strings<'_> {
+    fn with(s: &Source, text: &str) -> Option<TextSize> {
+        if !s.text.as_str().contains(text) {
+            return None;
+        }
+        let mut f = Strings { text, found: None };
+        s.body().iter().for_each(|b| f.visit_stmt(b));
+        f.found
+    }
+}
+
+impl<'a> SourceOrderVisitor<'a> for Strings<'_> {
+    fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+        if let AnyNodeRef::ExprStringLiteral(l) = node
+            && !l.value.to_str().contains(char::is_whitespace)
+            && text::has_word(l.value.to_str(), self.text)
+        {
+            self.found.get_or_insert(l.start());
+        }
+        TraversalSignal::Traverse
+    }
+}
+
 fn variable(s: &Source, v: &Variable) -> Result<Edits, String> {
     let all = s.text.as_str();
     let (name, e) = (&v.name, v.value);
     let body: &[Stmt] = v.function.map_or(s.body(), |f| &f.body);
     let list = list_of(s, v.statement).ok_or("it is not set by a statement of its own")?;
-    // Nothing imports a notebook.
-    if v.function.is_none() && !s.text.is_notebook() && (imports::is_shared(s, &module_name(s), name) || s.body().iter().flat_map(relocate::listed).any(|l| l == name)) {
-        return Err(format!("other files may use `{name}`"));
-    }
     let uses: Vec<scopes::Free> = scopes::read(body, all).into_iter().filter(|f| f.name == *name).collect();
     let after: Vec<&Stmt> = list.iter().filter(|b| b.start() >= v.statement.end()).collect();
     let end = after.last().map_or(v.statement.end(), |b| b.end());

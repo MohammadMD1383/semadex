@@ -96,11 +96,15 @@ fn selected<'a>(s: &'a Source, range: TextRange) -> Option<Selected<'a>> {
 }
 
 /// What is around a piece of code.
+#[derive(Clone)]
 pub struct Around<'a> {
     /// The functions that it is in, the innermost first.
     pub functions: Vec<&'a ast::StmtFunctionDef>,
     /// The class that the outermost of them is a method of.
     pub class: Option<&'a ast::StmtClassDef>,
+    /// The innermost class with a method around the code, and how many of `functions` that method ends:
+    /// the class may be inside a function.
+    pub method: Option<(usize, &'a ast::StmtClassDef)>,
     /// The class body that the code itself is in.
     pub is_in_class_body: bool,
     /// The statement of the module.
@@ -119,7 +123,7 @@ pub fn around<'a>(s: &'a Source, at: TextRange) -> Option<Around<'a>> {
     // Of several statements, the first one.
     let start = TextRange::empty(at.start());
     let top = s.body().iter().find(|b| b.range().contains_range(start))?;
-    let mut a = Around { functions: vec![], class: None, is_in_class_body: false, top, statement: top, inner: FxHashSet::default(), in_lambda: false, in_comprehension: false };
+    let mut a = Around { functions: vec![], class: None, method: None, is_in_class_body: false, top, statement: top, inner: FxHashSet::default(), in_lambda: false, in_comprehension: false };
     a.statement = innermost(std::slice::from_ref(top), if top.range().contains_range(at) { at } else { start })?;
     for n in nodes {
         let is_in = |b: &[Stmt]| b.iter().any(|b| b.range().contains_range(start)) && b.last().is_some_and(|b| b.end() >= at.end());
@@ -137,6 +141,7 @@ pub fn around<'a>(s: &'a Source, at: TextRange) -> Option<Around<'a>> {
                     a.is_in_class_body = true;
                 } else if a.class.is_none() && c.body.iter().any(|b| a.functions.last().is_some_and(|f| b.range() == f.range())) {
                     a.class = Some(c);
+                    a.method = a.method.or(Some((a.functions.len(), c)));
                 }
             }
             AnyNodeRef::ExprLambda(l) => {
@@ -151,6 +156,19 @@ pub fn around<'a>(s: &'a Source, at: TextRange) -> Option<Around<'a>> {
         }
     }
     Some(a)
+}
+
+impl Around<'_> {
+    /// As the innermost class with a method sees it. What is outside of that class stays in reach of a new
+    /// method there.
+    fn of_method(&self) -> Self {
+        let mut a = self.clone();
+        if let Some((functions, class)) = self.method {
+            a.functions.truncate(functions);
+            a.class = Some(class);
+        }
+        a
+    }
 }
 
 /// The innermost statement around a place.
@@ -273,6 +291,7 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
             }
         }
     }
+    let a = a.of_method();
     let what = if a.class.is_some() { "method" } else { "function" };
     let name = free_name(&s, &a, if a.class.is_some() { "_extracted" } else { "extracted" });
     offer(FUNCTION, format!("Extract to a {what}"), "refactor.extract.function", name.clone(), function(&s, &code, &a, &name).err());
@@ -288,7 +307,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
     let a = around(&s, trimmed(&s, range)).ok_or("nothing is selected")?;
     let mut change = Change::default();
     if what == FUNCTION {
-        change.add(db, file, function(&s, &code, &a, name)?);
+        change.add(db, file, function(&s, &code, &a.of_method(), name)?);
         return Ok(change);
     }
     let e = match &code {
@@ -311,7 +330,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
 }
 
 /// A name for a value, after what it is.
-fn suggested(e: &Expr) -> String {
+pub fn suggested(e: &Expr) -> String {
     let name = match e {
         Expr::Attribute(a) => a.attr.to_string(),
         Expr::Call(c) => match &*c.func {
