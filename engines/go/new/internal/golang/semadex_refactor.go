@@ -46,6 +46,22 @@ type SemadexRefactoring struct {
 
 func (r SemadexRefactoring) Title() string { return r.title }
 
+// ChangesUses reports whether the refactoring changes the uses of a declaration wherever they are.
+func (r SemadexRefactoring) ChangesUses() bool {
+	return r.Op == opSignature || r.Op == opInlineAll || r.Op == opMove
+}
+
+// Elsewhere returns the refactoring for a snapshot with another folder, from which it would read paths.
+func (r SemadexRefactoring) Elsewhere(snapshot *cache.Snapshot) SemadexRefactoring {
+	if r.Op == opMove && r.NewName != nil {
+		if to := strings.TrimSpace(*r.NewName); strings.ContainsRune(to, '/') && !filepath.IsAbs(to) {
+			to = filepath.Join(snapshot.Folder().Path(), to)
+			r.NewName = &to
+		}
+	}
+	return r
+}
+
 const (
 	opSignature  = "refactor.rewrite.changeSignature"
 	opDelete     = "refactor.delete.safe"

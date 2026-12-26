@@ -35,11 +35,27 @@ var (
 	from       = regexp.MustCompile("^(\\S+?\\.go):(\\d+):(\\d+): result (\\d+) of `(\\w+)\\(\\)` .*? to `(\\w+)` at (\\S+?\\.go):(\\d+)")
 )
 
+var (
+	// Elements of maps and slices. That a key is missing, or an element nil, is a guess for each of them.
+	element  = regexp.MustCompile("^\\S+: (?:index of a map|deep read from|literal `nil` assigned deeply)")
+	global   = regexp.MustCompile("^(\\S+?\\.go):\\d+:\\d+: nilable value assigned into global variable `(\\w+)`")
+	received = regexp.MustCompile("result \\d+ of .*? to `(\\w+)` at (\\S+?\\.go):(\\d+)")
+)
+
 // ruledOut takes the text of a finding with paths that can be opened.
 func (g *guards) ruledOut(text string) bool {
 	steps := strings.Split(text, "; then ")
+	if element.MatchString(steps[0]) {
+		return true
+	}
+	if m := global.FindStringSubmatch(steps[0]); m != nil {
+		return token.IsExported(m[2]) || g.setElsewhere(m[1], m[2])
+	}
 	if m := unassigned.FindStringSubmatch(steps[0]); m != nil {
-		return g.inClosure(m[1], number(m[2]), m[4])
+		return g.assigned(m[1], number(m[2]), m[4])
+	}
+	if m := received.FindStringSubmatch(steps[0]); m != nil && g.dropsError(m[2], number(m[3])) {
+		return true
 	}
 	m := returned.FindStringSubmatch(steps[0])
 	if m == nil {
@@ -145,7 +161,48 @@ func (g *guards) variable(text string) string {
 	return ""
 }
 
-func (g *guards) inClosure(path string, line int, name string) bool {
+// setElsewhere reports whether a function of the package gives a global variable its value, such as
+// one that a program calls when it starts.
+func (g *guards) setElsewhere(path, name string) bool {
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*.go"))
+	for _, p := range files {
+		f := g.file(filepath.ToSlash(p))
+		if f == nil || strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		found := false
+		ast.Inspect(f, func(n ast.Node) bool {
+			if a, ok := n.(*ast.AssignStmt); ok && a.Tok == token.ASSIGN {
+				found = found || slices.ContainsFunc(a.Lhs, func(e ast.Expr) bool { id, ok := e.(*ast.Ident); return ok && id.Name == name })
+			}
+			return !found
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// dropsError reports whether the author says in this line that the call can't fail: `x, _ := f()`.
+func (g *guards) dropsError(path string, line int) bool {
+	f := g.file(path)
+	found := false
+	if f != nil {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if a, ok := n.(*ast.AssignStmt); ok && len(a.Rhs) == 1 && len(a.Lhs) > 1 && g.fset.Position(a.Pos()).Line == line {
+				id, ok := a.Lhs[len(a.Lhs)-1].(*ast.Ident)
+				found = found || ok && id.Name == "_"
+			}
+			return !found
+		})
+	}
+	return found
+}
+
+// assigned reports whether something gives the variable a value before the line. NilAway saw that,
+// but not that it always happens, which mostly follows from how the program works.
+func (g *guards) assigned(path string, line int, name string) bool {
 	f := g.file(path)
 	if f == nil {
 		return false
@@ -173,7 +230,7 @@ func (g *guards) inClosure(path string, line int, name string) bool {
 				}
 				return false
 			case *ast.AssignStmt:
-				found = found || depth > 0 && n.Tok == token.ASSIGN && slices.ContainsFunc(n.Lhs, is)
+				found = found || (depth > 0 || tok.Line(n.Pos()) < line) && n.Tok == token.ASSIGN && slices.ContainsFunc(n.Lhs, is)
 			case *ast.UnaryExpr:
 				found = found || n.Op == token.AND && is(n.X) && tok.Line(n.Pos()) <= line
 			}

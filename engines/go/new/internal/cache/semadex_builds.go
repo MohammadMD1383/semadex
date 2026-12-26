@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -21,10 +22,11 @@ import (
 
 // A SemadexBuild is the project for another system or with other build tags.
 type SemadexBuild struct {
-	Files []protocol.DocumentURI // that are not in the build asked about
-	Env   []string               // what makes it differ from the usual one
-	Named bool                   // a file asks for its system or tags by name, not only for "not Linux"
-	def   *viewDefinition
+	Files  []protocol.DocumentURI // that are not in the build asked about
+	Env    []string               // what makes it differ from the usual one
+	Named  bool                   // a file asks for its system or tags by name, not only for "not Linux"
+	Module string                 // its folder, if this is another module and not another build
+	def    *viewDefinition
 }
 
 // SemadexAssumesC reports whether the package, or one it imports, uses C names of which nothing is
@@ -222,6 +224,172 @@ func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snaps
 	defer release()
 	snapshot.AwaitInitialized(ctx)
 	return do(snapshot)
+}
+
+// SemadexOtherModules returns the modules in the folder of a view that belong to none of the views,
+// because no go.work file names them, each as a build of its own, or together if they have a go.work.
+func (s *Session) SemadexOtherModules(ctx context.Context, v *View, views []*View) ([]*SemadexBuild, error) {
+	var out []*SemadexBuild
+	var defs []*viewDefinition
+	for _, v := range views {
+		defs = append(defs, v.viewDefinition)
+	}
+	root := v.Root().Path()
+	err := filepath.WalkDir(root, func(path string, d iofs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (name == "vendor" || name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			return ctx.Err()
+		}
+		uri := protocol.URIFromPath(path)
+		if name != "go.mod" || slices.ContainsFunc(defs, func(d *viewDefinition) bool { return d.workspaceModFiles.Contains(uri) }) {
+			return nil
+		}
+		b, err := s.semadexModule(ctx, v, uri)
+		if b != nil {
+			defs = append(defs, b.def)
+			out = append(out, b)
+		}
+		return err
+	})
+	return out, err
+}
+
+// SemadexNeighbours returns the other modules of the repository that use this one, or that it uses,
+// from the folder where it lies: `replace example.com/lib => ../lib`. Of those it returns the ones
+// with a file that is wanted.
+func (s *Session) SemadexNeighbours(ctx context.Context, snapshot *Snapshot, wanted func(protocol.DocumentURI, []byte) bool) ([]*SemadexBuild, error) {
+	v := snapshot.view
+	if v.typ != GoModView && v.typ != GoWorkView {
+		return nil, nil
+	}
+	root := ""
+	for dir := v.Root().Path(); ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			root = dir
+			break
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	if root == "" {
+		root = v.folder.Dir.Path()
+	}
+	linked := make(map[string][]string) // folders of modules, both ways
+	files := make(map[string][]string)  // Go files by module
+	var modules []string
+	err := filepath.WalkDir(root, func(path string, d iofs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		dir := filepath.Dir(path)
+		if d.IsDir() {
+			if path != root && (name == "vendor" || name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+				modules = append(modules, path)
+			}
+			return ctx.Err()
+		}
+		if name == "go.mod" {
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return nil
+			}
+			if f, err := modfile.Parse(path, src, nil); err == nil {
+				for _, r := range f.Replace {
+					if r.New.Version == "" {
+						to := filepath.FromSlash(r.New.Path)
+						if !filepath.IsAbs(to) {
+							to = filepath.Join(dir, to)
+						}
+						linked[dir] = append(linked[dir], to)
+						linked[to] = append(linked[to], dir)
+					}
+				}
+			}
+		} else if strings.HasSuffix(name, ".go") {
+			// The innermost module is the last one seen above the file.
+			for _, m := range slices.Backward(modules) {
+				if dir == m || strings.HasPrefix(dir, m+string(filepath.Separator)) {
+					files[m] = append(files[m], path)
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var todo []string
+	seen := make(map[string]bool)
+	for mod := range v.workspaceModFiles.All() {
+		dir := mod.DirPath()
+		seen[dir] = true
+		todo = append(todo, linked[dir]...)
+	}
+	var out []*SemadexBuild
+	covered := []*viewDefinition{v.viewDefinition}
+	for len(todo) > 0 {
+		dir := todo[0]
+		todo = todo[1:]
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		todo = append(todo, linked[dir]...)
+		uri := protocol.URIFromPath(filepath.Join(dir, "go.mod"))
+		if slices.ContainsFunc(covered, func(d *viewDefinition) bool { return d.workspaceModFiles.Contains(uri) }) {
+			continue
+		}
+		if !slices.ContainsFunc(files[dir], func(path string) bool {
+			uri := protocol.URIFromPath(path)
+			fh, err := s.ReadFile(ctx, uri)
+			if err != nil {
+				return false
+			}
+			src, err := fh.Content()
+			return err == nil && wanted(uri, src)
+		}) {
+			continue
+		}
+		b, err := s.semadexModule(ctx, v, uri)
+		if err != nil {
+			return nil, err
+		}
+		if b != nil {
+			covered = append(covered, b.def)
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
+// semadexModule returns the build of the module with that go.mod, or nil if it can't be loaded.
+func (s *Session) semadexModule(ctx context.Context, v *View, uri protocol.DocumentURI) (*SemadexBuild, error) {
+	folder := *v.folder
+	folder.Dir = uri.Dir()
+	fh, err := s.ReadFile(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	def, err := defineView(ctx, s, &folder, fh) // for the file, or a go.work above it would be taken
+	if err != nil {
+		return nil, err
+	}
+	if !def.workspaceModFiles.Contains(uri) {
+		return nil, nil
+	}
+	return &SemadexBuild{def: def, Module: uri.DirPath()}, nil
 }
 
 // SemadexAlone reports whether the file is a program of its own.
@@ -590,4 +758,17 @@ func (d *viewDefinition) assumeC(ctx context.Context, fs file.Source, uri protoc
 		}
 		return nil
 	})
+}
+
+// SemadexForeign reports whether a file is in a module that this build leaves out, and in no package
+// it uses of that module. To look for its metadata would run go list each time, only to find none.
+func (s *Snapshot) SemadexForeign(ctx context.Context, uri protocol.DocumentURI) bool {
+	s.mu.Lock()
+	known := len(s.meta.ForFile[uri]) > 0
+	s.mu.Unlock()
+	if known || len(s.view.workspaceModFiles) == 0 {
+		return false
+	}
+	mod, err := findRootPattern(ctx, uri.Dir(), "go.mod", s)
+	return err == nil && mod != "" && !s.view.workspaceModFiles.Contains(mod)
 }

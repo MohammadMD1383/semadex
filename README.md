@@ -3,7 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory. Website: https://mohammadmd1383.github.io/semadex/
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go, Rust and Python work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -77,7 +77,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, PHP, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Go, PHP, Python, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -85,7 +85,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP**, **Go** and **Rust**, see [PHP](#php), [Go](#go) and [Rust](#rust).
+- **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
@@ -395,6 +395,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 
 - `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
   it found every one of 1,755 planted compile errors.
+- `check` also warns where a result is used although its call failed, so that it is nil, or before
+  anything looked at the error. It reports little, and that is nearly always right.
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
@@ -413,9 +415,23 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `rename OLD_PATH NEW_PATH` corrects imports, package names that follow their folder, and relative paths
   in `go.mod` and `go.work`, for other systems too. A single file can go to another package: what it and
   the others use of each other gets the right qualifier. That needs exported names and no import cycle,
-  otherwise it says which name is in the way. Moving between modules is refused.
+  otherwise it says which name is in the way.
+- A repository with several modules needs no `go.work`: where they use each other through `replace` with a
+  folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
-  place in the comment above `import "C"` or in the C file.
+  place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
+  have is no error.
+- `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
+  `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
+  that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
+  must be missing in the code.
+  `run replace '${e:error} == ${x:error}' 'errors.Is($e, $x)'` shows what it would change, with the errors that would
+  bring, and `--apply` writes it. Imports, parentheses and comments are taken care of; generated files, and places
+  where a comment would get lost, stay as they are and are listed. A file or folder limits both, and `--at FILE`
+  settles a name such as `rand` that means several packages. Files for other systems and build tags are included.
+- `run dependencies` shows which packages use which, how often and where first, and folders that need each other, which
+  Go allows although packages can't. `--depth 1` sums up folders, `--cycles` shows only the circles. For a package, file
+  or folder it lists what that uses, inside and outside of the project, and what uses it.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
@@ -431,16 +447,18 @@ Known gaps:
 
 - In files that need C for another system, what depends on C names is not checked. In those that merely
   say which systems they are not for, missing names are not reported, since that may be on purpose.
-- Changing a signature refuses where it can't be sure, for example when the result is used inside a
-  larger expression. The message names the place.
+- Changing a signature refuses where it can't be sure, for example when a call whose results change is
+  on the right of `&&` or in the condition of a loop. The message names the place.
+- Moving code to another module adds the libraries it needs to `go.mod`. With a `go.work` file, lines
+  for your own modules are not added, because they find each other without.
 - The debugger runs `go test` of one package, `go run`, and programs that are built already, and
   attaches to running ones. Those are usually optimized, so some variables are missing; build with
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   On macOS it needs Xcode's command line tools, and the system may ask for a password until
   `sudo DevToolsSecurity -enable` has allowed debugging.
-  `eval` can call only functions that the program uses itself, and not on values that live on the
-  stack.
-- Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
+  `eval` can call only functions that the program uses itself, and not those that may keep a pointer
+  to a value on the stack. It says so then.
+- Names of C code are not renamed.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
@@ -549,6 +567,56 @@ Known gaps:
   itself with the arguments it gets.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
+
+## Python
+
+Any project, with or without a `pyproject.toml`. Python itself is needed for tasks only; questions and checks are answered
+by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruff).
+
+- `check` calls something an error only if Python fails on that line whatever the values: a name, module or member
+  that isn't there, a call with too few or too many arguments, code that doesn't parse. A value that contradicts an annotation
+  is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
+  nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
+- `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
+  applies Ruff's fixes and adds missing imports.
+- The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
+  and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
+  `requirements.txt` lists are warnings.
+- Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
+- `rename` changes every use, with the methods that override or are overridden, pytest fixtures, `getattr(x, "name")`,
+  `patch("package.module.name")`, `__all__` and docstrings. It is refused where the new name is taken or would mean something else, and
+  tells the places that it left alone because the type there is unknown. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
+  names in strings and settings that lead to them. A move after which some module couldn't be imported any more, because of a
+  circular import, is refused with the line that would fail.
+- `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
+  overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
+  them down, extract a superclass or a protocol, and delete what nothing uses. Each does all of it, or refuses and names the place
+  in the way. Where the type before a call is unknown, it tells which calls it left alone.
+- `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
+  `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
+- `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
+  packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used
+  unless you add `--public`. What decorators register, frameworks load by its place, and settings or templates name is left out.
+- `run affected-tests` names the tests that can notice a change: of what git shows as changed, since a commit (`--since main`), or
+  of a file or `FILE:LINE`. It follows calls, fixtures, `conftest.py`, overrides and what decorators register, and tells the tests that
+  surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
+  ran the function was missing.
+- `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
+  can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
+  the time, over all threads and processes. Both need nothing installed.
+- `run import-cycles` lists modules that need each other while they load, and which of them fail when they are imported first.
+- `run test` uses pytest, unittest or `manage.py test`, and names the line in your code where each test failed. Folders that
+  hold packages, such as `src`, are on the search path, so nothing has to be installed first.
+- `verify` runs the type checker that the project is set up for: mypy, Pyright, basedpyright, Pyrefly or ty. Without one, it
+  compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
+- `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
+- Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 0.9 GB, of which 0.7 stay, and a repeated one about a second.
+- `debug start -- pytest -k total` stops where a test fails, or at `--at src/shop/cart.py:12`. It works for scripts, `python -m`,
+  pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
+  processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a
+  breakpoint is in it. It is [debugpy](https://github.com/microsoft/debugpy), which comes with the plugin, for Python 3.10 and later.
+- `debug attach PID` needs GDB or LLDB before Python 3.14, and a system that lets one program look into another: on Linux
+  `sysctl kernel.yama.ptrace_scope=0`.
 
 ## Licence
 

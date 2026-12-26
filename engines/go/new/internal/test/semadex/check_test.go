@@ -203,3 +203,76 @@ m_test.go:44 5
 `)
 	})
 }
+
+// Modules that the go.work of the project doesn't name are checked with the rest.
+func TestOtherModules(t *testing.T) {
+	const files = `
+-- go.work --
+go 1.26
+
+use ./a
+-- a/go.mod --
+module example.com/a
+
+go 1.26
+-- a/a.go --
+package a
+
+var A string = 1
+-- a/examples/go.mod --
+module example.com/a/examples
+
+go 1.26
+
+require example.com/a v0.0.0
+
+replace example.com/a => ../
+-- a/examples/x.go --
+package x
+
+import "example.com/a"
+
+var X int = a.A
+-- tools/go.work --
+go 1.26
+
+use (
+	./one
+	./two
+)
+-- tools/one/go.mod --
+module example.com/one
+
+go 1.26
+-- tools/one/one.go --
+package one
+
+var One string = 1
+-- tools/two/go.mod --
+module example.com/two
+
+go 1.26
+-- tools/two/two.go --
+package two
+
+import "example.com/one"
+
+var Two int = one.One
+-- testdata/go.mod --
+module example.com/broken
+
+go 1.26
+-- testdata/x.go --
+package broken
+
+var X int = ""
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+a/a.go:3 cannot use 1 (untyped int constant) as string value in variable declaration
+a/examples/x.go:5 cannot use a.A (variable of type string) as int value in variable declaration
+tools/one/one.go:3 cannot use 1 (untyped int constant) as string value in variable declaration
+tools/two/two.go:5 cannot use one.One (variable of type string) as int value in variable declaration
+`)
+	})
+}

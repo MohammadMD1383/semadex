@@ -42,9 +42,16 @@ pub struct EngineSpec {
     /// Files name their package as in `package a.b` and lie in the folder `a/b` of a source root.
     #[serde(default)]
     pub packages: bool,
+    /// Extensions of files in another language, such as C in a Go project, of which the engine knows
+    /// no more than their errors. They belong to it only below one of `roots`.
+    #[serde(default)]
+    pub checks: Vec<String>,
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,
+    /// One engine for all roots of a project, which use each other: it starts in the folder with all of them.
+    #[serde(default)]
+    pub together: bool,
     /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
     #[serde(default)]
     pub watch: Vec<String>,
@@ -113,9 +120,9 @@ fn default_load_timeout() -> u64 {
 pub struct TaskSpec {
     /// `build`, `test`, `lint`, `verify`, `format`, or a name of the plugin's own.
     pub name: String,
-    /// The task applies when this file exists in the project root. The first match wins.
-    #[serde(default)]
-    pub when: Option<String>,
+    /// The task applies when this file, or one of these, exists in the project root. The first match wins.
+    #[serde(default, deserialize_with = "one_or_more")]
+    pub when: Vec<String>,
     #[serde(default)]
     pub command: Vec<String>,
     /// Instead of a command: the engine that does it, asked with `semadex/task`.
@@ -205,6 +212,19 @@ fn fill(v: &toml::Value, whole: &dyn Fn(&str) -> Option<serde_json::Value>, part
     }
 }
 
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Given {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Given::deserialize(d)? {
+        Given::One(s) => vec![s],
+        Given::More(all) => all,
+    })
+}
+
 /// Whether a folder has a file, or for `*.php` any file with that ending.
 fn holds(dir: &Path, when: &str) -> bool {
     let Some(ending) = when.strip_prefix('*') else { return dir.join(when).exists() };
@@ -245,7 +265,7 @@ impl TaskSpec {
     /// The tasks this one stands for in a folder of a project. What says which build tool the
     /// project has, such as a lock file, can also be in the root.
     pub fn in_project(&self, root: &Path, dir: &Path) -> Vec<TaskSpec> {
-        if self.when.as_ref().is_some_and(|w| !holds(dir, w) && !holds(root, w)) {
+        if !self.when.is_empty() && !self.when.iter().any(|w| holds(dir, w) || holds(root, w)) {
             return Vec::new();
         }
         let Some(file) = &self.scripts else { return vec![self.clone()] };
@@ -264,6 +284,10 @@ impl EngineSpec {
         // A whole name, such as `Cargo.toml`, goes before an extension.
         let part = |p: Option<&std::ffi::OsStr>| self.languages.get(p?.to_str()?).map(String::as_str);
         part(path.file_name()).or_else(|| part(path.extension()))
+    }
+
+    pub fn only_checks(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|e| self.checks.iter().any(|c| e == c.as_str()))
     }
 
     /// The manifest's options with `{stubs}` filled in.
@@ -384,6 +408,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.php"), "").unwrap();
         assert!(holds(&dir, "*.php") && holds(&dir, "a.php"));
+        let of = |when: &str| {
+            let text = format!("schema=1\nid='x'\nname='X'\nversion='1'\n[[task]]\nname='t'\ncommand=['c']\nwhen={when}");
+            !parse(&text, &dir).unwrap().tasks[0].in_project(&dir, &dir).is_empty()
+        };
+        assert!(of("'a.php'") && of("['b.php', 'a.php']") && !of("['b.php', 'c.php']"));
         assert!(!holds(&dir, "*.js") && !holds(&dir.join("sub"), "*.php") && !holds(&dir.join("none"), "*.php"));
         std::fs::remove_dir_all(dir).unwrap();
     }

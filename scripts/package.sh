@@ -58,6 +58,11 @@ for part; do
                     licences "engines/rust/$e" >> "$dir/THIRD-PARTY.txt"
                 done
             fi
+            if [ "$part" = python ]; then
+                cp engines/python/ruff/LICENSE "$dir/LICENSE-ruff"
+                cp engines/python/debugpy/LICENSE "$dir/LICENSE-debugpy"
+                cp engines/python/ruff/crates/ty_vendored/vendor/typeshed/LICENSE "$dir/LICENSE-typeshed"
+            fi
             name=semadex-plugin-$part-$platform
             ;;
     esac

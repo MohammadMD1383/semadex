@@ -9,6 +9,7 @@ notes = [
   '''`semadex run nil` follows nil values through functions and packages. It doesn't see every guard, so take its list as places to look at.''',
   '''`semadex check` also finds files, connections and responses that are not closed on every path, and `fixes` closes them.''',
   '''To change a signature, use `fixes` on the function's name, with all parameters in parentheses and the results: `semadex fixes store/cart.go:12:Total --pick 1 --name '(strict bool = false, items []string) (int, error)'` adds one, for which callers pass false.''',
+  '''`semadex run find 'fmt.Errorf($*args)'` finds code by its shape, and `semadex run replace '${e:error} == ${x:error}' 'errors.Is($e, $x)'` rewrites it by meaning. It compiles the result first; add `--apply` to write it.''',
   '''After renaming a method or field, search for `.OldName` in templates: many that are strings in Go code, or loaded by a function of the project, are not followed, and neither `check` nor `verify` sees them fail.''',
   '''`semadex run affected-tests` names every test that could reach the changed lines, which can be most of them. To learn which tests really run one function, use a coverage profile per test.''',
   '''Moving a file to another package with `semadex rename store/cart.go shop/cart.go` corrects imports and qualifiers. It refuses where names are not exported or packages would import each other.''',
@@ -19,7 +20,10 @@ id = "go"
 command = ["{plugin}/bin/semadex-go"]
 languages = { go = "go", mod = "go.mod", work = "go.work", s = "go.s", tmpl = "tmpl", gotmpl = "tmpl", gohtml = "tmpl", html = "tmpl" }
 shared = ["tmpl", "gotmpl", "gohtml", "html"]
+checks = ["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "m", "mm"]
 roots = ["go.work", "go.mod"]
+# Modules of one repository often use each other through `replace`.
+together = true
 watch = ["go.sum", "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.m", "*.mm", "go.work.sum", "modules.txt"]
 exclude = ['/vendor/', '/testdata/', '/node_modules/']
 check = "complete"
@@ -280,6 +284,21 @@ show = true
 name = "unused"
 engine = "go"
 about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what only other modules could use"
+
+[[task]]
+name = "dependencies"
+engine = "go"
+about = "[PACKAGE|PATH..] [--depth N] [--cycles]: which packages use which, and folders that need each other; for a package or file what it uses and what uses it"
+
+[[task]]
+name = "find"
+engine = "go"
+about = "'PATTERN' [PATH..] [--at FILE]: code of a shape, such as '$a.Close()' or 'fmt.Errorf($*args)'"
+
+[[task]]
+name = "replace"
+engine = "go"
+about = "'PATTERN' 'NEW' [PATH..] [--at FILE] [--apply]: rewrite code of a shape, such as '${e:error} == ${x:error}' 'errors.Is($e, $x)'"
 
 [[task]]
 name = "affected-tests"

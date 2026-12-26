@@ -81,10 +81,12 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+together = true                           # optional: one engine for all roots of a project, started in the innermost folder with all of them
 restart = ["build/compile_commands.json"]  # paths below the root that the engine reads only when it starts: a change starts a new one
 open-first = true                         # the engine reads the project only when a file is opened, so open one first
 open-changed = true                       # the engine hears of changes only in open files, so open what changed; after many, or when a file is gone, a new one starts
 shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
+checks = ["c", "h"]                       # other files below a root in which `check` finds errors, and nothing more
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
@@ -95,7 +97,8 @@ stubs = { from = "other-engine", request = "x/stubs", files = ["ext"] }   # see 
 
 [[task]]                # any number
 name = "test"                             # build, test, lint, format, verify, or your own
-when = "go.mod"                           # only if this file is in the project root; "*.php" is any with that ending
+when = "go.mod"                           # only if this file is in the project root; "*.php" is any with that ending,
+                                          # and ["go.mod", "go.work"] one of several
 command = ["go", "test", "./..."]
 problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
 details = 3                               # optional: lines after a problem that belong to it

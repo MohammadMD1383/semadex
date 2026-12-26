@@ -27,7 +27,7 @@ func (s *server) WillRenameFiles(ctx context.Context, params *protocol.RenameFil
 	}
 	defer release()
 	changes, err := golang.SemadexMove(ctx, snapshot, from.Path(), to.Path(), func(wanted func(protocol.DocumentURI, []byte) bool, do func(*cache.Snapshot) error) error {
-		builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+		builds, err := s.elsewhere(ctx, snapshot, wanted)
 		if err != nil {
 			return err
 		}

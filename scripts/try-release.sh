@@ -25,6 +25,7 @@ for plugin; do
             printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2024"\n' > Cargo.toml
             echo 'pub static WRONG: u32 = "text";' > $file
             ;;
+        python) file=a.py; printf 'def f(n):\n    return n\n\n\nf()\n' > $file ;;
     esac
     echo "== $plugin"
     out=$("$SEMADEX_BIN/semadex" check "$file" 2>&1) || true

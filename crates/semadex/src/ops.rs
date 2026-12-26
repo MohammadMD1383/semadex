@@ -255,13 +255,13 @@ impl Call<'_> {
         Ok(json!({"items": items, "total": total}))
     }
 
-    fn paths(&self) -> Result<Vec<PathBuf>> {
+    fn paths(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         let given = self.params["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
         let mut out = Vec::new();
         for g in given {
             let dir = [self.cwd().join(g), self.ws.root.join(g)].into_iter().find_map(|d| d.canonicalize().ok().filter(|d| d.is_dir()));
             match dir {
-                Some(d) => out.extend(self.ws.source_files().into_iter().filter(|f| f.starts_with(&d))),
+                Some(d) => out.extend(all(self.ws).into_iter().filter(|f| f.starts_with(&d))),
                 None => out.push(self.ws.resolve_path(g, self.cwd())?),
             }
         }
@@ -694,6 +694,8 @@ impl Call<'_> {
             Some(expr) => {
                 let content = s.open(&place.path)?;
                 let at = text::offset(&content, &text::position(place.line, 0));
+                let indent = text::indent_at(&content, at);
+                let expr = &format!("{indent}{}", expr.replace('\n', &format!("\n{indent}")));
                 let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
                 let row = place.line + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
@@ -795,21 +797,22 @@ impl Call<'_> {
     }
 
     /// Files named by the call, those git says changed, or all of them.
-    fn chosen_files(&self) -> Result<Vec<PathBuf>> {
+    /// The files a query is about; `all` lists those it can be about.
+    fn chosen_files(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         if self.flag("changed") {
-            return self.changed_files();
+            return self.changed_files(all);
         }
-        let named = self.paths()?;
+        let named = self.paths(all)?;
         if !named.is_empty() {
             return Ok(named);
         }
         if self.flag("all") {
-            return Ok(self.ws.source_files());
+            return Ok(all(self.ws));
         }
         Err(Error::usage("name files or folders, or pass --changed or --all"))
     }
 
-    fn changed_files(&self) -> Result<Vec<PathBuf>> {
+    fn changed_files(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         let names = |args: &[&str]| Ok(git(&self.ws.root, args)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>());
         let base = self.str("base").unwrap_or("HEAD");
         if base.starts_with('-') {
@@ -817,12 +820,12 @@ impl Call<'_> {
         }
         let mut changed = names(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
         changed.extend(names(&["ls-files", "--others", "--exclude-standard", "-z"])?);
-        let ours = self.ws.source_files();
+        let ours = all(self.ws);
         Ok(changed.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
     }
 
     fn check(&self) -> Result<Value> {
-        let files = self.chosen_files()?;
+        let files = self.chosen_files(Workspace::checked_files)?;
         // Elsewhere a mistake in the settings only means that there are none.
         let _ = self.settings.set(Settings::of(&self.ws.root)?);
         let floor = severity_rank(self.str("severity").unwrap_or("warning"))?;
@@ -837,7 +840,7 @@ impl Call<'_> {
         for f in &files {
             // Trying again takes a walk through the whole project, for each file.
             let engine = self.ws.engine_of(f);
-            let known = if missing.contains(&engine) { None } else { Some(self.ws.session_for_known(f, &mut synced)) };
+            let known = if missing.contains(&engine) { None } else { Some(self.ws.checker_for(f, &mut synced)) };
             let s = match known {
                 Some(Ok(s)) => s,
                 None => {
@@ -1477,7 +1480,7 @@ impl Call<'_> {
     fn format(&self) -> Result<Value> {
         let mut synced = Vec::new();
         let mut plan = Plan::default();
-        for f in self.chosen_files()? {
+        for f in self.chosen_files(Workspace::source_files)? {
             let s = self.ws.session_for_known(&f, &mut synced)?;
             self.require(&s, "documentFormattingProvider")?;
             let content = s.open(&f)?;
@@ -1492,7 +1495,7 @@ impl Call<'_> {
     fn imports(&self) -> Result<Value> {
         let mut synced = Vec::new();
         let mut plan = Plan::default();
-        for f in self.chosen_files()? {
+        for f in self.chosen_files(Workspace::source_files)? {
             let s = self.ws.session_for_known(&f, &mut synced)?;
             self.require(&s, "codeActionProvider")?;
             let content = s.open(&f)?;
