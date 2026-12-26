@@ -276,6 +276,11 @@ impl Session {
         self.client.request(method, params)
     }
 
+    /// For a question about many files, which takes longer than others.
+    pub fn query_within(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+        self.client.request_within(method, params, limit)
+    }
+
     /// Diagnostics of the whole project in one request, by URI. `None` if the engine can't.
     /// `files` are the ones that matter; an engine may tell about others as well. `None` stands for a
     /// file that the language's own tools ignore.

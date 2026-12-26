@@ -336,6 +336,8 @@ impl Workspace {
             }
         }
         out.extend(others);
+        // Those of plugins go first.
+        out.extend(crate::plugin::own_tasks().into_iter().filter(|t| !seen.contains(&t.name)));
         out
     }
 

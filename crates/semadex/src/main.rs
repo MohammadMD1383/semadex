@@ -119,6 +119,17 @@ enum Cmd {
     /// Subtypes
     #[command(alias = "subtypes")]
     Subs(At),
+    /// Where a value comes from and where it goes, through assignments, parameters and returns
+    #[command(alias = "dataflow")]
+    Flow {
+        at: String,
+        /// Only where it comes from
+        #[arg(long)]
+        from: bool,
+        /// Only where it goes
+        #[arg(long)]
+        to: bool,
+    },
     /// Commits that changed a declaration, through renames and moves
     #[command(alias = "log")]
     History {
@@ -398,6 +409,7 @@ fn request(c: Cmd) -> Result<(&'static str, Value)> {
         Cmd::Subs(a) => ("subs", at(a)),
         Cmd::Check { files, severity, .. } => ("check", with(files.json(), json!({"severity": severity}))),
         Cmd::Fixes { at, pick, name, apply } => ("fixes", json!({"at": at, "pick": pick, "name": name, "apply": apply})),
+        Cmd::Flow { at, from, to } => ("flow", json!({"at": at, "from": from, "to": to})),
         Cmd::History { at, patch } => ("history", json!({"at": at, "patch": patch})),
         Cmd::Trace { file } => ("trace", json!({"text": trace(file)?})),
         Cmd::Rename { at, to, apply } => ("rename", json!({"at": at, "to": to, "apply": apply})),

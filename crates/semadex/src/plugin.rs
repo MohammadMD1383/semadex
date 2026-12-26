@@ -115,6 +115,18 @@ fn default_load_timeout() -> u64 {
     300
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoreTask {
+    Dependencies,
+    Unused,
+    AffectedTests,
+    Coverage,
+    Profile,
+    /// Of every language, so it is no plugin's.
+    Duplicates,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TaskSpec {
@@ -128,6 +140,10 @@ pub struct TaskSpec {
     /// Instead of a command: the engine that does it, asked with `semadex/task`.
     #[serde(default)]
     pub engine: Option<String>,
+    /// With `engine`: semadex does it itself, for the languages of that engine. `dependencies` reads `package` and
+    /// `import` of Java and Kotlin.
+    #[serde(default)]
+    pub core: Option<CoreTask>,
     /// The engine can do it before it has loaded the project.
     #[serde(default)]
     pub early: bool,
@@ -180,6 +196,17 @@ pub struct DebuggerSpec {
     /// is the number of the process, and `{cwd}` the folder.
     #[serde(default)]
     pub attach: Option<toml::Table>,
+}
+
+/// What semadex does for every language.
+pub fn own_tasks() -> Vec<TaskSpec> {
+    let about = "Code that repeats, also with other names in it: [PATH..] [--changed [--base REV]] [--tokens N], by default from 75 words and signs on";
+    let one = toml::toml! {
+        name = "duplicates"
+        core = "duplicates"
+        about = about
+    };
+    vec![one.try_into().expect("a fixed task")]
 }
 
 impl DebuggerSpec {
@@ -334,6 +361,9 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
         }
     }
     for t in &p.tasks {
+        if t.core.is_some_and(|c| c == CoreTask::Duplicates || t.engine.is_none()) {
+            return Err(bad(format!("task `{}`: `core` takes \"dependencies\", \"unused\" or \"affected-tests\", and needs an engine", t.name)));
+        }
         match &t.engine {
             None if t.command.is_empty() => return Err(bad(format!("task `{}` has no command", t.name))),
             Some(_) if !t.command.is_empty() => return Err(bad(format!("task `{}` has a command and an engine", t.name))),

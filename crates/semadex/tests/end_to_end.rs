@@ -305,6 +305,25 @@ fn results_name_their_project() {
 }
 
 #[test]
+fn a_value_is_followed_through_the_project() {
+    let p = Project::new();
+    p.write("a.toy", "def one\nuse one = 5\n");
+    assert_eq!(p.ok(&["flow", "one", "--from"]), "It comes from:\n  a.toy:2:11  assigned: a constant `5`  | use one = 5\n");
+    p.write("b.toy", "use one\n");
+    assert_eq!(p.ok(&["flow", "one", "--to"]), "It goes to:\n  b.toy:1:5  computed with  | use one\n");
+}
+
+#[test]
+fn duplicated_code_is_found() {
+    let p = Project::new();
+    let code = "def add ( a b ) { use a use b\n call c ( 1 2 )\n call d ( 3 4 )\n call e ( 5 6 )\n call f\n}\n";
+    p.write("a.toy", code);
+    p.write("b.toy", &format!("def z\n\n{code}"));
+    assert_eq!(p.ok(&["run", "duplicates", "--tokens", "20"]), "6 lines, 2 times:\n  a.toy:1-6\n  b.toy:3-8\n");
+    assert_eq!(p.ok(&["run", "duplicates"]), "no code repeats\n");
+}
+
+#[test]
 fn the_project_chooses_its_checks() {
     let p = Project::new();
     p.write("a.toy", "use nothing\n");
@@ -360,7 +379,7 @@ fn the_scripts_of_a_project_are_tasks() {
     p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
     // A plugin's own `verify` comes before the script of that name.
     let tasks = p.ok(&["tasks"]);
-    assert!(tasks.starts_with("verify  sh -c echo a.toy:2: bad; exit 3\n") && tasks.ends_with("\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n"), "{tasks}");
+    assert!(tasks.starts_with("verify  sh -c echo a.toy:2: bad; exit 3\n") && tasks.contains("\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\nduplicates  "), "{tasks}");
     assert_eq!(tasks.matches("verify").count(), 1);
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
     std::fs::create_dir_all(p.root.join("packages/a")).unwrap();
@@ -477,6 +496,11 @@ fn a_program_that_runs_already_is_debugged_and_let_go() {
     p.write("c.toy.runs-on", "still there");
     p.ok(&["debug", "stop"]);
     assert_eq!(p.read("c.toy.runs-on"), "still there");
+    // The reason comes at once, not when the wait for the debugger ends.
+    let asked = std::time::Instant::now();
+    let (code, _, err) = p.run(&["debug", "attach", "404", "--at", "c.toy:2"]);
+    assert_eq!((code, err.contains("no such toy")), (1, true), "{err}");
+    assert!(asked.elapsed().as_secs() < 15, "{:?}", asked.elapsed());
 }
 
 #[test]

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Runs git in a folder and gives what it prints.
@@ -17,6 +17,16 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
         return Err(Error::usage(format!("git: {}", String::from_utf8_lossy(&o.stderr).trim())));
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The files that differ from a revision, new ones too.
+pub fn changed(root: &Path, base: &str) -> Result<Vec<PathBuf>> {
+    if base.starts_with('-') {
+        return Err(Error::usage(format!("`{base}` is not a git revision")));
+    }
+    let mut names = git(root, &["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
+    names += &git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    Ok(names.split('\0').filter(|n| !n.is_empty()).map(|n| root.join(n)).collect())
 }
 
 /// A commit, with the lines of the declaration in it.

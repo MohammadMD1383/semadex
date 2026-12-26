@@ -1522,7 +1522,7 @@ impl<'db> Inferrer<'db> {
                 seen.push(location);
             }
         }
-        candidates
+        let mut shaped: Vec<Shaped> = candidates
             .into_iter()
             .filter(|candidate| takes_type_arguments(candidate, call.type_arguments))
             .filter_map(|candidate| {
@@ -1532,7 +1532,20 @@ impl<'db> Inferrer<'db> {
                     parameter_of,
                 })
             })
-            .collect()
+            .collect();
+        // semadex: one that this code can't see is meant only when there is no other.
+        if shaped.len() > 1 {
+            let is_hidden = |shaped: &Shaped| {
+                let location = shaped.candidate.callable.location();
+                self.is_private_elsewhere(location) || self.is_protected_elsewhere(location)
+            };
+            let hidden: Vec<bool> = shaped.iter().map(is_hidden).collect();
+            if hidden.contains(&false) {
+                let mut hidden = hidden.into_iter();
+                shaped.retain(|_| hidden.next() == Some(false));
+            }
+        }
+        shaped
     }
 
     /// The call resolved among one level's shaped candidates: the only one

@@ -12,6 +12,7 @@ $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ npm test 2>&1 | semadex trace
 $ semadex history 'Cart#total' --patch
+$ semadex flow src/cart.ts:12:total --from
 $ semadex rename 'User#key' keyName --apply
 $ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify
@@ -77,7 +78,8 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, Python, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Java, Kotlin, Go, Rust, Python, Node.js, Deno and Chrome, and `debug stop`
+lets that one go on.
 
 Works for:
 
@@ -85,6 +87,8 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+  `debug attach PID` joins a JVM that was started with
+  `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`, also from `JAVA_TOOL_OPTIONS`.
 - **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
@@ -102,6 +106,21 @@ Works for:
 - **Playwright and Puppeteer**: `debug start --at src/App.tsx:27 -- npx playwright test --timeout 0` stops in
   the test and in the code of the page it drives. The same for `next dev` and other servers, for the code
   that runs in them.
+
+## Duplicated code
+
+`semadex run duplicates` finds code that repeats, in one file or across files of all languages, also where names and
+constants differ, and says which name stands for which. It lists first what is worth most to write once.
+`--changed` tells only of files changed in git, a folder or file only of what is in there, and `--tokens 40` also finds
+shorter pieces. It reads text, not types, and takes a second or so for a large project.
+
+## Where a value comes from
+
+`semadex flow src/cart.ts:12:total` follows a variable, field, parameter or the result of a function through the whole
+project, in every language: what is assigned, passed and returned, as a tree with one line of code for each step.
+`--from` shows only where the value comes from, `--to` only where it goes. The engine says what each name means, so
+overloads and overrides are told apart. It ends where a value is computed, enters a library or is put in a collection,
+and says so. It does not weigh conditions: it lists every way the value can take, not those of one run.
 
 ## Several projects in one folder
 
@@ -153,11 +172,16 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 
 ## Java and Kotlin libraries
 
-Questions about the libraries of a project, or about any jar or Maven coordinates, are tasks.
+Questions about the packages of a project, its libraries, or any jar or Maven coordinates are tasks.
 `semadex tasks` lists them with their arguments.
 
 | task | answers |
 |---|---|
+| `dependencies` | which modules and packages of the project use which, how often and where first, and packages that need each other, by the shortest circle; for one package, folder or file what it uses and what uses it. `--cycles` fails if there are any, for CI. It goes by the names in the code of both languages, so a type that is only inferred doesn't count |
+| `unused` | code of the project that nothing uses, and code that only tests use. What an annotation, a configuration file or a text in the code may call counts as used, and so does the public code of modules that are published; `--public` lists that too |
+| `affected-tests` | the tests that can notice what git shows as changed (`--since main` for a branch), or a change of `src/Cart.java:12`, nearest first, with the Gradle or Maven command that runs them. It goes through all callers and overrides, so for code that everything uses it names most tests |
+| `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them; `--all` runs all, and what follows `--` goes to Gradle or Maven. The project needs no setup: JaCoCo's agent (900 KB, fetched once from Maven Central) is added from outside. An `inline` function of Kotlin can count as never run, since its code is in its callers |
+| `profile` | which functions and lines take the time, make objects and wait for locks: `run profile java -jar shop.jar`, `run profile ./gradlew run`, `run profile test CartTest`, or `run profile 4711` for a JVM that runs already. `--seconds 10` in front ends a server, or says how long to watch one. Flight Recorder takes the samples, which every JVM from Java 11 on has |
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
 | `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |

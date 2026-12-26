@@ -115,6 +115,8 @@ engine = "go"                             # the id of an engine of this plugin, 
 about = "OLD NEW: what changed between two versions of a library"   # shown in the list of tasks
 early = true                              # optional: the engine can do it while it still loads the project
 anywhere = true                           # optional: it needs no project, such as a question about a library
+core = "dependencies"                     # optional: semadex answers in place of the engine; also "unused",
+                                          # "affected-tests", "coverage" and "profile". They know Java and Kotlin only
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so

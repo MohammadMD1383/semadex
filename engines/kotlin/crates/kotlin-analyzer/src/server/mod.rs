@@ -28,6 +28,7 @@ mod semantic_tokens;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod uses;
 mod workspace_builds;
 
 use std::path::PathBuf;
@@ -2630,6 +2631,7 @@ const KNOWN_METHODS: &[&str] = &[
     "textDocument/diagnostic",
     "workspace/diagnostic",
     java_stubs::METHOD,
+    uses::METHOD,
     "workspace/executeCommand",
     "workspace/willRenameFiles",
     "textDocument/prepareTypeHierarchy",

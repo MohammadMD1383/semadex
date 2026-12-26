@@ -362,7 +362,7 @@ fn check(dir: &Path) -> Result<Plugin> {
     Ok(p)
 }
 
-fn download(url: &str, to: &Path) -> Result<()> {
+pub fn download(url: &str, to: &Path) -> Result<()> {
     // Only these, so a redirect can't lead to a file of this machine.
     let from = ["file", "http"].iter().find(|s| url.starts_with(&format!("{s}://"))).map_or("=https".into(), |s| format!("={s}"));
     let mut c = Command::new("curl");

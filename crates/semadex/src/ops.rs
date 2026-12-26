@@ -1,15 +1,22 @@
 //! What semadex can do. Every operation takes JSON and returns JSON; the CLI and the MCP
 //! server are two ways to call them.
 
+use crate::affected;
+use crate::coverage;
+use crate::dependencies;
+use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
-use crate::history::{self, git};
+use crate::flow::{Flow, Knows, Spot};
+use crate::history;
 use crate::memory;
-use crate::plugin::Coverage;
+use crate::plugin::{CoreTask, Coverage};
+use crate::profile;
 use crate::session::{self, Session};
 use crate::settings::{Level, Settings};
 use crate::stubs;
 use crate::text;
+use crate::unused;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
@@ -121,6 +128,7 @@ impl Call<'_> {
             "check" => self.check(),
             "fixes" => self.fixes(),
             "rename" => self.rename(),
+            "flow" => self.flow(),
             "history" => self.history(),
             "trace" => crate::trace::find(self.ws, self.need("text")?, self.cwd(), self.limit()),
             "format" => self.format(),
@@ -666,6 +674,46 @@ impl Call<'_> {
         history::or_none(v, self.need("at")?)
     }
 
+    fn flow(&self) -> Result<Value> {
+        let (_, place, _) = self.at()?;
+        let content = session::read(&place.path)?;
+        let line = text::line(&content, place.line).unwrap_or("");
+        let at = (place.path.clone(), place.line + 1, text::from_utf16(line, place.character));
+        // Each way gets its share.
+        let one = self.flag("from") != self.flag("to");
+        let mut flow = Flow::new(self, if one { self.limit() } else { self.limit().div_ceil(2) });
+        let mut v = json!({"path": self.ws.shown(&at.0), "line": at.1, "col": at.2});
+        let mut any = false;
+        for (key, back) in [("from", true), ("to", false)] {
+            if one && !self.flag(key) {
+                continue;
+            }
+            let way = flow.follow(&at, back)?.unwrap_or_default();
+            any |= way["steps"].as_array().is_some_and(|s| !s.is_empty());
+            v[key] = way["steps"].clone();
+            if way["more"] == json!(true) {
+                v["more"] = json!(true);
+            }
+        }
+        if !any {
+            return Err(Error::not_found(format!("nothing gives `{}` a value that can be followed, or takes it", self.need("at")?)));
+        }
+        Ok(v)
+    }
+
+    /// Asks one operation about one place.
+    fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
+        let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.answer(op);
+        let all = match answer {
+            Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
+            Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let spot = |i: &Value| Some((self.ws.root.join(i["path"].as_str()?), i["line"].as_u64()? as usize, i["col"].as_u64()? as usize));
+        Ok(all.iter().filter_map(spot).filter(|s| s.0.starts_with(&self.ws.root)).collect())
+    }
+
     /// A file as its engine has it, with its symbols.
     fn read(&self, path: &Path) -> Result<(Arc<Session>, String, Value)> {
         let s = self.ws.session_for(path)?;
@@ -813,15 +861,9 @@ impl Call<'_> {
     }
 
     fn changed_files(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-        let names = |args: &[&str]| Ok(git(&self.ws.root, args)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>());
-        let base = self.str("base").unwrap_or("HEAD");
-        if base.starts_with('-') {
-            return Err(Error::usage(format!("`{base}` is not a git revision")));
-        }
-        let mut changed = names(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
-        changed.extend(names(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        let changed = history::changed(&self.ws.root, self.str("base").unwrap_or("HEAD"))?;
         let ours = all(self.ws);
-        Ok(changed.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
+        Ok(changed.into_iter().filter(|p| ours.contains(p)).collect())
     }
 
     fn check(&self) -> Result<Value> {
@@ -1524,6 +1566,20 @@ impl Call<'_> {
         let t = self.ws.task(self.need("task")?)?;
         let args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        if let Some(own) = t.core {
+            let begin = Instant::now();
+            let mut v = match own {
+                CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
+                CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
+            };
+            v["task"] = json!(t.name);
+            v["seconds"] = json!((begin.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+            return Ok(v);
+        }
         let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
@@ -1579,6 +1635,24 @@ impl Call<'_> {
             .collect();
         json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
             "memory_mb": memory::of(std::process::id()), "memory_limit_mb": memory::limit(), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
+    }
+}
+
+impl Knows for Call<'_> {
+    fn declared(&self, at: &Spot) -> Result<Option<Spot>> {
+        Ok(self.ask("def", at)?.into_iter().next())
+    }
+
+    fn used(&self, at: &Spot) -> Result<Vec<Spot>> {
+        self.ask("refs", at)
+    }
+
+    fn implemented(&self, at: &Spot) -> Result<Vec<Spot>> {
+        self.ask("impl", at)
+    }
+
+    fn shown(&self, path: &Path) -> String {
+        self.ws.shown(path)
     }
 }
 
