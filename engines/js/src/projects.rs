@@ -267,7 +267,6 @@ impl Projects {
         self.loaded.insert(config.to_owned());
     }
 
-    /// Forgets what `didChangeWatchedFiles` may have made untrue.
     /// After packages came or went. Gives the package.json files.
     pub fn forget(&mut self) -> Vec<PathBuf> {
         self.files = None;
@@ -276,6 +275,7 @@ impl Projects {
         pnp::manifests()
     }
 
+    /// Forgets what `didChangeWatchedFiles` may have made untrue.
     pub fn changed(&mut self, changes: &[Value]) -> bool {
         self.done.clear();
         let json = |c: &Value| c["uri"].as_str().is_some_and(|u| u.ends_with(".json"));

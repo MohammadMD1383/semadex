@@ -135,7 +135,10 @@ impl Engine {
             let packages = self.projects.lock().unwrap().forget();
             self.looked.store(false, Ordering::Release);
             pnp::load(self.root(), &[]);
-            self.notify("workspace/didChangeWatchedFiles", json!({"changes": packages.iter().map(|p| json!({"uri": text::uri(p), "type": 2})).collect::<Vec<_>>()}));
+            // Any module can be another one now. From 1,000 changes on, tsrs looks at everything again.
+            let others = (0..=1000).map(|n| self.root().join(format!(".yarn/unplugged/{n}.json")));
+            let changes: Vec<Value> = packages.into_iter().chain(others).map(|p| json!({"uri": text::uri(&p), "type": 2})).collect();
+            self.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
         }
         if self.looked.load(Ordering::Acquire) {
             return;
