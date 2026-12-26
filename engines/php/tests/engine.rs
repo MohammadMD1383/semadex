@@ -892,6 +892,7 @@ fn code_that_can_not_do_what_it_was_written_for_is_told() {
         ("$x = ['a' => 1, 'b' => 2, 'a' => 3];", "duplicate_array_key"),
         ("$x = [1 => 1, '1' => 2];", "duplicate_array_key"),
         ("$x = [1 => 1, '01' => 2, '1.5' => 3, $a => 4, f() => 5, f() => 6];", ""),
+        (r#"$x = ["\xFE" => 1, "\xFF" => 2, "\xFE\xFF" => 3];"#, ""),
         ("if ($a === 'a b') {} elseif ($a === 'a b') {}", "duplicate_condition"),
         ("if ($a === ' ') {} elseif ($a === '') {} elseif (f($a)) {} elseif (f($a)) {}", ""),
         ("if ($a === 1) {} elseif ($a = f()) {} elseif ($a === 1) {}", ""),

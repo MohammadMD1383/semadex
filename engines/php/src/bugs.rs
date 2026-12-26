@@ -267,17 +267,19 @@ impl<'arena> Finder<'_, 'arena> {
             let Some(key) = e.get_key() else {
                 continue;
             };
-            if !self.pure(key) {
+            // A file in another encoding has lost what tells its keys apart.
+            if !self.pure(key) || self.code(key).contains('\u{fffd}') {
                 continue;
             }
             // PHP turns `'1'`, `true` and `1.5` into the key 1.
             let form = match bare(key) {
                 Expression::Literal(l) => match l {
                     Literal::Integer(i) => i.value.map_or_else(|| self.form(key), |v| v.to_string()),
-                    Literal::String(s) => match s.value.map(text_of) {
-                        Some(v) if v.parse::<i64>().is_ok_and(|n| n.to_string() == v) => v.into_owned(),
-                        Some(v) => format!("'{v}"),
-                        None => self.form(key),
+                    Literal::String(s) => match s.value.map(std::str::from_utf8) {
+                        Some(Ok(v)) if v.parse::<i64>().is_ok_and(|n| n.to_string() == v) => v.to_owned(),
+                        Some(Ok(v)) => format!("'{v}"),
+                        // Bytes that are no text, such as "\xFE".
+                        _ => self.form(key),
                     },
                     Literal::True(_) => "1".into(),
                     Literal::False(_) => "0".into(),
