@@ -326,7 +326,7 @@ impl Types<'_> {
             && tree.package.to_string() == "kotlin"
     }
 
-    pub(super) fn same_signature(&self, nearer: &Member, farther: &Member) -> bool {
+    pub(crate) fn same_signature(&self, nearer: &Member, farther: &Member) -> bool {
         match (
             self.erased_signature(nearer),
             self.erased_signature(farther),

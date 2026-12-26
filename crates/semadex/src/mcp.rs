@@ -77,8 +77,8 @@ const TOOLS: [Tool; 14] = [
     },
     Tool {
         name: "related",
-        about: "Code related to a symbol: usages (refs), callers, callees, implementations (impl), supertypes (supers), subtypes (subs), commits that changed it (history).",
-        schema: || schema(json!({"at": text(AT), "what": choice(&["refs", "callers", "callees", "impl", "supers", "subs", "history"]), "patch": flag("history with diffs"), "limit": limit()}), &["at", "what"]),
+        about: "Code related to a symbol: usages (refs), callers, callees, implementations (impl), supertypes (supers), subtypes (subs), commits that changed it (history), where its value comes from and goes (flow).",
+        schema: || schema(json!({"at": text(AT), "what": choice(&["refs", "callers", "callees", "impl", "supers", "subs", "history", "flow"]), "patch": flag("history with diffs"), "limit": limit()}), &["at", "what"]),
         writes: false,
     },
     Tool {

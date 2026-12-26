@@ -44,6 +44,12 @@ roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 expect-test = "1"
 # The edits of formatting a range: what the formatter changed, piece by piece.
 dissimilar = "1"
+# semadex: formats Kotlin as ktfmt and ktlint do. Only its parser promises a
+# stable interface, so the version is exact.
+ktrs-editorconfig = "=0.5.1"
+ktrs-fmt = "=0.5.1"
+ktrs-lint = "=0.5.1"
+ktrs-project = "=0.5.1"
 memory-stats = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }

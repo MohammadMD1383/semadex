@@ -1,5 +1,6 @@
-//! `textDocument/formatting` by an external formatter: ktrs (the default)
-//! or ktfmt reads the document on stdin and writes it formatted on stdout;
+//! `textDocument/formatting` by the formatter included here, which follows
+//! the project's build, or by an external one from the settings: ktrs or
+//! ktfmt reads the document on stdin and writes it formatted on stdout;
 //! the difference is one edit. What the formatter says about a file it
 //! can't format goes to the user, never to the log: it may quote the code.
 
@@ -15,6 +16,7 @@ use vfs::LineIndex;
 
 use super::convert;
 use super::handlers::Snapshot;
+use super::included_formatter;
 use crate::log::Event;
 use ide::Cancellable;
 
@@ -127,27 +129,22 @@ impl Program {
 }
 
 /// How documents are formatted, from the client's settings.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) enum FormattingConfig {
+    /// semadex: nothing said: as the project's build does, by
+    /// [`included_formatter`].
+    #[default]
+    AsProject,
     /// Formatting is left to something else: requests get no edits.
     Off,
     On(FormatterSetup),
-}
-
-impl Default for FormattingConfig {
-    fn default() -> FormattingConfig {
-        FormattingConfig::On(FormatterSetup {
-            formatter: Formatter::Ktrs,
-            style: Style::default(),
-            program: Program::OnPath,
-        })
-    }
 }
 
 impl FormattingConfig {
     /// For the log: the formatter's name, or `off`.
     pub(crate) fn formatter_name(&self) -> &'static str {
         match self {
+            FormattingConfig::AsProject => "project",
             FormattingConfig::Off => "off",
             FormattingConfig::On(setup) => setup.formatter.name(),
         }
@@ -374,18 +371,15 @@ fn answer(snapshot: &Snapshot, asked: Asked) -> Cancellable<Answer> {
     let Some(file) = snapshot.request_file else {
         return Ok(Answer::Nothing);
     };
-    let is_kotlin = snapshot
-        .paths
-        .get(file.index())
-        .is_some_and(|path| is_kotlin(path));
-    if !is_kotlin {
+    let path = snapshot.paths.get(file.index());
+    let Some(path) = path.filter(|path| is_kotlin(path)) else {
         return Ok(Answer::Nothing);
-    }
+    };
     let Some(text) = snapshot.analysis.file_text(file)? else {
         return Ok(Answer::Nothing);
     };
     match asked {
-        Asked::Document => Ok(format(snapshot, &text, &Scope::Document)),
+        Asked::Document => Ok(format(snapshot, path, &text, &Scope::Document)),
         Asked::Ranges(ranges) => {
             let lines = ranges
                 .iter()
@@ -395,14 +389,14 @@ fn answer(snapshot: &Snapshot, asked: Asked) -> Cancellable<Answer> {
                     whole_lines(&text, start..end.max(start))
                 })
                 .collect();
-            Ok(format(snapshot, &text, &Scope::Lines(lines)))
+            Ok(format(snapshot, path, &text, &Scope::Lines(lines)))
         }
         Asked::Typed {
             position,
             character,
         } => {
             let offset = convert::offset(&text, position, snapshot.encoding);
-            typed(snapshot, file, &text, offset, &character)
+            typed(snapshot, file, path, &text, offset, &character)
         }
     }
 }
@@ -411,6 +405,7 @@ fn answer(snapshot: &Snapshot, asked: Asked) -> Cancellable<Answer> {
 fn typed(
     snapshot: &Snapshot,
     file: vfs::FileId,
+    path: &Path,
     text: &str,
     offset: usize,
     character: &str,
@@ -428,6 +423,7 @@ fn typed(
     }
     let formats_as_typed = match snapshot.formatting.as_ref() {
         FormattingConfig::On(setup) => setup.formats_as_typed(),
+        FormattingConfig::AsProject => true,
         FormattingConfig::Off => false,
     };
     if character != TYPED_FIRST || !formats_as_typed {
@@ -439,7 +435,7 @@ fn typed(
     let lines = whole_lines(text, block.start as usize..block.end as usize);
     // Code being typed is often not whole yet: a formatter refusing it
     // isn't worth telling.
-    match format(snapshot, text, &Scope::Lines(vec![lines])) {
+    match format(snapshot, path, text, &Scope::Lines(vec![lines])) {
         Answer::Failed(_) => Ok(Answer::Nothing),
         answer => Ok(answer),
     }
@@ -447,9 +443,11 @@ fn typed(
 
 /// The edits of `text` formatted by the configured formatter, within
 /// `scope`.
-fn format(snapshot: &Snapshot, text: &str, scope: &Scope) -> Answer {
-    let FormattingConfig::On(setup) = snapshot.formatting.as_ref() else {
-        return Answer::Nothing;
+fn format(snapshot: &Snapshot, path: &Path, text: &str, scope: &Scope) -> Answer {
+    let setup = match snapshot.formatting.as_ref() {
+        FormattingConfig::AsProject => return format_as_project(snapshot, path, text, scope),
+        FormattingConfig::On(setup) => setup,
+        FormattingConfig::Off => return Answer::Nothing,
     };
     let started = Instant::now();
     let formatted = run(setup.command(), text, TIMEOUT);
@@ -461,20 +459,11 @@ fn format(snapshot: &Snapshot, text: &str, scope: &Scope) -> Answer {
         .duration("took", started.elapsed());
     match formatted {
         Ok(formatted) => {
-            let replacements = scope.replacements(text, &formatted);
-            let replaced: usize = replacements
-                .iter()
-                .map(|replacement| replacement.range.len())
-                .sum();
+            let (edits, replaced) = edits(snapshot, text, &formatted, scope);
             event
                 .text("outcome", "formatted")
                 .count("replaced", replaced)
                 .emit();
-            let index = LineIndex::with_unit(text, snapshot.encoding);
-            let edits = replacements
-                .iter()
-                .map(|replacement| replacement.edit(&index, text))
-                .collect();
             Answer::Edits(edits)
         }
         Err(failure) => {
@@ -490,6 +479,57 @@ fn format(snapshot: &Snapshot, text: &str, scope: &Scope) -> Answer {
             Answer::Failed(failure.message(setup))
         }
     }
+}
+
+/// semadex: as the project's build formats, without another program.
+fn format_as_project(snapshot: &Snapshot, path: &Path, text: &str, scope: &Scope) -> Answer {
+    let started = Instant::now();
+    let answer = included_formatter::format(path.to_owned(), text.to_owned(), TIMEOUT);
+    let event = Event::debug("formatted")
+        .text("program", "included")
+        .text("scope", scope.name())
+        .duration("took", started.elapsed());
+    let Some((formatter, formatted)) = answer else {
+        event.text("outcome", "timed-out").emit();
+        let seconds = TIMEOUT.as_secs();
+        return Answer::Failed(format!("formatting took longer than {seconds} s"));
+    };
+    let event = event.text("formatter", formatter);
+    match formatted {
+        Ok(formatted) => {
+            let (edits, replaced) = edits(snapshot, text, &formatted, scope);
+            event
+                .text("outcome", "formatted")
+                .count("replaced", replaced)
+                .emit();
+            Answer::Edits(edits)
+        }
+        Err(complaint) => {
+            event.text("outcome", "rejected").emit();
+            Answer::Failed(format!("this file can't be formatted: {complaint}"))
+        }
+    }
+}
+
+/// The edits that turn `text` into `formatted` within `scope`, and how many
+/// bytes they replace.
+fn edits(
+    snapshot: &Snapshot,
+    text: &str,
+    formatted: &str,
+    scope: &Scope,
+) -> (Vec<lsp_types::TextEdit>, usize) {
+    let replacements = scope.replacements(text, formatted);
+    let replaced = replacements
+        .iter()
+        .map(|replacement| replacement.range.len())
+        .sum();
+    let index = LineIndex::with_unit(text, snapshot.encoding);
+    let edits = replacements
+        .iter()
+        .map(|replacement| replacement.edit(&index, text))
+        .collect();
+    (edits, replaced)
 }
 
 /// From the start of `range`'s first line to the end of its last (before

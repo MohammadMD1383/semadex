@@ -16,6 +16,7 @@ mod formatting;
 mod gradle_export;
 mod handlers;
 mod hierarchy;
+mod included_formatter;
 mod invalidate;
 mod java_stubs;
 mod jdk_download;
@@ -28,6 +29,7 @@ mod semantic_tokens;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod uses;
 mod workspace_builds;
 
 use std::path::PathBuf;
@@ -363,6 +365,8 @@ fn capabilities() -> ServerCapabilities {
             ],
             ..lsp_types::ExecuteCommandOptions::default()
         }),
+        // semadex: a formatting request needs the document and nothing else.
+        experimental: Some(serde_json::json!({ "formatsWhileLoading": true })),
         ..ServerCapabilities::default()
     }
 }
@@ -1595,7 +1599,7 @@ impl GlobalState {
     /// Asks the client to report changes to sources, build files and the
     /// model file made outside the editor (a `git checkout`, a generator).
     fn register_file_watchers(&mut self) {
-        let mut globs: Vec<String> = ["**/*.kt", "**/*.java"]
+        let mut globs: Vec<String> = ["**/*.kt", "**/*.kts", "**/*.java"]
             .iter()
             .map(|glob| (*glob).to_owned())
             .collect();
@@ -1639,6 +1643,10 @@ impl GlobalState {
             };
             let model_change = ModelChange::of(&path, self.is_model_file(&path));
             model_changed |= model_change.reload;
+            if path.extension().is_some_and(|extension| extension == "kts") {
+                let text = std::fs::read_to_string(&path).ok();
+                model_changed |= self.model.is_changed_script(&path, text.as_deref());
+            }
             build_changed |= model_change.export;
             // A precompiled script plugin, `buildSrc`'s code: a build file
             // that is also a source of the workspace.
@@ -1861,7 +1869,11 @@ impl GlobalState {
         ]
         .contains(&request.method.as_str())
         {
-            self.say_what_is_not_checked();
+            let asked = request.params.pointer("/textDocument/uri");
+            let asked = asked
+                .and_then(|uri| serde_json::from_value(uri.clone()).ok())
+                .and_then(|uri| convert::path_of(&uri));
+            self.say_what_is_not_checked(asked.as_deref());
         }
         if request.method == request::ExecuteCommand::METHOD {
             self.execute_command(request);
@@ -1888,8 +1900,8 @@ impl GlobalState {
 
     /// semadex: `semadex/note` when libraries are missing. The Java engine
     /// says it in the same words, so a project with both is told once.
-    fn say_what_is_not_checked(&self) {
-        if let Some(message) = self.model.missing_libraries_note() {
+    fn say_what_is_not_checked(&self, asked: Option<&std::path::Path>) {
+        if let Some(message) = self.model.missing_libraries_note(asked) {
             let note = Notification::new(
                 "semadex/note".to_owned(),
                 serde_json::json!({ "message": message }),
@@ -2630,6 +2642,7 @@ const KNOWN_METHODS: &[&str] = &[
     "textDocument/diagnostic",
     "workspace/diagnostic",
     java_stubs::METHOD,
+    uses::METHOD,
     "workspace/executeCommand",
     "workspace/willRenameFiles",
     "textDocument/prepareTypeHierarchy",

@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use project_model::{
-    Classpath, CompilerOptions, ModelOrigin, Module, ModuleId, Platform, ProjectModel,
+    Classpath, CompilerOptions, ModelOrigin, Module, ModuleId, Platform, ProjectModel, SourceRoot,
     SourceSet as ModelSourceSet, SourceSetId, SourceSetKind,
 };
 use syntax::Language;
@@ -62,6 +62,18 @@ struct FixtureFile {
     text: String,
 }
 
+/// The source root of the file at `path`; a `*.main.kts` is its own.
+fn source_root_of(model: &ProjectModel, path: &std::path::Path) -> Option<SourceRoot> {
+    let root = model.source_root_of(path)?;
+    let is_script = path.to_string_lossy().ends_with(".main.kts");
+    let origin = if is_script {
+        project_model::RootOrigin::Script
+    } else {
+        root.origin
+    };
+    Some(SourceRoot { origin, ..root })
+}
+
 impl Fixture {
     pub fn parse(fixture: &str) -> Fixture {
         let files = split(fixture);
@@ -83,7 +95,7 @@ impl Fixture {
                 file: file_id,
                 text: Some(Arc::from(text.as_str())),
                 language: Language::of_path(&file.path).unwrap_or(Language::Kotlin),
-                role: match (file.standalone, model.source_root_of(&file.path)) {
+                role: match (file.standalone, source_root_of(&model, &file.path)) {
                     (Some(standalone), _) => standalone,
                     (None, Some(root)) => FileRole::InSourceSet(root),
                     (None, None) => FileRole::Outside,

@@ -12,8 +12,10 @@ mod generators;
 pub mod gradle;
 pub mod jdk;
 pub mod launcher;
+mod local_repository;
 pub mod maven;
 mod project_json;
+mod scripts;
 mod standard_library;
 pub mod user_directories;
 
@@ -78,6 +80,9 @@ pub enum RootOrigin {
     /// The build (OpenAPI, protobuf, KSP, kapt output under the module's
     /// build directory): nothing in it is fixed by hand.
     Generated,
+    /// semadex: people, and the root is a script itself: `kotlin` runs it,
+    /// with nothing in scope that isn't known.
+    Script,
 }
 
 /// What a source set is for — which decides what may see it.
@@ -295,6 +300,8 @@ pub struct ProjectModel {
     /// Source directory → its root, for finding a file's source set by
     /// walking up its ancestors.
     directory_index: FxHashMap<PathBuf, SourceRoot>,
+    /// semadex: the scripts with a source set of their own.
+    scripts: FxHashMap<PathBuf, scripts::Header>,
 }
 
 /// Why `project.json` couldn't be used.
@@ -321,14 +328,20 @@ pub fn project_json_in(root: &Path) -> PathBuf {
 
 impl ProjectModel {
     /// semadex: what isn't checked because libraries are missing, for the
-    /// reader of what is.
-    pub fn missing_libraries_note(&self) -> Option<String> {
+    /// reader of what is. A script's libraries only matter to who `asked`
+    /// about it.
+    pub fn missing_libraries_note(&self, asked: Option<&Path>) -> Option<String> {
         const NAMED: usize = 5;
         const UNCHECKED: &str = "so names that may come from them are not checked";
         // What isn't for the JVM has no jars to look for.
+        let asked = asked.and_then(|path| self.source_set_of(path));
         let mut lacking = self
             .source_sets
             .iter()
+            .filter(|set| match asked {
+                Some(asked) if self.is_script(self.source_set(asked)) => set.id == asked,
+                _ => !self.is_script(set),
+            })
             .filter(|set| set.classpath == Classpath::Partial && set.platform == Platform::Jvm)
             .peekable();
         lacking.peek()?;
@@ -475,6 +488,7 @@ impl ProjectModel {
             source_sets,
             jdk,
             directory_index,
+            scripts: FxHashMap::default(),
         }
     }
 
@@ -538,8 +552,8 @@ impl ProjectModel {
 
     /// The source root `path` is under, and who writes it.
     pub fn source_root_of(&self, path: &Path) -> Option<SourceRoot> {
+        // semadex: a script is its own root.
         path.ancestors()
-            .skip(1)
             .find_map(|ancestor| self.directory_index.get(ancestor).copied())
     }
 
@@ -547,6 +561,9 @@ impl ProjectModel {
     /// the source root it's under (`src/main/kotlin/a/b/X.kt` → `a.b`);
     /// `None` outside every source root.
     pub fn directory_package(&self, path: &Path) -> Option<intern::Path> {
+        if self.scripts.contains_key(path) {
+            return None;
+        }
         let root = path
             .ancestors()
             .skip(1)
@@ -664,19 +681,19 @@ mod combine_tests {
     #[test]
     fn missing_libraries_are_named_once() {
         let mut model = model("/first", "a");
-        assert_eq!(model.missing_libraries_note(), None);
+        assert_eq!(model.missing_libraries_note(None), None);
         for set in &mut model.source_sets {
             set.classpath = Classpath::Partial;
         }
         assert_eq!(
-            model.missing_libraries_note().unwrap(),
+            model.missing_libraries_note(None).unwrap(),
             "not all libraries are known, so names that may come from them are not checked"
         );
         for set in &mut model.source_sets {
             set.unresolved = vec!["b:two".to_owned(), "a:one".to_owned()];
         }
         assert_eq!(
-            model.missing_libraries_note().unwrap(),
+            model.missing_libraries_note(None).unwrap(),
             "these dependencies could not be found, so names that may come from them are not checked: a:one, b:two"
         );
     }

@@ -96,6 +96,10 @@ pub fn read_workspaces_reporting(
             .for_each(ProjectModel::find_standard_library);
     }
     let mut model = ProjectModel::combined(models);
+    if !cfg!(test) {
+        let roots: Vec<PathBuf> = folders.iter().map(|(root, _)| root.clone()).collect();
+        model.add_scripts(&roots);
+    }
     model.lend_standard_library();
     let model_time = started.elapsed();
 
@@ -272,6 +276,7 @@ fn agreed_jdk_release(model: &ProjectModel) -> Option<u32> {
         .source_sets
         .iter()
         .filter(|source_set| source_set.platform == project_model::Platform::Jvm)
+        .filter(|source_set| !model.is_script(source_set))
         .map(|source_set| source_set.compiler.jdk_release);
     let first = releases.next()??;
     releases

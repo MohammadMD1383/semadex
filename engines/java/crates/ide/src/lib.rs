@@ -52,6 +52,7 @@ mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod uses;
 mod views;
 
 use std::{
@@ -77,6 +78,7 @@ pub use ide_completion::{
     CompletionResolve as DefKey,
 };
 pub use lost_visibility::LostVisibility;
+pub use uses::{Declared, FileUses};
 pub use views::{ViewCandidate, ViewReference};
 
 pub use ide_db::{editorconfig::EditorConfig, QueryExecutions, SymbolKind, TextEdit};
@@ -695,6 +697,15 @@ impl Analysis {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => ide_diagnostics::whole_file_diagnostics(db, file, config),
             None => Vec::new(),
+        })
+    }
+
+    /// semadex: what a source file uses of the workspace.
+    pub fn file_uses(&self, file_id: FileId) -> Cancellable<FileUses> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| uses::file_uses(db, file))
+                .unwrap_or_default()
         })
     }
 

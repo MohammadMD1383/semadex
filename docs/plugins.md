@@ -115,6 +115,8 @@ engine = "go"                             # the id of an engine of this plugin, 
 about = "OLD NEW: what changed between two versions of a library"   # shown in the list of tasks
 early = true                              # optional: the engine can do it while it still loads the project
 anywhere = true                           # optional: it needs no project, such as a question about a library
+core = "dependencies"                     # optional: semadex answers in place of the engine; also "unused",
+                                          # "affected-tests", "coverage" and "profile". They know Java and Kotlin only
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
@@ -230,7 +232,7 @@ An operation works when the engine announces its capability, else semadex exits 
 | `fixes` | `textDocument/codeAction`, `codeAction/resolve` |
 | `rename` | `textDocument/prepareRename`, `rename` |
 | `rename OLD_PATH NEW_PATH` | `workspace/willRenameFiles`, if the engine offers `workspace.fileOperations.willRename`. The core moves the path itself, after the edits. The answer can move more files and folders with `rename` operations. With stubs (see Stubs) both engines are asked, A also about the stubs of the files that move, and each one's edits count only in its own files |
-| `format` | `textDocument/formatting` |
+| `format` | `textDocument/formatting`. With `experimental.formatsWhileLoading` announced, also before the project is loaded. An error with the code -32803 or -32602 means that this file can't be formatted; the others still are |
 | `imports` | `codeAction` with `only: ["source.organizeImports"]` |
 | `expand` | `semadex/expandMacro`, where `experimental.expandMacro` is announced: takes a position, returns `{name, expansion}` or null |
 

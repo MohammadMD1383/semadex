@@ -260,6 +260,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeda16ab4059c5fd2a83f2b9c9e9c981327b18aa8e3b313f7e6563799d4f093e"
 
 [[package]]
+name = "ec4rs"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b31a881d38439026e3d5dd938ab20328d36e23caca8fd5981c42e4b677f5842"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -505,6 +511,10 @@ dependencies = [
  "hir-ty",
  "ide",
  "jdwp",
+ "ktrs-editorconfig",
+ "ktrs-fmt",
+ "ktrs-lint",
+ "ktrs-project",
  "lsp-server",
  "lsp-types",
  "memory-stats",
@@ -522,6 +532,102 @@ dependencies = [
  "vfs",
  "walkdir",
  "zip",
+]
+
+[[package]]
+name = "ktrs-ast"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc5491a11012da042fd569136dc9bab9c0337172d84277d0c99cd88342e3bad0"
+dependencies = [
+ "ktrs-parser",
+ "ktrs-psi",
+ "ktrs-syntax",
+]
+
+[[package]]
+name = "ktrs-editorconfig"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c1e8b2aaedc4e5de700d54cea637b76e8267b63c198794fbdeb8e2d94e68c95"
+dependencies = [
+ "regex",
+]
+
+[[package]]
+name = "ktrs-fmt"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d4f7a4063b76b727ba805fcc2636e66958bb768bbe7a155a1ac5e34aa424ea5"
+dependencies = [
+ "ec4rs",
+ "ktrs-lexer",
+ "ktrs-parser",
+ "ktrs-psi",
+ "ktrs-syntax",
+]
+
+[[package]]
+name = "ktrs-lexer"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e085425e4b01ec2d56f4159051bf9152f149b5501ce13f7d05eb3a895c721f58"
+dependencies = [
+ "ktrs-syntax",
+]
+
+[[package]]
+name = "ktrs-lint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7edecf94905288308d4c3e4526507adeceb186ab4d1990d7d37b8db63f7a155"
+dependencies = [
+ "ktrs-ast",
+ "ktrs-editorconfig",
+ "ktrs-parser",
+ "ktrs-psi",
+ "ktrs-syntax",
+ "regex",
+]
+
+[[package]]
+name = "ktrs-parser"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec8d43d9549490689477385c7678bbd22ecbc445973ab364e8ecb69dd4882bcc"
+dependencies = [
+ "ktrs-lexer",
+ "ktrs-syntax",
+]
+
+[[package]]
+name = "ktrs-project"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1eb33ba05ff826b91c72971f3ed4866f2bc7efdd2807f3e6ae1a3dac6a2d1f48"
+dependencies = [
+ "ktrs-parser",
+ "ktrs-psi",
+ "ktrs-syntax",
+]
+
+[[package]]
+name = "ktrs-psi"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce3fe854e39857be93558b43434a250ae2e92aaa28ebe86125c92d0eb5fcd68a"
+dependencies = [
+ "ktrs-parser",
+ "ktrs-syntax",
+]
+
+[[package]]
+name = "ktrs-syntax"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b29166c66ba5e9edb079497726eae48b28a5dc405b5e189d54ff96ddbd38e4f"
+dependencies = [
+ "text-size",
 ]
 
 [[package]]
@@ -1001,6 +1107,12 @@ dependencies = [
  "rustix",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "text-size"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f18aa187839b2bdb1ad2fa35ead8c4c2976b64e4363c386d45ac0f7ee85c9233"
 
 [[package]]
 name = "thin-vec"

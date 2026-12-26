@@ -211,6 +211,9 @@ impl Session {
                 self.open_and_wait(p)?;
             }
         }
+        if !changes.is_empty() {
+            self.client.catch_up();
+        }
         self.client.wait_ready(Duration::from_secs(self.spec.load_timeout))
     }
 
@@ -283,6 +286,11 @@ impl Session {
 
     pub fn query(&self, method: &str, params: Value) -> Result<Value> {
         self.client.request(method, params)
+    }
+
+    /// For a question about many files, which takes longer than others.
+    pub fn query_within(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+        self.client.request_within(method, params, limit)
     }
 
     /// Diagnostics of the whole project in one request, by URI. `None` if the engine can't.

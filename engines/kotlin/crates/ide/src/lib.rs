@@ -32,6 +32,7 @@ mod signature_help;
 mod source_actions;
 mod statistics;
 mod stored_memory;
+mod uses;
 mod workspace_symbols;
 
 use std::panic::AssertUnwindSafe;
@@ -62,6 +63,7 @@ pub use semantic_tokens::{SemanticToken, TokenKind, TokenModifiers};
 pub use signature_help::{SignatureHelp, SignatureInformation};
 pub use statistics::{BodyStatistics, DeclarationStatistics, UnsettledName};
 pub use stored_memory::{StoredKind, StoredMemory};
+pub use uses::{Declared, FileUses};
 pub use workspace_symbols::{FoundSymbol, LibraryReading, UnreadSymbol};
 
 /// A result that a newer change may have cancelled.
@@ -195,6 +197,11 @@ impl Analysis {
     /// What can be written at `offset`.
     pub fn completions(&self, file: FileId, offset: usize) -> Cancellable<Completions> {
         self.with_db(|db| completion::completions(db, file, offset))
+    }
+
+    /// semadex: what `file` uses of the workspace.
+    pub fn file_uses(&self, file: FileId) -> Cancellable<FileUses> {
+        self.with_db(|db| uses::file_uses(db, file))
     }
 
     /// Every place the name at `offset` refers to the same thing.

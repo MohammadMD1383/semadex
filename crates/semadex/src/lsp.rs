@@ -302,6 +302,12 @@ impl Client {
         })
     }
 
+    /// Lets the engine take in what it was told before. Answering a request it doesn't know is all it does then, and if
+    /// it has to load the project again, it has said so by the time it answers.
+    pub fn catch_up(&self) {
+        let _ = self.once("semadex/caughtUp", &json!({}), Duration::from_secs(2));
+    }
+
     /// Waits until the engine has loaded the project.
     pub fn wait_ready(&self, limit: Duration) -> Result<()> {
         let begin = Instant::now();

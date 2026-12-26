@@ -39,7 +39,6 @@ pub use hir_def::{
 };
 pub use hir_ty::declaration_checks::{ANONYMOUS, DeclarationFinding, declaration_findings};
 pub use hir_ty::deprecation::{DeprecatedUse, deprecated_uses};
-pub use hir_ty::infer::is_script;
 pub use hir_ty::infer::{
     ArgumentMismatch, Certainty, InferenceResult, Local, LocalId, LocalKind, MismatchReason,
     MismatchSite, MissingOperator, NameSite, NonExhaustiveWhen, NullCheckKind, RedundantNullCheck,
@@ -50,6 +49,7 @@ pub use hir_ty::infer::{
     CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type,
 };
 pub use hir_ty::infer::{LocalFinding, local_findings};
+pub use hir_ty::infer::{is_script_by_itself, is_script_of_a_tool};
 pub use hir_ty::members::{Member, Types};
 pub use hir_ty::opt_in::{OptInUse, opt_in_uses};
 pub use hir_ty::overrides::{

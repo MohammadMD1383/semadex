@@ -502,28 +502,45 @@ impl Types<'_> {
         if is_kotlin && !class_item.modifiers.contains(Modifiers::FUN_INTERFACE) {
             return None;
         }
+        // semadex: nearest first, so that one that is overridden further down doesn't count
+        // (`interface Throwing<T> : Consumer<T>` with a default `accept` and its own function).
+        let mut met: Vec<(intern::Name, crate::members::Member)> = Vec::new();
         let mut abstract_methods = Vec::new();
-        for supertype in self.all_supertypes(class_type) {
+        // In the interface's own type parameters: an argument may be unknown.
+        for supertype in self.all_supertypes(&self.self_type(class_type.class)) {
             let tree = hir_def::item_tree(self.db, supertype.class.container);
             for child in tree.item(supertype.class.item).children.iter() {
                 let item = tree.item(*child);
-                let is_abstract_method = item.kind == ItemKind::Function
-                    && item.modifiers.contains(Modifiers::ABSTRACT)
-                    && !is_object_method(item);
-                if is_abstract_method {
-                    abstract_methods.push((
-                        hir_def::ItemLocation {
-                            container: supertype.class.container,
-                            item: *child,
-                        },
-                        class_substitution(&supertype),
-                    ));
+                if item.kind != ItemKind::Function
+                    || item.modifiers.contains(Modifiers::STATIC)
+                    || is_object_method(item)
+                {
+                    continue;
                 }
+                let member = crate::members::Member {
+                    location: hir_def::ItemLocation {
+                        container: supertype.class.container,
+                        item: *child,
+                    },
+                    substitution: class_substitution(&supertype),
+                };
+                let is_overridden = met.iter().any(|(name, nearer)| {
+                    *name == item.name && self.same_signature(nearer, &member)
+                });
+                if item.modifiers.contains(Modifiers::ABSTRACT) && !is_overridden {
+                    abstract_methods.push((member.location, supertype.class));
+                }
+                met.push((item.name, member));
             }
         }
-        let [(method, substitution)] = &abstract_methods[..] else {
+        let [(method, class)] = &abstract_methods[..] else {
             return None;
         };
+        let substitution = &self
+            .all_supertypes(class_type)
+            .iter()
+            .find(|supertype| supertype.class == *class)
+            .map(class_substitution)?;
         let signature = self.signature(crate::signature::Callable::Function(*method))?;
         Some(FunctionType {
             // semadex: `fun interface F<A> { fun A.combine(b: A): A }`.
