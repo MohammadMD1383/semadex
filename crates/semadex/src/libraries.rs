@@ -120,9 +120,17 @@ pub fn run(ws: &Workspace, question: Question, args: &[String]) -> Result<Value>
         let lines: Vec<String> = build.failed.iter().map(|(name, why)| format!("  {name}: {}", why.lines().next().unwrap_or(""))).collect();
         let text = format!("{}\n\nnot found, so what they need is missing here:\n{}", answer["text"].as_str().unwrap_or(""), cut(&lines, asked.all));
         answer["text"] = json!(text);
-        answer["data"]["not_found"] = json!(build.failed);
+        with_failed(&mut answer["data"], &build.failed);
     }
     Ok(answer)
+}
+
+/// Some answers are a list of libraries, and those not found are in it with the reason.
+fn with_failed(data: &mut Value, failed: &BTreeMap<String, String>) {
+    match data {
+        Value::Array(all) => all.extend(failed.iter().map(|(name, why)| json!({"name": name, "not_found": why}))),
+        data => data["not_found"] = json!(failed),
+    }
 }
 
 fn is_gradle(root: &Path) -> bool {
@@ -291,6 +299,9 @@ fn why(build: &Build, asked: &Asked, named: &Named) -> Result<Value> {
     let all = uses(build);
     let wanted: Vec<Library> = all.keys().copied().filter(|(name, _)| asked.wants(name)).collect();
     if wanted.is_empty() {
+        if let Some((name, why)) = build.failed.iter().find(|(name, _)| asked.wants(name) || name.rsplit_once(':').is_some_and(|(n, _)| asked.wants(n))) {
+            return Err(Error::not_found(format!("the build names {name}, but it was not found: {}", why.lines().next().unwrap_or(""))));
+        }
         return Err(Error::not_found(format!("the build uses no library `{}`", asked.pattern.as_deref().unwrap_or(""))));
     }
     let graphs = graphs(build);
@@ -691,7 +702,7 @@ fn in_script(text: &str, library: &str, plugin: Option<&str>) -> Option<Line> {
         let code = l.trim_start();
         !code.starts_with("//")
             && match plugin {
-                Some(p) => (code.contains("id") && quoted(l, p) || kotlin.is_some_and(|k| code.starts_with("kotlin(") && quoted(l, k))) && l.contains("version"),
+                Some(p) => (code.contains("id") && quoted(l, p) || kotlin.is_some_and(|k| code.contains("kotlin(") && quoted(l, k))) && l.contains("version"),
                 None => l.match_indices(library).any(|(at, _)| {
                     let (before, after) = (l[..at].chars().next_back(), l[at + library.len()..].chars().next());
                     matches!(before, Some('"' | '\'')) && matches!(after, Some('"' | '\'' | ':'))
@@ -753,6 +764,16 @@ mod tests {
 
     fn text(v: &Value) -> &str {
         v["text"].as_str().unwrap()
+    }
+
+    #[test]
+    fn libraries_that_were_not_found_are_in_every_answer() {
+        let failed = BTreeMap::from([("a:b".to_owned(), "no such version".to_owned())]);
+        let (mut list, mut one) = (json!([{"name": "c:d"}]), json!({"paths": []}));
+        with_failed(&mut list, &failed);
+        with_failed(&mut one, &failed);
+        assert_eq!(list, json!([{"name": "c:d"}, {"name": "a:b", "not_found": "no such version"}]));
+        assert_eq!(one["not_found"]["a:b"], json!("no such version"));
     }
 
     #[test]
