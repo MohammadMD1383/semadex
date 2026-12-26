@@ -6873,20 +6873,113 @@ index 3f8c113..7689791 100644
                          && !stubs.contains_uri(&update.uri)
                          && self
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
+diff --git a/src/rename/class/imports.rs b/src/rename/class/imports.rs
+index 76a2570..c14ee1a 100644
+--- a/src/rename/class/imports.rs
++++ b/src/rename/class/imports.rs
+@@ -80,7 +80,7 @@ pub(super) fn has_import_collision(
+ 
+ /// Pick an alias for importing `new_fqn` when its short name collides
+ /// with another import (see [`import_alias`]).
+-pub(super) fn pick_collision_alias(new_fqn: &str, use_map: &HashMap<String, String>) -> String {
++pub(in crate::rename) fn pick_collision_alias(new_fqn: &str, use_map: &HashMap<String, String>) -> String {
+     import_alias(new_fqn, |candidate| import_name_taken(candidate, use_map))
+ }
+ 
+@@ -281,7 +281,7 @@ fn strip_matching_prefix<'a>(fqn: &'a str, prefix: &str) -> Option<&'a str> {
+ /// taking the trailing comma when present or the leading one otherwise,
+ /// along with the item's own indentation, so what remains reads as a valid
+ /// list with no blank line left where the item used to be.
+-fn list_item_delete_range(content: &str, item_start: usize, item_end: usize) -> (usize, usize) {
++pub(in crate::rename) fn list_item_delete_range(content: &str, item_start: usize, item_end: usize) -> (usize, usize) {
+     let bytes = content.as_bytes();
+ 
+     let mut start = item_start;
 diff --git a/src/rename/class/mod.rs b/src/rename/class/mod.rs
-index cbfd9e5..872f33c 100644
+index cbfd9e5..78e3e2b 100644
 --- a/src/rename/class/mod.rs
 +++ b/src/rename/class/mod.rs
-@@ -25,6 +25,7 @@ use crate::symbol_map::SymbolKind;
+@@ -25,6 +25,9 @@ use crate::symbol_map::SymbolKind;
  use crate::util::{build_fqn, strip_fqn_prefix};
  
  use super::RenameOutcome;
++pub(in crate::rename) use imports::{list_item_delete_range, pick_collision_alias};
 +pub(crate) use rewrite::class_in_string;
++pub(in crate::rename) use siblings::{SiblingImport, SiblingKind, build_sibling_import_edits};
  use rewrite::locations_by_block;
  
  impl Backend {
+diff --git a/src/rename/class/move_edits.rs b/src/rename/class/move_edits.rs
+index 159fd39..1a0113d 100644
+--- a/src/rename/class/move_edits.rs
++++ b/src/rename/class/move_edits.rs
+@@ -18,8 +18,10 @@ use super::layout::{
+     class_declaration_span, display_uri, insert_namespace_edit, remove_namespace_edits,
+     section_neighbour,
+ };
+-use super::rewrite::{FileRewrite, locations_by_block};
++use super::rewrite::{FileRewrite, locations_by_block, qualified_spelling};
+ use super::siblings::build_sibling_import_edits;
++use super::super::namespace::Moved;
++use super::super::parse_edit_target_uri;
+ use super::{global_block_keyword_end, group_locations_by_file};
+ 
+ impl Backend {
+@@ -148,7 +150,30 @@ impl Backend {
+         };
+ 
+         let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
++        let moved = Moved {
++            old_prefix: old_fqn,
++            new_prefix: new_fqn,
++            is_class: true,
++            only: None,
++        };
+         for (file_uri_str, file_locations) in &group_locations_by_file(locations) {
++            let is_template = self.is_blade_file(file_uri_str);
++            if mv.definition_uri.as_deref() != Some(file_uri_str.as_str()) && !is_template {
++                let Some(target_uri) = parse_edit_target_uri(file_uri_str) else {
++                    continue;
++                };
++                let Some(content) = self.reference_file_content(file_uri_str) else {
++                    continue;
++                };
++                let Some(edits) = self.moved_name_edits(file_uri_str, &content, &moved, false)
++                else {
++                    return Ok(None);
++                };
++                if !edits.is_empty() {
++                    changes.entry(target_uri).or_default().extend(edits);
++                }
++                continue;
++            }
+             match self.class_move_file_edits(&mv, file_uri_str, file_locations)? {
+                 FileMoveEdits::Unreadable => {}
+                 FileMoveEdits::Stale => return Ok(None),
+@@ -257,7 +282,11 @@ impl Backend {
+                 if source.starts_with('\\') {
+                     format!("\\{}", mv.new_fqn)
+                 } else {
+-                    mv.new_fqn.to_string()
++                    let namespace = match is_definition_file {
++                        true => mv.new_ns,
++                        false => file_namespace.as_deref(),
++                    };
++                    qualified_spelling(source, mv.new_fqn, &file.use_map, namespace)
+                 }
+             },
+         );
+@@ -345,7 +374,7 @@ impl Backend {
+             ));
+         }
+ 
+-        let siblings = self.sibling_imports_for_move(&sm, file, mv.old_ns);
++        let siblings = self.sibling_imports_for_move(&sm, file, mv.old_ns)?;
+ 
+         let declaration = sm.spans.iter().find_map(|s| match &s.kind {
+             SymbolKind::NamespaceDeclaration { name }
 diff --git a/src/rename/class/rewrite.rs b/src/rename/class/rewrite.rs
-index 32f23e5..3797563 100644
+index 32f23e5..2c87fbb 100644
 --- a/src/rename/class/rewrite.rs
 +++ b/src/rename/class/rewrite.rs
 @@ -13,6 +13,7 @@ use tower_lsp_server::gen_lsp_types::*;
@@ -6897,6 +6990,27 @@ index 32f23e5..3797563 100644
  
  use super::super::parse_edit_target_uri;
  use super::imports::{
+@@ -25,17 +26,17 @@ use super::imports::{
+ ///
+ /// PHP scopes an import to its block, so a file with several blocks is
+ /// rewritten one block at a time.
+-pub(super) struct FileRewrite {
++pub(in crate::rename) struct FileRewrite {
+     /// The text the reference locations index into: for a template, the
+     /// virtual PHP it lowers to.  Shared by every block of the file.
+     pub(super) content: Arc<String>,
+     /// The URI the file's edits are filed under.
+     pub(super) target_uri: Uri,
+     /// The block's namespace.
+-    pub(super) namespace: Option<String>,
++    pub(in crate::rename) namespace: Option<String>,
+     /// The block's byte range, or `None` when the file has only one
+     /// block.
+-    pub(super) block: Option<(usize, usize)>,
++    pub(in crate::rename) block: Option<(usize, usize)>,
+     /// The block's `alias → FQN` import table.
+     pub(super) use_map: HashMap<String, String>,
+     /// The block's import of the class, when it has one.
 @@ -54,6 +55,8 @@ pub(super) struct ReferenceRewrite {
      /// Whether short-name references are rewritten at all: a move that
      /// keeps the short name and adds no aliased import leaves them alone.
@@ -6906,7 +7020,60 @@ index 32f23e5..3797563 100644
  }
  
  impl Backend {
-@@ -147,6 +150,7 @@ impl FileRewrite {
+@@ -63,7 +66,7 @@ impl Backend {
+     /// Reference locations in a template are recorded against the virtual
+     /// PHP it lowers to, so the text behind them is read there too; the
+     /// edits are translated back by [`Self::rewrite_template_edits`].
+-    pub(super) fn file_rewrites(&self, uri: &str, old_fqn: &str) -> Vec<FileRewrite> {
++    pub(in crate::rename) fn file_rewrites(&self, uri: &str, old_fqn: &str) -> Vec<FileRewrite> {
+         let Some(content) = self.reference_file_content_arc(uri) else {
+             return Vec::new();
+         };
+@@ -84,6 +87,43 @@ impl Backend {
+     }
+ }
+ 
++/// How a reference written as `Alias\\Rest` or `Sub\\Rest`, without a
++/// leading backslash, names `new_fqn`: through the same first part or the
++/// namespace where that still reaches it, and in full otherwise.
++pub(super) fn qualified_spelling(
++    source: &str,
++    new_fqn: &str,
++    use_map: &std::collections::HashMap<String, String>,
++    namespace: Option<&str>,
++) -> String {
++    let imported = |first: &str| {
++        use_map
++            .iter()
++            .find(|(alias, _)| alias.eq_ignore_ascii_case(first))
++            .map(|(_, target)| target.trim_start_matches('\\'))
++    };
++    let below = |prefix: &str| {
++        let rest = new_fqn.get(prefix.len()..)?.strip_prefix('\\')?;
++        new_fqn[..prefix.len()]
++            .eq_ignore_ascii_case(prefix)
++            .then_some(rest)
++    };
++    let first = source.split('\\').next().unwrap_or(source);
++    if let Some(rest) = imported(first).and_then(below) {
++        return format!("{first}\\{rest}");
++    }
++    let from_namespace = match namespace.filter(|ns| !ns.is_empty()) {
++        Some(ns) => below(ns).filter(|rest| rest.contains('\\')),
++        None => Some(new_fqn),
++    };
++    match from_namespace {
++        Some(rest) if imported(rest.split('\\').next().unwrap_or(rest)).is_none() => {
++            rest.to_string()
++        }
++        _ => format!("\\{new_fqn}"),
++    }
++}
++
+ /// Pair each block of a file with the reference locations written in it.
+ pub(super) fn locations_by_block<'a, 'l>(
+     blocks: &'a [FileRewrite],
+@@ -147,6 +187,7 @@ impl FileRewrite {
              skip_alias_refs,
              in_code_replacement,
              rewrite_short_refs: class_name_changed || new_import_alias.is_some(),
@@ -6914,7 +7081,7 @@ index 32f23e5..3797563 100644
          }
      }
  
-@@ -205,7 +209,14 @@ impl FileRewrite {
+@@ -205,7 +246,14 @@ impl FileRewrite {
                  continue;
              }
  
@@ -6930,7 +7097,7 @@ index 32f23e5..3797563 100644
                  edits.push(TextEdit {
                      range: loc.range,
                      new_text: qualified(source_text),
-@@ -230,3 +241,15 @@ impl FileRewrite {
+@@ -230,3 +278,15 @@ impl FileRewrite {
          (edits, has_short_name_ref)
      }
  }
@@ -6946,6 +7113,282 @@ index 32f23e5..3797563 100644
 +        name
 +    }
 +}
+diff --git a/src/rename/class/siblings.rs b/src/rename/class/siblings.rs
+index d1773ea..99e53c6 100644
+--- a/src/rename/class/siblings.rs
++++ b/src/rename/class/siblings.rs
+@@ -35,7 +35,7 @@ impl Backend {
+         symbol_map: &SymbolMap,
+         file: &FileRewrite,
+         old_ns: Option<&str>,
+-    ) -> Vec<SiblingImport> {
++    ) -> Result<Vec<SiblingImport>, String> {
+         let content = file.content.as_str();
+         let use_map = &file.use_map;
+         let block_spans = || {
+@@ -107,7 +107,7 @@ impl Backend {
+                 _ => continue,
+             };
+ 
+-            if name.is_empty() || name.contains('\\') {
++            if name.is_empty() {
+                 continue;
+             }
+             // A leading `\` names the global namespace outright, and the
+@@ -119,6 +119,29 @@ impl Backend {
+             {
+                 continue;
+             }
++            // `Sub\Foo` reaches `Sub` through the namespace, so it is `Sub`
++            // that needs the import, whatever kind of name `Foo` is.
++            if let Some((first, _)) = name.split_once('\\') {
++                let Some(ns) = old_ns else { continue };
++                let imported = use_map.keys().any(|a| a.eq_ignore_ascii_case(first));
++                if imported || !self.sibling_symbol_exists(kind, &format!("{ns}\\{name}")) {
++                    continue;
++                }
++                if declared_classes.contains(&first.to_lowercase()) {
++                    return Err(format!(
++                        "The file uses `{name}` and declares `{first}` too, so outside `{ns}` it \
++                         cannot import `{ns}\\{first}`. Write `\\{ns}\\{name}` there first."
++                    ));
++                }
++                let fqn = format!("{ns}\\{first}");
++                if seen.insert((SiblingKind::Class, fqn.to_lowercase())) {
++                    imports.push(SiblingImport {
++                        sort_key: SiblingKind::Class.sort_key(&fqn),
++                        statement: SiblingKind::Class.statement(&fqn),
++                    });
++                }
++                continue;
++            }
+             if matches!(
+                 name.to_ascii_lowercase().as_str(),
+                 "self" | "static" | "parent"
+@@ -174,12 +197,12 @@ impl Backend {
+                 .cmp(&UseBlockInfo::key_group(&b.sort_key))
+                 .then_with(|| a.sort_key.cmp(&b.sort_key))
+         });
+-        imports
++        Ok(imports)
+     }
+ 
+     /// Whether the old namespace really holds the sibling an unqualified
+     /// reference named.
+-    fn sibling_symbol_exists(&self, kind: SiblingKind, fqn: &str) -> bool {
++    pub(in crate::rename) fn sibling_symbol_exists(&self, kind: SiblingKind, fqn: &str) -> bool {
+         match kind {
+             SiblingKind::Class => self.symbols.fqn_uri_index.read().contains_key(fqn),
+             SiblingKind::Function => {
+@@ -204,7 +227,7 @@ impl Backend {
+ 
+ /// Which flavour of `use` statement a sibling reference needs.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+-enum SiblingKind {
++pub(in crate::rename) enum SiblingKind {
+     Class,
+     Constant,
+     Function,
+@@ -212,7 +235,7 @@ enum SiblingKind {
+ 
+ impl SiblingKind {
+     /// The key [`UseBlockInfo`] sorts this import by.
+-    fn sort_key(self, fqn: &str) -> String {
++    pub(in crate::rename) fn sort_key(self, fqn: &str) -> String {
+         match self {
+             Self::Class => fqn.to_lowercase(),
+             Self::Constant => format!("const {}", fqn.to_lowercase()),
+@@ -220,6 +243,15 @@ impl SiblingKind {
+         }
+     }
+ 
++    /// What stands between `use` and the name.
++    pub(in crate::rename) fn keyword(self) -> &'static str {
++        match self {
++            Self::Class => "",
++            Self::Constant => "const ",
++            Self::Function => "function ",
++        }
++    }
++
+     fn statement(self, fqn: &str) -> String {
+         match self {
+             Self::Class => format!("use {};", fqn),
+@@ -230,11 +262,27 @@ impl SiblingKind {
+ }
+ 
+ /// One `use` statement the moved file needs.
+-pub(super) struct SiblingImport {
+-    pub(super) sort_key: String,
++pub(in crate::rename) struct SiblingImport {
++    pub(in crate::rename) sort_key: String,
+     pub(super) statement: String,
+ }
+ 
++impl SiblingImport {
++    pub(in crate::rename) fn new(kind: SiblingKind, fqn: &str) -> Self {
++        SiblingImport {
++            sort_key: kind.sort_key(fqn),
++            statement: kind.statement(fqn),
++        }
++    }
++
++    pub(in crate::rename) fn aliased(kind: SiblingKind, fqn: &str, alias: &str) -> Self {
++        SiblingImport {
++            sort_key: kind.sort_key(fqn),
++            statement: format!("use {}{fqn} as {alias};", kind.keyword()),
++        }
++    }
++}
++
+ /// Place `imports` in the `use` block of the `namespace` block `file`
+ /// stands for.
+ ///
+@@ -242,7 +290,7 @@ pub(super) struct SiblingImport {
+ /// imports that would land on the same position are merged into a single
+ /// edit: two zero-width edits sharing an offset land in whichever order
+ /// the client applies them.
+-pub(super) fn build_sibling_import_edits(
++pub(in crate::rename) fn build_sibling_import_edits(
+     file: &FileRewrite,
+     imports: &[SiblingImport],
+ ) -> Vec<TextEdit> {
+diff --git a/src/rename/file_operations.rs b/src/rename/file_operations.rs
+index c759985..c6a05d8 100644
+--- a/src/rename/file_operations.rs
++++ b/src/rename/file_operations.rs
+@@ -72,11 +72,15 @@ impl Backend {
+             };
+             let old_path = canonical_path_for_comparison(&old_path);
+             let new_path = canonical_path_for_comparison(&new_path);
+-            let Some((path_move, owned)) =
+-                self.path_move(rename.old_uri.as_str(), &old_path, &new_path)
+-            else {
+-                continue;
+-            };
++            let (path_move, owned) =
++                match self.path_move(rename.old_uri.as_str(), &old_path, &new_path) {
++                    Ok(Some(found)) => found,
++                    Ok(None) => continue,
++                    Err(message) => {
++                        refusals.push(message);
++                        continue;
++                    }
++                };
+             match self.plan_path_move(&path_move, &old_path, &new_path) {
+                 Ok(Some(changes)) => planned.push(PlannedMove { owned, changes }),
+                 Ok(None) => {}
+@@ -134,6 +138,83 @@ impl Backend {
+         old_uri: &str,
+         old_path: &Path,
+         new_path: &Path,
++    ) -> Result<Option<(PathMove, Owned)>, String> {
++        let classes = self.classes_of_moved_file(old_uri, old_path);
++        if classes.len() > 1 {
++            let workspace_root = self
++                .workspace_root()
++                .read()
++                .as_ref()
++                .map(|root| canonical_path_for_comparison(root));
++            let mappings = self.psr4_mappings().read().clone();
++            let namespace = |path: &Path| {
++                resolve_namespace_from_path(&mappings, workspace_root.as_ref()?, path)
++                    .map(|(ns, _)| ns)
++            };
++            // Where the path gives no namespace, moving changes none.
++            let (old, new) = (namespace(old_path), namespace(new_path));
++            if old.is_some() && new.is_some() && old != new {
++                return Err(format!(
++                    "{} declares {} classes, whose namespaces would all change. Move the \
++                     classes to files of their own first.",
++                    old_path.display(),
++                    classes.len()
++                ));
++            }
++            return Ok(None);
++        }
++        let found = self.path_move_of_one(old_uri, old_path, new_path);
++        // Under a PSR-4 root, but in a folder that no namespace can name.
++        if found.is_none() && !classes.is_empty() {
++            let root = self
++                .workspace_root()
++                .read()
++                .as_ref()
++                .map(|root| canonical_path_for_comparison(root));
++            let mappings = self.psr4_mappings().read().clone();
++            let namespace = |path: &Path| {
++                resolve_namespace_from_path(&mappings, root.as_ref()?, path)?.0
++            };
++            if let (Some(_), Some(new)) = (namespace(old_path), namespace(new_path))
++                && !is_name_token(&new)
++            {
++                return Err(format!(
++                    "`{new}` is no namespace, so Composer could not load `{}` from {}.",
++                    classes[0].fqn(),
++                    new_path.display()
++                ));
++            }
++        }
++        Ok(found)
++    }
++
++    /// The classes a file outside the installed packages declares.
++    fn classes_of_moved_file(
++        &self,
++        old_uri: &str,
++        old_path: &Path,
++    ) -> Vec<std::sync::Arc<crate::types::ClassInfo>> {
++        let canonical_uri = crate::util::path_to_uri(old_path);
++        let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
++        if self.is_installed_package_uri(old_uri, &vendor_prefixes)
++            || self.is_installed_package_uri(&canonical_uri, &vendor_prefixes)
++        {
++            return Vec::new();
++        }
++        self.shared_classes_for_uri(old_uri)
++            .or_else(|| self.shared_classes_for_uri(&canonical_uri))
++            .unwrap_or_default()
++            .into_iter()
++            .filter(|class| !class.name.starts_with(crate::types::ANONYMOUS_CLASS_PREFIX))
++            .collect()
++    }
++
++    /// The move of a directory, or of a file that declares one class.
++    fn path_move_of_one(
++        &self,
++        old_uri: &str,
++        old_path: &Path,
++        new_path: &Path,
+     ) -> Option<(PathMove, Owned)> {
+         // The paths are canonical, so the root they are placed under has to
+         // be too.
+@@ -159,16 +240,7 @@ impl Backend {
+         // An installed package is Composer's to lay out, and a file
+         // declaring several classes has no one class for its name to
+         // follow.
+-        let canonical_uri = crate::util::path_to_uri(old_path);
+-        let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
+-        if self.is_installed_package_uri(old_uri, &vendor_prefixes)
+-            || self.is_installed_package_uri(&canonical_uri, &vendor_prefixes)
+-        {
+-            return None;
+-        }
+-        let classes = self
+-            .shared_classes_for_uri(old_uri)
+-            .or_else(|| self.shared_classes_for_uri(&canonical_uri))?;
++        let classes = self.classes_of_moved_file(old_uri, old_path);
+         let [class] = classes.as_slice() else {
+             return None;
+         };
+@@ -259,7 +331,7 @@ impl Backend {
+                     .zip(crate::util::path_to_url(new_path))
+                     .into_iter()
+                     .collect();
+-                self.namespace_move_changes(old, new, &directory_moves)
++                self.namespace_move_changes(old, new, &directory_moves, Some(old_path))
+             }
+         }
+     }
 diff --git a/src/rename/mod.rs b/src/rename/mod.rs
 index 3a930df..efe5748 100644
 --- a/src/rename/mod.rs
@@ -6959,31 +7402,1176 @@ index 3a930df..efe5748 100644
  mod file_operations;
  mod namespace;
 diff --git a/src/rename/namespace/mod.rs b/src/rename/namespace/mod.rs
-index 7b21c98..1c90a81 100644
+index 7b21c98..b70df8c 100644
 --- a/src/rename/namespace/mod.rs
 +++ b/src/rename/namespace/mod.rs
-@@ -433,6 +433,21 @@ impl Backend {
-                 .get(span.start as usize..span.end as usize)
-                 .unwrap_or("");
+@@ -5,22 +5,22 @@
+ //! across every workspace file.  The PSR-4 directory move that goes with
+ //! it is planned in [`layout`].
  
-+            if *ref_context == ClassRefContext::InString {
-+                let quote = content[..span.start as usize].chars().next_back().unwrap_or('"');
-+                if !source_spells_reference_fully(&source.replace("\\\\", "\\"), name) {
-+                    return false;
+-use std::cell::OnceCell;
+ use std::collections::HashMap;
++use std::path::Path;
+ 
+ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+ use crate::code_actions::{document_changes_edit, multi_file_edit};
+-use crate::names::resolve_to_fqn;
+-use crate::symbol_map::{ClassRefContext, SymbolKind};
+-use crate::text_position::{line_start_byte_offset, offset_to_position, ranges_overlap};
+-use crate::types::FileContext;
+-use crate::util::{short_name, strip_fqn_prefix};
++use crate::text_position::ranges_overlap;
++use crate::util::{canonical_path_for_comparison, strip_fqn_prefix, url_to_path};
+ 
+ use super::RenameOutcome;
+ 
+ mod layout;
++mod names;
++
++pub(super) use names::Moved;
+ 
+ impl Backend {
+     /// Plan a namespace-prefix move without requiring an LSP cursor position.
+@@ -81,7 +81,7 @@ impl Backend {
+             .flatten()
+             .unwrap_or_default();
+         let Some(changes) =
+-            self.namespace_move_changes(old_prefix, new_prefix, &psr4_rename_ops)?
++            self.namespace_move_changes(old_prefix, new_prefix, &psr4_rename_ops, None)?
+         else {
+             return Ok(None);
+         };
+@@ -139,10 +139,13 @@ impl Backend {
+         old_prefix: &str,
+         new_prefix: &str,
+         directory_moves: &[(Uri, Uri)],
++        only_under: Option<&Path>,
+     ) -> Result<Option<HashMap<Uri, Vec<TextEdit>>>, String> {
+         // A namespace spread over several PSR-4 roots has no single
+-        // directory to move, so refuse before planning anything.
+-        if let Some(conflict) = self.namespace_psr4_root_conflict(old_prefix, new_prefix) {
++        // directory to move, so refuse before planning anything, unless
++        // the caller named the directory.
++        if only_under.is_none()
++            && let Some(conflict) = self.namespace_psr4_root_conflict(old_prefix, new_prefix) {
+             return Err(conflict);
+         }
+ 
+@@ -175,6 +178,12 @@ impl Backend {
+             }
+         }
+ 
++        let moved = names::Moved {
++            old_prefix,
++            new_prefix,
++            is_class: false,
++            only: only_under.map(|dir| self.symbols_declared_under(dir, old_prefix)),
++        };
+         let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+ 
+         // Scan all known files. The live per-file maps only contain files
+@@ -237,31 +246,19 @@ impl Backend {
+                 continue;
+             };
+ 
+-            let mut file_edits: Vec<TextEdit> = Vec::new();
+-
+-            // 1. Update `namespace` declarations.
+-            //    Find lines like `namespace App\Bar\Service;` or
+-            //    `namespace App\Bar\Service {` where the namespace
+-            //    starts with `old_prefix`.
+-            self.collect_namespace_decl_edits(&content, old_prefix, new_prefix, &mut file_edits);
+-
+-            // 2. Update `use` statements.
+-            self.collect_use_statement_edits(&content, old_prefix, new_prefix, &mut file_edits);
+-
+-            // 3. Update inline FQN references from the symbol map.
+-            //    Steps 1 and 2 scan `content` directly, so only this one
+-            //    can be poisoned by a map that predates the file; when it
+-            //    is, the whole rename is dropped.  Emitting the other two
+-            //    files' edits would leave the workspace half-renamed.
+-            if !self.collect_fqn_reference_edits(
+-                file_uri,
+-                &content,
+-                old_prefix,
+-                new_prefix,
+-                &mut file_edits,
+-            ) {
++            // The declarations, the imports, and every name of the file.
++            // A map that predates the file drops the whole rename: the
++            // other files' edits alone would leave the workspace
++            // half-renamed.
++            let travels = match only_under {
++                Some(dir) => url_to_path(&parsed_uri)
++                    .is_some_and(|p| canonical_path_for_comparison(&p).starts_with(dir)),
++                None => true,
++            };
++            let Some(mut file_edits) = self.moved_name_edits(file_uri, &content, &moved, travels)
++            else {
+                 return Ok(None);
+-            }
++            };
+ 
+             self.translate_template_edits(file_uri, &mut file_edits);
+ 
+@@ -300,215 +297,6 @@ impl Backend {
+ 
+         Ok((!changes.is_empty()).then_some(changes))
+     }
+-
+-    /// Collect text edits for `namespace` declaration lines where the
+-    /// namespace starts with `old_prefix`.
+-    fn collect_namespace_decl_edits(
+-        &self,
+-        content: &str,
+-        old_prefix: &str,
+-        new_prefix: &str,
+-        edits: &mut Vec<TextEdit>,
+-    ) {
+-        for (line_idx, line) in content.lines().enumerate() {
+-            let trimmed = line.trim();
+-            let Some(rest) = trimmed.strip_prefix("namespace ") else {
+-                continue;
+-            };
+-            let rest = rest.trim();
+-            let ns_name = rest.trim_end_matches(';').trim_end_matches('{').trim();
+-
+-            if ns_name.is_empty() {
+-                continue;
+-            }
+-
+-            let ns_start =
+-                line_start_byte_offset(content, line_idx) + line.find(ns_name).unwrap_or(0);
+-            edits.extend(prefix_rename_edit(
+-                content, ns_start, ns_name, old_prefix, new_prefix,
+-            ));
+-        }
+-    }
+-
+-    /// Collect text edits for `use` statements that reference the old
+-    /// namespace prefix.
+-    ///
+-    /// Reads each statement as a whole via [`scan_use_statements`], so a
+-    /// plain import wrapped across several lines with no braces (legal
+-    /// PHP, since whitespace between tokens is free) is not silently
+-    /// skipped the way a per-line scan would miss it.
+-    ///
+-    /// [`scan_use_statements`]: crate::diagnostics::use_statements::scan_use_statements
+-    fn collect_use_statement_edits(
+-        &self,
+-        content: &str,
+-        old_prefix: &str,
+-        new_prefix: &str,
+-        edits: &mut Vec<TextEdit>,
+-    ) {
+-        use crate::diagnostics::use_statements::{scan_use_statements, use_statement_body};
+-
+-        for stmt in scan_use_statements(content) {
+-            let decl = &content[stmt.keyword_start..stmt.end];
+-            let Some(body) = use_statement_body(decl) else {
+-                continue;
+-            };
+-            let body_start = stmt.keyword_start + (decl.len() - body.len());
+-
+-            // A group use (`use App\Old\{Foo, Bar};`) moves by its shared
+-            // prefix; a plain one (`use App\Old\Foo;`, `use App\Old\Foo as
+-            // Bar;`) by the name it imports.
+-            let name = match body.find('{') {
+-                Some(brace_pos) => body[..brace_pos].trim_end_matches('\\').trim(),
+-                None => {
+-                    let rest = body.strip_suffix(';').unwrap_or(body).trim();
+-                    rest.find(" as ")
+-                        .map_or(rest, |as_pos| rest[..as_pos].trim())
+-                }
+-            };
+-            let start = body_start + body.find(name).unwrap_or(0);
+-            edits.extend(prefix_rename_edit(
+-                content, start, name, old_prefix, new_prefix,
+-            ));
+-        }
+-    }
+-
+-    /// Collect text edits for inline references (e.g. `\App\Old\Foo` in
+-    /// type hints or docblocks) that name a class the move carries.
+-    ///
+-    /// Returns `false` when the file's symbol map cannot be trusted
+-    /// against its current text, in which case no edits are collected and
+-    /// the caller must abandon the rename.
+-    fn collect_fqn_reference_edits(
+-        &self,
+-        file_uri: &str,
+-        content: &str,
+-        old_prefix: &str,
+-        new_prefix: &str,
+-        edits: &mut Vec<TextEdit>,
+-    ) -> bool {
+-        let Some(symbol_map) = self.symbol_map_for(file_uri) else {
+-            // No map means no offsets to mistrust: this file's namespace
+-            // and use-statement edits come from scanning `content`.
+-            return true;
+-        };
+-
+-        if !symbol_map.matches_source(content) {
+-            return false;
+-        }
+-
+-        // The file's own imports and namespace, plus what they will read
+-        // once the two scans above have rewritten them.  Built on the
+-        // first class reference so files without one pay nothing.
+-        let file_ctx: OnceCell<FileContext> = OnceCell::new();
+-        let moved_use_maps = OnceCell::new();
+-
+-        for span in &symbol_map.spans {
+-            let SymbolKind::ClassReference {
+-                name,
+-                is_fqn,
+-                context: ref_context,
+-            } = &span.kind
+-            else {
+-                continue;
+-            };
+-
+-            let ctx = file_ctx.get_or_init(|| self.file_context(file_uri));
+-            let moved_imports = moved_use_maps.get_or_init(|| {
+-                ctx.per_block(|use_map, _| moved_use_map(use_map, old_prefix, new_prefix))
+-            });
+-
+-            // Which class the reference names, which the recorded name
+-            // does not say on its own: it is the source spelling with any
+-            // leading `\` stripped, so a qualified name written without a
+-            // root reads the same as one written with it.
+-            let resolved = (!*is_fqn).then(|| ctx.resolve_name_at(name, span.start));
+-            let fqn = strip_fqn_prefix(resolved.as_deref().unwrap_or(name.as_str()));
+-
+-            let Some(new_fqn) = moved_name(fqn, old_prefix, new_prefix) else {
+-                continue;
+-            };
+-
+-            let source = content
+-                .get(span.start as usize..span.end as usize)
+-                .unwrap_or("");
+-
+-            // A same-length edit keeps `matches_source` happy while still
+-            // moving the token, so re-read the span and require it to
+-            // spell the name the map recorded.
+-            if !source_spells_reference(source, name) {
+-                return false;
+-            }
+-
+-            // A group-use member (`use App\Old\{Foo, Bar};`) records the
+-            // composed FQN (`App\Old\Foo`) on a span that covers only the
+-            // trailing segment (`Foo`). `collect_use_statement_edits`
+-            // already rewrites the group's shared prefix, so emitting a
+-            // second edit here would duplicate that rewrite onto the
+-            // trailing segment, turning `App\New\{Foo, Bar}` into
+-            // `App\New\{App\New\Foo, Bar}`. Skip it: only a span that
+-            // spells the reference in full needs its own edit.
+-            if !source_spells_reference_fully(source, name) {
+-                continue;
+-            }
+-
+-            let rooted = format!("\\{}", new_fqn);
+-            let new_text = if source.starts_with('\\') {
+-                rooted
+-            } else if matches!(ref_context, ClassRefContext::UseImport) {
+-                // A `use` statement names its target absolutely, so the
+-                // moved name goes in as written, root or no root.
+-                new_fqn
+-            } else if !source.contains('\\') {
+-                // An unqualified reference reaches the class through an
+-                // import or through the file's own namespace, and the
+-                // move rewrites both: the spelling stays right.
+-                continue;
+-            } else {
+-                let namespace = ctx
+-                    .namespace_at(span.start)
+-                    .as_ref()
+-                    .map(|ns| moved_name(ns, old_prefix, new_prefix).unwrap_or_else(|| ns.clone()));
+-                unrooted_spelling(&new_fqn, moved_imports.at(span.start), &namespace)
+-                    .unwrap_or(rooted)
+-            };
+-
+-            // Only emit an edit if the text actually changes.
+-            if source == new_text {
+-                continue;
+-            }
+-
+-            edits.push(TextEdit {
+-                range: Range {
+-                    start: offset_to_position(content, span.start as usize),
+-                    end: offset_to_position(content, span.end as usize),
+-                },
+-                new_text,
+-            });
+-        }
+-
+-        true
+-    }
+-}
+-
+-/// The edit that rewrites `name`, written at byte offset `start` of
+-/// `content`, onto the moved namespace prefix, or `None` when the move
+-/// does not carry it.
+-fn prefix_rename_edit(
+-    content: &str,
+-    start: usize,
+-    name: &str,
+-    old_prefix: &str,
+-    new_prefix: &str,
+-) -> Option<TextEdit> {
+-    let new_text = moved_name(name, old_prefix, new_prefix)?;
+-    Some(TextEdit {
+-        range: Range {
+-            start: offset_to_position(content, start),
+-            end: offset_to_position(content, start + name.len()),
+-        },
+-        new_text,
+-    })
+ }
+ 
+ /// `name` with the moved namespace prefix substituted, or `None` when
+@@ -521,80 +309,11 @@ fn moved_name(name: &str, old_prefix: &str, new_prefix: &str) -> Option<String>
+     (rest.is_empty() || rest.starts_with('\\')).then(|| format!("{}{}", new_prefix, rest))
+ }
+ 
+-/// `use_map` as it will read once the move has rewritten the file's
+-/// `use` statements.
+-///
+-/// An import with no `as` clause binds the last segment of the name it
+-/// imports, so rewriting `use App\Old;` to `use App\New;` renames the
+-/// alias along with it and a reference spelled `Old\Widget` stops
+-/// resolving.  An explicit alias survives the rewrite untouched.
+-fn moved_use_map(
+-    use_map: &HashMap<String, String>,
+-    old_prefix: &str,
+-    new_prefix: &str,
+-) -> HashMap<String, String> {
+-    use_map
+-        .iter()
+-        .map(
+-            |(alias, fqn)| match moved_name(fqn, old_prefix, new_prefix) {
+-                Some(moved) if alias.eq_ignore_ascii_case(short_name(fqn)) => {
+-                    (short_name(&moved).to_string(), moved)
+-                }
+-                Some(moved) => (alias.clone(), moved),
+-                None => (alias.clone(), fqn.clone()),
+-            },
+-        )
+-        .collect()
+-}
+-
+-/// How `fqn` can be written without a root at a site whose imports are
+-/// `use_map` and whose namespace is `namespace`, or `None` when no
+-/// unrooted spelling names it there.
+-///
+-/// The candidates are the segment-aligned tails of `fqn`, longest first,
+-/// so a reference that spelled the name in full keeps spelling it in
+-/// full and one that leaned on the enclosing namespace keeps leaning on
+-/// it.  Each is resolved back and kept only if it still names `fqn`,
+-/// which is what rules out a tail that an import or the namespace would
+-/// capture for a different class.
+-fn unrooted_spelling(
+-    fqn: &str,
+-    use_map: &HashMap<String, String>,
+-    namespace: &Option<String>,
+-) -> Option<String> {
+-    std::iter::once(fqn)
+-        .chain(fqn.match_indices('\\').map(|(at, _)| &fqn[at + 1..]))
+-        .find(|candidate| resolve_to_fqn(candidate, use_map, namespace).eq_ignore_ascii_case(fqn))
+-        .map(str::to_string)
+-}
+-
+-/// Whether `source` is text that can spell a reference recorded as `name`.
+-///
+-/// Normally the span covers the whole name, but a group `use`
+-/// (`use App\Old\{Foo, Bar};`) records the composed FQN `App\Old\Foo` on a
+-/// span that covers only the trailing `Foo`, so a segment-aligned tail
+-/// counts too.  Anything else means the offsets no longer describe the
+-/// buffer.
+-fn source_spells_reference(source: &str, name: &str) -> bool {
+-    source_spells_reference_fully(source, name) || source_spells_reference_as_tail(source, name)
+-}
+-
+ /// Whether `source` spells the entirety of `name` (case-insensitively).
+ fn source_spells_reference_fully(source: &str, name: &str) -> bool {
+     strip_fqn_prefix(source).eq_ignore_ascii_case(strip_fqn_prefix(name))
+ }
+ 
+-/// Whether `source` spells only a segment-aligned tail of `name`, as a
+-/// group-use member's span does (see [`source_spells_reference`]).
+-fn source_spells_reference_as_tail(source: &str, name: &str) -> bool {
+-    let source = strip_fqn_prefix(source);
+-    let name = strip_fqn_prefix(name);
+-    name.len()
+-        .checked_sub(source.len())
+-        .and_then(|split| name.split_at_checked(split))
+-        .is_some_and(|(prefix, tail)| prefix.ends_with('\\') && tail.eq_ignore_ascii_case(source))
+-}
+-
+ // ─── Namespace segment helpers ──────────────────────────────────────────────
+ 
+ /// Given a namespace name (e.g. `"App\\Bar\\Service"`) and its starting
+diff --git a/src/rename/namespace/names.rs b/src/rename/namespace/names.rs
+new file mode 100644
+index 0000000..4b742d6
+--- /dev/null
++++ b/src/rename/namespace/names.rs
+@@ -0,0 +1,753 @@
++//! What each name of a file becomes when part of the project's classes,
++//! functions, and constants move to other namespaces.
++//!
++//! Every name is read the way PHP reads it before the move and has to be
++//! read as the same symbol after it, so a name is left alone where it
++//! already does, takes the new spelling where one reaches the symbol, and
++//! gets an import or a full name otherwise.  This holds for a namespace
++//! that is also a class (`Comment` and `Comment\Doc`), and for one of which
++//! only a part moves.
++
++use std::collections::HashSet;
++
++use tower_lsp_server::gen_lsp_types::*;
++
++use crate::Backend;
++use crate::diagnostics::use_statements::{scan_use_statements, use_statement_body};
++use crate::symbol_map::{ClassRefContext, SymbolKind, SymbolMap};
++use crate::text_position::offset_to_position;
++use crate::util::{short_name, strip_fqn_prefix};
++
++use super::super::class::{
++    SiblingImport, SiblingKind, build_sibling_import_edits, class_in_string,
++    list_item_delete_range, pick_collision_alias,
++};
++use super::{moved_name, source_spells_reference_fully};
++
++/// Which symbols move.
++pub(in crate::rename) struct Moved<'a> {
++    /// A namespace of which all below it moves, or one class.
++    pub(in crate::rename) old_prefix: &'a str,
++    pub(in crate::rename) new_prefix: &'a str,
++    pub(in crate::rename) is_class: bool,
++    /// The symbols that move, in lower case, when others of the namespace
++    /// stay where they are.  `None` when all of it moves.
++    pub(in crate::rename) only: Option<HashSet<(SiblingKind, String)>>,
++}
++
++impl Moved<'_> {
++    /// The new name of a symbol, or `None` when it stays.
++    fn symbol(&self, kind: SiblingKind, fqn: &str) -> Option<String> {
++        if self.is_class {
++            let same = kind == SiblingKind::Class && fqn.eq_ignore_ascii_case(self.old_prefix);
++            return same.then(|| self.new_prefix.to_string());
++        }
++        if fqn.len() <= self.old_prefix.len() {
++            return None;
++        }
++        let new = moved_name(fqn, self.old_prefix, self.new_prefix)?;
++        let moves = self
++            .only
++            .as_ref()
++            .is_none_or(|only| only.contains(&(kind, fqn.to_lowercase())));
++        moves.then_some(new)
++    }
++
++    fn namespace(&self, namespace: &str) -> Option<String> {
++        if self.is_class {
++            return None;
++        }
++        moved_name(namespace, self.old_prefix, self.new_prefix)
++    }
++}
++
++/// One name a `use` statement brings in.
++struct Import {
++    kind: SiblingKind,
++    alias: String,
++    explicit_alias: bool,
++    target: String,
++    /// Where the target is written, and all of the item with its alias.
++    span: (usize, usize),
++    item: (usize, usize),
++    /// The statement, when it is a group.
++    group: Option<usize>,
++    /// What it brings in after the move, and under which name.
++    new_target: String,
++    new_alias: String,
++}
++
++struct Group {
++    /// The whole statement, and the prefix before its braces.
++    statement: (usize, usize),
++    prefix: (usize, usize),
++}
++
++/// A name in the code or in a comment.
++struct Reference<'a> {
++    kind: SiblingKind,
++    start: usize,
++    end: usize,
++    source: &'a str,
++    /// The symbol it is now, and the one it has to be.
++    old: String,
++    new: String,
++    /// Written without a root where PHP reads it as if it had one.
++    absolute: bool,
++    in_docblock_see: bool,
++}
++
++type Names = Vec<(SiblingKind, String, String)>;
++
++/// The symbol that `source` names, for a function or constant without its
++/// fallback to the global namespace.
++fn read(kind: SiblingKind, source: &str, imports: &Names, namespace: Option<&str>) -> String {
++    if let Some(full) = source.strip_prefix('\\') {
++        return full.to_string();
++    }
++    let (first, rest) = match source.split_once('\\') {
++        Some((first, rest)) => (first, Some(rest)),
++        None => (source, None),
++    };
++    // The first part of a longer name is always a namespace or class.
++    let kind = if rest.is_some() { SiblingKind::Class } else { kind };
++    let found = imports.iter().find(|(k, alias, _)| {
++        *k == kind
++            && if kind == SiblingKind::Constant {
++                alias == first
++            } else {
++                alias.eq_ignore_ascii_case(first)
++            }
++    });
++    match (found, rest) {
++        (Some((_, _, target)), Some(rest)) => format!("{target}\\{rest}"),
++        (Some((_, _, target)), None) => target.clone(),
++        (None, rest) => {
++            let own = match rest {
++                Some(rest) if first.eq_ignore_ascii_case("namespace") => rest,
++                _ => source,
++            };
++            match namespace.filter(|ns| !ns.is_empty()) {
++                Some(ns) => format!("{ns}\\{own}"),
++                None => own.to_string(),
++            }
++        }
++    }
++}
++
++impl Backend {
++    /// The edits that keep `content` naming the symbols it names.
++    ///
++    /// `travels` says that the file itself is part of the move.  `None`
++    /// when the file changed since its symbols were read.
++    pub(in crate::rename) fn moved_name_edits(
++        &self,
++        file_uri: &str,
++        content: &str,
++        moved: &Moved<'_>,
++        travels: bool,
++    ) -> Option<Vec<TextEdit>> {
++        let Some(symbol_map) = self.symbol_map_for(file_uri) else {
++            return Some(Vec::new());
++        };
++        if !symbol_map.matches_source(content) {
++            return None;
++        }
++        let mut edits = Vec::new();
++        let replace = |from: usize, to: usize, new_text: String| TextEdit {
++            range: Range {
++                start: offset_to_position(content, from),
++                end: offset_to_position(content, to),
++            },
++            new_text,
++        };
++        for span in &symbol_map.spans {
++            let (start, end) = (span.start as usize, span.end as usize);
++            let source = content.get(start..end)?;
++            match &span.kind {
++                SymbolKind::NamespaceDeclaration { name } if travels => {
++                    if source != name {
++                        return None;
++                    }
++                    if let Some(new) = moved.namespace(name) {
++                        edits.push(replace(start, end, new));
++                    }
 +                }
-+                edits.push(TextEdit {
-+                    range: Range {
-+                        start: offset_to_position(content, span.start as usize),
-+                        end: offset_to_position(content, span.end as usize),
-+                    },
-+                    new_text: super::class::class_in_string(source, &new_fqn, quote),
-+                });
++                SymbolKind::ClassReference {
++                    name,
++                    context: ClassRefContext::InString,
++                    ..
++                } => {
++                    let Some(new) =
++                        moved.symbol(SiblingKind::Class, strip_fqn_prefix(name))
++                    else {
++                        continue;
++                    };
++                    if !source_spells_reference_fully(&source.replace("\\\\", "\\"), name) {
++                        return None;
++                    }
++                    let quote = content[..start].chars().next_back().unwrap_or('"');
++                    edits.push(replace(start, end, class_in_string(source, &new, quote)));
++                }
++                _ => {}
++            }
++        }
++        for file in self.file_rewrites(file_uri, "") {
++            let (from, to) = file.block.unwrap_or((0, content.len()));
++            let new_namespace = file
++                .namespace
++                .as_deref()
++                .and_then(|ns| moved.namespace(ns).filter(|_| travels))
++                .or_else(|| file.namespace.clone());
++            let block = Block {
++                backend: self,
++                content,
++                symbol_map: &symbol_map,
++                range: (from, to),
++                moved,
++                namespace: file.namespace.as_deref(),
++                new_namespace: new_namespace.as_deref(),
++            };
++            let (found, imports) = block.edits();
++            edits.extend(found.into_iter().map(|(from, to, text)| replace(from, to, text)));
++            edits.extend(build_sibling_import_edits(&file, &imports));
++        }
++        Some(edits)
++    }
++
++    /// The symbols that files under `dir` declare below `namespace`.
++    pub(super) fn symbols_declared_under(
++        &self,
++        dir: &std::path::Path,
++        namespace: &str,
++    ) -> HashSet<(SiblingKind, String)> {
++        let prefix = format!("{}\\", namespace.to_lowercase());
++        let under = |uri: &str| {
++            crate::util::uri_to_path(uri)
++                .is_some_and(|p| crate::util::canonical_path_for_comparison(&p).starts_with(dir))
++        };
++        let mut found = HashSet::new();
++        for (fqn, uri) in self.symbols.fqn_uri_index.read().iter() {
++            let fqn = fqn.to_lowercase();
++            if fqn.starts_with(&prefix) && under(uri) {
++                found.insert((SiblingKind::Class, fqn));
++            }
++        }
++        for uri in self.uris_with_symbol_maps() {
++            if !under(&uri) {
 +                continue;
 +            }
++            let Some(maps) = self.symbol_map_for(&uri) else {
++                continue;
++            };
++            for span in &maps.spans {
++                let (kind, name) = match &span.kind {
++                    SymbolKind::FunctionCall {
++                        name,
++                        is_definition: true,
++                        ..
++                    } => (SiblingKind::Function, name.as_str()),
++                    SymbolKind::ConstantReference {
++                        name,
++                        is_definition: true,
++                    } => (SiblingKind::Constant, name.as_str()),
++                    _ => continue,
++                };
++                let spans = self.namespace_spans_for_uri(&uri);
++                let namespace = crate::types::NamespaceSpan::containing(&spans, span.start)
++                    .and_then(|s| s.namespace.clone());
++                let fqn = match namespace {
++                    Some(ns) if !name.contains('\\') => format!("{ns}\\{name}"),
++                    _ => name.to_string(),
++                }
++                .to_lowercase();
++                if fqn.starts_with(&prefix) {
++                    found.insert((kind, fqn));
++                }
++            }
++        }
++        found
++    }
++}
 +
-             // A same-length edit keeps `matches_source` happy while still
-             // moving the token, so re-read the span and require it to
-             // spell the name the map recorded.
++struct Block<'a> {
++    backend: &'a Backend,
++    content: &'a str,
++    symbol_map: &'a SymbolMap,
++    range: (usize, usize),
++    moved: &'a Moved<'a>,
++    namespace: Option<&'a str>,
++    new_namespace: Option<&'a str>,
++}
++
++impl<'a> Block<'a> {
++    fn edits(&self) -> (Vec<(usize, usize, String)>, Vec<SiblingImport>) {
++        let (mut imports, groups) = self.imports();
++        let before: Names = imports
++            .iter()
++            .map(|i| (i.kind, i.alias.clone(), i.target.clone()))
++            .collect();
++        let references = self.references(&before);
++        let declared: HashSet<String> = self.declared();
++
++        self.retarget(&mut imports, &references, &declared);
++        let mut edits = self.import_edits(&imports, &groups);
++        let mut after: Names = imports
++            .iter()
++            .map(|i| (i.kind, i.new_alias.clone(), i.new_target.clone()))
++            .collect();
++
++        let mut added: Vec<SiblingImport> = Vec::new();
++        for r in &references {
++            let Some(text) = self.spelling(r, &imports, &mut after, &mut added, &references, &declared) else {
++                continue;
++            };
++            if text != r.source {
++                edits.push((r.start, r.end, text));
++            }
++        }
++        added.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
++        (edits, added)
++    }
++
++    /// The short names the block declares, in lower case.
++    fn declared(&self) -> HashSet<String> {
++        self.symbol_map
++            .spans
++            .iter()
++            .filter(|s| self.holds(s.start as usize))
++            .filter_map(|s| match &s.kind {
++                SymbolKind::ClassDeclaration { name } => Some(name.to_lowercase()),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn holds(&self, offset: usize) -> bool {
++        self.range.0 <= offset && offset <= self.range.1
++    }
++
++    fn imports(&self) -> (Vec<Import>, Vec<Group>) {
++        let mut imports = Vec::new();
++        let mut groups = Vec::new();
++        for statement in scan_use_statements(self.content) {
++            if !statement.top_level || !self.holds(statement.keyword_start) {
++                continue;
++            }
++            let text = &self.content[statement.keyword_start..statement.end];
++            let Some(body) = use_statement_body(text) else {
++                continue;
++            };
++            let at = |part: &str| part.as_ptr() as usize - self.content.as_ptr() as usize;
++            let kind_of = |text: &str| {
++                if text.starts_with("function ") {
++                    SiblingKind::Function
++                } else if text.starts_with("const ") {
++                    SiblingKind::Constant
++                } else {
++                    SiblingKind::Class
++                }
++            };
++            let kind = kind_of(text["use".len()..].trim_start());
++            let mut add = |item: &'a str, kind: SiblingKind, prefix: &str| {
++                // `Foo // why` in a wrapped list.
++                let item = item.trim();
++                let (name, alias) = split_alias(item);
++                if name.is_empty()
++                    || !name
++                        .bytes()
++                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\\' || b >= 0x80)
++                {
++                    return;
++                }
++                let written = strip_fqn_prefix(name);
++                let target = match prefix {
++                    "" => written.to_string(),
++                    prefix => format!("{prefix}\\{written}"),
++                };
++                let short = alias.unwrap_or_else(|| short_name(written)).to_string();
++                let start = at(name);
++                imports.push(Import {
++                    kind,
++                    alias: short.clone(),
++                    explicit_alias: alias.is_some(),
++                    span: (start, start + name.len()),
++                    item: (at(item), at(item) + item.len()),
++                    group: (!prefix.is_empty()).then_some(groups.len()),
++                    new_target: target.clone(),
++                    new_alias: short,
++                    target,
++                });
++            };
++            match body.split_once('{') {
++                Some((prefix, members)) => {
++                    let prefix = prefix.trim().trim_end_matches('\\');
++                    let start = at(prefix);
++                    for member in members.split('}').next().unwrap_or("").split(',') {
++                        let member = member.trim();
++                        let own = kind_of(member);
++                        let name = member
++                            .strip_prefix("function ")
++                            .or_else(|| member.strip_prefix("const "))
++                            .unwrap_or(member);
++                        let kind = if own == SiblingKind::Class { kind } else { own };
++                        add(name, kind, strip_fqn_prefix(prefix));
++                    }
++                    groups.push(Group {
++                        statement: (statement.keyword_start, statement.end),
++                        prefix: (start, start + prefix.len()),
++                    });
++                }
++                None => body
++                    .trim_end()
++                    .trim_end_matches(';')
++                    .split(',')
++                    .for_each(|item| add(item, kind, "")),
++            }
++        }
++        (imports, groups)
++    }
++
++    fn references(&self, imports: &Names) -> Vec<Reference<'a>> {
++        let mut found = Vec::new();
++        for span in &self.symbol_map.spans {
++            let (start, end) = (span.start as usize, span.end as usize);
++            if !self.holds(start) {
++                continue;
++            }
++            let mut absolute = false;
++            let mut in_docblock_see = false;
++            let (kind, name) = match &span.kind {
++                SymbolKind::ClassReference {
++                    name,
++                    is_fqn,
++                    context,
++                } if !matches!(
++                    context,
++                    ClassRefContext::UseImport | ClassRefContext::InString
++                ) =>
++                {
++                    absolute = *is_fqn;
++                    in_docblock_see = *context == ClassRefContext::DocblockSee;
++                    (SiblingKind::Class, name.as_str())
++                }
++                SymbolKind::FunctionCall {
++                    name,
++                    is_definition: false,
++                    callback: None,
++                    ..
++                } => (SiblingKind::Function, name.as_str()),
++                SymbolKind::ConstantReference {
++                    name,
++                    is_definition: false,
++                } => (SiblingKind::Constant, name.as_str()),
++                _ => continue,
++            };
++            let Some(source) = self.content.get(start..end) else {
++                continue;
++            };
++            let lower = source.to_ascii_lowercase();
++            if !source_spells_reference_fully(source, name)
++                || matches!(lower.as_str(), "self" | "static" | "parent")
++            {
++                continue;
++            }
++            absolute &= !source.starts_with('\\');
++            let mut old = match absolute {
++                true => source.to_string(),
++                false => read(kind, source, imports, self.namespace),
++            };
++            // What the namespace doesn't have is PHP's own, or nothing.
++            if kind != SiblingKind::Class
++                && !source.contains('\\')
++                && old.contains('\\')
++                && self.moved.symbol(kind, &old).is_none()
++                && !self.backend.sibling_symbol_exists(kind, &old)
++            {
++                old = source.to_string();
++            }
++            let new = self.moved.symbol(kind, &old).unwrap_or_else(|| old.clone());
++            found.push(Reference {
++                kind,
++                start,
++                end,
++                source,
++                old,
++                new,
++                absolute,
++                in_docblock_see,
++            });
++        }
++        found
++    }
++
++    /// Decide what each import brings in after the move.
++    fn retarget(
++        &self,
++        imports: &mut [Import],
++        references: &[Reference<'_>],
++        declared: &HashSet<String>,
++    ) {
++        for i in 0..imports.len() {
++            let import = &imports[i];
++            let new = match self.moved.symbol(import.kind, &import.target) {
++                new if import.kind != SiblingKind::Class => new,
++                symbol => {
++                    let namespace = self.moved.namespace(&import.target);
++                    let parts = |r: &Reference<'_>| {
++                        r.source
++                            .split_once('\\')
++                            .filter(|(first, _)| first.eq_ignore_ascii_case(&import.alias))
++                            .map(|(_, rest)| rest.to_string())
++                    };
++                    let below: Vec<_> = references
++                        .iter()
++                        .filter_map(|r| Some((parts(r)?, r)))
++                        .collect();
++                    let by_itself = references.iter().any(|r| {
++                        r.kind == SiblingKind::Class
++                            && r.source.eq_ignore_ascii_case(&import.alias)
++                    });
++                    let is_class = self
++                        .backend
++                        .sibling_symbol_exists(SiblingKind::Class, &import.target);
++                    match namespace {
++                        // The class it is stays, whatever is below it.
++                        Some(_) if symbol.is_none() && is_class && (by_itself || below.is_empty()) => None,
++                        // Part of a namespace of which only some moves.
++                        Some(new) if self.moved.only.is_some() && symbol.is_none() => below
++                            .iter()
++                            .any(|(rest, r)| r.new == format!("{new}\\{rest}") && r.new != r.old)
++                            .then_some(new),
++                        // Only what is below it is used, and stays.
++                        _ if symbol.is_some()
++                            && !by_itself
++                            && !below.is_empty()
++                            && below.iter().all(|(_, r)| r.new == r.old) =>
++                        {
++                            None
++                        }
++                        namespace => symbol.or(namespace),
++                    }
++                }
++            };
++            let Some(new) = new else { continue };
++            let alias = match import.explicit_alias {
++                true => import.alias.clone(),
++                false => short_name(&new).to_string(),
++            };
++            let taken = !alias.eq_ignore_ascii_case(&import.alias)
++                && (imports.iter().enumerate().any(|(j, other)| {
++                    j != i
++                        && other.kind == imports[i].kind
++                        && (other.alias.eq_ignore_ascii_case(&alias)
++                            || other.new_alias.eq_ignore_ascii_case(&alias))
++                }) || imports[i].kind == SiblingKind::Class
++                    && (declared.contains(&alias.to_lowercase())
++                        || references.iter().any(|r| {
++                            r.kind == SiblingKind::Class
++                                && r.source
++                                    .split('\\')
++                                    .next()
++                                    .is_some_and(|first| first.eq_ignore_ascii_case(&alias))
++                        })));
++            let import = &mut imports[i];
++            import.new_alias = if taken { import.alias.clone() } else { alias };
++            import.new_target = new;
++        }
++    }
++
++    fn import_edits(&self, imports: &[Import], groups: &[Group]) -> Vec<(usize, usize, String)> {
++        let mut edits = Vec::new();
++        let named = |i: &Import| {
++            let renamed = !i.new_alias.eq_ignore_ascii_case(short_name(&i.new_target));
++            match i.explicit_alias || renamed {
++                true => format!("{} as {}", i.new_target, i.new_alias),
++                false => i.new_target.clone(),
++            }
++        };
++        for i in imports.iter().filter(|i| i.new_target != i.target && i.group.is_none()) {
++            let (from, to) = i.span;
++            let root = if self.content[from..].starts_with('\\') { "\\" } else { "" };
++            // An alias that is written already stays behind the name.
++            let text = if i.explicit_alias { i.new_target.clone() } else { named(i) };
++            edits.push((from, to, format!("{root}{text}")));
++        }
++        for (n, group) in groups.iter().enumerate() {
++            let members: Vec<&Import> = imports.iter().filter(|i| i.group == Some(n)).collect();
++            if members.iter().all(|i| i.new_target == i.target) {
++                continue;
++            }
++            let written = &self.content[group.prefix.0..group.prefix.1];
++            let old = strip_fqn_prefix(written);
++            let new = self.moved.namespace(old).filter(|new| {
++                members.iter().all(|i| {
++                    i.new_target[..].strip_prefix(new.as_str()) == i.target.get(old.len()..)
++                        && i.new_alias == i.alias
++                })
++            });
++            if let Some(new) = new {
++                let root = if written.starts_with('\\') { "\\" } else { "" };
++                edits.push((group.prefix.0, group.prefix.1, format!("{root}{new}")));
++                continue;
++            }
++            // A member that is still below the prefix stays in the group.
++            let (stay, leave): (Vec<&Import>, Vec<&Import>) =
++                members.iter().copied().partition(|i| i.new_target.starts_with(&format!("{old}\\")));
++            let line = self.content[..group.statement.0].rfind('\n').map_or(0, |n| n + 1);
++            let indent = &self.content[line..group.statement.0];
++            let alone: Vec<String> = leave
++                .iter()
++                .map(|i| format!("use {}{};", i.kind.keyword(), named(i)))
++                .collect();
++            let alone = alone.join(&format!("\n{indent}"));
++            let end = self.after_semicolon(group.statement.1);
++            if stay.is_empty() {
++                edits.push((group.statement.0, end, alone));
++                continue;
++            }
++            for i in stay.iter().filter(|i| i.new_target != i.target) {
++                let text = if i.explicit_alias { i.new_target.clone() } else { named(i) };
++                edits.push((i.span.0, i.span.1, text[old.len() + 1..].to_string()));
++            }
++            for i in &leave {
++                let (from, to) = list_item_delete_range(self.content, i.item.0, i.item.1);
++                edits.push((from, to, String::new()));
++            }
++            if !leave.is_empty() {
++                edits.push((end, end, format!("\n{indent}{alone}")));
++            }
++        }
++        edits
++    }
++
++    /// A statement's end, with its `;`.
++    fn after_semicolon(&self, end: usize) -> usize {
++        match self.content[..end].ends_with(';') {
++            true => end,
++            false => end + usize::from(self.content[end..].starts_with(';')),
++        }
++    }
++
++    /// How a reference is written after the move, or `None` when it stays.
++    fn spelling(
++        &self,
++        r: &Reference<'_>,
++        imports: &[Import],
++        after: &mut Names,
++        added: &mut Vec<SiblingImport>,
++        references: &[Reference<'_>],
++        declared: &HashSet<String>,
++    ) -> Option<String> {
++        if r.absolute {
++            return (r.new != r.old).then(|| r.new.clone());
++        }
++        if r.source.starts_with('\\') {
++            return (r.new != r.old).then(|| format!("\\{}", r.new));
++        }
++        let reads = |text: &str, after: &Names| {
++            let now = read(r.kind, text, after, self.new_namespace);
++            // Without an import PHP looks in the global namespace too.
++            let falls_back = r.kind != SiblingKind::Class && !text.contains('\\') && r.new == text;
++            now.eq_ignore_ascii_case(&r.new)
++                || falls_back
++                    && !after
++                        .iter()
++                        .any(|(k, alias, _)| *k == r.kind && alias.eq_ignore_ascii_case(text))
++        };
++        // A name whose class has a new short name is not looked for by the
++        // old one: an import of the old name is gone.
++        let (first, rest) = match r.source.split_once('\\') {
++            Some((first, rest)) => (first, Some(rest)),
++            None => (r.source, None),
++        };
++        let first_kind = if rest.is_some() { SiblingKind::Class } else { r.kind };
++        let renamed = imports
++            .iter()
++            .find(|i| i.kind == first_kind && i.alias.eq_ignore_ascii_case(first))
++            .filter(|i| !i.new_alias.eq_ignore_ascii_case(&i.alias))
++            .map_or(first, |i| i.new_alias.as_str());
++        let candidate = match rest {
++            Some(rest) => format!("{renamed}\\{rest}"),
++            None => renamed.to_string(),
++        };
++        if reads(&candidate, after) {
++            return Some(candidate);
++        }
++        // A name that is no symbol, such as a template type of a comment.
++        if r.new == r.old && !self.backend.sibling_symbol_exists(r.kind, &r.old) {
++            return None;
++        }
++        let full = format!("\\{}", r.new);
++        if rest.is_some() {
++            // Through what is imported, or below the namespace.
++            let through = after
++                .iter()
++                .filter(|(k, ..)| *k == SiblingKind::Class)
++                .filter_map(|(_, alias, target)| {
++                    let below = r.new.strip_prefix(target.as_str())?.strip_prefix('\\')?;
++                    Some(format!("{alias}\\{below}"))
++                })
++                .chain(
++                    match self.new_namespace.filter(|ns| !ns.is_empty()) {
++                        Some(ns) => r.new.strip_prefix(ns).and_then(|own| own.strip_prefix('\\')),
++                        None => Some(r.new.as_str()),
++                    }
++                    .filter(|own| own.contains('\\'))
++                    .map(str::to_string),
++                )
++                .min_by_key(String::len)
++                .filter(|text| reads(text, after));
++            return Some(through.unwrap_or(full));
++        }
++        if let Some((_, alias, _)) = after
++            .iter()
++            .find(|(k, _, target)| *k == r.kind && target.eq_ignore_ascii_case(&r.new))
++        {
++            return Some(alias.clone());
++        }
++        let short = short_name(&r.new);
++        let same = |a: &str| a.eq_ignore_ascii_case(short);
++        let taken = after.iter().any(|(k, alias, _)| *k == r.kind && same(alias))
++            || r.kind == SiblingKind::Class
++                && (declared.contains(&short.to_lowercase())
++                    || references.iter().any(|other| {
++                        other.kind == SiblingKind::Class
++                            && !other.source.starts_with('\\')
++                            && other.source.split('\\').next().is_some_and(same)
++                            && !other.new.eq_ignore_ascii_case(&r.new)
++                    }));
++        if !taken && reads(short, after) {
++            return Some(short.to_string());
++        }
++        if r.in_docblock_see || taken && r.kind != SiblingKind::Class || !taken && !r.new.contains('\\') {
++            return Some(full);
++        }
++        if taken {
++            let used = references
++                .iter()
++                .map(|r| r.source.split('\\').next().unwrap_or(""))
++                .chain(after.iter().map(|(_, alias, _)| alias.as_str()))
++                .chain(declared.iter().map(String::as_str))
++                .map(|name| (name.to_string(), String::new()))
++                .collect();
++            let alias = pick_collision_alias(&r.new, &used);
++            after.push((r.kind, alias.clone(), r.new.clone()));
++            added.push(SiblingImport::aliased(r.kind, &r.new, &alias));
++            return Some(alias);
++        }
++        after.push((r.kind, short.to_string(), r.new.clone()));
++        added.push(SiblingImport::new(r.kind, &r.new));
++        Some(short.to_string())
++    }
++}
++
++/// `Foo as Bar` as its two names.
++fn split_alias(item: &str) -> (&str, Option<&str>) {
++    let mut words = item.split_whitespace();
++    let name = words.next().unwrap_or("");
++    match (words.next(), words.next()) {
++        (Some(word), Some(alias)) if word.eq_ignore_ascii_case("as") => (name, Some(alias)),
++        _ => (name, None),
++    }
++}
 diff --git a/src/rename/validate.rs b/src/rename/validate.rs
 index bf830ba..77834c5 100644
 --- a/src/rename/validate.rs
@@ -7225,6 +8813,33 @@ index a723490..c449487 100644
                      } else if *context == ClassRefContext::UseImport {
                          if !is_blade {
                              continue;
+diff --git a/src/server.rs b/src/server.rs
+index 6340b2a..dcb9a5e 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1017,15 +1017,13 @@ impl LanguageServer for Backend {
+         let Some(outcome) = outcome else {
+             return Ok(None);
+         };
+-        // The editor moves the files whatever this answers, so a refusal
+-        // is shown as a warning beside the move rather than failing it.
+-        if !outcome.refusals.is_empty()
+-            && let Some(client) = &self.client
+-        {
+-            for message in outcome.refusals {
+-                self.log(MessageType::Warning, message.clone()).await;
+-                client.show_message(MessageType::Warning, message).await;
+-            }
++        // Semadex moves the files only once their edits are known.
++        if !outcome.refusals.is_empty() {
++            return Err(tower_lsp_server::jsonrpc::Error {
++                code: tower_lsp_server::jsonrpc::ErrorCode::ServerError(-32803),
++                message: outcome.refusals.join("\n").into(),
++                data: None,
++            });
+         }
+         Ok(outcome.edit)
+     }
 diff --git a/src/stubs.rs b/src/stubs.rs
 index 6314042..fba133e 100644
 --- a/src/stubs.rs

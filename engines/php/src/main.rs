@@ -11,6 +11,7 @@ mod coverage;
 mod debug;
 mod guess;
 mod hover;
+mod moves;
 mod process;
 mod project;
 mod text;
@@ -26,11 +27,12 @@ use tower_lsp_server::jsonrpc::{Error, ErrorCode, Request, Response, Result};
 use tower_lsp_server::{ExitedError, LanguageServer, LspService, Server};
 use tower_service::Service;
 
-const RENAMED: [(&str, &str); 4] = [
+const RENAMED: [(&str, &str); 5] = [
     ("textDocument/diagnostic", "semadex/diagnostic"),
     ("workspace/diagnostic", "semadex/workspaceDiagnostic"),
     ("textDocument/hover", "semadex/hover"),
     ("codeAction/resolve", "semadex/resolveCodeAction"),
+    ("workspace/willRenameFiles", "semadex/willRenameFiles"),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -54,6 +56,7 @@ fn main() -> std::process::ExitCode {
             .custom_method(RENAMED[1].1, project::diagnostic)
             .custom_method(RENAMED[2].1, hover)
             .custom_method(RENAMED[3].1, resolve_code_action)
+            .custom_method(RENAMED[4].1, moves::will_rename)
             .custom_method("semadex/task", task)
             .finish();
         Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
