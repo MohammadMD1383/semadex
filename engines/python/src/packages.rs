@@ -38,7 +38,11 @@ fn is_description(file: &Path) -> bool {
     match file.file_name().and_then(|n| n.to_str()) {
         // Others have it for the settings of a tool.
         Some("pyproject.toml") => std::fs::read_to_string(file).is_ok_and(|t| ["[project]", "[tool.poetry]", "[build-system]"].iter().any(|s| t.contains(s))),
-        Some("setup.py") => std::fs::read_to_string(file).is_ok_and(|t| t.contains("setup(")),
+        // Not a module of a package that is called so.
+        Some("setup.py") => {
+            let is_in_package = file.with_file_name("__init__.py").exists();
+            !is_in_package && std::fs::read_to_string(file).is_ok_and(|t| t.contains("setup(") && ["setuptools", "distutils", "skbuild"].iter().any(|s| t.contains(s)))
+        }
         Some("setup.cfg") => std::fs::read_to_string(file).is_ok_and(|t| t.contains("[metadata]")),
         _ => false,
     }

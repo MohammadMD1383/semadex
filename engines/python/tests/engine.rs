@@ -1065,6 +1065,26 @@ fn a_package_that_several_projects_have_is_one() {
 }
 
 #[test]
+fn a_module_called_setup_is_no_project() {
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"home\"\nversion = \"1\"\n"),
+        ("home/__init__.py", ""),
+        ("home/setup.py", "async def async_setup(hass): ...\n"),
+        ("home/tools.py", "def setup(): ...\n\nclass Tool: ...\n"),
+        ("home/a.py", "from home.tools import Tool as T\n\nclass Saw(T): ...\n"),
+        ("tools/pyproject.toml", "[project]\nname = \"home-tools\"\nversion = \"1\"\n"),
+        ("tools/t.py", ""),
+    ];
+    let mut e = Engine::new("setup_module", &files);
+    let item = e.at("textDocument/prepareTypeHierarchy", "home/tools.py", "def setup(): ...\n\nclass To|ol: ...\n")[0].clone();
+    let below = e.ask("typeHierarchy/subtypes", json!({"item": item}));
+    assert_eq!(below[0]["name"], "Saw");
+    assert_eq!(below[0]["detail"], "home.a");
+    let made = e.ask("typeHierarchy/subtypes", json!({"item": below[0]}));
+    assert_eq!(made, json!([]));
+}
+
+#[test]
 fn a_variable_of_a_module_goes_to_all_files_that_use_it() {
     let init = ("pk/__init__.py", "");
     let used = "import pk.ty\nfrom . import ty as ft\nfrom .ty import SIZE, other\n\nx = ft.SIZE * SIZE\ny = [pk.ty.SIZE]\n";

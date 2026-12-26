@@ -40,6 +40,11 @@ pub struct Source<'db> {
 impl<'db> Source<'db> {
     pub fn new(db: &'db ProjectDatabase, file: File) -> Self {
         let program = db.program_file(file);
+        READ.with_borrow_mut(|all| {
+            if let Some(all) = all {
+                all.push(file);
+            }
+        });
         Self { db, file, text: source_text(db, file), parsed: parsed_module(db, program.python_file(db)).load(db), model: SemanticModel::new(db, program) }
     }
 
@@ -172,12 +177,23 @@ pub trait ProjectFiles {
     fn project_files(&self) -> Box<dyn Iterator<Item = File> + '_>;
 }
 
+thread_local! {
+    /// The files that `Source` read for `in_each`.
+    static READ: std::cell::RefCell<Option<Vec<File>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Runs on several threads, in the order of the files.
 pub fn in_each<R: Send>(db: &ProjectDatabase, files: Vec<File>, f: impl Fn(&ProjectDatabase, File) -> R + Sync) -> Vec<R> {
     let out = Mutex::new(Vec::with_capacity(files.len()));
+    let is_large = files.len() > 1000;
     let numbered: Vec<(usize, File)> = files.into_iter().enumerate().collect();
     numbered.into_par_iter().for_each_with_project_db(db, |db, (n, file)| {
+        READ.set(is_large.then(Vec::new));
         let r = f(db, file);
+        // Their trees would take more memory than all else. Only those that were read: asking for one reads it.
+        for f in READ.take().into_iter().flatten() {
+            parsed_module(db, db.program_file(f).python_file(db)).clear_if_closed(db);
+        }
         out.lock().unwrap().push((n, r));
     });
     let mut out = out.into_inner().unwrap();

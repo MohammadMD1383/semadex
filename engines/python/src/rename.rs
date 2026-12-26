@@ -581,6 +581,9 @@ impl Rename<'_> {
                 notes.push(format!("not changed, because the type before `.{}` is unknown there: {}", self.old, listed(&unsure)));
             }
         }
+        if let Some(place) = self.only_for_types() {
+            notes.push(format!("{place} is only there for type checkers: what runs in its place may need the new name too"));
+        }
         if !quoted.is_empty() {
             notes.push(format!("not changed, strings that may mean it: {}", listed(&quoted)));
         }
@@ -588,6 +591,24 @@ impl Rename<'_> {
             notes.push(format!("not changed, documentation that may mean it: {}", listed(&told)));
         }
         Ok((change, (!notes.is_empty()).then(|| notes.join("\n"))))
+    }
+
+    /// A function in `if TYPE_CHECKING:` that has the name, or a parameter of it.
+    fn only_for_types(&self) -> Option<String> {
+        self.places().into_iter().find_map(|(f, r)| {
+            if !source_text(self.db, f).as_str().contains("TYPE_CHECKING") {
+                return None;
+            }
+            let s = Source::new(self.db, f);
+            let is_function = match kind_at(&s, r) {
+                Kind::Parameter(_) => true,
+                Kind::Name => signature::function_at(s.body(), r).is_some_and(|f| f.function.name.range() == r),
+                _ => false,
+            };
+            let node = covering_node(s.parsed.syntax().into(), r);
+            let is_unseen = |n: AnyNodeRef| matches!(n, AnyNodeRef::StmtIf(i) if crate::cycles::is_for_types_only(&i.test) && i.body.iter().any(|b| b.range().contains_range(r)));
+            (is_function && node.ancestors().any(is_unseen)).then(|| s.place(r.start()))
+        })
     }
 
     /// Changes the documentation of the project. Returns the places that may mean it as well.

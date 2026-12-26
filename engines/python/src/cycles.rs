@@ -4,6 +4,7 @@ use crate::packages::Modules;
 use crate::imports::{self, Edits, ProjectFiles, absolute, package_of};
 use crate::moving::Change;
 use crate::text;
+use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_db::system::SystemPath;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -223,7 +224,29 @@ struct Run<'p> {
 impl Project {
     pub fn new(modules: Vec<Module>) -> Self {
         let by_name = Modules::new(modules.iter().map(|m| (Some(m.name.as_str()), SystemPath::new(&m.place))));
+        Self { leads_to_circle: vec![false; modules.len()], modules, by_name, circle: vec![] }.with_circles()
+    }
+
+    /// Reads only the modules that some of them need, near or far: a circle through one of those has nothing else.
+    fn around(names: Vec<(String, String)>, starts: Vec<usize>, read: impl Fn(&[usize]) -> Vec<Module>) -> Self {
+        let modules: Vec<Module> = names.into_iter().map(|(name, place)| Module { name, place, steps: vec![], is_dynamic: false }).collect();
+        let by_name = Modules::new(modules.iter().map(|m| (Some(m.name.as_str()), SystemPath::new(&m.place))));
         let mut p = Self { leads_to_circle: vec![false; modules.len()], modules, by_name, circle: vec![] };
+        let mut is_known = vec![false; p.modules.len()];
+        let mut next = starts;
+        next.retain(|i| !std::mem::replace(&mut is_known[*i], true));
+        while !next.is_empty() {
+            for (i, m) in next.iter().zip(read(&next)) {
+                p.modules[*i] = m;
+            }
+            next = next.iter().flat_map(|i| p.needs(*i, &p.modules[*i])).collect();
+            next.retain(|i| !std::mem::replace(&mut is_known[*i], true));
+        }
+        p.with_circles()
+    }
+
+    fn with_circles(mut self) -> Self {
+        let p = &mut self;
         let next: Vec<Vec<usize>> = p.modules.iter().enumerate().map(|(i, m)| p.needs(i, m)).collect();
         let groups = groups(&next);
         for group in &groups {
@@ -235,7 +258,7 @@ impl Project {
             let leads = is_circle || group.iter().any(|m| next[*m].iter().any(|n| p.leads_to_circle[*n]));
             group.iter().for_each(|m| p.leads_to_circle[*m] = leads);
         }
-        p
+        self
     }
 
     fn needs(&self, from: usize, m: &Module) -> Vec<usize> {
@@ -418,20 +441,30 @@ pub fn groups(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
-/// What the project's modules are after a change. `name` gives a file's place and module name then.
-fn project(db: &ProjectDatabase, change: Option<&Change>, name: &(dyn Fn(&SystemPath) -> Option<String> + Sync)) -> Project {
-    let files = db.project_files().collect();
-    let modules = imports::in_each(db, files, |db, file| {
-        let path = text::disk_path(db, file).filter(|p| p.extension() == Some("py"))?;
-        let name = name(path)?;
-        let source = source_text(db, file);
-        let edits = change.and_then(|c| c.edits.get(path)).map(|(_, e)| e);
-        let text = edits.map_or_else(|| source.as_str().to_string(), |e| apply(source.as_str(), e));
-        Some(read(&name, path.as_str(), path.file_stem() == Some("__init__"), &text))
-    });
-    let created = change.iter().flat_map(|c| &c.created).filter(|(p, _)| p.extension() == Some("py"));
-    let created = created.filter_map(|(path, text)| Some(read(&name(path)?, path.as_str(), path.file_stem() == Some("__init__"), text)));
-    Project::new(modules.into_iter().flatten().chain(created).collect())
+/// What the project's modules are after a change. `name` gives a file's place and module name then,
+/// and `starts` tells where to begin: at a file, by its name then.
+fn project(
+    db: &ProjectDatabase, change: Option<&Change>, name: &(dyn Fn(&SystemPath) -> Option<String> + Sync), starts: &dyn Fn(&SystemPath, &str) -> bool,
+) -> Project {
+    let is_init = |path: &SystemPath| path.file_stem() == Some("__init__");
+    let named = |file: Option<File>, path: &SystemPath| (path.extension() == Some("py")).then(|| Some((file, path.to_path_buf(), name(path)?))).flatten();
+    let mut all: Vec<_> = db.project_files().filter_map(|f| named(Some(f), text::disk_path(db, f)?)).collect();
+    all.extend(change.iter().flat_map(|c| c.created.keys()).filter_map(|p| named(None, p)));
+    let first = (0..all.len()).filter(|i| all[*i].0.is_none() || starts(&all[*i].1, &all[*i].2)).collect();
+    let places = all.iter().map(|(_, path, name)| (name.clone(), path.to_string())).collect();
+    Project::around(places, first, |wanted| {
+        let files: Vec<File> = wanted.iter().filter_map(|i| all[*i].0).collect();
+        let names: FxHashMap<File, &str> = wanted.iter().filter_map(|i| Some((all[*i].0?, all[*i].2.as_str()))).collect();
+        let mut found = imports::in_each(db, files, |db, file| {
+            let path = text::disk_path(db, file)?;
+            let source = source_text(db, file);
+            let edits = change.and_then(|c| c.edits.get(path)).map(|(_, e)| e);
+            let text = edits.map_or_else(|| source.as_str().to_string(), |e| apply(source.as_str(), e));
+            Some(read(names[&file], path.as_str(), is_init(path), &text))
+        }).into_iter().flatten();
+        let made = |path: &SystemPath, name: &str| read(name, path.as_str(), is_init(path), change.and_then(|c| c.created.get(path)).map_or("", |t| t.as_str()));
+        wanted.iter().filter_map(|i| if all[*i].0.is_some() { found.next() } else { Some(made(&all[*i].1, &all[*i].2)) }).collect()
+    })
 }
 
 pub fn apply(text: &str, edits: &Edits) -> String {
@@ -448,7 +481,8 @@ pub fn apply(text: &str, edits: &Edits) -> String {
 pub fn new_failure(
     db: &ProjectDatabase, change: &Change, before: &(dyn Fn(&SystemPath) -> Option<String> + Sync), after: &(dyn Fn(&SystemPath) -> Option<String> + Sync),
 ) -> Option<String> {
-    let now = project(db, Some(change), after);
+    let is_changed = |path: &SystemPath, now: &str| change.edits.contains_key(path) || before(path).is_none_or(|b| b != now);
+    let now = project(db, Some(change), after, &is_changed);
     let failed: Vec<(&str, String)> = now.circle.iter().filter_map(|m| Some((now.modules[*m].name.as_str(), now.failure_of(*m)?))).collect();
     if failed.is_empty() {
         return None;
@@ -457,7 +491,8 @@ pub fn new_failure(
         let path = text::disk_path(db, f)?;
         Some((after(path)?, before(path)?))
     }).collect();
-    let then = project(db, None, before);
+    let old: FxHashSet<&str> = failed.iter().filter_map(|(n, _)| names.get(*n)).map(String::as_str).collect();
+    let then = project(db, None, before, &|_, name| old.contains(name));
     let mut seen = FxHashSet::default();
     failed.into_iter().find_map(|(name, why)| {
         let old = names.get(name)?;
@@ -472,7 +507,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPath) -> Result<(boo
     }
     let Some(first) = db.project_files().next() else { return Ok((true, "No Python files here.".into(), json!([]))) };
     let roots = crate::moving::roots(db, first);
-    let p = project(db, None, &|path| crate::moving::module_at(&roots, path));
+    let p = project(db, None, &|path| crate::moving::module_at(&roots, path), &|_, _| true);
     // What `import` statements name, without the packages around it: those load first anyway.
     let next: Vec<Vec<(usize, u32)>> = p.modules.iter().enumerate().map(|(i, m)| {
         let mut all: Vec<(usize, u32)> = Vec::new();
