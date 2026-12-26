@@ -33,39 +33,6 @@ const checkBatch = 64
 // idleAfter is how long the engine must be unused before it returns memory to the system.
 const idleAfter = 3 * time.Second
 
-// Memory is worth more than speed here: the engine shares a small machine with an agent.
-// The limit is not a hard one: above it, the garbage collector works harder.
-const (
-	gcPercent   = 50
-	memoryLimit = 1600 << 20
-)
-
-// roomy reports whether the machine has so much memory that a check may use some more of it, which
-// saves an eighth of the time.
-func roomy() bool {
-	if runtime.GOOS == "darwin" {
-		return true // none has less than 8 GB any more
-	}
-	info, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return false
-	}
-	var kb int64
-	_, err = fmt.Sscanf(string(info), "MemTotal: %d kB", &kb)
-	return err == nil && kb > 7<<20
-}
-
-func init() {
-	if roomy() {
-		debug.SetGCPercent(2 * gcPercent)
-	} else {
-		debug.SetGCPercent(gcPercent)
-	}
-	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(memoryLimit)
-	}
-}
-
 // ReleaseWhenIdle gives free memory back to the system once no message came for a while.
 func ReleaseWhenIdle(next jsonrpc2.Handler) jsonrpc2.Handler {
 	idle := time.AfterFunc(idleAfter, debug.FreeOSMemory)
@@ -666,13 +633,16 @@ func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.
 			}
 		}
 	}
-	if !failed {
+	if !failed || !slices.ContainsFunc(ds, guess) {
 		return ds
 	}
 	if unknown == nil {
 		unknown = []string{}
 	}
-	out := slices.DeleteFunc(slices.Clone(ds), guess)
+	own := cache.SemadexCFailed(mp)
+	out := slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		return guess(d) || own && d.Code == "InvalidConversion" // often to a type made of a C one
+	})
 	if len(unknown) > 0 {
 		// Say once what is not known.
 		first := *ds[slices.IndexFunc(ds, guess)]

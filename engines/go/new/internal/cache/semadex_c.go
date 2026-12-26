@@ -106,6 +106,12 @@ func (s *Snapshot) cChanged(uri protocol.DocumentURI) (ids []PackageID) {
 
 var cError = regexp.MustCompile(`(?m)^(?:cgo: )?(\S[^:\n]*\.\w+):(\d+):(?:(\d+):)? (?:(?:fatal )?error: )?(.+)$`)
 
+// notFound is how pkg-config begins, before advice and what else is missing.
+var notFound = regexp.MustCompile(`(?m)^Package \S+ was not found in the pkg-config search path`)
+
+// cHeader names the package that the output below it is about.
+var cHeader = regexp.MustCompile(`(?m)^# (\S+)$`)
+
 // cErrors reads what the C compiler, or cgo, says about a package.
 func cErrors(ctx context.Context, msg string, mp *metadata.Package, source file.Source) (out []*Diagnostic, ok bool) {
 	if !SemadexCFailed(mp) || len(mp.GoFiles) == 0 {
@@ -114,8 +120,23 @@ func cErrors(ctx context.Context, msg string, mp *metadata.Package, source file.
 	if strings.HasPrefix(msg, cSilent) && len(mp.Errors) > 1 {
 		return nil, true // another one says why
 	}
+	if of := cHeader.FindAllStringSubmatch(msg, -1); of != nil && !slices.ContainsFunc(of, func(m []string) bool { return m[1] == string(mp.PkgPath) }) {
+		// The C code of another package, which tells the details itself if it is one of the project.
+		if mp.Module != nil && (of[0][1] == mp.Module.Path || strings.HasPrefix(of[0][1], mp.Module.Path+"/")) {
+			return nil, true
+		}
+		said := msg
+		msg = fmt.Sprintf("the C code of %s doesn't compile here", of[0][1])
+		if m := cError.FindStringSubmatch(said); m != nil {
+			msg += ": " + m[4]
+		}
+		return []*Diagnostic{{URI: mp.GoFiles[0], Severity: protocol.SeverityError, Source: ListError, Message: msg}}, true
+	}
 	out = cMessages(ctx, msg, source, mp.LoadDir, filepath.Dir(mp.GoFiles[0].Path()))
 	if len(out) == 0 {
+		if m := notFound.FindString(msg); m != "" {
+			msg = m + "; the packages for development of C libraries have such files"
+		}
 		out = append(out, &Diagnostic{URI: mp.GoFiles[0], Severity: protocol.SeverityError, Source: ListError, Message: strings.TrimSpace(msg)})
 	}
 	return out, true

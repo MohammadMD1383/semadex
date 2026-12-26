@@ -33,6 +33,11 @@ type Server struct {
 	mu    *sync.Mutex
 }
 
+type Sent struct {
+	Plain int
+	Other string ` + "`json:\"other\"`" + `
+}
+
 func run(err error) error {
 	if err != nil {
 		return err
@@ -47,7 +52,7 @@ func run(err error) error {
 `
 	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
 		env.OpenFile("a.go")
-		for field, want := range map[string]bool{"once": false, "locks": false, "mu": true} {
+		for field, want := range map[string]bool{"once": false, "locks": false, "mu": true, "Plain": false} {
 			actions, err := env.Editor.CodeAction(env.Ctx, env.RegexpSearch("a.go", `\t()`+field+` `), nil, protocol.CodeActionUnknownTrigger)
 			if err != nil {
 				t.Fatal(err)

@@ -2034,7 +2034,12 @@ func (w *walker) field(v value, name string, loc protocol.Location, args int) va
 	if !token.IsExported(name) && !is[*types.Map](t.Underlying()) && !types.IsInterface(t) {
 		return bad("%s has nothing exported named %s, and templates see nothing else", short, name)
 	}
-	o, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+	o, index, _ := types.LookupFieldOrMethod(t, true, nil, name)
+	if o == nil && index != nil {
+		if f := onlyField(t, name); f != nil { // Go finds it ambiguous
+			o = f
+		}
+	}
 	switch o := o.(type) {
 	case *types.Func:
 		sig := o.Signature()
@@ -2066,6 +2071,38 @@ func (w *walker) field(v value, name string, loc protocol.Location, args int) va
 		}
 	}
 	return bad("%s has no field or method %s", short, name)
+}
+
+// onlyField finds an exported field as reflect does, which doesn't mind methods of the same name in
+// other embedded types.
+func onlyField(t types.Type, name string) (found *types.Var) {
+	seen := make(map[types.Type]bool)
+	for level := []types.Type{t}; len(level) > 0 && found == nil; {
+		var next []types.Type
+		for _, t := range level {
+			t = types.Unalias(t)
+			if p, ok := t.Underlying().(*types.Pointer); ok {
+				t = types.Unalias(p.Elem())
+			}
+			s, ok := t.Underlying().(*types.Struct)
+			if !ok || seen[t] {
+				continue
+			}
+			seen[t] = true
+			for f := range s.Fields() {
+				if f.Name() == name {
+					if found != nil {
+						return nil
+					}
+					found = f
+				} else if f.Embedded() {
+					next = append(next, f.Type())
+				}
+			}
+		}
+		level = next
+	}
+	return found
 }
 
 func plural(n int, what string) string {

@@ -391,3 +391,33 @@ tools/two/two.go:5 cannot use one.One (variable of type string) as int value in 
 `)
 	})
 }
+
+// The go command wants cgo to link programs for phones, and lists none of their imports without it.
+func TestCheckProgramsForPhones(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- android/main_android.go --
+package main
+
+import "os"
+
+func main() { os.Exit("") }
+-- ios/main.go --
+//go:build ios
+
+package main
+
+import "os"
+
+func main() { os.Exit("") }
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+android/main_android.go:5 cannot use "" (untyped string constant) as int value in argument to os.Exit
+ios/main.go:7 cannot use "" (untyped string constant) as int value in argument to os.Exit
+`)
+	})
+}

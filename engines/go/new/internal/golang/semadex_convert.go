@@ -651,6 +651,16 @@ func encapsulated(f *changeFile, cur inspector.Cursor, id *ast.Ident) (*types.Va
 	return v, spec, !spec.Assign.IsValid() && !holdsLock(v.Type(), nil)
 }
 
+// tagBeside returns the first tag in the struct of a field, "" if there is none.
+func tagBeside(cur inspector.Cursor) string {
+	for _, fl := range cur.Parent().Parent().Node().(*ast.FieldList).List {
+		if fl.Tag != nil {
+			return fl.Tag.Value
+		}
+	}
+	return ""
+}
+
 // holdsLock reports whether a value may not be copied, since it is or contains something with a Lock
 // method for its pointer, such as sync.Mutex, sync.Once and the types of sync/atomic.
 func holdsLock(t types.Type, seen map[types.Type]bool) bool {
@@ -719,9 +729,9 @@ func (c *changeSet) encapsulate(f *changeFile, cur inspector.Cursor, id *ast.Ide
 	if get == field {
 		return nil, fmt.Errorf("the method can't have the name of the field, `%s`", field)
 	}
-	if fl := cur.Parent().Node().(*ast.Field); id.IsExported() {
-		if fl.Tag != nil {
-			return nil, fmt.Errorf("`%s` has the tag %s, and encoders see only exported fields", id.Name, fl.Tag.Value)
+	if id.IsExported() {
+		if tag := tagBeside(cur); tag != "" {
+			return nil, fmt.Errorf("`%s` has the tag %s, and encoders see only exported fields", spec.Name.Name, tag)
 		}
 		loc, err := f.pgf.NodeLocation(id)
 		if err != nil {

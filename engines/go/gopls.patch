@@ -326,7 +326,7 @@ index 380ebf6..e3b9885 100644
  func (s *importsState) stopTimer() {
  	s.refreshTimer.stop()
 diff --git a/internal/cache/load.go b/internal/cache/load.go
-index 351ffcd..c3ac354 100644
+index 351ffcd..f90f1b5 100644
 --- a/internal/cache/load.go
 +++ b/internal/cache/load.go
 @@ -107,6 +107,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
@@ -339,7 +339,26 @@ index 351ffcd..c3ac354 100644
  			}
  
  		default:
-@@ -365,8 +368,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
+@@ -232,6 +235,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
+ 		if len(pkg.GoFiles) == 0 && len(pkg.CompiledGoFiles) == 0 {
+ 			continue
+ 		}
++		if semadexGone(pkg) {
++			continue
++		}
+ 		// Special case for the builtin package, as it has no dependencies.
+ 		if pkg.PkgPath == "builtin" {
+ 			if len(pkg.GoFiles) != 1 {
+@@ -354,7 +360,7 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
+ 		Context:    ctx,
+ 		Dir:        s.view.root.Path(),
+ 		Env:        s.view.Env(),
+-		BuildFlags: slices.Clone(s.view.folder.Options.BuildFlags),
++		BuildFlags: s.view.listFlags(), // semadex
+ 		Mode: packages.NeedName |
+ 			packages.NeedFiles |
+ 			packages.NeedCompiledGoFiles |
+@@ -365,8 +371,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
  			packages.NeedEmbedFiles |
  			packages.LoadMode(packagesinternal.DepsErrors) |
  			packages.NeedForTest,
@@ -350,7 +369,16 @@ index 351ffcd..c3ac354 100644
  		Logf: func(format string, args ...any) {
  			if s.view.folder.Options.VerboseOutput {
  				event.Log(ctx, fmt.Sprintf(format, args...))
-@@ -592,6 +595,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
+@@ -539,7 +545,7 @@ func buildMetadata(updates map[PackageID]*metadata.Package, loadDir string, stan
+ 		// empty package p.
+ 		// TODO(adonovan): clarify this. Perhaps go/packages should
+ 		// report which nodes were synthesized.
+-		if importPath != "unsafe" && len(imported.CompiledGoFiles) == 0 {
++		if importPath != "unsafe" && len(imported.CompiledGoFiles) == 0 || semadexGone(imported) {
+ 			depsByImpPath[importPath] = "" // missing
+ 			continue
+ 		}
+@@ -592,6 +598,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
  		// Filter out parse errors from go list. We'll get them when we
  		// actually parse, and buggy overlay support may generate spurious
  		// errors. (See TestNewModule_Issue38207.)

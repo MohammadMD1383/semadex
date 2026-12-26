@@ -523,6 +523,15 @@ func (r *buildReport) remember(ctx context.Context, snapshot *cache.Snapshot, id
 		for _, dep := range mp.DepsByPkgPath {
 			ids = append(ids, dep)
 		}
+		if mp.Module == nil {
+			continue
+		}
+		// A package of the project that is missing now can come back.
+		for path, dep := range mp.DepsByImpPath {
+			if rest, ok := strings.CutPrefix(string(path), mp.Module.Path+"/"); ok && dep == "" {
+				r.listed[filepath.Join(mp.Module.Dir, filepath.FromSlash(rest))] = 0
+			}
+		}
 	}
 	for _, uri := range r.of {
 		if err := add(uri); err != nil {

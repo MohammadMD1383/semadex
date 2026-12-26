@@ -29,7 +29,6 @@ type Box struct {
 	Count int
 	name  string
 	Size  int
-	Tag   string ` + "`json:\"tag\"`" + `
 }
 
 type outer struct{ Box }

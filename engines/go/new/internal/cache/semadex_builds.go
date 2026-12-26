@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -578,6 +579,16 @@ func (d *viewDefinition) semadexMatches(path string, content []byte) bool {
 	return p.matchesC(path, content, tags, d.compilesC() || d.assumesC())
 }
 
+// listFlags returns what `go list` needs in this build besides the user's flags. Programs for iOS
+// are position independent by default, and without cgo the go command doesn't list their imports then.
+func (d *viewDefinition) listFlags() []string {
+	flags := slices.Clone(d.folder.Options.BuildFlags)
+	if d.envOverlay["GOOS"] == "ios" {
+		flags = append(flags, "-buildmode=exe")
+	}
+	return flags
+}
+
 // experiment begins the tags of what GOEXPERIMENT turns on.
 const experiment = "goexperiment."
 
@@ -664,7 +675,9 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 	// A system with a usual processor is the likelier one to be supported by a project.
 	ports := slices.Clone(preferredPorts)
 	rank := func(p port) int {
-		if p.GOARCH == home.GOARCH {
+		if p.GOOS == "android" && p.GOARCH != "arm64" {
+			return 3 // the go command doesn't list the imports of a program for it without cgo
+		} else if p.GOARCH == home.GOARCH {
 			return 0
 		} else if p.GOARCH == "amd64" || p.GOARCH == "arm64" {
 			return 1
@@ -953,4 +966,12 @@ func (s *Snapshot) SemadexIncomplete(ctx context.Context) bool {
 		}
 	}
 	return gaps > 2*filled
+}
+
+// semadexGone reports whether the package is not there. When it is asked for by its path, as after
+// its last file was deleted, go/packages gives it the file that imports it, where the error is.
+func semadexGone(pkg *packages.Package) bool {
+	return pkg.Name == "" && len(pkg.GoFiles) == 1 && slices.ContainsFunc(pkg.Errors, func(e packages.Error) bool {
+		return strings.Contains(e.Msg, pkg.PkgPath)
+	})
 }

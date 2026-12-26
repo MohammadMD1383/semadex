@@ -173,7 +173,7 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 				}
 			}
 		}
-		if _, _, ok := encapsulated(f, cur, id); ok && (!id.IsExported() || cur.Parent().Node().(*ast.Field).Tag == nil) {
+		if _, _, ok := encapsulated(f, cur, id); ok && (!id.IsExported() || tagBeside(cur) == "") {
 			get := withFirst(id.Name, unicode.ToUpper)
 			if id.IsExported() {
 				add(opEncapsulate, loc, get+", Set"+get, "Hide the field %s behind a getter and a setter, everywhere", id.Name)
