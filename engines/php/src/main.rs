@@ -6,6 +6,7 @@
 mod api;
 mod api_diff;
 mod bugs;
+mod built_in;
 mod certainty;
 mod compare;
 mod compile;
@@ -16,6 +17,7 @@ mod graph;
 mod guess;
 mod hover;
 mod moves;
+mod overriding;
 mod patterns;
 mod process;
 mod profile;
@@ -35,12 +37,18 @@ use tower_lsp_server::jsonrpc::{Error, ErrorCode, Request, Response, Result};
 use tower_lsp_server::{ExitedError, LanguageServer, LspService, Server};
 use tower_service::Service;
 
-const RENAMED: [(&str, &str); 5] = [
+const RENAMED: [(&str, &str); 11] = [
     ("textDocument/diagnostic", "semadex/diagnostic"),
     ("workspace/diagnostic", "semadex/workspaceDiagnostic"),
     ("textDocument/hover", "semadex/hover"),
     ("codeAction/resolve", "semadex/resolveCodeAction"),
     ("workspace/willRenameFiles", "semadex/willRenameFiles"),
+    ("workspace/symbol", "semadex/symbol"),
+    ("textDocument/prepareTypeHierarchy", "semadex/typeHierarchy"),
+    ("typeHierarchy/supertypes", "semadex/supertypes"),
+    ("typeHierarchy/subtypes", "semadex/subtypes"),
+    ("textDocument/definition", "semadex/definition"),
+    ("textDocument/typeDefinition", "semadex/typeDefinition"),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -66,6 +74,13 @@ fn main() -> std::process::ExitCode {
             .custom_method(RENAMED[2].1, hover)
             .custom_method(RENAMED[3].1, resolve_code_action)
             .custom_method(RENAMED[4].1, moves::will_rename)
+            .custom_method(RENAMED[5].1, built_in::workspace_symbols)
+            .custom_method(RENAMED[6].1, built_in::type_hierarchy)
+            .custom_method(RENAMED[7].1, built_in::supertypes)
+            .custom_method(RENAMED[8].1, built_in::subtypes)
+            .custom_method(RENAMED[9].1, built_in::definition)
+            .custom_method(RENAMED[10].1, built_in::type_definition)
+            .custom_method("semadex/builtIn", built_in::ask)
             .custom_method("semadex/task", task)
             .finish();
         Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
@@ -109,6 +124,15 @@ impl Service<Request> for Renaming {
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
+        let about = request.params().and_then(|p| p["textDocument"]["uri"].as_str().or_else(|| p["item"]["uri"].as_str().filter(|_| request.method().starts_with("callHierarchy/"))));
+        let request = if about.is_some_and(built_in::is_one) {
+            let (method, id, params) = request.into_parts();
+            // PHPantom would take the file for the project's.
+            let Some(id) = id else { return Box::pin(async { Ok(None) }) };
+            Request::build("semadex/builtIn").id(id).params(serde_json::json!({"method": method, "params": params})).finish()
+        } else {
+            request
+        };
         let request = match RENAMED.iter().find(|(from, _)| *from == request.method()) {
             Some(&(_, to)) => {
                 let (_, id, params) = request.into_parts();

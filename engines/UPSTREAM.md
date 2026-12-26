@@ -56,6 +56,16 @@ List every change to engine code here, so upstream fixes can still be merged.
   unchanged only gets its parse back, and whatever goes through all files (`Backend::indexed_uris`) sees sleeping
   ones too.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
+  Time and memory have limits where a file could use any amount: how many statements the types inside one expression may
+  read (`INFERENCE_STATEMENTS` in `type_engine/mod.rs`), how many array keys and written-out values a type keeps
+  (`php_type/normalize.rs`), and how long a constant expression may be (`rhs_resolution/scalar_fold.rs`). An answer that hit one
+  is unknown and not wrong. Long methods that many files call are inferred once for all of them (`inference_kept_for_all`),
+  and a file is parsed once where several threads want it (`parser/parse_cache.rs`).
+  `code_actions/new_interface.rs` writes an extracted interface with its imports and types; `code_actions/visibility.rs` finds
+  who needs a member before it gets less visible. What PHP brings can be searched and read by name (`BuiltIn` in `semadex.rs`).
+  A `self` in the types of a closure means the class around it (`written_in` in `php_type/transform.rs`). `yield from`
+  gives what the inner generator gives. The checks of overriding methods and of `#[Override]` are off, because
+  `php/src/overriding.rs` knows more.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
