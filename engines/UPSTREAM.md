@@ -237,6 +237,9 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/ide/src/{references,goto_definition}.rs`: the name before `=` in a call is the parameter, not the function. A
   rename follows it into other files, reaches what `object : Base { … }` and classes in functions override
   (`InferenceResult::local_overrides`) and every platform's `actual`, and keeps an import that others of the name need.
+- `java/crates/ide-diagnostics/src/{typeck,language_level}.rs`: Java 26 and 27. Their only change to the language is in the
+  preview of primitive types in patterns (JEP 530): constants are dominated by their value (`exact_constant`), and nothing
+  follows a pattern that matches all. Also there: an `Integer` is never a `byte`.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 - `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
   resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at

@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/l0ng-ai/java-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/l0ng-ai/java-analyzer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/l0ng-ai/java-analyzer)](https://github.com/l0ng-ai/java-analyzer/releases/latest)
-![Java](https://img.shields.io/badge/Java-8%20→%2025-orange)
+![Java](https://img.shields.io/badge/Java-8%20→%2027-orange)
 
 <br>
 
@@ -34,7 +34,7 @@ Gradle to resolve dependencies.
 - **Conservative diagnostics.** The recorded JDK run reported zero errors across 5.15 million
   lines. The differential baseline detects 97% of the supported errors reported by javac.
   See [Measurements](docs/measurements.md).
-- **Java 8 through 25,** including records, sealed types, pattern matching, module declarations,
+- **Java 8 through 27,** including records, sealed types, pattern matching, module declarations,
   compact source files and current preview features, with the language level set per module.
 - **Maven and Gradle** projects import directly from `pom.xml` and the Gradle model, with test roots,
   library scopes and multi-module reactors.

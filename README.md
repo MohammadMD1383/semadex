@@ -217,6 +217,8 @@ the kind of name that the module's other tests have, or else what the build file
 
 ## How much `check` finds in Java and Kotlin
 
+Java is understood from 8 to 27, with the preview of primitive types in patterns.
+
 `scripts/compare-check.py` plants random mistakes in a real project (a wrong argument, a missing import, another
 return type and so on) and compares `check` with the compiler. This is the sum of three runs with 100 Kotlin or 241 Java
 files each:
