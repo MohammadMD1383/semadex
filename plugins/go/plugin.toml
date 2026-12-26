@@ -283,6 +283,16 @@ engine = "go"
 about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what only other modules could use"
 
 [[task]]
+name = "find"
+engine = "go"
+about = "'PATTERN' [PATH..] [--at FILE]: code of a shape, such as '$a.Close()' or 'fmt.Errorf($*args)'"
+
+[[task]]
+name = "replace"
+engine = "go"
+about = "'PATTERN' 'NEW' [PATH..] [--at FILE] [--apply]: rewrite code of a shape, such as '${e:error} == ${x:error}' 'errors.Is($e, $x)'"
+
+[[task]]
 name = "affected-tests"
 engine = "go"
 about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"

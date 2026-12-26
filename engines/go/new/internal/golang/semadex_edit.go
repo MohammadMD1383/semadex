@@ -658,19 +658,36 @@ func changedFiles(ctx context.Context, snapshot *cache.Snapshot, changes []proto
 }
 
 func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte) error {
+	found, err := newErrors(ctx, snapshot, contents, 60, snapshot.Folder().Path())
+	if err != nil || len(found) == 0 {
+		return err
+	}
+	return fmt.Errorf("the result would not compile: %s", found[0])
+}
+
+// SemadexNewErrors returns the compile errors that changes would bring, each with its place below root.
+func SemadexNewErrors(ctx context.Context, snapshot *cache.Snapshot, root string, changes []protocol.DocumentChange) ([]string, error) {
+	contents, err := changedFiles(ctx, snapshot, changes)
+	if err != nil || contents == nil {
+		return nil, err
+	}
+	return newErrors(ctx, snapshot, contents, 1000, root)
+}
+
+func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte, most int, root string) (out []string, _ error) {
 	preview, release := snapshot.SemadexPreview(ctx, contents)
 	defer release()
 	// Loads all that changed. For a single file gopls is content with one package that has it.
 	if _, err := preview.WorkspaceMetadata(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	after, err := compileErrors(ctx, preview, contents)
+	after, err := compileErrors(ctx, preview, contents, most)
 	if err != nil || len(after) == 0 {
-		return err
+		return nil, err
 	}
-	before, err := compileErrors(ctx, snapshot, contents)
+	before, err := compileErrors(ctx, snapshot, contents, most)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	known := make(map[string]int)
 	for _, d := range before {
@@ -680,7 +697,6 @@ func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol
 		if known[d.Message]--; known[d.Message] >= 0 || snapshot.IgnoredFile(d.URI) {
 			continue
 		}
-		c := newChangeSet(ctx, snapshot)
 		line := ""
 		if fh, err := preview.ReadFile(ctx, d.URI); err == nil {
 			if src, err := fh.Content(); err == nil {
@@ -689,14 +705,14 @@ func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol
 				}
 			}
 		}
-		return fmt.Errorf("the result would not compile: %s (%s%s)", d.Message, c.show(d.URI), line)
+		out = append(out, fmt.Sprintf("%s (%s%s)", d.Message, strings.TrimPrefix(d.URI.Path(), root+"/"), line))
 	}
-	return nil
+	return out, nil
 }
 
-// compileErrors returns the errors in the packages that hold the files or import such a package.
-func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[protocol.DocumentURI][]byte) ([]*cache.Diagnostic, error) {
-	const most = 60 // packages; the changed ones come first
+// compileErrors returns the errors in the packages that hold the files or import such a package, of
+// which it looks at no more than most, the changed ones first.
+func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[protocol.DocumentURI][]byte, most int) ([]*cache.Diagnostic, error) {
 	var ids []metadata.PackageID
 	seen := make(map[metadata.PackageID]bool)
 	add := func(mp *metadata.Package) {
