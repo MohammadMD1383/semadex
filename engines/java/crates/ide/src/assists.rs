@@ -298,7 +298,7 @@ fn indent_in(text: &str, offset: TextSize) -> String {
 }
 
 /// 往任意文件里某个类的类体末尾插入成员（`text` 是这个文件的内容）。
-fn insert_members_in(
+pub(crate) fn insert_members_in(
     text: &str,
     decl: &ast::TypeDecl,
     members: &[Vec<String>],

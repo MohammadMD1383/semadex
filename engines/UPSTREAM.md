@@ -337,6 +337,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   class for each of its members (issue 239). The same in `kotlin/crates/hir-def/src/item_tree.rs` (`companions`).
 - `java/crates/ide/src/did_you_mean.rs`, `kotlin/crates/ide/src/near_names.rs` are new: an unknown name is told with the one that was
   probably meant, and a fix puts it there (issue 236).
+- `java/crates/ide/src/{trial,type_migration,large_refactorings}.rs` are new: refactorings that change a declaration with all its uses
+  (issue 111). `trial.rs` applies a change to a copy of the database and tells the errors that are new; `named_refactorings.rs` asks it
+  before it hands out a change. An override gets the new result type in `change_signature.rs`.
+- `java/crates/hir-ty/src/infer.rs`: a class that never fits is told although its type arguments aren't known (`ArrayList<String> a =
+  Collections.emptyList()`). `java/crates/project-model/src/maven.rs`: each execution of the compiler plugin has its own Java version.
 
 ## Not a fork: `js/`
 

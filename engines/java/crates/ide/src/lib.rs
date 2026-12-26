@@ -34,6 +34,7 @@ mod inlay_hints;
 mod introduce_parameter_object_tests;
 #[cfg(test)]
 mod invert_boolean_tests;
+mod large_refactorings;
 mod library;
 mod lost_visibility;
 mod module_names;
@@ -54,6 +55,8 @@ mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod trial;
+mod type_migration;
 mod uses;
 mod views;
 

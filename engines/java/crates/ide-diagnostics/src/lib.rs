@@ -22422,8 +22422,48 @@ class Main {
 
     /// semadex: code of well-known projects that compiles, cut down to what was reported wrongly.
     #[test]
+    fn a_class_that_never_fits_is_told_without_its_type_arguments() {
+        let code = r#"
+interface Shelf<T> { static <T> Shelf<T> of() { return null; } }
+class Wide<T> implements Shelf<T> { static <T> Shelf<T> hidden(Shelf<? extends T> it) { return it == null ? null : null; } }
+class Tall<T> implements Shelf<T> {}
+class Main {
+    Wide<String> a = Shelf.of();
+    Wide<String> b = Wide.hidden(new Wide<>());
+    Wide<String> c = new Tall<>();
+    String d = Shelf.of();
+    Shelf<String> e = new Tall<>();
+    Shelf<String> f = Wide.hidden(new Wide<>());
+    Object g = Shelf.of();
+    <T> T any() { return null; }
+    Wide<String> h = any();
+}
+"#;
+        let found = check(code);
+        let found: Vec<_> = found
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert_eq!(found.len(), 4, "{found:?}");
+    }
+
+    #[test]
     fn what_well_known_projects_write_is_right() {
         let cases = [
+            (
+                "two functions that give different types where the parameter takes less",
+                r#"
+interface Fn<A, B> { B apply(A a); }
+class Main {
+    static class Name {}
+    static class Emp { Name name() { return null; } }
+    static final Fn<Emp, String> FIRST = e -> "";
+    static <U, T> T of(Fn<? super U, ? extends T> a, Fn<? super U, ? extends T> b) { return null; }
+    static <U, T> T all(Fn<? super U, ? extends T>... all) { return null; }
+    void run() { Object a = Main.<Object>of(null, null); of(FIRST, Emp::name); all(FIRST, Emp::name); }
+}
+"#,
+            ),
             (
                 "a functional interface that inherits its method from a generic one",
                 r#"
