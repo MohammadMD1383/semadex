@@ -164,6 +164,11 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. Other settings that name the old
   path, such as `package.json`, stay as they are; a note says where they are. A file that leaves its SvelteKit
   app keeps its `$lib` imports.
+- `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
+  `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
+  on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
+  unless the project writes `.ts`. A note says what stays and why: functions that build objects with `new` have to
+  become classes by hand, and Flow types are not read. It is one file at a time; untyped parameters stay untyped.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
   take an object apart where it is received, inline a variable or function, move declarations to another file (`import` and `export`, or CommonJS with

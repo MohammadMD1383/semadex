@@ -11,6 +11,7 @@ mod imports;
 mod inline;
 mod lint;
 mod members;
+mod modules;
 mod moving;
 pub use moving::package;
 mod project;
@@ -18,6 +19,7 @@ mod requires;
 mod rewrite;
 mod scope;
 mod types;
+pub mod typescript;
 
 use crate::{Answer, Engine, failure, pnp, text};
 pub use fixes::at as node_at;

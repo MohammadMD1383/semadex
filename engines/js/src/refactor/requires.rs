@@ -17,10 +17,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// A name that `require` gives: all of a module, or `b` as `c` from `{ b: c }`.
-struct Bound {
-    symbol: SymbolId,
-    local: String,
-    imported: Option<String>,
+pub struct Bound {
+    pub symbol: SymbolId,
+    pub local: String,
+    pub imported: Option<String>,
 }
 
 impl Bound {
@@ -37,64 +37,64 @@ fn pattern(names: &[&Bound]) -> String {
 }
 
 /// `const { a } = require('./b')`, with what follows the call, as in `require('./b').c`.
-struct Require {
-    keyword: &'static str,
-    module: String,
-    module_at: Range<usize>,
-    value_at: Range<usize>,
+pub struct Require {
+    pub keyword: &'static str,
+    pub module: String,
+    pub module_at: Range<usize>,
+    pub value_at: Range<usize>,
     /// The statement, if it declares nothing else.
-    alone: bool,
+    pub alone: bool,
     /// `{ a, b }` without defaults, `...rest` and patterns inside.
-    simple: bool,
-    whole: bool,
-    names: Vec<Bound>,
-    pattern_at: Range<usize>,
+    pub simple: bool,
+    pub whole: bool,
+    pub names: Vec<Bound>,
+    pub pattern_at: Range<usize>,
 }
 
 /// `exports.a = b`, or `a: b` in `module.exports = { ... }`.
-struct Export {
-    name: String,
+pub struct Export {
+    pub name: String,
     /// The top-level name it gives, if it is just one.
-    of: Option<SymbolId>,
+    pub of: Option<SymbolId>,
     /// Its place in the object.
-    entry: Option<usize>,
+    pub entry: Option<usize>,
 }
 
-struct Top {
-    at: Range<usize>,
-    declares: Vec<(SymbolId, String)>,
-    requires: Vec<Require>,
-    exports: Vec<Export>,
+pub struct Top {
+    pub at: Range<usize>,
+    pub declares: Vec<(SymbolId, String)>,
+    pub requires: Vec<Require>,
+    pub exports: Vec<Export>,
     /// `Shop.prototype.open = ...` belongs to `Shop`.
-    adds_to: Option<SymbolId>,
+    pub adds_to: Option<SymbolId>,
 }
 
 /// A CommonJS file.
-struct Module<'a> {
-    text: &'a str,
-    path: &'a Path,
-    semantic: Semantic<'a>,
-    top: Vec<Top>,
+pub struct Module<'a> {
+    pub text: &'a str,
+    pub path: &'a Path,
+    pub semantic: Semantic<'a>,
+    pub top: Vec<Top>,
     /// The `{ ... }` of `module.exports = { ... }`, and what is in it.
-    object: Option<Range<usize>>,
-    entries: Vec<Range<usize>>,
+    pub object: Option<Range<usize>>,
+    pub entries: Vec<Range<usize>>,
     /// It exports one thing, or in another way than those known here.
-    odd: Option<String>,
+    pub odd: Option<String>,
     /// `exports.a = ...`, as the file writes `exports`.
-    each: Option<&'static str>,
-    prologue: Vec<String>,
+    pub each: Option<&'static str>,
+    pub prologue: Vec<String>,
 }
 
-fn value<'b>(s: &'b StringLiteral) -> &'b str {
+pub fn value<'b>(s: &'b StringLiteral) -> &'b str {
     s.value.as_str().unwrap_or("")
 }
 
-fn range(s: Span) -> Range<usize> {
+pub fn range(s: Span) -> Range<usize> {
     s.start as usize..s.end as usize
 }
 
 /// `exports` or `module.exports`.
-fn is_exports(e: &Expression) -> Option<&'static str> {
+pub fn is_exports(e: &Expression) -> Option<&'static str> {
     match e {
         Expression::Identifier(i) if i.name == "exports" => Some("exports"),
         Expression::StaticMemberExpression(m) if m.property.name == "exports" && matches!(&m.object, Expression::Identifier(i) if i.name == "module") => Some("module.exports"),
@@ -127,7 +127,7 @@ fn leftmost<'b>(mut e: &'b Expression<'b>) -> &'b Expression<'b> {
 }
 
 impl<'a> Module<'a> {
-    fn read(allocator: &'a Allocator, path: &'a Path, text: &'a str) -> Option<Module<'a>> {
+    pub fn read(allocator: &'a Allocator, path: &'a Path, text: &'a str) -> Option<Module<'a>> {
         let kind = SourceType::from_path(path).unwrap_or_default();
         let kind = if kind.is_typescript() { kind } else { kind.with_jsx(true).with_module(false).with_commonjs(true) };
         let parsed = Parser::new(allocator, text, kind).parse();
@@ -283,12 +283,12 @@ impl<'a> Module<'a> {
     }
 
     /// Where a symbol is used, and whether it gets another value there.
-    fn uses(&self, s: SymbolId) -> Vec<(usize, bool)> {
+    pub fn uses(&self, s: SymbolId) -> Vec<(usize, bool)> {
         self.semantic.symbol_references(s).map(|r| (self.semantic.reference_span(r).start as usize, r.is_write())).collect()
     }
 
     /// From the comments above a statement, if they touch it, to its end.
-    fn with_comments(&self, at: &Range<usize>) -> Range<usize> {
+    pub fn with_comments(&self, at: &Range<usize>) -> Range<usize> {
         let mut start = at.start;
         for c in self.semantic.comments().iter().rev().map(|c| range(c.span)).filter(|c| c.end <= at.start) {
             let between = &self.text[c.end..start];
@@ -306,7 +306,7 @@ impl<'a> Module<'a> {
         self.lines_out(self.with_comments(at))
     }
 
-    fn lines_out(&self, at: Range<usize>) -> Edit {
+    pub fn lines_out(&self, at: Range<usize>) -> Edit {
         let line = self.text[..at.start].rfind('\n').map_or(0, |i| i + 1);
         let end = self.text[at.end..].find('\n').map_or(self.text.len(), |i| at.end + i + 1);
         if !self.text[line..at.start].trim().is_empty() || !self.text[at.end..end].trim().is_empty() {
@@ -319,7 +319,7 @@ impl<'a> Module<'a> {
         Edit { at: line..end, text: String::new() }
     }
 
-    fn line(&self, at: usize) -> usize {
+    pub fn line(&self, at: usize) -> usize {
         self.text[..at].matches('\n').count() + 1
     }
 
@@ -329,7 +329,7 @@ impl<'a> Module<'a> {
         if without.len() > with.len() { "" } else { ";" }
     }
 
-    fn quoted(&self, s: &str) -> String {
+    pub fn quoted(&self, s: &str) -> String {
         let q = if self.text.matches('"').count() > self.text.matches('\'').count() { '"' } else { '\'' };
         format!("{q}{s}{q}")
     }
@@ -356,7 +356,7 @@ impl<'a> Module<'a> {
     }
 
     /// Where another `require` goes: after the last of those at the top, else before the code.
-    fn after_requires(&self) -> (usize, bool) {
+    pub fn after_requires(&self) -> (usize, bool) {
         let first = self.top.iter().take_while(|t| self.text[t.at.clone()].starts_with(['v', 'c', 'l']) && !self.text[t.at.clone()].starts_with("class"));
         match first.filter(|t| !t.requires.is_empty()).last() {
             Some(t) => (t.at.end, true),
@@ -377,13 +377,13 @@ impl<'a> Module<'a> {
         }
     }
 
-    fn has_name(&self, name: &str) -> bool {
+    pub fn has_name(&self, name: &str) -> bool {
         self.semantic.scoping().symbol_names().any(|n| n == name)
     }
 }
 
 /// Whether a relative path in a file means another.
-fn leads_to(from: &Path, module: &str, to: &Path) -> bool {
+pub fn leads_to(from: &Path, module: &str, to: &Path) -> bool {
     if !module.starts_with('.') {
         return false;
     }
