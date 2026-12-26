@@ -11,7 +11,7 @@ use ruff_db::source::source_text;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_body};
-use crate::{packages, text};
+use crate::{moving, packages, text};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -250,7 +250,7 @@ fn has_class(db: &ProjectDatabase, file: File, range: TextRange, ask: impl Fn(&S
 /// Names that a program puts into modules: `gettext` its `_`, Salt `__opts__`, and
 /// `function.__globals__["device"] = …` any.
 fn is_given(db: &ProjectDatabase, name: &str) -> bool {
-    name == "_" || name.len() > 4 && name.starts_with("__") && name.ends_with("__") || db.project().files(db).iter().any(|f| names(db, db.program_file(f)).globals.contains(name))
+    name == "_" || name.len() > 4 && name.starts_with("__") && name.ends_with("__") || *is_put_into_modules(db, Word::new(db, name.to_string(), false))
 }
 
 /// Below a condition that asks for the version of Python, or for the system.
@@ -388,7 +388,7 @@ pub fn why_missing(db: &ProjectDatabase, file: File, range: TextRange) -> String
         return String::new();
     }
     if let Some(there) = SemanticModel::new(db, program).resolve_module(Some(top), 0)
-        && !is_only_a_folder(db, there)
+        && !is_only_a_folder(db, file, there)
     {
         return if top == module { String::new() } else { format!(": `{top}` is there, and has no such part") };
     }
@@ -465,7 +465,7 @@ fn is_known_elsewhere(db: &ProjectDatabase, file: File, range: TextRange) -> boo
     }
     // The package is there, and this part of it isn't, unless it is compiled.
     if let Some(there) = SemanticModel::new(db, program).resolve_module(Some(top), 0)
-        && !is_only_a_folder(db, there)
+        && !is_only_a_folder(db, file, there)
     {
         return is_compiled_part(db, program, &name);
     }
@@ -572,24 +572,30 @@ fn is_foreign_member(db: &ProjectDatabase, file: File, range: TextRange) -> bool
     // The standard library is known exactly, but for what starts with `_`.
     let source = source_text(db, file);
     let member = source.as_str()[range].split_whitespace().next().unwrap_or("");
-    !is_known_module(db, module, member) || is_compiled_in(db, module, member) || is_beside_a_package(db, module)
+    !is_known_module(db, module, member) || is_compiled_in(db, module, member) || is_beside_a_package(db, file, module)
 }
 
 /// Whether nothing but a folder has this name, which says little: `examples/celery` makes no
 /// package `celery`, and `google` belongs to many packages.
-fn is_only_a_folder(db: &ProjectDatabase, module: Module<'_>) -> bool {
-    module.file(db).is_none() || is_beside_a_package(db, module)
+fn is_only_a_folder(db: &ProjectDatabase, file: File, module: Module<'_>) -> bool {
+    module.file(db).is_none() || is_beside_a_package(db, file, module)
 }
 
 /// Whether a folder of the project hides a package that the project needs, for one who starts from
 /// next to it: `examples/pydantic`.
-fn is_beside_a_package(db: &ProjectDatabase, module: Module<'_>) -> bool {
+fn is_beside_a_package(db: &ProjectDatabase, file: File, module: Module<'_>) -> bool {
     let root = module.file(db).map_or_else(|| db.project().root(db), |f| packages::home(db, f));
     let name = module.name(db).as_str();
     let top = name.split('.').next().unwrap_or(name);
     let Some(path) = module.file(db).and_then(|f| text::disk_path(db, f)) else { return false };
     let Some(folder) = path.ancestors().find(|p| p.file_stem() == Some(top)).and_then(|p| p.parent()) else { return false };
-    folder != root && *folder != *root.join("src") && is_mentioned_in_project(db, &top.to_lowercase().replace('_', "-"))
+    if folder == root || *folder == *root.join("src") {
+        return false;
+    }
+    // `import faiss` in `shop/stores/faiss/base.py` means another `faiss` than the folder it is in.
+    let is_inside = || text::disk_path(db, file).is_some_and(|p| p.starts_with(folder.join(top))) && !moving::roots(db, file).iter().any(|r| **r == *folder);
+    let package = package_of(top);
+    is_inside() || is_mentioned_in_project(db, &package) || lists_package(&package_lists(packages::home(db, file).as_std_path()), &package)
 }
 
 /// Whether everything in a module can be seen, so that what it lacks is not there.
@@ -666,13 +672,13 @@ fn is_missing_everywhere(db: &ProjectDatabase, file: File, range: TextRange) -> 
         let own = module.search_path(db).is_some_and(|p| p.is_first_party());
         // `monkeypatch.setattr(time, "freeze", …)`, or a class of the project that stands in for one of the module.
         let whole = format!("{}.{name}", module.name(db).as_str());
-        let is_put_there = |n: &Names| n.given.contains(name) || n.given.contains(whole.as_str()) || !own && n.classes_with_bases.iter().any(|(c, _)| c == name);
-        if db.project().files(db).iter().any(|f| is_put_there(names(db, db.program_file(f)))) {
+        let is_put_there = |name: &str| *is_put_into_modules(db, Word::new(db, name.to_string(), true));
+        if is_put_there(name) || is_put_there(&whole) || !own && *is_class(db, Word::new(db, name.to_string(), false)) {
             return false;
         }
         // A submodule that something else has to import, or a name that other code puts there.
         let elsewhere = own && (is_named(db, name, true) || model.resolve_module(Some(&format!("{}.{name}", module.name(db))), 0).is_some());
-        return !elsewhere && !is_for_a_version(db, file, range) && is_known_module(db, module, name);
+        return !elsewhere && !is_beside_a_package(db, file, module) && !is_for_a_version(db, file, range) && is_known_module(db, module, name);
     }
     // Nobody can give `[1]` an attribute.
     let is_display = attribute.value.is_literal_expr() || certainty::is_display(&attribute.value);
@@ -847,8 +853,7 @@ fn is_plain_call(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnos
     let Some(callee) = certainty::callee(&model, &call.func) else { return false };
     // `super().__init__(*args)` in a mixin, and classes that a library builds.
     if is_of_object {
-        let put = Name::new(format!("{}.__init__", callee.name));
-        let is_put_there = db.project().files(db).iter().any(|f| names(db, db.program_file(f)).given.contains(&put));
+        let is_put_there = *is_put_into_modules(db, Word::new(db, format!("{}.__init__", callee.name), true));
         if !callee.is_class || is_put_there || !certainty::takes_nothing(&model, &call.func) {
             return false;
         }
@@ -1131,6 +1136,22 @@ fn is_named_in_project<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
         let names = names(db, db.program_file(f));
         if *word.is_attribute(db) { names.attributes.contains(&name) } else { names.bases.contains(&name) }
     })
+}
+
+/// Whether code sets it from outside: `logging.TRACE = 5` for attributes, else `f.__globals__["proxy"] = …`.
+#[salsa::tracked]
+fn is_put_into_modules<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
+    db.project().files(db).iter().any(|f| {
+        let names = names(db, db.program_file(f));
+        let all = if *word.is_attribute(db) { &names.given } else { &names.globals };
+        all.contains(word.text(db).as_str())
+    })
+}
+
+/// Whether the project has a class of this name.
+#[salsa::tracked]
+fn is_class<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
+    db.project().files(db).iter().any(|f| names(db, db.program_file(f)).classes_with_bases.iter().any(|(c, _)| c == word.text(db).as_str()))
 }
 
 /// Whether an attribute of this name, or else a base class, is anywhere in the project.

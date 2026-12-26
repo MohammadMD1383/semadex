@@ -346,7 +346,7 @@ fn reads_files_in_older_encodings() {
     let text = "# -*- coding: latin-1 -*-\nname = \"Andr\u{e9}\"\nnmae\n";
     std::fs::write(e.root.join("a.py"), text.chars().map(|c| c as u8).collect::<Vec<_>>()).unwrap();
     std::fs::write(e.root.join("b.py"), b"name = \"Andr\xe9\"\n").unwrap();
-    assert_eq!(e.found(&["a.py"], 1), ["a.py:3: Name `nmae` used when not defined"]);
+    assert_eq!(e.found(&["a.py"], 1), ["a.py:3: Name `nmae` used when not defined\nDid you mean `name`?"]);
     assert!(e.found(&["b.py"], 1)[0].contains("isn't UTF-8"));
 }
 
@@ -782,6 +782,9 @@ fn code_becomes_a_function() {
     assert!(now.contains("def part(a, x: str) -> None:"), "{now}");
     let now = extracted("e10", "Extract to a method", &own("from __future__ import annotations\n"), "part").unwrap();
     assert!(now.contains("def part(a: A, x: str) -> None:"), "{now}");
+    let inner = "class A:\n    def f(self, x):\n        class B:\n            def g(self):\n                |return x|\n\n        return B()\n";
+    let now = extracted("e11", "Extract to a method", inner, "part").unwrap();
+    assert_eq!(now, "class A:\n    def f(self, x):\n        class B:\n            def g(self):\n                return self.part()\n\n            @staticmethod\n            def part():\n                return x\n\n        return B()\n");
     let why = f("e6", "def f(xs):\n    for x in xs:\n        |if x: break|\n").unwrap_err();
     assert!(why.contains("a.py:3: `break` leaves a loop"), "{why}");
     let why = f("e7", "def f(x):\n    |if x: return 1|\n    return 2\n").unwrap_err();
@@ -888,6 +891,95 @@ fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
         out.extend(r.as_array().unwrap().iter().cloned());
     }
     out
+}
+
+/// `libs/core` and `libs/app`, which uses it. Both have a package `tests`, and `app` its own environment.
+#[test]
+fn projects_of_a_repository_know_each_other() {
+    let app = "from core.tools import Tool, make\nfrom tests.helper import of_app\nimport installed\n\nclass Mine(Tool): ...\n\nmake(1), of_app(), installed.there, installed.gone\n";
+    let docs = "def f():\n    \"\"\"See [`make`][core.tools.make].\"\"\"  # not `core.tools.maker`, core.tools.make\n    patch(\"core.tools.make.cache\")\n";
+    let files = [
+        ("libs/core/pyproject.toml", "[project]\nname = \"core\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n"),
+        ("libs/core/core/__init__.py", ""),
+        ("libs/core/core/tools.py", "class Tool: ...\n\ndef make(x): ...\n"),
+        ("libs/core/tests/__init__.py", ""),
+        ("libs/core/tests/helper.py", "def of_core(): ...\n"),
+        ("libs/core/tests/test_a.py", "from tests.helper import of_core\nfrom .helper import of_core as same\n\nof_core(), same()\n"),
+        ("libs/app/pyproject.toml", "[project]\nname = \"app\"\nversion = \"1\"\n[tool.mypy]\n"),
+        ("libs/app/.venv/pyvenv.cfg", "home = /usr/bin\n"),
+        ("libs/app/.venv/lib/python3.12/site-packages/installed.py", "there = 1\n"),
+        ("libs/app/src/app/__init__.py", ""),
+        ("libs/app/src/app/main.py", app),
+        ("libs/app/src/app/docs.py", docs),
+        ("libs/app/tests/__init__.py", ""),
+        ("libs/app/tests/helper.py", "def of_app(): ...\n"),
+        ("libs/app/tests/test_a.py", "from tests.helper import of_app\nfrom tests.helper import of_core\n\nof_app(), of_core\n"),
+    ];
+    let mut e = Engine::new("repository", &files);
+    for path in ["libs/core/tests/test_a.py", "libs/core/core/tools.py"] {
+        assert_eq!(e.found(&[path], 1), Vec::<String>::new(), "{path}");
+    }
+    assert_eq!(e.found(&["libs/app/tests/test_a.py"], 1), ["libs/app/tests/test_a.py:2: Module `tests.helper` has no member `of_core`"]);
+    let uri = e.uri("libs/core/core/tools.py");
+    let edit = e.ask("textDocument/rename", json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": 4}, "newName": "build"}));
+    let now = changed(&e, &edit);
+    assert_eq!(now["libs/app/src/app/main.py"], app.replace("make", "build"));
+    assert_eq!(now["libs/app/src/app/docs.py"], docs.replace("tools.make", "tools.build").replace("[`make`]", "[`build`]").replace("buildr", "maker"));
+}
+
+#[test]
+fn says_which_name_was_meant() {
+    let code = "from collections import OrderdDict\nimport os.paht\n\ndef total(items): return items\n\nclass Item:\n    def __init__(self, count=1): self.price = count\n\ntotl([1])\nItem().prcie\nItem(cuont=2)\n[].apend(1)\nmaht.pi\nmath.pi\n";
+    let mut e = Engine::new("meant", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    e.open("a.py");
+    let found = e.found(&["a.py"], 1);
+    let meant = |line: usize| found.iter().find(|f| f.starts_with(&format!("a.py:{line}: "))).and_then(|f| f.split_once("Did you mean ")).map(|(_, m)| m);
+    let all: Vec<_> = [1, 2, 9, 10, 11, 12, 13, 14].map(meant).to_vec();
+    assert_eq!(all, [Some("`OrderedDict`?"), Some("`path`?"), Some("`total`?"), Some("`price`?"), Some("`count`?"), Some("`append`?"), None, None], "{found:?}");
+    let fix = actions(&mut e, "a.py", "quickfix").into_iter().find(|a| a["title"] == "Change to `price`").unwrap();
+    assert_eq!(applied(&e, "a.py", &fix["edit"]), code.replace("prcie", "price"));
+}
+
+#[test]
+fn finds_who_uses_a_special_method() {
+    let cart = "class Cart:\n    def __init__(self): ...\n    def __enter__(self): return self\n    def __exit__(self, *a): ...\n    def __len__(self): return 1\n    def __getitem__(self, i): return i\n    def __radd__(self, o): return o\n    def __repr__(self): return ''\n    def __iter__(self): return iter([])\n\nclass Big(Cart):\n    def __len__(self): return 2\n";
+    let used = "from cart import Cart, Big\n\ndef f(c: Cart, b: Big, x):\n    with c, b as d:\n        len(c), len(b), len(x)\n        c[1], 1 + b\n    if c: ...\n    for i in c: ...\n    Cart().__enter__()\n";
+    let mut e = Engine::new("special", &[("pyproject.toml", PROJECT), ("cart.py", cart), ("a.py", used)]);
+    let uri = e.uri("cart.py");
+    let mut lines = |method: &str| {
+        let line = cart.lines().position(|l| l.contains(&format!("def {method}("))).unwrap();
+        let r = e.ask("textDocument/references", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": 10}, "context": {"includeDeclaration": false}}));
+        let mut all: Vec<u64> = r.as_array().unwrap().iter().map(|l| l["range"]["start"]["line"].as_u64().unwrap() + 1).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(lines("__init__"), [9]);
+    assert_eq!(lines("__enter__"), [4, 4, 9]);
+    assert_eq!(lines("__len__"), [5, 7]);
+    assert_eq!(lines("__getitem__"), [6]);
+    assert_eq!(lines("__radd__"), [6]);
+    assert_eq!(lines("__iter__"), [8]);
+}
+
+#[test]
+fn a_package_that_several_projects_have_is_one() {
+    // `faiss` isn't installed, and the folder of that name is another module.
+    let store = "import faiss\nfrom shop.core.cart import Cart\nfrom shop.gone import x\n\nfaiss.read_index(Cart)\n";
+    let files = [
+        ("core/pyproject.toml", "[project]\nname = \"shop-core\"\nversion = \"1\"\n"),
+        ("core/shop/core/__init__.py", ""),
+        ("core/shop/core/cart.py", "class Cart: ...\n"),
+        ("agent/pyproject.toml", "[project]\nname = \"shop-agent\"\nversion = \"1\"\n"),
+        ("agent/shop/__init__.py", ""),
+        ("agent/shop/agent.py", "from shop.core.cart import Cart, Gone\n"),
+        ("stores/pyproject.toml", "[project]\nname = \"shop-stores\"\nversion = \"1\"\ndependencies = [\"faiss\"]\n"),
+        ("stores/shop/stores/faiss/__init__.py", ""),
+        ("stores/shop/stores/faiss/base.py", store),
+    ];
+    let mut e = Engine::new("shared", &files);
+    let found = |e: &mut Engine, path: &str| e.found(&[path], 1);
+    assert_eq!(found(&mut e, "agent/shop/agent.py"), ["agent/shop/agent.py:1: Module `shop.core.cart` has no member `Gone`"]);
+    assert_eq!(found(&mut e, "stores/shop/stores/faiss/base.py"), ["stores/shop/stores/faiss/base.py:3: Cannot resolve imported module `shop.gone`: `shop` is there, and has no such part"]);
 }
 
 #[test]
@@ -1610,7 +1702,7 @@ fn reads_and_changes_notebooks() {
     let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].clone();
     let short: Vec<(usize, i64, String)> = found.as_array().unwrap().iter().map(|d| (d["range"]["start"]["line"].as_u64().unwrap() as usize, d["severity"].as_i64().unwrap(), d["message"].as_str().unwrap().to_string())).collect();
     let has = |code: &str, level: i64, words: &str| short.iter().any(|(l, s, m)| *l == line(code) && *s == level && m.contains(words));
-    assert!(has("totl", 1, "has no attribute `totl` (cell 4)") && has("later+1", 2, "later") && has("nothing", 1, "nothing"), "{short:#?}");
+    assert!(has("totl", 1, "has no attribute `totl`\nDid you mean `total`? (cell 4)") && has("later+1", 2, "later") && has("nothing", 1, "nothing"), "{short:#?}");
     assert_eq!(short.len(), 3, "{short:#?}");
 
     let root = e.root.clone();

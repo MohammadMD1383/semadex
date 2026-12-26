@@ -545,8 +545,298 @@ index 014e419..037dda9 100644
      let parsed = parsed_module(db, file.python_file(db));
      // Workspace symbol searches scan every project file, so release closed files' ASTs as we go.
      let module = parsed.load_then_clear_on_drop(db);
+diff --git a/crates/ty_module_resolver/src/lib.rs b/crates/ty_module_resolver/src/lib.rs
+index f7557da..05b0789 100644
+--- a/crates/ty_module_resolver/src/lib.rs
++++ b/crates/ty_module_resolver/src/lib.rs
+@@ -9,6 +9,9 @@ pub use environment::{ResolverEnvironment, ResolverFile};
+ pub use module::KnownModule;
+ pub use module::Module;
+ pub use module_name::{ImportingFile, ModuleName, ModuleNameResolutionError};
++pub use packages::{
++    Package, PackageSettings, installed_packages, package_around, package_roots, set_packages,
++};
+ pub use path::{SearchPath, SearchPathError};
+ pub use resolve::{
+     SearchPaths, editable_search_paths, file_to_module, resolve_module, resolve_module_confident,
+@@ -29,6 +32,7 @@ mod list;
+ mod module;
+ mod module_glob;
+ mod module_name;
++mod packages;
+ mod path;
+ mod resolve;
+ mod settings;
+diff --git a/crates/ty_module_resolver/src/packages.rs b/crates/ty_module_resolver/src/packages.rs
+new file mode 100644
+index 0000000..b1445bb
+--- /dev/null
++++ b/crates/ty_module_resolver/src/packages.rs
+@@ -0,0 +1,109 @@
++//! The Python projects of a repository that has several.
++//!
++//! They use each other, so all their code is of the first party. Many have modules of the same name,
++//! such as `tests`: each project's own files see its own first, and its own installed packages.
++
++use std::sync::OnceLock;
++
++use ruff_db::system::{System, SystemPath, SystemPathBuf};
++use rustc_hash::FxHashMap;
++
++use crate::SearchPath;
++
++#[derive(Debug)]
++pub struct Package {
++    pub folder: SystemPathBuf,
++    roots: Box<[SearchPath]>,
++    installed: Box<[SearchPath]>,
++    is_shared: bool,
++}
++
++#[derive(Debug, Default)]
++struct Packages {
++    all: Vec<Package>,
++    by_folder: FxHashMap<SystemPathBuf, u32>,
++    /// Where any of them finds modules, the innermost folders first.
++    roots: Vec<SystemPathBuf>,
++    installed: Vec<SystemPathBuf>,
++}
++
++/// What a program says of one project.
++#[derive(Debug, Default)]
++pub struct PackageSettings {
++    pub folder: SystemPathBuf,
++    pub roots: Vec<SystemPathBuf>,
++    pub installed: Vec<SystemPathBuf>,
++    /// Whether the others can import it. Nobody imports an example.
++    pub is_shared: bool,
++}
++
++static PACKAGES: OnceLock<Packages> = OnceLock::new();
++
++/// Has to come before the first database.
++pub fn set_packages(system: &dyn System, given: Vec<PackageSettings>) {
++    let mut packages = Packages::default();
++    for given in given {
++        let paths = |all: &[SystemPathBuf], of: fn(&dyn System, SystemPathBuf) -> Option<SearchPath>| {
++            all.iter()
++                .filter_map(|path| of(system, path.clone()))
++                .collect()
++        };
++        let index = u32::try_from(packages.all.len()).unwrap_or(u32::MAX);
++        packages.by_folder.insert(given.folder.clone(), index);
++        packages.all.push(Package {
++            roots: paths(&given.roots, |s, p| SearchPath::first_party(s, p).ok()),
++            installed: paths(&given.installed, |s, p| SearchPath::site_packages(s, p).ok()),
++            folder: given.folder,
++            is_shared: given.is_shared,
++        });
++        if given.is_shared {
++            packages.roots.extend(given.roots);
++        }
++        packages.installed.extend(given.installed);
++    }
++    packages
++        .roots
++        .sort_by_key(|path| std::cmp::Reverse(path.components().count()));
++    packages.roots.dedup();
++    let _ = PACKAGES.set(packages);
++}
++
++/// Where modules of all the projects are.
++pub fn package_roots() -> &'static [SystemPathBuf] {
++    PACKAGES.get().map_or(&[], |packages| &packages.roots)
++}
++
++/// Where the packages that the projects have installed are.
++pub fn installed_packages() -> &'static [SystemPathBuf] {
++    PACKAGES.get().map_or(&[], |packages| &packages.installed)
++}
++
++/// The innermost project around a file.
++pub fn package_around(path: &SystemPath) -> Option<&'static Package> {
++    Some(&PACKAGES.get()?.all[index_around(path)? as usize])
++}
++
++pub(crate) fn index_around(path: &SystemPath) -> Option<u32> {
++    let packages = PACKAGES.get().filter(|packages| !packages.all.is_empty())?;
++    path.ancestors()
++        .find_map(|folder| packages.by_folder.get(folder).copied())
++}
++
++pub(crate) fn roots_of(index: u32) -> &'static [SearchPath] {
++    PACKAGES
++        .get()
++        .map_or(&[], |packages| &packages.all[index as usize].roots)
++}
++
++pub(crate) fn installed_of(index: u32) -> &'static [SearchPath] {
++    PACKAGES
++        .get()
++        .map_or(&[], |packages| &packages.all[index as usize].installed)
++}
++
++pub(crate) fn shared_roots() -> impl Iterator<Item = &'static SearchPath> {
++    let all = PACKAGES.get().map_or(&[][..], |packages| &packages.all);
++    all.iter()
++        .filter(|package| package.is_shared)
++        .flat_map(|package| &package.roots)
++}
+diff --git a/crates/ty_module_resolver/src/resolve.rs b/crates/ty_module_resolver/src/resolve.rs
+index d3c44c8..9d22661 100644
+--- a/crates/ty_module_resolver/src/resolve.rs
++++ b/crates/ty_module_resolver/src/resolve.rs
+@@ -59,6 +59,7 @@ use crate::typeshed::{TypeshedVersions, vendored_typeshed_versions};
+ use crate::{ResolverEnvironment, ResolverFile, SearchPathSettings, SearchPathSettingsError};
+ 
+ use self::search::RootSearchPaths;
++use crate::packages;
+ pub(crate) use self::search::{list_all_modules, list_root_modules, list_submodules};
+ 
+ /// Resolves a module name to a module.
+@@ -75,8 +76,7 @@ pub fn resolve_module<'db>(
+         resolver_environment,
+     );
+ 
+-    resolve_module_query(db, interned_name)
+-        .or_else(|| desperately_resolve_module(db, importing_file.file(db), interned_name))
++    resolve_module_from(db, importing_file.file(db), interned_name)
+ }
+ 
+ /// Resolves the module referenced by a `from` import statement.
+@@ -169,8 +169,7 @@ pub fn resolve_real_module<'db>(
+         resolver_environment,
+     );
+ 
+-    resolve_module_query(db, interned_name)
+-        .or_else(|| desperately_resolve_module(db, importing_file.file(db), interned_name))
++    resolve_module_from(db, importing_file.file(db), interned_name)
+ }
+ 
+ /// Resolves a module name to a module, without desperate resolution available (stubs not allowed).
+@@ -216,8 +215,7 @@ pub fn resolve_real_shadowable_module<'db>(
+         resolver_environment,
+     );
+ 
+-    resolve_module_query(db, interned_name)
+-        .or_else(|| desperately_resolve_module(db, importing_file.file(db), interned_name))
++    resolve_module_from(db, importing_file.file(db), interned_name)
+ }
+ 
+ /// Selects typing or runtime module-resolution semantics.
+@@ -318,6 +316,94 @@ fn resolve_module_query<'db>(
+         .map(|candidate| candidate.into_module(db, resolver_environment, name))
+ }
+ 
++/// Resolves a module for a file, whose own project comes first where a repository has several.
++fn resolve_module_from<'db>(
++    db: &'db dyn Db,
++    importing_file: File,
++    module_name: ModuleNameIngredient<'db>,
++) -> Option<Module<'db>> {
++    let package = importing_file
++        .path(db)
++        .as_system_path()
++        .and_then(packages::index_around);
++    if let Some(package) = package
++        && let Some(module) = resolve_module_in_package(db, module_name, package)
++    {
++        return Some(module);
++    }
++    resolve_module_query(db, module_name)
++        .or_else(|| {
++            package.and_then(|_| resolve_module_in_any_package(db, module_name))
++        })
++        .or_else(|| desperately_resolve_module(db, importing_file, module_name))
++}
++
++/// Resolves a part of a package that several projects have: `shop/__init__.py` in one of them, and
++/// `shop/cart.py` in another. Once they are installed, it is one folder.
++#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
++fn resolve_module_in_any_package<'db>(
++    db: &'db dyn Db,
++    module_name: ModuleNameIngredient<'db>,
++) -> Option<Module<'db>> {
++    let name = module_name.name(db);
++    let top = name.components().next()?;
++    if name.components().count() == 1 {
++        return None;
++    }
++    let resolver_environment = module_name.resolver_environment(db);
++    let context = ResolverContext::new(db, resolver_environment, module_name.mode(db));
++    packages::shared_roots()
++        .filter(|root| {
++            root.as_system_path().is_some_and(|root| {
++                directory_listing(db, root)
++                    .is_ok_and(|listing| listing.iter().any(|(entry, _)| *entry == *top))
++            })
++        })
++        .find_map(|root| {
++            let module = RootSearchPaths::Supplied(std::slice::from_ref(root))
++                .resolve_name(&context, name)?
++                .into_iter()
++                .next()?
++                .into_module(db, resolver_environment, name);
++            module.file(db).is_some().then_some(module)
++        })
++}
++
++/// Resolves a module among those of one project of a repository, or those that it has installed.
++#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
++fn resolve_module_in_package<'db>(
++    db: &'db dyn Db,
++    module_name: ModuleNameIngredient<'db>,
++    package: u32,
++) -> Option<Module<'db>> {
++    let name = module_name.name(db);
++    let resolver_environment = module_name.resolver_environment(db);
++    let context = ResolverContext::new(db, resolver_environment, module_name.mode(db));
++    let resolve = |paths: &'static [SearchPath]| {
++        let resolved = RootSearchPaths::Supplied(paths).resolve_name(&context, name)?;
++        let module = resolved
++            .into_iter()
++            .next()?
++            .into_module(db, resolver_environment, name);
++        // A folder without `__init__.py` can go on in another project.
++        module.file(db).is_some().then_some(module)
++    };
++    if let Some(module) = resolve(packages::roots_of(package)) {
++        return Some(module);
++    }
++    let installed = packages::installed_of(package);
++    if installed.is_empty() {
++        return None;
++    }
++    let anywhere = resolve_module_query(db, module_name);
++    let is_installed = anywhere.is_none_or(|module| {
++        module
++            .search_path(db)
++            .is_some_and(SearchPath::is_site_packages)
++    });
++    if is_installed { resolve(installed) } else { None }
++}
++
+ /// Like `resolve_module_query` but for cases where it failed to resolve the module
+ /// and we are now Getting Desperate and willing to try the ancestor directories of
+ /// the `importing_file` as potential temporary search paths that are private
+diff --git a/crates/ty_project/src/db.rs b/crates/ty_project/src/db.rs
+index e5ec137..e3dd1b4 100644
+--- a/crates/ty_project/src/db.rs
++++ b/crates/ty_project/src/db.rs
+@@ -52,6 +52,11 @@ fn program_file(db: &dyn Db, file: File) -> ProgramFile<'_> {
+         return project_program.program_file(db, file);
+     };
+ 
++    // The projects of a repository have hundreds of source roots, all below its folder.
++    if !ty_module_resolver::package_roots().is_empty() && path.starts_with(project.root(db)) {
++        return project_program.program_file(db, file);
++    }
++
+     // Even if this file is excluded, `program_for_dependency` prefers the project's
+     // search paths over any script's. Skip the glob checks for files under a source root.
+     if project_program
 diff --git a/crates/ty_project/src/metadata/options.rs b/crates/ty_project/src/metadata/options.rs
-index fc12002..c59b43a 100644
+index fc12002..ea44aea 100644
 --- a/crates/ty_project/src/metadata/options.rs
 +++ b/crates/ty_project/src/metadata/options.rs
 @@ -452,6 +452,13 @@ impl Options {
@@ -563,7 +853,40 @@ index fc12002..c59b43a 100644
              let is_package = |dir: &SystemPath| {
                  system.is_file(&dir.join("__init__.py"))
                      || system.is_file(&dir.join("__init__.pyi"))
-@@ -1789,7 +1796,7 @@ pub struct AnalysisOptions {
+@@ -497,6 +504,15 @@ impl Options {
+             // (after any subdirectories such as `./src`, `./<project-name>`, and/or `./python`).
+             roots.push(project_root.to_path_buf());
+ 
++            // The other projects of the repository, from the inside to the outside, so that a file's
++            // name starts at its own project.
++            let others = ty_module_resolver::package_roots();
++            if !others.is_empty() {
++                roots.extend(others.iter().filter(|root| system.is_directory(root)).cloned());
++                roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
++                roots.dedup();
++            }
++
+             roots
+         };
+ 
+@@ -553,7 +569,15 @@ impl Options {
+                 .typeshed
+                 .as_ref()
+                 .map(|path| path.absolute(context.configuration_root(), system)),
+-            site_packages_paths: site_packages_paths.into_vec(),
++            site_packages_paths: {
++                let mut all = site_packages_paths.into_vec();
++                for path in ty_module_resolver::installed_packages() {
++                    if !all.contains(path) && system.is_directory(path) {
++                        all.push(path.clone());
++                    }
++                }
++                all
++            },
+             real_stdlib_path,
+         };
+ 
+@@ -1789,7 +1813,7 @@ pub struct AnalysisOptions {
      /// Functions in stubs and `if TYPE_CHECKING` blocks are never considered for return type
      /// inference.
      #[option(
@@ -588,7 +911,7 @@ index 468d46c..74ddc68 100644
  }
  
 diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
-index 6435c9c..41fd389 100644
+index 6435c9c..9db6186 100644
 --- a/crates/ty_python_semantic/src/types.rs
 +++ b/crates/ty_python_semantic/src/types.rs
 @@ -142,6 +142,8 @@ mod bool;
@@ -600,7 +923,17 @@ index 6435c9c..41fd389 100644
  mod class;
  mod class_base;
  mod constraints;
-@@ -10523,9 +10525,9 @@ impl<'db> Type<'db> {
+@@ -9342,7 +9344,8 @@ impl<'db> Type<'db> {
+                 let none = Type::none(db, env);
+                 Some(GeneratorTypes {
+                     yield_ty: Some(*yield_ty),
+-                    send_ty: Some(none),
++                    // Whoever runs it can send something all the same: `@gen.coroutine`.
++                    send_ty: Some(Type::unknown()),
+                     return_ty: Some(none),
+                 })
+             } else {
+@@ -10523,9 +10526,9 @@ impl<'db> Type<'db> {
  
          let map = || self.map_type(db, type_mapping, tcx, visitor);
          // Inferred types can share entire unions across multiple alternatives.
@@ -636,10 +969,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..465ea96
+index 0000000..628a043
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,729 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -652,8 +985,9 @@ index 0000000..465ea96
 +};
 +use ty_python_core::{ProgramFile, place_table};
 +
++use crate::types::infer::nearest_enclosing_class;
 +use crate::types::subclass_of::SubclassOfInner;
-+use crate::types::{ClassBase, ClassLiteral, FunctionType, KnownClass, Type};
++use crate::types::{ClassBase, ClassLiteral, FunctionType, KnownClass, MemberLookupPolicy, Type};
 +use crate::{Db, HasType, ProgramEnvironment, SemanticModel};
 +
 +/// What an attribute or a call is asked of.
@@ -684,7 +1018,7 @@ index 0000000..465ea96
 +        && let Some(class) = class_of(db, env, bound)
 +        && is_in_sight(db, class)
 +    {
-+        if may_have(db, env, class, true, name) {
++        if may_have(db, env, class, true, false, name) {
 +            return Receiver::Unknown;
 +        }
 +        return Receiver::SelfOf(class.name(db));
@@ -711,7 +1045,7 @@ index 0000000..465ea96
 +        Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_)
 +    );
 +    match class_of(db, env, ty) {
-+        Some(class) if is_in_sight(db, class) && !may_have(db, env, class, is_class, name) => {
++        Some(class) if is_in_sight(db, class) && !may_have(db, env, class, is_class, is_exact(model, expr), name) => {
 +            Receiver::Known
 +        }
 +        _ => Receiver::Unknown,
@@ -743,19 +1077,66 @@ index 0000000..465ea96
 +        Type::ClassLiteral(metaclass) => is_standard(db, metaclass.program_file(db)),
 +        _ => false,
 +    };
++    // A protocol says what an object can do at least.
++    let is_protocol = class
++        .as_static()
++        .is_some_and(|class| class.is_protocol(db) && !is_standard(db, class.program_file(db)));
 +    has_plain_metaclass
++        && !is_protocol
 +        && class.iter_mro(db).all(|base| match base {
 +            ClassBase::Class(class) => {
-+                is_own_or_standard(db, class.class_literal(db).program_file(db))
++                let class = class.class_literal(db);
++                is_own_or_standard(db, class.program_file(db))
++                    && (is_standard(db, class.program_file(db)) || !is_based_on_object(db, class))
 +            }
 +            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => true,
 +            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => false,
 +        })
 +}
 +
++/// Whether a base is an object and no class: an interface of `zope.interface`, whose methods have
++/// no `self`.
++fn is_based_on_object(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
++    class.as_static().is_some_and(|class| {
++        class
++            .explicit_bases(db)
++            .iter()
++            .any(|base| matches!(base, Type::NominalInstance(_)))
++    })
++}
++
++/// Whether the order of base classes is the one of Python. Stubs say more of `dict` than it has:
++/// for Python, it doesn't inherit from `MutableMapping`.
++pub fn bases_are_known(model: &SemanticModel<'_>, class: &ast::StmtClassDef) -> bool {
++    let db = model.db();
++    class.bases().iter().all(|base| {
++        let class = match base.inferred_type(model) {
++            Some(Type::ClassLiteral(class)) => class,
++            Some(Type::GenericAlias(alias)) => ClassLiteral::Static(alias.origin(db)),
++            _ => return false,
++        };
++        let mut all = class.iter_mro(db);
++        let own = all.next();
++        let is_plain = |base: ClassBase<'_>| match base {
++            ClassBase::Class(class) => {
++                let class = class.class_literal(db);
++                !class.file(db).is_stub(db) || matches!(class.name(db).as_str(), "object" | "ABC")
++            }
++            _ => false,
++        };
++        own.is_some_and(is_plain) && all.all(is_plain)
++            || class.file(db).is_stub(db) && class.iter_mro(db).count() <= 2
++    })
++}
++
 +fn search_path<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<&'db SearchPath> {
 +    let file = ResolverFile::new(db, file.file(db), file.resolver_environment(db));
 +    file_to_module(db, file)?.search_path(db)
++}
++
++fn module_name<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<&'db str> {
++    let file = ResolverFile::new(db, file.file(db), file.resolver_environment(db));
++    file_to_module(db, file).map(|module| module.name(db).as_str())
 +}
 +
 +fn is_standard(db: &dyn Db, file: ProgramFile<'_>) -> bool {
@@ -779,6 +1160,26 @@ index 0000000..465ea96
 +            .is_some_and(|real| source_text(db, real).as_str().contains(name))
 +}
 +
++/// Whether the function behind a stub takes `**options`, or this one.
++pub fn real_function_takes_any(
++    db: &dyn Db,
++    stub: ProgramFile<'_>,
++    function: &str,
++    parameter: &str,
++) -> bool {
++    let resolver_file = ResolverFile::new(db, stub.file(db), stub.resolver_environment(db));
++    let real = stub_file_to_real_module(db, resolver_file).and_then(|real| real.file(db));
++    real.is_some_and(|real| {
++        let source = source_text(db, real);
++        source
++            .as_str()
++            .split(&format!("def {function}("))
++            .skip(1)
++            .filter_map(|rest| rest.split_once("):"))
++            .any(|(head, _)| head.contains("**") || head.contains(parameter))
++    })
++}
++
 +/// Whether code outside the stubs could give an object of the standard library such an attribute:
 +/// the real class has it, or the object can be of a subclass.
 +fn may_have(
@@ -786,9 +1187,11 @@ index 0000000..465ea96
 +    env: &ProgramEnvironment<'_>,
 +    class: ClassLiteral<'_>,
 +    is_class: bool,
++    is_exact: bool,
 +    name: &str,
 +) -> bool {
 +    let mut is_all_standard = true;
++    let own = class;
 +    for base in class.iter_mro(db).filter_map(ClassBase::into_class) {
 +        let class = base.class_literal(db);
 +        let file = class.program_file(db);
@@ -796,7 +1199,9 @@ index 0000000..465ea96
 +            is_all_standard = false;
 +            continue;
 +        }
-+        if real_source_has(db, file, name) {
++        // `list` is only on paper a `typing.MutableSequence`.
++        let is_on_paper = base.class_literal(db) != own && module_name(db, file) == Some("typing");
++        if !is_on_paper && real_source_has(db, file, name) {
 +            return true;
 +        }
 +    }
@@ -807,11 +1212,72 @@ index 0000000..465ea96
 +                .is_some_and(|c| Some(c.class_literal(db)) == base)
 +        })
 +    };
++    // `type[object]` is any class.
++    if is_class && class.known(db) == Some(KnownClass::Object)
++        || class.known(db) == Some(KnownClass::Type)
++    {
++        return true;
++    }
 +    is_all_standard
 +        && !is_class
++        && !is_exact
 +        && (class.known(db) == Some(KnownClass::Object)
 +            || is_open(KnownClass::BaseException)
-+            || !matches!(class.metaclass(db), Type::ClassLiteral(m) if m.name(db) == "type"))
++            || !matches!(class.metaclass(db), Type::ClassLiteral(m) if m.name(db) == "type")
++                && !is_concrete(db, class))
++}
++
++/// Whether nothing but its bases in the stubs makes a class an abstract one: `Path`.
++fn is_concrete(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
++    matches!(class.metaclass(db), Type::ClassLiteral(m) if m.name(db) == "ABCMeta")
++        && !class
++            .as_static()
++            .is_some_and(|class| class.is_protocol(db))
++        && class.default_specialization(db).abstract_methods(db).is_empty()
++}
++
++/// Whether the object can't be of a subclass: `[1]`, or `Path(…)`.
++fn is_exact(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
++    match expr {
++        ast::Expr::Call(call) => match call.func.inferred_type(model) {
++            Some(Type::ClassLiteral(class)) => !has_own_new(model.db(), class),
++            _ => false,
++        },
++        _ => expr.is_literal_expr() || is_display(expr),
++    }
++}
++
++/// `[1]`, `{1: 2}`, `(1, 2)`, `f"a"`.
++pub fn is_display(expr: &ast::Expr) -> bool {
++    matches!(
++        expr,
++        ast::Expr::List(_)
++            | ast::Expr::Dict(_)
++            | ast::Expr::Set(_)
++            | ast::Expr::Tuple(_)
++            | ast::Expr::ListComp(_)
++            | ast::Expr::DictComp(_)
++            | ast::Expr::SetComp(_)
++            | ast::Expr::FString(_)
++    )
++}
++
++/// Whether nothing but `object` says how a class of the project makes its objects.
++pub fn takes_nothing(model: &SemanticModel<'_>, func: &ast::Expr) -> bool {
++    let db = model.db();
++    let Some(Type::ClassLiteral(class)) = func.inferred_type(model) else {
++        return false;
++    };
++    matches!(class.metaclass(db), Type::ClassLiteral(m) if matches!(m.name(db).as_str(), "type" | "ABCMeta"))
++        && class.iter_mro(db).all(|base| match base {
++            ClassBase::Class(base) => {
++                let base = base.class_literal(db);
++                base.known(db) == Some(KnownClass::Object)
++                    || base.name(db) == "ABC"
++                    || !base.file(db).is_stub(db)
++            }
++            _ => false,
++        })
 +}
 +
 +fn known_class<'db>(
@@ -846,10 +1312,16 @@ index 0000000..465ea96
 +    };
 +    // What a class of an unknown kind has may be made by its metaclass.
 +    let is_plain_owner = |expr: &ast::Expr| {
-+        let owner = expr
-+            .inferred_type(model)
-+            .and_then(|ty| class_of(db, &model.program_environment(), ty));
-+        owner.is_none_or(|class| is_in_sight(db, class))
++        let env = &model.program_environment();
++        let is_plain = |ty| {
++            !matches!(ty, Type::ProtocolInstance(_))
++                && class_of(db, env, ty).is_none_or(|class| is_in_sight(db, class))
++        };
++        match expr.inferred_type(model) {
++            Some(Type::Intersection(all)) => all.positive(db).iter().all(|ty| is_plain(*ty)),
++            Some(ty) => is_plain(ty),
++            None => true,
++        }
 +    };
 +    match func.inferred_type(model)? {
 +        // `Class.method(…)` leaves the first parameter to the caller, unless the class has
@@ -869,7 +1341,15 @@ index 0000000..465ea96
 +                    Receiver::Unknown => return None,
 +                }
 +            }
-+            of_function(m.function(db)?)
++            let method = m.function(db)?;
++            let index = ty_python_core::semantic_index(db, method.program_file(db));
++            let scope = method.definition(db).scope(db);
++            if nearest_enclosing_class(db, index, scope)
++                .is_some_and(|class| is_based_on_object(db, ClassLiteral::Static(class)))
++            {
++                return None;
++            }
++            of_function(method)
 +        }
 +        Type::ClassLiteral(class)
 +            if is_in_sight(db, class) && !is_decorated(db, class) && !has_own_new(db, class) =>
@@ -910,16 +1390,45 @@ index 0000000..465ea96
 +/// type, though an annotation, its own or that of a method it replaces, promises a type.
 +pub fn gives_anything<'db>(model: &SemanticModel<'db>, func: &ast::Expr) -> bool {
 +    let db = model.db();
-+    let function = match func.inferred_type(model) {
-+        Some(Type::FunctionLiteral(function)) => function,
-+        Some(Type::BoundMethod(method)) => match method.function(db) {
-+            Some(function) => function,
-+            None => return false,
-+        },
-+        _ => return false,
++    let one = |ty: Type<'db>| {
++        let function = match ty {
++            Type::FunctionLiteral(function) => function,
++            Type::BoundMethod(method) => match method.function(db) {
++                Some(function) => function,
++                None => return false,
++            },
++            _ => return false,
++        };
++        // A stub of the project can be older than the code.
++        !is_standard(db, function.program_file(db))
++            && (function.file(db).is_stub(db) || function.body_gives_anything(db))
 +    };
-+    let is_own = !function.file(db).is_stub(db) && !is_standard(db, function.program_file(db));
-+    is_own && function.body_gives_anything(db)
++    match func.inferred_type(model) {
++        Some(Type::Union(all)) => all.elements(db).iter().any(|ty| one(*ty)),
++        Some(ty) => one(ty),
++        None => false,
++    }
++}
++
++/// Whether a descriptor of the class can keep its value under this name: `_name` of
++/// `name = Field()`, whose `__set__` calls `setattr(obj, f"_{self.name}", value)`.
++pub fn is_kept_by_descriptor(model: &SemanticModel<'_>, expr: &ast::Expr, name: &str) -> bool {
++    let (db, env) = (model.db(), &model.program_environment());
++    let member = name.trim_matches('_');
++    let Some(ty) = expr.inferred_type(model) else {
++        return false;
++    };
++    if member == name || member.is_empty() {
++        return false;
++    }
++    let kept = ty
++        .class_member(db, env, member)
++        .place
++        .ignore_possibly_undefined();
++    kept.is_some_and(|ty| {
++        !matches!(ty, Type::PropertyInstance(_))
++            && !ty.class_member(db, env, "__set__").place.is_undefined()
++    })
 +}
 +
 +/// The class of the project or a library that has, or would have, the members of an expression: its
@@ -1083,8 +1592,29 @@ index 0000000..465ea96
 +            Some(function) => (function, 1),
 +            None => return false,
 +        },
++        // `range(…)`, `dict(…)`: both of its functions have to take the arguments.
++        Some(Type::ClassLiteral(class)) if is_standard(db, class.program_file(db)) => {
++            let env = &model.program_environment();
++            return ["__new__", "__init__"].iter().any(|name| {
++                let policy = MemberLookupPolicy::MRO_NO_OBJECT_FALLBACK;
++                let member = class.class_member(db, env, name, policy);
++                match member.place.ignore_possibly_undefined() {
++                    Some(Type::FunctionLiteral(function)) => fits_none(db, call, function, 1),
++                    _ => false,
++                }
++            });
++        }
 +        _ => return false,
 +    };
++    fits_none(db, call, function, bound)
++}
++
++fn fits_none<'db>(
++    db: &'db dyn Db,
++    call: &ast::ExprCall,
++    function: FunctionType<'db>,
++    bound: usize,
++) -> bool {
 +    let given = &call.arguments;
 +    if given.args.iter().any(ast::Expr::is_starred_expr)
 +        || given.keywords.iter().any(|keyword| keyword.arg.is_none())
@@ -1117,7 +1647,9 @@ index 0000000..465ea96
 +                .filter_map(|k| k.arg.as_ref())
 +                .all(|k| {
 +                    parameters.keyword_variadic().is_some()
-+                        || parameters.keyword_by_name(k).is_some()
++                        || parameters
++                            .keyword_by_name(k)
++                            .is_some_and(|(index, p)| !p.is_positional() || index >= places)
 +                });
 +            let is_full = parameters.iter().enumerate().all(|(index, parameter)| {
 +                parameter.is_variadic()
@@ -1157,11 +1689,16 @@ index 0000000..465ea96
 +        let Some(class) = base.class_literal(db).as_static() else {
 +            return true;
 +        };
-+        !class.decorators(db).iter().all(|decorator| {
-+            matches!(
-+                decorator,
-+                Type::DataclassDecorator(_) | Type::FunctionLiteral(_) | Type::ClassLiteral(_)
-+            ) && !matches!(decorator, Type::FunctionLiteral(f) if !is_own_or_standard(db, f.program_file(db)))
++        // What Pydantic and others make of a class depends on more than its fields.
++        let is_standard_field = |ty: &Type<'_>| matches!(ty, Type::FunctionLiteral(f) if is_standard(db, f.program_file(db)));
++        !class.decorators(db).iter().all(|decorator| match decorator {
++            Type::DataclassDecorator(params) => {
++                let fields = params.field_specifiers(db);
++                !fields.is_empty() && fields.iter().all(is_standard_field)
++            }
++            Type::FunctionLiteral(f) => is_own_or_standard(db, f.program_file(db)),
++            Type::ClassLiteral(_) => true,
++            _ => false,
 +        })
 +    })
 +}

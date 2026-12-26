@@ -157,7 +157,7 @@ fn missing_in<'a>(db: &ProjectDatabase, names: &Names, module: &str, name: &str)
     (is_ours(db, file) && !is_there && Source::new(db, file).body().iter().all(|b| !matches!(b, Stmt::ImportFrom(i) if i.names.iter().any(|a| a.name.as_str() == "*")))).then(|| Missing::Of(file, name.to_string()))
 }
 
-fn is_dataclass(c: &ast::StmtClassDef) -> bool {
+pub fn is_dataclass(c: &ast::StmtClassDef) -> bool {
     c.decorator_list.iter().any(|d| {
         let e = if let Expr::Call(c) = &d.expression { &c.func } else { &d.expression };
         matches!(e, Expr::Name(n) if n.id == "dataclass") || matches!(e, Expr::Attribute(a) if a.attr.as_str() == "dataclass")

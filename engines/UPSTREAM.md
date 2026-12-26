@@ -375,6 +375,8 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   open are those in the `.ipynb` file. `ty_server/src/session.rs` answers questions about such notebooks.
   It leaves telling of settings that can't be read to `src/settings.rs`.
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
+- `ty_module_resolver/src/packages.rs` is new, and `resolve.rs` uses it: a repository can hold several projects, each with modules and
+  installed packages of its own, which it sees before those of the others. `python/src/packages.rs` finds them.
 - `ty_ide`: some functions are public, and a symbol tells where its name is.
 
 [Salsa](https://github.com/salsa-rs/salsa) 0.29.0, which ty keeps its results in, Apache-2.0 or MIT, is changed by `salsa.patch`:

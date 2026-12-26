@@ -28,6 +28,7 @@ mod imports;
 mod inline;
 mod large;
 mod lint;
+mod meant;
 mod members;
 mod moving;
 mod names;
@@ -42,6 +43,7 @@ mod run;
 mod scopes;
 mod shape;
 mod signature;
+mod special;
 mod symbols;
 mod text;
 mod turn;
@@ -74,6 +76,7 @@ const HANDLED: &[&str] = &[
     "textDocument/codeAction",
     "codeAction/resolve",
     "textDocument/formatting",
+    "textDocument/references",
     "textDocument/rename",
     "textDocument/completion",
     "textDocument/hover",
@@ -144,6 +147,14 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         "textDocument/hover" => asks::about(db, file, at()),
         "textDocument/implementation" => asks::implementations(db, file, at()),
         "typeHierarchy/supertypes" => asks::supertypes(db, file, text::offset(db, file, &params["item"]["selectionRange"]["start"])),
+        "textDocument/references" => {
+            let (all, note) = special::references(db, text::vendored(db, file), at(), params["context"]["includeDeclaration"] == true);
+            if let Some(note) = note {
+                context.notify("semadex/note", json!({"message": note}));
+            }
+            let place = |(file, r): (ruff_db::files::File, _)| Some(json!({"uri": text::uri_of(text::disk_path(db, file)?), "range": text::range(db, file, r)}));
+            json!(all.into_iter().filter_map(place).collect::<Vec<_>>())
+        }
         "textDocument/rename" => {
             let (change, note) = salsa::attach(db, || rename::done(db, file, at(), params["newName"].as_str().unwrap_or(""))).map_err(refuse)?;
             if let Some(note) = note {

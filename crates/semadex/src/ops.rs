@@ -1791,7 +1791,8 @@ impl Call<'_> {
         // `rust:unused` in a project with several languages.
         let own = t.name.strip_prefix(&format!("{}:", t.plugin)).unwrap_or(&t.name);
         // Works in a folder without a project as well.
-        let s = if t.early { self.ws.started(spec, &self.ws.root)? } else { self.ws.session(spec, &self.ws.root)? };
+        let root = self.ws.root_for_tasks(spec);
+        let s = if t.early { self.ws.started(spec, &root)? } else { self.ws.session(spec, &root)? };
         let params = json!({"task": own, "args": args, "cwd": self.cwd()});
         let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
         if !v["edit"].is_null() {

@@ -135,6 +135,10 @@ fn quick_fixes(db: &ProjectDatabase, file: File, uri: &str, d: &Value, out: &mut
     }
     let code = d["code"].as_str().unwrap_or("");
     let range = text::offsets(db, file, &d["range"]);
+    let meant = &d["data"]["meant"];
+    if let Some(title) = meant["title"].as_str() {
+        offer(title, meant["edits"].clone(), false);
+    }
     if d["source"] == check::TY {
         let mut found = salsa::attach(db, || ty_ide::code_actions(db, db.program_file(file), range, code));
         found.sort_by_key(|a| !a.preferred);

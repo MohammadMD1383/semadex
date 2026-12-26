@@ -3,7 +3,7 @@
 //! An error is what Python fails on when it gets to that line, whatever the values. A type that
 //! contradicts an annotation is a warning, because Python runs such code.
 
-use crate::{certain, lint, text};
+use crate::{certain, lint, meant, text};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticTag, Severity, SubDiagnostic};
 use ruff_db::files::{File, FileRange};
 use ruff_db::source::source_text;
@@ -88,9 +88,16 @@ fn of_ty(db: &ProjectDatabase, file: File, d: &Diagnostic, level: Severity) -> V
             None => {}
         }
     }
+    let meant = if number(level) < 3 && !message.contains("Did you mean") { salsa::attach(db, || meant::by(db, file, d)) } else { None };
+    if let Some((_, name)) = &meant {
+        message += &format!("\nDid you mean `{name}`?");
+    }
     let range = d.range().map_or_else(|| text::range(db, file, Default::default()), |r| text::range(db, file, r));
     let mut o = json!({"range": range, "severity": number(level), "code": d.id().to_string(), "source": TY, "message": message});
     add_fix(db, file, d, &mut o);
+    if let Some((at, name)) = meant {
+        o["data"]["meant"] = meant::fix(db, file, at, &name);
+    }
     if !related.is_empty() {
         o["relatedInformation"] = json!(related);
     }
