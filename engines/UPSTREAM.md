@@ -243,3 +243,20 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
   without that component.
 
 Errors come from the project's own `cargo check`.
+
+## Not a fork: `python/`
+
+Our own program around [Ruff](https://github.com/astral-sh/ruff), whose repository also holds the type checker ty (1.5.0), at a
+fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it and applies `ruff.patch`:
+
+- `ty_server/src/extension.rs`: a program around the server can answer requests itself, with the server's databases. All of
+  the project is checked, not only open files.
+- `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
+  what is certain to fail (`python/src/certain.rs`).
+- `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
+  exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
+- `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
+- `ty_ide`: some functions are public, and a symbol tells where its name is.
+
+The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, change the pin in `fetch.sh`, apply the patch by hand
+in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.

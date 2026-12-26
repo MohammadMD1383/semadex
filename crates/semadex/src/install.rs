@@ -34,6 +34,7 @@ const OURS: &[(&str, &[&str])] = &[
     ("php", &["php"]),
     ("go", &["go"]),
     ("rust", &["rs", "Cargo.toml"]),
+    ("python", &["py", "pyi"]),
 ];
 
 /// The plugin of ours that would handle a file.

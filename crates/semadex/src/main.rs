@@ -301,7 +301,7 @@ enum Debug {
 enum Plugin {
     /// What is installed, and what else there is
     List,
-    /// Install or update: jvm, js, php, go, rust; or the address or path of an archive or folder
+    /// Install or update: jvm, js, php, go, rust, python; or the address or path of an archive or folder
     Install {
         #[arg(required = true)]
         sources: Vec<String>,

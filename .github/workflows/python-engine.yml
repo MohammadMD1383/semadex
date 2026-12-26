@@ -1,0 +1,28 @@
+name: Python engine
+on:
+  push:
+    branches: [main]
+    paths: ["engines/python/**", "plugins/python/**", ".github/workflows/python-engine.yml"]
+  pull_request:
+    paths: ["engines/python/**", "plugins/python/**", ".github/workflows/python-engine.yml"]
+permissions:
+  contents: read
+# A new push to a pull request ends the checks of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: engines/python/fetch.sh
+      - run: cargo test --locked
+        working-directory: engines/python
+      - run: cargo clippy --locked --all-targets -p semadex-python -- -D warnings
+        working-directory: engines/python

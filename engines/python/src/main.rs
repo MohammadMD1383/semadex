@@ -1,0 +1,131 @@
+//! Python for semadex: ty and Ruff in one process.
+//!
+//! ty's own server answers what it answers well: definitions, usages, types, completion, calls,
+//! hierarchies, renames. This program adds what an agent needs besides, and decides which of ty's
+//! findings are errors.
+
+mod actions;
+mod asks;
+mod certain;
+mod check;
+mod env;
+mod lint;
+mod moving;
+mod run;
+mod symbols;
+mod text;
+
+use lsp_server::{ErrorCode, ResponseError};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde_json::{Value, json};
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+use ty_project::ProjectDatabase;
+use ty_project::parallel::ParallelIteratorExt;
+use ty_server::extension::{Context, Extension, install};
+
+#[cfg(not(target_os = "macos"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+const HANDLED: &[&str] = &[
+    "textDocument/diagnostic",
+    "workspace/diagnostic",
+    "workspace/symbol",
+    "workspaceSymbol/resolve",
+    "textDocument/documentSymbol",
+    "textDocument/codeAction",
+    "textDocument/formatting",
+    "textDocument/completion",
+    "textDocument/hover",
+    "textDocument/implementation",
+    "typeHierarchy/supertypes",
+    "workspace/willRenameFiles",
+];
+
+fn main() -> std::process::ExitCode {
+    let root = std::env::current_dir().unwrap_or_default();
+    env::choose(&root);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    env::source_roots(&root);
+    if args.first().is_some_and(|a| a == "run") {
+        return run::main(&root, &args[1..]);
+    }
+    install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities });
+    match ty_server::run_server() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("semadex-python: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn capabilities(c: &mut Value) {
+    c["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
+    c["workspaceSymbolProvider"] = json!({"resolveProvider": true});
+    c["documentFormattingProvider"] = json!(true);
+    c["codeActionProvider"] = json!({"codeActionKinds": ["quickfix", "refactor", "source.organizeImports"], "resolveProvider": true});
+}
+
+fn handle(context: &Context, method: &str, params: Value) -> Result<Value, ResponseError> {
+    let projects = context.projects;
+    lint::refresh();
+    match method {
+        "workspace/diagnostic" => return Ok(everything(projects, &params)),
+        "workspace/symbol" => return Ok(symbols::search(projects, params["query"].as_str().unwrap_or(""))),
+        "workspace/willRenameFiles" => return moving::files(projects, &params).map_err(refuse),
+        "workspaceSymbol/resolve" => return Ok(symbols::resolve(projects, params)),
+        _ => {}
+    }
+    let uri = params["textDocument"]["uri"].as_str().or(params["item"]["uri"].as_str()).unwrap_or("");
+    let (db, file) = text::find(projects, uri).ok_or_else(|| refuse(format!("{uri} can't be read")))?;
+    let at = || text::offset(db, file, &params["position"]);
+    Ok(match method {
+        "textDocument/diagnostic" => json!({"kind": "full", "items": check::file(db, file)}),
+        "textDocument/documentSymbol" => symbols::outline(db, file),
+        "textDocument/codeAction" => actions::offered(db, file, &params),
+        "textDocument/completion" => asks::members(db, file, at()),
+        "textDocument/hover" => asks::about(db, file, at()),
+        "textDocument/implementation" => asks::implementations(db, file, at()),
+        "typeHierarchy/supertypes" => asks::supertypes(db, file, text::offset(db, file, &params["item"]["selectionRange"]["start"])),
+        "textDocument/formatting" => text::replace_all(db, file, &lint::format(db, file).map_err(refuse)?),
+        _ => return Err(refuse(format!("{method} is not known"))),
+    })
+}
+
+fn refuse(message: String) -> ResponseError {
+    ResponseError { code: ErrorCode::RequestFailed as i32, message, data: None }
+}
+
+/// `workspace/diagnostic`: every file asked for, clean ones too.
+fn everything(projects: &[ProjectDatabase], params: &Value) -> Value {
+    let known = |p: &Value| Some((p["uri"].as_str()?.to_string(), p["value"].as_str()?.to_string()));
+    let previous: FxHashMap<String, String> = params["previousResultIds"].as_array().into_iter().flatten().filter_map(known).collect();
+    let uris: Vec<&str> = params["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut by_project: Vec<(&ProjectDatabase, Vec<(&str, ruff_db::files::File)>)> = projects.iter().map(|p| (p, vec![])).collect();
+    for uri in uris {
+        if let Some((db, file)) = text::find(projects, uri)
+            && let Some(p) = by_project.iter_mut().find(|(p, _)| std::ptr::eq(*p, db))
+        {
+            p.1.push((uri, file));
+        }
+    }
+    let out = Mutex::new(Vec::new());
+    for (db, files) in by_project {
+        files.into_par_iter().for_each_with_project_db(db, |db, (uri, file)| {
+            let items = check::file(db, file);
+            let mut h = rustc_hash::FxHasher::default();
+            json!(items).to_string().hash(&mut h);
+            let id = format!("{:016x}", h.finish());
+            let report = if previous.get(uri) == Some(&id) {
+                json!({"kind": "unchanged", "uri": uri, "resultId": id, "version": null})
+            } else {
+                json!({"kind": "full", "uri": uri, "resultId": id, "version": null, "items": items})
+            };
+            out.lock().unwrap().push(report);
+        });
+    }
+    json!({"items": out.into_inner().unwrap()})
+}

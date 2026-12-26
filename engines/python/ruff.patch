@@ -1,0 +1,711 @@
+diff --git a/crates/ty_ide/src/all_symbols.rs b/crates/ty_ide/src/all_symbols.rs
+index 29cb91a..629f530 100644
+--- a/crates/ty_ide/src/all_symbols.rs
++++ b/crates/ty_ide/src/all_symbols.rs
+@@ -195,6 +195,11 @@ impl<'db> AllSymbolInfo<'db> {
+             .unwrap_or(SymbolKind::Module)
+     }
+ 
++    /// Returns where the name stands in the file, or `None` if this symbol is the module itself.
++    pub fn name_range(&self) -> Option<TextRange> {
++        self.member.as_ref().map(|member| member.name_range)
++    }
++
+     /// Returns whether this symbol has a `@deprecated` decorator.
+     pub fn deprecated(&self) -> bool {
+         self.member.as_ref().is_some_and(|member| member.deprecated)
+diff --git a/crates/ty_ide/src/lib.rs b/crates/ty_ide/src/lib.rs
+index c46e14c..be9e398 100644
+--- a/crates/ty_ide/src/lib.rs
++++ b/crates/ty_ide/src/lib.rs
+@@ -64,7 +64,9 @@ pub use semantic_tokens::{
+     SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokens, semantic_tokens,
+ };
+ pub use signature_help::{ParameterDetails, SignatureDetails, SignatureHelpInfo, signature_help};
+-pub use symbols::{FlatSymbols, HierarchicalSymbols, SymbolId, SymbolInfo, SymbolKind};
++pub use symbols::{
++    FlatSymbols, HierarchicalSymbols, QueryPattern, SymbolId, SymbolInfo, SymbolKind, symbols_for_file,
++};
+ pub use type_hierarchy::{
+     TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_subtypes, type_hierarchy_supertypes,
+ };
+diff --git a/crates/ty_ide/src/symbols.rs b/crates/ty_ide/src/symbols.rs
+index 014e419..037dda9 100644
+--- a/crates/ty_ide/src/symbols.rs
++++ b/crates/ty_ide/src/symbols.rs
+@@ -32,7 +32,7 @@ pub struct QueryPattern {
+ 
+ impl QueryPattern {
+     /// Create a new query pattern from a literal search string given.
+-    pub(crate) fn fuzzy(literal_query_string: &str) -> QueryPattern {
++    pub fn fuzzy(literal_query_string: &str) -> QueryPattern {
+         let mut pattern = "(?i)".to_string();
+         for ch in literal_query_string.chars() {
+             pattern.push_str(&regex::escape(ch.encode_utf8(&mut [0; 4])));
+@@ -51,7 +51,7 @@ impl QueryPattern {
+     }
+ 
+     /// Create a new query
+-    pub(crate) fn exactly(symbol: &str) -> QueryPattern {
++    pub fn exactly(symbol: &str) -> QueryPattern {
+         QueryPattern {
+             re: None,
+             original: symbol.to_string(),
+@@ -68,7 +68,7 @@ impl QueryPattern {
+         }
+     }
+ 
+-    pub(crate) fn is_match_symbol_name(&self, symbol_name: &str) -> bool {
++    pub fn is_match_symbol_name(&self, symbol_name: &str) -> bool {
+         let query = self.original.as_str();
+         let re = match &self.re {
+             Some(re) => re,
+@@ -409,7 +409,7 @@ impl SymbolKind {
+ /// The flattened list includes parent/child information and can be
+ /// converted into a hierarchical collection of symbols.
+ #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+-pub(crate) fn symbols_for_file(db: &dyn Db, file: ProgramFile<'_>) -> FlatSymbols {
++pub fn symbols_for_file(db: &dyn Db, file: ProgramFile<'_>) -> FlatSymbols {
+     let parsed = parsed_module(db, file.python_file(db));
+     // Workspace symbol searches scan every project file, so release closed files' ASTs as we go.
+     let module = parsed.load_then_clear_on_drop(db);
+diff --git a/crates/ty_project/src/metadata/options.rs b/crates/ty_project/src/metadata/options.rs
+index fc12002..0799b18 100644
+--- a/crates/ty_project/src/metadata/options.rs
++++ b/crates/ty_project/src/metadata/options.rs
+@@ -452,6 +452,13 @@ impl Options {
+         } else {
+             let project_root = context.configuration_root();
+             let mut roots = vec![];
++            // Where build tools other than uv say the packages are.
++            for root in system.env_var("SEMADEX_SOURCE_ROOTS").unwrap_or_default().split(':') {
++                let root = SystemPathBuf::from(root);
++                if root.is_absolute() && system.is_directory(&root) && !roots.contains(&root) {
++                    roots.push(root);
++                }
++            }
+             let is_package = |dir: &SystemPath| {
+                 system.is_file(&dir.join("__init__.py"))
+                     || system.is_file(&dir.join("__init__.pyi"))
+diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
+index 6435c9c..e133a29 100644
+--- a/crates/ty_python_semantic/src/types.rs
++++ b/crates/ty_python_semantic/src/types.rs
+@@ -142,6 +142,7 @@ mod bool;
+ mod bound_super;
+ mod call;
+ mod callable;
++pub mod certainty;
+ mod class;
+ mod class_base;
+ mod constraints;
+@@ -10523,9 +10524,9 @@ impl<'db> Type<'db> {
+ 
+         let map = || self.map_type(db, type_mapping, tcx, visitor);
+         // Inferred types can share entire unions across multiple alternatives.
+-        // Materialize each shared union once per direction.
+-        if matches!(self, Type::Callable(_) | Type::FunctionLiteral(_))
+-            || (self.is_union() && matches!(type_mapping, TypeMapping::Materialize(_)))
++        // Map each shared union once per direction: an alias that names itself through `global`
++        // doubles them with every step of the inference.
++        if matches!(self, Type::Callable(_) | Type::FunctionLiteral(_)) || self.is_union()
+         {
+             visitor.visit(db, self, type_mapping, map)
+         } else {
+diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
+new file mode 100644
+index 0000000..f58f033
+--- /dev/null
++++ b/crates/ty_python_semantic/src/types/certainty.rs
+@@ -0,0 +1,313 @@
++//! How much is known about a type: whether its classes are all in sight.
++
++use ruff_db::files::File;
++use ruff_db::source::source_text;
++use ruff_python_ast as ast;
++use ty_module_resolver::{Module, ResolverFile, SearchPath, file_to_module, stub_file_to_real_module};
++use ty_python_core::{ProgramFile, place_table};
++
++use crate::types::subclass_of::SubclassOfInner;
++use crate::types::{ClassBase, ClassLiteral, FunctionType, KnownClass, Type};
++use crate::{Db, HasType, ProgramEnvironment, SemanticModel};
++
++/// What an attribute or a call is asked of.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Receiver<'db> {
++    /// An object whose classes are all in the project or the standard library.
++    Known,
++    /// `self` or `cls` in the class of this name, whose bases are known as above.
++    SelfOf(&'db ast::name::Name),
++    /// Anything else: a union, a parameter's type variable, a class of an installed package.
++    Unknown,
++}
++
++/// `name` is the attribute it is asked for.
++pub fn receiver<'db>(
++    model: &SemanticModel<'db>,
++    expr: &ast::Expr,
++    name: &ast::Identifier,
++) -> Receiver<'db> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let Some(ty) = expr.inferred_type(model) else {
++        return Receiver::Unknown;
++    };
++    if let Type::TypeVar(var) = ty
++        && var.typevar(db).is_self(db)
++        && let Some(bound) = var.typevar(db).upper_bound(db, env)
++        && let Some(class) = class_of(db, env, bound)
++        && is_in_sight(db, class)
++    {
++        if may_have(db, env, class, true, name) {
++            return Receiver::Unknown;
++        }
++        return Receiver::SelfOf(class.name(db));
++    }
++    // An object that is kept in another one can be a descriptor, which gives something else.
++    if let ast::Expr::Attribute(outer) = expr
++        && !matches!(
++            outer.value.inferred_type(model),
++            Some(Type::ModuleLiteral(_))
++        )
++        && !outer
++            .value
++            .inferred_type(model)
++            .and_then(|ty| match ty {
++                Type::TypeVar(var) => class_of(db, env, var.typevar(db).upper_bound(db, env)?),
++                _ => class_of(db, env, ty),
++            })
++            .is_some_and(|class| is_in_sight(db, class))
++    {
++        return Receiver::Unknown;
++    }
++    let is_class = matches!(
++        ty,
++        Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_)
++    );
++    match class_of(db, env, ty) {
++        Some(class) if is_in_sight(db, class) && !may_have(db, env, class, is_class, name) => {
++            Receiver::Known
++        }
++        _ => Receiver::Unknown,
++    }
++}
++
++fn class_of<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    ty: Type<'db>,
++) -> Option<ClassLiteral<'db>> {
++    match ty {
++        Type::NominalInstance(instance) => Some(instance.class_literal(db, env)),
++        Type::ClassLiteral(class) => Some(class),
++        Type::GenericAlias(alias) => Some(ClassLiteral::Static(alias.origin(db))),
++        Type::LiteralValue(value) => class_of(db, env, value.fallback_instance(db, env)),
++        Type::SubclassOf(subclass) => match subclass.subclass_of() {
++            SubclassOfInner::Class(class) => Some(class.class_literal(db)),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++/// Whether every base class is of the project or the standard library, and nothing but `type` or a
++/// metaclass of the standard library makes its attributes.
++fn is_in_sight(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
++    let has_plain_metaclass = match class.metaclass(db) {
++        Type::ClassLiteral(metaclass) => is_standard(db, metaclass.program_file(db)),
++        _ => false,
++    };
++    has_plain_metaclass
++        && class.iter_mro(db).all(|base| match base {
++            ClassBase::Class(class) => {
++                is_own_or_standard(db, class.class_literal(db).program_file(db))
++            }
++            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => true,
++            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => false,
++        })
++}
++
++fn search_path<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<&'db SearchPath> {
++    let file = ResolverFile::new(db, file.file(db), file.resolver_environment(db));
++    file_to_module(db, file)?.search_path(db)
++}
++
++fn is_standard(db: &dyn Db, file: ProgramFile<'_>) -> bool {
++    search_path(db, file).is_some_and(SearchPath::is_standard_library)
++}
++
++fn is_own_or_standard(db: &dyn Db, file: ProgramFile<'_>) -> bool {
++    // A script outside any package is no module.
++    search_path(db, file).is_none_or(|path| path.is_first_party() || path.is_standard_library())
++}
++
++/// Whether the code that a stub describes, where it is Python, has this name anywhere.
++pub fn real_source_has(db: &dyn Db, stub: ProgramFile<'_>, name: &str) -> bool {
++    let resolver_file = ResolverFile::new(db, stub.file(db), stub.resolver_environment(db));
++    stub.file(db).is_stub(db)
++        && stub_file_to_real_module(db, resolver_file)
++            .and_then(|real| real.file(db))
++            .is_some_and(|real| source_text(db, real).as_str().contains(name))
++}
++
++/// Whether code outside the stubs could give an object of the standard library such an attribute:
++/// the real class has it, or the object can be of a subclass.
++fn may_have(
++    db: &dyn Db,
++    env: &ProgramEnvironment<'_>,
++    class: ClassLiteral<'_>,
++    is_class: bool,
++    name: &str,
++) -> bool {
++    let mut is_all_standard = true;
++    for base in class.iter_mro(db).filter_map(ClassBase::into_class) {
++        let class = base.class_literal(db);
++        let file = class.program_file(db);
++        if !is_standard(db, file) {
++            is_all_standard = false;
++            continue;
++        }
++        if real_source_has(db, file, name) {
++            return true;
++        }
++    }
++    let is_open = |known| {
++        let base = known_class(db, env, known);
++        class.iter_mro(db).any(|c| c.into_class().is_some_and(|c| Some(c.class_literal(db)) == base))
++    };
++    is_all_standard
++        && !is_class
++        && (class.known(db) == Some(KnownClass::Object)
++            || is_open(KnownClass::BaseException)
++            || !matches!(class.metaclass(db), Type::ClassLiteral(m) if m.name(db) == "type"))
++}
++
++fn known_class<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    known: KnownClass,
++) -> Option<ClassLiteral<'db>> {
++    match known.to_class_literal(db, env) {
++        Type::ClassLiteral(class) => Some(class),
++        _ => None,
++    }
++}
++
++/// The one function or class that a call goes to.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Callee<'db> {
++    pub file: File,
++    pub name: &'db ast::name::Name,
++    pub is_class: bool,
++}
++
++/// The function, method or class that is called, where that is certain and its code is in sight.
++pub fn callee<'db>(model: &SemanticModel<'db>, func: &ast::Expr) -> Option<Callee<'db>> {
++    let db = model.db();
++    let of_function = |f: FunctionType<'db>| {
++        let is_one = f.iter_overloads_and_implementation(db).count() == 1;
++        (is_one && is_own_or_standard(db, f.program_file(db))).then(|| Callee {
++            file: f.program_file(db).file(db),
++            name: f.name(db),
++            is_class: false,
++        })
++    };
++    // What a class of an unknown kind has may be made by its metaclass.
++    let is_plain_owner = |expr: &ast::Expr| {
++        let owner = expr
++            .inferred_type(model)
++            .and_then(|ty| class_of(db, &model.program_environment(), ty));
++        owner.is_none_or(|class| is_in_sight(db, class))
++    };
++    match func.inferred_type(model)? {
++        // `Class.method(…)` leaves the first parameter to the caller, unless the class has
++        // wrapped the function later.
++        Type::FunctionLiteral(f) => match func {
++            ast::Expr::Attribute(a) => {
++                matches!(a.value.inferred_type(model)?, Type::ModuleLiteral(_)).then(|| of_function(f))?
++            }
++            _ => of_function(f),
++        },
++        Type::BoundMethod(m) => {
++            if let ast::Expr::Attribute(a) = func {
++                match receiver(model, &a.value, &a.attr) {
++                    Receiver::SelfOf(_) | Receiver::Known => {}
++                    Receiver::Unknown if is_plain_owner(&a.value) => {}
++                    Receiver::Unknown => return None,
++                }
++            }
++            of_function(m.function(db)?)
++        }
++        Type::ClassLiteral(class) if is_in_sight(db, class)
++            && !is_decorated(db, class)
++            && !has_own_new(db, class) => {
++            Some(Callee {
++                file: class.file(db),
++                name: class.name(db),
++                is_class: true,
++            })
++        }
++        _ => None,
++    }
++}
++
++/// The module that an expression stands for.
++pub fn module<'db>(model: &SemanticModel<'db>, expr: &ast::Expr) -> Option<Module<'db>> {
++    match expr.inferred_type(model)? {
++        Type::ModuleLiteral(module) => Some(module.module(model.db())),
++        _ => None,
++    }
++}
++
++/// Whether a call can't go to any overload of its function, whatever the values are: too few or
++/// too many arguments, or a keyword that none has.
++pub fn fits_no_overload<'db>(model: &SemanticModel<'db>, call: &ast::ExprCall) -> bool {
++    let db = model.db();
++    let (function, bound) = match call.func.inferred_type(model) {
++        Some(Type::FunctionLiteral(function)) => (function, 0),
++        Some(Type::BoundMethod(method)) => match method.function(db) {
++            Some(function) => (function, 1),
++            None => return false,
++        },
++        _ => return false,
++    };
++    let given = &call.arguments;
++    if given.args.iter().any(ast::Expr::is_starred_expr)
++        || given.keywords.iter().any(|keyword| keyword.arg.is_none())
++        || !is_own_or_standard(db, function.program_file(db))
++    {
++        return false;
++    }
++    let places = given.args.len() + bound;
++    // Python calls the implementation, which can take more than the overloads tell.
++    let implementation = function.overloads_and_implementation(db).1.map(|f| f.signature(db));
++    if implementation.is_none() && !function.file(db).is_stub(db) {
++        return false;
++    }
++    !function.signature(db).iter().chain(implementation.as_ref()).any(|signature| {
++        let parameters = signature.parameters();
++        if !parameters.is_standard() {
++            return true;
++        }
++        let positional = parameters.positional().count();
++        let keywords_fit = given.keywords.iter().filter_map(|k| k.arg.as_ref()).all(|k| {
++            parameters.keyword_variadic().is_some() || parameters.keyword_by_name(k).is_some()
++        });
++        let is_full = parameters.iter().enumerate().all(|(index, parameter)| {
++            parameter.is_variadic()
++                || parameter.is_keyword_variadic()
++                || parameter.has_default()
++                || parameter.is_positional() && index < places
++                || parameter.keyword_name().is_some_and(|name| {
++                    given.keywords.iter().any(|k| k.arg.as_ref().is_some_and(|k| k.id == *name))
++                })
++        });
++        keywords_fit && is_full && (places <= positional || parameters.variadic().is_some())
++    })
++}
++
++/// `__new__` can give an object of another class, with another `__init__`.
++fn has_own_new(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
++    class.iter_mro(db).filter_map(ClassBase::into_class).any(|base| {
++        let class = base.class_literal(db);
++        !is_standard(db, class.program_file(db))
++            && class.as_static().is_some_and(|class| {
++                place_table(db, class.body_scope(db)).symbol_id("__new__").is_some()
++            })
++    })
++}
++
++/// Decorators can give a class another constructor.
++fn is_decorated(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
++    class.iter_mro(db).filter_map(ClassBase::into_class).any(|base| {
++        let Some(class) = base.class_literal(db).as_static() else {
++            return true;
++        };
++        !class.decorators(db).iter().all(|decorator| {
++            matches!(
++                decorator,
++                Type::DataclassDecorator(_) | Type::FunctionLiteral(_) | Type::ClassLiteral(_)
++            ) && !matches!(decorator, Type::FunctionLiteral(f) if !is_own_or_standard(db, f.program_file(db)))
++        })
++    })
++}
+diff --git a/crates/ty_python_semantic/src/types/class/static_literal.rs b/crates/ty_python_semantic/src/types/class/static_literal.rs
+index 3dc16d4..36c3f51 100644
+--- a/crates/ty_python_semantic/src/types/class/static_literal.rs
++++ b/crates/ty_python_semantic/src/types/class/static_literal.rs
+@@ -820,7 +820,7 @@ impl<'db> StaticClassLiteral<'db> {
+     }
+ 
+     /// Return the types of the decorators on this class
+-    fn decorators(self, db: &'db dyn Db) -> &'db [Type<'db>] {
++    pub(in crate::types) fn decorators(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+         if !self.has_decorators(db) {
+             return &[];
+         }
+diff --git a/crates/ty_python_semantic/src/types/infer.rs b/crates/ty_python_semantic/src/types/infer.rs
+index f50b940..6e90fc6 100644
+--- a/crates/ty_python_semantic/src/types/infer.rs
++++ b/crates/ty_python_semantic/src/types/infer.rs
+@@ -117,6 +117,11 @@ pub(super) struct CyclicTypeAliasError<'db> {
+         }
+     },
+     cycle_fn=|db, cycle: &salsa::Cycle, previous: &LegacyTypeAliasInference<'db>, mut result: LegacyTypeAliasInference<'db>, definition: Definition<'db>, parameters: Option<crate::types::GenericContext<'db>>| {
++        // Aliases that reach each other through `global` can grow forever.
++        if cycle.iteration() > 50 {
++            result.ty = Ok(Type::unknown());
++            return result;
++        }
+         let previous = match previous.ty {
+             Ok(ty) => ty,
+             Err(error) => error.fallback_type,
+diff --git a/crates/ty_server/src/extension.rs b/crates/ty_server/src/extension.rs
+new file mode 100644
+index 0000000..e8ca068
+--- /dev/null
++++ b/crates/ty_server/src/extension.rs
+@@ -0,0 +1,104 @@
++//! Lets the program around the server answer requests itself, with the server's own databases.
++
++use std::sync::OnceLock;
++
++use lsp_server::{Message, Notification, Request, ResponseError};
++use serde_json::Value;
++use ty_project::ProjectDatabase;
++
++use crate::server::schedule::{BackgroundSchedule, Task};
++use crate::session::Session;
++use crate::session::client::Client;
++
++/// What the program around the server adds to it.
++pub struct Extension {
++    /// Whether it answers this method. It then does so in place of the server.
++    pub handles: fn(&str) -> bool,
++    pub handle: fn(&Context, &str, Value) -> Result<Value, ResponseError>,
++    /// Called with what the server announces.
++    pub capabilities: fn(&mut Value),
++}
++
++static EXTENSION: OnceLock<Extension> = OnceLock::new();
++
++/// Must be called before the server starts.
++pub fn install(extension: Extension) {
++    let _ = EXTENSION.set(extension);
++}
++
++/// What a request can use: snapshots of all projects, with open documents as the client has them.
++pub struct Context<'a> {
++    pub projects: &'a [ProjectDatabase],
++    client: &'a Client,
++}
++
++impl Context<'_> {
++    pub fn notify(&self, method: &str, params: Value) {
++        self.client.send(Message::Notification(Notification::new(
++            method.to_string(),
++            params,
++        )));
++    }
++}
++
++pub(crate) fn announce(server_capabilities: &mut Value) {
++    if let Some(extension) = EXTENSION.get() {
++        (extension.capabilities)(server_capabilities);
++    }
++}
++
++/// The task for a request that the extension answers.
++pub(crate) fn task(req: Request) -> Result<Task, Request> {
++    let Some(extension) = EXTENSION.get().filter(|e| (e.handles)(&req.method)) else {
++        return Err(req);
++    };
++    let build = move |session: &Session| -> Box<dyn FnOnce(&Client) + Send> {
++        let Request { id, method, params } = req;
++        let cancellation_token = session.request_queue().incoming().cancellation_token(&id);
++        let snapshot = std::panic::AssertUnwindSafe(session.snapshot_session());
++        Box::new(move |client| {
++            if cancellation_token.is_none_or(|token| token.is_cancelled()) {
++                return;
++            }
++            let result = ruff_db::panic::catch_unwind(|| {
++                let snapshot = snapshot;
++                (extension.handle)(
++                    &Context {
++                        projects: snapshot.0.projects(),
++                        client,
++                    },
++                    &method,
++                    params,
++                )
++            });
++            match result {
++                Ok(Ok(value)) => client.respond(&id, Ok(value)),
++                Ok(Err(error)) => client.respond_err(id, error),
++                Err(error) if error.payload.downcast_ref::<salsa::Cancelled>().is_some() => {
++                    client.respond_err(id, content_modified());
++                }
++                Err(error) => client.respond_err(
++                    id,
++                    ResponseError {
++                        code: lsp_server::ErrorCode::InternalError as i32,
++                        message: format!("{method} {error}"),
++                        data: None,
++                    },
++                ),
++            }
++        })
++    };
++    Ok(Task::background(
++        BackgroundSchedule::Worker,
++        Some(content_modified),
++        build,
++    ))
++}
++
++fn content_modified() -> ResponseError {
++    ResponseError {
++        code: lsp_server::ErrorCode::ContentModified as i32,
++        message: "content modified".to_string(),
++        data: None,
++    }
++}
+diff --git a/crates/ty_server/src/lib.rs b/crates/ty_server/src/lib.rs
+index 6dcc073..9b976fb 100644
+--- a/crates/ty_server/src/lib.rs
++++ b/crates/ty_server/src/lib.rs
+@@ -93,6 +93,7 @@ pub(crate) use session::Session;
+ mod capabilities;
+ mod db;
+ mod document;
++pub mod extension;
+ mod logging;
+ mod server;
+ mod session;
+diff --git a/crates/ty_server/src/server.rs b/crates/ty_server/src/server.rs
+index 12b5600..fe077a1 100644
+--- a/crates/ty_server/src/server.rs
++++ b/crates/ty_server/src/server.rs
+@@ -18,7 +18,7 @@ use std::sync::Arc;
+ mod api;
+ mod lazy_work_done_progress;
+ mod main_loop;
+-mod schedule;
++pub(crate) mod schedule;
+ mod script_progress;
+ 
+ use crate::session::client::Client;
+@@ -105,6 +105,8 @@ impl Server {
+         let version = ruff_db::program_version().unwrap_or("Unknown");
+         tracing::info!("Version: {version}");
+ 
++        let mut server_capabilities = serde_json::to_value(server_capabilities)?;
++        crate::extension::announce(&mut server_capabilities);
+         connection.initialize_finish(
+             id,
+             serde_json::json!({
+diff --git a/crates/ty_server/src/server/api.rs b/crates/ty_server/src/server/api.rs
+index 4f90a2c..a7e278d 100644
+--- a/crates/ty_server/src/server/api.rs
++++ b/crates/ty_server/src/server/api.rs
+@@ -31,6 +31,10 @@ use ruff_db::panic::PanicError;
+ /// the response was already sent by the [`notification::CancelNotificationHandler`].
+ pub(super) fn request(req: server::Request) -> Task {
+     let id = req.id.clone();
++    let req = match crate::extension::task(req) {
++        Ok(task) => return task,
++        Err(req) => req,
++    };
+ 
+     match LspRequestMethod::from(req.method.as_str()) {
+         requests::ExecuteCommand::METHOD => sync_request_task::<requests::ExecuteCommand>(req),
+diff --git a/crates/ty_server/src/server/schedule.rs b/crates/ty_server/src/server/schedule.rs
+index d5d791e..5aad85d 100644
+--- a/crates/ty_server/src/server/schedule.rs
++++ b/crates/ty_server/src/server/schedule.rs
+@@ -13,7 +13,7 @@ use self::{
+     thread::ThreadPriority,
+ };
+ use crate::session::client::Client;
+-pub(super) use task::{BackgroundSchedule, Task};
++pub(crate) use task::{BackgroundSchedule, Task};
+ 
+ /// The event loop thread is actually a secondary thread that we spawn from the
+ /// _actual_ main thread. This secondary thread has a larger stack size
+diff --git a/crates/ty_server/src/server/schedule/task.rs b/crates/ty_server/src/server/schedule/task.rs
+index fd9510e..4c375c9 100644
+--- a/crates/ty_server/src/server/schedule/task.rs
++++ b/crates/ty_server/src/server/schedule/task.rs
+@@ -12,7 +12,7 @@ type BackgroundFnBuilder = Box<dyn FnOnce(&Session) -> BackgroundFn>;
+ 
+ /// Describes how the task should be run.
+ #[derive(Clone, Copy, Debug, Default)]
+-pub(in crate::server) enum BackgroundSchedule {
++pub(crate) enum BackgroundSchedule {
+     /// The task should be run on the background thread designated
+     /// for formatting actions. This is a high priority thread.
+     #[expect(dead_code)]
+@@ -35,7 +35,7 @@ pub(in crate::server) enum BackgroundSchedule {
+ /// local tasks will **block** the main event loop, so only use local tasks if you **need**
+ /// mutable state access or you need the absolute lowest latency possible.
+ #[must_use]
+-pub(in crate::server) enum Task {
++pub(crate) enum Task {
+     Background(BackgroundTaskBuilder),
+     Sync(SyncTask),
+ }
+@@ -48,7 +48,7 @@ pub(in crate::server) enum Task {
+ // that the inner closure can capture. This builder closure has a lifetime linked to the scheduler.
+ // When the task is dispatched, the scheduler runs the synchronous builder, which takes the session
+ // as a reference, to create the inner 'static closure. That closure is then moved to a background task pool.
+-pub(in crate::server) struct BackgroundTaskBuilder {
++pub(crate) struct BackgroundTaskBuilder {
+     pub(super) schedule: BackgroundSchedule,
+     /// A database modification can cause Salsa to cancel a running request. If the handler
+     /// enables `RetriableRequestHandler::RETRY_ON_CANCELLATION`, the main loop automatically
+@@ -58,11 +58,11 @@ pub(in crate::server) struct BackgroundTaskBuilder {
+     ///
+     /// Request builders store the handler's `salsa_cancellation_error` here.
+     /// Use `None` for requests that have no response, such as notifications.
+-    pub(in crate::server) cancellation_error: Option<fn() -> lsp_server::ResponseError>,
++    pub(crate) cancellation_error: Option<fn() -> lsp_server::ResponseError>,
+     pub(super) builder: BackgroundFnBuilder,
+ }
+ 
+-pub(in crate::server) struct SyncTask {
++pub(crate) struct SyncTask {
+     pub(super) func: LocalFn,
+ }
+ 
+diff --git a/crates/ty_server/src/session/client.rs b/crates/ty_server/src/session/client.rs
+index 176bb78..d367ed0 100644
+--- a/crates/ty_server/src/session/client.rs
++++ b/crates/ty_server/src/session/client.rs
+@@ -95,6 +95,11 @@ impl Client {
+         }
+     }
+ 
++    /// Sends any message to the client.
++    pub(crate) fn send(&self, message: Message) {
++        let _ = self.client_sender.send(message);
++    }
++
+     /// Sends a notification to the client.
+     pub(crate) fn send_notification<N>(&self, params: N::Params)
+     where
+diff --git a/crates/ty_server/src/session/options.rs b/crates/ty_server/src/session/options.rs
+index 3ab9f9f..5e2a2aa 100644
+--- a/crates/ty_server/src/session/options.rs
++++ b/crates/ty_server/src/session/options.rs
+@@ -453,10 +453,10 @@ pub enum DiagnosticMode {
+     Off,
+ 
+     /// Check only currently open files.
+-    #[default]
+     OpenFilesOnly,
+ 
+     /// Check all files in the workspace.
++    #[default]
+     Workspace,
+ }
+ 

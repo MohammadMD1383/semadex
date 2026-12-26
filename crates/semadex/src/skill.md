@@ -1,6 +1,6 @@
 ---
 name: semadex
-description: Compiler-grade code intelligence for Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust from the command line or MCP. Use it to find where a symbol is defined, used, called or implemented, to read one function or type instead of a whole file, to learn the methods and docs of a library, to check code for compile errors right after an edit, to rename, move, extract, inline or change a signature safely across files, to run the project's tests, build and linters, to find unused code or the tests a change affects, and to debug a program with breakpoints.
+description: Compiler-grade code intelligence for Java, Kotlin, JavaScript, TypeScript, PHP, Go, Rust and Python from the command line or MCP. Use it to find where a symbol is defined, used, called or implemented, to read one function or type instead of a whole file, to learn the methods and docs of a library, to check code for compile errors right after an edit, to rename, move, extract, inline or change a signature safely across files, to run the project's tests, build and linters, to find unused code or the tests a change affects, and to debug a program with breakpoints.
 ---
 {marker}
 

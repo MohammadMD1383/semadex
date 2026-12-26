@@ -1,0 +1,399 @@
+//! Talks to the built engine the way the core does.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{Value, json};
+
+struct Engine {
+    child: Child,
+    to: ChildStdin,
+    from: BufReader<ChildStdout>,
+    root: PathBuf,
+    next: u64,
+}
+
+impl Engine {
+    /// Starts in a new project with these files.
+    fn new(name: &str, files: &[(&str, &str)]) -> Engine {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_semadex-python"))
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let mut e = Engine { child, to, from, root, next: 0 };
+        let uri = e.uri("");
+        e.ask("initialize", json!({"processId": null, "clientInfo": {"name": "semadex"}, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
+            "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"]}}, "window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
+                "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": []}}, "dataSupport": true, "resolveSupport": {"properties": ["edit"]}}, "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
+        e.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+        e
+    }
+
+    fn uri(&self, path: &str) -> String {
+        format!("file://{}", self.root.join(path).display()).trim_end_matches('/').to_owned()
+    }
+
+    fn send(&mut self, v: Value) {
+        let s = v.to_string();
+        write!(self.to, "Content-Length: {}\r\n\r\n{s}", s.len()).unwrap();
+        self.to.flush().unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.try_ask(method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    fn try_ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next += 1;
+        let id = self.next;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(self.from.read_line(&mut line).unwrap(), 0, "the engine stopped");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            self.from.read_exact(&mut body).unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            if v["id"] == json!(id) && v.get("method").is_none() {
+                return match v["error"]["message"].as_str() {
+                    Some(e) => Err(e.to_owned()),
+                    None => Ok(v["result"].clone()),
+                };
+            }
+            // The engine asks for settings and for progress tokens.
+            if v.get("method").is_some() && v.get("id").is_some() {
+                let n = v["params"]["items"].as_array().map_or(0, Vec::len);
+                let result = if v["method"] == "workspace/configuration" { json!(vec![Value::Null; n]) } else { Value::Null };
+                self.send(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}));
+            }
+        }
+    }
+
+    fn open(&mut self, path: &str) {
+        let text = std::fs::read_to_string(self.root.join(path)).unwrap();
+        let uri = self.uri(path);
+        self.send(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": text}}}));
+    }
+
+    /// Changes a file on disk and says so.
+    fn change(&mut self, path: &str, text: &str) {
+        std::fs::write(self.root.join(path), text).unwrap();
+        let uri = self.uri(path);
+        self.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 2}]}}));
+    }
+
+
+
+    /// Problems of these files as `path:line: message`, of one severity.
+    fn found(&mut self, files: &[&str], severity: u64) -> Vec<String> {
+        let uris: Vec<String> = files.iter().map(|f| self.uri(f)).collect();
+        let r = self.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": uris}));
+        let root = self.uri("") + "/";
+        let mut out: Vec<String> = Vec::new();
+        for f in r["items"].as_array().unwrap() {
+            let path = f["uri"].as_str().unwrap().trim_start_matches(&root);
+            out.extend(lines(&f["items"], severity).iter().map(|l| format!("{path}:{l}")));
+        }
+        out.sort();
+        out
+    }
+
+    /// Asks about the place before which `|` stands in `text`, in a file with that text.
+    fn at(&mut self, method: &str, path: &str, text: &str) -> Value {
+        let before = &text[..text.find('|').expect("a place")];
+        let (line, character) = (before.matches('\n').count(), before.rsplit('\n').next().unwrap().len());
+        std::fs::write(self.root.join(path), text.replacen('|', "", 1)).unwrap();
+        self.open(path);
+        let uri = self.uri(path);
+        self.ask(method, json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}, "context": {"includeDeclaration": true}, "newName": "renamed"}))
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn lines(items: &Value, severity: u64) -> Vec<String> {
+    let list = items.as_array().unwrap().iter().filter(|d| d["severity"] == json!(severity));
+    list.map(|d| format!("{}: {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["message"].as_str().unwrap())).collect()
+}
+
+fn text_of(v: &Value) -> String {
+    v["contents"]["value"].as_str().unwrap_or("").to_owned()
+}
+
+/// Edits of a file, applied to it.
+fn applied(e: &Engine, path: &str, edit: &Value) -> String {
+    let mut text = std::fs::read_to_string(e.root.join(path)).unwrap();
+    let uri = e.uri(path);
+    let edits = match &edit["changes"][&uri] {
+        Value::Null => {
+            let all = edit["documentChanges"].as_array().unwrap();
+            all.iter().find(|c| c["textDocument"]["uri"] == json!(uri)).unwrap_or_else(|| panic!("no change in {path}: {edit}"))["edits"].clone()
+        }
+        e => e.clone(),
+    };
+    let offset = |text: &str, p: &Value| {
+        let start: usize = text.split_inclusive('\n').take(p["line"].as_u64().unwrap() as usize).map(str::len).sum();
+        start + p["character"].as_u64().unwrap() as usize
+    };
+    let mut edits: Vec<Value> = edits.as_array().unwrap().clone();
+    edits.sort_by_key(|x| std::cmp::Reverse(offset(&text, &x["range"]["start"])));
+    for x in edits {
+        let (from, to) = (offset(&text, &x["range"]["start"]), offset(&text, &x["range"]["end"]));
+        text.replace_range(from..to, x["newText"].as_str().unwrap());
+    }
+    text
+}
+
+const PROJECT: &str = "[project]\nname = \"shop\"\nversion = \"1\"\nrequires-python = \">=3.11\"\n";
+const CART: &str = "class Item:\n    def __init__(self, name: str, price: float = 1.0) -> None:\n        self.name = name\n        self.price = price\n\n
+class Cart:\n    \"\"\"What someone buys, by snake_case.\"\"\"\n\n    def __init__(self) -> None:\n        self.items: list[Item] = []\n
+    def add(self, item: Item) -> None:\n        self.items.append(item)\n
+    def total(self) -> float:\n        return sum(i.price for i in self.items)\n";
+
+#[test]
+fn what_fails_in_python_is_an_error() {
+    let code = "\
+from abc import ABC, abstractmethod
+import typing, os
+import nowhere
+from cart import Cart, Basket
+from collections import dictdefault
+
+Cart().add()
+Cart().add(1, 2)
+Cart().totl()
+os.pathh
+typing.Anyy
+undefined
+os.fspath()
+Cart(size=1)
+class Shape(ABC):
+    @abstractmethod
+    def area(self): ...
+Shape()
+";
+    let mut e = Engine::new("errors", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", code)]);
+    let found = e.found(&["a.py", "cart.py"], 1);
+    let lines: Vec<u32> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
+    let mut sorted = lines.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 18], "{found:#?}");
+}
+
+#[test]
+fn what_only_contradicts_types_is_a_warning() {
+    let code = "from __future__ import annotations\n\nfrom cart import Cart\n\nx: int = \"a\"\nCart().add(\"a\")\n\ndef f(a: Undefined) -> int:\n    return \"a\"\n";
+    // Nobody checks types there, so what is only guessed is an info.
+    let guess = "from cart import Cart\n\ndef f(cart):\n    c = Cart() if cart else None\n    return c.total()\n";
+    let mut e = Engine::new("warnings", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", code), ("b.py", guess)]);
+    assert_eq!(e.found(&["a.py"], 1), [""; 0]);
+    let found = e.found(&["a.py"], 2);
+    assert_eq!(e.found(&["b.py"], 2), [""; 0]);
+    assert_eq!(e.found(&["b.py"], 3).len(), 1);
+    for line in [5, 6, 8, 9] {
+        assert!(found.iter().any(|f| f.starts_with(&format!("a.py:{line}:"))), "{line}: {found:#?}");
+    }
+}
+
+/// Each of these was called an error once, in the project named.
+#[test]
+fn what_well_known_projects_write_is_right() {
+    let cases: &[(&str, &str)] = &[
+        // Flask, Django: a test writes the module first.
+        ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
+        // pytest
+        ("raises.py", "import pytest\n\ndef f(a): ...\n\ndef test_a():\n    with pytest.raises(TypeError):\n        f()\n    try:\n        f()\n    except TypeError:\n        pass\n"),
+        // Django: folders that Python can't name.
+        ("migrations/0001_first.py", "from ..models import Thing\nfrom . import helper\n"),
+        ("migrations/helper.py", ""),
+        ("models.py", "class Thing: ...\n"),
+        // SQLAlchemy: a second definition that type checkers don't see.
+        ("twice.py", "from typing import TYPE_CHECKING\n\ndef and_(first, *more): ...\n\nif not TYPE_CHECKING:\n    def and_(*all): ...\n"),
+        ("uses_twice.py", "from twice import and_\n\nand_()\n"),
+        // SQLAlchemy: `__new__` gives an object of another class.
+        ("made.py", "class Base:\n    def __init__(self, for_update=False): ...\n\nclass Default(Base):\n    def __new__(cls, arg, for_update=False):\n        return object.__new__(Other)\n\nclass Other(Default):\n    def __init__(self, arg, for_update=False): ...\n\nDefault(1, for_update=True)\n"),
+        // Django: private parts of the standard library, which stubs leave out.
+        ("private.py", "import unittest\n\nclass R(unittest.TextTestResult):\n    def show(self):\n        self._restoreStdout()\n"),
+        // Django: mixins.
+        ("mixin.py", "from somewhere import View\n\nclass Titled:\n    def head(self):\n        return self.get_title()\n\nclass Page(Titled, View): ...\n"),
+        // A method given a new meaning below.
+        ("static.py", "class A:\n    def f(a): ...\n    f = staticmethod(f)\n\nA().f(1)\n"),
+        // sympy, NumPy: names from `globals()`.
+        ("globals.py", "for n in (\"a\", \"b\"):\n    globals()[n] = 1\nprint(a, b)\n"),
+        // attrs without annotations.
+        ("attrs_.py", "import attr\n\n@attr.s(auto_detect=True)\nclass A:\n    x = attr.ib()\n\nA(1)\n"),
+        ("optional.py", "try:\n    import tomli\nexcept ImportError:\n    tomli = None\n"),
+        // Python 3.14 evaluates them later, and the test runs only there.
+        ("later.py", "import unittest\n\nclass T(unittest.TestCase):\n    @unittest.skipUnless(False, \"3.14\")\n    def test_a(self):\n        def f(a: SomeType): ...\n"),
+        ("local.py", "def f():\n    x: Later = 1\n    return x\n"),
+        ("lazy.py", "import sys\n\ndef __getattr__(name): ...\n"),
+        ("uses_lazy.py", "import lazy\nfrom lazy import anything\n\nlazy.something\n"),
+        ("set.py", "class A:\n    def __init__(self, **k):\n        for n, v in k.items():\n            setattr(self, n, v)\n\n    def f(self):\n        return self.width\n"),
+        ("docs/conf.py", "if tags.has(\"html\"):\n    pass\n"),
+        ("doctest_.py", "class M:\n    def __call__(self, *a): ...\n\ndef f(a, b): ...\n\nf = M()\nf(1)\n"),
+    ];
+    let mut files = vec![("pyproject.toml", "[project]\nname = \"a\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"pytest\", \"attrs\", \"somewhere\"]\n")];
+    files.extend(cases);
+    let mut e = Engine::new("right", &files);
+    let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    assert_eq!(e.found(&names, 1), [""; 0]);
+}
+
+#[test]
+fn a_rule_that_the_project_sets_to_error_is_one() {
+    let config = format!("{PROJECT}\n[tool.ty.rules]\ninvalid-assignment = \"error\"\n");
+    let mut e = Engine::new("configured", &[("pyproject.toml", &config), ("a.py", "x: int = \"a\"\n")]);
+    assert_eq!(e.found(&["a.py"], 1).len(), 1);
+}
+
+#[test]
+fn changes_on_disk_are_seen_and_the_rest_is_unchanged() {
+    let mut e = Engine::new("changes", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", "from cart import Cart\n\nCart().total()\n"), ("b.py", "")]);
+    let uris = [e.uri("a.py"), e.uri("b.py")];
+    let all = e.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": uris}));
+    let previous: Vec<Value> = all["items"].as_array().unwrap().iter().map(|i| json!({"uri": i["uri"], "value": i["resultId"]})).collect();
+    e.change("cart.py", &CART.replace("def total", "def sum"));
+    let now = e.ask("workspace/diagnostic", json!({"previousResultIds": previous, "files": uris}));
+    let kind = |f: &str| now["items"].as_array().unwrap().iter().find(|i| i["uri"].as_str().unwrap().ends_with(f)).unwrap()["kind"].clone();
+    assert_eq!((kind("a.py"), kind("b.py")), (json!("full"), json!("unchanged")));
+    assert!(e.found(&["a.py"], 1)[0].contains("no attribute `total`"));
+}
+
+#[test]
+fn symbols_are_found_by_parts_of_their_name() {
+    let mut e = Engine::new("symbols", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", "class ShoppingCartView: ...\n")]);
+    let mut names = |q: &str| {
+        let r = e.ask("workspace/symbol", json!({"query": q}));
+        r.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert!(names("Cart").contains(&"Cart".to_owned()));
+    assert!(names("CartView").contains(&"ShoppingCartView".to_owned()));
+    assert!(names("OrderedDict").contains(&"OrderedDict".to_owned()));
+    let uri = e.uri("cart.py");
+    let outline = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let members: Vec<&str> = outline[1]["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(members, ["__init__", "items", "add", "total"]);
+    assert_eq!(outline[1]["children"][2]["detail"], "(self, item: Item) -> None");
+}
+
+#[test]
+fn members_documentation_and_implementations() {
+    let mut e = Engine::new("asks", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("b.py", "from cart import Cart\n\nclass Big(Cart):\n    def total(self): return 0\n")]);
+    let r = e.at("textDocument/completion", "a.py", "from cart import Cart\nc = Cart()\nc.|\n");
+    let mut items: Vec<(String, String)> = Vec::new();
+    for i in r["items"].as_array().unwrap() {
+        items.push((i["label"].as_str().unwrap().into(), i["detail"].as_str().unwrap_or("").into()));
+    }
+    items.sort();
+    let expected = [("add", "(item: Item) -> None"), ("items", "list[Item]"), ("total", "() -> float")];
+    assert_eq!(items, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    let about = text_of(&e.at("textDocument/hover", "d.py", "from cart import Cart\nCa|rt()\n"));
+    assert!(about.contains("by snake_case."), "{about}");
+    let sub = e.at("textDocument/implementation", "c.py", "from cart import Ca|rt\n");
+    assert_eq!(sub.as_array().unwrap().len(), 1, "{sub}");
+    assert!(sub[0]["uri"].as_str().unwrap().ends_with("b.py"));
+}
+
+#[test]
+fn a_rename_changes_every_file() {
+    let mut e = Engine::new("rename", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("shop/__init__.py", ""), ("shop/one.py", "import cart\n\ncart.Cart().total()\n")]);
+    let edit = e.at("textDocument/rename", "a.py", "from cart import Cart\n\nCart().to|tal()\n");
+    assert!(applied(&e, "cart.py", &edit).contains("def renamed(self)"));
+    assert!(applied(&e, "shop/one.py", &edit).contains("Cart().renamed()"));
+    // A module with another name takes its imports along.
+    let files = json!([{"oldUri": e.uri("cart.py"), "newUri": e.uri("basket.py")}]);
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": files}));
+    assert!(applied(&e, "a.py", &edit).contains("from basket import Cart"), "{edit}");
+    assert!(applied(&e, "shop/one.py", &edit).contains("import basket\n\nbasket.Cart()"), "{edit}");
+}
+
+fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
+    let uri = e.uri(path);
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let mut out = Vec::new();
+    for d in found["items"].as_array().unwrap() {
+        let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": [only]}}));
+        out.extend(r.as_array().unwrap().iter().cloned());
+    }
+    out
+}
+
+#[test]
+fn fixes_imports_and_format() {
+    let code = "import sys\nfrom os import path\nimport abc\n\nprint( path , abc)\nOrderedDict()\n";
+    let mut e = Engine::new("fixes", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    e.open("a.py");
+    let all = actions(&mut e, "a.py", "quickfix");
+    let titles: Vec<&str> = all.iter().map(|a| a["title"].as_str().unwrap()).collect();
+    assert!(titles.contains(&"Remove unused import: `sys`"), "{titles:?}");
+    assert!(titles.iter().any(|t| t.contains("collections.OrderedDict")), "{titles:?}");
+    assert!(!titles.iter().any(|t| t.contains("Ignore")), "{titles:?}");
+    let remove = all.iter().find(|a| a["title"].as_str().unwrap().contains("`sys`")).unwrap();
+    assert!(applied(&e, "a.py", &remove["edit"]).starts_with("from os import path"));
+    let organized = &actions(&mut e, "a.py", "source.organizeImports")[0];
+    let text = applied(&e, "a.py", &organized["edit"]);
+    assert!(text.starts_with("import abc\nfrom os import path\n"), "{text}");
+    let uri = e.uri("a.py");
+    let edits = e.ask("textDocument/formatting", json!({"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": true}}));
+    assert!(applied(&e, "a.py", &json!({"changes": {uri: edits}})).contains("print(path, abc)\n"));
+}
+
+#[test]
+fn ruff_follows_the_projects_rules() {
+    let code = "import os\n\n\ndef f(l):\n    return l\n";
+    let config = format!("{PROJECT}\n[tool.ruff.lint]\nselect = [\"E741\"]\n");
+    let mut e = Engine::new("ruff", &[("pyproject.toml", &config), ("a.py", code)]);
+    let found = e.found(&["a.py"], 2);
+    assert!(found.len() == 1 && found[0].starts_with("a.py:4: Ambiguous"), "{found:?}");
+}
+
+/// A type that names itself through `global` took ty forever: SQLAlchemy.
+#[test]
+fn a_union_that_contains_itself_ends() {
+    let code = "from typing import Any, Dict, List, Union\n\n_Json = Union[Dict[str, \"_Json\"], List[\"_Json\"], str, int, None]\n\n\ndef f(a: _Json) -> _Json:\n    if isinstance(a, dict):\n        return {k: f(v) for k, v in a.items()}\n    return a\n";
+    let mut e = Engine::new("recursive", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    assert_eq!(e.found(&["a.py"], 1), [""; 0]);
+}
+
+/// What a task prints, in a project with a `python3` and nothing installed.
+fn run(e: &Engine, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_semadex-python")).current_dir(&e.root).arg("run").args(args).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+}
+
+#[test]
+fn tasks_name_the_line_of_a_problem() {
+    let test = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 2)\n\n    def test_b(self):\n        pass\n";
+    let e = Engine::new("tasks", &[("requirements.txt", ""), ("test_a.py", test), ("wrong/bad.py", "x = = 1\n"), ("fails.py", "def f():\n    return 1 / 0\n\n\nf()\n")]);
+    let out = run(&e, &["test"]);
+    assert!(out.contains("@test_a.py:6") && out.contains("1 != 2"), "{out}");
+    let out = run(&e, &["verify"]);
+    assert!(out.contains("@wrong/bad.py:1"), "{out}");
+    let out = run(&e, &["run", "fails.py"]);
+    assert!(out.contains("fails.py:2: error") && out.contains("ZeroDivisionError"), "{out}");
+}

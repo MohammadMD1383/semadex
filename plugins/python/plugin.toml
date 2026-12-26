@@ -1,0 +1,114 @@
+schema = 1
+id = "python"
+name = "Python"
+version = "0.1.0"
+# For the skill that agents read. Tests run the commands in it through the command line parser.
+notes = [
+  '''Errors are what Python fails on when it gets to that line. A type that contradicts an annotation is a warning, because Python runs such code. In a project without a type checker, what follows only from guessed types is an info: `check --severity info`.''',
+  '''Without installed packages much stays unknown: `semadex run install` makes or fills the environment of the project, with its own tool (uv, Poetry, PDM, Pipenv or pip).''',
+  '''`check` includes rules of Ruff: those the project has configured, or else only those that find mistakes. `verify` runs the project's own mypy, Pyright, Pyrefly or ty.''',
+  '''Names that a program puts together at run time (`getattr`, `setattr`, strings) are not found by `refs` and `rename`.''',
+]
+
+[[engine]]
+id = "python"
+command = ["{plugin}/bin/semadex-python"]
+languages = { py = "python", pyi = "python" }
+roots = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "uv.lock", "ty.toml", "manage.py", "tox.ini", "pytest.ini"]
+watch = ["ruff.toml", ".ruff.toml", "pyvenv.cfg", ".gitignore"]
+exclude = ['/\.venv/', '/site-packages/', '/__pycache__/', '/\.tox/', '/\.nox/', '/\.eggs/']
+check = "certain"
+
+# Every task goes through this plugin's program, which finds the project's environment and the tool
+# that the project uses, and prints problems as `@path:line:column: error: message [code]`.
+
+[[task]]
+name = "test"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "test"]
+about = "[PYTEST-ARGS]: pytest, else unittest or `manage.py test`"
+problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+details = 12
+
+[[task]]
+name = "lint"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "lint"]
+about = "the project's flake8, Pylint or Ruff"
+problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+
+[[task]]
+name = "format"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "format"]
+about = "[PATH..]: the project's isort, Black or Ruff"
+
+[[task]]
+name = "verify"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "verify"]
+about = "the type checker that the project is set up for; without one, whether every file compiles"
+problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+
+[[task]]
+name = "install"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "install"]
+about = "installs what the project needs, in `.venv` if it has no environment"
+
+[[task]]
+name = "add"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "add"]
+about = "NAME..: adds packages with the project's tool"
+show = true
+
+[[task]]
+name = "remove"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "remove"]
+about = "NAME..: removes packages"
+show = true
+
+[[task]]
+name = "packages"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "packages"]
+about = "installed packages and their versions"
+show = true
+
+[[task]]
+name = "outdated"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "outdated"]
+about = "installed packages with a newer version"
+show = true
+
+[[task]]
+name = "why"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "why"]
+about = "NAME: which installed packages need this one"
+show = true
+
+[[task]]
+name = "audit"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "audit"]
+about = "known security problems of installed packages; needs pip-audit or uv"
+show = true
+
+[[task]]
+name = "build"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "build"]
+about = "source archive and wheel in `dist`"
+
+[[task]]
+name = "run"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "run"]
+about = "[-m MODULE | FILE.py | COMMAND] [ARGS..]: in the project's environment"
+problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+details = 3
+show = true

@@ -3,7 +3,7 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory. Website: https://mohammadmd1383.github.io/semadex/
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go, Rust and Python work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
@@ -436,6 +436,33 @@ Known gaps:
   program writes to a terminal, so it may color its output.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
+
+## Python
+
+Any project, with or without a `pyproject.toml`. Python itself is needed for tasks only; questions and checks are answered
+by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruff).
+
+- `check` calls something an error only if Python fails on that line whatever the values: a name, module or member
+  that isn't there, a call with too few or too many arguments, code that doesn't parse. A value that contradicts an annotation
+  is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
+  nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
+- `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
+  applies Ruff's fixes and adds missing imports.
+- The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
+  and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
+  `requirements.txt` lists are warnings.
+- Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
+- `rename` changes every use, and a module's imports when its file gets a new name in the same folder.
+- `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
+  `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
+- `run test` uses pytest, unittest or `manage.py test`, and names the line in your code where each test failed. Folders that
+  hold packages, such as `src`, are on the search path, so nothing has to be installed first.
+- `verify` runs the type checker that the project is set up for: mypy, Pyright, basedpyright, Pyrefly or ty. Without one, it
+  compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
+- `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
+- Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 1.1 GB, a repeated one about a second.
+
+Not there yet: refactorings other than `rename`, moving a module to another folder, coverage, profiling, and the debugger.
 
 ## Licence
 

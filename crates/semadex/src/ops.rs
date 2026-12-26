@@ -614,6 +614,8 @@ impl Call<'_> {
             Some(expr) => {
                 let content = s.open(&place.path)?;
                 let at = text::offset(&content, &text::position(place.line, 0));
+                let indent = text::indent_at(&content, at);
+                let expr = &format!("{indent}{}", expr.replace('\n', &format!("\n{indent}")));
                 let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
                 let row = place.line + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
