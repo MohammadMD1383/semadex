@@ -12,6 +12,7 @@ struct Adapter {
     seq: i64,
     events: Vec<Value>,
     root: PathBuf,
+    _over: std::sync::mpsc::Sender<()>,
     _dir: tempfile::TempDir,
 }
 
@@ -26,7 +27,16 @@ impl Adapter {
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_js-engine")).arg("debug").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
-        let mut a = Adapter { child, stdin, stdout, seq: 0, events: Vec::new(), root, _dir: dir };
+        // A stop that never comes is a failure, not a test without an end.
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let id = child.id().to_string();
+        std::thread::spawn(move || {
+            if wait.recv_timeout(std::time::Duration::from_secs(90)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("the test takes longer than 90 seconds");
+                let _ = Command::new("kill").arg(id).status();
+            }
+        });
+        let mut a = Adapter { child, stdin, stdout, _over: over, seq: 0, events: Vec::new(), root, _dir: dir };
         a.ask("initialize", json!({}));
         a
     }
