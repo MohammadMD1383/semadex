@@ -3620,7 +3620,7 @@ fn missing_implementation_in_anonymous(
                 && !own
                     .iter()
                     .any(|c| !c.flags.is_abstract() && anonymous_implements(db, platform, c, m))
-                && !implemented_in_superclass(db, platform, context, &methods, m)
+                && !implemented_in_superclass(db, platform, context, methods.iter(), m)
         })
         .map(|m| m.name.to_string())
         .collect();
@@ -3794,6 +3794,18 @@ fn params_text(db: &dyn Db, params: &[Ty]) -> String {
 /// 签名里有任何不确定的部分（[`InheritedMethod::keys`] 是 `None`）时不报；覆写关系判断不了
 /// （[`certainly_not_overriding`]）时也不报。泛型方法按擦除比较：`<T> void f(List<T>)` 和
 /// `void f(List<String>)` 擦除后相同，又互不覆写，就是 name clash。
+/// semadex: where the methods of each name and number of parameters are, in order.
+fn by_name<'a>(
+    methods: impl Iterator<Item = &'a InheritedMethod>,
+) -> FxHashMap<(&'a hir::Name, usize), Vec<usize>> {
+    let mut named: FxHashMap<_, Vec<usize>> = FxHashMap::default();
+    for (i, method) in methods.enumerate() {
+        let key = (&method.name, method.keys.len());
+        named.entry(key).or_default().push(i);
+    }
+    named
+}
+
 fn method_clashes(
     db: &dyn Db,
     class: ClassId,
@@ -3805,8 +3817,11 @@ fn method_clashes(
     let mut seen = rustc_hash::FxHashSet::default();
     let methods: Vec<&InheritedMethod> = methods.iter().filter(|m| seen.insert(m.id)).collect();
     let mut reported = rustc_hash::FxHashSet::default();
-    for i in 0..methods.len() {
-        for j in i + 1..methods.len() {
+    let named = by_name(methods.iter().copied());
+    for (i, a) in methods.iter().enumerate() {
+        // semadex: only the ones of the same name, or classes with thousands of methods take forever.
+        let same_name = &named[&(&a.name, a.keys.len())];
+        for &j in &same_name[same_name.partition_point(|j| *j <= i)..] {
             let (a, b) = (methods[i], methods[j]);
             let (declared_a, declared_b) = (a.owner == class, b.owner == class);
             // 两个都是继承来的方法时 javac 的规则更细（类里的方法压过接口的方法、默认方法和
@@ -3817,9 +3832,6 @@ fn method_clashes(
             if (!declared_a && !is_inherited(db, class, a))
                 || (!declared_b && !is_inherited(db, class, b))
             {
-                continue;
-            }
-            if a.name != b.name || a.keys.len() != b.keys.len() {
                 continue;
             }
             // 静态方法只隐藏父类的方法，和父接口的方法没有关系（javac Check.checkHideClashes）
@@ -3925,14 +3937,14 @@ fn is_unrelated_overload(
 /// 再查一遍（`Check.checkOverride`）：静态、访问级别更窄、返回类型不兼容的都不算。在子类里
 /// 形参已经对得上的、类自己的方法、泛型方法（还要比类型参数的上界）、接口的默认方法（javac
 /// 不这样算）都照原来的判断。
-fn implemented_in_superclass(
+fn implemented_in_superclass<'a>(
     db: &dyn Db,
     platform: hir::Platform,
     class: ClassId,
-    methods: &[InheritedMethod],
+    mut methods: impl Iterator<Item = &'a InheritedMethod>,
     abstract_method: &InheritedMethod,
 ) -> bool {
-    let nearest = methods.iter().find_map(|c| {
+    let nearest = methods.find_map(|c| {
         if c.owner_is_interface
             || c.owner == abstract_method.owner
             || c.name != abstract_method.name
@@ -4040,11 +4052,16 @@ fn unimplemented_in<'a>(
     }
     // 继承链上任何地方有非抽象的、同名且形参类型覆写等价、返回类型兼容的方法，就认为实现了。
     // 同名的静态方法是另一种错误（静态方法不能隐藏实例方法），这里按"有实现"处理
+    let named = by_name(methods.iter());
+    let same_name = |m: &'a InheritedMethod| {
+        let places = named.get(&(&m.name, m.keys.len()));
+        places.into_iter().flatten().map(|i| &methods[*i])
+    };
     methods
         .iter()
         .filter(|m| m.is_abstract() && !settled_by_superclass.contains(&m.owner))
         // 被更具体的声明覆写的抽象方法不再要求实现（`J extends I` 重新声明了默认方法）
-        .filter(|m| !overridden_by_inherited(db, platform, class, m, methods))
+        .filter(|m| !overridden_by_inherited(db, platform, class, m, same_name(m)))
         // 私有方法不被继承，也不要求子类实现（javac 只在方法上报修饰符错误）
         .filter(|m| m.flags.visibility() != Visibility::Private)
         .filter(|m| {
@@ -4052,14 +4069,14 @@ fn unimplemented_in<'a>(
                 && is_accessible(db, m.flags, m.owner, Some(class))
                 // 接口的默认方法不算实现了另一个接口的抽象方法（JLS §8.4.8.4）：
                 // 真正覆写了它的话，抽象方法已经在上面被过滤掉了
-                && !methods.iter().any(|c| {
+                && !same_name(m).any(|c| {
                     !c.is_abstract()
                         && !c.owner_is_interface
                         && is_inherited(db, class, c)
                         && inherited_implements(db, platform, c, m)
                         && !is_unrelated_overload(db, class, c, m)
                 })
-                && !implemented_in_superclass(db, platform, class, methods, m)
+                && !implemented_in_superclass(db, platform, class, same_name(m), m)
         })
         .collect()
 }
@@ -4068,14 +4085,14 @@ fn unimplemented_in<'a>(
 /// 兼容）。被覆写的声明既不再要求实现（`interface J extends I { default void f() {} }`
 /// 里的 `I.f`），也不能再算作实现（`interface O extends K { void f(); }` 里的 `K.f`）。
 /// 返回类型不兼容的“覆写”不算：javac 仍报缺少实现（另报覆写错误）。
-fn overridden_by_inherited(
+fn overridden_by_inherited<'a>(
     db: &dyn Db,
     platform: hir::Platform,
     class: ClassId,
     method: &InheritedMethod,
-    methods: &[InheritedMethod],
+    mut methods: impl Iterator<Item = &'a InheritedMethod>,
 ) -> bool {
-    methods.iter().any(|other| {
+    methods.any(|other| {
         other.id != method.id
             && other.name == method.name
             && other.keys.len() == method.keys.len()
@@ -4258,6 +4275,7 @@ fn default_method_conflicts(
     let mut seen = FxHashSet::default();
     let mut uncertain_own: FxHashSet<(String, usize)> = FxHashSet::default();
     let mut groups: Vec<Vec<&InheritedMethod>> = Vec::new();
+    let mut groups_named: FxHashMap<(&hir::Name, usize), Vec<usize>> = FxHashMap::default();
     'methods: for method in methods {
         if !seen.insert(method.id) || is_object_method(&method.name, method.keys.len()) {
             continue;
@@ -4276,12 +4294,16 @@ fn default_method_conflicts(
         } else if uncertain || method.flags.is_static() || !is_inherited(db, class, method) {
             continue;
         }
-        for group in &mut groups {
-            if group[0].name == method.name && group[0].same_params(db, platform, method) {
-                group.push(method);
+        let named = groups_named
+            .entry((&method.name, method.params.len()))
+            .or_default();
+        for &at in named.iter() {
+            if groups[at][0].same_params(db, platform, method) {
+                groups[at].push(method);
                 continue 'methods;
             }
         }
+        named.push(groups.len());
         groups.push(vec![method]);
     }
     let copies = std::cell::LazyCell::new(|| visible_copies(db, platform, class));
@@ -4425,6 +4447,7 @@ fn inherited_implementation_problem(
     class: ClassId,
     methods: &[InheritedMethod],
 ) -> Option<String> {
+    let named = by_name(methods.iter());
     for abstract_method in methods.iter().filter(|m| m.is_abstract()) {
         if abstract_method.keys.iter().any(Option::is_none)
             || !is_accessible(
@@ -4436,11 +4459,11 @@ fn inherited_implementation_problem(
         {
             continue;
         }
-        let mut candidates = methods.iter().filter(|m| {
-            !m.owner_is_interface
-                && m.name == abstract_method.name
-                && m.keys == abstract_method.keys
-        });
+        let same_name = &named[&(&abstract_method.name, abstract_method.keys.len())];
+        let mut candidates = same_name
+            .iter()
+            .map(|i| &methods[*i])
+            .filter(|m| !m.owner_is_interface && m.keys == abstract_method.keys);
         let Some(mut implementation) = candidates.next() else {
             continue;
         };

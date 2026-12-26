@@ -6,7 +6,7 @@
 use crate::child::failure;
 use crate::{manifest, text};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -94,12 +94,14 @@ pub struct Problem {
     head: String,
     /// How many targets have it.
     pub times: usize,
+    /// For one in a macro of the project: the calls that bring it out.
+    calls: BTreeSet<(PathBuf, [u64; 4])>,
     pub fixes: Vec<Fix>,
 }
 
 impl Problem {
     pub fn new(lsp: Value, head: String, fixes: Vec<Fix>) -> Problem {
-        Problem { lsp, head, times: 1, fixes }
+        Problem { lsp, head, times: 1, fixes, calls: BTreeSet::new() }
     }
 
     /// Where a `use` is missing, by the compiler's opinion, and the `use`. Of several the first.
@@ -195,6 +197,39 @@ impl Report {
                 p.fixes.clear();
                 p.lsp["message"] = json!(m.split("\nhelp: ").next().unwrap_or("").to_owned() + &note);
             }
+        }
+    }
+
+    /// The compiler reports what is wrong in a macro of the project where the macro stands. The mistake
+    /// can be in a call of it as well, whose file must not look right then.
+    fn tell_callers(&mut self) {
+        const SHOWN: usize = 5;
+        let mut told: Vec<(PathBuf, Problem)> = Vec::new();
+        for (file, problems) in &mut self.problems {
+            for p in problems.iter_mut().filter(|p| !p.calls.is_empty()) {
+                let calls: Vec<_> = std::mem::take(&mut p.calls).into_iter().collect();
+                let related = |(at, r): &(PathBuf, [u64; 4]), m: &str| related_at(&(at.clone(), from_corners(*r)), m);
+                let mut of_macro = p.lsp["relatedInformation"].as_array().cloned().unwrap_or_default();
+                let left = calls.len().saturating_sub(SHOWN);
+                for (i, c) in calls.iter().take(SHOWN).enumerate() {
+                    let more = if i == SHOWN - 1 && left > 0 { format!(", and {left} more do") } else { String::new() };
+                    of_macro.push(related(c, &format!("this call of the macro brings it out{more}")));
+                }
+                if p.lsp["severity"] == json!(1) {
+                    let here = related_at(&(file.clone(), p.lsp["range"].clone()), "it stands in this macro");
+                    for of_file in calls.chunk_by(|a, b| a.0 == b.0).filter(|c| c[0].0 != *file) {
+                        let mut lsp = p.lsp.clone();
+                        lsp["range"] = from_corners(of_file[0].1);
+                        let others = of_file[1..].iter().map(|c| related(c, "the same from this call"));
+                        lsp["relatedInformation"] = std::iter::once(here.clone()).chain(others).collect();
+                        told.push((of_file[0].0.clone(), Problem::new(lsp, p.head.clone(), Vec::new())));
+                    }
+                }
+                p.lsp["relatedInformation"] = json!(of_macro);
+            }
+        }
+        for (file, p) in told {
+            self.problems.entry(file).or_default().push(p);
         }
     }
 
@@ -322,10 +357,42 @@ pub fn available_memory() -> u64 {
         let o = Command::new("vm_stat").stdin(Stdio::null()).stderr(Stdio::null()).output();
         return o.ok().and_then(|o| free_pages(&String::from_utf8_lossy(&o.stdout))).unwrap_or(u64::MAX);
     }
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()))
-        .map_or(u64::MAX, |kb| kb / 1024)
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let machine = field(&read(Path::new("/proc/meminfo")), "MemAvailable:").map_or(u64::MAX, |kb| kb >> 10);
+    machine.min(left_in_groups(&read(Path::new("/proc/self/cgroup")), read).unwrap_or(u64::MAX))
+}
+
+/// A number after a label at the start of a line.
+fn field(text: &str, label: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(label)?.split_whitespace().next()?.parse().ok())
+}
+
+/// What the limits of a container, or of a service, leave for programs, in MB. Each of the groups around this process
+/// can have one. Files that the system keeps in memory count as used there, but it takes them back.
+fn left_in_groups(own: &str, read: impl Fn(&Path) -> String) -> Option<u64> {
+    let mut left = None;
+    for l in own.lines() {
+        let mut parts = l.splitn(3, ':').skip(1);
+        let (Some(kind), Some(path)) = (parts.next(), parts.next()) else { continue };
+        let (top, limit, used, cache) = match kind {
+            "" => ("/sys/fs/cgroup", "memory.max", "memory.current", "inactive_file "),
+            k if k.split(',').any(|k| k == "memory") => {
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file ")
+            }
+            _ => continue,
+        };
+        // In a container the path can be that of the machine, and what is at the top belongs to the container.
+        let at = Path::new(top).join(path.trim_start_matches('/'));
+        for d in at.ancestors().take_while(|d| d.starts_with(top)) {
+            let number = |name: &str| read(&d.join(name)).trim().parse::<u64>().ok();
+            if let (Some(all), Some(used)) = (number(limit), number(used)) {
+                let used = used.saturating_sub(field(&read(&d.join("memory.stat")), cache).unwrap_or(0));
+                let here = all.saturating_sub(used) >> 20;
+                left = Some(left.map_or(here, |l: u64| l.min(here)));
+            }
+        }
+    }
+    left
 }
 
 /// What `vm_stat` of macOS counts as unused or easy to take back, in MB.
@@ -868,6 +935,14 @@ impl Collector<'_> {
             // About the crate as a whole.
             None => (src.to_owned(), json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})),
         };
+        // No file of the project shows it, but nothing that needs the crate is checked.
+        if severity == 1 && !path.starts_with(self.root) {
+            let from = format!("{} does not compile", krate(&path));
+            if !self.report.gaps.iter().any(|g| g.starts_with(&from)) {
+                let line = range["start"]["line"].as_u64().unwrap_or(0) + 1;
+                self.report.gaps.push(format!("{from}, and what needs it is not checked: {}:{line}: {head}", path.display()));
+            }
+        }
         let mut message = head.to_owned();
         if let Some(l) = primary.and_then(|s| s["label"].as_str())
             && !l.is_empty()
@@ -877,6 +952,8 @@ impl Collector<'_> {
         }
         let mut related = Vec::new();
         let mut fixes = Vec::new();
+        // The problem stands in a macro of the project, and which of its calls brings it out tells only this.
+        let call = primary.and_then(|s| self.call(s)).filter(|c| *c != (path.clone(), corners(&range)));
         for s in spans.iter().filter(|s| s["is_primary"] != json!(true)) {
             if let (Some(l), Some(p)) = (s["label"].as_str().filter(|l| !l.is_empty()), self.place(s)) {
                 related.push(related_at(&p, l));
@@ -917,13 +994,31 @@ impl Collector<'_> {
         match of_file.iter_mut().find(|p| p.lsp["range"] == lsp["range"] && p.lsp["code"] == lsp["code"] && same(&p.head, head)) {
             Some(p) => {
                 p.times += 1;
+                p.calls.extend(call);
                 // Cargo runs them at the same time, so the first one is a matter of luck.
                 if (head.len(), head) < (p.head.len(), &p.head) {
                     (p.lsp, p.head) = (lsp, head.to_owned());
                 }
             }
-            None => of_file.push(Problem::new(lsp, head.to_owned(), fixes)),
+            None => {
+                let calls = call.into_iter().collect();
+                of_file.push(Problem { calls, ..Problem::new(lsp, head.to_owned(), fixes) });
+            }
         }
+    }
+
+    /// Where the project calls the macro that made the code of a span.
+    fn call(&self, s: &Value) -> Option<(PathBuf, [u64; 4])> {
+        let mut last = None;
+        let mut s = &s["expansion"]["span"];
+        while !s.is_null() {
+            let p = normal(&self.root.join(s["file_name"].as_str()?));
+            if p.starts_with(self.root) && p.is_file() {
+                last = Some((p, corners(&range(s))));
+            }
+            s = &s["expansion"]["span"];
+        }
+        last
     }
 
     /// File and LSP range of a span. For code a macro of another crate made, the call of the macro.
@@ -969,7 +1064,17 @@ impl Collector<'_> {
             r.broken.remove(b);
             r.problems.remove(b);
         }
+        r.tell_callers();
         r.broken.extend(manifest::all_given_up(stderr, meta));
+        // Settings such as `rustflags = ["-Z.."]`. Of a workspace inside of another one, such as for a fuzzer, that says
+        // nothing about the project.
+        let inside = || self.root.ancestors().skip(1).any(|d| d.join("Cargo.toml").is_file());
+        if !success && stderr.contains("only accepted on the nightly compiler") && inside() {
+            let all = meta["packages"].as_array().into_iter().flatten().flat_map(|p| p["targets"].as_array().into_iter().flatten());
+            r.nightly.extend(all.filter_map(|t| t["src_path"].as_str()).map(PathBuf::from));
+            r.gaps.push(format!("not checked is {}: its settings need a nightly compiler", self.root.display()));
+            return Ok(self.report);
+        }
         if !success && r.broken.is_empty() && r.nightly.is_empty() {
             return self.report.stopped_by(stderr, self.root, meta);
         }
@@ -1011,6 +1116,21 @@ fn same(a: &str, b: &str) -> bool {
     a == b || bare(a) == bare(b)
 }
 
+/// The library a file outside of the project belongs to: the folder above its `src`.
+fn krate(file: &Path) -> String {
+    let folder = file.ancestors().skip(1).find(|d| d.ends_with("src")).and_then(Path::parent).or(file.parent());
+    format!("the library `{}`", folder.and_then(Path::file_name).unwrap_or_default().to_string_lossy())
+}
+
+/// A range as numbers, which have an order.
+fn corners(r: &Value) -> [u64; 4] {
+    ["/start/line", "/start/character", "/end/line", "/end/character"].map(|p| r.pointer(p).and_then(Value::as_u64).unwrap_or(0))
+}
+
+fn from_corners([a, b, c, d]: [u64; 4]) -> Value {
+    json!({"start": {"line": a, "character": b}, "end": {"line": c, "character": d}})
+}
+
 /// The compiler counts lines and characters from 1.
 fn range(s: &Value) -> Value {
     let lines: Vec<&str> = s["text"].as_array().into_iter().flatten().filter_map(|l| l["text"].as_str()).collect();
@@ -1025,7 +1145,7 @@ fn range(s: &Value) -> Value {
 }
 
 /// Without `.` and `..`, which paths in `#[path]` and `include!` bring in.
-fn normal(p: &Path) -> PathBuf {
+pub fn normal(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -1040,6 +1160,27 @@ fn normal(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_can_leave_less_than_the_machine() {
+        let gb = |n: u64| (n << 30).to_string();
+        let new = |p: &Path| match p.to_str().unwrap() {
+            "/sys/fs/cgroup/a/memory.max" => gb(4),
+            "/sys/fs/cgroup/a/memory.current" => gb(3),
+            "/sys/fs/cgroup/a/memory.stat" => format!("anon 5\ninactive_file {}\n", gb(1)),
+            "/sys/fs/cgroup/a/b/memory.max" => "max".into(),
+            "/sys/fs/cgroup/a/b/memory.current" => gb(1),
+            _ => String::new(),
+        };
+        assert_eq!(left_in_groups("0::/a/b\n", new), Some(2048));
+        assert_eq!(left_in_groups("0::/\n", new), None);
+        let old = |p: &Path| match p.to_str().unwrap() {
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes" => gb(4),
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes" => gb(1),
+            _ => String::new(),
+        };
+        assert_eq!(left_in_groups("4:cpu,memory:/of/the/machine\n0::/\n", old), Some(3072));
+    }
 
     #[test]
     fn columns_become_utf16() {

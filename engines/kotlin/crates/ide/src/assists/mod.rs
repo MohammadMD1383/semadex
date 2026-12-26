@@ -4,7 +4,7 @@
 //! again with the name that was chosen when it is resolved.
 
 mod convert;
-mod extract;
+pub(crate) mod extract;
 mod hierarchy;
 mod inline;
 mod java;
@@ -177,7 +177,53 @@ pub(crate) fn resolve(
     let offer = offer.ok_or("the code has changed; ask for the fixes again")?;
     match offer.assist.disabled {
         Some(why) => Err(why),
-        None => Ok((offer.change, context.for_java())),
+        None => {
+            let mut change = offer.change;
+            said_public(db, &mut change);
+            Ok((change, context.for_java()))
+        }
+    }
+}
+
+/// Writes `public` in front of what a change adds to a library in explicit API mode.
+fn said_public(db: &RootDatabase, change: &mut SourceChange) {
+    for (file, edits) in &mut change.edits {
+        let Some(source) = db.source_file(*file) else {
+            continue;
+        };
+        if hir::compiler_options(db, source).explicit_api == hir::WarningLevel::Disabled {
+            continue;
+        }
+        edits.sort_by_key(|edit| edit.range.start);
+        let old = hir::parse(db, source);
+        let mut text = String::new();
+        let mut at = 0;
+        // Where the text of each edit is afterwards.
+        let mut places = Vec::new();
+        for edit in edits.iter() {
+            let Some(kept) = old.text().get(at..edit.range.start as usize) else {
+                return;
+            };
+            text.push_str(kept);
+            places.push(text.len());
+            text.push_str(&edit.new_text);
+            at = edit.range.end as usize;
+        }
+        text.push_str(&old.text()[at..]);
+        let new = syntax::parse(text.as_str().into(), Language::Kotlin);
+        for start in crate::diagnostics::explicit_api::unsaid(&new)
+            .into_iter()
+            .rev()
+        {
+            let index = places.partition_point(|place| *place <= start);
+            let Some(index) = index.checked_sub(1) else {
+                continue;
+            };
+            let within = start - places[index];
+            if within < edits[index].new_text.len() {
+                edits[index].new_text.insert_str(within, "public ");
+            }
+        }
     }
 }
 

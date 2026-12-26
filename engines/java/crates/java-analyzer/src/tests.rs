@@ -8328,6 +8328,37 @@ fn wait_pulled(client: &mut Client, url: &Url, code: &str, expected: usize) {
     panic!("{code} 一直不是 {expected} 个");
 }
 
+/// semadex: a module for Java 8 next to one for a newer release, so the JDK's API is read as it is.
+#[test]
+fn what_came_after_the_release_of_a_module_is_told() {
+    let config = "[[module]]\nname = \"old\"\nroot = \"old\"\nsources = [\"src\"]\nlanguage_level = 8\n\n[[module]]\nname = \"new\"\nroot = \"new\"\nsources = [\"src\"]\nlanguage_level = 11\n";
+    let code = "import java.util.*;\n\nclass Use {\n    int f(String s, Optional<String> o, java.nio.ByteBuffer b) {\n        List.of(s).size();\n        s.strip().length();\n        b.flip();\n        return s.trim().length();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("old/src/Use.java", code),
+        ("new/src/Use.java", code),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({ "textDocument": { "diagnostic": {} } }),
+    );
+    client.open(&project.url("old/src/Use.java"), code);
+    client.open(&project.url("new/src/Use.java"), code);
+    wait_pulled(
+        &mut client,
+        &project.url("old/src/Use.java"),
+        "newer-api",
+        2,
+    );
+    wait_pulled(
+        &mut client,
+        &project.url("new/src/Use.java"),
+        "newer-api",
+        0,
+    );
+    client.shutdown();
+}
+
 #[test]
 fn files_changed_on_disk_refresh_pulled_diagnostics() {
     let project = TempProject::new(&[

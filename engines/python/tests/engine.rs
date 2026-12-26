@@ -229,6 +229,10 @@ fn what_only_contradicts_types_is_a_warning() {
 #[test]
 fn what_well_known_projects_write_is_right() {
     let cases: &[(&str, &str)] = &[
+        // Flask: an example in a folder without `__init__.py` that has the name of the package it needs.
+        ("examples/celery/app.py", "from celery import Celery\nimport celery\n\ncelery.Celery\n"),
+        // Home Assistant: an annotation that says something else than what the function returns.
+        ("says.py", "def ids(n) -> list[int]:\n    return {n}\n\nids(1).intersection({2})\n"),
         // Flask, Django: a test writes the module first.
         ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
         // tornado: the runner sends what was waited for.
@@ -367,7 +371,7 @@ fn says_why_a_module_is_missing() {
         "`missing_one`: missing-one is in `dependencies` of pyproject.toml, and isn't installed",
         "`missing_two`: missing-two is in the extra `web` of pyproject.toml, and isn't installed",
         "`missing_three`: missing-three is in the group `docs` of pyproject.toml, and isn't installed",
-        "`missing_four`: it isn't installed",
+        "`missing_four`: it isn't installed, and this project has no environment here",
         "`json.nothing`: `json` is there, and has no such part",
     ]);
 }
@@ -970,6 +974,42 @@ fn a_large_project_is_checked_in_parts() {
 }
 
 #[test]
+fn without_an_environment_nobody_knows_what_is_installed() {
+    let code = "import django, sqlparse, jsno\nimport shop.gone\n";
+    let needs = "[project]\nname = \"a\"\nversion = \"1\"\ndependencies = [\"django\"]\n[tool.ruff]\nrequired-version = \">=99\"\n";
+    let mut e = Engine::new("no_environment", &[("pyproject.toml", needs), ("a.py", code), ("shop/__init__.py", "")]);
+    let found = e.found(&["a.py", "pyproject.toml"], 1);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].contains("jsno") && found[1].contains("shop.gone"), "{found:?}");
+    let warned = e.found(&["a.py"], 2);
+    assert!(warned.iter().any(|w| w.contains("`sqlparse`: it isn't installed, and this project has no environment here")), "{warned:?}");
+}
+
+#[test]
+fn tasks_go_by_the_settings_of_each_project() {
+    let library = "[project]\nname = \"core\"\nversion = \"1\"\n[build-system]\nrequires = []\n";
+    let helper = |name: &str| format!("from tests import conf_{name}\n\ndef help_{name}(): ...\n");
+    let (a, b) = (helper("a"), helper("b"));
+    let files = [
+        ("core/pyproject.toml", library), ("core/core/__init__.py", ""),
+        ("core/core/tools.py", "from pyd import build\n\nclass View:\n    def paint(self): ...\n    def _own(self): ...\n\nclass Config:\n    alone = 1\n\ndef offered(): return build(config=Config)\n\ndef used(): ...\n\ndef _unused(): ...\n"),
+        ("core/tests/__init__.py", ""), ("core/tests/helper.py", a.as_str()), ("core/tests/conf_a.py", ""), ("core/tests/test_a.py", "from tests.helper import help_a\n\ndef test_a(): help_a()\n"),
+        ("app/pyproject.toml", "[project]\nname = \"app\"\nversion = \"1\"\n"),
+        ("app/app.py", "from core.tools import used\n\ndef lonely(): ...\n\nif __name__ == '__main__': used()\n"),
+        ("app/tests/__init__.py", ""), ("app/tests/helper.py", b.as_str()), ("app/tests/conf_b.py", "import tests.helper\n"), ("app/tests/test_b.py", "from tests.helper import help_b\nimport app\n\ndef test_b(): help_b()\n"),
+    ];
+    let r = asked("projects", &files, "unused", &[]);
+    let names: Vec<&str> = r["data"]["unused"].as_array().unwrap().iter().map(|u| u["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["lonely", "View._own", "_unused"], "{r:#}");
+    let r = asked("projects2", &files, "affected-tests", &["app/tests/helper.py"]);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("test_b") && !text.contains("test_a"), "{text}");
+    let r = asked("projects3", &files, "import-cycles", &[]);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("tests.conf_b") && !text.contains("core/tests"), "{text}");
+}
+
+#[test]
 fn says_which_name_was_meant() {
     let code = "from collections import OrderdDict\nimport os.paht\n\ndef total(items): return items\n\nclass Item:\n    def __init__(self, count=1): self.price = count\n\ntotl([1])\nItem().prcie\nItem(cuont=2)\n[].apend(1)\nmaht.pi\nmath.pi\n";
     let mut e = Engine::new("meant", &[("pyproject.toml", PROJECT), ("a.py", code)]);
@@ -980,6 +1020,31 @@ fn says_which_name_was_meant() {
     assert_eq!(all, [Some("`OrderedDict`?"), Some("`path`?"), Some("`total`?"), Some("`price`?"), Some("`count`?"), Some("`append`?"), None, None], "{found:?}");
     let fix = actions(&mut e, "a.py", "quickfix").into_iter().find(|a| a["title"] == "Change to `price`").unwrap();
     assert_eq!(applied(&e, "a.py", &fix["edit"]), code.replace("prcie", "price"));
+}
+
+#[test]
+fn offers_the_fix_that_is_meant() {
+    let settings = "[project]\nname = \"a\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n";
+    let code = "\"\"\"Web.\"\"\"\n\nimport shop\n\n\nclass URL:\n    def join(self, url: URL | None) -> int: ...\n\n\nPath(\".\")\nprint(Cart)\ntyping.cast(int, 1)\n";
+    let broken = "def f():\n    rteurn False\n\nform os import path\n";
+    let mut e = Engine::new("fixes_meant", &[("pyproject.toml", settings), ("shop.py", "class Cart: ...\n"), ("a.py", code), ("b.py", broken)]);
+    e.open("a.py");
+    e.open("b.py");
+    let all = actions(&mut e, "a.py", "quickfix");
+    let now = |title: &str| {
+        let fix = all.iter().find(|a| a["title"] == title).unwrap_or_else(|| panic!("{title}: {all:?}"));
+        applied(&e, "a.py", &fix["edit"])
+    };
+    assert_eq!(now("Add `from __future__ import annotations`"), code.replacen("\n\n", "\n\nfrom __future__ import annotations\n\n", 1));
+    assert_eq!(now("Put the type in quotes"), code.replace("URL | None", "\"URL | None\""));
+    // The file reads the module as `shop` already.
+    assert_eq!(now("import shop.Cart"), code.replace("import shop\n", "import shop\nfrom shop import Cart\n"));
+    let titles: Vec<&str> = all.iter().filter_map(|a| a["title"].as_str()).collect();
+    assert!(titles.iter().position(|t| *t == "import pathlib.Path") < titles.iter().position(|t| *t == "import zipfile.Path"), "{titles:?}");
+    assert!(titles.contains(&"import typing") && !titles.iter().any(|t| t.contains("Create the variable `typing`") || t.contains("Create the constant `typing`")), "{titles:?}");
+    let all = actions(&mut e, "b.py", "quickfix");
+    let titles: Vec<&str> = all.iter().filter_map(|a| a["title"].as_str()).collect();
+    assert!(titles.contains(&"Change to `return`") && titles.contains(&"Change to `from`") && !titles.iter().any(|t| t.starts_with("Create")), "{titles:?}");
 }
 
 #[test]
@@ -1022,6 +1087,26 @@ fn a_package_that_several_projects_have_is_one() {
     let found = |e: &mut Engine, path: &str| e.found(&[path], 1);
     assert_eq!(found(&mut e, "agent/shop/agent.py"), ["agent/shop/agent.py:1: Module `shop.core.cart` has no member `Gone`"]);
     assert_eq!(found(&mut e, "stores/shop/stores/faiss/base.py"), ["stores/shop/stores/faiss/base.py:3: Cannot resolve imported module `shop.gone`: `shop` is there, and has no such part"]);
+}
+
+#[test]
+fn a_module_called_setup_is_no_project() {
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"home\"\nversion = \"1\"\n"),
+        ("home/__init__.py", ""),
+        ("home/setup.py", "async def async_setup(hass): ...\n"),
+        ("home/tools.py", "def setup(): ...\n\nclass Tool: ...\n"),
+        ("home/a.py", "from home.tools import Tool as T\n\nclass Saw(T): ...\n"),
+        ("tools/pyproject.toml", "[project]\nname = \"home-tools\"\nversion = \"1\"\n"),
+        ("tools/t.py", ""),
+    ];
+    let mut e = Engine::new("setup_module", &files);
+    let item = e.at("textDocument/prepareTypeHierarchy", "home/tools.py", "def setup(): ...\n\nclass To|ol: ...\n")[0].clone();
+    let below = e.ask("typeHierarchy/subtypes", json!({"item": item}));
+    assert_eq!(below[0]["name"], "Saw");
+    assert_eq!(below[0]["detail"], "home.a");
+    let made = e.ask("typeHierarchy/subtypes", json!({"item": below[0]}));
+    assert_eq!(made, json!([]));
 }
 
 #[test]

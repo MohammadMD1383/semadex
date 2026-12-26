@@ -73,6 +73,7 @@ impl Adapter {
         }
         let mut child = c.arg("debug").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        not_forever(child.id());
         Adapter { child, stdin, stdout, events: Vec::new(), seq: 0, root, _dir: dir }
     }
 
@@ -163,6 +164,15 @@ impl Adapter {
         let all = self.events.iter().filter(|e| e["event"] == json!("output") && e["body"]["category"] == json!(category));
         all.map(|e| e["body"]["output"].as_str().unwrap()).collect()
     }
+}
+
+/// Ends a program that a test would wait for forever.
+fn not_forever(pid: u32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(240));
+        eprintln!("process {pid} took too long");
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    });
 }
 
 impl Drop for Adapter {
@@ -337,6 +347,7 @@ fn a_running_program_is_joined_and_let_go() {
         std::fs::write(a.root.join("src/main.rs"), main).unwrap();
         assert!(Command::new("cargo").args(["build", "-q"]).current_dir(&a.root).status().unwrap().success());
         let mut p = Command::new(a.root.join("target/debug/shop")).stdout(Stdio::piped()).spawn().unwrap();
+        not_forever(p.id());
         let mut said = BufReader::new(p.stdout.take().unwrap()).lines().map(|l| l.unwrap().parse::<u32>().unwrap());
         assert_eq!(said.next(), Some(1));
 

@@ -606,6 +606,10 @@ Known gaps:
 Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.101.0
 with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
 
+- Without Cargo it works for single files built with `rustc`, for scripts with their `Cargo.toml` at the top, and for
+  projects described by a `rust-project.json`, the file that rust-analyzer reads. `rules_rust` of Bazel and `rust-project` of
+  Buck2 write one; the message says how when it is missing. Files are read, changed, tested and debugged where they
+  are. Behind the scenes a copy in `~/.cache/semadex/rust` gives Cargo what it needs.
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
   when a file was not checked, because no target includes it or a crate it needs is broken.
 - `check` reads `Cargo.toml` too. What Cargo says, warnings included, is put on its line, also when Cargo stops there and
@@ -714,6 +718,8 @@ Known gaps:
   they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
+- With `rust-project.json`, libraries and their build variables are as exact as that file is, and code that the other
+  build tool generates has to be there. A library that doesn't compile is named. Write the file again when dependencies change.
 - LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
   the arguments it gets. GDB follows both.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
@@ -729,19 +735,20 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
-  applies Ruff's fixes and adds missing imports.
+  applies Ruff's fixes, adds missing imports, and `from __future__ import annotations` where a class is used in its own annotations.
 - A name that doesn't exist comes with the one that was probably meant, and `fixes` changes it.
 - Several projects in one repository, such as `libs/core` and `libs/openai`, know each other: usages, renames and subclasses go through all
   of them, and each keeps its own settings, environment and `tests` folder. LangChain's 2,693 files take 7 seconds and 0.7 GB.
 - Very large projects are checked in parts, so that they fit into a small machine: Home Assistant's 22,000 files take 1.6 GB instead of 5.
   `SEMADEX_PYTHON_MB` sets what the engine may take; without it, that depends on the memory of the machine.
+  Questions give back what they took once it is too much, and renaming a method that 2,228 places use takes 13 seconds on two cores.
 - `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
   and the operators, and counts the places where the type is unknown.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
   that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
-  `requirements.txt` lists are warnings.
+  `requirements.txt` lists are warnings, and without an environment all imports of packages are.
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
 - Functions without annotations are understood by what they return, and the parameters of tests by the pytest fixture of that name:
   from the class, the module, `conftest.py`, `pytest_plugins`, or an installed plugin such as pytest-mock.
