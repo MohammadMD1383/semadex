@@ -16,6 +16,7 @@ mod modules;
 mod moving;
 pub use moving::package;
 mod project;
+mod prototype;
 mod requires;
 mod rewrite;
 mod rules;
@@ -306,7 +307,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     if id == exports::ID {
         return Some(exports::resolve(e, action));
     }
-    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT) {
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS) {
         return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {

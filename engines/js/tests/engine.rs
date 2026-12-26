@@ -1272,6 +1272,47 @@ fn a_method_is_inlined() {
     assert!(one("class A {\n  #n = 1;\n  zed() {\n    return this.#n;\n  }\n}\nconst a = new A();\nexport const n = a.zed();\n").unwrap_err().contains("outside the class"));
 }
 
+#[test]
+fn a_function_that_builds_objects_becomes_a_class() {
+    let config = ("tsconfig.json", r#"{"compilerOptions": {"allowJs": true, "module": "commonjs", "target": "esnext"}, "include": ["*.js"]}"#);
+    let one = |files: &[(&str, &str)]| {
+        let mut all = vec![config];
+        all.extend(files);
+        let mut e = Engine::on(&all);
+        for (n, _) in files {
+            e.open(n);
+        }
+        let source = files[0].1;
+        let at = source.find("function Zed").unwrap() + 9;
+        let place = json!({"line": source[..at].matches('\n').count(), "character": at - source[..at].rfind('\n').map_or(0, |i| i + 1)});
+        let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.js")}, "range": {"start": place, "end": place}, "context": {"diagnostics": []}}));
+        let action = r.as_array().unwrap().iter().find(|a| a["title"] == "Convert 'Zed' to a class").unwrap_or_else(|| panic!("not offered: {r}")).clone();
+        if let Some(reason) = action["disabled"]["reason"].as_str() {
+            return Err(reason.to_owned());
+        }
+        let answer = e.answer("codeAction/resolve", action);
+        match answer["error"]["message"].as_str() {
+            Some(m) => Err(m.to_owned()),
+            None => Ok(applied(source, &answer["result"]["edit"]["changes"][e.uri("a.js")])),
+        }
+    };
+    let base = "'use strict'\n\nvar util = require('util')\nvar Emitter = require('events')\n\nmodule.exports = Zed\n\n/**\n * A shop.\n * @constructor\n * @param {string} name\n */\nfunction Zed (name) {\n  Emitter.call(this)\n  this.name = name\n}\nutil.inherits(Zed, Emitter)\n\nZed.VERSION = 1\n\n// Opens it.\nZed.prototype.open = function open (at) {\n  this.emit('open', at)\n}\n\nZed.make = function* () { yield new Zed('a') }\nZed.prototype.kind = 'shop'\n";
+    let out = one(&[("a.js", base), ("b.js", "const Zed = require('./a')\nnew Zed('b').open(1)\n")]).unwrap();
+    assert_eq!(out, "'use strict'\n\nvar util = require('util')\nvar Emitter = require('events')\n\nclass Zed extends Emitter {\n  /**\n   * A shop.\n   * @param {string} name\n   */\n  constructor(name) {\n    super()\n    this.name = name\n  }\n\n  // Opens it.\n  open(at) {\n    this.emit('open', at)\n  }\n\n  static *make() { yield new Zed('a') }\n}\n\nmodule.exports = Zed\n\nZed.VERSION = 1\n\nZed.prototype.kind = 'shop'\n");
+    assert!(one(&[("a.js", base), ("b.js", "const Zed = require('./a')\nZed('b')\n")]).unwrap_err().contains("b.js:2 calls it without `new`"));
+    // An empty line below comments, and a class that has to come earlier.
+    let out = one(&[("a.js", "'use strict'\n\nexports.Zed = Zed\n\n/** A shop. */\n\nfunction Zed () {}\n\n/**\n * Opens it.\n */\n\nZed.prototype.open = function () {\n  return 1\n}\n\nexports.n = 1\n")]).unwrap();
+    assert_eq!(out, "'use strict'\n\n/** A shop. */\nclass Zed {\n  /**\n   * Opens it.\n   */\n  open() {\n    return 1\n  }\n}\n\nexports.Zed = Zed\n\nexports.n = 1\n");
+    // One object for all methods.
+    let out = one(&[("a.js", "function Zed() {}\nZed.prototype = {\n  constructor: Zed,\n  n: 1,\n  /** Says it. */\n  say: function () {\n    return this.n;\n  },\n  get two() {\n    return 2;\n  },\n};\nnew Zed().say();\n")]).unwrap();
+    assert_eq!(out, "class Zed {\n  /** Says it. */\n  say() {\n    return this.n;\n  }\n\n  get two() {\n    return 2;\n  }\n}\nZed.prototype.n = 1;\nnew Zed().say();\n");
+    let refused = |code: &str| one(&[("a.js", code)]).unwrap_err();
+    assert!(refused("function Zed() {\n  if (!(this instanceof Zed)) return new Zed();\n}\n").contains("without `new`"));
+    assert!(refused("function A() {}\nfunction Zed() {}\nZed.prototype = Object.create(A.prototype);\nnew Zed();\n").contains("would run it"));
+    assert!(refused("function Zed() {}\nZed.prototype = new Array();\nnew Zed();\n").contains("replaces its `prototype`"));
+    assert!(refused("function Zed() {\n  count = 1;\n}\nnew Zed();\n").contains("global variable"));
+}
+
 const SHOP: &[(&str, &str)] = &[
     ("package.json", r#"{"name": "shop", "main": "dist/index.js", "scripts": {"seed": "node scripts/seed.js"}}"#),
     ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "outDir": "dist"}, "include": ["src"]}"#),

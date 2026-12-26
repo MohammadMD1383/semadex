@@ -5,7 +5,7 @@
 use super::extract::{above, begins_line};
 use super::fixes::at;
 use super::scope::{self, Facts};
-use super::{Edit, File, Refactoring, inline_function, Refusal, bytes, changes, offset, with_file};
+use super::{Edit, File, Refactoring, inline_function, prototype, Refusal, bytes, changes, offset, with_file};
 use crate::{Answer, Engine, commonjs, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -16,6 +16,7 @@ pub const DELETE: &str = "delete";
 pub const SIGNATURE: &str = "signature";
 pub const INLINE: &str = "inline-function";
 pub const OBJECT: &str = "one-object";
+pub const CLASS: &str = "to-class";
 
 pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
     let mut out = Vec::new();
@@ -25,6 +26,9 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
     if let Some(function) = function_of(n) {
         if n.kind() != Kind::ConstructorKeyword {
             out.push(add(format!("Inline function '{what}'"), "refactor.inline.function", INLINE, None, inline_function::offer(f, n, function)));
+        }
+        if let Some(outcome) = prototype::offer(f, n, function) {
+            out.push(add(format!("Convert '{what}' to a class"), "refactor.rewrite.class", CLASS, None, outcome));
         }
         let parameters = own_parameters(function);
         let now = parameters.iter().map(|p| tidy(f.slice(*p))).collect::<Vec<_>>().join(", ");
@@ -134,6 +138,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     let edits = match id {
         DELETE => delete(e, uri, &start, &usages)?,
         INLINE => inline_function::inline(e, uri, &start, &usages)?,
+        CLASS => prototype::convert(e, uri, &start, &usages)?,
         OBJECT => to_object(e, uri, &start, &usages)?,
         _ => signature(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
     };
