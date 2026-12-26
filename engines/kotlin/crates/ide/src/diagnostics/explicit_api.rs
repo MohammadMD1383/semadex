@@ -1,7 +1,7 @@
 //! `explicit-api`: what a library with `explicitApi()` makes public without saying so, or gives
 //! without saying its type.
 
-use hir::{RootDatabase, SourceFile, WarningLevel};
+use hir::{ItemLocation, Modifiers, RootDatabase, SourceFile, Visibility, WarningLevel};
 use syntax::{Parse, SyntaxNode as Node, TextRange, named_children};
 
 use super::{Check, Diagnostic, Fix, Severity, TextEdit};
@@ -32,7 +32,42 @@ pub(crate) fn diagnostics(db: &RootDatabase, file: SourceFile, parse: &Parse) ->
         found: Vec::new(),
     };
     search.members(parse.root(), Around::Nothing);
+    let untyped = |found: &Diagnostic| found.fixes.is_empty();
+    if search.found.iter().any(untyped) {
+        let hidden = overrides_of_internal(db, file);
+        search
+            .found
+            .retain(|found| !untyped(found) || !hidden.contains(&found.range));
+    }
     search.found
+}
+
+/// The names of what overrides an `internal` member without a visibility of its own, and so is
+/// `internal` as well.
+fn overrides_of_internal(db: &RootDatabase, file: SourceFile) -> Vec<TextRange> {
+    let tree = hir::file_item_tree(db, file);
+    let map = hir::file_item_source_map(db, file);
+    let overrides = tree
+        .indexed_items()
+        .filter(|(_, item)| item.modifiers.contains(Modifiers::OVERRIDE));
+    let hidden = overrides.filter(|(id, _)| {
+        let mut above = hir::overridden_directly(db, ItemLocation::in_file(file, *id));
+        let mut seen = 0;
+        while let Some(member) = above.get(seen).copied() {
+            let tree = hir::item_tree(db, member.container);
+            if tree.item(member.item).visibility == Visibility::Internal {
+                return true;
+            }
+            for next in hir::overridden_directly(db, member) {
+                if !above.contains(&next) {
+                    above.push(next);
+                }
+            }
+            seen += 1;
+        }
+        false
+    });
+    hidden.map(|(id, _)| map.ranges(id).name_range).collect()
 }
 
 /// Where `public` is missing in a file of a library.

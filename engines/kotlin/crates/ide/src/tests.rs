@@ -7872,6 +7872,9 @@ public enum class E { X { fun inX() = 1 } }
 interface I { fun a() }
 internal class Hidden { fun f() = 1 }
 typealias T = String
+public abstract class Base { internal abstract fun emit(): Int }
+public open class Middle : Base() { override fun emit() = 1 }
+public class Last : Middle() { override fun emit() = 2 }
 ";
     let expected = expect![[r#"
         [explicit-api] 2: Visibility must be specified in explicit API mode | Add `public`: "public "
