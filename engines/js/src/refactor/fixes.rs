@@ -6,6 +6,7 @@ use super::scope;
 use super::{Edit, File, bytes, offset};
 use serde_json::{Value, json};
 use std::ops::Range;
+use std::path::Path;
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags, Symbol, SymbolFlags};
 use tsrs_checker::{ContextFlags, SignatureKind, Type, TypeFlags};
 use tsrs_core::P;
@@ -17,11 +18,11 @@ pub struct Fix {
     pub problem: Value,
 }
 
-pub fn offered(f: &mut File, problems: &Value) -> Vec<Fix> {
+pub fn offered(f: &mut File, root: &Path, problems: &Value) -> Vec<Fix> {
     let mut out = Vec::new();
     for d in problems.as_array().into_iter().flatten() {
         if d["source"] == super::lint::SOURCE {
-            out.extend(super::lint::fixes(f, d));
+            out.extend(super::lint::fixes(f, root, d));
             continue;
         }
         let range = bytes(f.text, &d["range"]);

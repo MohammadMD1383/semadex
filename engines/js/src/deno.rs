@@ -246,6 +246,8 @@ pub struct Deno {
     pub sources: Vec<PathBuf>,
     /// The program itself wasn't found, or doesn't answer.
     pub is_missing: bool,
+    /// Where `// @ts-types` says the types of a name are: a name, or a path to a file.
+    typed: HashMap<String, String>,
     found: Mutex<HashMap<String, Option<String>>>,
 }
 
@@ -325,12 +327,33 @@ impl Deno {
             });
             deno.projects.push(Project { dir: d.clone(), top: top.clone(), lock: lock.clone(), members: others.clone() });
         }
+        deno.read_types(root);
         for i in 0..deno.projects.len() {
             let (dir, top) = (deno.projects[i].dir.clone(), deno.projects[i].top.clone());
             let inner: Vec<&PathBuf> = dirs.iter().filter(|d| **d != dir && d.starts_with(&dir)).collect();
             deno.configure(i, &configs[&top], &configs[&dir], &inner, library.as_deref());
         }
         Some(deno)
+    }
+
+    /// Reads the `// @ts-types="./a.d.ts"` above imports.
+    fn read_types(&mut self, root: &Path) {
+        let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules" && e.file_name() != "vendor").build();
+        for f in walk.flatten().map(ignore::DirEntry::into_path).filter(|p| p.extension().is_some_and(|x| matches!(x.to_str(), Some("ts" | "tsx" | "mts" | "js" | "jsx" | "mjs")))) {
+            let (Ok(source), Some(dir)) = (std::fs::read_to_string(&f), f.parent()) else { continue };
+            for (types, name) in typed_imports(&source) {
+                let types = if types.starts_with('.') { join("file://", &text(&dir.join(types)))["file://".len()..].to_owned() } else { types.to_owned() };
+                if !name.starts_with('.') {
+                    self.typed.entry(name.to_owned()).or_insert(types);
+                    continue;
+                }
+                // `a.d.ts` comes before `a.js`.
+                let file = join("file://", &text(&dir.join(name)))["file://".len()..].to_owned();
+                let Some(beside) = declaration_of(&file).filter(|b| !Path::new(b).is_file() && *b != types) else { continue };
+                let (from, has_default) = (json!(types), !types.starts_with('/') || std::fs::read_to_string(&types).is_ok_and(|t| t.contains("export default") || t.contains("as default") || t.contains("export =")));
+                self.texts.insert(beside, format!("export * from {from};\n{}", if has_default { format!("export {{ default }} from {from};\n") } else { String::new() }));
+            }
+        }
     }
 
     /// The folder with the declarations that Deno brings along, those for node among them.
@@ -384,6 +407,14 @@ impl Deno {
         for (key, (base, to)) in names {
             let (called, folder) = (key.trim_end_matches('/'), to.ends_with('/'));
             let whole = |s: &str| if folder && key.ends_with('/') { (format!("{key}*"), json!([format!("{}/*", s.trim_end_matches('/'))])) } else { (key.clone(), json!([s])) };
+            if let Some(types) = self.typed.get(&key).cloned() {
+                self.typed.insert(to.clone(), types.clone());
+                let at = if types.starts_with('/') { Some(types) } else { self.found(i, &types) };
+                if let Some(at) = at {
+                    paths.extend([whole(&at)]);
+                    continue;
+                }
+            }
             if to.starts_with("npm:") || to.starts_with("jsr:") {
                 let Some((_, _, inside)) = split(&to[4..]) else { continue };
                 // What was installed for the project can hold changes.
@@ -580,6 +611,9 @@ impl Deno {
     }
 
     fn find(&self, i: usize, spec: &str) -> Option<String> {
+        if let Some(types) = self.typed.get(spec).filter(|t| *t != spec) {
+            return if types.starts_with('/') { Some(types.clone()) } else { self.found(i, types) };
+        }
         if spec.starts_with("http:") || spec.starts_with("https:") {
             return self.remote(spec, 0);
         }
@@ -603,9 +637,10 @@ impl Deno {
             exported(&manifest["exports"], inside)?
         };
         let file = format!("{folder}/{}", to.trim_start_matches("./"));
-        let Some((base, ending)) = file.rsplit_once('.').filter(|(_, x)| matches!(*x, "js" | "mjs" | "cjs" | "jsx")) else { return Some(file) };
-        let beside = format!("{base}.d.{}", ending.replace("jsx", "js").replace("js", "ts"));
-        if Path::new(&beside).is_file() {
+        if declaration_of(&file).is_none() {
+            return Some(file);
+        }
+        if let Some(beside) = declaration_of(&file).filter(|b| Path::new(b).is_file()) {
             return Some(beside);
         }
         // The types can be in a package of their own.
@@ -870,6 +905,34 @@ pub fn verify(dir: &Path) -> crate::Answer {
         }
     };
     Ok(json!({"ok": ok, "text": text, "data": {"problems": found}}))
+}
+
+/// `a.d.ts` for `a.js`.
+fn declaration_of(file: &str) -> Option<String> {
+    let (base, ending) = file.rsplit_once('.').filter(|(_, x)| matches!(*x, "js" | "mjs" | "cjs" | "jsx"))?;
+    Some(format!("{base}.d.{}", ending.replace("jsx", "js").replace("js", "ts")))
+}
+
+/// What each `// @ts-types="types"` says, with the name in the import below it.
+fn typed_imports(source: &str) -> Vec<(&str, &str)> {
+    let quoted = |s: &'_ str| -> Option<(usize, usize)> {
+        let start = s.find(['"', '\''])?;
+        let end = s[start + 1..].find(&s[start..start + 1])? + start + 1;
+        Some((start + 1, end))
+    };
+    let mut out = Vec::new();
+    for mark in ["// @ts-types=", "// @deno-types="] {
+        for (i, _) in source.match_indices(mark) {
+            let rest = &source[i + mark.len()..];
+            let (line, below) = rest.split_once('\n').unwrap_or((rest, ""));
+            let Some((a, b)) = quoted(line) else { continue };
+            // `import a, { type b } from "./c.js"`, `export * from`, `import("./c.js")`
+            if let Some((c, d)) = quoted(below).filter(|(c, _)| !below[..*c].contains(';')) {
+                out.push((&line[a..b], &below[c..d]));
+            }
+        }
+    }
+    out
 }
 
 /// The package.json of a module that is a single file.
