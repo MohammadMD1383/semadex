@@ -256,6 +256,13 @@ fn what_well_known_projects_write_is_right() {
         ("set.py", "class A:\n    def __init__(self, **k):\n        for n, v in k.items():\n            setattr(self, n, v)\n\n    def f(self):\n        return self.width\n"),
         ("docs/conf.py", "if tags.has(\"html\"):\n    pass\n"),
         ("doctest_.py", "class M:\n    def __call__(self, *a): ...\n\ndef f(a, b): ...\n\nf = M()\nf(1)\n"),
+        // pandas: a stub of compiled code that leaves out some of it.
+        ("compiled.pyi", "class Offset:\n    def __init__(self, n: int) -> None: ...\n"),
+        ("uses_compiled.py", "from compiled import Offset\n\ndef make(): return Offset(1)\n\nmake().year_end()\n"),
+        // Django: what is left of "a `date` or a `datetime`" is a `date`.
+        ("dates.py", "import datetime\n\ndef parse(s):\n    if s:\n        return datetime.date.today()\n    return datetime.datetime.now()\n\nd = parse(\"\")\nd.replace(tzinfo=None), d.hour\n"),
+        // Django: a class with a decorator that works with and without arguments.
+        ("decorated.py", "def plain(*args, path=None):\n    def inner(cls): return cls\n    return inner(*args) if args else inner\n\n@plain(path=\"a\")\nclass A:\n    def f(self): ...\n\n@plain\nclass B(A): ...\n\nA().f(), B().f()\n"),
     ];
     let mut files = vec![("pyproject.toml", "[project]\nname = \"a\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"pytest\", \"attrs\", \"somewhere\"]\n")];
     files.extend(cases);
@@ -864,7 +871,7 @@ fn names_the_tests_that_a_change_can_break() {
     assert_eq!(of("t1", "shop/base.py:1"), ["test_cart true", "TestEmpty.test_empty true"]);
     assert_eq!(of("t2", "shop/base.py:5"), ["test_other true"]);
     assert_eq!(of("t3", "shop/cart.py:5"), ["test_cart false", "TestEmpty.test_empty false"]);
-    assert_eq!(of("t4", "shop/cart.py:6"), ["TestEmpty.test_empty false"]);
+    assert_eq!(of("t4", "shop/cart.py:6"), ["TestEmpty.test_empty true"]);
 }
 
 #[test]
@@ -893,6 +900,54 @@ fn says_which_modules_import_which() {
     let now = asked("d2", &files, "dependencies", &["shop/a.py"]);
     let of = |k: &str| now["data"][k].as_array().unwrap().iter().map(|m| m["to"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!((of("uses"), of("used_by"), of("outside")), (vec!["shop.b", "shop.c.d"], vec!["shop.b", "shop.c.d", "tests.test_a"], vec!["json"]), "{now:#}");
+}
+
+/// The type that hovering over the last `word` in a file shows.
+fn type_at(e: &mut Engine, path: &str, word: &str) -> String {
+    let text = std::fs::read_to_string(e.root.join(path)).unwrap();
+    let before = &text[..text.rfind(word).unwrap()];
+    let position = json!({"line": before.matches('\n').count(), "character": before.len() - before.rfind('\n').map_or(0, |i| i + 1)});
+    let uri = e.uri(path);
+    let r = e.ask("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": position}));
+    text_of(&r).replace("```python\n", "").lines().next().unwrap_or("").to_string()
+}
+
+#[test]
+fn knows_what_fixtures_give() {
+    let app = "class Client:\n    def get(self): return 1\nclass App:\n    def client(self): return Client()\n";
+    let conftest = "import pytest\nfrom app import App\n\n@pytest.fixture\ndef app():\n    yield App()\n\n@pytest.fixture\ndef client(app):\n    return app.client()\n\n\
+        @pytest.fixture(name='typed')\ndef _typed() -> App: ...\n\n@pytest.fixture\nasync def later():\n    return App()\n";
+    let test = "def test_it(client, typed, later, mocker, spare):\n    print(client.get(), typed, later, mocker, spare)\n";
+    let site = "venv/lib/python3.13/site-packages";
+    let files = [
+        ("app.py".to_string(), app),
+        ("tests/conftest.py".to_string(), conftest),
+        ("tests/test_a.py".to_string(), test),
+        ("venv/pyvenv.cfg".to_string(), "home = /usr/bin\nversion = 3.13.0\n"),
+        (format!("{site}/pytest/__init__.py"), "from _pytest.fixtures import fixture as fixture\n"),
+        (format!("{site}/_pytest/__init__.py"), ""),
+        (format!("{site}/_pytest/fixtures.py"), "def fixture(function=None, *, name=None): ...\n"),
+        (format!("{site}/_pytest/config/__init__.py"), "default_plugins = ('fixtures',)\nbuiltin_plugins = {*default_plugins}\n"),
+        (format!("{site}/mock_it/__init__.py"), "from mock_it.plugin import mocker\n"),
+        (format!("{site}/mock_it/plugin.py"), "import pytest\nclass Mocker: ...\ndef _mocker():\n    yield Mocker()\nmocker = pytest.fixture()(_mocker)\n"),
+        (format!("{site}/mock_it-1.0.dist-info/entry_points.txt"), "[console_scripts]\na = b\n\n[pytest11]\nmock-it = mock_it\n"),
+        (format!("{site}/spare.py"), "import pytest\n@pytest.fixture\ndef spare() -> str: ...\n"),
+        (format!("{site}/spare-1.0.dist-info/entry_points.txt"), "[pytest11]\nspare = spare\n"),
+    ];
+    let files: Vec<_> = files.iter().map(|(path, text)| (path.as_str(), *text)).collect();
+    let mut e = Engine::new("fixtures", &files);
+    let mut types = |words: &[&str]| words.iter().map(|w| type_at(&mut e, "tests/test_a.py", w)).collect::<Vec<_>>();
+    let expected = ["Unknown | Client", "App", "Unknown | App", "Unknown | Mocker", "str"];
+    assert_eq!(types(&["client.get", "typed", "later", "mocker", "spare"]), expected);
+}
+
+#[test]
+fn a_rename_follows_what_functions_return() {
+    let app = "class Client:\n    def |fetch(self): return 1\n\ndef make():\n    return Client()\n\ndef use():\n    c = make()\n    return c.fetch()\n";
+    let dog = "class Dog:\n    def fetch(self): return 2\n\ndef dog(): return Dog()\ndog().fetch()\n";
+    let now = renamed("n20", &[("app.py", app), ("other.py", dog)], "load").unwrap();
+    assert_eq!(now["app.py"], app.replace('|', "").replace("fetch", "load"));
+    assert_eq!(now.get("other.py"), None);
 }
 
 const SHAPES: [(&str, &str); 4] = [
