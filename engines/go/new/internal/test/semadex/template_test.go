@@ -66,6 +66,31 @@ func Missing(w io.Writer) error { return render(w, "nothing.html", nil) }
 var mail = text.Must(text.New("mail").Parse("Dear {{.Name}},\n" + ` + "`{{range .Tags}}{{.Label}} {{.Nope}}{{end}}`" + `))
 
 func Mail(w io.Writer, u store.User) error { return mail.Execute(w, u) }
+-- tag/tag.go --
+package tag
+
+import (
+	"io"
+	"text/template"
+)
+
+type Info struct{}
+
+func (*Info) ID() string { return "" }
+
+func parse(name, text string) (*template.Template, error) { return template.New(name).Parse(text) }
+
+// Each of these has a text of its own, by way of the same function.
+func Write(w io.Writer, i Info, text string) {
+	t, _ := parse("a", text)
+	t.Execute(w, &i)
+}
+
+func Use(w io.Writer) {
+	Write(w, Info{}, "{{.ID}}")
+	t, _ := parse("b", "{{.}}{{.ID}}")
+	t.Execute(w, "text")
+}
 -- web/pages/home.html --
 {{define "head"}}<title>{{.Title | upper}}</title>{{end}}
 {{template "head" .}} {{$u := .User}}{{$u.Name}} {{with .User}}{{.Greeting}}{{end}}
@@ -93,6 +118,7 @@ func TestTemplates(t *testing.T) {
 		}
 		slices.Sort(got)
 		want := []string{
+			"tag/tag.go:22:30 string has no field or method ID",
 			"web/pages/about.html:1:34 no template is named \"foot\"",
 			"web/pages/home.html:2:67 Greeting takes 1 argument, not 0",
 			"web/pages/home.html:3:61 store.Tag has nothing exported named label, and templates see nothing else",

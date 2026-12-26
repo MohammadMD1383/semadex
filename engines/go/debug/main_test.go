@@ -276,6 +276,17 @@ func TestSession(t *testing.T) {
 			t.Error(r)
 		}
 	})
+	t.Run("condition that can't be evaluated", func(t *testing.T) {
+		// `item` is not there before the first round.
+		c := start(t, program, dir, "go test ./shop -run TestTotal", map[string]any{"line": 11, "condition": "item.Price == 3"})
+		said := c.until("breakpoint")["breakpoint"].(map[string]any)["message"].(string)
+		if !strings.Contains(said, "could not find symbol item") {
+			t.Error(said)
+		}
+		if r := c.until("exited"); r["exitCode"] != 0.0 {
+			t.Error(r)
+		}
+	})
 	t.Run("limits", func(t *testing.T) {
 		for _, optimized := range []bool{false, true} {
 			command := "go run ./limits"

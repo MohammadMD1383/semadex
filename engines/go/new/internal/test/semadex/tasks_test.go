@@ -172,6 +172,9 @@ No test is known to read: README.md
 			{"affected-tests", "internal/shop/out_test.go", `1 test of 5 can notice 1 file:
   go test ./internal/shop -run '^(TestOutside)$'
 `},
+			{"affected-tests", "internal/shop/shop.go:28", `2 tests of 5 can notice 1 file:
+  go test ./internal/shop -run '^(TestOutside|TestTested)$'
+`},
 			{"affected-tests", "go.mod", `5 tests of 5 can notice 1 file:
   go test ./internal/plugin ./internal/shop
 Dependencies can change every test: go.mod
