@@ -747,14 +747,16 @@ impl Call<'_> {
 
     fn complete(&self) -> Result<Value> {
         let mut place = self.ws.locate(self.need("at")?, self.cwd())?;
-        // In a function given by its name, what counts is what its code can see.
+        // In a function given by its name, what counts is what its code can see. One of a single line is split for it.
+        let mut split = None;
         if self.str("expr").is_some()
             && workspace::split_position(self.need("at")?).is_none()
             && let Ok(body) = self.body()
             && let (Some(line), Some(code)) = (body["line"].as_u64(), body["code"].as_str())
             && let Some(inside) = crate::debug::first_statement(code, place.path.extension().and_then(|e| e.to_str()).unwrap_or(""))
         {
-            place = Place { line: line as usize - 1 + inside, character: 0, ..place };
+            place = Place { line: line as usize - 1 + inside.0, character: 0, ..place };
+            split = inside.1;
         }
         let s = self.ws.session_for(&place.path)?;
         self.require(&s, "completionProvider")?;
@@ -769,8 +771,13 @@ impl Call<'_> {
                 let at = text::offset(&content, &text::position(place.line, 0));
                 let indent = text::indent_at(&content, at);
                 let expr = &format!("{indent}{}", expr.replace('\n', &format!("\n{indent}")));
-                let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
-                let row = place.line + expr.matches('\n').count();
+                let (draft, before) = match split {
+                    None => (format!("{}{expr}\n{}", &content[..at], &content[at..]), 0),
+                    // Python wants what follows to be as far in.
+                    Some(byte) => (format!("{}\n    {expr}\n    {indent}{}", &content[..at + byte], content[at + byte..].trim_start_matches(' ')), 1),
+                };
+                let expr = &if split.is_some() { format!("    {expr}") } else { expr.clone() };
+                let row = place.line + before + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
                 (s.with_draft(&place.path, &draft, || ask(row, col))?, trailing_word(expr))
             }

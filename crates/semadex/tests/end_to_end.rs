@@ -1015,3 +1015,15 @@ fn an_agent_gets_a_skill_that_stays_up_to_date() {
     assert!(p.ok(&["skill", "other"]).starts_with("up to date: "));
     assert!(p.root.join("other/semadex/SKILL.md").exists());
 }
+
+#[test]
+fn what_changed_is_known_before_the_first_commit() {
+    let p = Project::new();
+    let (_, _, err) = p.run(&["check", "--changed"]);
+    assert!(err.contains("is in no git repository") && !err.contains("usage:"), "{err}");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&p.root).status().unwrap().success());
+    let all = p.run(&["check", "--all"]).1;
+    assert_eq!(p.run(&["check", "--changed"]).1, all);
+    assert!(std::process::Command::new("git").args(["add", "a.toy"]).current_dir(&p.root).status().unwrap().success());
+    assert_eq!(p.run(&["check", "--changed"]).1, all);
+}
