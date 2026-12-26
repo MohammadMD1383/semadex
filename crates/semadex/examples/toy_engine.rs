@@ -140,6 +140,7 @@ fn main() {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
                     "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true},
+                    "workspace": {"fileOperations": {"willRename": {"filters": []}}},
                     "experimental": {"expandMacro": true, "newErrors": true}}})
             }
             "textDocument/didOpen" => {

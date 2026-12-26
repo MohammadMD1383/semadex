@@ -1,0 +1,54 @@
+# Builds the website from site/, the README and docs/, and publishes it to GitHub Pages from main.
+name: Website
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      pages: ${{ steps.pages.outputs.on }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked
+      - run: pip install markdown-it-py==4.4.0
+      - run: python3 site/build.py target/debug/semadex website
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: website
+      # Without this, every push would fail until Pages is turned on in the settings of the repository.
+      - id: pages
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/pages" --silent; then
+            echo "on=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Not published: turn on GitHub Pages under Settings, Pages, Source: GitHub Actions"
+          fi
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.pages == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    # Of several pushes in a row, a running one finishes and only the newest follows.
+    concurrency:
+      group: website
+      cancel-in-progress: false
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v5

@@ -1,7 +1,7 @@
 # semadex
 
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
-2-core machine with 4 GB of memory.
+2-core machine with 4 GB of memory. Website: https://mohammadmd1383.github.io/semadex/
 
 > Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
 
@@ -81,7 +81,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP** and **Go**, see below.
+- **PHP**, **Go** and **Rust**, see [PHP](#php), [Go](#go) and [Rust](#rust).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
@@ -164,8 +164,9 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   - turns a boolean around, and deletes what nothing uses.
 
   Each says why when it refuses, for example where Kotlin code uses the declaration.
-- A generated constructor can leave calls in other files without the one they need; `fixes --apply`
-  lists the errors in the files it changed.
+- `rename OLD_PATH NEW_PATH` moves a file or folder with its `package` line and every import. For Java it refuses
+  and lists the places that could no longer see each other. `rename com.shop.cart basket` renames a package of
+  Java and Kotlin, with the ones below it and its folders in all source roots.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
 ## JavaScript and TypeScript projects
@@ -177,18 +178,21 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
 | `affected-tests` | the test files that a change can break, the nearest first: of what git shows as changed, since a commit (`--since`), or of a file, or the function at `FILE:LINE`. It goes by function, so that one changed helper does not bring every test that loads its file |
 | `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
+| `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
+| `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
-Exports of CommonJS files are not counted in `unused`, only the files. It also lists the packages in each
+In CommonJS files `unused` counts what is written as `exports.a = ..` or `module.exports = { a, b }`, unless somebody
+uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
 
 ## Known gaps in JavaScript and TypeScript
 
 - `rename OLD_PATH NEW_PATH` corrects imports, `require`, `vi.mock` and the like, `new URL(.., import.meta.url)`,
-  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. Other settings that name the old
-  path, such as `package.json`, stay as they are; a note says where they are. A file that leaves its SvelteKit
-  app keeps its `$lib` imports.
+  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. In `package.json`, CI files and other
+  settings it corrects paths that lead to the file from there; a note says where else the old path is named.
+  A file that leaves its SvelteKit app keeps its `$lib` imports.
 - `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
   `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
@@ -212,8 +216,11 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
   ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
-  count; their configuration files do not. All other rules come from the project's own `lint` task.
-- A file that no `tsconfig.json` includes gets syntax errors only.
+  count. So do their configuration files: a rule that is off there is off here, and any of the 62 rules of
+  typescript-eslint that need types can be switched on there. The files are read, not run, so presets and
+  what they work out are not followed. All other rules come from the project's own `lint` task.
+- A file that no `tsconfig.json` includes is checked with the options of the nearest one. What depends on
+  options is left out, and errors in types are warnings marked as a guess.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
@@ -225,7 +232,7 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
   workspaces and `vendor` are followed into what Deno has fetched, and `Deno` and `node:` have the types of
   the Deno that is installed. Copies with readable names are in `~/.cache/semadex/deno`. `verify` runs
   `deno check`, `tests` runs `deno test`, and the `tasks` of deno.json are tasks here too. `// @ts-types`
-  comments are not read yet.
+  above an import counts for every import of that name.
 - With Yarn Plug'n'Play, the packages that are looked at are unpacked to `~/.cache/semadex/yarn`, where
   their files can be read. Imports that a package does not list are errors, as Yarn has it.
 

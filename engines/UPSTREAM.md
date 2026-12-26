@@ -190,6 +190,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   calls through method references, `super` calls of overrides, visibility after a move, Javadoc references, blank finals,
   imports of nested classes, abstract members that subclasses would lack. Three of upstream's own tests moved a method
   that others then could not see; their methods are `public` now.
+- `java/crates/ide/src/lost_visibility.rs`: when semadex moves files, `java-analyzer/src/handlers.rs`
+  (`will_rename_files`) refuses and names each use that the new package would hide, overrides of
+  package-private methods too.
+- `kotlin/crates/hir-ty/src/infer/type_operations.rs`: a chain of calls is judged once for each call. Each call
+  asked twice about the one before, which took forever from about 30 calls on.
 - `kotlin/crates/hir-ty/src/infer/`: more errors: the parts of `val (a, b) = …`, arguments of generic functions, a class
   where a function goes and the reverse, nullable results of `as?`. A property of function type is called when the
   function of its name doesn't take the arguments, and a class has no `this` in its superclass's arguments.
@@ -202,6 +207,16 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read
   as one source set, with the standard library of an installed `kotlinc` or the newest one Gradle or
   Maven downloaded; without any, `semadex/note` says so.
+- `kotlin/crates/hir-ty/src/infer/`: the types of `x?.let { … }`, `list.map { … }`, `Pair(a, b)`, `a to b` and sums are
+  known (`type_operations.rs`, `is_decided_by_arguments`; `judged.rs` keeps it quick), so wrong uses of them are errors.
+  So are keys and values that a collection can't hold, `null` for one, and functions passed by name that don't fit.
+  An infix call takes only `infix` functions.
+- `kotlin/crates/hir-ty/src/{members,infer}/local_classes.rs`: `object : Base { … }` and classes in functions are checked
+  for missing and wrong overrides.
+- `kotlin/crates/hir-ty/src/members.rs`: `MutableList.iterator()` is a `MutableIterator`, and the members of the Java class
+  behind a Kotlin collection are used only where Kotlin has none of the name.
+- `kotlin/crates/hir-def/src/resolver.rs`: a class nested in an interface isn't in scope in what implements it.
+- `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 
 ## Not a fork: `js/`
 

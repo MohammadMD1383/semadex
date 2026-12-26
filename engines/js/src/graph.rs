@@ -38,6 +38,8 @@ pub struct File {
     pub links: Vec<Link>,
     pub exports: Vec<Export>,
     passes: Vec<Pass>,
+    /// Exports by `module.exports`.
+    common: bool,
     pub test: bool,
     /// Code, and not data or styles that code imports.
     pub code: bool,
@@ -207,6 +209,7 @@ impl Graph {
             links: Vec::new(),
             exports: Vec::new(),
             passes: Vec::new(),
+            common: false,
             test: p.tests || is_test_name(path),
             code: true,
             units: Vec::new(),
@@ -237,7 +240,7 @@ impl Graph {
                     if let Some(u) = parsed.units.first_mut() {
                         u.needs.push(parse::Need { from: from.clone(), wanted: Wanted::All, require: false, types: false });
                     }
-                    parsed.imports.push(Import { from, wanted: vec![Wanted::All], line: 1, when: When::First, require: false });
+                    parsed.imports.push(Import { from, wanted: vec![Wanted::All], line: 1, when: When::First, require: false, local: None });
                 }
             }
             let path = self.files[i].path.clone();
@@ -254,7 +257,7 @@ impl Graph {
                 })
             };
             let (mut links, mut passes) = (Vec::new(), Vec::new());
-            for Import { from, wanted, line, when, require } in parsed.imports {
+            for Import { from, wanted, line, when, require, .. } in parsed.imports {
                 if let Some(target) = target(self, &from, require) {
                     links.push(Link { target, wanted, line, when });
                 }
@@ -283,7 +286,7 @@ impl Graph {
                 units.push(Unit::of(u, links));
             }
             let f = &mut self.files[i];
-            (f.links, f.passes, f.exports, f.units) = (links, passes, parsed.exports, units);
+            (f.links, f.passes, f.exports, f.common, f.units) = (links, passes, parsed.exports, parsed.common, units);
         }
     }
 
@@ -310,7 +313,7 @@ impl Graph {
             return Some(i);
         }
         let i = self.files.len();
-        self.files.push(File { path: p.clone(), links: Vec::new(), exports: Vec::new(), passes: Vec::new(), test: false, code: false, units: vec![Unit::of(parse::Unit::default(), Vec::new())] });
+        self.files.push(File { path: p.clone(), links: Vec::new(), exports: Vec::new(), passes: Vec::new(), common: false, test: false, code: false, units: vec![Unit::of(parse::Unit::default(), Vec::new())] });
         self.index.insert(p, i);
         Some(i)
     }
@@ -374,6 +377,8 @@ impl Graph {
         let here = Found { file, wanted: wanted.clone(), through: through.clone() };
         let next: Vec<(usize, &Wanted)> = match wanted {
             Wanted::Nothing => return out.push(here),
+            // `import a from "./common.js"` gives all that it exports.
+            Wanted::Name(n) if f.common && n == "default" => return out.push(Found { wanted: Wanted::All, ..here }),
             Wanted::All => {
                 out.push(here);
                 f.passes.iter().map(|p| (p.target, &p.wanted)).collect()
