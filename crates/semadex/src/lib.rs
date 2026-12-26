@@ -1,3 +1,4 @@
+pub mod affected;
 pub mod daemon;
 pub mod dap;
 pub mod debug;
@@ -6,6 +7,7 @@ pub mod duplicates;
 pub mod edits;
 pub mod error;
 pub mod flow;
+pub mod graph;
 pub mod history;
 pub mod install;
 pub mod lsp;
@@ -23,4 +25,5 @@ pub mod tasks;
 pub mod text;
 pub mod tokens;
 pub mod trace;
+pub mod unused;
 pub mod workspace;

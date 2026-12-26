@@ -1,6 +1,7 @@
 //! What semadex can do. Every operation takes JSON and returns JSON; the CLI and the MCP
 //! server are two ways to call them.
 
+use crate::affected;
 use crate::dependencies;
 use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
@@ -13,6 +14,7 @@ use crate::session::{self, Session};
 use crate::settings::{Level, Settings};
 use crate::stubs;
 use crate::text;
+use crate::unused;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
@@ -1563,6 +1565,8 @@ impl Call<'_> {
             let begin = Instant::now();
             let mut v = match own {
                 CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
+                CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
             };
             v["task"] = json!(t.name);

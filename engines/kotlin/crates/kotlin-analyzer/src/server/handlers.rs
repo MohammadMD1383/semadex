@@ -205,6 +205,9 @@ pub(super) fn handle(snapshot: Snapshot, request: Request) -> Response {
             super::java_stubs::METHOD => serde_json::from_value(request.params)
                 .map_err(|error| error.to_string())
                 .map(|params| super::java_stubs::handle(&snapshot, params)),
+            super::uses::METHOD => serde_json::from_value(request.params)
+                .map_err(|error| error.to_string())
+                .map(|params| super::uses::handle(&snapshot, params)),
             method if super::code_lens::METHODS.contains(&method) => {
                 Ok(super::code_lens::handle(&snapshot, method, &request.params))
             }

@@ -8,6 +8,7 @@ notes = [
   '''To learn a library, ask it: `semadex body 'java.util.List#of(E, E)'` shows source or decompiled code, and `semadex run samples 'com.example.Client#send'` code that calls it.''',
   '''Before an upgrade, `semadex run api-diff com.example:lib:1.0 com.example:lib:2.0` tells what breaks callers.''',
   '''A failing test stops where it fails, without any breakpoint: `semadex debug start -- ./gradlew test --tests CartTest`.''',
+  '''After a change, `semadex run affected-tests` names the tests that can notice it, nearest first, and the command that runs them. `semadex run unused` lists code that nothing uses.''',
   '''Kotlin code that a build step generates (KSP, protobuf) is unknown until the build ran once.''',
   '''`fixes` on the name of a function or method changes its signature with all calls. `--name 'b, a, int count = 1'` (Kotlin: `count: Int = 1`) keeps the parameters that are named, in that order, and gives calls the value of a new one.''',
   '''`fixes` on the name of a Java class or member moves it: `--name` is a package, a class, or for an instance method one of its parameters or fields.''',
@@ -101,6 +102,18 @@ engine = "java"
 anywhere = true
 core = "dependencies"
 about = "Which modules and packages use which, and packages that need each other: [PACKAGE|PATH..] [--depth N] [--cycles]; --cycles fails if there are any"
+
+[[task]]
+name = "unused"
+engine = "java"
+core = "unused"
+about = "Code that nothing uses, or only tests: [PATH..] [--public]; --public also counts what published modules offer others"
+
+[[task]]
+name = "affected-tests"
+engine = "java"
+core = "affected-tests"
+about = "Tests that can notice a change, by default what git shows as changed: [FILE[:LINE]..] [--since COMMIT]"
 
 [[task]]
 name = "api-diff"

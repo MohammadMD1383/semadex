@@ -112,6 +112,8 @@ fn default_load_timeout() -> u64 {
 #[serde(rename_all = "kebab-case")]
 pub enum CoreTask {
     Dependencies,
+    Unused,
+    AffectedTests,
     /// Of every language, so it is no plugin's.
     Duplicates,
 }
@@ -334,7 +336,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
     }
     for t in &p.tasks {
         if t.core.is_some_and(|c| c == CoreTask::Duplicates || t.engine.is_none()) {
-            return Err(bad(format!("task `{}`: `core` takes \"dependencies\", and needs an engine", t.name)));
+            return Err(bad(format!("task `{}`: `core` takes \"dependencies\", \"unused\" or \"affected-tests\", and needs an engine", t.name)));
         }
         match &t.engine {
             None if t.command.is_empty() => return Err(bad(format!("task `{}` has no command", t.name))),

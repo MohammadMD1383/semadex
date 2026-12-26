@@ -82,9 +82,9 @@ pub fn bare(text: &str) -> String {
 
 const DECLARING: &[&str] = &["class", "interface", "enum", "record", "object", "typealias", "fun", "val", "var"];
 /// Folders of code for tests: `src/test`, `src/jvmTest`, `src/testFixtures`.
-fn of_tests(path: &str) -> bool {
+pub fn of_tests(path: &str) -> bool {
     let set = path.split('/').skip_while(|p| *p != "src").nth(1).unwrap_or("");
-    set.starts_with("test") || set.ends_with("Test") || path.starts_with("test/") || path.starts_with("tests/")
+    set.starts_with("test") || set.ends_with("Test") || set.ends_with("Tests") || path.starts_with("test/") || path.starts_with("tests/")
 }
 
 fn read(path: PathBuf, shown: &str, module: usize) -> Option<File> {

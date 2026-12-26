@@ -879,7 +879,13 @@ impl<'db> Inferrer<'db> {
             container: location.container,
             item: owner,
         };
+        // Java's is for the whole package.
+        let is_shared = || {
+            let own = hir_def::item_tree(self.db, hir_def::ItemContainer::File(self.file));
+            crate::members::is_java(self.db, owner) && own.package == tree.package
+        };
         item.visibility == hir_def::item_tree::Visibility::Protected
+            && !is_shared()
             && !self.receivers.iter().any(|receiver| {
                 // The receiver of a lambda is no class around.
                 let SuperOf::Class(around) = receiver.super_of else {

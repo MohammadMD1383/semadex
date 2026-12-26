@@ -3,9 +3,12 @@
 //! 返回 `Err(Cancelled)`（经 `?` 转成 `anyhow::Error`）表示查询被新的编辑打断，
 //! 分发器会把它变成 `ContentModified`。
 
+use std::collections::hash_map::Entry;
+
 use anyhow::Context;
 use ide::{FileId, FilePosition, NavigationTarget, RangeInfo};
 use lsp_types::{self as lsp, Url};
+use rustc_hash::FxHashMap;
 use syntax::TextRange;
 
 use crate::{
@@ -798,12 +801,12 @@ const WORKSPACE_DIAGNOSTICS_AUTO_LIMIT: usize = 3000;
 
 /// `workspace/diagnostic`：整个工程里的错误和警告（提示级别的不算），供客户端的问题列表使用。
 /// 和上次结果相同的文件只回 `unchanged`。
-/// semadex: the diagnostics of `files`, in their order, worked out by up to four threads.
-fn diagnostics_of_all(
+/// semadex: what `ask` answers for each of `files`, in their order, worked out by up to four threads.
+fn of_all<T: Send>(
     snap: &Snapshot,
     files: Vec<FileId>,
-    config: &ide::DiagnosticsConfig,
-) -> anyhow::Result<Vec<(FileId, Vec<ide::Diagnostic>)>> {
+    ask: impl Fn(&ide::Analysis, FileId) -> ide::Cancellable<T> + Sync,
+) -> anyhow::Result<Vec<(FileId, T)>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let threads = std::thread::available_parallelism()
@@ -820,8 +823,8 @@ fn diagnostics_of_all(
             let Some(file_id) = files.get(at) else {
                 return Ok(found);
             };
-            match analysis.diagnostics(*file_id, config) {
-                Ok(diagnostics) => found.push((at, diagnostics)),
+            match ask(&analysis, *file_id) {
+                Ok(answer) => found.push((at, answer)),
                 Err(cancelled) => {
                     // The others stop too: what they find isn't asked for any more.
                     next.store(files.len(), Ordering::Relaxed);
@@ -858,8 +861,70 @@ fn diagnostics_of_all(
     found.sort_by_key(|(at, _)| *at);
     Ok(found
         .into_iter()
-        .map(|(at, diagnostics)| (files[at], diagnostics))
+        .map(|(at, answer)| (files[at], answer))
         .collect())
+}
+
+/// semadex: `semadex/uses`, see [`lsp_ext::Uses`].
+pub fn uses(snap: Snapshot, params: lsp_ext::UsesParams) -> anyhow::Result<lsp_ext::UsesResult> {
+    // Files that aren't part of any module use nothing.
+    let asked: Vec<Option<FileId>> = params
+        .uris
+        .iter()
+        .map(|uri| snap.file_id(uri).ok())
+        .collect();
+    let files: Vec<FileId> = asked.iter().flatten().copied().collect();
+    let mut targets: Vec<Url> = Vec::new();
+    let mut docs: FxHashMap<FileId, Option<(usize, Doc)>> = FxHashMap::default();
+    let mut place = |(file, range): ide::Declared| -> anyhow::Result<Option<[u32; 3]>> {
+        let known = match docs.entry(file) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let known = match snap.url(file) {
+                    Some(url) => {
+                        targets.push(url);
+                        Some((targets.len() - 1, snap.doc(file)?))
+                    }
+                    None => None,
+                };
+                new.insert(known)
+            }
+        };
+        Ok(known.as_ref().map(|(number, doc)| {
+            let start = doc.range(range).start;
+            [*number as u32, start.line, start.character]
+        }))
+    };
+    let mut answers: FxHashMap<FileId, lsp_ext::FileUses> = FxHashMap::default();
+    for (file, found) in of_all(&snap, files, |analysis, file| analysis.file_uses(file))? {
+        let doc = snap.doc(file)?;
+        let mut answer = lsp_ext::FileUses::default();
+        for (range, target) in found.uses {
+            if let Some([number, line, character]) = place(target)? {
+                let at = doc.range(range).start;
+                answer
+                    .uses
+                    .push([at.line, at.character, number, line, character]);
+            }
+        }
+        for (range, target) in found.overrides {
+            let at = doc.range(range).start;
+            let target = match target {
+                Some(target) => place(target)?,
+                None => None,
+            };
+            answer.overrides.push((at.line, at.character, target));
+        }
+        answers.insert(file, answer);
+    }
+    let files = asked
+        .into_iter()
+        .map(|file| {
+            file.and_then(|file| answers.remove(&file))
+                .unwrap_or_default()
+        })
+        .collect();
+    Ok(lsp_ext::UsesResult { targets, files })
 }
 
 pub fn workspace_diagnostic(
@@ -898,7 +963,9 @@ pub fn workspace_diagnostic(
         .collect();
     let config = snap.config.diagnostics();
     let mut items = Vec::new();
-    for (file_id, diagnostics) in diagnostics_of_all(&snap, files, &config)? {
+    for (file_id, diagnostics) in of_all(&snap, files, |analysis, file| {
+        analysis.diagnostics(file, &config)
+    })? {
         let Some(url) = snap.url(file_id) else {
             continue;
         };

@@ -976,6 +976,35 @@ fn a_client_that_pulls_diagnostics_is_answered_and_asked_to_pull_again() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// semadex: `semadex/uses` for several files at once, one of them unknown.
+#[test]
+fn files_tell_what_they_use() {
+    let root = workspace("uses");
+    let file = root.join("src/main/kotlin/app/Shapes.kt");
+    std::fs::write(
+        &file,
+        "package app\ninterface Shape { fun size(): Int }\nclass Circle : Shape { override fun size() = 1 }\nfun top() = Circle()\n",
+    )
+    .unwrap();
+    let mut client = Client::start(&root);
+    client.wait_for_load(1);
+    let uris = json!({ "uris": [uri(&root.join("None.kt")), uri(&file)] });
+    let answer = client.request("semadex/uses", uris);
+    assert_eq!(answer["targets"], json!([uri(&file)]));
+    assert_eq!(
+        answer["files"],
+        json!([
+            { "uses": [], "overrides": [] },
+            {
+                "uses": [[2, 15, 0, 1, 10], [3, 12, 0, 2, 6]],
+                "overrides": [[2, 36, [0, 1, 22]]],
+            },
+        ])
+    );
+    client.shut_down();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// semadex: what `semadex/javaStubs` writes, and that asking again only
 /// touches what changed.
 #[test]

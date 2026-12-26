@@ -175,6 +175,8 @@ Questions about the packages of a project, its libraries, or any jar or Maven co
 | task | answers |
 |---|---|
 | `dependencies` | which modules and packages of the project use which, how often and where first, and packages that need each other, by the shortest circle; for one package, folder or file what it uses and what uses it. `--cycles` fails if there are any, for CI. It goes by the names in the code of both languages, so a type that is only inferred doesn't count |
+| `unused` | code of the project that nothing uses, and code that only tests use. What an annotation, a configuration file or a text in the code may call counts as used, and so does the public code of modules that are published; `--public` lists that too |
+| `affected-tests` | the tests that can notice what git shows as changed (`--since main` for a branch), or a change of `src/Cart.java:12`, nearest first, with the Gradle or Maven command that runs them. It goes through all callers and overrides, so for code that everything uses it names most tests |
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
 | `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |
