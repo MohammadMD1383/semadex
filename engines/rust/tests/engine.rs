@@ -1201,3 +1201,115 @@ fn crates_of_another_build_tool_are_known_from_their_description() {
     let r = e.ask("textDocument/references", p);
     assert_eq!(e.lines(&r), ["app/src/main.rs:3"]);
 }
+
+/// Each extraction leaves code that compiles, though rust-analyzer's own result would not.
+#[test]
+fn an_extracted_function_gets_what_it_needs() {
+    let code = r#"use std::collections::HashMap;
+use std::fmt::Write;
+use std::hash::Hash;
+
+macro_rules! write {
+    ($($t:tt)*) => { std::write!($($t)*).unwrap() }
+}
+
+pub fn told(out: &mut String, name: String) -> usize {
+    write!(out, "{name}");
+    name.len()
+}
+
+pub struct Seen<I, K> {
+    pub items: I,
+    pub known: HashMap<K, ()>,
+}
+
+impl<I: Iterator<Item = K>, K: Eq + Hash> Seen<I, K> {
+    pub fn all(self) -> usize {
+        let (mut known, items) = (self.known, self.items);
+        known.extend(items.map(|k| (k, ())));
+        known.len()
+    }
+}
+
+pub fn parts(all: &str) -> Vec<&str> {
+    let mut it = all.split(':');
+    let (a, b) = (it.next(), it.next());
+    it.chain(a).chain(b).collect()
+}
+
+pub fn long(all: Vec<String>) -> bool {
+    use std::cmp::Ordering::*;
+    fn limit() -> usize {
+        10
+    }
+    let is = match all.len().cmp(&limit()) {
+        Less | Equal => false,
+        Greater => true,
+    };
+    is && !all.is_empty()
+}
+"#;
+    let mut e = Engine::on(&[("Cargo.toml", "[package]\nname = \"cut\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"), ("src/lib.rs", code)]);
+    assert!(e.problems("src/lib.rs").is_empty());
+    let mut cut = |piece: &str| {
+        let (from, to) = (e.at("src/lib.rs", piece, 0), e.at("src/lib.rs", piece, piece.len()));
+        let a = e.actions("src/lib.rs", from, to, &[]);
+        let mut a = titled(&a, "Extract into function").clone();
+        a["data"]["newName"] = json!("made");
+        let r = e.answer("codeAction/resolve", a);
+        assert!(r["error"].is_null(), "{piece}: {}", r["error"]["message"]);
+        e.edited(&r["result"]["edit"], "src/lib.rs")
+    };
+    let new = cut("write!(out, \"{name}\");");
+    assert!(new.contains("    made(out, &name);") && new.contains("fn made(out: &mut String, name: &"), "{new}");
+    let new = cut("known.extend(items.map(|k| (k, ())));");
+    assert!(new.contains("fn made<") && new.contains("I: Iterator<Item = K>"), "{new}");
+    let new = cut("let (a, b) = (it.next(), it.next());");
+    assert!(new.contains("-> (Option<&'b str>, Option<&'b str>)") && !new.contains("'a"), "{new}");
+    let new = cut("let is = match all.len().cmp(&limit()) {\n        Less | Equal => false,\n        Greater => true,\n    };");
+    // It stands beside `limit`.
+    assert!(new.find("fn made(").unwrap() < new.find("fn limit(").unwrap() && new.contains("let is = made("), "{new}");
+}
+
+#[test]
+fn a_derive_that_names_variables_after_fields_hides_none() {
+    let derive = r#"use proc_macro::{TokenStream, TokenTree};
+#[proc_macro_derive(Parse)]
+pub fn parse(item: TokenStream) -> TokenStream {
+    let mut all = item.into_iter();
+    let name = all.by_ref().find(|t| t.to_string() == "Opts").unwrap();
+    let Some(TokenTree::Group(g)) = all.last() else { panic!() };
+    let field = g.stream().into_iter().find(|t| t.to_string() == "count").unwrap();
+    // The field's own span, as clap has it.
+    let one = |t: &TokenTree| TokenStream::from(t.clone());
+    let text = |t: &str| t.parse::<TokenStream>().unwrap();
+    let body = [text("let"), one(&field), text("= 1; Self"), group([one(&field)].into_iter().collect())].into_iter().collect();
+    [text("impl"), one(&name), group([text("pub fn parse() -> Self"), group(body)].into_iter().collect())].into_iter().collect()
+}
+fn group(t: TokenStream) -> TokenStream {
+    TokenTree::from(proc_macro::Group::new(proc_macro::Delimiter::Brace, t)).into()
+}
+"#;
+    let mut e = Engine::on(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nderive = { path = \"derive\" }\n",
+        ),
+        ("derive/Cargo.toml", "[package]\nname = \"derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("derive/src/lib.rs", derive),
+        (
+            "src/main.rs",
+            "#[derive(derive::Parse)]\nstruct Opts {\n    count: u32,\n}\nfn main() {\n    let o = Opts::parse();\n    println!(\"{}\", o.count);\n}\n",
+        ),
+    ]);
+    assert_eq!(e.problems("src/main.rs"), Vec::<String>::new());
+    let mut p = e.place("src/main.rs", "count: u32", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&r), ["src/main.rs:7"]);
+    let mut p = e.place("src/main.rs", "count: u32", 0);
+    p["newName"] = json!("times");
+    let r = e.ask("textDocument/rename", p);
+    let new = e.edited(&r, "src/main.rs");
+    assert!(new.contains("    times: u32") && new.contains("o.times"), "{new}");
+}

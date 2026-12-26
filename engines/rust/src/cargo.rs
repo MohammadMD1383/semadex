@@ -235,9 +235,14 @@ impl Report {
 
     /// Errors that another report doesn't have. Lines move, so they are told apart by their words.
     pub fn errors_since(&self, before: &Report) -> Vec<(PathBuf, Problem)> {
+        self.new_since(before, |p| p.lsp["severity"] == json!(1))
+    }
+
+    /// Those that `before` lacks, of the wanted ones.
+    pub fn new_since(&self, before: &Report, wanted: impl Fn(&Problem) -> bool) -> Vec<(PathBuf, Problem)> {
         let errors = |r: &'_ Report| -> Vec<(PathBuf, Problem)> {
             let all = r.problems.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p)));
-            all.filter(|(_, p)| p.lsp["severity"] == json!(1)).map(|(f, p)| (f.clone(), p.clone())).collect()
+            all.filter(|(_, p)| wanted(p)).map(|(f, p)| (f.clone(), p.clone())).collect()
         };
         let mut old: Vec<String> = errors(before).into_iter().map(|(_, p)| p.head).collect();
         let mut new = errors(self);
@@ -775,7 +780,17 @@ impl Workspace {
     }
 
     fn run_one(&self, meta: &Value, settings: &Settings) -> Result<Report, Value> {
+        let (r, crashed) = self.run_once(meta, settings, false)?;
+        if crashed { Ok(self.run_once(meta, settings, true)?.0) } else { Ok(r) }
+    }
+
+    /// The second value says that the compiler crashed. `fresh` leaves out what it kept from the last time, which is
+    /// what it mostly stumbles over.
+    fn run_once(&self, meta: &Value, settings: &Settings, fresh: bool) -> Result<(Report, bool), Value> {
         let mut c = self.check_command(settings, &self.root);
+        if fresh {
+            c.env("CARGO_INCREMENTAL", "0");
+        }
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| failure(format!("could not run cargo: {e}")))?;
         let mut err = child.stderr.take().expect("piped");
@@ -786,10 +801,14 @@ impl Workspace {
         });
         let lines = BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok);
         let mut r = Collector { root: &self.root, report: Report::default(), done: HashSet::new() };
-        lines.for_each(|l| r.line(&l));
+        let mut crashed = false;
+        lines.for_each(|l| {
+            crashed |= is_crash(&String::from_utf8_lossy(&l));
+            r.line(&l);
+        });
         let status = child.wait().map_err(failure)?;
         let stderr = stderr.join().unwrap_or_default();
-        r.finish(meta, status.success(), &stderr)
+        Ok((r.finish(meta, status.success(), &stderr)?, crashed))
     }
 
     /// `cargo check` of everything, in the workspace's folder or a copy of it.
@@ -810,6 +829,11 @@ impl Workspace {
     pub fn learn(&self, generation: u64, r: Report) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, Instant::now(), Arc::new(r)));
     }
+}
+
+/// Whether Cargo tells here that the compiler crashed.
+pub fn is_crash(line: &str) -> bool {
+    line.contains("\"message\":\"the compiler unexpectedly panicked")
 }
 
 /// What a finished `cargo check` in the folder `root` printed.

@@ -16,7 +16,9 @@ mod child;
 mod coverage;
 mod debug;
 mod graph;
+mod keeps;
 mod manifest;
+mod mend;
 
 mod builds;
 mod early;
@@ -962,7 +964,37 @@ impl Engine {
                 }
             }
         }
+        self.refuse_changed_meaning(&file, p, &mut out);
         Ok(json!(out))
+    }
+
+    /// Takes back offers whose result compiles but does something else.
+    fn refuse_changed_meaning(self: &Arc<Self>, file: &Path, p: &Value, out: &mut [Value]) {
+        let Ok(content) = self.content(file) else { return };
+        let at = |k: &str| text::offset(&content, &p["range"][k]);
+        let drops = |t: &str| {
+            let is = |f: PathBuf| {
+                let text = std::fs::read_to_string(f).unwrap_or_default();
+                text.lines().any(|l| l.contains("Drop for ") && l.split(|c: char| !text::is_name_char(c)).any(|w| w == t))
+            };
+            let rust = |f: &PathBuf| f.extension().is_some_and(|e| e == "rs");
+            t.starts_with(char::is_uppercase) && text::files_below(self.root()).filter(rust).any(is)
+        };
+        let types = keeps::Types { kind: &|at| self.kind_at(file, &content, at), drops: &drops };
+        for a in out.iter_mut() {
+            let why = if a["title"].as_str().is_some_and(|t| t == "Inline variable" || t.starts_with("Inline `")) {
+                keeps::inlined(&content, name_start(&content, &p["range"]["start"]), &types)
+            } else if a["data"]["id"] == json!("extract_function") {
+                keeps::extracted(&content, at("start")..at("end"), &types)
+            } else if a["data"]["id"] == json!("extract_variable") {
+                keeps::taken_out(&content, at("start")..at("end"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                a["disabled"] = json!({"reason": why});
+            }
+        }
     }
 
     /// Whether the name at a place is declared in this project.
@@ -1185,6 +1217,7 @@ impl Engine {
             ours.or(action["data"]["file"].as_str()).or(action["data"]["test"]["textDocument"]["uri"].as_str()).and_then(text::path_of);
         // What can't be compared is only looked at.
         let plainer = action["data"]["test"].is_object().then(|| self.written_test(action.clone(), false)).transpose()?;
+        let extracted = action["data"]["id"] == json!("extract_function");
         let mut a = self.resolve_only(action)?;
         let Some(w) = near.and_then(|f| self.workspace(&f)) else { return Ok(a) };
         let content = |f: &Path| self.content(f).ok();
@@ -1196,12 +1229,18 @@ impl Engine {
         }
         let before = self.report(&w)?;
         if let Some(b) = plainer
-            && let trial::Outcome::Bad(_) = trial::compile(&w, &before, self.root(), texts.clone())
+            && let trial::Outcome::Bad(_) = trial::compile(&w, &before, self.root(), texts.clone(), &|_, _, _| None)
         {
             a = b;
             texts = trial::texts(&a["edit"], content).unwrap_or_default();
         }
-        match trial::compile(&w, &before, self.root(), texts.clone()) {
+        let olds: HashMap<PathBuf, String> = texts.keys().filter_map(|f| Some((f.clone(), content(f)?))).collect();
+        let mend = |f: &Path, now: &str, problems: &[&cargo::Problem]| {
+            let old = olds.get(f).filter(|_| extracted)?;
+            let kind = |at: usize| self.kind_at(f, old, at);
+            mend::Extracted { old, kind: &kind }.mended(now, problems)
+        };
+        match trial::compile(&w, &before, self.root(), texts.clone(), &mend) {
             trial::Outcome::Good(more, report) => {
                 if more != texts {
                     a["edit"] = trial::leading_to(&a["edit"], &more, content);
@@ -1216,6 +1255,13 @@ impl Engine {
             trial::Outcome::Unknown(why) => self.left_out(&format!("this change was not compiled before it was shown: {why}")),
         }
         Ok(a)
+    }
+
+    /// The type of a variable.
+    fn kind_at(self: &Arc<Self>, file: &Path, content: &str, at: usize) -> Option<String> {
+        let p = json!({"textDocument": {"uri": text::uri(file)}, "position": text::position(content, at)});
+        let h = self.asked("textDocument/hover", p).ok()?;
+        mend::kind_in(h["contents"]["value"].as_str()?, text::word_at(content, at))
     }
 
     fn resolve_only(self: &Arc<Self>, action: Value) -> Answer {

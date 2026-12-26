@@ -689,8 +689,8 @@ Known gaps:
 
 - Refactorings other than a rename see one set of features and one platform. They are compiled for all `builds` before
   they are shown, and refused if one of them breaks.
-- About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
-  are not known at the new place. The refusal has the compiler's words.
+- About one in ten refactorings is refused, mostly because of the borrow checker or because the result would run code
+  another number of times or in another order. The refusal has the compiler's words or the reason.
 - With `rust-project.json`, libraries and their build variables are as exact as that file is, and code that the other
   build tool generates has to be there. A library that doesn't compile is named. Write the file again when dependencies change.
 - LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with

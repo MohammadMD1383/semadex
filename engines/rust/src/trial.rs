@@ -19,7 +19,10 @@ const WRAPPER: &str = "/usr/bin/env";
 /// A change is shown without having been compiled when that takes longer.
 const LIMIT: Duration = Duration::from_secs(120);
 /// So many times something is added to a change to make it compile.
-const ROUNDS: usize = 4;
+const ROUNDS: usize = 8;
+
+/// Mends a file with these problems: its path, its text and what the compiler says.
+pub type Mend<'a> = &'a dyn Fn(&Path, &str, &[&cargo::Problem]) -> Option<String>;
 
 /// Files with the text they are to have.
 pub type Texts = BTreeMap<PathBuf, String>;
@@ -87,25 +90,44 @@ pub fn leading_to(edit: &Value, texts: &Texts, content: impl Fn(&Path) -> Option
 }
 
 /// Compiles the project with these texts. What only lacks an import gets it.
-pub fn compile(w: &Workspace, before: &Report, root: &Path, mut texts: Texts) -> Outcome {
+pub fn compile(w: &Workspace, before: &Report, root: &Path, mut texts: Texts, mend: Mend) -> Outcome {
     let end = Instant::now() + LIMIT;
     let mut left = usize::MAX;
     let mut broken = Vec::new();
+    let (mut seen, mut mended) = (Vec::new(), false);
+    let mut tidy: Option<(Texts, Report)> = None;
     for round in 0..=ROUNDS {
         let now = match run(w, root, &texts, end) {
             Ok(r) => r,
-            Err(why) => return Outcome::Unknown(why),
+            Err(why) => {
+                return match tidy {
+                    Some((texts, report)) => Outcome::Good(texts, Box::new(report)),
+                    None => Outcome::Unknown(why),
+                };
+            }
         };
         let new = now.errors_since(before);
         if new.is_empty() {
-            return Outcome::Good(texts, Box::new(now));
+            // An import or a `mut` that nothing needs is left out, once.
+            let better = if tidy.is_none() { tidied(&now, before, &texts) } else { None };
+            let Some(better) = better.filter(|_| round < ROUNDS) else { return Outcome::Good(texts, Box::new(now)) };
+            tidy = Some((std::mem::replace(&mut texts, better), now));
+            continue;
+        }
+        if let Some((texts, report)) = tidy {
+            return Outcome::Good(texts, Box::new(report));
         }
         // What was added has to help.
-        if new.len() >= left && round > 0 {
+        let said = told(&new, root);
+        if new.len() >= left && round > 0 && (!mended || seen.contains(&said)) {
             break;
         }
+        seen.push(said.clone());
+        // The first words are the ones about what was asked for.
+        if broken.is_empty() || new.len() < left {
+            broken = said;
+        }
         left = new.len();
-        broken = told(&new, root);
         let mut missing: BTreeMap<&Path, Vec<Value>> = BTreeMap::new();
         for (f, p) in &new {
             // Only code that came into a file can lack something there.
@@ -120,8 +142,21 @@ pub fn compile(w: &Workspace, before: &Report, root: &Path, mut texts: Texts) ->
                 }
             }
         }
-        if missing.is_empty() {
+        let mut better = Texts::new();
+        for (f, now) in &texts {
+            let of_file: Vec<&cargo::Problem> = new.iter().filter(|(n, _)| n == f).map(|(_, p)| p).collect();
+            if let Some(t) = mend(f, now, &of_file).filter(|_| !of_file.is_empty()) {
+                better.insert(f.clone(), t);
+            }
+        }
+        mended = !better.is_empty();
+        if missing.is_empty() && !mended {
             break;
+        }
+        // The places of what is missing are those of the text before it was mended.
+        if mended {
+            texts.extend(better);
+            continue;
         }
         for (f, edits) in missing {
             if let Some(t) = texts.get_mut(f) {
@@ -130,6 +165,24 @@ pub fn compile(w: &Workspace, before: &Report, root: &Path, mut texts: Texts) ->
         }
     }
     Outcome::Bad(broken)
+}
+
+/// The texts without what the compiler finds needless in them since the change.
+fn tidied(now: &Report, before: &Report, texts: &Texts) -> Option<Texts> {
+    let needless = |p: &cargo::Problem| ["unused_imports", "unused_mut"].iter().any(|c| p.lsp["code"] == json!(c));
+    let mut edits: BTreeMap<&PathBuf, Vec<Value>> = BTreeMap::new();
+    let all = now.new_since(before, needless);
+    for (_, p) in &all {
+        let Some(fix) = p.fixes.first().filter(|f| f.sure && f.edits.iter().all(|e| texts.contains_key(&e.0))) else { continue };
+        for (f, range, new) in &fix.edits {
+            edits.entry(f).or_default().push(json!({"range": range, "newText": new}));
+        }
+    }
+    let mut out = texts.clone();
+    for (f, edits) in &edits {
+        out.insert((*f).clone(), applied(&texts[*f], edits));
+    }
+    (!edits.is_empty()).then_some(out)
 }
 
 fn told(new: &[(PathBuf, cargo::Problem)], root: &Path) -> Vec<String> {
@@ -163,9 +216,18 @@ fn run(w: &Workspace, root: &Path, texts: &Texts, end: Instant) -> Result<Report
     let (_, mirrored, _) = finish(c, end).map_err(said)?;
     let mirrored = serde_json::from_str(&mirrored).unwrap_or(Value::Null);
     let one = |settings: &cargo::Settings| {
-        let mut c = w.check_command(settings, &there);
-        c.env("RUSTC_WORKSPACE_WRAPPER", WRAPPER).env("CARGO_TARGET_DIR", &target).env("GIT_OPTIONAL_LOCKS", "0");
-        let (ok, out, err) = finish(c, end).map_err(|_| failure("compiling it takes too long"))?;
+        let run = |fresh: bool| {
+            let mut c = w.check_command(settings, &there);
+            c.env("RUSTC_WORKSPACE_WRAPPER", WRAPPER).env("CARGO_TARGET_DIR", &target).env("GIT_OPTIONAL_LOCKS", "0");
+            if fresh {
+                c.env("CARGO_INCREMENTAL", "0");
+            }
+            finish(c, end).map_err(|_| failure("compiling it takes too long"))
+        };
+        let (mut ok, mut out, mut err) = run(false)?;
+        if out.lines().any(cargo::is_crash) {
+            (ok, out, err) = run(true)?;
+        }
         cargo::read_report(&there, &mirrored, out.lines(), ok, &err)
     };
     let r = w.every_build(&meta, one).map_err(said)?;
