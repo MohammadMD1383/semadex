@@ -34,6 +34,8 @@ struct Body {
     labels: HashMap<Vec<u8>, Vec<u32>>,
     gotos: Vec<(Span, Vec<u8>, Vec<u32>)>,
     loops: Vec<u32>,
+    /// Those of them that are `finally` blocks.
+    finals: HashSet<u32>,
     statics: HashSet<Vec<u8>>,
     returns_reference: bool,
     /// A function that is no method and no closure: `self` means nothing there.
@@ -127,6 +129,37 @@ fn names_class(e: &Expression<'_>) -> bool {
     }
 }
 
+/// Whether some of the arguments of a call are left for later: `f(?, 1)`.
+fn has_placeholder(e: &Expression<'_>) -> bool {
+    struct Placeholders(bool);
+    impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Placeholders {
+        fn walk_in_partial_argument_list(&mut self, a: &'ast PartialArgumentList<'arena>, _: &mut ()) {
+            self.0 |= a.arguments.iter().any(|a| matches!(a, PartialArgument::Placeholder(_) | PartialArgument::NamedPlaceholder(_)));
+        }
+    }
+    let mut p = Placeholders(false);
+    p.walk_expression(e, &mut ());
+    p.0
+}
+
+/// Whether something in a list that is filled gets a reference: `[&$a] = $b`.
+fn takes_references(e: &Expression<'_>) -> bool {
+    elements(e).is_some_and(|all| {
+        all.iter().any(|e| {
+            let value = match e {
+                ArrayElement::KeyValue(kv) => kv.value,
+                ArrayElement::Value(v) => v.value,
+                _ => return false,
+            };
+            referred(value).is_some() || takes_references(value)
+        })
+    })
+}
+
+fn is_this(e: &Expression<'_>) -> bool {
+    matches!(e, Expression::Variable(Variable::Direct(v)) if v.name == b"$this")
+}
+
 fn is_name(e: &Expression<'_>) -> bool {
     matches!(e, Expression::Identifier(_) | Expression::Self_(_) | Expression::Static(_) | Expression::Parent(_) | Expression::ConstantAccess(_))
 }
@@ -161,7 +194,7 @@ impl Refused {
         }
         match e {
             Expression::Variable(_) | Expression::Access(Access::StaticProperty(_)) => {}
-            Expression::Access(Access::Property(p)) => self.changed(p.object),
+            Expression::Access(Access::Property(p)) => self.changed_object(p.object),
             Expression::ArrayAccess(a) => self.changed(a.array),
             Expression::ArrayAppend(a) => {
                 self.written.insert(a.span());
@@ -174,15 +207,24 @@ impl Refused {
     }
 
     /// Something that gets a new value inside.
+    fn changed_object(&mut self, e: &Expression<'_>) {
+        match e {
+            Expression::ConstantAccess(_) | Expression::Access(Access::ClassConstant(_)) => self.needs(e, PHPVersion::PHP86, "A change of an object in a constant"),
+            Expression::ArrayAccess(a) => self.changed_object(a.array),
+            _ => self.changed(e),
+        }
+    }
+
     fn changed(&mut self, e: &Expression<'_>) {
         match e {
             Expression::Variable(_) | Expression::Access(Access::StaticProperty(_)) | Expression::Call(_) => {}
-            Expression::Access(Access::Property(p)) => self.changed(p.object),
+            Expression::Access(Access::Property(p)) => self.changed_object(p.object),
             Expression::ArrayAccess(a) => self.changed(a.array),
             Expression::ArrayAppend(a) => {
                 self.written.insert(a.span());
                 self.changed(a.array);
             }
+            Expression::Pipe(_) => {}
             Expression::Parenthesized(p) => self.changed(p.expression),
             _ => self.report(e, TEMPORARY),
         }
@@ -196,10 +238,19 @@ impl Refused {
             return;
         };
         self.taken_apart.insert(e.span());
-        for e in all.iter() {
-            match e {
-                ArrayElement::KeyValue(kv) => self.assigned(kv.value),
-                ArrayElement::Value(v) => self.assigned(v.value),
+        if matches!(e, Expression::LegacyArray(_)) {
+            self.report(e, "Cannot assign to array(), use [] instead");
+        }
+        let has_keys = all.iter().any(|e| matches!(e, ArrayElement::KeyValue(_)));
+        for element in all.iter() {
+            match element {
+                ArrayElement::KeyValue(KeyValueArrayElement { value, .. }) | ArrayElement::Value(ValueArrayElement { value, .. }) => {
+                    if matches!((e, value), (Expression::List(_), Expression::Array(_)) | (Expression::Array(_), Expression::List(_))) {
+                        self.report(value, "Cannot mix [] and list()");
+                    }
+                    self.assigned(value);
+                }
+                ArrayElement::Missing(m) if has_keys => self.report(m, "Cannot use empty array entries in keyed array assignment"),
                 ArrayElement::Variadic(v) => self.report(v, "Spread operator is not supported in assignments"),
                 ArrayElement::Missing(_) => {}
             }
@@ -242,7 +293,9 @@ impl Refused {
 
     fn constant(&mut self, e: &Expression<'_>) {
         // What only newer versions allow is told by what the project's version is.
-        if !e.is_constant(&PHPVersion::PHP86, true) {
+        if has_placeholder(e) {
+            self.needs(e, PHPVersion::PHP86, "A call with '?' in a constant expression");
+        } else if !e.is_constant(&PHPVersion::PHP86, true) {
             self.report(e, NOT_CONSTANT);
         } else if let Some(since) = SINCE.into_iter().find(|v| e.is_constant(v, true)) {
             self.needs(e, since, "This constant expression");
@@ -271,9 +324,12 @@ impl Refused {
 
     /// `strict_types` counts for a whole file, so nothing may come before it.
     fn strict_types<'x, 'arena: 'x>(&mut self, all: impl Iterator<Item = &'x Statement<'arena>>, mut first: bool) {
+        let mut is_tag = false;
         for s in all {
+            // PHP leaves out the end of the line after `?>`.
+            let after_tag = std::mem::replace(&mut is_tag, matches!(s, Statement::ClosingTag(_)));
             match s {
-                Statement::OpeningTag(_) => {}
+                Statement::OpeningTag(_) | Statement::ClosingTag(_) => {}
                 Statement::Declare(d) => {
                     let strict = d.items.iter().find(|i| i.name.value.eq_ignore_ascii_case(b"strict_types"));
                     if let Some(i) = strict {
@@ -289,7 +345,7 @@ impl Refused {
                     self.strict_types(n.statements().iter(), false);
                 }
                 // A line such as `#!/usr/bin/env php`.
-                Statement::Inline(i) if first && i.value.starts_with(b"#!") => {}
+                Statement::Inline(i) if first && (i.value.starts_with(b"#!") || (after_tag && [b"\n".as_slice(), b"\r\n"].contains(&i.value))) => {}
                 Statement::Noop(_) => {}
                 _ => first = false,
             }
@@ -297,6 +353,9 @@ impl Refused {
     }
 
     fn import(&mut self, kind: Symbol, prefix: Option<&Identifier<'_>>, item: &UseItem<'_>) {
+        if prefix.is_some() && matches!(item.name, Identifier::FullyQualified(_)) {
+            self.report(&item.name, "A name inside of {} can't begin with a backslash");
+        }
         let mut full = prefix.map(|p| [p.value().trim_ascii_start(), b"\\"].concat()).unwrap_or_default();
         full.extend_from_slice(item.name.value());
         let full = full.strip_prefix(b"\\").unwrap_or(&full).to_vec();
@@ -357,7 +416,8 @@ impl Refused {
                 Statement::Namespace(n) => self.outermost(n.statements().iter()),
                 Statement::Use(u) => drop(self.outer.insert(u.span())),
                 Statement::Constant(c) => drop(self.outer.insert(c.span())),
-                Statement::OpeningTag(_) | Statement::ClosingTag(_) | Statement::Declare(_) | Statement::Noop(_) | Statement::HaltCompiler(_) => {}
+                Statement::HaltCompiler(_) => break,
+                Statement::OpeningTag(_) | Statement::ClosingTag(_) | Statement::Declare(_) | Statement::Noop(_) => {}
                 Statement::Inline(i) if i.value.trim_ascii().is_empty() || i.value.starts_with(b"#!") => {}
                 s if has_blocks => self.report(s, "No code may exist outside of namespace {}"),
                 _ => {}
@@ -385,7 +445,8 @@ impl Refused {
         for (at, name, from) in &f.gotos {
             match f.labels.get(name) {
                 None => self.report(at, format!("'goto' to undefined label '{}'", String::from_utf8_lossy(name))),
-                Some(to) if !from.starts_with(to) => self.report(at, "'goto' into loop or switch statement is disallowed"),
+                Some(to) if !from.starts_with(to) => self.report(at, "'goto' into a loop, a switch or a finally block is disallowed"),
+                Some(to) if from[to.len()..].iter().any(|l| f.finals.contains(l)) => self.report(at, "'goto' out of a finally block is disallowed"),
                 Some(_) => {}
             }
         }
@@ -413,6 +474,50 @@ impl Refused {
         }
     }
 
+    fn names_in_text(&mut self, parts: &Sequence<'_, StringPart<'_>>) {
+        for p in parts {
+            if let StringPart::Expression(Expression::Variable(Variable::Indirect(v))) = p {
+                self.named_in_text(v.expression);
+            }
+        }
+    }
+
+    /// `${name}` in a text is a variable.
+    fn named_in_text(&mut self, e: &Expression<'_>) {
+        match e {
+            Expression::ArrayAccess(a) => self.named_in_text(a.array),
+            Expression::Identifier(i) => drop(self.outer.insert(i.span())),
+            Expression::ConstantAccess(c) => drop(self.outer.insert(c.name.span())),
+            _ => {}
+        }
+    }
+
+    /// `break` and `continue` leave the innermost loops, but no `finally`.
+    fn left(&mut self, at: &impl HasSpan, level: Option<&Expression<'_>>) {
+        let levels = match level {
+            Some(Expression::Literal(Literal::Integer(i))) => i.value.unwrap_or(1),
+            _ => 1,
+        };
+        let Some(f) = self.functions.last() else { return };
+        let mut open = f.loops.iter().rev();
+        let is_out = (0..levels).any(|_| open.next().is_some_and(|l| f.finals.contains(l)));
+        if is_out && f.loops.iter().any(|l| !f.finals.contains(l)) {
+            self.report(at, "jump out of a finally block is disallowed");
+        }
+    }
+
+    /// Newer versions have functions with the names of keywords.
+    fn called(&mut self, function: &Expression<'_>) {
+        let Expression::Identifier(Identifier::Local(i)) = function else { return };
+        let since = match i.value.to_ascii_lowercase().as_slice() {
+            b"clone" => PHPVersion::PHP85,
+            b"exit" | b"die" => PHPVersion::PHP84,
+            _ => return,
+        };
+        self.outer.insert(i.span);
+        self.needs(i, since, "This as a function");
+    }
+
     fn printed<'arena>(&mut self, at: &impl HasSpan, values: &TokenSeparatedSequence<'arena, &'arena Expression<'arena>>) {
         if values.is_empty() || values.has_trailing_token() {
             self.report(at, "echo needs an expression here");
@@ -425,6 +530,14 @@ impl Refused {
             self.report(e, "Cannot take reference of a nullsafe chain");
         }
         self.appended(e);
+    }
+
+    fn yielded(&mut self, e: &Expression<'_>) {
+        if self.functions.last().is_some_and(|f| f.returns_reference) {
+            self.returned(e);
+        } else {
+            self.appended(e);
+        }
     }
 
     fn enter(&mut self, returns_reference: bool) {
@@ -442,7 +555,9 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         self.imported.clear();
         self.named.clear();
         // PHP 8 takes any word there.
-        if let Some(Identifier::Local(i)) = &n.name {
+        if let Some(Identifier::Local(i)) = &n.name
+            && !i.value.eq_ignore_ascii_case(b"namespace")
+        {
             self.outer.insert(i.span);
         }
     }
@@ -450,6 +565,39 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         if let Some(f) = self.functions.last_mut() {
             f.gotos.push((g.label.span, g.label.value.to_vec(), f.loops.clone()));
         }
+    }
+    fn walk_in_break(&mut self, b: &'ast Break<'arena>, _: &mut ()) {
+        self.left(b, b.level);
+    }
+    fn walk_in_continue(&mut self, c: &'ast Continue<'arena>, _: &mut ()) {
+        self.left(c, c.level);
+    }
+    fn walk_in_try_finally_clause(&mut self, _: &'ast TryFinallyClause<'arena>, _: &mut ()) {
+        self.enter_loop();
+        let id = self.loops;
+        if let Some(f) = self.functions.last_mut() {
+            f.finals.insert(id);
+        }
+    }
+    fn walk_out_try_finally_clause(&mut self, _: &'ast TryFinallyClause<'arena>, _: &mut ()) {
+        self.leave_loop();
+    }
+    fn walk_in_list(&mut self, l: &'ast List<'arena>, _: &mut ()) {
+        if !self.taken_apart.contains(&l.span()) {
+            self.report(l, "Cannot use list() as standalone expression");
+        }
+    }
+    fn walk_in_braced_expression_string_part(&mut self, p: &'ast BracedExpressionStringPart<'arena>, _: &mut ()) {
+        self.named_in_text(p.expression);
+    }
+    fn walk_in_interpolated_string(&mut self, s: &'ast InterpolatedString<'arena>, _: &mut ()) {
+        self.names_in_text(&s.parts);
+    }
+    fn walk_in_shell_execute_string(&mut self, s: &'ast ShellExecuteString<'arena>, _: &mut ()) {
+        self.names_in_text(&s.parts);
+    }
+    fn walk_in_function_partial_application(&mut self, c: &'ast FunctionPartialApplication<'arena>, _: &mut ()) {
+        self.called(c.function);
     }
     fn walk_in_for(&mut self, _: &'ast For<'arena>, _: &mut ()) {
         self.enter_loop();
@@ -484,6 +632,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         }
     }
     fn walk_in_document_string(&mut self, d: &'ast DocumentString<'arena>, _: &mut ()) {
+        self.names_in_text(&d.parts);
         self.is_nowdoc = d.kind == DocumentKind::Nowdoc;
     }
     fn walk_out_document_string(&mut self, _: &'ast DocumentString<'arena>, _: &mut ()) {
@@ -512,6 +661,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         }
     }
     fn walk_in_function_call(&mut self, c: &'ast FunctionCall<'arena>, _: &mut ()) {
+        self.called(c.function);
         if matches!(c.function, Expression::Literal(Literal::Integer(_) | Literal::Float(_))) {
             self.report(c.function, "A number can't be called");
         }
@@ -545,6 +695,11 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         }
     }
     fn walk_in_plain_property(&mut self, p: &'ast PlainProperty<'arena>, _: &mut ()) {
+        if let Some(Hint::Nullable(n)) = &p.hint
+            && matches!(n.hint, Hint::Static(_))
+        {
+            self.report(n, "Property type cannot be static");
+        }
         if p.modifiers.is_empty() && p.var.is_none() {
             self.report(p, "A property needs 'public', 'protected', 'private' or another modifier");
         }
@@ -596,6 +751,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
     fn walk_in_constant_access(&mut self, c: &'ast ConstantAccess<'arena>, _: &mut ()) {
         if let Identifier::Local(i) = &c.name
             && i.value.eq_ignore_ascii_case(b"readonly")
+            && !self.outer.contains(&i.span)
         {
             self.keyword(i, &["readonly"]);
         }
@@ -655,6 +811,13 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
             Hint::Self_(k) => self.without_class(k, "self"),
             Hint::Static(k) => self.without_class(k, "static"),
             Hint::Parent(k) => self.without_class(k, "parent"),
+            Hint::Identifier(i) if !matches!(i, Identifier::Local(_)) => {
+                let shown = String::from_utf8_lossy(i.value()).to_ascii_lowercase();
+                let name = shown.strip_prefix("namespace\\").or_else(|| shown.strip_prefix('\\')).unwrap_or_default();
+                if ["int", "string", "bool", "float", "iterable", "void", "never", "object", "mixed", "null", "false", "true", "static", "self", "parent"].contains(&name) {
+                    self.report(h, format!("Type declaration '{name}' must be unqualified"));
+                }
+            }
             Hint::Nullable(n) if matches!(n.hint, Hint::Null(_)) => self.report(h, "null cannot be marked as nullable"),
             _ => {}
         }
@@ -753,6 +916,9 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
             }
         }
         self.enter(f.ampersand.is_some());
+        if let (Some(u), Some(body)) = (&f.use_clause, self.functions.last_mut()) {
+            body.statics.extend(u.variables.iter().map(|v| v.variable.name.to_vec()));
+        }
     }
     fn walk_out_closure(&mut self, _: &'ast Closure<'arena>, _: &mut ()) {
         self.leave();
@@ -763,9 +929,13 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
             self.report(y, "The 'yield' expression can only be used inside a function");
         }
         match y {
-            Yield::Value(v) => v.value.iter().for_each(|v| self.appended(v)),
-            Yield::Pair(p) => self.appended(p.value),
-            Yield::From(_) => {}
+            Yield::Value(v) => v.value.iter().for_each(|v| self.yielded(v)),
+            Yield::Pair(p) => self.yielded(p.value),
+            Yield::From(f) => {
+                if self.functions.last().is_some_and(|f| f.returns_reference) {
+                    self.report(f, "Cannot use \"yield from\" inside a by-reference generator");
+                }
+            }
         }
     }
 
@@ -802,6 +972,16 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
     }
 
     fn walk_in_assignment(&mut self, a: &'ast Assignment<'arena>, _: &mut ()) {
+        if takes_references(a.lhs) {
+            if is_nullsafe(a.rhs) {
+                self.report(a.rhs, "Cannot take reference of a nullsafe chain");
+            } else if matches!(a.rhs, Expression::Array(_) | Expression::LegacyArray(_) | Expression::Literal(_) | Expression::ConstantAccess(_) | Expression::Access(Access::ClassConstant(_))) {
+                self.report(a.rhs, "Cannot assign reference to non referenceable value");
+            }
+        }
+        if let Some(Expression::ConstantAccess(_) | Expression::Access(Access::ClassConstant(_))) = referred(a.rhs) {
+            self.report(a.rhs, "Cannot assign reference to non referenceable value");
+        }
         if elements(a.lhs).is_some() && referred(a.rhs).is_some() {
             self.report(a.rhs, "Write the reference inside the list: [&$a] = $b");
         }
@@ -879,6 +1059,9 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         };
         self.enter_loop();
         self.assigned(value);
+        if referred(value).is_some_and(is_this) {
+            self.report(value, "Cannot re-assign $this");
+        }
         if referred(value).is_some() {
             self.appended(f.expression);
         }
@@ -953,7 +1136,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
             }
             for i in p.items.iter() {
                 if let PropertyItem::Concrete(c) = i {
-                    self.report(c.value, format!("Readonly property {} cannot have a default value", String::from_utf8_lossy(c.variable.name)));
+                    self.needs(c.value, PHPVersion::PHP86, "A default value of a readonly property");
                 }
             }
         }

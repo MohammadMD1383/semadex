@@ -6133,7 +6133,7 @@ index 1d0722c..e3736b4 100644
  
      // Names in use: the caller's, the body's own, and what other inlines
 diff --git a/src/code_actions/inline_variable.rs b/src/code_actions/inline_variable.rs
-index fe24d82..79b4f68 100644
+index fe24d82..53c7dd1 100644
 --- a/src/code_actions/inline_variable.rs
 +++ b/src/code_actions/inline_variable.rs
 @@ -313,6 +313,16 @@ fn plan_reads(
@@ -6224,6 +6224,60 @@ index fe24d82..79b4f68 100644
      let is_whole = |expr: &Expression<'_>| {
          let s = expr.span();
          (s.start.offset, s.end.offset) == span
+@@ -813,7 +861,8 @@ impl Backend {
+         };
+         with_parsed_program(content, "inline_variable", |program, content| {
+             let assignment = plain_assignment_at(program, cursor)?;
+-            let info = assignment_info(&assignment);
++            let mut info = assignment_info(&assignment);
++            info.has_side_effects |= self.reads_by_running_code(uri, content, Node::Expression(assignment.value));
+             let scope_map = crate::scope_collector::build_scope_map_for_offset_with_resolver(
+                 program.statements.as_slice(),
+                 cursor,
+@@ -825,6 +874,43 @@ impl Backend {
+         })
+     }
+ 
++    /// Whether a property that `node` reads is one of `__get`, has a hook for reading, or isn't
++    /// known: reading it twice may then do something twice.
++    fn reads_by_running_code(&self, uri: &str, content: &str, node: Node<'_, '_>) -> bool {
++        let property = match &node {
++            Node::Closure(_) | Node::ArrowFunction(_) | Node::AnonymousClass(_) => return false,
++            Node::PropertyAccess(access) => Some(&access.property),
++            Node::NullSafePropertyAccess(access) => Some(&access.property),
++            _ => None,
++        };
++        if let Some(name) = property {
++            let position = offset_to_position(content, name.span().end.offset.saturating_sub(1) as usize);
++            let declared = self.resolve_definition(uri, content, position);
++            let is_plain = declared.first().is_some_and(|location| {
++                let uri = location.uri.to_string();
++                self.get_file_content(&uri).is_some_and(|content| {
++                    let at = position_to_byte_offset(&content, location.range.start) as u32;
++                    with_parsed_program(&content, "inline_variable_property", |program, _| {
++                        path_to(program, (at, at + 1)).iter().rev().find_map(|node| match node {
++                            Node::HookedProperty(_) => Some(false),
++                            Node::PlainProperty(_) => Some(true),
++                            Node::FunctionLikeParameter(p) => Some(p.hooks.is_none()),
++                            Node::Method(_) | Node::Class(_) => Some(false),
++                            _ => None,
++                        })
++                    })
++                    .unwrap_or(false)
++                })
++            });
++            if !is_plain {
++                return true;
++            }
++        }
++        let mut found = false;
++        node.visit_children(|child| found = found || self.reads_by_running_code(uri, content, child));
++        found
++    }
++
+     /// Collect "Inline Variable" code actions.
+     ///
+     /// This action is offered when the cursor is on a simple variable
 diff --git a/src/code_actions/introduce_parameter.rs b/src/code_actions/introduce_parameter.rs
 new file mode 100644
 index 0000000..f62040d
@@ -8419,10 +8473,10 @@ index e1c5f55..bcf4ad3 100644
          decl_offset: usize,
 diff --git a/src/code_actions/remove_parameter/signature.rs b/src/code_actions/remove_parameter/signature.rs
 new file mode 100644
-index 0000000..8937fd0
+index 0000000..cad1578
 --- /dev/null
 +++ b/src/code_actions/remove_parameter/signature.rs
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,366 @@
 +//! Change signature: a new parameter list for a function or method, and every call to match.
 +//!
 +//! Uses the declarations and calls that removing a parameter finds. Unlike that, it changes all of
@@ -8493,6 +8547,13 @@ index 0000000..8937fd0
 +    (parts[0].trim().to_string(), (parts.len() > 1).then(|| parts[1..].join("=").trim().to_string()))
 +}
 +
++/// The name of a parameter with the `&` and `...` before it, without its type.
++fn marked(head: &str) -> &str {
++    let name = head.rfind('$').unwrap_or(0);
++    let type_end = head[..name].trim_end_matches(['&', '.', ' ']).len();
++    head[type_end..].trim_start()
++}
++
 +/// Reads `$b, int $a, string $c = 'x'`, given the declaration there is now.
 +pub(super) fn wanted(list: &str, decl: &Declaration, content: &str) -> Result<Vec<Wanted>, String> {
 +    let list = list.trim();
@@ -8511,8 +8572,10 @@ index 0000000..8937fd0
 +        }
 +        let old = decl.params.iter().position(|p| p.name == name);
 +        let text = match old {
-+            // The name alone keeps the parameter as it is.
-+            Some(i) if part == format!("${name}") => now[i].clone(),
++            // The name alone keeps the parameter as it is, with or without its `&` and `...`.
++            Some(i) if part == format!("${name}") || (part == marked(&part) && part == marked(&halves(&now[i]).0)) => {
++                now[i].clone()
++            }
 +            _ => part.clone(),
 +        };
 +        if old.is_none() && value.is_none() && !head.contains("...") {
@@ -8775,6 +8838,9 @@ index 0000000..8937fd0
 +    fn a_variadic_parameter_keeps_its_arguments() {
 +        let php = "<?php\nfunction go($a, $b, ...$r) {}\ngo(1, 2, 3, 4);";
 +        assert_eq!(change(php, "go", "$b, $a, ...$r").unwrap(), "<?php\nfunction go($b, $a, ...$r) {}\ngo(2, 1, 3, 4);");
++        let typed = "<?php\nfunction go(int $a, array &$b, int ...$r) {}\ngo(1, $x, 3);";
++        assert_eq!(change(typed, "go", "&$b, $a, ...$r").unwrap(), "<?php\nfunction go(array &$b, int $a, int ...$r) {}\ngo($x, 1, 3);");
++        assert!(change(typed, "go", "$b, $a, $r").is_ok_and(|new| new.contains("array &$b, int $a, int ...$r")));
 +    }
 +}
 diff --git a/src/code_actions/replace_fqcn.rs b/src/code_actions/replace_fqcn.rs
@@ -14165,6 +14231,181 @@ index 0000000..04a452b
 +    );
 +    assert!(told.functions["f"].expected_returns.as_ref().unwrap().is_flags);
 +}
+diff --git a/src/references/dispatch.rs b/src/references/dispatch.rs
+index 3ec58f2..cdb41e9 100644
+--- a/src/references/dispatch.rs
++++ b/src/references/dispatch.rs
+@@ -11,7 +11,7 @@ use tower_lsp_server::gen_lsp_types::{Location, Position};
+ use crate::laravel;
+ use crate::references::push_location;
+ use crate::symbol_map::{DocblockMemberRef, SelfStaticParentKind, SymbolKind, SymbolSpan};
+-use crate::text_position::offset_to_position;
++use crate::text_position::{offset_to_position, position_to_byte_offset};
+ use crate::util::build_fqn;
+ 
+ impl Backend {
+@@ -253,7 +253,8 @@ impl Backend {
+         None
+     }
+ 
+-    /// Dispatch a symbol-map hit to the appropriate reference finder.
++    /// The references of a symbol. A promoted constructor parameter is a variable of the
++    /// constructor and a property at once, so asking for either half gives both.
+     pub(super) fn dispatch_symbol_references(
+         &self,
+         span: &SymbolSpan,
+@@ -261,6 +262,115 @@ impl Backend {
+         content: &str,
+         include_declaration: bool,
+         mode: ReferenceSearchMode,
++    ) -> Vec<Location> {
++        // From a use in the constructor: search from the declaration.
++        let declaration = match &span.kind {
++            SymbolKind::Variable { name } | SymbolKind::CompactVariable { name } => {
++                self.symbol_map_for(uri).and_then(|map| {
++                    let def = map.enclosing_parameter_for_use(name.as_str(), span.start)?;
++                    let at = def.token_range().0;
++                    (at != span.start && self.is_promoted_property_param(uri, at))
++                        .then(|| map.lookup(at).cloned())?
++                })
++            }
++            _ => None,
++        };
++        let span = declaration.as_ref().unwrap_or(span);
++        let is_property = match &span.kind {
++            SymbolKind::Variable { name } => {
++                self.lookup_var_def_kind_at(uri, name, span.start)
++                    == Some(crate::symbol_map::VarDefKind::Property)
++                    || self.is_promoted_property_param(uri, span.start)
++            }
++            SymbolKind::MemberAccess { is_method_call, .. } => !is_method_call,
++            SymbolKind::MemberDeclaration { is_method, .. } => !is_method,
++            _ => false,
++        };
++        if !is_property {
++            return self.symbol_references(span, uri, content, include_declaration, mode);
++        }
++        let mut locations = self.symbol_references(span, uri, content, true, mode);
++        let mut in_constructors = Vec::new();
++        locations.retain(|location| {
++            let at = location.uri.as_str();
++            let Some(map) = self.symbol_map_for(at) else {
++                return true;
++            };
++            let Some(source) = self.reference_file_content_arc(at) else {
++                return true;
++            };
++            let offset = position_to_byte_offset(&source, location.range.start) as u32;
++            let Some(found) = map.lookup(offset) else {
++                return true;
++            };
++            let SymbolKind::Variable { name } = &found.kind else {
++                return include_declaration
++                    || !matches!(found.kind, SymbolKind::MemberDeclaration { .. });
++            };
++            if self.is_promoted_property_param(at, found.start) {
++                in_constructors.extend(self.parameter_references(
++                    at,
++                    &source,
++                    name.as_str(),
++                    found.start,
++                    include_declaration,
++                ));
++                return include_declaration;
++            }
++            include_declaration
++                || self.lookup_var_def_kind_at(at, name, found.start)
++                    != Some(crate::symbol_map::VarDefKind::Property)
++        });
++        for location in in_constructors {
++            if !locations.contains(&location) {
++                locations.push(location);
++            }
++        }
++        locations
++    }
++
++    /// A variable's uses and, if it is a parameter, the labels that name it in calls.
++    fn parameter_references(
++        &self,
++        uri: &str,
++        content: &str,
++        name: &str,
++        span_start: u32,
++        include_declaration: bool,
++    ) -> Vec<Location> {
++        let mut locations =
++            self.find_variable_references(uri, content, name, span_start, include_declaration);
++        // A parameter is named from outside its own scope as well:
++        // every call that hands it a value by name writes its name as
++        // a label, and those labels are part of what renaming the
++        // parameter reaches.  A use of the parameter — including the
++        // declaration itself — resolves back to the token the label
++        // binds, so the search starts from there.
++        let parameter_declaration = self.symbol_map_for(uri).and_then(|map| {
++            let def = map.enclosing_parameter_for_use(name, span_start)?;
++            let source = map.source(content)?.text();
++            let function = identifier_at(source, map.named_function_of_parameter(def)?)?;
++            Some((def.token_range(), function.to_owned()))
++        });
++        if let Some((declaration_token, function)) = parameter_declaration {
++            locations.extend(self.find_parameter_label_references(
++                name,
++                &function,
++                uri,
++                declaration_token,
++            ));
++        }
++        locations
++    }
++
++    /// Dispatch a symbol-map hit to the appropriate reference finder.
++    fn symbol_references(
++        &self,
++        span: &SymbolSpan,
++        uri: &str,
++        content: &str,
++        include_declaration: bool,
++        mode: ReferenceSearchMode,
+     ) -> Vec<Location> {
+         let span_start = span.start;
+         match &span.kind {
+@@ -312,34 +422,7 @@ impl Backend {
+                         declaration_scope.flatten().as_ref(),
+                     );
+                 }
+-                let mut locations = self.find_variable_references(
+-                    uri,
+-                    content,
+-                    name,
+-                    span_start,
+-                    include_declaration,
+-                );
+-                // A parameter is named from outside its own scope as well:
+-                // every call that hands it a value by name writes its name as
+-                // a label, and those labels are part of what renaming the
+-                // parameter reaches.  A use of the parameter — including the
+-                // declaration itself — resolves back to the token the label
+-                // binds, so the search starts from there.
+-                let parameter_declaration = self.symbol_map_for(uri).and_then(|map| {
+-                    let def = map.enclosing_parameter_for_use(name.as_str(), span_start)?;
+-                    let source = map.source(content)?.text();
+-                    let function = identifier_at(source, map.named_function_of_parameter(def)?)?;
+-                    Some((def.token_range(), function.to_owned()))
+-                });
+-                if let Some((declaration_token, function)) = parameter_declaration {
+-                    locations.extend(self.find_parameter_label_references(
+-                        name.as_str(),
+-                        &function,
+-                        uri,
+-                        declaration_token,
+-                    ));
+-                }
+-                locations
++                self.parameter_references(uri, content, name, span_start, include_declaration)
+             }
+             SymbolKind::ServiceArgument {
+                 name,
 diff --git a/src/references/mod.rs b/src/references/mod.rs
 index 9550f46..bd219c5 100644
 --- a/src/references/mod.rs
@@ -16113,6 +16354,30 @@ index 0000000..8f56f29
 +        _ => (name, None),
 +    }
 +}
+diff --git a/src/rename/prepare.rs b/src/rename/prepare.rs
+index 34a3b70..5754d0d 100644
+--- a/src/rename/prepare.rs
++++ b/src/rename/prepare.rs
+@@ -277,6 +277,10 @@ impl Backend {
+                     self.lookup_var_def_kind_at(uri, name, span.start),
+                     Some(crate::symbol_map::VarDefKind::Property)
+                 ) || self.is_promoted_property_param(uri, span.start)
++                    || self.symbol_map_for(uri).is_some_and(|map| {
++                        map.enclosing_parameter_for_use(name, span.start)
++                            .is_some_and(|d| self.is_promoted_property_param(uri, d.token_range().0))
++                    })
+             }
+             SymbolKind::SelfStaticParent(crate::symbol_map::SelfStaticParentKind::This) => false,
+             _ => true,
+@@ -544,7 +548,7 @@ impl Backend {
+             let refusal = self
+                 .variable_name_conflict(&locations, new_name)
+                 .or_else(|| {
+-                    matches!(span.kind, SymbolKind::NamedArgument { .. })
++                    (!is_property)
+                         .then(|| self.promoted_property_conflict(&locations, new_name))
+                         .flatten()
+                 });
 diff --git a/src/rename/validate.rs b/src/rename/validate.rs
 index bf830ba..77834c5 100644
 --- a/src/rename/validate.rs

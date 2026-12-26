@@ -153,7 +153,12 @@ fn copy(text: &[u8], (start, end): (usize, usize), from: usize, out: &mut [u8], 
     let mut i = start;
     while i < end {
         let next = if i + 1 < end { text[i + 1] } else { 0 };
-        if text[i] == b'\\' && escapes.contains(&next) {
+        let is_name = |i: Option<&u8>| i.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        // `"rdb\$relations"` is one name.
+        if text[i] == b'\\' && next == b'$' && escapes.contains(&next) && i > start && is_name(text.get(i - 1)) && is_name(text.get(i + 2)) {
+            out[i - from..i + 2 - from].fill(b'_');
+            i += 2;
+        } else if text[i] == b'\\' && escapes.contains(&next) {
             out[i - from] = b' ';
             out[i + 1 - from] = if matches!(next, b'n' | b'r' | b't') { b' ' } else { next };
             i += 2;

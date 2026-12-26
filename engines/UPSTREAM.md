@@ -73,6 +73,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   (`unknown_callee_arguments` in `scope_collector`), `__get` below a class that isn't installed (`inheritance/member_types.rs`), the bytes
   of a string and offsets of objects (`forward_walk/array_assignment.rs`), `catch` with an interface. An ancestor's own method comes
   before the one of its trait, and `use T { a as b; }` finds what `T` has from another trait (`inheritance/traits.rs`).
+  A promoted parameter and its property are one symbol for usages and renames from every place (`references/dispatch.rs`,
+  `rename/prepare.rs`). An extracted function never gets the name of a keyword (`extract_function/naming.rs`), and a variable that
+  holds a property of `__get` or with a hook is only inlined where it is read once (`inline_variable.rs`).
   After a `composer.json` changed, the subtypes of files that were read before are kept (`indexing/scan.rs`). A search by name reads
   the project first, and looks through a package's members only if its class is named (`workspace_symbols.rs`). The outline has classes
   without a name (`document_symbols.rs`). Files ending in `.phtml`, `.inc`, `.module` and the like count (`backend/settings.rs`).

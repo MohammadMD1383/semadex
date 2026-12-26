@@ -206,6 +206,24 @@ fn finish(b: &Backend, uri: &str, text: &str, found: &mut Vec<Diagnostic>, nativ
     found.extend(compile.into_iter().filter(|d| !known.iter().any(|k| overlap(k, &d.range))));
     nearest::tell(b, &facts, uri, text, found);
     found.sort_by_key(|d| (d.range.start.line, d.range.start.character));
+    not_the_same_forever(found);
+}
+
+/// How often one line is told the same kind of mistake.
+const SAME_IN_A_LINE: usize = 20;
+
+/// One long line of nonsense, such as thousands of brackets, gets a mistake for each of its characters.
+fn not_the_same_forever(found: &mut Vec<Diagnostic>) {
+    let (mut line, mut told) = (u32::MAX, std::collections::HashMap::<Option<Code>, usize>::new());
+    found.retain(|d| {
+        if d.range.start.line != line {
+            line = d.range.start.line;
+            told.clear();
+        }
+        let count = told.entry(d.code.clone()).or_default();
+        *count += 1;
+        *count <= SAME_IN_A_LINE
+    });
 }
 
 fn overlap(a: &Range, b: &Range) -> bool {

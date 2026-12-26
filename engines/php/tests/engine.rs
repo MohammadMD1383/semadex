@@ -151,6 +151,22 @@ const COMPOSER: (&str, &str) = ("composer.json", r#"{"require": {"php": ">=8.3"}
 
 /// Each of these stops PHP before the program runs. One file per rule.
 const REFUSED: &[&str] = &[
+    "while (1) { try { } finally { break; } }",
+    "class A { public string $foo; } class B extends A { public private(set) string $foo; }",
+    "trait T {} class C extends T {}",
+    "class P { final private function __construct() {} } class C extends P { public function __construct() {} }",
+    "class P { final public int $a = 1; } class C extends P { public int $a = 2; }",
+    "function f(\\int $a) {}",
+    "class C { public ?static $a = null; }",
+    "function &f() { yield from [1]; }",
+    "function f($a) { [array($b)] = $a; }",
+    "function f($a) { [list($b)] = $a; }",
+    "function f($a) { ['a' => $b, , 'c' => $d] = $a; }",
+    "function f($a) { foreach ($a as &$this) {} }",
+    "function f($a) { [&$y] = $a?->b; }",
+    "function f($a) { return function () use ($a) { static $a; }; }",
+    "function f() { try { } finally { goto end; } end: }",
+    "class C { const A = [1]; } C::A[] = 2;",
     "break;",
     "function f() { continue 2; }",
     "while (true) { break 2; }",
@@ -367,6 +383,16 @@ const REFUSED: &[&str] = &[
 
 /// What PHP takes although it is close to the above.
 const TAKEN: &[&str] = &[
+    "while (1) { try { break; } finally { foreach ([1] as $a) { continue; } } }",
+    "function f() { return \"${var} ${for['a']}\"; }",
+    "class A { public protected(set) string $foo; } class B extends A { public string $foo; } class C extends A { public protected(set) string $foo; }",
+    "function f(object $o) { return \"${o} {$o->a}\"; }",
+    "function f(array $list) { return \"${list['a']}\"; }",
+    "function f(array $a) { list('a' => $b, 'c' => list($d)) = $a; [, $e] = $a; return [$b, $d, $e]; }",
+    "function f(array $a) { [&$b] = $a; $b = 1; return $a; }",
+    "function f() { try { goto end; end: } finally { while (true) { break; } } }",
+    "class P { final public int $a = 1; public int $b = 1; } class C extends P { public int $b = 2; }",
+    "class P { private function __construct() {} } class C extends P { public function __construct() {} }",
     "class P { public function __construct() {} } class C extends P { private function __construct(int $a) {} }",
     r#"$p = 'é'; echo "{$p}\xFF", "\377$p\x80", "\u{ff}\xC3{$p}\xA9", `ls \xFF$p`, <<<A
         a\xFE{$p}\x9f
@@ -1592,6 +1618,36 @@ function use_shapes(Square $s, $any): void {
 ";
 
 #[test]
+fn a_property_that_runs_code_is_read_as_often_as_before() {
+    let code = "<?php
+namespace App;
+class Row {
+    public int $plain = 1;
+    public int $hooked { get => tick(); }
+    public function __construct(public int $promoted) {}
+    public function __get(string $n): int { return tick(); }
+    public function plain(): int { $a = $this->plain; return $a + $a; }
+    public function promoted(): int { $b = $this->promoted; return $b + $b; }
+    public function hooked(): int { $c = $this->hooked; return $c + $c; }
+    public function magic(): int { $d = $this->magic; return $d + $d; }
+    public function once(): int { $e = $this->magic; return $e + 1; }
+}
+";
+    let mut e = Engine::new("read-once", &[COMPOSER, ("src/Row.php", code)]);
+    e.open("src/Row.php");
+    e.check_all();
+    for (variable, is_inlined) in [("$a", true), ("$b", true), ("$c", false), ("$d", false), ("$e", true)] {
+        let (line, text) = code.lines().enumerate().find(|(_, l)| l.contains(&format!("{variable} ="))).unwrap();
+        let at = json!({"line": line, "character": text.find(variable).unwrap()});
+        let uri = e.uri("src/Row.php");
+        let range = json!({"start": at, "end": at});
+        let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}));
+        let is_offered = offered.as_array().unwrap().iter().any(|a| a["title"].as_str().unwrap().starts_with("Inline variable"));
+        assert_eq!(is_offered, is_inlined, "{text}");
+    }
+}
+
+#[test]
 fn refactorings_change_every_usage_or_none() {
     let mut e = Engine::new("refactor", &[COMPOSER, ("src/Shape.php", SHAPES), ("src/uses.php", USES)]);
     e.open("src/Shape.php");
@@ -2104,6 +2160,54 @@ call_user_func('App\Mail\Mailer::send');
         assert!(edit.contains(&format!("\"newText\":\"{new}\"")), "{new}: {edit}");
     }
     assert!(!edit.contains("Nope"));
+}
+
+/// It is a variable of the constructor and a property at once.
+#[test]
+fn a_promoted_parameter_is_renamed_as_both_from_everywhere() {
+    let class = "<?php
+namespace App;
+class P {
+    /** @param int $one the first */
+    public function __construct(protected int $one, public readonly ?string $two = null) {
+        echo $one + 1, \"$one\";
+        $f = fn() => $one;
+        $g = function() use ($one) { return $one; };
+        $this->one = $one * 2;
+        extract(compact('one'));
+    }
+    public function sum(int $other): int { return $this->one + $other; }
+    public function mine(string $one): string { return $one; }
+}
+";
+    let below = "<?php
+namespace App;
+class Q extends P {
+    public function __construct(int $one) { parent::__construct(one: $one, two: 'x'); echo $this->one; }
+}
+";
+    let mut e = Engine::new("promoted", &[COMPOSER, ("src/P.php", class), ("src/Q.php", below)]);
+    e.open("src/P.php");
+    e.open("src/Q.php");
+    let places = [("src/P.php", 4, 47), ("src/P.php", 5, 14), ("src/P.php", 7, 30), ("src/P.php", 8, 16), ("src/P.php", 11, 58), ("src/Q.php", 3, 66), ("src/Q.php", 3, 99)];
+    let mut all = Vec::new();
+    for (file, line, character) in places {
+        let at = json!({"textDocument": {"uri": e.uri(file)}, "position": {"line": line, "character": character}});
+        let mut ask = at.clone();
+        ask["context"] = json!({"includeDeclaration": false});
+        let used = e.ask("textDocument/references", ask).as_array().map_or(0, Vec::len);
+        let mut ask = at;
+        ask["newName"] = json!("first");
+        let edit = e.ask("textDocument/rename", ask);
+        let mut spots: Vec<_> = edit["documentChanges"].as_array().into_iter().flatten().flat_map(|d| d["edits"].as_array().unwrap().iter().map(move |x| (d["textDocument"]["uri"].to_string(), x["range"]["start"]["line"].as_u64().unwrap(), x["range"]["start"]["character"].as_u64().unwrap(), x["newText"].to_string()))).collect();
+        if let Some(changes) = edit["changes"].as_object() {
+            spots.extend(changes.iter().flat_map(|(uri, edits)| edits.as_array().unwrap().iter().map(move |x| (uri.clone(), x["range"]["start"]["line"].as_u64().unwrap(), x["range"]["start"]["character"].as_u64().unwrap(), x["newText"].to_string()))));
+        }
+        spots.sort();
+        all.push((used, spots));
+    }
+    assert!(all.iter().all(|a| *a == all[0]), "{all:#?}");
+    assert_eq!((all[0].0, all[0].1.len()), (10, 13), "{:#?}", all[0]);
 }
 
 #[test]
