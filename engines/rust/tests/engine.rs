@@ -463,6 +463,33 @@ fn a_workspace_beside_the_main_one_is_part_of_the_project() {
 }
 
 #[test]
+fn a_large_workspace_beside_the_main_one_is_indexed_on_the_side() {
+    let lock: String = (0..220).map(|i| format!("[[package]]\nname = \"p{i}\"\nversion = \"0.1.0\"\n\n")).collect();
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\nexclude = [\"apps\"]\n"),
+        ("src/lib.rs", "pub fn go() -> u8 {\n    1\n}\n"),
+        (
+            "apps/Cargo.toml",
+            "[package]\nname = \"apps\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlib = { path = \"..\" }\n[workspace]\n",
+        ),
+        ("apps/Cargo.lock", &format!("version = 4\n\n{lock}")),
+        ("apps/src/main.rs", "fn main() {\n    println!(\"{}\", lib::go());\n}\n"),
+    ]);
+    let mut rename = e.place("src/lib.rs", "go()", 0);
+    rename["newName"] = json!("start");
+    let r = e.answer("textDocument/rename", rename.clone());
+    let why = r["error"]["message"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(why.contains("being indexed for the first time") && why.contains("220 packages"), "{why}");
+    // A question about one of its files waits.
+    let mut uses = e.place("apps/src/main.rs", "go()", 0);
+    uses["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", uses);
+    assert_eq!(e.lines(&r), ["apps/src/main.rs:2"]);
+    let r = e.ask("textDocument/rename", rename);
+    assert!(e.edited(&r, "apps/src/main.rs").contains("lib::start()"), "{r}");
+}
+
+#[test]
 fn an_item_moves_with_its_impls_and_everything_follows() {
     let mut e = Engine::on(&[
         ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),

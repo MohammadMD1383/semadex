@@ -85,6 +85,8 @@ struct Engine {
     builds: builds::Builds,
     /// Taken by the build whose index is made.
     turn: Mutex<()>,
+    /// Itself, for work that goes on after an answer.
+    me: OnceLock<std::sync::Weak<Engine>>,
     /// What `rustc` says about each platform.
     platforms: Mutex<HashMap<String, Arc<HashSet<String>>>>,
     /// How the core introduced itself.
@@ -123,11 +125,13 @@ fn main() {
         nested: Default::default(),
         builds: Default::default(),
         turn: Default::default(),
+        me: Default::default(),
         platforms: Default::default(),
         params: OnceLock::new(),
         tried: Default::default(),
         unindexed: Default::default(),
     });
+    let _ = e.me.set(Arc::downgrade(&e));
     let idle = e.clone();
     std::thread::spawn(move || {
         loop {
@@ -390,7 +394,7 @@ impl Engine {
         if let Some(w) = ws.as_deref().filter(|w| *w != main)
             && self.needs_loading(ridx, w)?
         {
-            return self.load_workspace(ridx, w).map_err(failure);
+            return self.load_patiently(ridx, w).map_err(failure);
         }
         if EXHAUSTIVE.contains(&method) {
             let w = ws.as_deref().unwrap_or(main);

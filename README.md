@@ -422,7 +422,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
   that neither the code of their package nor a macro mentions. `run outdated` lists crates with a newer version.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
-  callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
+  callers and implementations include them. One with more than 200 packages is indexed on the side. Until that is
+  done, answers say that it is missing if it mentions the name, and a rename is refused.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
