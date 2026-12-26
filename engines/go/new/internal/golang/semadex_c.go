@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
-	"go/token"
 	"go/types"
 	"os"
 	"os/exec"
@@ -20,7 +19,6 @@ import (
 	"unicode"
 
 	"golang.org/x/tools/gopls/internal/cache"
-	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
@@ -32,14 +30,15 @@ import (
 // declaration in the C code: the C preprocessor puts together what the comment above import "C"
 // includes, and a small scanner looks for the name in that.
 type SemadexC struct {
-	Name     string
-	Decls    []protocol.Location // a function's body, if the package has it, comes first
-	Text     string              // of the declaration
-	Doc      string              // the comment above it
-	Go       string              // what it is in Go
-	pkg      *cache.Package
-	snapshot *cache.Snapshot
-	field    bool
+	Name      string
+	Decls     []protocol.Location // a function's body, if the package has it, comes first
+	Text      string              // of the declaration
+	Doc       string              // the comment above it
+	Go        string              // what it is in Go
+	pkg       *cache.Package
+	snapshot  *cache.Snapshot
+	field     bool
+	structure string // of a field: the struct as cgo writes it in Go
 }
 
 // SemadexCAt returns the C name at a place in a Go file, or nil.
@@ -77,6 +76,7 @@ func SemadexCAt(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, r
 		}
 		c.field = true
 		c.Name = strings.TrimPrefix(id.Name, "_")
+		c.structure = ownerOf(v)
 		if t := info.TypeOf(sel.X); t != nil {
 			owner = regexp.MustCompile(`^.*_Ctype_(struct_|union_)?`).ReplaceAllString(types.TypeString(types.Unalias(t), nil), "")
 		}
@@ -347,10 +347,18 @@ func cTokens(text, path string) (out []cToken) {
 			for end < len(text) && text[end] != '\n' {
 				if text[end] == '\\' && end+1 < len(text) && text[end+1] == '\n' {
 					end++
+				} else if n := cCommentEnd(text[end:]); n > 0 {
+					end += n + 1 // a comment may go on below
 				}
 				end++
 			}
 			f := strings.Fields(strings.TrimPrefix(text[i:end], "#"))
+			if len(f) > 0 {
+				switch f[0] {
+				case "if", "ifdef", "ifndef", "elif", "elifdef", "elifndef", "else", "endif":
+					out = append(out, cToken{"#" + f[0][:2], path, line, i}) // #if, #el or #en
+				}
+			}
 			if len(f) >= 2 {
 				if n, err := strconv.Atoi(f[0]); err == nil {
 					if p, err := strconv.Unquote(f[1]); err == nil {
@@ -377,6 +385,7 @@ func cTokens(text, path string) (out []cToken) {
 			}
 			end = min(end+1, len(text))
 			out = append(out, cToken{text[i:end], path, line, i})
+			line += strings.Count(text[i:end], "\n")
 			i = end
 		case c == '_' || unicode.IsLetter(rune(c)) || c >= '0' && c <= '9':
 			end := i
@@ -396,7 +405,16 @@ func cTokens(text, path string) (out []cToken) {
 
 // cDeclarations finds the declarations of a name.
 func cDeclarations(text, path, name string) (out []cDeclaration) {
-	tokens := cTokens(text, path)
+	all := cTokens(text, path)
+	tokens := make([]cToken, 0, len(all))
+	branches := make(map[int][]string) // what the preprocessor is told before a token
+	for _, t := range all {
+		if t.text == "#if" || t.text == "#el" || t.text == "#en" {
+			branches[len(tokens)] = append(branches[len(tokens)], t.text)
+		} else {
+			tokens = append(tokens, t)
+		}
+	}
 	at := func(i int) string {
 		if i >= 0 && i < len(tokens) {
 			return tokens[i].text
@@ -410,8 +428,26 @@ func cDeclarations(text, path, name string) (out []cDeclaration) {
 	var blocks []block
 	depth := 0  // of parentheses
 	first := "" // word of the statement
+	// Each branch of an #if starts from what was open before it.
+	type state struct {
+		blocks []block
+		depth  int
+		first  string
+	}
+	var before []state
 	for i := 0; i < len(tokens); i++ {
 		t := tokens[i]
+		for _, b := range branches[i] {
+			switch n := len(before); {
+			case b == "#if":
+				before = append(before, state{slices.Clone(blocks), depth, first})
+			case n == 0:
+			case b == "#el":
+				blocks, depth, first = slices.Clone(before[n-1].blocks), before[n-1].depth, before[n-1].first
+			default:
+				before = before[:n-1]
+			}
+		}
 		inside := ""
 		if n := len(blocks); n > 0 {
 			inside = blocks[n-1].kind
@@ -480,17 +516,17 @@ func cDeclarations(text, path, name string) (out []cDeclaration) {
 		if t.text != name {
 			continue
 		}
-		next, before := at(i+1), at(i-1)
+		next, last := at(i+1), at(i-1)
 		d := cDeclaration{path: t.path, line: t.line}
 		switch inside {
 		case "", "extern":
 			switch {
-			case before == "struct" || before == "union" || before == "enum":
-				if next == "{" || next == ";" && first == before {
-					d.kind = before
+			case last == "struct" || last == "union" || last == "enum":
+				if next == "{" || next == ";" && first == last {
+					d.kind = last
 				}
 			case first == "typedef":
-				if depth == 0 && (next == ";" || next == "," || next == "[" || next == "(" && before != "(") || depth > 0 && before == "*" && next == ")" || depth == 0 && next == "__attribute__" {
+				if depth == 0 && (next == ";" || next == "," || next == "[" || next == "(" && last != "(") || depth > 0 && last == "*" && next == ")" || depth == 0 && next == "__attribute__" {
 					d.kind = "typedef"
 				}
 			case depth == 0 && next == "(":
@@ -513,7 +549,7 @@ func cDeclarations(text, path, name string) (out []cDeclaration) {
 				d.kind = "variable"
 			}
 		case "enum":
-			if before == "{" || before == "," {
+			if last == "{" || last == "," {
 				d.kind = "enumerator"
 			}
 		case "struct", "union":
@@ -531,79 +567,14 @@ func cDeclarations(text, path, name string) (out []cDeclaration) {
 	return out
 }
 
-// References returns the places in the package, C files included, with the name.
-func (c *SemadexC) References(ctx context.Context) (out []protocol.Location, err error) {
-	if c.field {
-		return nil, fmt.Errorf("usages of the fields of C structs can't be told")
-	}
-	seen := make(map[protocol.Location]bool)
-	add := func(loc protocol.Location, err error) {
-		if err == nil && !seen[loc] {
-			seen[loc] = true
-			out = append(out, loc)
-		}
-	}
-	name := c.Name
-	for _, k := range []string{"struct_", "union_", "enum_"} {
-		name = strings.TrimPrefix(name, k)
-	}
-	mps, err := c.snapshot.WorkspaceMetadata(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var ids []metadata.PackageID
-	for _, mp := range mps {
-		if cache.SemadexUsesC(mp) && !mp.IsIntermediateTestVariant() && (mp.PkgPath == c.pkg.Metadata().PkgPath || slices.ContainsFunc(c.Decls, func(l protocol.Location) bool {
-			return !within(c.snapshot, l) || l.URI.DirPath() != c.pkg.Metadata().GoFiles[0].DirPath()
-		})) {
-			ids = append(ids, mp.ID)
-		}
-	}
-	pkgs, err := c.snapshot.TypeCheck(ctx, ids...)
-	if err != nil {
-		return nil, err
-	}
-	dirs := make(map[string]bool)
-	for _, pkg := range pkgs {
-		for _, pgf := range pkg.CompiledGoFiles() {
-			if filepath.Ext(pgf.URI.Path()) != "" {
-				dirs[pgf.URI.DirPath()] = true
-				ast.Inspect(pgf.File, func(n ast.Node) bool {
-					if s, ok := n.(*ast.SelectorExpr); ok && s.Sel.Name == c.Name {
-						if x, ok := s.X.(*ast.Ident); ok && x.Name == "C" {
-							add(pgf.NodeLocation(s.Sel))
-						}
-					}
-					return true
-				})
-			}
-		}
-		for _, p := range preambles(pkg) {
-			for _, t := range cTokens(p.text, "") {
-				if t.text == name || t.text == "#define "+name {
-					add(p.pgf.PosLocation(p.c.Pos()+token.Pos(t.at), p.c.Pos()+token.Pos(t.at+len(name))))
-				}
-			}
-		}
-	}
-	for dir := range dirs {
-		for _, path := range cFiles(dir) {
-			b, err := readFile(ctx, c.snapshot, path)
-			if err != nil {
-				continue
-			}
-			m := protocol.NewMapper(protocol.URIFromPath(path), b)
-			for _, t := range cTokens(string(b), path) {
-				if t.text == name || t.text == "#define "+name {
-					add(m.OffsetLocation(t.at, t.at+len(name)))
-				}
-			}
-		}
-	}
-	slices.SortFunc(out, protocol.CompareLocation)
-	return out, nil
-}
-
 func within(snapshot *cache.Snapshot, l protocol.Location) bool {
 	return strings.HasPrefix(l.URI.Path(), snapshot.View().Root().Path()+string(filepath.Separator))
+}
+
+// cCommentEnd returns where the comment at the start of a text ends, or 0.
+func cCommentEnd(text string) int {
+	if !strings.HasPrefix(text, "/*") {
+		return 0
+	}
+	return strings.Index(text[2:], "*/") + 2
 }

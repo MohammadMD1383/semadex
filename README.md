@@ -240,6 +240,11 @@ The last column counts the errors that follow from a mistake elsewhere too. What
 
 `verify` runs the compiler and finds those.
 
+Beyond what a compiler says, `check` warns about code that never does what it says: about 40 kinds of mistakes in Java and
+36 in Kotlin, such as an element removed in the loop over its list, `trim()` whose result nobody takes, `equals` without
+`hashCode`, a pattern that throws, a file that is never closed, `return` in `finally`, or an `async` that nobody awaits.
+What nothing uses is a hint (`check --severity hint`). `@Suppress` and `@SuppressWarnings` with IntelliJ's names count.
+
 ## Known gaps in Java and Kotlin
 
 - Code that a build step writes (KSP, annotation processors, protobuf, OpenAPI) is unknown until that ran. Names that may come from
@@ -500,6 +505,9 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
   your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
   compares your own module with its last tag, or `--since COMMIT`, for the next version number.
+- It counts in SQL: a query for `database/sql`, sqlx or pgx that gets more or fewer values than it has placeholders, and a
+  `Scan` that reads another number of columns than the query gives, fail every time they run. Queries that are put
+  together at run time are left out.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
@@ -520,7 +528,13 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
   place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
-  have is no error.
+  have is no error. `rename` on such a name or a field of a C struct changes the project's C code as well; it refuses for
+  names of libraries, and where a macro makes the name out of parts.
+- A project that has no `go.mod` because Bazel builds it with rules_go is read through Bazel, with the code that its rules
+  generate. `run build`, `test` and `verify` call Bazel, with targets after `--`. That runs the rules of the project, and
+  the first time takes as long as they do. For another way to list packages set `GOPACKAGESDRIVER`, or `off` for none.
+- `go.mod` and `go.work` have an outline, `refs` on a module lists its imports, `def` opens its own `go.mod`, and `doc` tells
+  why it is needed.
 - `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
   `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
   that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
@@ -537,10 +551,22 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
   git shows as changed, since a commit (`--since`), or of files or `FILE:LINE` you name. It follows calls and
   not only packages, so it often names a few tests where go would run all.
-- `run profile -- ./store -bench Get` shows where time and memory go.
+- `run profile ./cmd/server ARGS` builds a program, runs it and tells which functions and lines take the time, make objects
+  and hold locks others wait for. `run profile test ./store -bench Get` does it for tests and benchmarks, and
+  `run profile http://localhost:6060` for a running program with `net/http/pprof`. `--seconds 10` in front ends a server.
+  Nothing changes in the project: what writes the profile is added only while building.
+- `debug start -- dlv core ./server core.1234` looks at a crash afterwards, on Linux: the place, the values and the calls of
+  every function in the file that a program with `GOTRACEBACK=crash` leaves behind where `ulimit -c` allows it. Delve
+  need not be installed.
+- `fixes` at an error offers, besides what gopls has: declare the missing field, method or parameter, take or ignore the
+  results of a call, add or leave out results of a `return`, convert to the wanted type, add or remove `*` and `&`, the
+  name that was probably meant, and more. `doc len` and `doc builtin.append` answer for what the language has built in.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. Inlining the only use of a variable removes the
+  error, surround with or take out of `if`, `for` and functions, make a function a method and back, put parameters
+  into a struct, make a value a parameter that callers pass, hide a field behind a getter and a setter, write a test with
+  a table for its cases, turn a yes/no function or variable around with its name and all uses, make a switch of an
+  if and back, join and split ifs. Inlining the only use of a variable removes the
   variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 
@@ -559,7 +585,10 @@ Known gaps:
   `sudo DevToolsSecurity -enable` has allowed debugging.
   `eval` can call only functions that the program uses itself, and not those that may keep a pointer
   to a value on the stack. It says so then.
-- Names of C code are not renamed.
+- C code doesn't say which struct a field is of: `refs` on one lists every field of that name in C files, and renaming is
+  refused if several structs have it.
+- In a Bazel project, moving a file or adding one doesn't change the BUILD files; Gazelle does that. `run tests`,
+  `coverage` and `api-diff` need the go command.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
@@ -597,22 +626,33 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- `fixes` on the trait's name in `impl Trait for Type` overrides default members: `--name "size_hint, count"`. Without
+  names it lists what there is.
+- `fixes` on the name of a function writes a test for it, where the module has its tests or in a new `mod tests`. The test
+  makes what the function takes, an object with `new` or `default` for a method, and leaves a `todo!` for what it should
+  give and for values that nobody can guess. It compiles, and `--name` gives it another name.
 - `fixes` on a method pulls it up. From `impl Type` it goes into a trait that the type implements in the same file: the
   trait declares it, its code goes to `impl Trait for Type`, and the trait is imported where the method is called. From
   `impl Trait for Type` its body goes into the trait, for every implementor. It refuses and names the place when another
   implementor would lack something, or `dyn Trait` would no longer work.
 - When `semadex rename` moves the file or folder of a module, its `mod` line, all paths and imports, the `super` paths
   in it and `include_str!` follow, `net/` goes along with `net.rs`, and what it could see only because of its place
-  becomes `pub(crate)`. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
+  becomes `pub(crate)`. Where the new folder has no module yet, `mod shop;` and `src/shop.rs` are made, or `mod.rs` where
+  the project does it so. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
   where the new parent is compiled under other conditions, or `#[macro_use]` or `#[path]` ties the module to its place.
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
-  folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
-  code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
+  folder after the pattern limits it, `--where a=Vec` keeps places where `$a` is of that type or a reference to it,
+  and `--at FILE` settles a name that means several things. The code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
   this build leaves out, as long as the pattern has no names to look up.
+- `run api-diff` tells what the files here break for those who use the library, compared with its last tag or a commit that
+  you name: functions, fields, variants, traits and what they need, features, the version of Rust. `--fail-on breaking`
+  makes it a check for CI. `run api-diff clap@4.0.32` compares with the version in `Cargo.lock` and tells where your code
+  uses what changed; `--used` shows only that. It reads what rustdoc knows, so names that macros make or that come from
+  another crate count, and takes as long as `cargo doc` for that crate.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
-  looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
+  looks only at the lines that changed, and runs only the tests that can get there. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
 - `run profile run -- ARGS` runs the program optimized and tells where its time goes: the lines and functions of the
   project with what they call, and all functions by their own time, with threads, inlined functions, time in the
@@ -622,12 +662,14 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   it uses [samply](https://github.com/mstange/samply) (`cargo install --locked samply`) and tells neither memory nor
   the system's share.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
-  use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
-  and through programs that a test starts.
+  use the files you give or a line of one (`src/size.rs:52`), nearest first, with the `cargo test` command for each group
+  and the way from the test to the change. Calls are followed through traits and macros, and through programs that a
+  test starts. With `--run` it runs just those and tells what fails; what follows `--` goes to `cargo test`.
 - `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
   each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
   inside of it may use each other, and what only tests use makes no circle. Code of the bodies of `macro_rules!` counts
-  only where the index can tell what a name means.
+  only where the index can tell what a name means. `run dependencies --cycles` shows only the circles and fails if
+  there are any, for CI.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
@@ -638,7 +680,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
-  has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:
@@ -664,8 +707,8 @@ Known gaps:
   they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
-- The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
-  itself with the arguments it gets.
+- LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
+  the arguments it gets. GDB follows both.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
 

@@ -14,6 +14,7 @@ use syntax::{
 use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 
 struct Finder<'a> {
+    db: &'a dyn hir::Db,
     result: &'a InferenceResult,
     method: MethodId,
 }
@@ -67,6 +68,10 @@ impl Finder<'_> {
             return None;
         };
         if *target != self.method {
+            return None;
+        }
+        // semadex: a library that is missing may have the overload that is meant.
+        if !hir::hierarchy_is_resolved(self.db, target.class) {
             return None;
         }
         // 实参类型不知道时（依赖缺失之类），重载决议可能把别的重载错认成自己：不报
@@ -173,6 +178,7 @@ pub(crate) fn infinite_recursion(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         let result = body.result(view);
         let finder = Finder {
+            db: view.db,
             result: &result,
             method,
         };

@@ -7,6 +7,8 @@
 //!   (`analyzer.rs`).
 
 mod analyzer;
+mod api;
+mod api_diff;
 mod audit;
 mod cargo;
 mod child;
@@ -17,11 +19,13 @@ mod manifest;
 
 mod builds;
 mod early;
+mod facade;
 mod moving;
 mod nested;
 mod profile;
 mod shape;
 mod signature;
+mod testing;
 mod text;
 mod trial;
 
@@ -43,6 +47,8 @@ pub const TOOLCHAIN: &str = include_str!("../toolchain").trim_ascii();
 const LOADING: &str = "rust-engine/load";
 /// How many re-exports of a name are looked into.
 const MOST_IMPORTS: usize = 40;
+/// So many places are asked whether they use an item of a library.
+const MOST_USES: usize = 300;
 /// The core gives up after 60 seconds.
 const LIMIT: Duration = Duration::from_secs(50);
 
@@ -83,6 +89,7 @@ struct Engine {
     analyzer: Mutex<Analyzer>,
     nested: nested::Nested,
     builds: builds::Builds,
+    facades: facade::Facades,
     /// Taken by the build whose index is made.
     turn: Mutex<()>,
     /// Itself, for work that goes on after an answer.
@@ -124,6 +131,7 @@ fn main() {
         owners: Default::default(),
         nested: Default::default(),
         builds: Default::default(),
+        facades: Default::default(),
         turn: Default::default(),
         me: Default::default(),
         platforms: Default::default(),
@@ -428,6 +436,7 @@ impl Engine {
             "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests" | "dependencies")) => {
                 return graph::run(self, &p);
             }
+            "semadex/task" if p["task"] == "api-diff" => return api_diff::run(self, &p),
             "semadex/task" if p["task"] == "audit" => return audit::run(self, &p),
             "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
@@ -448,12 +457,22 @@ impl Engine {
         let ridx = self.ridx()?;
         self.prepare(ridx, method, &p)?;
         let mut p = p;
+        if matches!(method, "textDocument/references" | "textDocument/implementation")
+            && Self::file_of(&p).is_ok_and(|f| !f.starts_with(self.root()))
+        {
+            // ridx knows what the project uses of a library, and answers from there.
+            match self.first_use(ridx, &p) {
+                Some(used) => p = used,
+                None if method == "textDocument/references" => return Ok(json!([])),
+                None => {}
+            }
+        }
         let name = p["query"].as_str().unwrap_or("").to_lowercase();
         if method == "workspace/symbol"
             && let Some(q) = p["query"].as_str().filter(|q| !q.is_empty() && !q.contains("::"))
         {
-            // Functions too, and not only when no type matches.
-            p["query"] = json!(format!("{q}#"));
+            // Functions too, and not only when no type matches. Of libraries only what is called exactly so.
+            p["query"] = json!(format!("{q}#*"));
         }
         if method == "workspace/symbol" && !name.is_empty() {
             self.load_declaring(ridx, |n| n.to_lowercase() == name);
@@ -464,7 +483,35 @@ impl Engine {
             a = self.ask_builds(ridx, method, &p)?;
         }
         self.complete(ridx, method, &p, &mut a)?;
+        if method == "textDocument/references" && a.as_array().is_none_or(Vec::is_empty) {
+            a = self.asked_at_use(ridx, &p)?;
+        }
+        if method == "textDocument/references"
+            && p["context"]["includeDeclaration"] != json!(true)
+            && a.as_array().is_some_and(|l| !l.is_empty())
+        {
+            // What a derive makes of an item stands where the item does.
+            let ask = json!({"textDocument": p["textDocument"], "position": p["position"]});
+            let d = ridx.request("textDocument/definition", ask, LIMIT).unwrap_or_default();
+            let place = |l: &Value| (nested::uri_of(l).clone(), nested::start_of(l).clone());
+            let own: Vec<_> = if d.is_array() { d.as_array().into_iter().flatten().map(place).collect() } else { vec![place(&d)] };
+            a.as_array_mut().expect("seen").retain(|l| !own.contains(&place(l)));
+        }
+        let item = &p["item"];
+        if method == "callHierarchy/incomingCalls"
+            && a.as_array().is_none_or(Vec::is_empty)
+            && item["uri"].as_str().and_then(text::path_of).is_some_and(|f| !f.starts_with(self.root()))
+        {
+            // Of a function of a library ridx knows only the usages.
+            let ask = json!({"textDocument": {"uri": item["uri"]}, "position": item["selectionRange"]["start"],
+                "context": {"includeDeclaration": false}});
+            a = self.holders(ridx, self.root(), &self.asked("textDocument/references", ask)?, true);
+        }
         self.note_uncompiled(method, &p, &a);
+        if let (true, Some(l)) = (matches!(method, "textDocument/implementation" | "typeHierarchy/subtypes"), a.as_array_mut()) {
+            let own = |l: &Value| nested::uri_of(l).as_str().and_then(text::path_of).is_some_and(|f| f.starts_with(self.root()));
+            l.sort_by_key(|l| !own(l));
+        }
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
@@ -473,6 +520,14 @@ impl Engine {
         {
             // How many usages there are is `refs`' business.
             *t = t.lines().filter(|l| !l.starts_with("**Blast Radius:**")).collect::<Vec<_>>().join("\n");
+            for (from, to) in ["core", "alloc", "std", "test", "proc_macro"].map(|c| (format!("{c}::rust::library::{c}::src"), c)) {
+                *t = t.replace(&from, to);
+            }
+        }
+        if method == "textDocument/completion" {
+            // `p.arc` for `Arc::new(p)` is for people who type; among the members it only misleads.
+            let list = if a.is_array() { a.as_array_mut() } else { a["items"].as_array_mut() };
+            list.into_iter().for_each(|l| l.retain(|i| i["kind"] != json!(15)));
         }
         if method == "textDocument/documentSymbol" {
             mark_impls(&mut a);
@@ -482,6 +537,18 @@ impl Engine {
             let Value::Array(all) = &mut a else {
                 return Ok(a);
             };
+            all.iter_mut().for_each(mend_path);
+            // What a macro makes stands nowhere, and would hide a library's item of that name.
+            all.retain(|s| {
+                let own = s["location"]["uri"].as_str().and_then(text::path_of).filter(|f| f.starts_with(self.root()));
+                let (Some(t), Some(n)) = (own.and_then(|f| self.content(&f).ok()), s["name"].as_str()) else { return true };
+                let there = text::word_at(&t, text::offset(&t, &s["location"]["range"]["start"]));
+                there.is_empty() || there == n || !matches!(s["kind"].as_u64(), Some(6 | 12 | 26))
+            });
+            // A trait and the macro that derives it have one name, and the trait is meant.
+            let key = |s: &Value| (s["name"].clone(), s["containerPath"].clone());
+            let traits: Vec<_> = all.iter().filter(|s| s["kind"] == json!(11)).map(key).collect();
+            all.retain(|s| s["kind"] != json!(13) || !traits.contains(&key(s)));
             // `Mutex` also gives `MaxChunkLengthExceeded`, whose letters come in that order.
             let holds = |s: &Value| s["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&name));
             if all.iter().any(holds) {
@@ -491,9 +558,10 @@ impl Engine {
             let mut lines = HashMap::new();
             let mut import = |s: &Value| s["containerPath"].as_str().is_some_and(|c| c.contains("{use#")) || is_use(s, &mut lines);
             let declared: Vec<Value> = all.iter().filter(|s| !import(s)).map(|s| s["name"].clone()).collect();
-            let (uses, rest): (Vec<Value>, Vec<Value>) = all.drain(..).partition(|s| declared.contains(&s["name"]) && import(s));
+            let (mut uses, rest): (Vec<Value>, Vec<Value>) = all.drain(..).partition(|s| declared.contains(&s["name"]) && import(s));
             *all = rest;
-            // They make a name known in one more module.
+            // They make a name known in one more module. What a crate passes on at its root counts most.
+            uses.sort_by_key(|u| u["containerPath"].as_str().unwrap_or("").matches("::").count());
             for u in uses.iter().filter(|u| u["name"].as_str().is_some_and(|n| n.to_lowercase() == name)).take(MOST_IMPORTS) {
                 let place = &u["location"];
                 let ask = json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"]});
@@ -505,18 +573,102 @@ impl Engine {
                 let (to, line) = (first(&to)["uri"].clone(), first(&to)["range"]["start"]["line"].clone());
                 if let Some(s) = all.iter_mut().find(|s| s["location"]["uri"] == to && s["location"]["range"]["start"]["line"] == line) {
                     match s["data"]["alsoIn"].as_array_mut() {
-                        Some(l) => l.push(json!(module)),
+                        Some(l) if !l.contains(&json!(module)) => l.push(json!(module)),
+                        Some(_) => {}
                         None => s["data"] = json!({"alsoIn": [module]}),
                     }
                 }
             }
             for s in all {
+                let known: Vec<String> =
+                    s["data"]["alsoIn"].as_array().into_iter().flatten().filter_map(|m| Some(m.as_str()?.to_owned())).collect();
+                if let (Some(n), Some(path)) = (s["name"].as_str(), s["containerPath"].as_str())
+                    && n.to_lowercase() == name
+                    && s["location"]["uri"].as_str().and_then(text::path_of).is_some_and(|f| !f.starts_with(self.root()))
+                {
+                    let mut more = self.facades.others(self.root(), n, path, &known);
+                    // A function of a type is known wherever the type is.
+                    if let Some((outer, of)) = path.rsplit_once("::").filter(|(_, of)| of.starts_with(char::is_uppercase)) {
+                        more.extend(self.facades.others(self.root(), of, outer, &[]).into_iter().map(|m| format!("{m}::{of}")));
+                    }
+                    if !more.is_empty() {
+                        s["data"]["alsoIn"] = json!(known.into_iter().chain(more).collect::<Vec<_>>());
+                    }
+                }
                 if s["containerPath"].as_str().is_some_and(|c| !c.is_empty()) {
                     s["containerName"] = json!(s["containerPath"].as_str().unwrap_or("").split("::{use#").next());
                 }
             }
         }
         Ok(a)
+    }
+
+    /// A place of the project that uses what is declared at a place of a library, as the same question.
+    fn first_use(self: &Arc<Self>, ridx: &Server, p: &Value) -> Option<Value> {
+        let file = Self::file_of(p).ok()?;
+        let content = self.content(&file).ok()?;
+        let name = text::word_at(&content, text::offset(&content, &p["position"]));
+        let mut left = MOST_USES;
+        for f in text::files_below(self.root()).filter(|f| !name.is_empty() && f.extension().is_some_and(|e| e == "rs")) {
+            let Ok(t) = self.content(&f) else { continue };
+            for at in builds::names(&t, name) {
+                let mut ask = p.clone();
+                ask["textDocument"] = json!({"uri": text::uri(&f)});
+                ask["position"] = text::position(&t, at);
+                let place = json!({"textDocument": ask["textDocument"], "position": ask["position"]});
+                let d = self.ask_builds(ridx, "textDocument/definition", &place).unwrap_or_default();
+                let d = if d.is_array() { &d[0] } else { &d };
+                let same = d["range"]["start"]["line"] == p["position"]["line"];
+                if same && d["uri"].as_str().and_then(text::path_of).is_some_and(|to| to == file) {
+                    return Some(ask);
+                }
+                left -= 1;
+                if left == 0 {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// The usages of what a place uses, where ridx knows none of that place: in code that `cfg` leaves out, or inside
+    /// some macros. Only at a declaration does "none" mean that nothing uses it.
+    fn asked_at_use(self: &Arc<Self>, ridx: &Server, p: &Value) -> Answer {
+        let file = Self::file_of(p)?;
+        let content = self.content(&file)?;
+        let at = text::offset(&content, &p["position"]);
+        let name = text::word_at(&content, at);
+        let start = name_start(&content, &p["position"]);
+        if name.is_empty() || nested::DECLARES.contains(&content[..start].split_whitespace().last().unwrap_or("")) {
+            return Ok(json!([]));
+        }
+        let ask = json!({"textDocument": p["textDocument"], "position": p["position"]});
+        let d = self.ask_builds(ridx, "textDocument/definition", &ask)?;
+        let d = if d.is_array() { d[0].clone() } else { d };
+        let uri = d["uri"].as_str().or(d["targetUri"].as_str()).unwrap_or("").to_owned();
+        let to = [&d["targetSelectionRange"], &d["range"]].into_iter().find(|r| r.is_object()).cloned().unwrap_or_default();
+        let Some(other) = text::path_of(&uri) else {
+            return Err(failure(format!("what `{name}` is here isn't known, so its usages aren't either")));
+        };
+        if other == file && to["start"]["line"] == p["position"]["line"] {
+            return Ok(json!([]));
+        }
+        let there = self.content(&other)?;
+        if other.ends_with("core/src/primitive_docs.rs") || text::word_at(&there, text::offset(&there, &to["start"])) != name {
+            return Err(failure(format!("the usages of `{name}` are not indexed: it is a part of the language")));
+        }
+        let mut more = p.clone();
+        more["textDocument"] = json!({"uri": uri});
+        more["position"] = to["start"].clone();
+        self.prepare(ridx, "textDocument/references", &more)?;
+        let mut a = self.ask_builds(ridx, "textDocument/references", &more)?;
+        self.complete(ridx, "textDocument/references", &more, &mut a)?;
+        let here = json!({"start": text::position(&content, start), "end": text::position(&content, start + name.len())});
+        let mut all = a.as_array().cloned().unwrap_or_default();
+        if !all.iter().any(|l| l["uri"] == p["textDocument"]["uri"] && l["range"]["start"] == here["start"]) {
+            all.push(json!({"uri": p["textDocument"]["uri"], "range": here}));
+        }
+        Ok(json!(all))
     }
 
     /// ridx gives the standard library's traits a path inside the project, and lists a trait a
@@ -708,7 +860,10 @@ impl Engine {
             out.extend(move_item(&self.content(&file)?, &file, self.root(), p));
             out.extend(self.pull_up(&file, p));
         }
-        if only == [SIGNATURE] || only == [MOVE] {
+        if only.is_empty() || only.iter().any(|o| NEW_TEST.starts_with(o)) {
+            out.extend(self.new_test(&file, p));
+        }
+        if only == [SIGNATURE] || only == [MOVE] || only == [NEW_TEST] {
             return Ok(json!(out));
         }
         // An error with a known fix is mended first; that needs no second analysis of the project.
@@ -725,6 +880,11 @@ impl Engine {
                         // Anywhere inside a macro call the call itself is offered.
                         let on_macro = content[text::name_end(&content, text::offset(&content, &p["range"]["start"]))..].starts_with('!');
                         more.retain(|a| !(is(a, "inline_call") && !ours || is(a, "inline_macro") && !(ours && on_macro)));
+                    }
+                    // rust-analyzer takes the first expression in what surrounds the range.
+                    let selected = &content[text::offset(&content, &p["range"]["start"])..text::offset(&content, &p["range"]["end"])];
+                    if !selected.trim().is_empty() && !is_expression(selected) {
+                        more.retain(|a| !["extract_variable", "extract_constant", "extract_static"].iter().any(|i| is(a, i)));
                     }
                     out.extend(more);
                 }
@@ -744,7 +904,10 @@ impl Engine {
 
     /// Whether the name at a place is declared in this project.
     fn is_ours(&self, ridx: &Server, p: &Value) -> bool {
-        let ask = json!({"textDocument": p["textDocument"], "position": p["range"]["start"]});
+        self.is_ours_at(ridx, json!({"textDocument": p["textDocument"], "position": p["range"]["start"]}))
+    }
+
+    fn is_ours_at(&self, ridx: &Server, ask: Value) -> bool {
         let Ok(d) = ridx.request("textDocument/definition", ask, LIMIT) else {
             return false;
         };
@@ -867,6 +1030,40 @@ impl Engine {
         Some(json!({"title": title, "kind": PULL_UP, "data": data}))
     }
 
+    /// The `Cargo.toml` that a file belongs to.
+    fn manifest_near(&self, file: &Path) -> String {
+        file.ancestors().skip(1).find_map(|d| std::fs::read_to_string(d.join("Cargo.toml")).ok()).unwrap_or_default()
+    }
+
+    /// "Write a test" where a function is declared.
+    fn new_test(&self, file: &Path, p: &Value) -> Option<Value> {
+        let content = self.content(file).ok()?;
+        let start = name_start(&content, &p["range"]["start"]);
+        let o = testing::offer(&content, start, &self.manifest_near(file))?;
+        let title = format!("Write a test for `{}`, with a gap for what it should give", o.name);
+        if let Some(reason) = o.reason {
+            return Some(json!({"title": title, "kind": NEW_TEST, "disabled": {"reason": reason}}));
+        }
+        let data = json!({"test": {"textDocument": p["textDocument"], "position": text::position(&content, start), "name": o.test}, "newName": o.test});
+        Some(json!({"title": title, "kind": NEW_TEST, "data": data}))
+    }
+
+    fn written_test(&self, mut action: Value, compares: bool) -> Answer {
+        let data = action["data"]["test"].clone();
+        let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
+        let content = self.content(&file)?;
+        // Its own name gives way to another test of that name, one that was asked for doesn't.
+        let asked = action["data"]["newName"].as_str().filter(|n| data["name"] != **n).unwrap_or("");
+        let at = text::offset(&content, &data["position"]);
+        let read = |f: &Path| self.content(f).ok();
+        let a = testing::plan(&content, at, &file, &self.manifest_near(&file), asked, compares, read).map_err(failure)?;
+        let of = a.file.unwrap_or(file);
+        let there = text::position(&self.content(&of)?, a.at);
+        let edits = json!([{"range": {"start": there, "end": there}, "newText": a.text}]);
+        action["edit"] = json!({"documentChanges": [{"textDocument": {"uri": text::uri(&of), "version": null}, "edits": edits}]});
+        Ok(action)
+    }
+
     /// The edits that move an item to the module in `newName`.
     fn move_item(self: &Arc<Self>, mut action: Value) -> Answer {
         let data = action["data"]["move"].clone();
@@ -885,11 +1082,7 @@ impl Engine {
             let range = |e: &moving::Edit| json!({"start": text::position(&content, e.at.0), "end": text::position(&content, e.at.1)});
             write(f, edits.iter().map(|e| json!({"range": range(e), "newText": e.text})).collect());
         }
-        if let Some((f, content)) = &moved.created {
-            let start = json!({"line": 0, "character": 0});
-            write(f, vec![json!({"range": {"start": start, "end": start}, "newText": content})]);
-            changes.insert(0, json!({"kind": "create", "uri": text::uri(f)}));
-        }
+        changes.extend(moved.created.iter().flat_map(created));
         action["edit"] = json!({"documentChanges": changes});
         Ok(action)
     }
@@ -915,6 +1108,7 @@ impl Engine {
                 let edits: Vec<Value> = edits.iter().map(|e| json!({"range": range(e), "newText": e.text})).collect();
                 changes.push(json!({"textDocument": {"uri": text::uri(f), "version": null}, "edits": edits}));
             }
+            changes.extend(moved.created.iter().flat_map(created));
             along.extend(moved.along.iter().map(|(a, b)| json!({"kind": "rename", "oldUri": text::uri(a), "newUri": text::uri(b)})));
         }
         changes.extend(along);
@@ -924,17 +1118,26 @@ impl Engine {
     /// The change behind an action. It is compiled first, and refused if that finds new errors.
     fn resolve(self: &Arc<Self>, action: Value) -> Answer {
         let ours = action["data"]["signature"]["textDocument"]["uri"].as_str().or(action["data"]["move"]["textDocument"]["uri"].as_str());
-        let near = ours.or(action["data"]["file"].as_str()).and_then(text::path_of);
+        let near =
+            ours.or(action["data"]["file"].as_str()).or(action["data"]["test"]["textDocument"]["uri"].as_str()).and_then(text::path_of);
+        // What can't be compared is only looked at.
+        let plainer = action["data"]["test"].is_object().then(|| self.written_test(action.clone(), false)).transpose()?;
         let mut a = self.resolve_only(action)?;
         let Some(w) = near.and_then(|f| self.workspace(&f)) else { return Ok(a) };
         let content = |f: &Path| self.content(f).ok();
-        let Some(texts) = trial::texts(&a["edit"], content) else { return Ok(a) };
+        let Some(mut texts) = trial::texts(&a["edit"], content) else { return Ok(a) };
         // Files of other workspaces are not compiled with this one.
         let of_w = |f: &PathBuf| self.workspace(f).is_none_or(|o| o.root == w.root);
         if texts.is_empty() || !texts.keys().all(of_w) {
             return Ok(a);
         }
         let before = self.report(&w)?;
+        if let Some(b) = plainer
+            && let trial::Outcome::Bad(_) = trial::compile(&w, &before, self.root(), texts.clone())
+        {
+            a = b;
+            texts = trial::texts(&a["edit"], content).unwrap_or_default();
+        }
         match trial::compile(&w, &before, self.root(), texts.clone()) {
             trial::Outcome::Good(more, report) => {
                 if more != texts {
@@ -959,12 +1162,21 @@ impl Engine {
         if action["data"]["move"].is_object() {
             return self.move_item(action);
         }
+        if action["data"]["test"].is_object() {
+            return self.written_test(action, true);
+        }
         if !action["data"]["analyzer"].is_object() {
             return self.ridx()?.request("codeAction/resolve", action, LIMIT);
         }
         let file = action["data"]["file"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let w = self.workspace(&file).ok_or_else(|| failure("this file is in no Cargo project"))?;
         let content = self.content(&file)?;
+        let mut action = action;
+        if action["data"]["id"] == json!(analyzer::OVERRIDE) {
+            let asked = &action["data"]["analyzer"]["data"]["codeActionParams"];
+            let ask = json!({"textDocument": asked["textDocument"], "position": asked["range"]["start"]});
+            action["data"]["library"] = json!(!self.is_ours_at(self.ridx()?, ask));
+        }
         self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)
     }
 
@@ -1038,6 +1250,7 @@ impl moving::Project for View<'_> {
 }
 
 const MOVE: &str = "refactor.move";
+const NEW_TEST: &str = "refactor.rewrite.test";
 const PULL_UP: &str = "refactor.move.up";
 
 /// "Move to another module" where an item is declared.
@@ -1050,10 +1263,36 @@ fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value
     Some(json!({"title": format!("Move `{name}` to another module, a file or a path like `crate::a::b`"), "kind": MOVE, "data": data}))
 }
 
+fn is_expression(code: &str) -> bool {
+    !matches!(syn::parse_str::<syn::Expr>(code.trim().trim_end_matches(';')), Err(_) | Ok(syn::Expr::Let(_)))
+}
+
+/// What makes a file with this text.
+fn created((f, content): &(PathBuf, String)) -> [Value; 2] {
+    let start = json!({"line": 0, "character": 0});
+    let edits = json!([{"range": {"start": start, "end": start}, "newText": content}]);
+    [json!({"kind": "create", "uri": text::uri(f)}), json!({"textDocument": {"uri": text::uri(f), "version": null}, "edits": edits})]
+}
+
 /// Where the name at a place begins.
 fn name_start(content: &str, at: &Value) -> usize {
     let at = text::offset(content, at);
     content[..at].rfind(|c: char| !text::is_name_char(c)).map_or(0, |i| i + content[i..].chars().next().map_or(1, char::len_utf8))
+}
+
+/// ridx takes the path of the standard library's files for modules, and nobody writes `core` or `alloc` where `std` has
+/// the same.
+fn mend_path(s: &mut Value) {
+    let Some(path) = s["containerPath"].as_str().map(str::to_owned) else { return };
+    let mut parts: Vec<&str> = path.split("::").collect();
+    if parts.get(1..5).is_some_and(|p| p[0] == "rust" && p[1] == "library" && p[3] == "src") {
+        parts.drain(1..5);
+    }
+    let own = |s: &Value| s["location"]["uri"].as_str().is_some_and(|u| u.contains("/library/"));
+    if own(s) && matches!(parts[0], "core" | "alloc") {
+        s["data"] = json!({"alsoIn": [std::iter::once("std").chain(parts[1..].iter().copied()).collect::<Vec<_>>().join("::")]});
+    }
+    s["containerPath"] = json!(parts.join("::"));
 }
 
 const SIGNATURE: &str = "refactor.rewrite.signature";

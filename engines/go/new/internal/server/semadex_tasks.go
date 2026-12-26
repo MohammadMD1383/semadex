@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/internal/jsonrpc2"
@@ -50,12 +51,17 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 			"tests":          s.testsTask,
 			"coverage":       s.coverageTask,
 			"api-diff":       s.apiTask,
+			"profile":        s.profileTask,
 			"find":           s.findTask,
 			"replace":        s.replaceTask,
 		}
 		task := tasks[p.Task]
 		if task == nil {
 			return reply(ctx, nil, fmt.Errorf("unknown task %q", p.Task))
+		}
+		if views := s.session.Views(); slices.Contains([]string{"tests", "coverage", "api-diff", "profile"}, p.Task) && len(views) > 0 &&
+			!slices.ContainsFunc(views, func(v *cache.View) bool { return v.Type() != cache.GoPackagesDriverView }) {
+			return reply(ctx, nil, refusal(s, errors.New("this needs the go command, and only Bazel knows this project; `run test -- //lib/...` runs its tests")))
 		}
 		answer, err := task(ctx, p.Cwd, p.Args)
 		if err != nil && ctx.Err() == nil {

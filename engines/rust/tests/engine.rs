@@ -520,10 +520,17 @@ fn an_item_moves_with_its_impls_and_everything_follows() {
     let lib = e.edited(&r["edit"], "src/lib.rs");
     assert!(lib.contains("use crate::sale::Cart;\nuse cart::{Pear};") && lib.contains("half(&crate::sale::Cart::default())"), "{lib}");
 
+    // The modules on the way are made. It compiles, or it would be refused.
+    let mut deep = a.clone();
+    deep["data"]["newName"] = json!("crate::a::b");
+    let r = e.ask("codeAction/resolve", deep);
+    let made: Vec<&Value> =
+        r["edit"]["documentChanges"].as_array().unwrap().iter().filter(|c| c["kind"] == "create").map(|c| &c["uri"]).collect();
+    assert_eq!(made, [&json!(e.uri("src/a.rs")), &json!(e.uri("src/a/b.rs"))], "{r}");
     let mut away = a;
-    away["data"]["newName"] = json!("crate::a::b");
+    away["data"]["newName"] = json!("crate::a-b::c");
     let refused = e.answer("codeAction/resolve", away);
-    assert_eq!(refused["error"]["message"], "nothing was moved: there is no module `crate::a`");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("is neither a file"), "{refused}");
 }
 
 #[test]
@@ -555,6 +562,10 @@ fn code_is_found_and_replaced_by_its_shape() {
     assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 5 places"));
     // Also where this build doesn't go, as long as no name has to be looked up.
     assert_eq!(run(&mut e, "find", &["$a.trim()"])["result"]["data"]["matches"][0]["file"], "src/win.rs");
+
+    // By the type of a part, where a reference to it will do.
+    let typed = |e: &mut Engine, of: &str| run(e, "find", &["$a.len()", "--where", of])["result"]["data"]["count"].take();
+    assert_eq!((typed(&mut e, "a=[u32]"), typed(&mut e, "a=&[u32]"), typed(&mut e, "a=Vec")), (json!(1), json!(1), json!(0)));
 
     let before = e.text("src/lib.rs");
     let shown = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a"]);
@@ -729,6 +740,31 @@ fn packages_and_modules_that_use_each_other_are_listed() {
 }
 
 #[test]
+fn a_test_is_written_for_a_function() {
+    let code = "use std::rc::Rc;\npub struct Odd;\npub fn odd(all: &[u8], of: impl AsRef<str>) -> Rc<Odd> {\n    let _ = (all, of.as_ref());\n    Rc::new(Odd)\n}\n\
+                pub fn sum(a: u32, b: &u32) -> u32 {\n    a + b\n}\n#[cfg(test)]\nmod tests {\n    use super::odd;\n    #[test]\n    fn one() {\n        odd(&[], \"\");\n    }\n}\n";
+    let mut e = Engine::on(&[("Cargo.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"), ("src/lib.rs", code)]);
+    let mut written = |name: &str| {
+        let at = e.at("src/lib.rs", &format!("{name}("), 0);
+        let a = e.actions("src/lib.rs", at.clone(), at, &["refactor.rewrite.test"]);
+        let done = e.ask("codeAction/resolve", a[0].clone());
+        e.edited(&done["edit"], "src/lib.rs")
+    };
+    let end = |test: &str| code.strip_suffix("}\n").unwrap().to_owned() + test + "}\n";
+    assert_eq!(
+        written("sum"),
+        end("\n    #[test]\n    fn test_sum() {\n        use super::*;\n\n        let a = 0;\n        let b = 0;\n        \
+             assert_eq!(sum(a, &b), todo!(\"what `sum` gives here\"));\n    }\n")
+    );
+    // What can't be compared is only looked at.
+    assert_eq!(
+        written("odd"),
+        end("\n    #[test]\n    fn test_odd() {\n        use super::*;\n\n        let all = &[];\n        let of = \"\";\n        \
+             let _result = odd(all, of);\n        todo!(\"check what `odd` gives\");\n    }\n")
+    );
+}
+
+#[test]
 fn unused_code_and_affected_tests_are_found() {
     let mut e = Engine::on(&[
         (
@@ -781,6 +817,9 @@ fn unused_code_and_affected_tests_are_found() {
     assert_eq!(a["changed"], json!(["Square::area"]));
     assert_eq!(a["groups"][0]["command"], "cargo test -p used --test starts", "through a trait and a program that the test starts: {a}");
     assert_eq!((&a["count"], &a["tests"]), (&json!(1), &json!(3)), "{a}");
+    assert_eq!(a["groups"][0]["arguments"].as_array().unwrap()[5], "--", "only the tests that can notice it: {a}");
+    let ran = e.answer("semadex/task", json!({"task": "affected-tests", "args": ["--run"], "cwd": cwd}))["result"].take();
+    assert_eq!((&ran["ok"], &ran["data"]["passed"]), (&json!(true), &json!(1)), "{ran}");
 }
 
 #[test]
@@ -831,6 +870,118 @@ fn a_module_moves_with_its_file() {
     assert!(user.contains("basket::Cart::new()") && !user.contains("shop"), "{user}");
     let p = ask(&e, "src/base.rs", "src/base/base.rs");
     assert!(e.answer("workspace/willRenameFiles", p)["error"]["message"].as_str().unwrap().contains("into itself"));
+
+    // Where no module is yet, the ones on the way are made.
+    let r = e.ask("workspace/willRenameFiles", ask(&e, "src/user.rs", "src/people/all/user.rs"));
+    let made: Vec<&Value> = r["documentChanges"].as_array().unwrap().iter().filter(|c| c["kind"] == "create").map(|c| &c["uri"]).collect();
+    assert_eq!(made, [&json!(e.uri("src/people.rs")), &json!(e.uri("src/people/all.rs"))], "{r}");
+    std::fs::create_dir_all(e.root.join("src/people/all")).unwrap();
+    for f in ["src/people.rs", "src/people/all.rs"] {
+        std::fs::write(e.root.join(f), "").unwrap();
+    }
+    for f in ["src/lib.rs", "src/people.rs", "src/people/all.rs"] {
+        let text = e.edited(&r, f);
+        std::fs::write(e.root.join(f), text).unwrap();
+    }
+    std::fs::rename(e.root.join("src/user.rs"), e.root.join("src/people/all/user.rs")).unwrap();
+    let out = std::process::Command::new("cargo").args(["check", "--offline", "-q"]).current_dir(&e.root).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), e.text("src/lib.rs"));
+}
+
+#[test]
+fn what_a_change_breaks_for_users_is_told() {
+    let manifest =
+        |features: &str| format!("[package]\nname = \"offer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\n{features}\n");
+    let mut e = Engine::on(&[
+        ("Cargo.toml", &manifest("a = []\nb = []")),
+        (".gitignore", "target\n"),
+        (
+            "src/lib.rs",
+            "mod inner;\npub use inner::{Kept, Open, Shut};\n\
+             pub fn same<T: Clone>(a: &T) -> Vec<T> { vec![a.clone()] }\n\
+             pub fn less(a: u8, b: u8) -> u8 { a + b }\n\
+             pub fn text(a: &str) -> usize { a.len() }\n\
+             pub fn gone() {}\n\
+             pub const fn fixed() -> u8 { 1 }\n\
+             pub fn bound<T>(_: T) {}\n\
+             pub trait Shape { fn area(&self) -> u8; fn name(&self) -> String { String::new() } }\n\
+             macro_rules! make { ($n:ident) => { pub struct $n; impl $n { pub fn hello(&self) {} } } }\nmake!(Made);\n\
+             #[macro_export]\nmacro_rules! list { () => {} }\n",
+        ),
+        (
+            "src/inner.rs",
+            "#[derive(Debug, Clone, PartialEq)]\npub struct Kept { pub a: u8, pub b: u8 }\nimpl Kept { pub fn new() -> Self { Kept { a: 1, b: 2 } } pub fn turn(&mut self) {} }\n\
+             pub enum Open { One, Two }\n#[non_exhaustive]\npub enum Shut { One }\n",
+        ),
+    ]);
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.args(["-c", "user.name=a", "-c", "user.email=a@b", "-c", "commit.gpgsign=false"]).args(args).current_dir(&e.root);
+        assert!(c.output().unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "first"]);
+    git(&["-c", "tag.gpgsign=false", "tag", "v0.1.0"]);
+    let write = |f: &str, t: &str| std::fs::write(e.root.join(f), t).unwrap();
+    write("Cargo.toml", &manifest("a = []\nc = []"));
+    write(
+        "src/lib.rs",
+        "mod other;\npub use other::{Kept, Open, Shut};\n\
+         pub fn same<U>(b: &U) -> std::vec::Vec<U> where U: std::clone::Clone { vec![b.clone()] }\n\
+         pub fn less(a: u8) -> u8 { a }\n\
+         pub fn text(a: impl AsRef<str>) -> usize { a.as_ref().len() }\n\
+         pub fn fixed() -> u8 { 1 }\n\
+         pub fn bound<T: Send>(_: T) {}\n\
+         pub trait Shape { fn area(&self) -> u8; fn name(&self) -> String; fn edges(&self) -> u8; }\n\
+         macro_rules! make { ($n:ident) => { pub struct $n; impl $n { pub fn hello(&self, _: u8) {} } } }\nmake!(Made);\n",
+    );
+    write(
+        "src/other.rs",
+        "#[derive(Debug, PartialEq)]\npub struct Kept { pub a: u16, pub b: u8, pub c: u8 }\nimpl Kept { pub fn new() -> Kept { Kept { a: 1, b: 2, c: 3 } } #[deprecated] pub fn turn(&self) {} }\n\
+         pub enum Open { One, Two, Three }\n#[non_exhaustive]\npub enum Shut { One, Two }\n",
+    );
+    let r = e.ask("semadex/task", json!({"task": "api-diff", "cwd": e.root, "args": ["--all"]}));
+    let of = |k: &str| -> Vec<String> {
+        r["data"][k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| format!("{} {}", c["name"].as_str().unwrap(), c["what"].as_str().unwrap()).trim().to_owned())
+            .collect()
+    };
+    let mut callers = of("breaks_callers");
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "offer/b the feature is gone",
+            "offer::Kept new: `c`, which code that writes or takes apart all of it lacks",
+            "offer::Kept no longer has `Clone`",
+            "offer::Kept.a is `u16`, was `u8`",
+            "offer::Made::hello takes `(_: u8)`, was `()`",
+            "offer::Open::Three new variant, which a `match` without `_` has to handle",
+            "offer::bound needs `T: Send` now",
+            "offer::fixed is no longer `const`",
+            "offer::gone the function is gone",
+            "offer::less takes `(a: u8)`, was `(a: u8, b: u8)`",
+            "offer::list! the macro is gone",
+        ],
+        "{r}"
+    );
+    assert_eq!(
+        of("breaks_implementors"),
+        ["offer::Shape::name has no default any more", "offer::Shape::edges the method has to be defined"]
+    );
+    assert_eq!(
+        of("maybe"),
+        ["offer::text `a` takes `impl AsRef<str>`, was `&str`", "offer::Kept::turn takes `&self` now, was `&mut self`"]
+    );
+    assert_eq!(of("deprecated"), ["offer::Kept::turn"]);
+    assert_eq!(of("added"), ["offer/c feature", "offer::Shut::Two variant"]);
+    assert!(r["text"].as_str().unwrap().starts_with("v0.1.0 → the files here\n"), "{r}");
+    let r = e.answer("semadex/task", json!({"task": "api-diff", "cwd": e.root, "args": ["nothing"]}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("is no commit"), "{r}");
 }
 
 #[test]

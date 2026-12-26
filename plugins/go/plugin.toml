@@ -37,7 +37,7 @@ initialization-options = { pullDiagnostics = true, watchedFileDelay = "0s", temp
 [[debugger]]
 id = "go"
 command = ["{plugin}/bin/semadex-go-debug"]
-programs = ["go"]
+programs = ["go", "dlv"]
 files = ["go"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
 attach = { pid = "{pid}", cwd = "{cwd}" }
@@ -147,6 +147,29 @@ name = "verify"
 when = "go.mod"
 command = ["sh", "-c", "go build -o /dev/null ./... && go vet ./..."]
 problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+# A project that Bazel builds and that has no go.mod.
+#
+# ERROR: /path/lib/BUILD.bazel:3:11: GoCompilePkg lib/lib.a failed: ...
+# lib/lib.go:4:41: undefined: Generated
+
+[[task]]
+name = "build"
+when = "MODULE.bazel"
+command = ["bazel", "build", "//..."]
+problems = ['^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "MODULE.bazel"
+command = ["bazel", "test", "--test_output=errors", "//..."]
+problems = ['^\s*(?P<file>[^\s:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "MODULE.bazel"
+command = ["bazel", "build", "//..."]
+problems = ['^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 # More of what a Go project needs often.
 
@@ -315,21 +338,6 @@ when = "go.mod"
 command = ["{plugin}/bin/semadex-go-nil", "./..."]
 problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
 
-# One package with the tests or benchmarks to measure: `semadex run profile -- ./store -bench Get`.
-[[task]]
-name = "profile"
-when = "go.work"
-about = "PACKAGE -bench NAME, or -run NAME: where the time goes, and what takes memory"
-command = ["sh", "-c", 'd=$(mktemp -d) && trap "rm -rf $d" EXIT && top() { go tool pprof -top -filefunctions "$@" 2>/dev/null | sed "/^File: /d;/^Build ID: /d;/^Type: /d;/^Time: /d"; } && go test -o "$d/test" -cpuprofile "$d/cpu" -memprofile "$d/mem" "$@" && echo && echo "Time" && top -nodecount 25 "$d/test" "$d/cpu" && echo && echo "Memory taken over the whole run" && top -sample_index alloc_space -nodecount 15 "$d/test" "$d/mem"', "profile"]
-show = true
-
-[[task]]
-name = "profile"
-when = "go.mod"
-about = "PACKAGE -bench NAME, or -run NAME: where the time goes, and what takes memory"
-command = ["sh", "-c", 'd=$(mktemp -d) && trap "rm -rf $d" EXIT && top() { go tool pprof -top -filefunctions "$@" 2>/dev/null | sed "/^File: /d;/^Build ID: /d;/^Type: /d;/^Time: /d"; } && go test -o "$d/test" -cpuprofile "$d/cpu" -memprofile "$d/mem" "$@" && echo && echo "Time" && top -nodecount 25 "$d/test" "$d/cpu" && echo && echo "Memory taken over the whole run" && top -sample_index alloc_space -nodecount 15 "$d/test" "$d/mem"', "profile"]
-show = true
-
 # These the engine answers itself.
 [[task]]
 name = "unused"
@@ -372,6 +380,12 @@ about = "[FILE[:LINE]|FOLDER|NAME..] [--affected] [--since COMMIT] [--times N] [
 name = "coverage"
 engine = "go"
 about = "[PATH..] [--since COMMIT] [-- GO-TEST-ARGS]: lines that no test runs, or only those changed since a commit; with a path or commit it runs only the tests that can get there"
+
+[[task]]
+name = "profile"
+engine = "go"
+early = true
+about = "[--seconds N] PACKAGE [ARGS..] for a program, test [PACKAGE] [GO-TEST-ARGS] such as `test ./store -bench Get`, or the address of a running program with net/http/pprof: which functions and lines take the time, make objects and hold locks; --seconds ends a program that doesn't end by itself"
 
 [[task]]
 name = "api-diff"
