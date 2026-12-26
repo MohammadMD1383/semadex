@@ -1,3 +1,51 @@
+diff --git a/src/backend/construction.rs b/src/backend/construction.rs
+index fe54833..12a9e4f 100644
+--- a/src/backend/construction.rs
++++ b/src/backend/construction.rs
+@@ -126,7 +126,7 @@ impl BackendState {
+             workspace_trust: crate::workspace_trust::WorkspaceTrust::default(),
+             phar_archives: Arc::new(RwLock::new(HashMap::new())),
+             parsed_uris: Arc::new(RwLock::new(HashSet::new())),
+-            dormant_files: RwLock::new(HashSet::new()),
++            dormant_files: RwLock::default(),
+             parse_inflight: Arc::new(resolution::ParseInflight::new()),
+             batch_reads: Default::default(),
+             stub_index: Arc::new(RwLock::new(stubs.classes)),
+diff --git a/src/backend/file_access.rs b/src/backend/file_access.rs
+index 95c01ae..588c6ce 100644
+--- a/src/backend/file_access.rs
++++ b/src/backend/file_access.rs
+@@ -494,6 +494,7 @@ impl Backend {
+     }
+ 
+     /// The URIs of every file a parse has published a symbol map for.
++    #[cfg(test)]
+     pub(crate) fn uris_with_symbol_maps(&self) -> Vec<String> {
+         self.files
+             .read()
+@@ -503,6 +504,22 @@ impl Backend {
+             .collect()
+     }
+ 
++    /// The URIs of every file the index has parsed, those it let go of again
++    /// (see [`Self::put_to_sleep`]) among them.
++    pub(crate) fn indexed_uris(&self) -> Vec<String> {
++        // One after the other, in the order `put_to_sleep` takes the locks,
++        // so that a file going to sleep meanwhile is in one of them.
++        let files = self.files.read();
++        let dormant = self.dormant_files.read();
++        files
++            .iter()
++            .filter(|(_, state)| state.symbol_map.is_some())
++            .map(|(uri, _)| uri)
++            .chain(dormant.keys())
++            .cloned()
++            .collect()
++    }
++
+     /// Pair a file's cached symbol map with `content`, for a caller that
+     /// needs to slice a span but does not hold the map itself.
+     ///
 diff --git a/src/backend/settings.rs b/src/backend/settings.rs
 index 97db40c..55e3597 100644
 --- a/src/backend/settings.rs
@@ -4327,7 +4375,7 @@ index 2447f1f..993504a 100644
  
 diff --git a/src/code_actions/pull_up_method/move_member.rs b/src/code_actions/pull_up_method/move_member.rs
 new file mode 100644
-index 0000000..0a2fb52
+index 0000000..e49146d
 --- /dev/null
 +++ b/src/code_actions/pull_up_method/move_member.rs
 @@ -0,0 +1,780 @@
@@ -4718,7 +4766,7 @@ index 0000000..0a2fb52
 +        }
 +        if kind == MemberRefKind::Method {
 +            // A callable in a string that isn't among the usages.
-+            for at_uri in self.uris_with_symbol_maps() {
++            for at_uri in self.indexed_uris() {
 +                let Some(text) = self.is_editable_uri(&at_uri).then(|| self.get_file_content(&at_uri)).flatten() else { continue };
 +                for (i, _) in text.match_indices(&name) {
 +                    let whole = crate::code_actions::semadex::is_whole_string(&text, i, i + name.len());
@@ -5979,10 +6027,10 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..98eb757
+index 0000000..3a157b5
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,781 @@
+@@ -0,0 +1,794 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -6430,7 +6478,7 @@ index 0000000..98eb757
 +            }
 +        }
 +        // A callable or a class name in a string is a usage no index has.
-+        for at_uri in self.uris_with_symbol_maps() {
++        for at_uri in self.indexed_uris() {
 +            if !self.is_editable_uri(&at_uri) {
 +                continue;
 +            }
@@ -6544,10 +6592,23 @@ index 0000000..98eb757
 +            .chain([own.to_ascii_lowercase()])
 +            .collect();
 +        let mut out = Vec::new();
-+        for (uri, map) in self.user_file_symbol_maps() {
++        let is_dynamic = |text: &str| ["->$", "->{", "::$", "::{"].iter().any(|s| text.contains(s));
++        self.ensure_workspace_index_ready_for_request();
++        let concerned: HashSet<std::sync::Arc<str>> = self
++            .indexed_uris()
++            .into_iter()
++            .filter(|uri| {
++                self.get_file_content_arc(uri).is_some_and(|text| {
++                    crate::util::contains_ignore_case(&text, name)
++                        || method && (is_dynamic(&text) || text.contains("new class"))
++                })
++            })
++            .map(std::sync::Arc::from)
++            .collect();
++        for (uri, map) in self.user_file_symbol_maps_matching(Some(&concerned)) {
 +            let accesses = map.member_access_indices(name);
 +            let Some(text) = self.get_file_content(&uri) else { continue };
-+            let dynamic = method && ["->$", "->{", "::$", "::{"].iter().any(|s| text.contains(s));
++            let dynamic = method && is_dynamic(&text);
 +            let anonymous = method && text.contains("new class");
 +            // PHP takes method names in any case.
 +            let other_case = |n: &str| method && n != name && n.eq_ignore_ascii_case(name);
@@ -6991,9 +7052,18 @@ index 9805833..272ef27 100644
                  continue;
              }
 diff --git a/src/diagnostics/workspace.rs b/src/diagnostics/workspace.rs
-index 045bebe..71e0a6f 100644
+index 045bebe..52ac017 100644
 --- a/src/diagnostics/workspace.rs
 +++ b/src/diagnostics/workspace.rs
+@@ -377,7 +377,7 @@ impl Backend {
+     /// [`Self::retain_workspace_diagnostic_uris`] keeps.
+     fn workspace_diagnostic_target_uris(&self) -> Vec<String> {
+         let open_uris: HashSet<String> = self.open_files.read().keys().cloned().collect();
+-        let mut uris = self.uris_with_symbol_maps();
++        let mut uris = self.indexed_uris();
+         uris.retain(|uri| !open_uris.contains(uri.as_str()));
+         self.retain_workspace_diagnostic_uris(&mut uris);
+         uris
 @@ -386,7 +386,7 @@ impl Backend {
      /// Keep only the URIs the workspace pass diagnoses: not a stub, not
      /// library code (a vendor path that `[indexing] include` names is project
@@ -7003,6 +7073,269 @@ index 045bebe..71e0a6f 100644
          let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
          let excludes = self.diagnostic_excludes();
          uris.retain(|uri| {
+@@ -408,6 +408,7 @@ impl Backend {
+         uri: &str,
+         ignore_rules: &[CompiledIgnoreRule],
+     ) -> Option<Vec<Diagnostic>> {
++        let _awake = self.awake_for_now(uri);
+         let content = self.get_file_content(uri)?;
+         // Blade files are diagnosed on their preprocessed virtual PHP
+         // content (produced by `update_ast` during indexing).
+diff --git a/src/file_state.rs b/src/file_state.rs
+index 6801bd7..a69dcfa 100644
+--- a/src/file_state.rs
++++ b/src/file_state.rs
+@@ -45,6 +45,9 @@ pub(crate) struct FileState {
+     pub(crate) pest_uses: Option<Arc<[String]>>,
+     /// What a Blade template lowers to.
+     pub(crate) template: Option<TemplateFileState>,
++    /// Tells the text this was parsed from (and the PHP version it was read
++    /// as) from any other.
++    pub(crate) source_hash: u64,
+     /// The editor buffer this state was parsed from, for an open file whose
+     /// parse read the buffer that was current then.
+     ///
+diff --git a/src/indexing/dormant.rs b/src/indexing/dormant.rs
+index 137a642..005ab89 100644
+--- a/src/indexing/dormant.rs
++++ b/src/indexing/dormant.rs
+@@ -11,10 +11,20 @@
+ //! it in the editor.
+ //!
+ //! With `[indexing] sleep-workspace-files` the project's own closed files
+-//! are treated the same way.
++//! are treated the same way, and so they are for semadex, which answers
++//! from machines with little memory and has few files open at a time.
+ 
+ use crate::Backend;
+ 
++/// Puts a file to sleep again when it goes.
++pub(crate) struct AwakeForNow<'a>(&'a Backend, &'a str);
++
++impl Drop for AwakeForNow<'_> {
++    fn drop(&mut self) {
++        self.0.put_to_sleep([self.1]);
++    }
++}
++
+ impl Backend {
+     /// A test for whether a file may be put to sleep, judged by where it
+     /// lies: in a package Composer installed outside every vendor
+@@ -26,7 +36,8 @@ impl Backend {
+     pub(super) fn dormancy_candidates(&self) -> impl Fn(&str) -> bool + '_ {
+         let installed = self.workspace.installed_package_uri_prefixes.lock().clone();
+         let enabled = !self.skip_reference_index
+-            && self.workspace.config.lock().indexing.sleep_workspace_files;
++            && (self.serves_semadex()
++                || self.workspace.config.lock().indexing.sleep_workspace_files);
+         let project = if enabled {
+             self.workspace.workspace_root.read().as_deref().map(|root| {
+                 (
+@@ -84,12 +95,21 @@ impl Backend {
+             {
+                 continue;
+             }
+-            if let Some((uri, _)) = files.remove_entry(uri) {
+-                dormant.insert(uri);
++            if let Some((uri, state)) = files.remove_entry(uri) {
++                dormant.insert(uri, state.source_hash);
+             }
+         }
+     }
+ 
++    /// Parse `uri` again if it sleeps, until the answer is dropped.
++    pub(crate) fn awake_for_now<'a>(&'a self, uri: &'a str) -> Option<AwakeForNow<'a>> {
++        let asleep = self.dormant_files.read().contains_key(uri);
++        asleep.then(|| {
++            self.wake_dormant_files([uri]);
++            AwakeForNow(self, uri)
++        })
++    }
++
+     /// Parse each dormant file of `uris` again, so that it has a symbol
+     /// map and the rest of its parse for whoever reads it next.
+     ///
+@@ -102,7 +122,7 @@ impl Backend {
+                 return;
+             }
+             uris.into_iter()
+-                .filter(|uri| dormant.contains(*uri))
++                .filter(|uri| dormant.contains_key(*uri))
+                 .filter_map(|uri| Some((uri.to_string(), crate::util::uri_to_path(uri)?)))
+                 .collect()
+         };
+diff --git a/src/indexing/dormant_tests.rs b/src/indexing/dormant_tests.rs
+index 5fec0c2..c536294 100644
+--- a/src/indexing/dormant_tests.rs
++++ b/src/indexing/dormant_tests.rs
+@@ -73,7 +73,7 @@ async fn an_installed_package_file_keeps_no_parse_once_indexed() {
+ 
+     let widget = uri(dir.path(), "web/core/lib/Drupal/Core/Widget.php");
+     assert!(backend.symbol_map_for(&widget).is_none());
+-    assert!(backend.dormant_files.read().contains(&widget));
++    assert!(backend.dormant_files.read().contains_key(&widget));
+     assert!(
+         backend.find_or_load_class("Drupal\\Core\\Widget").is_some(),
+         "its classes still resolve"
+@@ -110,7 +110,7 @@ async fn a_search_reads_a_dormant_file_again() {
+         "{found:?}"
+     );
+     assert!(backend.symbol_map_for(&gadget).is_some());
+-    assert!(!backend.dormant_files.read().contains(&gadget));
++    assert!(!backend.dormant_files.read().contains_key(&gadget));
+ }
+ 
+ #[tokio::test]
+@@ -123,7 +123,7 @@ async fn a_refreshed_index_leaves_dormant_files_asleep() {
+ 
+     let widget = uri(dir.path(), "web/core/lib/Drupal/Core/Widget.php");
+     assert!(backend.symbol_map_for(&widget).is_none());
+-    assert!(backend.dormant_files.read().contains(&widget));
++    assert!(backend.dormant_files.read().contains_key(&widget));
+ }
+ 
+ /// Core's plugin managers and plugin classes go to sleep like the rest of
+@@ -199,7 +199,7 @@ async fn a_dormant_test_module_still_declares_its_entity_types() {
+     );
+     let backend = indexed(dir.path()).await;
+     let entity = uri(dir.path(), entity);
+-    assert!(backend.dormant_files.read().contains(&entity));
++    assert!(backend.dormant_files.read().contains_key(&entity));
+ 
+     let test = uri(
+         dir.path(),
+@@ -252,7 +252,7 @@ fn only_closed_project_files_sleep_and_a_lookup_wakes_them() {
+         .insert(open.clone(), std::sync::Arc::new(unsaved.to_string()));
+     backend.update_ast(open, unsaved);
+     backend.parse_paths_parallel_with_progress(&batch, None);
+-    assert!(backend.dormant_files.read().contains(closed));
++    assert!(backend.dormant_files.read().contains_key(closed));
+     assert!(backend.symbol_map_for(closed).is_none());
+     assert!(
+         backend
+@@ -260,11 +260,11 @@ fn only_closed_project_files_sleep_and_a_lookup_wakes_them() {
+             .unwrap()
+             .matches_source(unsaved)
+     );
+-    assert!(!backend.dormant_files.read().contains(open));
++    assert!(!backend.dormant_files.read().contains_key(open));
+     assert!(backend.symbol_map_for(&batch[2].0).is_some());
+     backend.wake_dormant_files([closed.as_str()]);
+     assert!(backend.symbol_map_for(closed).is_some());
+-    assert!(!backend.dormant_files.read().contains(closed));
++    assert!(!backend.dormant_files.read().contains_key(closed));
+ }
+ 
+ #[test]
+@@ -277,7 +277,7 @@ fn analysis_without_a_reference_index_keeps_workspace_maps() {
+     let uri = crate::util::path_to_uri(&path);
+     backend.parse_paths_parallel_with_progress(&[(uri.clone(), path)], None);
+     assert!(backend.symbol_map_for(&uri).is_some());
+-    assert!(!backend.dormant_files.read().contains(&uri));
++    assert!(!backend.dormant_files.read().contains_key(&uri));
+ }
+ 
+ #[cfg(feature = "laravel")]
+@@ -311,7 +311,7 @@ fn an_index_refresh_keeps_the_callers_of_an_already_open_view() {
+         })
+         .collect();
+     backend.parse_paths_parallel_with_progress(&batch, None);
+-    assert!(backend.dormant_files.read().contains(&batch[1].0));
++    assert!(backend.dormant_files.read().contains_key(&batch[1].0));
+     assert!(backend.symbol_map_for(&batch[0].0).is_some());
+     assert!(backend.symbol_map_for(&batch[2].0).is_some());
+     backend.refresh_blade_injected_vars();
+@@ -334,7 +334,7 @@ fn a_named_argument_finds_its_parameter_in_a_sleeping_file() {
+     );
+     let callee_uri = crate::util::path_to_uri(&callee);
+     backend.parse_paths_parallel_with_progress(&[(callee_uri.clone(), callee)], None);
+-    assert!(backend.dormant_files.read().contains(&callee_uri));
++    assert!(backend.dormant_files.read().contains_key(&callee_uri));
+ 
+     let caller = uri(dir.path(), "Caller.php");
+     let source = "<?php\nfunction f(Service $s): void { $s->run(limit: 1); }\n";
+@@ -357,6 +357,33 @@ fn a_named_argument_finds_its_parameter_in_a_sleeping_file() {
+     );
+ }
+ 
++#[test]
++fn a_file_changed_while_it_slept_is_published_as_a_whole() {
++    let dir = tempfile::tempdir().unwrap();
++    let backend = sleeping_workspace(dir.path());
++    let path = dir.path().join("Service.php");
++    let uri = crate::util::path_to_uri(&path);
++    let has_run = || {
++        let class = backend.find_or_load_class("Service").unwrap();
++        class.methods.iter().any(|m| m.name == "run")
++    };
++    write_file(&path, "<?php\nclass Service {}\n");
++    backend.parse_paths_parallel_with_progress(&[(uri.clone(), path.clone())], None);
++    backend.wake_dormant_files([uri.as_str()]);
++    assert!(backend.symbol_map_for(&uri).is_some());
++    assert!(!has_run());
++
++    backend.put_to_sleep([uri.as_str()]);
++    write_file(&path, "<?php\nclass Service { function run() {} }\n");
++    {
++        let _awake = backend.awake_for_now(&uri);
++        assert!(backend.symbol_map_for(&uri).is_some());
++        assert!(has_run());
++    }
++    assert!(backend.dormant_files.read().contains_key(&uri));
++    assert!(has_run());
++}
++
+ #[test]
+ fn a_file_the_class_index_names_but_cannot_read_is_not_a_discovery() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -391,7 +418,7 @@ fn a_file_that_fires_and_uses_hooks_sleeps_and_its_hooks_are_still_found() {
+     );
+     let uri = crate::util::path_to_uri(&path);
+     backend.parse_paths_parallel_with_progress(&[(uri.clone(), path)], None);
+-    assert!(backend.dormant_files.read().contains(&uri));
++    assert!(backend.dormant_files.read().contains_key(&uri));
+ 
+     let lines = |locations: Vec<tower_lsp_server::gen_lsp_types::Location>| {
+         locations
+diff --git a/src/indexing/preload.rs b/src/indexing/preload.rs
+index e1a0771..191f249 100644
+--- a/src/indexing/preload.rs
++++ b/src/indexing/preload.rs
+@@ -412,7 +412,7 @@ impl Backend {
+         let files = self.files.read();
+         let dormant = self.dormant_files.read();
+         uris.into_iter().any(|uri| {
+-            dormant.contains(uri)
++            dormant.contains_key(uri)
+                 || files
+                     .get(uri)
+                     .is_some_and(|state| state.symbol_map.is_some())
+@@ -451,11 +451,7 @@ impl Backend {
+         walk_threads: Option<usize>,
+     ) -> WorkspaceIndexWork {
+         // A dormant file has been indexed too; it only let go of its parse.
+-        let existing_uris: HashSet<String> = self
+-            .uris_with_symbol_maps()
+-            .into_iter()
+-            .chain(self.dormant_files.read().iter().cloned())
+-            .collect();
++        let existing_uris: HashSet<String> = self.indexed_uris().into_iter().collect();
+ 
+         // Build the vendor URI prefixes so we can skip vendor files in
+         // Phase 1 (fqn_uri_index may contain vendor URIs from prior
+diff --git a/src/indexing/reconcile.rs b/src/indexing/reconcile.rs
+index f3c34ec..04bda1a 100644
+--- a/src/indexing/reconcile.rs
++++ b/src/indexing/reconcile.rs
+@@ -282,7 +282,7 @@ impl Backend {
+         for uri in self.symbols.uri_classes_index.read().keys() {
+             note(uri);
+         }
+-        for uri in self.uris_with_symbol_maps() {
++        for uri in self.indexed_uris() {
+             note(&uri);
+         }
+         for uri in self.parsed_uris.read().iter() {
 diff --git a/src/indexing/watch.rs b/src/indexing/watch.rs
 index ede1336..6d9897e 100644
 --- a/src/indexing/watch.rs
@@ -7059,7 +7392,7 @@ index ede1336..6d9897e 100644
      /// dropping the events that need none (see
      /// [`apply_watched_file_changes`](Self::apply_watched_file_changes)).
 diff --git a/src/lib.rs b/src/lib.rs
-index 7202006..92718f9 100644
+index 7202006..e64479f 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -373,6 +373,7 @@ pub(crate) mod scope_collector;
@@ -7070,6 +7403,18 @@ index 7202006..92718f9 100644
  // The `analyze --resolutions` dump is built on the export, so the module is
  // always compiled; the feature only makes its API public.
  #[cfg(feature = "semantic-export")]
+@@ -580,7 +581,10 @@ pub struct BackendState {
+     /// in the reference index, so searches still select it, and is parsed
+     /// again when a search reads it (see
+     /// [`Backend::wake_dormant_files`]) or the editor opens it.
+-    pub(crate) dormant_files: RwLock<HashSet<String>>,
++    ///
++    /// Each with the [`FileState::source_hash`](crate::file_state::FileState::source_hash)
++    /// of the parse it let go of.
++    pub(crate) dormant_files: RwLock<HashMap<String, u64>>,
+     /// Set of file URIs currently being parsed by another thread.
+     ///
+     /// Used by [`parse_and_cache_file`](Self::parse_and_cache_file) to avoid
 diff --git a/src/parser/ast_publish/globals.rs b/src/parser/ast_publish/globals.rs
 index 3f8c113..7689791 100644
 --- a/src/parser/ast_publish/globals.rs
@@ -7119,10 +7464,34 @@ index 12ed348..5d48c9a 100644
          if reparsed.is_empty() && appeared.is_empty() {
              return;
 diff --git a/src/parser/ast_publish/mod.rs b/src/parser/ast_publish/mod.rs
-index 32159fa..48e75d1 100644
+index 32159fa..94991b8 100644
 --- a/src/parser/ast_publish/mod.rs
 +++ b/src/parser/ast_publish/mod.rs
-@@ -302,12 +302,15 @@ impl Backend {
+@@ -52,6 +52,7 @@ pub(crate) struct PreparedAstIndexUpdate {
+     /// build them (see [`AstIndexUpdate::reference_entries`]).
+     pub(crate) reference_entries: Option<ReferenceEntries>,
+     template: Option<TemplateLowering>,
++    source_hash: u64,
+     pub(crate) old_function_fqns: Vec<String>,
+     old_define_names: Vec<String>,
+     pub(crate) new_function_fqns: Vec<String>,
+@@ -72,6 +73,7 @@ impl Backend {
+     /// function signature, or the meaning of another file's string-key
+     /// spans.
+     pub(crate) fn apply_ast_index_updates_batch(&self, updates: Vec<AstIndexUpdate>) -> bool {
++        let updates = self.wake_unchanged(updates);
+         if updates.is_empty() {
+             return false;
+         }
+@@ -173,6 +175,7 @@ impl Backend {
+                 symbol_map: update.symbol_map,
+                 reference_entries: update.reference_entries,
+                 template: update.template,
++                source_hash: update.source_hash,
+                 old_function_fqns,
+                 old_define_names,
+                 new_function_fqns: Vec::new(),
+@@ -302,12 +305,15 @@ impl Backend {
          let (any_signature_changed, evicted_fqns) =
              self.evict_batch_resolved_classes(&prepared, &reowned_fqns, &mut changed_names);
  
@@ -7139,7 +7508,7 @@ index 32159fa..48e75d1 100644
              }
          }
  
-@@ -351,7 +354,7 @@ impl Backend {
+@@ -351,7 +357,7 @@ impl Backend {
              }
          }
  
@@ -7148,6 +7517,89 @@ index 32159fa..48e75d1 100644
  
          // What a query's DQL selects is fetched as the connection's driver
          // gives it, in every file.
+@@ -407,6 +413,7 @@ impl Backend {
+                 namespaces: std::mem::take(&mut update.namespace_spans),
+                 pest_uses: update.pest_uses.take(),
+                 template,
++                source_hash: update.source_hash,
+                 // Stamped by `update_ast` once the whole batch is published,
+                 // so a request that finds the stamp also finds the classes.
+                 parsed_buffer: None,
+@@ -422,6 +429,42 @@ impl Backend {
+         }
+     }
+ 
++    /// Give the files of `updates` that sleep, and still say what they said
++    /// when they went to sleep, their parse back, and return the rest.
++    ///
++    /// Every index has what such a file declares and names, so nothing that
++    /// was worked out from it has to go.
++    fn wake_unchanged(&self, updates: Vec<AstIndexUpdate>) -> Vec<AstIndexUpdate> {
++        // The spans of Laravel's keys depend on what the other files declare.
++        if cfg!(feature = "laravel") || self.dormant_files.read().is_empty() {
++            return updates;
++        }
++        let mut files = self.files.write();
++        let mut dormant = self.dormant_files.write();
++        let mut rest = Vec::new();
++        for update in updates {
++            if update.template.is_some() || dormant.get(&update.uri) != Some(&update.source_hash) {
++                rest.push(update);
++                continue;
++            }
++            dormant.remove(&update.uri);
++            let state = crate::file_state::FileState {
++                symbol_map: Some(update.symbol_map),
++                parse_errors: update.parse_errors,
++                use_map: update.use_map,
++                symbol_imports: update.symbol_imports,
++                resolved_names: Some(update.resolved_names),
++                namespaces: update.namespace_spans,
++                pest_uses: update.pest_uses,
++                template: None,
++                source_hash: update.source_hash,
++                parsed_buffer: None,
++            };
++            files.insert(update.uri, Arc::new(state));
++        }
++        rest
++    }
++
+     /// Swap refreshed symbol maps into the states of files that were not
+     /// re-parsed, leaving the rest of each state as it was.
+     pub(crate) fn publish_symbol_maps(
+diff --git a/src/parser/index_update.rs b/src/parser/index_update.rs
+index 6055ceb..19cef99 100644
+--- a/src/parser/index_update.rs
++++ b/src/parser/index_update.rs
+@@ -115,6 +115,8 @@ pub(crate) struct AstIndexUpdate {
+     /// alongside the symbol map so the serial publication only inserts
+     /// them.  `None` leaves them to the publication.
+     pub(super) reference_entries: Option<ReferenceEntries>,
++    /// See [`FileState::source_hash`](crate::file_state::FileState::source_hash).
++    pub(super) source_hash: u64,
+ }
+ 
+ impl AstIndexUpdate {
+@@ -387,9 +389,18 @@ impl Backend {
+             #[cfg(feature = "doctrine")]
+             doctrine_connections,
+             reference_entries: None,
++            source_hash: self.source_hash(content),
+         }
+     }
+ 
++    fn source_hash(&self, content: &str) -> u64 {
++        use std::hash::{Hash, Hasher};
++        let mut hasher = std::hash::DefaultHasher::new();
++        let version = self.php_version();
++        (version.major, version.minor, content).hash(&mut hasher);
++        hasher.finish()
++    }
++
+     /// Whether `content`, the text of `uri`, may configure the database
+     /// connection of a Doctrine project: a file of the project's own that
+     /// calls `getConnection()`.  An installed package's connections are
 diff --git a/src/php_type/parse.rs b/src/php_type/parse.rs
 index 8583cb7..73f751c 100644
 --- a/src/php_type/parse.rs
@@ -7163,6 +7615,61 @@ index 8583cb7..73f751c 100644
      let digits = key.strip_prefix('-').unwrap_or(key);
      !digits.is_empty()
          && digits.bytes().all(|b| b.is_ascii_digit())
+diff --git a/src/references/mod.rs b/src/references/mod.rs
+index 9550f46..80ceb57 100644
+--- a/src/references/mod.rs
++++ b/src/references/mod.rs
+@@ -60,6 +60,9 @@ use crate::reference_index::ReferenceIndexKey;
+ use crate::symbol_map::SymbolMap;
+ use crate::util::strip_fqn_prefix;
+ 
++/// How often a search parses a file again that went to sleep under it.
++const WAKE_TRIES: usize = 20;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum ReferenceSearchMode {
+     References,
+@@ -154,7 +157,7 @@ impl Backend {
+         self.user_file_symbol_maps_matching(candidate_uris.as_ref())
+     }
+ 
+-    fn user_file_symbol_maps_matching(
++    pub(crate) fn user_file_symbol_maps_matching(
+         &self,
+         candidate_uris: Option<&HashSet<Arc<str>>>,
+     ) -> Vec<(String, Arc<SymbolMap>)> {
+@@ -177,11 +180,27 @@ impl Backend {
+     ) -> Vec<(String, Arc<SymbolMap>)> {
+         // A file the index let go of is read the way the editor would
+         // have it, which takes its parse.
+-        if let Some(uris) = candidate_uris {
+-            self.wake_dormant_files(uris.iter().map(|uri| &**uri));
+-        }
++        let wake = || {
++            if let Some(uris) = candidate_uris {
++                self.wake_dormant_files(uris.iter().map(|uri| &**uri));
++            }
++        };
++        wake();
+         let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
+-        let maps = self.files.read();
++        let mut maps = self.files.read();
++        // A check of the whole project puts each file to sleep again when it
++        // is done with it, which may be right now.
++        for _ in 0..WAKE_TRIES {
++            let dormant = self.dormant_files.read();
++            let asleep = |uris: &HashSet<Arc<str>>| uris.iter().any(|uri| dormant.contains_key(&**uri));
++            if !candidate_uris.is_some_and(asleep) {
++                break;
++            }
++            drop(dormant);
++            drop(maps);
++            wake();
++            maps = self.files.read();
++        }
+         let snapshot_entry = |(uri, state): (&String, &Arc<crate::file_state::FileState>)| {
+             let map = state.symbol_map.as_ref()?;
+             (!crate::stubs::is_stub_uri(uri) && !self.is_library_uri_under(uri, &vendor_prefixes))
 diff --git a/src/rename/class/imports.rs b/src/rename/class/imports.rs
 index 76a2570..c14ee1a 100644
 --- a/src/rename/class/imports.rs
@@ -7692,7 +8199,7 @@ index 3a930df..efe5748 100644
  mod file_operations;
  mod namespace;
 diff --git a/src/rename/namespace/mod.rs b/src/rename/namespace/mod.rs
-index 7b21c98..b70df8c 100644
+index 7b21c98..6e59ff0 100644
 --- a/src/rename/namespace/mod.rs
 +++ b/src/rename/namespace/mod.rs
 @@ -5,22 +5,22 @@
@@ -7762,9 +8269,16 @@ index 7b21c98..b70df8c 100644
          let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
  
          // Scan all known files. The live per-file maps only contain files
-@@ -237,31 +246,19 @@ impl Backend {
+@@ -236,32 +245,26 @@ impl Backend {
+             let Some(parsed_uri) = super::parse_edit_target_uri(file_uri) else {
                  continue;
              };
++            // Every name that moves has the namespace's last part in it, the
++            // relative ones aside, which a file of the namespace itself has.
++            let last = crate::util::short_name(old_prefix);
++            if crate::util::contains_ignore_case(&content, last) {
++                self.wake_dormant_files([file_uri.as_str()]);
++            }
  
 -            let mut file_edits: Vec<TextEdit> = Vec::new();
 -
@@ -7806,7 +8320,7 @@ index 7b21c98..b70df8c 100644
  
              self.translate_template_edits(file_uri, &mut file_edits);
  
-@@ -300,215 +297,6 @@ impl Backend {
+@@ -300,215 +303,6 @@ impl Backend {
  
          Ok((!changes.is_empty()).then_some(changes))
      }
@@ -8022,7 +8536,7 @@ index 7b21c98..b70df8c 100644
  }
  
  /// `name` with the moved namespace prefix substituted, or `None` when
-@@ -521,80 +309,11 @@ fn moved_name(name: &str, old_prefix: &str, new_prefix: &str) -> Option<String>
+@@ -521,80 +315,11 @@ fn moved_name(name: &str, old_prefix: &str, new_prefix: &str) -> Option<String>
      (rest.is_empty() || rest.starts_with('\\')).then(|| format!("{}{}", new_prefix, rest))
  }
  
@@ -8105,7 +8619,7 @@ index 7b21c98..b70df8c 100644
  /// Given a namespace name (e.g. `"App\\Bar\\Service"`) and its starting
 diff --git a/src/rename/namespace/names.rs b/src/rename/namespace/names.rs
 new file mode 100644
-index 0000000..4b742d6
+index 0000000..8f56f29
 --- /dev/null
 +++ b/src/rename/namespace/names.rs
 @@ -0,0 +1,753 @@
@@ -8344,10 +8858,10 @@ index 0000000..4b742d6
 +                found.insert((SiblingKind::Class, fqn));
 +            }
 +        }
-+        for uri in self.uris_with_symbol_maps() {
-+            if !under(&uri) {
-+                continue;
-+            }
++        let mut uris = self.indexed_uris();
++        uris.retain(|uri| under(uri));
++        self.wake_dormant_files(uris.iter().map(String::as_str));
++        for uri in uris {
 +            let Some(maps) = self.symbol_map_for(&uri) else {
 +                continue;
 +            };
@@ -8989,10 +9503,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..f439b70
+index 0000000..7ddda0c
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,151 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -9047,7 +9561,7 @@ index 0000000..f439b70
 +        matters: &(dyn Fn(&Diagnostic) -> bool + Sync),
 +        each: &(dyn Fn(CheckedFile<'_>) + Sync),
 +    ) {
-+        let mut uris = self.uris_with_symbol_maps();
++        let mut uris = self.indexed_uris();
 +        self.retain_workspace_diagnostic_uris(&mut uris);
 +        uris.sort();
 +        let rules =
@@ -9059,6 +9573,7 @@ index 0000000..f439b70
 +                let work = || {
 +                    let _purge = crate::PurgeThreadHeapOnDrop::All;
 +                    while let Some(uri) = uris.get(next.fetch_add(1, Ordering::Relaxed)) {
++                        let _awake = self.awake_for_now(uri);
 +                        let Some(text) = self.get_file_content(uri) else {
 +                            continue;
 +                        };
@@ -9413,6 +9928,24 @@ index 9748fdf..7d41b6e 100644
  /// Whether the byte at `i` is the last byte of a line terminator.
  ///
  /// The LSP specification ends a line at `\n`, `\r\n` or a bare `\r`. The
+diff --git a/src/toposort.rs b/src/toposort.rs
+index 181425f..20580b6 100644
+--- a/src/toposort.rs
++++ b/src/toposort.rs
+@@ -203,11 +203,11 @@ pub(crate) fn toposort_from_uri_classes_index(
+ /// files in `skip`.
+ pub(crate) fn toposort_from_uri_classes_index_except(
+     uri_classes_index: &HashMap<String, Vec<Arc<ClassInfo>>>,
+-    skip: &std::collections::HashSet<String>,
++    skip: &HashMap<String, u64>,
+ ) -> Vec<String> {
+     let iter = uri_classes_index
+         .iter()
+-        .filter(|(uri, _)| !skip.contains(*uri))
++        .filter(|(uri, _)| !skip.contains_key(*uri))
+         .flat_map(|(_, classes)| classes.iter())
+         .map(|class| (class.fqn().to_string(), class.as_ref()));
+     toposort_classes(iter)
 diff --git a/src/type_engine/call_resolution/mod.rs b/src/type_engine/call_resolution/mod.rs
 index 01adbed..60db9fd 100644
 --- a/src/type_engine/call_resolution/mod.rs
@@ -10361,3 +10894,24 @@ index 1fa3cfc..7537513 100644
          }
      }
  
+diff --git a/src/util.rs b/src/util.rs
+index 682cd76..bb528eb 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -311,6 +311,16 @@ pub(crate) fn retain_by_mask<T>(items: &mut Vec<T>, keep: &[bool]) {
+     });
+ }
+ 
++/// Whether `text` has `word` in it, in any case.
++pub(crate) fn contains_ignore_case(text: &str, word: &str) -> bool {
++    let (text, word) = (text.as_bytes(), word.as_bytes());
++    let Some(first) = word.first() else {
++        return true;
++    };
++    memchr::memchr2_iter(first.to_ascii_lowercase(), first.to_ascii_uppercase(), text)
++        .any(|at| text.get(at..at + word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word)))
++}
++
+ /// Extract the short (unqualified) class name from a potentially
+ /// fully-qualified name.
+ ///
