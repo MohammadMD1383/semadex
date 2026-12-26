@@ -430,7 +430,10 @@ impl Workspace {
         same.retain(|&i| self.can_do(&all[i]));
         if same.is_empty() && !named.is_empty() {
             let of: Vec<&str> = self.plugins.iter().filter(|p| named.iter().any(|&i| all[i].plugin == p.id)).map(|p| p.name.as_str()).collect();
-            return Err(Error::not_found(format!("`{name}` is for {}, and there is none of it here", of.join("; "))));
+            let mut here: Vec<&str> = all.iter().filter(|t| t.name != name && self.is_here(t)).map(|t| t.name.as_str()).collect();
+            here.dedup();
+            let here = if here.is_empty() { String::new() } else { format!("; tasks here: {}", here.join(", ")) };
+            return Err(Error::not_found(format!("`{name}` is for {}, and there is none of it here{here}", of.join("; "))));
         }
         let at = match same[..] {
             // None has a project in the root itself, but one may have it below. Of several, such as the

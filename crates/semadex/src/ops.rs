@@ -43,6 +43,16 @@ struct View {
     name: Option<String>,
 }
 
+/// Some engines have an error for the callers of what is no function, or the subtypes of what is no
+/// type, where others find nothing.
+fn nothing_if_unfit(answer: Result<Value>) -> Result<Value> {
+    const UNFIT: [&str; 4] = ["is not a function", "not a type", "not a method", "not an interface"];
+    match answer {
+        Err(e) if UNFIT.iter().any(|u| e.message.contains(u)) => Ok(Value::Null),
+        other => other,
+    }
+}
+
 /// The place and message of a problem, and its quick fixes.
 type Fixable = (Value, Vec<Value>);
 
@@ -595,7 +605,7 @@ impl Call<'_> {
         for v in views.into_iter().filter(|v| v.session.client.supports(provider)) {
             let mut p = v.params;
             more.as_object().into_iter().flatten().for_each(|(k, x)| p[k] = x.clone());
-            match v.session.query(method, p)? {
+            match nothing_if_unfit(v.session.query(method, p))? {
                 Value::Array(a) => all.extend(a),
                 Value::Null => {}
                 one => all.push(one),
@@ -607,7 +617,7 @@ impl Call<'_> {
     fn implementations(&self) -> Result<Value> {
         let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
         let items = self.location_list(&json!(all));
-        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || format!("nothing implements or overrides `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
     fn refs(&self) -> Result<Value> {
@@ -832,8 +842,7 @@ impl Call<'_> {
         let prepare = format!("textDocument/prepare{}{}", family[..1].to_uppercase(), &family[1..]);
         let mut start = Vec::new();
         for v in views.into_iter().filter(|v| v.session.client.supports(&provider)) {
-            // Some engines have an error for what is no function, where others find nothing.
-            let found = v.session.query(&prepare, v.params).or_else(|e| if e.message.contains("is not a function") { Ok(Value::Null) } else { Err(e) })?;
+            let found = nothing_if_unfit(v.session.query(&prepare, v.params))?;
             start.extend(found.as_array().into_iter().flatten().map(|i| (v.session.clone(), i.clone())));
         }
         let mut lines = Lines::default();
