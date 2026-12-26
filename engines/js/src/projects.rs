@@ -21,7 +21,7 @@ pub fn file_system() -> Arc<dyn FS> {
 }
 
 /// The disk, with TypeScript's own declarations and the packages that Yarn keeps in archives.
-fn disk() -> Arc<dyn FS> {
+pub fn disk() -> Arc<dyn FS> {
     Arc::new(bundled::wrap_fs(WithPackages(Arc::new(osvfs::fs()))))
 }
 
@@ -33,9 +33,9 @@ pub struct Config {
     pub types: Vec<String>,
 }
 
-struct Host {
-    fs: Arc<dyn FS>,
-    dir: String,
+pub struct Host {
+    pub fs: Arc<dyn FS>,
+    pub dir: String,
 }
 
 impl ParseConfigHost for Host {
@@ -59,6 +59,8 @@ pub struct Projects {
     changed: Vec<PathBuf>,
     /// Names whose projects are all loaded.
     done: HashSet<(String, bool)>,
+    /// What is wrong with a config.
+    problems: HashMap<PathBuf, Vec<(PathBuf, Value)>>,
 }
 
 pub fn has_config_above(file: &Path, root: &Path) -> bool {
@@ -276,8 +278,14 @@ impl Projects {
     pub fn forget(&mut self) -> Vec<PathBuf> {
         self.files = None;
         self.loaded.clear();
+        self.problems.clear();
         self.done.clear();
         pnp::manifests().into_iter().chain(pnp::deno_configs().into_iter().map(|(p, _)| p)).collect()
+    }
+
+    /// What is wrong with a config, until something in the project changes.
+    pub fn problems_of(&mut self, config: &Path, find: impl FnOnce() -> Vec<(PathBuf, Value)>) -> Vec<(PathBuf, Value)> {
+        self.problems.entry(config.to_owned()).or_insert_with(find).clone()
     }
 
     /// Forgets what `didChangeWatchedFiles` may have made untrue.
@@ -287,6 +295,7 @@ impl Projects {
         if changes.iter().any(|c| c["type"] != 2 || json(c)) {
             self.files = None;
             self.loaded.clear();
+            self.problems.clear();
         }
         self.files.is_none()
     }

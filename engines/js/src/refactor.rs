@@ -63,7 +63,7 @@ pub struct File<'a> {
     pub file: P<SourceFile>,
     pub text: &'static str,
     pub checker: &'a mut Checker,
-    program: &'static tsrs_compiler::Program,
+    pub program: &'static tsrs_compiler::Program,
     js: bool,
     /// One level of indentation.
     unit: String,
@@ -167,7 +167,7 @@ impl File<'_> {
     }
 }
 
-fn offset(p: TextPos) -> usize {
+pub fn offset(p: TextPos) -> usize {
     p.expect_source("a node of the file") as usize
 }
 

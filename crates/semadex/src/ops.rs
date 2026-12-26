@@ -5,12 +5,12 @@ use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
 use crate::memory;
 use crate::plugin::Coverage;
-use crate::session::{self, Session};
+use crate::session::{self, Reports, Session};
 use crate::stubs;
 use crate::text;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -756,6 +756,7 @@ impl Call<'_> {
         let mut unchecked = Vec::new();
         let mut whole = Vec::new();
         let mut reports = HashMap::new();
+        let mut more = Reports::new();
         let (mut checked, mut ignored) = (0, 0);
         let mut complete = true;
         for f in &files {
@@ -770,7 +771,7 @@ impl Call<'_> {
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
             if files.len() >= WHOLE_PROJECT && !whole.iter().any(|(w, _)| Arc::ptr_eq(w, &s)) {
-                whole.push((s.clone(), s.all_diagnostics(&files)?));
+                whole.push((s.clone(), s.all_diagnostics(&files, &mut more)?));
             }
             let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
             // A file the report leaves out was not checked, which is not the same as clean.
@@ -781,13 +782,19 @@ impl Call<'_> {
                     ignored += 1;
                     continue;
                 }
-                None => s.diagnostics(f)?,
+                None => s.diagnostics_and_more(f, &mut more)?,
             };
-            items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+            items.extend(self.problems(f, &found));
             if !found.is_empty() {
                 reports.insert(self.ws.shown(f), (s, found));
             }
         }
+        let ours: HashSet<&PathBuf> = files.iter().collect();
+        for (f, found) in more.iter().filter(|(f, _)| !ours.contains(f)) {
+            // First, since much of the rest can come from it.
+            items.splice(0..0, self.problems(f, found));
+        }
+        items.retain(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor));
         items.sort_by_key(|p| severity_rank(p["severity"].as_str().unwrap_or("")).unwrap_or(9));
         let errors = items.iter().filter(|p| p["severity"] == "error").count();
         // Sorted by severity, so the first is the worst. 0 is an error.

@@ -2171,3 +2171,47 @@ fn commonjs_becomes_modules_of_typescript() {
     assert_eq!(converted(&mut e, "item.js", "item.ts"), "type Name = string;\nclass Item {\n    declare static all: number[];\n}\nItem.all = [1];\nexport = Item;\n\ndeclare namespace Item {\n  export { Name };\n}\n");
     assert_eq!(converted(&mut e, "later.js", "later.ts"), "const later = { a: 1, b() {} };\nif (Date) later.a = 2;\n\nexport = later;\n");
 }
+
+#[test]
+fn mistakes_in_a_config_are_told() {
+    let of = |config: &str, version: &str| {
+        let package = format!(r#"{{"devDependencies": {{"typescript": "{version}"}}}}"#);
+        let mut e = Engine::on(&[("tsconfig.json", config), ("package.json", &package), ("src/a.ts", "export const a = 1;\n")]);
+        let uri = e.uri("src/a.ts");
+        let one = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["relatedDocuments"].clone();
+        assert_eq!(one, e.ask("workspace/diagnostic", json!({}))["relatedDocuments"]);
+        let items = one[e.uri("tsconfig.json")]["items"].as_array().cloned().unwrap_or_default();
+        items.iter().map(|d| format!("{}:{} {}", d["range"]["start"]["line"], d["range"]["start"]["character"], d["code"])).collect::<Vec<_>>()
+    };
+    assert_eq!(of(r#"{"compilerOptions": {"strict": true}}"#, "7.1.0"), Vec::<String>::new());
+    assert_eq!(of("{\"compilerOptions\": {\n\"stict\": true,\n\"target\": \"es2077\"}}", "7.1.0"), ["1:0 5025", "2:10 6046"]);
+    assert_eq!(of("{\"compilerOptions\": {\n\"types\": [\"nothing\"]}}", "5.4.0"), ["1:10 2688"]);
+    assert_eq!(of(r#"{"include": ["scr"]}"#, "7.1.0"), ["0:0 18003"]);
+    assert_eq!(of("{\n\"extends\": \"./none.json\"}", "7.1.0").len(), 1);
+    // What the project's own version knows is right.
+    let old = "{\"compilerOptions\": {\n\"target\": \"es5\", \"baseUrl\": \".\"}}";
+    assert_eq!(of(old, "5.4.0"), Vec::<String>::new());
+    assert_eq!(of(old, "6.0.0"), ["1:17 5101", "1:0 5107"]);
+    assert_eq!(of(old, "7.0.0"), ["1:17 5102", "1:0 5108"]);
+}
+
+#[test]
+fn what_is_extracted_keeps_the_types_it_had() {
+    let module = "Extract to function in module";
+    // Every call names the type parameters, so defaults only stand in the way.
+    let out = refactor("a.ts", "export function f<D extends Date, R extends Date = D>(a: D, b: R) {\n«  b.setTime(1);\n  a.setTime(b.getTime());\n»  return b;\n}\n", module).unwrap();
+    assert!(!out.contains("= D>(b") && out.contains("R extends Date") && out.matches("= D").count() == 1, "{out}");
+    // `make` learns what it makes from where it stands.
+    let code = "interface Fn<T> { run(a: string): T | null }\ndeclare function make<T extends string | number>(o: { all: Record<string, T> | string[] }): Fn<T>;\nexport const both: { a: Fn<\"x\"> } = { a: «make({ all: [] })» };\n";
+    let out = refactor("a.ts", code, "Extract to constant").unwrap();
+    assert!(out.contains("const fresh: Fn<\"x\"> = make({ all: [] });"), "{out}");
+    let plain = "declare function wrap<T>(o: T): { t: T };\nexport const a: { t: string } = «wrap(String(1))»;\nexport const b = 1;\n";
+    let out = refactor("a.ts", plain, module).unwrap();
+    assert!(out.contains("function fresh() {"), "the argument says it all: {out}");
+    // An inner function would make an `any` of it.
+    let evolving = "export function f(g: (a: unknown) => void) {\n  let seen;\n  seen = [1];\n«  g({ seen });\n»}\n";
+    assert!(refactor("a.ts", evolving, "Extract to inner function").unwrap_err().contains("declare its type first"));
+    // `T[number]` needs a list.
+    let out = refactor("a.ts", "export type E<T> = T extends readonly unknown[] ? Set<«T[number]»> : never;\n", "Extract to type alias").unwrap();
+    assert!(out.contains("type Fresh<T extends readonly unknown[]> = T[number];") || out.contains("<T extends readonly unknown[]> = T[number];"), "{out}");
+}
