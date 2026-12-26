@@ -257,7 +257,17 @@ impl Report {
     fn stopped_by(mut self, stderr: &str, root: &Path, meta: &Value) -> Result<Report, Value> {
         let said = manifest::said(stderr, root, meta);
         let first = said.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p))).find(|(_, p)| p.lsp["severity"] == json!(1));
-        let Some((f, p)) = first else { return Err(failure(complaint(stderr))) };
+        let Some((f, p)) = first else {
+            // No file is to blame, such as for a wrong flag in Cargo's configuration. Other workspaces go on.
+            let manifest = root.join("Cargo.toml");
+            let why = complaint(stderr);
+            let why = why.strip_prefix("error: ").unwrap_or(&why).to_owned();
+            let head = why.lines().next().unwrap_or("Cargo failed").to_owned();
+            let p = manifest::problem(manifest::top(), true, why, Vec::new());
+            self.stopped = Some((manifest.clone(), format!("1:1: {head}")));
+            self.problems.entry(manifest).or_default().push(p);
+            return Ok(self);
+        };
         let at = &p.lsp["range"]["start"];
         let place = |k: &str| at[k].as_u64().unwrap_or(0) + 1;
         let why = p.head.lines().next().unwrap_or("");
@@ -287,6 +297,13 @@ impl Report {
 pub fn is_nightly(root: &Path) -> bool {
     let o = command("rustc").arg("--version").current_dir(root).stderr(Stdio::null()).output();
     o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly"))
+}
+
+/// Whether a workspace is the package of `cargo fuzz`.
+fn is_fuzz(root: &Path) -> bool {
+    let toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let mark = |l: &str| l.split_once('=').is_some_and(|(k, v)| k.trim() == "cargo-fuzz" && v.trim().starts_with("true"));
+    toml.lines().any(mark)
 }
 
 pub fn command(program: &str) -> Command {
@@ -697,6 +714,10 @@ impl Workspace {
     pub fn check_command(&self, settings: &Settings, at: &Path) -> Command {
         let mut c = command("cargo");
         c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"]).args(settings.flags()).current_dir(at);
+        // `cargo fuzz` builds its package with this, and what the targets call may be there only then.
+        if is_fuzz(at) {
+            c.args(["--config", "build.rustflags=[\"--cfg\", \"fuzzing\"]"]);
+        }
         if available_memory() < 2500 {
             c.arg("--jobs=1");
         }
@@ -933,6 +954,7 @@ impl Collector<'_> {
             r.broken.remove(b);
             r.problems.remove(b);
         }
+        r.broken.extend(manifest::all_given_up(stderr, meta));
         if !success && r.broken.is_empty() && r.nightly.is_empty() {
             return self.report.stopped_by(stderr, self.root, meta);
         }

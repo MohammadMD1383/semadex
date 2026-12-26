@@ -464,6 +464,9 @@ impl Engine {
             a = self.ask_builds(ridx, method, &p)?;
         }
         self.complete(ridx, method, &p, &mut a)?;
+        if method == "textDocument/references" && a.as_array().is_none_or(Vec::is_empty) {
+            a = self.asked_at_use(ridx, &p)?;
+        }
         self.note_uncompiled(method, &p, &a);
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
@@ -517,6 +520,46 @@ impl Engine {
             }
         }
         Ok(a)
+    }
+
+    /// The usages of what a place uses, where ridx knows none of that place: in code that `cfg` leaves out, or inside
+    /// some macros. Only at a declaration does "none" mean that nothing uses it.
+    fn asked_at_use(self: &Arc<Self>, ridx: &Server, p: &Value) -> Answer {
+        let file = Self::file_of(p)?;
+        let content = self.content(&file)?;
+        let at = text::offset(&content, &p["position"]);
+        let name = text::word_at(&content, at);
+        let start = name_start(&content, &p["position"]);
+        if name.is_empty() || nested::DECLARES.contains(&content[..start].split_whitespace().last().unwrap_or("")) {
+            return Ok(json!([]));
+        }
+        let ask = json!({"textDocument": p["textDocument"], "position": p["position"]});
+        let d = self.ask_builds(ridx, "textDocument/definition", &ask)?;
+        let d = if d.is_array() { d[0].clone() } else { d };
+        let uri = d["uri"].as_str().or(d["targetUri"].as_str()).unwrap_or("").to_owned();
+        let to = [&d["targetSelectionRange"], &d["range"]].into_iter().find(|r| r.is_object()).cloned().unwrap_or_default();
+        let Some(other) = text::path_of(&uri) else {
+            return Err(failure(format!("what `{name}` is here isn't known, so its usages aren't either")));
+        };
+        if other == file && to["start"]["line"] == p["position"]["line"] {
+            return Ok(json!([]));
+        }
+        let there = self.content(&other)?;
+        if other.ends_with("core/src/primitive_docs.rs") || text::word_at(&there, text::offset(&there, &to["start"])) != name {
+            return Err(failure(format!("the usages of `{name}` are not indexed: it is a part of the language")));
+        }
+        let mut more = p.clone();
+        more["textDocument"] = json!({"uri": uri});
+        more["position"] = to["start"].clone();
+        self.prepare(ridx, "textDocument/references", &more)?;
+        let mut a = self.ask_builds(ridx, "textDocument/references", &more)?;
+        self.complete(ridx, "textDocument/references", &more, &mut a)?;
+        let here = json!({"start": text::position(&content, start), "end": text::position(&content, start + name.len())});
+        let mut all = a.as_array().cloned().unwrap_or_default();
+        if !all.iter().any(|l| l["uri"] == p["textDocument"]["uri"] && l["range"]["start"] == here["start"]) {
+            all.push(json!({"uri": p["textDocument"]["uri"], "range": here}));
+        }
+        Ok(json!(all))
     }
 
     /// ridx gives the standard library's traits a path inside the project, and lists a trait a
