@@ -633,7 +633,7 @@ fn pulled_up(
             let at = word.start_byte() - start..word.end_byte() - start;
             code.replace_range(at, "protected");
         }
-        let shifted = literal.iter().copied().collect::<Vec<_>>();
+        let shifted = literal.to_vec();
         parts.push(format!(
             "{inner}{}",
             reindented(&code, start, from, &inner, &shifted)

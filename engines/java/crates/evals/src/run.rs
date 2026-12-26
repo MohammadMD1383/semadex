@@ -548,6 +548,7 @@ impl Checker<'_> {
                         label: update.label,
                         kind: ide::AssistKind::Refactor,
                         change,
+                        new_name: None,
                     }),
                     Err(reason) => refused.push(("change_signature".to_owned(), reason)),
                 }

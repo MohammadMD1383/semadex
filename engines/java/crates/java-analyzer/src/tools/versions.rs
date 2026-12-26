@@ -212,8 +212,8 @@ fn terms(text: &str) -> Result<Vec<Span>, String> {
             .split('.')
             .collect();
         let wild = |p: &&str| matches!(*p, "x" | "X" | "*");
-        if let Some(at) = parts.iter().position(|p| wild(&p)) {
-            if !matches!(sign, "" | "=") || !parts[at..].iter().all(|p| wild(&p)) {
+        if let Some(at) = parts.iter().position(&wild) {
+            if !matches!(sign, "" | "=") || !parts[at..].iter().all(wild) {
                 return Err(format!("`{term}` is no version range"));
             }
             let Some(low) = Version::parse(&parts[..at].join(".")) else {
