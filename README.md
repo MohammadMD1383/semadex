@@ -175,20 +175,33 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## PHP
 
-PHP 7.4 to 8.6, for projects with a `composer.json`.
+PHP 7.4 to 8.6, with or without a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
   depends on a value or on a type that only a docblock gives is a warning or an info.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
+- `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
+  Composer; each script in `composer.json` is a task too.
+- `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
+  changed since then. It needs PCOV or Xdebug.
+- `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells
+  what breaks callers and what breaks subclasses, and where your code uses it (`--used` for only
+  that). Types that only a comment gives are not compared.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
+  of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
 - `fixes` on a name that nothing declares creates the class, method, property, constant or function,
   with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
   type only where the source proves it, and refuses code it can't move without changing what it does.
+- `fixes` on a member also pushes it down to the subclasses, pulls a method up, makes it static, or
+  moves it: a static member, constant or function to the class that `--name` gives, an instance
+  method to the class of one of its parameters. "Introduce parameter" on a selected constant value
+  makes it the default of a new parameter.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
   reach the method too. Extracting a call can change the order of calls inside one statement.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and

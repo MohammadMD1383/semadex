@@ -243,7 +243,7 @@ impl Workspace {
     /// Whether a task's engine has a project in the root. Others can be run, but are not listed.
     pub fn is_here(&self, t: &TaskSpec) -> bool {
         let Some(engine) = &t.engine else { return true };
-        self.specs().any(|e| e.id == *engine && e.roots.iter().any(|r| self.root.join(r).exists()))
+        self.has_project_of(engine)
     }
 
     fn tasks_in(&self, dir: &Path) -> Vec<TaskSpec> {
@@ -278,6 +278,11 @@ impl Workspace {
             }
         }
         out
+    }
+
+    /// Whether the root holds a project of an engine.
+    pub fn has_project_of(&self, engine: &str) -> bool {
+        self.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.root.join(r).exists()))
     }
 
     /// `test`, `rust:test` for the one of a plugin, or `packages/a:test` for the one of a folder.
