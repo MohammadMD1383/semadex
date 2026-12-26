@@ -111,6 +111,11 @@ engine = "rust"
 about = "[PATH..] [--since COMMIT] [-- CARGO-TEST-ARGS]: lines that no test runs, or only those changed since a commit"
 
 [[task]]
+name = "profile"
+engine = "rust"
+about = "[--seconds N] run|test|bench [CARGO-OPTIONS] [NAME] [-- ARGS], or a program: where the time goes"
+
+[[task]]
 name = "affected-tests"
 engine = "rust"
 about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"

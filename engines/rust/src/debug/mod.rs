@@ -4,7 +4,7 @@
 //!
 //! LLDB was tried too. Version 18 hangs when Rust's own formatters list a `Vec`.
 
-mod target;
+pub mod target;
 mod value;
 
 use crate::cargo;
