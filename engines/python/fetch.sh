@@ -2,7 +2,7 @@
 # Puts the pinned Ruff, which holds ty too, with ruff.patch applied, into ./ruff.
 # Changing the pin or the patch makes the next run start over.
 #
-# And debugpy, the debugger that goes into the programs, into ./debugpy.
+# Salsa with salsa.patch goes into ./salsa. And debugpy, the debugger that goes into the programs, into ./debugpy.
 set -eu
 cd "$(dirname "$0")"
 debugpy=1.8.23
@@ -19,6 +19,21 @@ if [ "$(cat debugpy/.semadex-stamp 2>/dev/null || true)" != "$debugpy" ]; then
     attach=debugpy/debugpy/_vendored/pydevd/pydevd_attach_to_process
     rm -rf debugpy/wheel.zip "debugpy/debugpy-$debugpy.dist-info" "$attach/winappdbg" "$attach/windows" "$attach"/*.pdb "$attach"/*.dll "$attach"/*.exe
     echo "$debugpy" > debugpy/.semadex-stamp
+fi
+# Salsa, which remembers for ty what it has worked out, with salsa.patch.
+salsa=0.29.0
+stamp="$salsa $(cksum < salsa.patch)"
+if [ "$(cat salsa/.semadex-stamp 2>/dev/null || true)" != "$stamp" ]; then
+    rm -rf salsa
+    mkdir salsa
+    curl -fsSL --retry 5 --retry-all-errors -o salsa/crate.tar.gz "https://static.crates.io/crates/salsa/salsa-$salsa.crate"
+    sum=$(sha256sum salsa/crate.tar.gz 2>/dev/null || shasum -a 256 salsa/crate.tar.gz)
+    [ "${sum%% *}" = 9843d333573a320f84e919104645308e096fb1baa25338880e37074f9eace430 ] || { echo "Salsa is not the one expected" >&2; exit 1; }
+    tar -xzf salsa/crate.tar.gz -C salsa --strip-components=1
+    # Its own list of versions and its own Rust don't matter here.
+    rm salsa/crate.tar.gz salsa/Cargo.lock salsa/rust-toolchain.toml
+    patch -s -p1 -d salsa < salsa.patch
+    echo "$stamp" > salsa/.semadex-stamp
 fi
 rev=650cd513d4cb3f50c2694b68a895e2a5e86854f1
 stamp="$rev $(cksum < ruff.patch)"

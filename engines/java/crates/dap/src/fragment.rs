@@ -18,6 +18,7 @@ use syntax::{
 };
 
 use crate::{
+    compiled::needs_compiler,
     eval,
     evaluator::{
         incomplete, is_primitive_signature, is_subtype, null_pointer, Cx, Val, INVOKE_TIMEOUT,
@@ -625,6 +626,9 @@ impl Session {
         let deadline = Instant::now() + INVOKE_TIMEOUT;
         if cx.kotlin {
             return self.eval_text(cx, text);
+        }
+        if needs_compiler(text) {
+            return self.eval_compiled(cx, text);
         }
         let error = match eval::parse(text) {
             // `{}`、`{{}}` 这样的空块也能当作数组初始化器解析

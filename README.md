@@ -86,7 +86,8 @@ Works for:
 - **Java and Kotlin**: `java`, `kotlin`, and the tests and programs that Gradle and Maven start, such as
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
-  Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+  Java expressions and statements. Lambdas, `switch`, `try` and classes in them are compiled with the program's own
+  JDK, and may use private members: `eval 'items.stream().filter(i -> i.price > 3).count()'`. In Kotlin code it also takes `item?.price`, `list[0]`, `a == b` and extension receivers.
   `debug attach PID` joins a JVM that was started with
   `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`, also from `JAVA_TOOL_OPTIONS`.
 - **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
@@ -181,6 +182,9 @@ Questions about the packages of a project, its libraries, or any jar or Maven co
 | `unused` | code of the project that nothing uses, and code that only tests use. What an annotation, a configuration file or a text in the code may call counts as used, and so does the public code of modules that are published; `--public` lists that too |
 | `affected-tests` | the tests that can notice what git shows as changed (`--since main` for a branch), or a change of `src/Cart.java:12`, nearest first, with the Gradle or Maven command that runs them. It goes through all callers and overrides, so for code that everything uses it names most tests |
 | `generate` | has Gradle or Maven write the sources that the build makes, and says what is new. What a processor needs is compiled first; `-- ARGS` go to the build |
+| `packages`, `why` | the libraries of the Gradle or Maven build, with the versions it chose and the modules that name them; and which modules and libraries need one of them, with the version that each asks for: `run why guava`. `--module app` asks about one module |
+| `outdated` | libraries and plugins with a newer version in the repositories of the build, and the line that sets each, such as `gradle/libs.versions.toml:7`. A preview counts only for what is a preview already |
+| `audit` | known vulnerabilities of the libraries, the version that fixes them and what brings the library in. It fails if there are any, for CI; `--severity high` leaves out lesser ones, and `--plugins` checks the plugins of a Gradle build too. The list is that of [OSV](https://osv.dev), of which the part for Maven Central (11 MB) is downloaded once a day, so nobody learns what your project uses |
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them; `--all` runs all, and what follows `--` goes to Gradle or Maven. The project needs no setup: JaCoCo's agent (900 KB, fetched once from Maven Central) is added from outside. An `inline` function of Kotlin can count as never run, since its code is in its callers |
 | `profile` | which functions and lines take the time, make objects and wait for locks: `run profile java -jar shop.jar`, `run profile ./gradlew run`, `run profile test CartTest`, or `run profile 4711` for a JVM that runs already. `--seconds 10` in front ends a server, or says how long to watch one. Flight Recorder takes the samples, which every JVM from Java 11 on has |
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
@@ -207,7 +211,14 @@ imports and parentheses as needed, and reports new errors.
 - In Kotlin `f($a, $b)` also finds `f(1) { }`; arguments with a name are found by `f(name = $a)` or `f($$$a)`. In a string
   `$a` stays Kotlin's; `"${$a}"` has a placeholder.
 
+`fixes` on the name of a class or function offers a test for it. A new class goes where the build looks for tests, with one
+failing test for each function that a test can call. It has the framework (JUnit 4 or 5, TestNG, `kotlin.test` or Kotest) and
+the kind of name that the module's other tests have, or else what the build file names. Where `CartTest` exists, a function of
+`Cart` gets a test in there.
+
 ## How much `check` finds in Java and Kotlin
+
+Java is understood from 8 to 27, with the preview of primitive types in patterns.
 
 `scripts/compare-check.py` plants random mistakes in a real project (a wrong argument, a missing import, another
 return type and so on) and compares `check` with the compiler. This is the sum of three runs with 100 Kotlin or 241 Java
@@ -671,11 +682,15 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
 - `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
 - Django, 2,943 files, on 2 cores: the first check of everything takes 9 seconds and 1 GB, of which 0.8 stay, and a repeated one about a second.
+- `run api-diff` tells what the files here break for those who use the package, compared with its last tag or a commit that you
+  name: names, parameters, types, superclasses, the Python version it needs. `--fail-on breaking` makes it a check for CI.
+  `run api-diff click==8.2.0` compares with the installed version and tells where your code uses what changed. Only the text of
+  the files is read, nothing of the package runs, so names that a program makes at run time are not compared.
 - `debug start -- pytest -k total` stops where a test fails, or at `--at src/shop/cart.py:12`. It works for scripts, `python -m`,
   pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
   processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a
   breakpoint is in it. It is [debugpy](https://github.com/microsoft/debugpy), which comes with the plugin, for Python 3.10 and later.
-- `debug attach PID` needs GDB or LLDB before Python 3.14, and a system that lets one program look into another: on Linux
+- `debug attach PID` needs GDB or LLDB before Python 3.14, and later for a program whose main thread waits, and a system that lets one program look into another: on Linux
   `sysctl kernel.yama.ptrace_scope=0`.
 
 ## Reports and contributions

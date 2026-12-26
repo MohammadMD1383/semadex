@@ -122,6 +122,11 @@ pub fn extends(
     types.fits(&receiver.clone().non_null(), &declared) != hir_ty::infer::Fit::No
 }
 
+/// semadex: whether all that `class` is made of is found.
+pub fn hierarchy_complete(db: &dyn SourceDatabase, from: SourceFile, class: ItemLocation) -> bool {
+    hir_ty::members::Types::new(db, from).hierarchy_complete(class)
+}
+
 /// semadex: what `expect interface Closeable` of common code is on the JVM,
 /// where that is another class: `actual typealias Closeable =
 /// java.io.Closeable`.

@@ -184,6 +184,13 @@ List every change to engine code here, so upstream fixes can still be merged.
     `project-model/src/generators.rs`: modules whose build writes sources, for a build that can't be asked;
     `convention.rs`: platform tests see `commonTest`. `ide/src/diagnostics/`: names that a missing library or an
     unbuilt source may have.
+  - From the whole of kotest, in `kotlin/`: `a shouldBe beOf<Int>()` as the body of a function
+    (`hir-ty/src/infer/reassociation.rs`), `finally` starts with what was known before its `try` and code that never runs keeps
+    what is known (`expressions.rs`, `flow.rs`), contracts about the receiver of an extension (`contracts.rs`), extensions
+    for other type arguments or bounds than the receiver's, and a parameter `(T) -> R` that gives way to a function (`call.rs`).
+    `ide/src/diagnostics/imports.rs`: `import Side.values` of an enum, type names that a superclass that isn't found may
+    have, `kotlin.internal`, and a missing member of the project's own class is an error in an import.
+    `editors/gradle/kotlin-analyzer.init.gradle`: a source set built only for the JVM sees `jvmMain`.
 - `java/crates/ide/src/named_refactorings.rs`, `change_signature/written.rs`: the refactorings that editors have
   dialogs for (change signature, parameter object, move, push down, pull up, extract superclass, invert boolean), and safe
   delete, take their input as one line of text. `java-analyzer/src/handlers.rs` offers them as code actions to semadex only.
@@ -230,6 +237,9 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/ide/src/{references,goto_definition}.rs`: the name before `=` in a call is the parameter, not the function. A
   rename follows it into other files, reaches what `object : Base { … }` and classes in functions override
   (`InferenceResult::local_overrides`) and every platform's `actual`, and keeps an import that others of the name need.
+- `java/crates/ide-diagnostics/src/{typeck,language_level}.rs`: Java 26 and 27. Their only change to the language is in the
+  preview of primitive types in patterns (JEP 530): constants are dominated by their value (`exact_constant`), and nothing
+  follows a pattern that matches all. Also there: an `Integer` is never a `byte`.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 - `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
   resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at
@@ -251,6 +261,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   the statements of a script are inferred, and one that `kotlin` runs is judged like other code.
 - `kotlin/crates/hir-ty/src/infer/call.rs`: a top-level property that is a function is called rather than a function of its
   name from further away (`val run = { n: Int -> n }`).
+- `java/crates/dap/src/{compiled,class_patch}.rs`: `evaluate` and conditions of breakpoints take all of Java. What the interpreter
+  can't do (lambdas, method references, `switch`, `try`, classes) goes into a copy of the source as a nested class, `javac`
+  compiles it, and the class is loaded into the program, with its uses of private members turned into `invokedynamic`.
 - `java/crates/dap/src/running.rs`: `attach` takes the `pid` of a JVM and finds the port of its debug agent.
 - `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
   imported, the sources and Kotlin classes of its modules are found by their folders.

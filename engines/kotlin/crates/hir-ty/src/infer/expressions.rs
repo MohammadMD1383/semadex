@@ -144,6 +144,13 @@ impl Inferrer<'_> {
                 let right = self.value_of_kind(node, expected);
                 self.types.common_type(&[leading.non_null(), right])
             }
+            Operation::Infix => {
+                let right = self.value_of_kind(node, None);
+                match chain.function {
+                    Some(function) => self.infix_call(leading, function, node, Some(right)),
+                    None => Ty::Unknown,
+                }
+            }
         }
     }
 
@@ -1071,7 +1078,7 @@ impl Inferrer<'_> {
             return Ty::Unknown;
         };
         let receiver = self.expression(left, None);
-        self.infix_call(receiver, function, right)
+        self.infix_call(receiver, function, right, None)
     }
 
     fn elvis(
@@ -1872,6 +1879,13 @@ impl Inferrer<'_> {
             }
             start
         };
+        let before_finally = {
+            let mut start = self.flow.clone();
+            for variable in self.reassigned_in(node) {
+                start.forget(Narrowed::Local(variable));
+            }
+            start
+        };
         let mut ends: Vec<Flow> = Vec::new();
         let mut finally = None;
         for child in named_children(node) {
@@ -1898,10 +1912,26 @@ impl Inferrer<'_> {
         // Past the `try`, one of its ways went on; then `finally` ran.
         self.flow = self.merge(ends);
         if let Some(finally) = finally {
+            // semadex: `finally` also runs when a way jumped (`try { return
+            // f() } finally { … }`), from anywhere in what is before it.
+            let past = std::mem::replace(&mut self.flow, before_finally);
+            let start = self.flow.clone();
             let mut jumps = false;
             for part in named_children(finally) {
                 jumps |= matches!(self.block(part), Ty::Nothing { nullable: false });
             }
+            let assigned = self.reassigned_in(finally);
+            let end = std::mem::replace(&mut self.flow, start);
+            let learned = self.learned(&end);
+            self.flow = past;
+            for variable in assigned {
+                self.forget_aliased(variable);
+                match end.fact(Narrowed::Local(variable)) {
+                    Some(super::flow::Fact::Unsure) => self.make_unsure(Narrowed::Local(variable)),
+                    _ => self.forget(Narrowed::Local(variable)),
+                }
+            }
+            self.narrow(&learned);
             // semadex: `finally { return x }`: nothing goes on past it.
             if jumps {
                 return Ty::Nothing { nullable: false };

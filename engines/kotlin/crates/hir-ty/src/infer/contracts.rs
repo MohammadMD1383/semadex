@@ -166,6 +166,16 @@ impl Inferrer<'_> {
 
     /// semadex: the `this` a call without a receiver is made on.
     fn implicit_subject(&self, function: ItemLocation) -> Option<Narrowed> {
+        let signature = self
+            .types
+            .signature(crate::signature::Callable::Function(function));
+        if let Some(extended) = signature.and_then(|one| one.receiver.clone()) {
+            // What may be the one and may not: nothing is said.
+            let index = (0..self.receivers.len())
+                .rev()
+                .find(|index| self.may_extend(&self.receiver_type(*index), &extended))?;
+            return Some(Narrowed::Receiver(index as u32));
+        }
         (0..self.receivers.len())
             .rev()
             .find(|index| {
