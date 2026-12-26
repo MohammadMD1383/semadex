@@ -11003,10 +11003,10 @@ index 9550f46..bd219c5 100644
              (!crate::stubs::is_stub_uri(uri) && !self.is_library_uri_under(uri, &vendor_prefixes))
 diff --git a/src/references/uses.rs b/src/references/uses.rs
 new file mode 100644
-index 0000000..3bd8341
+index 0000000..18f8e7e
 --- /dev/null
 +++ b/src/references/uses.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,173 @@
 +//! Everything the files of a project name, for questions about all of it: what nothing uses, and
 +//! what a change can reach.
 +
@@ -11058,6 +11058,34 @@ index 0000000..3bd8341
 +}
 +
 +impl Backend {
++    /// The files of the project as URIs, without those of packages.
++    ///
++    /// Call it after [`Self::project_ready`].
++    pub fn files_of_project(&self) -> Vec<String> {
++        let mut uris = self.indexed_uris();
++        self.retain_workspace_diagnostic_uris(&mut uris);
++        uris.retain(|uri| !self.is_resource_uri(uri));
++        uris.sort();
++        uris
++    }
++
++    /// The text of a file, as it is in the editor or on disk.
++    pub fn text_of_file(&self, uri: &str) -> Option<Arc<String>> {
++        self.reference_file_content_arc(uri)
++    }
++
++    /// What one file names, objects with their classes.
++    pub fn uses_in(&self, uri: &str) -> Vec<(u32, Used)> {
++        let _awake = self.awake_for_now(uri);
++        let Some(text) = self.reference_file_content_arc(uri) else {
++            return Vec::new();
++        };
++        crate::util::catch_panic_unwind_safe("uses", uri, None, || {
++            self.uses_of_file(uri, &text, true)
++        })
++        .unwrap_or_default()
++    }
++
 +    /// Hands what each file of the project names to `each`, on all cores. Without `members` no
 +    /// object's class is looked for, which takes most of the time.
 +    ///
@@ -11067,10 +11095,7 @@ index 0000000..3bd8341
 +        members: bool,
 +        each: &(dyn Fn(FileUses<'_>) + Sync),
 +    ) {
-+        let mut uris = self.indexed_uris();
-+        self.retain_workspace_diagnostic_uris(&mut uris);
-+        uris.retain(|uri| !self.is_resource_uri(uri));
-+        uris.sort();
++        let uris = self.files_of_project();
 +        let next = AtomicUsize::new(0);
 +        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
 +        std::thread::scope(|scope| {
@@ -13020,10 +13045,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..f2acadd
+index 0000000..2c9f04f
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,268 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -13117,6 +13142,23 @@ index 0000000..f2acadd
 +    pub fn file_of_class(&self, name: &str) -> Option<String> {
 +        let name = self.class_named(name)?.fqn();
 +        self.symbols.fqn_uri_index.read().get(name.as_str()).cloned()
++    }
++
++    /// The full names of all classes with this short name.
++    pub fn classes_called(&self, short: &str) -> Vec<String> {
++        let ends = |full: &str| {
++            full.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(short))
++        };
++        let mut found: Vec<String> = Vec::new();
++        {
++            let own = self.symbols.fqn_uri_index.read();
++            found.extend(own.iter().map(|(n, _)| n.to_string()).filter(|n| ends(n)));
++        }
++        let stubs = self.stub_index.read();
++        found.extend(stubs.keys().map(|n| n.to_string()).filter(|n| ends(n)));
++        found.sort_by_key(|n| n.to_ascii_lowercase());
++        found.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
++        found
 +    }
 +
 +    /// Whether PHP or one of its extensions has a function of this name, whoever else declares it.
@@ -14201,6 +14243,68 @@ index f9e1448..989977d 100644
  /// Package a segment-walked array access type as `ResolvedType`s.
  ///
  /// The walk in [`crate::completion::source::helpers::try_chained_array_access_with_candidates`]
+diff --git a/src/type_engine/resolver/context.rs b/src/type_engine/resolver/context.rs
+index 0089eea..2eb52c6 100644
+--- a/src/type_engine/resolver/context.rs
++++ b/src/type_engine/resolver/context.rs
+@@ -746,6 +746,49 @@ pub(crate) struct VarResolutionCtx<'a> {
+     /// cursor reads, in place of [`Self::var_name`].  See
+     /// [`resolve_value_at`](crate::type_engine::variable::resolution::resolve_value_at).
+     pub value_at_cursor: Option<&'a mago_syntax::cst::Expression<'a>>,
++    /// What the calls read so far in this context return.
++    pub calls: CallMemo,
++}
++
++/// The types of calls that one [`VarResolutionCtx`] has resolved.
++///
++/// Resolving a call reads each argument several times (is one `never`,
++/// what does the return type depend on), and so does every call it stands
++/// in.  Without this the time grows exponentially with the nesting.
++/// A copy of the context may read another scope, so it begins empty.
++#[derive(Default)]
++pub(crate) struct CallMemo(std::cell::RefCell<HashMap<CallKey, Vec<crate::types::ResolvedType>>>);
++
++/// The address of the expression, and its span.
++type CallKey = (usize, u32, u32);
++
++impl Clone for CallMemo {
++    fn clone(&self) -> Self {
++        Self::default()
++    }
++}
++
++impl CallMemo {
++    /// What `resolve` gives for `call`, resolved once.
++    pub(crate) fn of(
++        &self,
++        call: &mago_syntax::cst::Expression<'_>,
++        resolve: impl FnOnce() -> Vec<crate::types::ResolvedType>,
++    ) -> Vec<crate::types::ResolvedType> {
++        use mago_span::HasSpan;
++        let span = call.span();
++        let key = (
++            std::ptr::from_ref(call) as usize,
++            span.start.offset,
++            span.end.offset,
++        );
++        if let Some(known) = self.0.borrow().get(&key) {
++            return known.clone();
++        }
++        let types = resolve();
++        self.0.borrow_mut().insert(key, types.clone());
++        types
++    }
+ }
+ 
+ impl<'a> VarResolutionCtx<'a> {
+@@ -786,6 +829,7 @@ impl<'a> VarResolutionCtx<'a> {
+             nullsafe_receivers_set: false,
+             without_this: false,
+             value_at_cursor: None,
++            calls: CallMemo::default(),
+         }
+     }
+ 
 diff --git a/src/type_engine/resolver/mod.rs b/src/type_engine/resolver/mod.rs
 index bacf6a0..7e74197 100644
 --- a/src/type_engine/resolver/mod.rs
@@ -15322,7 +15426,7 @@ index fe37339..d6750d7 100644
                  Some((name, resolve_return_type(ty, ctx)))
              })
 diff --git a/src/type_engine/variable/rhs_resolution/mod.rs b/src/type_engine/variable/rhs_resolution/mod.rs
-index 528eddf..037be14 100644
+index 528eddf..b6907e5 100644
 --- a/src/type_engine/variable/rhs_resolution/mod.rs
 +++ b/src/type_engine/variable/rhs_resolution/mod.rs
 @@ -126,7 +126,7 @@ pub(crate) use unary_prefix::{
@@ -15334,6 +15438,18 @@ index 528eddf..037be14 100644
  };
  pub(crate) use assignment_value::{
      assignment_value, coalesce_assign_value, compound_assignment_result,
+@@ -275,7 +275,10 @@ pub(crate) fn resolve_rhs_expression<'b>(
+         }
+         Expression::Conditional(conditional) => resolve_conditional_chain(conditional, ctx),
+         Expression::Call(Call::Method(_) | Call::NullSafeMethod(_)) => {
+-            resolve_method_chain(expr, ctx)
++            ctx.calls.of(expr, || resolve_method_chain(expr, ctx))
++        }
++        Expression::Call(_) | Expression::Instantiation(_) => {
++            ctx.calls.of(expr, || resolve_rhs_expression_inner(expr, ctx))
+         }
+         Expression::Assignment(assignment) => resolve_assignment_as_value(assignment, ctx),
+         _ => resolve_rhs_expression_inner(expr, ctx),
 diff --git a/src/type_engine/variable/rhs_resolution/owner_method_call.rs b/src/type_engine/variable/rhs_resolution/owner_method_call.rs
 index ff6004c..45f6c71 100644
 --- a/src/type_engine/variable/rhs_resolution/owner_method_call.rs

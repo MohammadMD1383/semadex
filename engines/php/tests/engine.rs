@@ -150,7 +150,7 @@ fn lines(items: &Value, severity: u64) -> Vec<String> {
 const COMPOSER: (&str, &str) = ("composer.json", r#"{"require": {"php": ">=8.3"}, "autoload": {"psr-4": {"App\\": "src/"}}}"#);
 
 /// Each of these stops PHP before the program runs. One file per rule.
-const REFUSED: [&str; 27] = [
+const REFUSED: &[&str] = &[
     "break;",
     "function f() { continue 2; }",
     "while (true) { break 2; }",
@@ -178,17 +178,298 @@ const REFUSED: [&str; 27] = [
     "echo match(1) { default => 1, default => 2 };",
     "goto nowhere;",
     "class C { function f( }",
+    "$a === $b === $c;",
+    "$a < $b < $c;",
+    "$a == $b != $c;",
+    "$a <=> $b <=> $c;",
+    "isset(f());",
+    "isset($a->b());",
+    "isset(A::B);",
+    "isset(true ? $a : 1);",
+    "isset($a + 1);",
+    "unset(f());",
+    "unset($a?->b);",
+    "unset($a?->b->c);",
+    "unset($this);",
+    "f() = 1;",
+    "$a->b() = 1;",
+    "(true ? $a : 1)[1] = 2;",
+    "(true ? $a : 1)->x = 2;",
+    "[1, 2][0] = 1;",
+    "[1, 2][] = 1;",
+    "(clone $a)->x = 1;",
+    "(new A)->x = 1;",
+    "(new A)[1] = 1;",
+    "A::B[1] = 1;",
+    "A::B->x = 1;",
+    r#""abc"[1] = 1;"#,
+    "$a?->b = 1;",
+    "$a?->b->c = 1;",
+    "$a?->b[1] = 1;",
+    "$a?->b()[1] = 1;",
+    "$x = &$a?->b;",
+    "$x = &new A;",
+    "$x = &(true ? $a : 1);",
+    "[] = $a;",
+    "[[]] = $a;",
+    "[$a, f()] = [1, 2];",
+    "[$a + 1] = $c;",
+    "list(, ) = $c;",
+    "[$a, 'x' => $b] = $c;",
+    "[...$a] = $c;",
+    "[$a?->b] = $c;",
+    "$this = 1;",
+    "[$this] = $a;",
+    "foreach ($a as f()) {}",
+    "foreach ($a as $this) {}",
+    "foreach ($a as $a?->b) {}",
+    "foreach ($a as [$k] => $b) {}",
+    "foreach ($a as []) {}",
+    "foreach ($a as $x + 1) {}",
+    "f()++;",
+    "$a->b()++;",
+    "++$a?->b;",
+    "$a?->b++;",
+    "(true ? $a : 1)++;",
+    "5++;",
+    "f() += 1;",
+    "(true ? $a : 1)[1]++;",
+    "A::B++;",
+    "$a[] ;",
+    "$b = $a[];",
+    "$b = $a[] + 1;",
+    "isset($a[]);",
+    "unset($a[]);",
+    "return $a[];",
+    "echo $a[1][];",
+    "f(&$a);",
+    "f(...$a, $b);",
+    "function q($a = f()) {}",
+    "function q($a = new class {}) {}",
+    "function q($a = [1, f(2)]) {}",
+    "function q($a = $b::class) {}",
+    "function q($a = static::class) {}",
+    "enum X: int { case A = f(); }",
+    "x: x: echo 1;",
+    "$a instanceof $b->c();",
+    "$a instanceof f();",
+    "$a = b = c;",
+    "yield 1;",
+    "function () use ($a, $a) {};",
+    "function ($a) use ($a) {};",
+    "function () use ($_GET) {};",
+    "$a = [&f()];",
+    "$a = [&$b?->c];",
+    "$a = [, 1];",
+    "$a = [1, , 2];",
+    "function f() {} function F() {}",
+    "class Q { public readonly int $a = 1; }",
+    "class A { const B = [1]; public static $b; } A::B->x = 1;",
+    "class A { const B = [1]; } isset(A::B);",
+    "(new ArrayObject)->x = 1;",
+    "(new ArrayObject)[1] = 1;",
+    "(new ArrayObject)[] = 1;",
+    "function q($a = new ArrayObject(...[1])) {}",
+    "$a[] ??= 1;",
+    "[$a] += [1];",
+    "foreach ($a[] as $b) {}",
+    "$x = [&$a[]];",
+    "$x = [$a[]];",
+    "$a[]->b();",
+    "function q() { yield $a[]; }",
+    "$f = fn() => $a[];",
+    r#""a$b" == "c" == 1;"#,
+    "1 <> 2 <> 3;",
+    "!$a == $b == $c;",
+    "$a == !$b == $c;",
+    "isset($a, f());",
+    "isset((f()));",
+    "isset(X);",
+    r#"isset("a");"#,
+    "isset($a = 1);",
+    "isset(ArrayObject::class);",
+    "unset($a[]);",
+    "unset($a[][1]);",
+    "unset(X);",
+    "($a) = 1;",
+    "($a)++;",
+    r#"$a instanceof "X";"#,
+    "function q($a = 1 instanceof ArrayObject) {}",
+    "function q($a = $b) {}",
+    "function q($a = [$b]) {}",
+    r#"function q($a = "x$b") {}"#,
+    "fn($a = f()) => 1;",
+    "class Q { function a($a = static::X) {} const X = 1; }",
+    "readonly class Q { public int $a = 1; }",
+    "$x = & new ArrayObject;",
+    r#"$x = &"a";"#,
+    "$x = &PHP_EOL;",
+    "$a = array(1, , 2);",
+    "f([, $a]);",
+    "yield;",
+    "const Q = [1, 2]; Q[1] = 2;",
+    "$a->b?->c = 1;",
+    "strlen(...) = 1;",
+    "echo $a, $b[];",
+    "if ($a[]) {}",
+    "while ($a = $b[]) {}",
+    "$a ? $b[] : 1;",
+    r#"$a = "x{$b[]}";"#,
+    "throw $a[];",
+];
+
+/// What PHP takes although it is close to the above.
+const TAKEN: &[&str] = &[
+    "isset(f()[1]);",
+    "isset($a->b()->c);",
+    "isset(($a));",
+    "isset(A::B[1]);",
+    "isset(A::$b);",
+    r#"isset("abc"[1]);"#,
+    "isset($a?->b);",
+    "empty(f());",
+    "unset($a->b()->c);",
+    "unset(($a)[1]);",
+    "unset(A::$b);",
+    "f()[1] = 1;",
+    "f()->x = 1;",
+    "f()[] = 1;",
+    "$x = &f();",
+    "$x = &$a[1];",
+    "[$a, $b] = [1, 2];",
+    "[f()[1]] = [1];",
+    "[$a, [$b, $c]] = $c;",
+    "list($a, , $b) = $c;",
+    "foreach ($a as $k => [$b, $c]) {}",
+    "foreach ($a as &$b) {}",
+    "foreach (f() as &$b) {}",
+    "foreach ([1] as &$b) {}",
+    "f($a[]);",
+    "$a[][1] = 2;",
+    "$a[]++;",
+    "$a[] += 1;",
+    "class A { const B = [1]; public static $b; } A::$b->x = 1; A::$b[] = 1; unset(A::$b[1]);",
+    "class A { const B = [1]; public static $b; } unset(A::$b);",
+    "class A { const B = [1]; } isset(A::B[1]);",
+    "[$a[], $b->c, $d[1][]] = $c;",
+    "[&$a, [&$b]] = $c;",
+    "foreach ($a as $b[]) {}",
+    "foreach ($a as $b->c => $d[1]) {}",
+    "foreach ($a as [&$b]) {}",
+    "foreach ($a[] as &$b) {}",
+    "$x = &$a[];",
+    "$a[]->b = 1;",
+    "$a[]['x'] = 1;",
+    "function &q() { return $a[]; }",
+    "new ArrayObject($a[]);",
+    "$a->b[]->c[] = 1;",
+    "$f = fn() => yield 1;",
+    "$$a[] = 1;",
+    "1 < 2 == 3 > 4;",
+    "$a == $b && $b == $c;",
+    "$a == ($b == $c);",
+    "$a = $b == $c = $d;",
+    "isset($this);",
+    "isset($$a);",
+    "isset((($a)));",
+    "isset(($a[1]));",
+    "isset(($a->b));",
+    "isset(f()->x);",
+    "isset([1][0]);",
+    "empty($a + 1);",
+    "unset($a, $b->c);",
+    "unset($$a);",
+    "unset(f()->x);",
+    "unset(f()[1]);",
+    "++$a[1]; --$a->b; $a[1]--;",
+    "($a)[1] = 2;",
+    "(($a))->x = 2;",
+    "$a instanceof ArrayObject;",
+    "$a instanceof static;",
+    "class T { static $c; function a() { return $this instanceof self || $this instanceof static || $this instanceof self::$c; } }",
+    "$a instanceof $b[1];",
+    "$a instanceof $b::$c;",
+    r#"$a instanceof ("X");"#,
+    "!$a instanceof ArrayObject;",
+    "$a instanceof ArrayObject instanceof ArrayObject;",
+    "function q() { x: echo 1; } function r() { x: echo 1; }",
+    "if ($a) { function q() {} } function q() {}",
+    "if ($a) { function q() {} } else { function q() {} }",
+    "function q($a = PHP_INT_MAX * 2, $b = [1, 'x' => ArrayObject::ARRAY_AS_PROPS | 1], $c = -1, $d = __DIR__ . '/x', $e = null ?? 1) {}",
+    "class Q { public static int $a = 1; }",
+    "class Q { public function __construct(public readonly int $a = 1) {} }",
+    "$x = &$a->b()->c;",
+    "$x = &$a->b();",
+    "$x = &A::$b;",
+    "$a = [1, 2, ];",
+    "list(, $a) = $b;",
+    "[, $a] = $b;",
+    "[[, $a], $c] = $b;",
+    "foreach ($b as [, $a]) {}",
+    "$f = function () { return yield; };",
+    "$a?->b['x'];",
+    "isset($a?->b['x']);",
+    "$a?->b()->c()->d;",
+    "$a[f()?->x] = 1;",
+    "$a->{$b?->c} = 1;",
+    "f()[$a?->b] = 1;",
+    "static::$a = 1;",
+    "$a::$b['x'] = 1;",
+    "f()::$b = 1;",
+    r#""a"::$b = 1;"#,
+    "clone($a)->b;",
+    "print($a) && print($b);",
+    "$a and $b or $c xor $d;",
+    "$a . -$b . +$c;",
+    "-$a ** -$b ** $c;",
+    "(int) $a ** 2;",
+    "$a = $b += $c ??= $d .= 1;",
+    r#"$a + $b << 2 . "x";"#,
+    "$a > $b === $c < $d;",
+    "@$a[1]++;",
+    "@f() ?: 1;",
+    "return new class extends ArrayObject { public $a = 1; };",
+    "f(...)->x;",
+    "$a->b(...);",
+    "f(function() { yield 1; });",
 ];
 
 #[test]
 fn what_php_refuses_is_an_error() {
-    let files: Vec<(String, String)> = REFUSED.iter().enumerate().map(|(i, code)| (format!("src/c{i:02}.php"), format!("<?php\nnamespace N{i};\nuse Countable;\n{code}\n"))).collect();
+    let files: Vec<(String, String)> = REFUSED.iter().enumerate().map(|(i, code)| (format!("src/c{i:03}.php"), format!("<?php\nnamespace N{i};\nuse Countable;\n{code}\n"))).collect();
     let mut all: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
     all.push(COMPOSER);
     let mut e = Engine::new("refused", &all);
-    let missed: Vec<_> = e.check_all().into_iter().filter(|(_, errors)| errors.is_empty()).map(|(p, _)| REFUSED[p[5..7].parse::<usize>().unwrap()]).collect();
+    let missed: Vec<_> = e.check_all().into_iter().filter(|(_, errors)| errors.is_empty()).map(|(p, _)| REFUSED[p[5..8].parse::<usize>().unwrap()]).collect();
     assert!(missed.is_empty(), "{missed:#?}");
     assert_eq!(e.check_all().len(), REFUSED.len());
+}
+
+#[test]
+fn what_php_takes_is_no_compile_error() {
+    let files: Vec<(String, String)> = TAKEN.iter().enumerate().map(|(i, code)| (format!("src/t{i:03}.php"), format!("<?php\nnamespace N{i};\nuse ArrayObject;\n{code}\n"))).collect();
+    let mut all: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    all.push(COMPOSER);
+    let mut e = Engine::new("taken", &all);
+    let wrong: Vec<_> = e
+        .check_all()
+        .into_iter()
+        .flat_map(|(p, errors)| errors.into_iter().map(move |m| (p.clone(), m)))
+        .filter(|(_, m)| !["not found", "Undefined", "nknown", "null"].iter().any(|k| m.contains(k)))
+        .map(|(p, m)| (TAKEN[p[5..8].parse::<usize>().unwrap()], m))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every call around it reads each argument, several times.
+#[test]
+fn deeply_nested_calls_take_no_time() {
+    let nested = |call: &str| (0..40).fold("$a".to_owned(), |inner, _| call.replace('%', &inner));
+    let code = format!("<?php\nfunction f(array $a, array $b) {{ return {}; }}\nfunction g(string $a) {{ return {}; }}\n", nested("array_merge(%, $b)"), nested("trim(%)"));
+    let started = std::time::Instant::now();
+    let mut e = Engine::new("nested", &[COMPOSER, ("src/deep.php", &code)]);
+    assert_eq!(e.errors("src/deep.php"), Vec::<String>::new());
+    assert!(started.elapsed().as_secs() < 30);
 }
 
 /// Correct, and close to what the rules look for.
@@ -1616,6 +1897,80 @@ fn tests_of_pest_can_be_affected() {
     let told = e.ask("semadex/task", json!({"task": "affected-tests", "args": ["src/Flat.php"], "cwd": root}));
     let text = told["text"].as_str().unwrap();
     assert!(text.contains("totals") && !text.contains("alone"), "{told:#}");
+}
+
+#[test]
+fn code_is_found_and_replaced_by_its_shape() {
+    let helpers = "<?php\nnamespace App\\Text;\nfunction count($a): int { return 1; }\nclass Str { public static function has(string $a, string $b): bool { return true; } }\n";
+    let cart = r#"<?php
+namespace App\Shop;
+use App\Text\Str;
+use App\Log as Journal;
+class Cart {
+    public array $items = [];
+    public function total(): int { return 1; }
+    public function a(Order $o, self $c, $unknown): void {
+        if (count( $this->items /* all */) === 0 && \count($o->total() ? [1] : []) === 0) {
+            // why
+            Journal::add("{$c->total()} $o->id");
+        }
+        $o->total(); $c->total(); $unknown->total();
+        !(strpos($o->id, 'x') !== false);
+    }
+}
+class Order extends Cart { public string $id = ''; }
+"#;
+    let list = "<?php\nnamespace App\\Text;\nfunction b(array $x) { return count($x) === 0; }\nif (strpos('a', 'b') !== false) { }\n";
+    let files = [COMPOSER, ("src/Text/helpers.php", helpers), ("src/Shop/Cart.php", cart), ("src/Text/list.php", list), ("src/Log.php", "<?php\nnamespace App;\nclass Log { public static function add(string $s): void {} }\n")];
+    let mut e = Engine::new("shape", &files);
+    let root = e.root.display().to_string();
+    let mut run = |task: &str, args: &[&str]| e.try_ask("semadex/task", json!({"task": task, "args": args, "cwd": root})).unwrap_or_else(|why| json!(why));
+    let texts = |told: &Value| told["data"]["matches"].as_array().unwrap_or_else(|| panic!("{told:#}")).iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let news = |told: &Value| told["data"]["matches"].as_array().unwrap_or_else(|| panic!("{told:#}")).iter().map(|m| m["new"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+    // `count` is another function in `App\Text`.
+    let told = run("find", &["count($a) === 0"]).to_string();
+    assert!(told.contains("means several things") && told.contains(r"\\App\\Text\\count: 1 place"), "{told}");
+    let told = run("find", &["\\count($a) === 0"]);
+    assert_eq!(texts(&told), ["count( $this->items /* all */) === 0", "\\count($o->total() ? [1] : []) === 0"], "{told:#}");
+    let told = run("find", &["count($a) === 0", "--at", "src/Text/list.php"]);
+    assert_eq!(texts(&told), ["count($x) === 0"], "{told:#}");
+    // An alias, and a class by its last name.
+    assert_eq!(texts(&run("find", &["Log::add($a)"])), ["Journal::add(\"{$c->total()} $o->id\")"]);
+
+    let told = run("find", &["$a->total()", "--type", "a=Order"]);
+    assert_eq!(texts(&told), ["$o->total()", "$o->total()"], "{told:#}");
+    assert_eq!(told["data"]["class_unknown"], json!(["src/Shop/Cart.php:13"]), "{told:#}");
+    assert_eq!(texts(&run("find", &["$a->total()", "--type", "a=App\\Shop\\Cart"])).len(), 4);
+
+    // Parentheses where they are needed, a full name where the short one means something else, and
+    // nothing in a text.
+    let told = run("replace", &["strpos($a, $b) !== false", "Str::has($a, $b)"]);
+    assert_eq!(news(&told), ["Str::has($o->id, 'x')", "Str::has('a', 'b')"], "{told:#}");
+    let told = run("replace", &["$a->total()", "Order::sum($a) ?: 1", "src/Shop"]);
+    assert_eq!(news(&told), ["(Order::sum($o) ?: 1)", "Order::sum($o) ?: 1", "Order::sum($c) ?: 1", "Order::sum($unknown) ?: 1"], "{told:#}");
+    assert_eq!(told["data"]["left"][0]["text"], "$c->total()", "{told:#}");
+    let told = run("replace", &["$a === 0", "Log::add($a)", "src/Text/list.php"]);
+    assert_eq!(news(&told), ["\\App\\Log::add(count($x))"], "{told:#}");
+    let told = run("replace", &["count($a) === 0", "\\count($a) < 1", "--at", "src/Shop/Cart.php"]);
+    assert_eq!(told["data"]["left"][0]["why"], "a comment in it would be lost", "{told:#}");
+
+    for (args, why) in [
+        (vec!["$a", "1"], "a placeholder alone"),
+        (vec!["f($a)", "g($b)"], "is not in the pattern"),
+        (vec!["f($a)", "g($a);"], "statements by statements"),
+        (vec!["f($a", "1"], "neither an expression"),
+        (vec!["f($a)", "Nowhere::x($a)"], "no class Nowhere"),
+        (vec!["f($a)", "1", "--type", "a=Order"], "only known where"),
+    ] {
+        let told = run("replace", &args).to_string();
+        assert!(told.contains(why), "{args:?}: {told}");
+    }
+
+    let told = run("replace", &["if ($c) { ...$x; }", "if (!!$c) { ...$x; }", "src/Shop", "--apply"]);
+    assert_eq!((&told["data"]["applied"], &told["data"]["new_errors"]), (&json!(true), &json!([])), "{told:#}");
+    let now = std::fs::read_to_string(format!("{root}/src/Shop/Cart.php")).unwrap();
+    assert!(now.contains("=== 0)) {\n            // why\n            Journal::add(") && now.contains("$o->id\");\n        }\n"), "{now}");
 }
 
 #[test]

@@ -55,6 +55,8 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
             found.push((span, issue.message.trim_end_matches('.').replace('`', "'"), severity));
         }
     }
+    let told: HashSet<u32> = found.iter().filter(|(.., s)| *s == DiagnosticSeverity::Error).map(|(s, ..)| s.start.offset).collect();
+    found.extend(crate::refused::check(program).into_iter().filter(|(s, _)| !told.contains(&s.start.offset)).map(|(s, m)| (s, m, DiagnosticSeverity::Error)));
     let lines = Lines::new(text);
     let bugs = crate::bugs::check(b, text, program, &names, &own.facts).into_iter().chain(crate::compare::check(b, text, program, &names)).map(|b| (b.at, b.code, b.message, b.severity));
     let list = found

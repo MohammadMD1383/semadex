@@ -582,7 +582,7 @@ impl Graph {
     }
 }
 
-fn path_of(uri: &str) -> PathBuf {
+pub fn path_of(uri: &str) -> PathBuf {
     uri.parse::<tower_lsp_server::gen_lsp_types::Uri>().ok().and_then(|u| u.to_file_path().ok()).unwrap_or_default()
 }
 
