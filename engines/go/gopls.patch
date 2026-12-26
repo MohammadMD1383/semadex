@@ -740,8 +740,39 @@ index adb17c8..d493a01 100644
  	// TODO(adonovan): opt: before parsing, trim the bodies of functions
  	// that don't contain the reference, using either a scanner-based
  	// implementation such as https://go.dev/play/p/KUrObH1YkX8
+diff --git a/internal/golang/change_signature.go b/internal/golang/change_signature.go
+index 6fb8afc..d1845ba 100644
+--- a/internal/golang/change_signature.go
++++ b/internal/golang/change_signature.go
+@@ -110,7 +110,7 @@ import (
+ // removeParam computes a refactoring to remove the parameter indicated by the
+ // given range.
+ func removeParam(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) ([]protocol.DocumentChange, error) {
+-	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
++	_, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -126,7 +126,7 @@ func removeParam(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle,
+ 			newParams = append(newParams, i)
+ 		}
+ 	}
+-	return ChangeSignature(ctx, snapshot, pkg, pgf, rng, newParams)
++	return SemadexReorder(ctx, snapshot, pgf, rng, newParams)
+ }
+ 
+ // ChangeSignature computes a refactoring to update the signature according to
+@@ -375,7 +375,7 @@ func rewriteSignature(fset *token.FileSet, declIdx int, src0 []byte, newDecl *as
+ 
+ 	// Format the modified signature and apply a textual replacement. This
+ 	// minimizes comment disruption.
+-	formattedType := FormatNode(fset, newDecl.Type)
++	formattedType := FormatNode(fset, &ast.FuncType{Func: newDecl.Type.Func, Params: newDecl.Type.Params, Results: newDecl.Type.Results})
+ 	expr, err := parser.ParseExprFrom(fset, "", []byte(formattedType), 0)
+ 	if err != nil {
+ 		return nil, bug.Errorf("parsing modified signature: %v", err)
 diff --git a/internal/golang/codeaction.go b/internal/golang/codeaction.go
-index 29217d2..2c555d1 100644
+index 29217d2..e58dd30 100644
 --- a/internal/golang/codeaction.go
 +++ b/internal/golang/codeaction.go
 @@ -323,6 +323,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
@@ -789,6 +820,17 @@ index 29217d2..2c555d1 100644
  		req.addApplyFixAction("Extract method", fixExtractMethod, req.loc)
  	}
  	return nil
+@@ -892,8 +894,8 @@ func selectionContainsStruct(cursor inspector.Cursor, start, end token.Pos, remo
+ 	if !ok {
+ 		return false
+ 	}
+-	if _, ok := cur.Node().(*ast.StructType); ok {
+-		return true
++	if t, ok := cur.Node().(*ast.StructType); ok {
++		return !removeTags || selectionContainsStructField(t, t.Pos(), t.End(), true) // semadex: with a tag
+ 	}
+ 
+ 	// Handles case where selection is within struct.
 diff --git a/internal/golang/extract.go b/internal/golang/extract.go
 index d359a1d..a677592 100644
 --- a/internal/golang/extract.go
@@ -820,10 +862,56 @@ index c6487cd..88267f6 100644
  	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
  	if err != nil {
 diff --git a/internal/golang/inline.go b/internal/golang/inline.go
-index cb344e5..418407d 100644
+index cb344e5..7fbac99 100644
 --- a/internal/golang/inline.go
 +++ b/internal/golang/inline.go
-@@ -264,7 +264,7 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+@@ -106,10 +106,18 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+ 	}
+ 
+ 	// Inline the call.
++	callerFile, callerTypes, callerInfo := callerPGF.File, callerPkg.Types(), callerPkg.TypesInfo()
++	full, err := spellTypeArguments(logf, callerPkg, callerPGF.URI, callerPGF.Src, callerFile, callerInfo, []inspector.Cursor{curCall})
++	if err != nil {
++		return nil, nil, err
++	}
++	if full != nil {
++		callerFile, callerTypes, callerInfo, curCall = full.file, full.tpkg, full.info, full.calls[0]
++	}
+ 	caller := &inline.Caller{
+ 		Fset:      callerPkg.FileSet(),
+-		Types:     callerPkg.Types(),
+-		Info:      callerPkg.TypesInfo(),
++		Types:     callerTypes,
++		Info:      callerInfo,
+ 		Call:      curCall,
+ 		CountUses: nil, // (use inefficient default implementation)
+ 	}
+@@ -123,6 +131,24 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+ 		return nil, nil, err
+ 	}
+ 
++	for i, e := range res.Edits {
++		res.Edits[i].NewText = withoutTypeParameters(e.NewText)
++	}
++	if full != nil {
++		at := func(pos token.Pos) token.Pos {
++			return callerPGF.File.FileStart + token.Pos(full.before(int(pos-callerFile.FileStart)))
++		}
++		for i, e := range res.Edits {
++			res.Edits[i].Pos, res.Edits[i].End = at(e.Pos), at(e.End)
++		}
++	}
++
++	if calleeDecl.Type.TypeParams != nil {
++		if res.Edits, err = plainer(logf, callerPkg, callerPGF, res.Edits); err != nil {
++			return nil, nil, err
++		}
++	}
++
+ 	return callerPkg.FileSet(), &analysis.SuggestedFix{
+ 		Message:   fmt.Sprintf("inline call of %v", callee),
+ 		TextEdits: res.Edits,
+@@ -264,7 +290,7 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
  	// Add parens to 'new' as needed by the 'use' context.
  	rhs = astutil.MaybeParenthesize(curUse.Parent().Node(), use, rhs)
  
@@ -832,7 +920,7 @@ index cb344e5..418407d 100644
  		Message: fmt.Sprintf("Replace variable %q by its initializer expression", use.Name),
  		TextEdits: []analysis.TextEdit{
  			{
-@@ -273,5 +273,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+@@ -273,5 +299,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
  				NewText: []byte(FormatNode(pkg.FileSet(), rhs)),
  			},
  		},
@@ -843,6 +931,44 @@ index cb344e5..418407d 100644
 +	}
 +	return pkg.FileSet(), fix, nil
  }
+diff --git a/internal/golang/inline_all.go b/internal/golang/inline_all.go
+index 35594ca..d164309 100644
+--- a/internal/golang/inline_all.go
++++ b/internal/golang/inline_all.go
+@@ -246,6 +246,14 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			}
+ 		}
+ 
++		full, err := spellTypeArguments(func(string, ...any) {}, callInfo.pkg, uri, content, file, tinfo, calls)
++		if err != nil {
++			return nil, err
++		}
++		if full != nil {
++			content, file, tpkg, tinfo, calls = full.content, full.file, full.tpkg, full.info, full.calls
++		}
++
+ 		currentCall := 0
+ 		for currentCall < len(calls) {
+ 			caller := &inline.Caller{
+@@ -270,7 +278,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 					dedits[i] = diff.Edit{
+ 						Start: int(edit.Pos - file.FileStart),
+ 						End:   int(edit.End - file.FileStart),
+-						New:   string(edit.NewText),
++						New:   string(withoutTypeParameters(edit.NewText)),
+ 					}
+ 				}
+ 				got, err := diff.ApplyBytes(content, dedits)
+@@ -363,6 +371,9 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			}
+ 		}
+ 
++		if origDecl.Type.TypeParams != nil {
++			content = withoutConversions(func(string, ...any) {}, callInfo.pkg, uri, callInfo.pgf.Src, content)
++		}
+ 		result[callInfo.pgf.URI] = content
+ 	}
+ 	return result, nil
 diff --git a/internal/golang/references.go b/internal/golang/references.go
 index bc0a2e4..8f30550 100644
 --- a/internal/golang/references.go
@@ -860,9 +986,27 @@ index bc0a2e4..8f30550 100644
  	defer done()
  
 diff --git a/internal/golang/rename.go b/internal/golang/rename.go
-index 84e95b5..ea9a349 100644
+index 84e95b5..56ec128 100644
 --- a/internal/golang/rename.go
 +++ b/internal/golang/rename.go
+@@ -130,7 +130,7 @@ func PrepareRename(ctx context.Context, snapshot *cache.Snapshot, f file.Handle,
+ 	// knowledge of VSCode-specific behavior. Can we avoid that?
+ 	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, f.URI())
+ 	if err != nil {
+-		return nil, nil, err
++		return nil, err, err
+ 	}
+ 	start, end, err := pgf.RangePos(rng)
+ 	if err != nil {
+@@ -575,7 +575,7 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
+ 		return nil, err
+ 	}
+ 	if len(mps) == 0 {
+-		return nil, fmt.Errorf("no package metadata for file %s", uri)
++		return nil, noPackage(ctx, snapshot, uri)
+ 	}
+ 	widest := mps[len(mps)-1] // widest variant may include _test.go files
+ 	pkgs, err := snapshot.TypeCheck(ctx, widest.ID)
 @@ -817,6 +817,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
  // selectors used only in an ITV, but life is short. Also sin must be
  // punished.)
@@ -899,6 +1043,40 @@ index 1f2094b..11f78bc 100644
  			if len(pkg.ParseErrors()) > 0 || len(pkg.TypeErrors()) > 0 {
  				var filename string
  				if len(pkg.ParseErrors()) > 0 {
+diff --git a/internal/golang/resolve_target.go b/internal/golang/resolve_target.go
+index aa9ba36..0ef93c6 100644
+--- a/internal/golang/resolve_target.go
++++ b/internal/golang/resolve_target.go
+@@ -259,7 +259,7 @@ func packagesAt(ctx context.Context, snapshot *cache.Snapshot, uri protocol.Docu
+ 			return nil, err
+ 		}
+ 		if len(mps) == 0 {
+-			return nil, fmt.Errorf("no package metadata for file %s", uri)
++			return nil, noPackage(ctx, snapshot, uri)
+ 		}
+ 		return mps, nil
+ 	}
+diff --git a/internal/golang/snapshot.go b/internal/golang/snapshot.go
+index e4e9dc7..eeec06a 100644
+--- a/internal/golang/snapshot.go
++++ b/internal/golang/snapshot.go
+@@ -6,7 +6,6 @@ package golang
+ 
+ import (
+ 	"context"
+-	"fmt"
+ 	"go/token"
+ 	"go/types"
+ 
+@@ -90,7 +89,7 @@ func selectPackageForFile(ctx context.Context, snapshot *cache.Snapshot, uri pro
+ 		return nil, nil, err
+ 	}
+ 	if len(mps) == 0 {
+-		return nil, nil, fmt.Errorf("no package metadata for file %s", uri)
++		return nil, nil, noPackage(ctx, snapshot, uri)
+ 	}
+ 	mp := selector(mps)
+ 	pkgs, err := snapshot.TypeCheck(ctx, mp.ID)
 diff --git a/internal/golang/stubmethods/stubcalledfunc.go b/internal/golang/stubmethods/stubcalledfunc.go
 index c996b83..bc7c481 100644
 --- a/internal/golang/stubmethods/stubcalledfunc.go
@@ -1120,7 +1298,7 @@ index d9e195f..83bb43a 100644
  			if err != nil {
  				return nil, err
 diff --git a/internal/server/command.go b/internal/server/command.go
-index fe318ab..5cfa1b8 100644
+index fe318ab..91b5eb8 100644
 --- a/internal/server/command.go
 +++ b/internal/server/command.go
 @@ -995,7 +995,7 @@ func computeEditChange(ctx context.Context, snapshot *cache.Snapshot, uri protoc
@@ -1143,6 +1321,24 @@ index fe318ab..5cfa1b8 100644
  	response, err := cli.ApplyEdit(ctx, &protocol.ApplyWorkspaceEditParams{
  		Edit: *protocol.NewWorkspaceEdit(changes...),
  	})
+@@ -1705,7 +1709,7 @@ func (c *commandHandler) ChangeSignature(ctx context.Context, args command.Chang
+ 	err := c.run(ctx, commandConfig{
+ 		forURI: args.Location.URI,
+ 	}, func(ctx context.Context, deps commandDeps) error {
+-		pkg, pgf, err := golang.NarrowestPackageForFile(ctx, deps.snapshot, args.Location.URI)
++		_, pgf, err := golang.NarrowestPackageForFile(ctx, deps.snapshot, args.Location.URI)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -1719,7 +1723,7 @@ func (c *commandHandler) ChangeSignature(ctx context.Context, args command.Chang
+ 			perm = append(perm, newParam.OldIndex)
+ 		}
+ 
+-		docedits, err := golang.ChangeSignature(ctx, deps.snapshot, pkg, pgf, args.Location.Range, perm)
++		docedits, err := golang.SemadexReorder(ctx, deps.snapshot, pgf, args.Location.Range, perm)
+ 		if err != nil {
+ 			return err
+ 		}
 diff --git a/internal/server/definition.go b/internal/server/definition.go
 index bc02325..66eafe3 100644
 --- a/internal/server/definition.go

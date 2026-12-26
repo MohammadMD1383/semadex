@@ -31,7 +31,7 @@ func semadexInstance(fn *types.Func) (*types.Signature, []types.Type, bool) {
 	if n == 0 && sig.RecvTypeParams().Len() == 0 {
 		return sig, nil, true
 	}
-	if n == 0 || n > 4 {
+	if n == 0 || n > 4 || sig.Recv() != nil {
 		return nil, nil, false
 	}
 	args := make([]types.Type, n)

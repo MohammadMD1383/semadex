@@ -634,7 +634,7 @@ func (c *changeSet) introduceParameter(f *changeFile, start, end token.Pos, name
 		return nil, err
 	}
 	f.replace(e.Pos(), e.End(), name)
-	return c.changeSignature(loc, text)
+	return c.changeSignature(loc, text, nil)
 }
 
 // encapsulated returns the field that is declared at a name, and its type, if methods could stand for it.

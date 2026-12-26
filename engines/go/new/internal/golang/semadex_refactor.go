@@ -154,7 +154,9 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 		if d, ok := funcDeclAt(f, loc.Range); ok {
 			add(opSignature, loc, d.signatureText(), "Change signature of %s; give new parameters and results a value for existing code, as in `(id int, ctx context.Context = context.TODO()) (string, error = nil)`", id.Name)
 			if cur.ParentEdgeKind() == edge.FuncDecl_Name && d.body != nil {
-				plain(opInlineAll, "Inline every call of %s and delete it")
+				if d.obj.Signature().Recv() == nil || d.obj.Signature().TypeParams().Len() == 0 { // else see refactor/inline
+					plain(opInlineAll, "Inline every call of %s and delete it")
+				}
 				if testable(f, d.obj) {
 					plain(opAddTest, "Write a test for %s, with a table for its cases")
 				}

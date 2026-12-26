@@ -541,7 +541,7 @@ func (d *viewDefinition) semadexNamed(path string, content []byte) bool {
 	names := semadexTags(content, false)
 	names = append(names, strings.Split(strings.TrimSuffix(filepath.Base(path), ".go"), "_")[1:]...)
 	tags, _ := flagTags(d.envOverlay["GOFLAGS"])
-	own := len(tags) > 0 || d.envOverlay["GOOS"] == ""
+	own := len(tags) > 0 || d.envOverlay["GOOS"] == "" || d.envOverlay["GOEXPERIMENT"] != ""
 	return own || slices.ContainsFunc(names, func(n string) bool {
 		return n == d.GOOS() && n != d.folder.Env.GOOS || n == d.GOARCH() && n != d.folder.Env.GOARCH || n == "unix"
 	})
@@ -571,8 +571,24 @@ func (d *viewDefinition) semadexFlags() string {
 // semadexMatches is port.matches with the build tags of the view.
 func (d *viewDefinition) semadexMatches(path string, content []byte) bool {
 	tags, _ := flagTags(d.semadexFlags())
+	for _, name := range strings.Split(d.envOverlay["GOEXPERIMENT"], ",") {
+		tags = append(tags, experiment+name)
+	}
 	p := port{d.GOOS(), d.GOARCH()}
 	return p.matchesC(path, content, tags, d.compilesC() || d.assumesC())
+}
+
+// experiment begins the tags of what GOEXPERIMENT turns on.
+const experiment = "goexperiment."
+
+// hasExperiment reports whether the Go release has the experiment that a tag stands for.
+func (d *viewDefinition) hasExperiment(tag string) bool {
+	name, ok := strings.CutPrefix(tag, experiment)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(d.folder.Env.GOROOT, "src", "internal", "goexperiment", "exp_"+name+"_on.go"))
+	return err == nil
 }
 
 // compilesC reports whether cgo and a C compiler prepare the packages that use C.
@@ -603,7 +619,7 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 	given, rest := flagTags(d.folder.Env.GOFLAGS)
 	var own []string // tags that the project made up
 	for _, tag := range semadexTags(content, true) {
-		if !semadexKnownTag(tag) && !slices.Contains(given, tag) {
+		if (!semadexKnownTag(tag) || d.hasExperiment(tag)) && !slices.Contains(given, tag) {
 			own = append(own, tag)
 		}
 	}
@@ -627,6 +643,18 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 		if assume {
 			env["CGO_ENABLED"] = "1"
 		}
+		var experiments []string
+		if value := os.Getenv("GOEXPERIMENT"); value != "" {
+			experiments = strings.Split(value, ",")
+		}
+		tags = slices.DeleteFunc(slices.Clone(tags), func(tag string) bool {
+			name, ok := strings.CutPrefix(tag, experiment)
+			if ok {
+				experiments = append(experiments, name)
+				env["GOEXPERIMENT"] = strings.Join(experiments, ",")
+			}
+			return ok
+		})
 		if len(tags) > 0 {
 			env["GOFLAGS"] = strings.Join(append(slices.Clone(rest), "-tags="+strings.Join(slices.Concat(given, tags), ",")), " ")
 		}
@@ -697,7 +725,7 @@ func SemadexTogether(ctx context.Context, s *Snapshot, a, b protocol.DocumentURI
 		}
 		contents[i] = buildConstraintFile(s.FileKind(fh), contents[i])
 		for _, tag := range semadexTags(contents[i], true) {
-			if !semadexKnownTag(tag) && !slices.Contains(own, tag) {
+			if (!semadexKnownTag(tag) || strings.HasPrefix(tag, experiment)) && !slices.Contains(own, tag) {
 				own = append(own, tag)
 			}
 		}

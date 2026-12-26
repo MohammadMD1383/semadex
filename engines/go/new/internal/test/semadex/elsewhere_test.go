@@ -3,6 +3,7 @@
 package semadex
 
 import (
+	"strings"
 	"testing"
 
 	. "golang.org/x/tools/gopls/internal/test/integration"
@@ -166,5 +167,46 @@ func broken() int { return missing }
 `
 	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
 		compare(t, checkAll(t, env), `main.go:3 cannot use "" (untyped string constant) as int value in variable declaration`)
+	})
+}
+
+// Code for an experiment of Go is checked with that experiment.
+func TestExperiment(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- on.go --
+//go:build goexperiment.heapminimum512kib
+
+package m
+
+func small() int { return "" }
+
+func user() int { return small() }
+-- never.go --
+//go:build goexperiment.nosuchthing
+
+package m
+
+func odd() int { return 1 }
+-- a.go --
+package m
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		got := strings.Join(checkAll(t, env), "\n")
+		if !strings.Contains(got, "on.go:5 cannot use") {
+			t.Errorf("no error in on.go: %s", got)
+		}
+		env.OpenFile("on.go")
+		if refs := env.References(env.RegexpSearch("on.go", `func ()small`)); len(refs) != 2 {
+			t.Errorf("found %d uses, want 2", len(refs))
+		}
+		env.OpenFile("never.go")
+		_, err := env.Editor.References(env.Ctx, env.RegexpSearch("never.go", `func ()odd`))
+		if want := "never.go is not in the build because of `//go:build goexperiment.nosuchthing`"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want %s", err, want)
+		}
 	})
 }
