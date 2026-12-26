@@ -340,6 +340,9 @@ fn a_rename_follows_overrides_strings_and_docstrings() {
     let a = "class A:\n    def go(self, |size=1):\n        \"\"\":param size: the size\"\"\"\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nB().go(size=1)\n";
     let now = renamed("n2", &[("a.py", a)], "width").unwrap();
     assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width").replace("the width", "the size"));
+    let a = "from functools import partial\n\ndef f(|size): ...\n\ndef g(size): ...\n\npartial(f, size=1), partial(g, size=1)\n";
+    let now = renamed("n12", &[("a.py", a)], "width").unwrap();
+    assert_eq!(now["a.py"], "from functools import partial\n\ndef f(width): ...\n\ndef g(size): ...\n\npartial(f, width=1), partial(g, size=1)\n");
 }
 
 #[test]

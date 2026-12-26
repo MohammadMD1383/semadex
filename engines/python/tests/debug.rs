@@ -433,7 +433,8 @@ while n < 3000:
         let all = d.locals(t);
         assert!(all[0].starts_with("c = Cart(n="), "{all:?}");
         // It has left the function; to which line depends on Python.
-        assert!(d.go("next", t).starts_with("step <module>:1"));
+        let at = d.go("next", t);
+        assert!(at.starts_with("step <module>:1"), "{at}");
         d.set("a.py", 11, &json!({"logMessage": "n = {n}"}));
         d.ask("continue", json!({"threadId": t}));
         while d.logs.is_empty() {

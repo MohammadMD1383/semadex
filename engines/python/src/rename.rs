@@ -405,9 +405,11 @@ impl Rename<'_> {
             }
             self.follow_all(&more);
         }
+        let mut functions: Vec<(File, TextRange)> = Vec::new();
         for (f, r) in self.places() {
             let s = Source::new(self.db, f);
             let Kind::Parameter(function) = kind_at(&s, r) else { continue };
+            functions.push((f, function.name.range()));
             if let Some(d) = function.body.first().filter(|b| is_docstring(b)) {
                 self.found.extend(described(s.str(d.range()), &self.old).into_iter().map(|x| (f, x + d.start())));
             }
@@ -421,7 +423,31 @@ impl Rename<'_> {
                 }
             }
         }
+        self.partials(&functions);
         Ok(())
+    }
+
+    /// `partial(function, name=1)`.
+    fn partials(&mut self, functions: &[(File, TextRange)]) {
+        if functions.is_empty() {
+            return;
+        }
+        let old = self.old.as_str();
+        let files = self.db.project_files().filter(|f| {
+            let text = source_text(self.db, *f);
+            text.as_str().contains("partial") && text.as_str().contains(old)
+        });
+        let found = in_each(self.db, files.collect(), |db, file| {
+            let s = Source::new(db, file);
+            let mut p = Partials(old, vec![]);
+            s.body().iter().for_each(|b| p.visit_stmt(b));
+            let is_one = |of: TextRange| {
+                let targets = salsa::attach(db, || ty_ide::goto_definition(db, db.program_file(file), of.end() - text::size(1)));
+                targets.into_iter().flat_map(|t| t.value.into_iter()).any(|t| functions.contains(&(t.file(), t.focus_range())))
+            };
+            p.1.into_iter().filter(|(of, _)| is_one(*of)).map(|(_, r)| (file, r)).collect::<Vec<_>>()
+        });
+        self.found.extend(found.into_iter().flatten());
     }
 
     /// A stub `a.pyi` next to `a.py` says the same once more.
@@ -708,6 +734,22 @@ impl<'n> SourceOrderVisitor<'n> for Lookups<'_, 'n> {
             }
             AnyNodeRef::ExprSubscript(x) if self.is_by_key => self.found.extend(is_old(&x.slice).map(|r| (&*x.value, r))),
             _ => {}
+        }
+        TraversalSignal::Traverse
+    }
+}
+
+/// The function of each `partial` that gives the parameter, and where it names it.
+struct Partials<'a>(&'a str, Vec<(TextRange, TextRange)>);
+
+impl<'n> SourceOrderVisitor<'n> for Partials<'_> {
+    fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+        if let AnyNodeRef::ExprCall(c) = node
+            && matches!(&*c.func, Expr::Name(ast::ExprName { id, .. }) | Expr::Attribute(ast::ExprAttribute { attr: ast::Identifier { id, .. }, .. }) if id.starts_with("partial"))
+            && let Some(of) = c.arguments.args.first()
+        {
+            let named = c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref()).filter(|a| a.as_str() == self.0);
+            self.1.extend(named.map(|a| (of.range(), a.range())));
         }
         TraversalSignal::Traverse
     }

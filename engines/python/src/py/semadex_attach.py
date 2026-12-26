@@ -1,8 +1,27 @@
 """Puts debugpy into a program that runs already: `semadex_attach.py PID FOLDER PORT`, with the token on stdin."""
 
 import os
+import subprocess
 import sys
 import tempfile
+
+
+def with_lldb(pid, code):
+    """Runs a line of Python in the program. A thread that waits runs it at once, one that runs Python does so when it can."""
+    text = "".join("\\%03o" % b for b in code.encode())
+    default = -2 if sys.platform == "darwin" else 0
+    run = (
+        '{ char *c = (char *)strdup("%s");'
+        " if ((int)PyGILState_Check()) (int)Py_AddPendingCall((void *)dlsym((void *)%d, \"PyRun_SimpleString\"), c);"
+        " else { int s = (int)PyGILState_Ensure(); (int)PyRun_SimpleString(c); (void)PyGILState_Release(s); } }"
+    ) % (text, default)
+    lldb = ["lldb", "--batch", "--no-lldbinit", "-p", str(pid)]
+    # It counts no failed command as a failure, so what it prints is all there is to go by.
+    done = subprocess.run(lldb + ["-o", "expression -l c++ -t 10000000 -- " + run, "-o", "detach"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    said = done.stdout.decode(errors="replace")
+    if "attach failed" in said or "unable to attach" in said:
+        sys.exit("Could not attach: " + said)
+    print(said)
 
 
 def main():
@@ -22,6 +41,9 @@ def main():
             # macOS allows that only to root, but trusts its own debugger.
             if sys.platform != "darwin":
                 raise
+    if os.environ.get("SEMADEX_ATTACH") == "lldb":
+        with_lldb(pid, "exec(open(%r).read(), {})" % path)
+        return
     sys.path.append(os.path.join(folder, "debugpy", "_vendored", "pydevd", "pydevd_attach_to_process"))
     sys.path.append(os.path.join(folder, "debugpy", "_vendored", "pydevd"))
     import add_code_to_python_process
