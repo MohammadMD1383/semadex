@@ -115,7 +115,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 
 | task | answers |
 |---|---|
-| `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`) |
+| `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
 | `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |
 | `samples` | code of the libraries that uses something, with the lines around it |

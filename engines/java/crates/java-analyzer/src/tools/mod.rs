@@ -6,6 +6,7 @@ mod diff;
 mod flow;
 mod jars;
 mod mappings;
+mod mixins;
 mod mods;
 mod names;
 mod since;
