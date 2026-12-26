@@ -285,18 +285,105 @@ pub fn method_type_param(db: &dyn Db, method: MethodId, name: &str) -> Option<u3
 // 按名字查成员
 // ---------------------------------------------------------------------------
 
+/// semadex: with more members than this, a class gets an index of their names.
+const MANY_MEMBERS: usize = 64;
+
+/// semadex: where the methods and fields of each name are.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct MemberNames {
+    methods: rustc_hash::FxHashMap<SmolStr, Vec<u32>>,
+    fields: rustc_hash::FxHashMap<SmolStr, u32>,
+}
+
+#[salsa::tracked]
+fn member_names(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Arc<MemberNames> {
+    let mut names = MemberNames::default();
+    let Some(data) = data_with_methods(db, id) else {
+        return Arc::new(names);
+    };
+    for (idx, method) in data.methods.iter().enumerate() {
+        if !method.is_constructor {
+            let name = SmolStr::new(method.name.as_str());
+            names.methods.entry(name).or_default().push(idx as u32);
+        }
+    }
+    for (idx, field) in data.fields.iter().enumerate() {
+        let name = SmolStr::new(field.name.as_str());
+        names.fields.entry(name).or_insert(idx as u32);
+    }
+    Arc::new(names)
+}
+
+/// semadex: which declarations the methods and fields are.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct MemberPlaces {
+    methods: rustc_hash::FxHashMap<DeclIdx, u32>,
+    fields: rustc_hash::FxHashMap<DeclIdx, u32>,
+}
+
+#[salsa::tracked]
+fn member_places(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Arc<MemberPlaces> {
+    let mut places = MemberPlaces::default();
+    let Some(data) = class_data(db, id) else {
+        return Arc::new(places);
+    };
+    for (idx, method) in data.methods.iter().enumerate() {
+        if let Some(decl) = method.decl {
+            places.methods.entry(decl).or_insert(idx as u32);
+        }
+    }
+    for (idx, field) in data.fields.iter().enumerate() {
+        if let Some(decl) = field.decl {
+            places.fields.entry(decl).or_insert(idx as u32);
+        }
+    }
+    Arc::new(places)
+}
+
+/// semadex: the method or constructor that a declaration is, as an index of `ClassData::methods`.
+pub fn method_at_decl(db: &dyn Db, class: ClassId, decl: DeclIdx) -> Option<u32> {
+    let data = class_data(db, class)?;
+    if data.methods.len() > MANY_MEMBERS {
+        let places = member_places(db, base_db::workspace(db), class);
+        return places.methods.get(&decl).copied();
+    }
+    let found = data.methods.iter().position(|m| m.decl == Some(decl))?;
+    Some(found as u32)
+}
+
+/// semadex: the field that a declaration is, as an index of `ClassData::fields`.
+pub fn field_at_decl(db: &dyn Db, class: ClassId, decl: DeclIdx) -> Option<u32> {
+    let data = class_data(db, class)?;
+    if data.fields.len() > MANY_MEMBERS {
+        let places = member_places(db, base_db::workspace(db), class);
+        return places.fields.get(&decl).copied();
+    }
+    let found = data.fields.iter().position(|f| f.decl == Some(decl))?;
+    Some(found as u32)
+}
+
 /// `class` 自己声明的名为 `name` 的方法（不含构造器）在 `ClassData::methods` 里的下标。
 pub fn methods_named(db: &dyn Db, class: ClassId, name: &str) -> Vec<u32> {
-    data_with_methods(db, class)
-        .map(|data| data.methods_named(name).map(|(idx, _)| idx).collect())
+    let data = data_with_methods(db, class);
+    if data
+        .as_ref()
+        .is_some_and(|data| data.methods.len() > MANY_MEMBERS)
+    {
+        let names = member_names(db, base_db::workspace(db), class);
+        return names.methods.get(name).cloned().unwrap_or_default();
+    }
+    data.map(|data| data.methods_named(name).map(|(idx, _)| idx).collect())
         .unwrap_or_default()
 }
 
 /// `class` 自己声明的名为 `name` 的字段在 `ClassData::fields` 里的下标。
 pub fn field_named(db: &dyn Db, class: ClassId, name: &str) -> Option<u32> {
-    class_header(db, class)?
-        .field_named(name)
-        .map(|(idx, _)| idx)
+    let header = class_header(db, class)?;
+    if header.fields.len() > MANY_MEMBERS {
+        let names = member_names(db, base_db::workspace(db), class);
+        return names.fields.get(name).copied();
+    }
+    header.field_named(name).map(|(idx, _)| idx)
 }
 
 /// `class` 自己声明的构造器在 `ClassData::methods` 里的下标。

@@ -322,6 +322,21 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/hir-ty/src/infer/fit.rs`: a function that is overridden further down doesn't count for a functional
   interface.
 - `kotlin/crates/ide/src/document_symbols.rs`: a property's range has its accessors on lines of their own.
+- `kotlin/crates/classfile/src/jimage.rs` is new, `hir-def/src/library.rs` and `kotlin-analyzer/src/load.rs` use it: the JDK's own
+  release is read from its runtime image, and Java 8 from `rt.jar`. `hir-def/src/jdk_release.rs` tells what an older release
+  had, so a module for Java 11 doesn't see what came later (`def_map.rs`, `hir-ty/src/members.rs`).
+- `java/crates/base-db/src/jdk_release.rs`, `ide-diagnostics/src/newer_api.rs`: classes and members of the JDK that came after the
+  release that a module is for. `project-model/src/gradle.rs`: main and test code can be for different releases.
+- `kotlin/crates/ide/src/diagnostics/explicit_api.rs` is new: explicit API mode, which the Gradle model tells
+  (`kotlin-analyzer.init.gradle`, `project-model/src/lib.rs`). What refactorings add is `public` there (`assists/mod.rs`, `said_public`).
+- `kotlin/crates/ide/src/assists/{members,extract,inline,convert}.rs`, `references.rs`: refactorings that left code which didn't compile
+  (issue 241, and others that random refactorings of real projects found).
+- `kotlin/crates/hir-ty/src/infer/call.rs` (`is_for_other_arguments`): an extension of `Option<Boolean>` isn't one of an `Option<T>`.
+- `java/crates/syntax/src/algo.rs` (`token_at_offset`), `hir-def/src/signatures.rs` (`member_places`,
+  `member_names`), `ide-diagnostics/src/typeck.rs` (`by_name`), `ide-db/src/search.rs` (`local_scope`): nothing walks over all members of a
+  class for each of its members (issue 239). The same in `kotlin/crates/hir-def/src/item_tree.rs` (`companions`).
+- `java/crates/ide/src/did_you_mean.rs`, `kotlin/crates/ide/src/near_names.rs` are new: an unknown name is told with the one that was
+  probably meant, and a fix puts it there (issue 236).
 
 ## Not a fork: `js/`
 

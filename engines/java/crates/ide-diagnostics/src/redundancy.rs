@@ -56,7 +56,9 @@ fn own_brackets(node: &SyntaxNode) -> Option<(TextRange, usize)> {
 
 /// 前一个不是空白 / 注释的 token 的结束位置。
 fn prev_significant_end(offset: syntax::TextSize, node: &SyntaxNode) -> Option<syntax::TextSize> {
-    let mut token = node.token_at_offset(offset).right_biased()?.prev_token();
+    let mut token = syntax::algo::token_at_offset(node, offset)
+        .right_biased()?
+        .prev_token();
     while let Some(t) = token {
         if !t.kind().is_trivia() {
             return Some(t.text_range().end());

@@ -14,7 +14,7 @@ use super::{surround::is_string_typed, Assist, AssistCtx, AssistKind};
 
 /// 光标所在的、最外层的字符串 `+` 拼接。
 fn concatenation_at(ctx: &AssistCtx<'_>) -> Option<ast::BinaryExpr> {
-    let token = ctx.root.token_at_offset(ctx.range.start()).right_biased()?;
+    let token = syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased()?;
     let mut found: Option<ast::BinaryExpr> = None;
     for node in token.parent_ancestors() {
         match ast::BinaryExpr::cast(node.clone()) {
@@ -152,7 +152,9 @@ pub(super) fn concat_to_text_block(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let target: ast::Expr = match concatenation_at(ctx) {
         Some(concat) => ast::Expr::BinaryExpr(concat),
         None => {
-            let Some(token) = ctx.root.token_at_offset(ctx.range.start()).right_biased() else {
+            let Some(token) =
+                syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased()
+            else {
                 return;
             };
             if token.kind() != SyntaxKind::STRING_LITERAL {

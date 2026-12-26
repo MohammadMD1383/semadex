@@ -85,8 +85,7 @@ pub(crate) fn change(
         }
         let mut replaced = Vec::new();
         for range in &uses.names {
-            let token = root
-                .token_at_offset(range.start())
+            let token = syntax::algo::token_at_offset(&root, range.start())
                 .right_biased()
                 .ok_or("a use isn't readable")?;
             let owner = owner_of(&token);
@@ -136,7 +135,7 @@ fn package_of(root: &SyntaxNode) -> String {
 fn in_import(db: &dyn Db, file: FileId, range: TextRange) -> Option<ast::ImportDecl> {
     let file = base_db::source_file(db, file)?;
     let root = base_db::parse(db, file).syntax_node();
-    let token = root.token_at_offset(range.start()).right_biased()?;
+    let token = syntax::algo::token_at_offset(&root, range.start()).right_biased()?;
     token.parent_ancestors().find_map(ast::ImportDecl::cast)
 }
 

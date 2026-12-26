@@ -125,6 +125,21 @@ impl Source {
 }
 
 pub(crate) fn completions(db: &RootDatabase, file: FileId, offset: usize) -> Completions {
+    offered(db, file, offset, None)
+}
+
+/// semadex: what could be written instead of the name `word` at `start` and
+/// is spelled almost like it.
+pub(crate) fn alike(
+    db: &RootDatabase,
+    file: FileId,
+    start: usize,
+    word: &str,
+) -> Vec<CompletionItem> {
+    offered(db, file, start, Some(word)).items
+}
+
+fn offered(db: &RootDatabase, file: FileId, offset: usize, alike: Option<&str>) -> Completions {
     let Some(source) = db.source_file(file) else {
         return Completions::default();
     };
@@ -167,6 +182,7 @@ pub(crate) fn completions(db: &RootDatabase, file: FileId, offset: usize) -> Com
         file: source,
         types: Types::new(db, source),
         prefix,
+        alike,
         replace,
         imports: ImportPlacement::of(&hir::parse(db, source)),
         items: Vec::new(),
@@ -261,6 +277,8 @@ struct Builder<'db> {
     file: SourceFile,
     types: Types<'db>,
     prefix: &'db str,
+    /// semadex: only names spelled almost like this one.
+    alike: Option<&'db str>,
     replace: TextRange,
     /// Where an import would go in the file.
     imports: ImportPlacement,
@@ -273,6 +291,9 @@ impl<'db> Builder<'db> {
     fn matches(&self, name: &str) -> Option<MatchQuality> {
         if name == hir::PLACEHOLDER || name.starts_with('<') {
             return None;
+        }
+        if let Some(word) = self.alike {
+            return crate::near_names::distance(word, name).map(|_| MatchQuality::Prefix);
         }
         if self.prefix.is_empty() {
             return Some(MatchQuality::Prefix);
@@ -565,7 +586,12 @@ impl<'db> Builder<'db> {
 
     /// Declarations not imported yet whose names match, with their import.
     fn importable(&mut self, classifiers_only: bool) {
-        if self.prefix.len() < IMPORT_PREFIX_LENGTH {
+        // semadex: a near name of a function in some library isn't what was meant.
+        let is_searched = match self.alike {
+            Some(word) => word.len() > 3 && word.starts_with(char::is_uppercase),
+            None => self.prefix.len() >= IMPORT_PREFIX_LENGTH,
+        };
+        if !is_searched {
             return;
         }
         let in_scope: FxHashSet<Path> = self.scope_packages().into_iter().collect();

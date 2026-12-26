@@ -432,9 +432,8 @@ fn explicit_constructor_calls(
     let mut res = Vec::new();
     for keyword in ["super", "this"] {
         for (offset, _) in text.match_indices(keyword) {
-            let Some(token) = root
-                .token_at_offset(TextSize::from(offset as u32))
-                .right_biased()
+            let Some(token) =
+                syntax::algo::token_at_offset(root, TextSize::from(offset as u32)).right_biased()
             else {
                 continue;
             };
@@ -591,6 +590,29 @@ enum SearchMode {
     First,
 }
 
+/// semadex: The class member (with the comments before it) that has a local variable or parameter.
+fn local_scope(
+    db: &dyn Db,
+    file: SourceFile,
+    root: &SyntaxNode,
+    def: &Definition,
+) -> Option<TextRange> {
+    let Definition::Local(_) = def else {
+        return None;
+    };
+    let source = def.source(db).filter(|source| source.file == file)?;
+    let member = root
+        .covering_element(source.focus_range)
+        .ancestors()
+        .find(|node| {
+            node.parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+        })?;
+    let start = member.prev_sibling().map(|node| node.text_range().end());
+    let start = start.or_else(|| member.parent().map(|body| body.text_range().start()));
+    Some(TextRange::new(start?, member.text_range().end()))
+}
+
 fn search_file(
     db: &dyn Db,
     file: SourceFile,
@@ -618,7 +640,12 @@ fn search_file(
     let file_id = file.file_id(db);
     let mut docs = Vec::new();
     let mut last_doc_end = TextSize::default();
+    let within = local_scope(db, file, &root, def);
     for offset in offsets {
+        // semadex: a local name means nothing outside of its member.
+        if within.is_some_and(|range| !range.contains(TextSize::from(offset as u32))) {
+            continue;
+        }
         // 名字只是更长标识符的前缀时，不必取语法树。非 ASCII 字符仍交给词法器判断。
         if text
             .as_bytes()
@@ -631,7 +658,7 @@ fn search_file(
         if offset < last_doc_end {
             continue;
         }
-        let Some(token) = root.token_at_offset(offset).right_biased() else {
+        let Some(token) = syntax::algo::token_at_offset(&root, offset).right_biased() else {
             continue;
         };
         if token.kind() == SyntaxKind::DOC_COMMENT && mode == SearchMode::WithDocs {

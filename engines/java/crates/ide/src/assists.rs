@@ -163,6 +163,24 @@ pub struct Refused {
     pub reason: String,
 }
 
+/// semadex: puts the name that was probably meant for one that doesn't exist.
+fn did_you_mean(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
+    let diagnostics = ide_diagnostics::cached_diagnostics(ctx.db, ctx.file);
+    let here = diagnostics.iter().find(|d| {
+        crate::did_you_mean::is_unknown(d.code) && d.range.contains_inclusive(ctx.range.start())
+    });
+    let Some(meant) = here.and_then(|d| crate::did_you_mean::meant(ctx.db, ctx.file, d)) else {
+        return;
+    };
+    let label = base_db::tr!("改成 `{0}`", "Change to `{0}`", meant.name);
+    let mut edits = vec![TextEdit {
+        range: meant.range,
+        new_text: meant.name,
+    }];
+    edits.extend(meant.edits);
+    out.push(ctx.assist("did_you_mean", label, AssistKind::QuickFix, edits));
+}
+
 impl AssistCtx<'_> {
     fn refuse(&self, label: impl Into<String>, kind: AssistKind, reason: impl Into<String>) {
         self.refused.borrow_mut().push(Refused {
@@ -1233,8 +1251,7 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
 /// 光标所在的表达式语句（光标在语句里或紧跟在 `;` 后面）的表达式。
 fn statement_expr_at_caret(ctx: &AssistCtx<'_>) -> Option<ast::Expr> {
-    ctx.root
-        .token_at_offset(ctx.range.start())
+    syntax::algo::token_at_offset(&ctx.root, ctx.range.start())
         .find_map(|token| token.parent_ancestors().find_map(ast::ExprStmt::cast))
         .and_then(|stmt| stmt.expr())
 }
@@ -1885,7 +1902,7 @@ pub(crate) fn assists_and_refused(db: &dyn Db, range: FileRange) -> (Vec<Assist>
 
 /// Whether the place is in the code of a method or an initializer.
 fn is_in_method(ctx: &AssistCtx<'_>) -> bool {
-    let token = ctx.root.token_at_offset(ctx.range.start()).right_biased();
+    let token = syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased();
     let parent = token.and_then(|t| t.parent());
     let mut around = parent.iter().flat_map(|n| n.ancestors());
     around
@@ -1951,6 +1968,7 @@ fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> (Vec<Assi
     }
     run!(
         add_import,
+        did_you_mean,
         package_mismatch::add_package_declaration,
         fixes::create_method,
         create_members::create_method_in_class,

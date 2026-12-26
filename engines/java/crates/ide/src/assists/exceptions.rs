@@ -12,7 +12,7 @@ use syntax::{
 use super::{Assist, AssistCtx, AssistKind};
 
 fn token_at(ctx: &AssistCtx<'_>) -> Option<syntax::SyntaxToken> {
-    match ctx.root.token_at_offset(ctx.range.start()) {
+    match syntax::algo::token_at_offset(&ctx.root, ctx.range.start()) {
         syntax::TokenAtOffset::None => None,
         syntax::TokenAtOffset::Single(token) => Some(token),
         syntax::TokenAtOffset::Between(left, right) => Some(if right.kind().is_trivia() {

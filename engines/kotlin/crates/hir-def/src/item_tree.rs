@@ -88,6 +88,9 @@ pub struct ItemTree {
     /// a library package has thousands of top-level functions, a lookup
     /// mustn't walk them.
     named: NamedItems,
+    /// semadex: each class's companion object. Every name in a class asks for
+    /// it, and a class can have thousands of members.
+    companions: FxHashMap<ItemId, ItemId>,
     pub top_level: Box<[ItemId]>,
     /// What each deprecated item's deprecation says (its modifiers have
     /// `DEPRECATED`).
@@ -131,6 +134,23 @@ impl ItemTree {
                 .zip(items.iter())
                 .map(|(id, item)| ((item.parent, item.name), *id)),
         )
+    }
+
+    fn companion_items(ids: &[ItemId], items: &[Item]) -> FxHashMap<ItemId, ItemId> {
+        let mut companions = FxHashMap::default();
+        for (id, item) in ids.iter().zip(items.iter()) {
+            if let (Some(parent), ItemKind::Class(ClassKind::CompanionObject)) =
+                (item.parent, &item.kind)
+            {
+                companions.entry(parent).or_insert(*id);
+            }
+        }
+        companions
+    }
+
+    /// semadex: the companion object of a class.
+    pub fn companion(&self, class: ItemId) -> Option<ItemId> {
+        self.companions.get(&class).copied()
     }
 
     pub fn item(&self, id: ItemId) -> &Item {
@@ -638,6 +658,7 @@ impl ItemTreeBuilder {
     ) -> (ItemTree, ItemSourceMap) {
         let (imports, import_ranges): (Vec<Import>, Vec<TextRange>) = imports.into_iter().unzip();
         let named = ItemTree::named_items(&self.ids, &self.items);
+        let companions = ItemTree::companion_items(&self.ids, &self.items);
         let tree = ItemTree {
             package,
             source_files: source_files.into_boxed_slice(),
@@ -647,6 +668,7 @@ impl ItemTreeBuilder {
             ids: self.ids.into_boxed_slice(),
             positions: self.positions,
             named,
+            companions,
             top_level: top_level.into_boxed_slice(),
             deprecations: self.deprecations.into_iter().collect(),
             annotations: self.annotations.into_iter().collect(),

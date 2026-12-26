@@ -32,7 +32,7 @@ pub(crate) fn signature_help(db: &dyn Db, position: FilePosition) -> Option<Sign
     let offset = position.offset;
 
     // 包含光标的最内层实参列表（光标必须在括号之内）
-    let token = root.token_at_offset(offset).left_biased()?;
+    let token = syntax::algo::token_at_offset(&root, offset).left_biased()?;
     let arg_list = token
         .parent_ancestors()
         .filter_map(ast::ArgList::cast)

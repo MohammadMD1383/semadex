@@ -78,6 +78,7 @@ impl ItemTree {
             return None;
         }
         let named = ItemTree::named_items(&read.ids, &read.items);
+        let companions = ItemTree::companion_items(&read.ids, &read.items);
         Some(ItemTree {
             package: read.package,
             source_files: read.source_files,
@@ -87,6 +88,7 @@ impl ItemTree {
             ids: read.ids,
             positions,
             named,
+            companions,
             top_level: read.top_level,
             deprecations: read.deprecations.into_iter().collect(),
             annotations: read.annotations.into_iter().collect(),

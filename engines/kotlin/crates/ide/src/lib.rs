@@ -24,6 +24,7 @@ mod inlay_hints;
 mod inline_values;
 mod java_stubs;
 mod navigation_target;
+mod near_names;
 mod on_type;
 mod references;
 mod selection_range;

@@ -7,6 +7,7 @@
 
 use base_db::{Db, SourceFile};
 use hir::{BodyId, FieldId, Modifiers, Resolution, Ty};
+use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
     SmolStr, SyntaxKind, SyntaxNode, TextRange,
@@ -108,20 +109,25 @@ fn fields_to_locals_in(view: &View<'_>) -> Vec<FieldToLocal> {
         return Vec::new();
     }
     let names: Vec<SmolStr> = candidates.iter().map(|c| c.name.text()).collect();
+    let mut places: FxHashMap<&str, usize> = FxHashMap::default();
+    for (index, name) in names.iter().enumerate() {
+        places.entry(name).or_insert(index);
+    }
     // 每个字段：用到它的体，以及在体里的使用（表达式节点）
     let mut uses: Vec<Vec<(BodyId, SyntaxNode)>> = candidates.iter().map(|_| Vec::new()).collect();
     let mut rejected: Vec<bool> = vec![false; candidates.len()];
     for body in &view.bodies {
         // 源码里一个字段名都没出现的体不必逐个看名字引用
+        // semadex: with many fields that takes longer than the look at the names.
         let body_text = body.text(view);
-        if !names.iter().any(|name| body_text.contains(name.as_str())) {
+        if names.len() < 32 && !names.iter().any(|name| body_text.contains(name.as_str())) {
             continue;
         }
         let mut result = None;
         for name_ref in body.node.descendants().filter_map(ast::NameRef::cast) {
             let token = name_ref.ident_token();
             let text = token.as_ref().map_or("", |t| t.text());
-            let Some(index) = names.iter().position(|name| name == text) else {
+            let Some(&index) = places.get(text) else {
                 continue;
             };
             let result = result.get_or_insert_with(|| body.result(view));

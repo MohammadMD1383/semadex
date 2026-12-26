@@ -41,8 +41,7 @@ const STATIC_DIRS: &[&str] = &["static", "public", "resources", "META-INF/resour
 
 pub(crate) fn view_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<ViewReference> {
     let root = base_db::parse(db, file).syntax_node();
-    let token = root
-        .token_at_offset(offset)
+    let token = syntax::algo::token_at_offset(&root, offset)
         .find(|t| t.kind() == SyntaxKind::STRING_LITERAL)?;
     let literal = token.parent().and_then(ast::Expr::cast)?;
     if !is_view_position(literal.syntax()) {
