@@ -1425,6 +1425,70 @@ fn imports_follow_a_moved_file_or_folder() {
 }
 
 #[test]
+fn a_moved_file_keeps_the_ending_and_settings_name_it() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"allowImportingTsExtensions": true, "noEmit": true, "module": "nodenext"}}"#),
+        ("package.json", "{\n\"name\": \"lib\",\n\"main\": \"./src/a\",\n\"exports\": {\"./src/a.ts\": \"./src/a.ts\"},\n\"scripts\": {\"go\": \"node src/a.ts dist/src/a.ts\"}\n}\n"),
+        ("b/package.json", r#"{"scripts": {"go": "node src/a.ts"}}"#),
+        ("b/src/a.ts", "export {};\n"),
+        (".github/workflows/ci.yml", "run: node src/a.ts\n"),
+        ("src/a.ts", "export const a = 1;\n"),
+        ("src/main.ts", "import { a } from \"./a.ts\";\na;\n"),
+    ]);
+    let expected = [
+        ".github/workflows/ci.yml:1 src/a.ts -> src/c/a.ts",
+        "package.json:3 ./src/a -> ./src/c/a",
+        "package.json:4 ./src/a.ts -> ./src/c/a.ts",
+        "package.json:5 src/a.ts -> src/c/a.ts",
+        "src/main.ts:1 ./a.ts -> ./c/a.ts",
+    ];
+    assert_eq!(moved(&mut e, "src/a.ts", "src/c/a.ts"), expected);
+}
+
+fn found(e: &mut Engine) -> Vec<String> {
+    let r = e.ask("workspace/diagnostic", json!({}));
+    let mut out = Vec::new();
+    for f in r["items"].as_array().unwrap() {
+        let file = f["uri"].as_str().unwrap().strip_prefix(&e.uri("")).unwrap().to_owned();
+        out.extend(f["items"].as_array().unwrap().iter().filter(|d| d["severity"] != 4).map(|d| format!("{file}:{} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["severity"], d["code"]).replace('"', "")));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn files_outside_of_every_config_get_the_nearest_options() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}, "include": ["src"]}"#),
+        ("src/a.ts", "export const a: number = 'a';\n"),
+        // The name is wrong with any options, the type perhaps.
+        ("scripts/b.ts", "const b: number = 'b';\nnope;\nexport {};\n"),
+        ("scripts/c.ts", "import { x } from 'gone';\nconst c: number = 'c';\n__dirname;\n"),
+        ("test/fixtures/d.ts", "const d: number = 'd';\nnope;\nexport {};\n"),
+    ]);
+    assert_eq!(found(&mut e), ["scripts/b.ts:1 2 2322", "scripts/b.ts:2 1 2304", "src/a.ts:1 1 2322"]);
+}
+
+#[test]
+fn lint_follows_what_the_project_sets() {
+    let code = "async function f() {}\nf();\n[1].sort();\nif (Math) throw 'a';\nexport {};\n";
+    let base = [("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "es2022"}}"#), ("src/a.ts", code), ("test/a.ts", code)];
+    let with = |more: &[(&str, &str)]| found(&mut Engine::on(&[&base[..], more].concat()));
+    let flat = "export default config(...preset, {
+        rules: { '@typescript-eslint/no-floating-promises': 'off', '@typescript-eslint/only-throw-error': ['error', {}] },
+    }, { files: ['test/**/*.ts'], rules: { '@typescript-eslint/no-floating-promises': 1, '@typescript-eslint/only-throw-error': 0 } });";
+    let expected = ["src/a.ts:3 2 require-array-sort-compare", "src/a.ts:4 2 only-throw-error", "test/a.ts:2 2 no-floating-promises", "test/a.ts:3 2 require-array-sort-compare"];
+    assert_eq!(with(&[("eslint.config.mjs", flat)]), expected);
+    let old = [
+        (".eslintrc.yml", "root: true\nrules:\n  '@typescript-eslint/require-array-sort-compare': off\n"),
+        ("test/.eslintrc.json", r#"{"overrides": [{"files": "*.ts", "rules": {"@typescript-eslint/no-floating-promises": ["off"]}}]} // c"#),
+    ];
+    assert_eq!(with(&old), ["src/a.ts:2 2 no-floating-promises"]);
+    let ox = [(".oxlintrc.json", r#"{"rules": {"typescript/no-floating-promises": "allow"}, "overrides": [{"files": ["src/*.ts"], "rules": {"typescript/require-array-sort-compare": "off"}}]}"#)];
+    assert_eq!(with(&ox), ["test/a.ts:3 2 require-array-sort-compare"]);
+}
+
+#[test]
 fn what_tsrs_leaves_out_follows_a_move_too() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "jsx": "react-jsx", "types": []}}"#),
@@ -1440,6 +1504,7 @@ fn what_tsrs_leaves_out_follows_a_move_too() {
         "lib/a/more.ts:1 ../../context -> ../../../context",
         "lib/a/more.ts:2 ../../context -> ../../../context",
         "lib/a/view.tsx:1 ../../jsx -> ../../../jsx",
+        "package.json:3 ./lib/a -> ./lib/b/c",
     ]);
 }
 
@@ -1569,6 +1634,10 @@ import { own } from '~/own.ts';
 import { more } from '@me/member/more';
 export const all: [0, 0, 0, 0, 0, 0, 0, 0, 0] = [join('a'), same('a'), n, p, sub, b, lib, own, more];
 "),
+        ("src/typed.ts", "// @ts-types=\"./types/b.d.ts\"\nimport d, { n } from \"./b.js\";\n// @ts-types=\"./types/c.d.ts\"\nimport { plain } from \"npm:typed@2\";\nexport const typed: [2, 1, 3] = [d, n, plain];\n"),
+        ("src/b.js", "export const n = 1;\nexport default 2;\n"),
+        ("src/types/b.d.ts", "export const n: 1;\ndeclare const d: 2;\nexport default d;\n"),
+        ("src/types/c.d.ts", "export const plain: 3;\n"),
         ("src/untyped.ts", "import { a } from 'npm:untyped@1';\na.b.c();\n"),
         (".cache/deno/npm/registry.npmjs.org/untyped/1.0.0/package.json", "{}"),
         ("src/unknown.ts", "import 'npm:unknown@1';\nimport 'gone';\n"),

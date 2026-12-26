@@ -429,8 +429,7 @@ impl Engine {
         }
     }
 
-    /// Checks many files without opening each, which takes longer than the check. Of those that the
-    /// project leaves out only the syntax is looked at, so their projects need no memory.
+    /// Checks many files without opening each, which takes longer than the check.
     fn all_diagnostics(&self, p: &Value) -> Value {
         let mut projects = self.projects.lock().unwrap().covered(self.root());
         if let Some(wanted) = p["files"].as_array() {
@@ -441,12 +440,6 @@ impl Engine {
         let few = projects.len() <= PROJECTS;
         let mut items = Vec::new();
         for (config, files) in &projects {
-            if uncovered::is_guessed(config) {
-                let found = files.iter().filter_map(|f| Some(report(f, syntax::errors(f, &self.text(&text::uri(f))?).into())));
-                items.extend(found);
-                self.say_what_was_checked("only their syntax was checked");
-                continue;
-            }
             // With a file open tsrs has the project of these files, and does not take them for a
             // part of another one that imports them.
             let first = text::uri(&files[0]);
@@ -549,9 +542,13 @@ impl Engine {
         if config.is_empty() || guessed {
             // Those of JavaScript with types in it start at 8000.
             let typed = |d: &Value| d["code"].as_i64().is_some_and(|c| (8000..9000).contains(&c));
-            items.retain(|d| !serious(d) || typed(d) || guessed && uncovered::is_certain(d));
+            if guessed {
+                uncovered::mark_guesses(&file, items);
+            } else {
+                items.retain(|d| !serious(d) || typed(d));
+            }
             items.extend(self.text(uri).map_or_else(Vec::new, |t| syntax::errors(&file, &t)));
-            self.say_what_was_checked(if guessed { "only their syntax and the names in them were checked" } else { "only their syntax was checked" });
+            self.say_what_was_checked(if guessed { "they were checked with the options of the nearest one" } else { "only their syntax was checked" });
         }
         Ok(r)
     }

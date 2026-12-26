@@ -2,16 +2,17 @@
 //! style, as ported to Rust in `tsrs_lint`. The project's own linter is the task `lint`.
 
 use super::fixes::Fix;
+use super::rules::{self, Setting};
 use super::{Edit, File, bytes};
 use crate::text;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
 use tsrs_ast::{self as ast, ModifierFlags, Node};
 use tsrs_core::P;
 use tsrs_lint::engine::Options;
-use tsrs_lint::payload::ConfiguredRule;
+use tsrs_lint::payload::{ConfiguredRule, deserialize_payload};
 use tsrs_lint::protocol::Diagnostic;
 use tsrs_lint::rule::{Listener, RuleContext, visit_lint_nodes};
 
@@ -30,13 +31,32 @@ const RULES: [&str; 9] = [
     "require-array-sort-compare",
 ];
 
-fn run(f: &mut File, names: &[&str], fix: bool) -> Vec<Diagnostic> {
+/// The rules for a file: those that are always on, as the project changes them. With their options.
+fn wanted(f: &File, root: &Path) -> BTreeMap<String, Value> {
+    let mut out: BTreeMap<String, Value> = RULES.iter().map(|r| ((*r).to_owned(), Value::Null)).collect();
+    for (name, setting) in rules::set_for(Path::new(f.file.file_name()), root) {
+        match setting {
+            Setting::Off => _ = out.remove(&name),
+            Setting::On(options) => _ = out.insert(name, options),
+        }
+    }
+    out
+}
+
+/// A rule in the form that `tsrs_lint` reads.
+fn configured(name: &str, options: &Value) -> Option<ConfiguredRule> {
+    let text = json!({"version": 2, "configs": [{"file_paths": [], "rules": [{"name": name, "options": options}]}]}).to_string();
+    deserialize_payload(&text).ok()?.configs.pop()?.rules.pop()
+}
+
+fn run(f: &mut File, names: &BTreeMap<String, Value>, fix: bool) -> Vec<Diagnostic> {
     let options = Options { fix, fix_suggestions: fix, ..Options::default() };
     let mut found = Vec::new();
     let mut rules = Vec::new();
-    for &name in names {
-        let config = ConfiguredRule { name: name.into(), ..Default::default() };
-        let Ok(mut rule) = tsrs_lint::registry::create_rule(&config) else { continue };
+    for (name, options_of) in names {
+        // One with options that it does not know works as it does without.
+        let made = configured(name, options_of).and_then(|c| tsrs_lint::registry::create_rule(&c).ok());
+        let Some(mut rule) = made.or_else(|| tsrs_lint::registry::create_rule(&configured(name, &Value::Null)?).ok()) else { continue };
         rule.initialize(&mut RuleContext { source_file: f.file, program: f.program, checker: f.checker, rule_name: name, options, diagnostics: &mut found });
         rules.push((name, rule));
     }
@@ -68,7 +88,8 @@ pub fn warnings(f: &mut File, root: &Path) -> Vec<Value> {
     if f.js {
         return out;
     }
-    let found = run(f, &RULES, false);
+    let rules = wanted(f, root);
+    let found = run(f, &rules, false);
     let diagnostic = |d: Diagnostic| {
         let r = d.range?;
         // Awaiting a plain value does no harm.
@@ -144,11 +165,13 @@ fn undeclared(f: &File, root: &Path) -> Vec<Value> {
 }
 
 /// What the rules themselves suggest for a warning.
-pub fn fixes(f: &mut File, problem: &Value) -> Vec<Fix> {
-    let Some(rule) = problem["code"].as_str().and_then(|c| RULES.iter().find(|r| **r == c)) else { return Vec::new() };
+pub fn fixes(f: &mut File, root: &Path, problem: &Value) -> Vec<Fix> {
+    let mut rules = wanted(f, root);
+    rules.retain(|name, _| problem["code"] == name.as_str());
+    let Some(rule) = rules.keys().next().cloned() else { return Vec::new() };
     let at = bytes(f.text, &problem["range"]);
     let mut out = Vec::new();
-    for d in run(f, &[rule], true) {
+    for d in run(f, &rules, true) {
         if d.range.is_none_or(|r| r.pos as usize != at.start || r.end as usize != at.end) {
             continue;
         }
