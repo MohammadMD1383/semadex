@@ -37,6 +37,10 @@ rustc-hash.workspace = true
 sha2.workspace = true
 zip.workspace = true
 dissimilar.workspace = true
+ktrs-editorconfig.workspace = true
+ktrs-fmt.workspace = true
+ktrs-lint.workspace = true
+ktrs-project.workspace = true
 # The profiling build (`memory-profile`): Salsa's span around each query
 # tells the allocator which query it counts for.
 salsa = { workspace = true, optional = true }

@@ -879,6 +879,37 @@ pub struct MoveResult {
     pub problems: Vec<RefactorProblem>,
 }
 
+/// semadex: `semadex/uses`: all that the code of some files uses of the workspace, and what their
+/// methods override. The core makes a graph of the whole project of it.
+pub enum Uses {}
+
+impl lsp_types::request::Request for Uses {
+    type Params = UsesParams;
+    type Result = UsesResult;
+    const METHOD: &'static str = "semadex/uses";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UsesParams {
+    pub uris: Vec<Url>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct UsesResult {
+    /// The files with what is used.
+    pub targets: Vec<Url>,
+    /// For each file asked about, in that order.
+    pub files: Vec<FileUses>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct FileUses {
+    /// Line and character of a name, the number of a target, and line and character in it.
+    pub uses: Vec<[u32; 5]>,
+    /// Line and character of a method, and what it overrides; `null` for something of a library.
+    pub overrides: Vec<(u32, u32, Option<[u32; 3]>)>,
+}
+
 /// 服务器在 `capabilities.experimental` 里声明了它，说明 [`FindUsages`] 的 `scope: "all"`
 /// 会搜索类路径上全部依赖库的类，而不只是用户打开的库源码。
 pub const FIND_USAGES_IN_LIBRARIES: &str = "java-analyzer/findUsagesInLibraries";

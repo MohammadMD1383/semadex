@@ -81,6 +81,10 @@ fn main() {
                 p.lines = std::fs::read_to_string(&p.path).unwrap().lines().map(str::to_owned).collect();
                 Value::Null
             }
+            "attach" if a["process"].to_string().contains("404") => {
+                send(json!({"type": "response", "request_seq": m["seq"], "command": command, "success": false, "message": "no such toy"}));
+                continue;
+            }
             // A program that runs already: always c.toy.
             "attach" => {
                 p.path = format!("{}/c.toy", a["folder"].as_str().unwrap());
@@ -104,7 +108,7 @@ fn main() {
         };
         send(json!({"type": "response", "request_seq": m["seq"], "command": command, "success": true, "body": body}));
         match command {
-            "initialize" => event("initialized", json!({})),
+            "launch" | "attach" => event("initialized", json!({})),
             "configurationDone" | "continue" => p.go(false),
             "next" => p.go(true),
             "pause" => event("stopped", json!({"reason": "pause", "threadId": 1})),

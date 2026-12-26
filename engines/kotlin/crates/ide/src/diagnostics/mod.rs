@@ -410,7 +410,7 @@ impl Reported {
     fn in_file(role: FileRole) -> Reported {
         match role {
             FileRole::InSourceSet(root) => match root.origin {
-                RootOrigin::Written => Reported::Everything,
+                RootOrigin::Written | RootOrigin::Script => Reported::Everything,
                 RootOrigin::Generated => Reported::Nothing,
             },
             FileRole::Library => Reported::Nothing,

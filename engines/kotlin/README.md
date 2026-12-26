@@ -123,7 +123,8 @@ These may need work; your agent can usually add it (see above):
   the module layout guessed from the directories. Groovy-DSL Gradle builds,
   `buildSrc` and composite builds are exported but have not been exercised.
 - **Other code:** generated sources before the first build (KSP, kapt,
-  OpenAPI, protobuf), and Kotlin scripts other than Gradle's.
+  OpenAPI, protobuf), and libraries of Kotlin scripts that were never
+  downloaded.
 - **Platforms:** Linux builds are released but haven't been tried in an
   editor. Windows (10 1803 or later, x64; ARM runs the x64 build emulated)
   is built and tested in CI but hasn't been tried in an editor either; in

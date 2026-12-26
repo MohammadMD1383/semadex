@@ -95,6 +95,19 @@ reported in it (diagnostics.md).
    it, not a library. Their sources are the workspace's own wherever they
    are, inside the root or beside it.
 
+   **Scripts.** Each `*.main.kts` anywhere, and each other `*.kts` where no
+   build says what is compiled, is a source set of its own: scripts see
+   nothing of one another but what `@file:Import` names. Scripts of a tool
+   (`*.gradle.kts`, `*.foo.kts`) aren't. Its libraries are the runner's
+   (standard library, `kotlin-reflect`, `kotlin-main-kts`: an installed
+   compiler's, else ones downloaded before) and, for a `*.main.kts`, those
+   `@file:DependsOn` names: jars beside it, or coordinates looked up in the
+   local Maven repository and Gradle's cache with what their POMs bring in
+   (parents, BOMs, exclusions, the nearest version). Nothing is downloaded:
+   what isn't there is in `unresolved`, and the classpath is `partial`. The
+   workspace is read again when a script comes, goes, or names other
+   libraries.
+
    The init script reads three kinds of module:
    - **JVM** — the `java` plugin's source sets (Java, Kotlin/JVM, Spring…);
      a dependency on a Kotlin Multiplatform module reaches its `commonMain`

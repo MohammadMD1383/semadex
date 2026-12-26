@@ -106,6 +106,7 @@ impl Shared {
         match name {
             "semadex/waiting" => s.idle = true,
             "initialized" => s.initialized = true,
+            "semadex/refused" => s.ended = true,
             "progressStart" => s.preparing = true,
             "progressEnd" => s.preparing = false,
             "stopped" => {

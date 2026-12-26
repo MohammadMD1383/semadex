@@ -1310,6 +1310,7 @@ impl GlobalState {
         // 导入完成前类路径和工程模型不完整，答案可能是错的：先存起来
         if self.loading
             && (request.method == lsp_ext::ClassFile::METHOD
+                || request.method == lsp_ext::Uses::METHOD
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
@@ -1549,6 +1550,7 @@ impl GlobalState {
             .on::<lsp_ext::MoveInfo>(Tier::Normal, handlers::move_info)
             .on::<lsp_ext::Move>(Tier::Normal, handlers::move_edit)
             .on::<lsp_ext::FindUsages>(Tier::Normal, handlers::find_usages)
+            .on::<lsp_ext::Uses>(Tier::Background, handlers::uses)
             .on::<crate::tools::Task>(Tier::Background, crate::tools::run)
             .finish();
     }

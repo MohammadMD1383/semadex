@@ -994,6 +994,90 @@ fun use(query: Query, names: List<String>) {
 }
 
 #[test]
+fn a_function_that_is_overridden_does_not_count_for_a_functional_interface() {
+    check_inference(
+        r#"
+//- /app/Pair.java
+package app;
+public interface Pair<T, U> {
+    void accept(T first, U second);
+    default Pair<T, U> then(Pair<T, U> next) { return next; }
+}
+//- /app/Throwing.java
+package app;
+public interface Throwing<T, U> extends Pair<T, U> {
+    @Override default void accept(T first, U second) {}
+    void run(T first, U second) throws Exception;
+}
+//- /app/Named.java
+package app;
+public interface Named<T> extends Pair<T, String> {
+    @Override void accept(T name, String value);
+}
+//- /app/Code.java
+package app;
+public class Code {
+    public static void test(Throwing<String, String> code) {}
+    public static void name(Named<String> code) {}
+}
+//- /app/Use.kt
+package app
+fun use() {
+    Code.test { text, _ -> text.length }
+    Code.name { name, _ -> name.length }
+}
+"#,
+        expect![[r#"
+            Code@3 -> app.Code: {unknown}
+            test@3 -> app.Code.test: Unit
+            text@3 -> local text@3: String!
+            length@3 -> kotlin.String.length: Int
+            Code@4 -> app.Code: {unknown}
+            name@4 -> app.Code.name: Unit
+            name@4 -> local name@4: String!
+            length@4 -> kotlin.String.length: Int"#]],
+    );
+}
+
+#[test]
+fn a_protected_overload_is_out_for_code_elsewhere() {
+    check_inference(
+        r#"
+//- /lib/Check.java
+package lib;
+public class Check<A> {
+    public interface Get<T, R> { R get(T from); }
+    public final Check<A> pick(Get<? super A, ?>... all) { return this; }
+    protected <T> Check<T> pick(Get<? super A, T> one, Get<T, String> other) { return null; }
+    public static <T> Check<T> of(T value) { return null; }
+}
+//- /app/Use.kt
+package app
+import lib.Check
+fun use() {
+    Check.of("a").pick({ it.length }, { it.length })
+}
+class Below : Check<String>() {
+    fun all() = pick({ it.length }, { it.toString() })
+}
+"#,
+        expect![[r#"
+            Check@4 -> lib.Check: {unknown}
+            of@4 -> lib.Check.of: Check<String!>!
+            pick@4 -> lib.Check.pick: Check<String!>!
+            it@4 -> local it@4: String!
+            length@4 -> kotlin.String.length: Int
+            it@4 -> local it@4: String!
+            length@4 -> kotlin.String.length: Int
+            pick@7 -> lib.Check.pick: Check<Int!>!
+            it@7 -> local it@7: String!
+            length@7 -> kotlin.String.length: Int
+            it@7 -> local it@7: Int!
+            toString@7 -> kotlin.Any.toString: String"#]],
+    );
+}
+
+#[test]
 fn a_generic_overload_is_out_when_the_argument_breaks_its_bounds() {
     check_inference(
         r#"

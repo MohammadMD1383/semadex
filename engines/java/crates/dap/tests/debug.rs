@@ -2086,6 +2086,87 @@ public class Loop {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// semadex: by the number of the process, with a port that is named, chosen by the JVM, or opened on demand.
+#[test]
+fn attach_to_a_process() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("attach-pid");
+    let source = dir.join("src/demo/Wait.java");
+    write(
+        &source,
+        r#"package demo;
+
+public class Wait {
+    public static void main(String[] args) throws Exception {
+        for (int n = 0; n < 6000; n++) {
+            Thread.sleep(10);
+            System.out.println("tick " + n);
+        }
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let named = format!(
+        "server=y,suspend=n,address=127.0.0.1:{}",
+        free.local_addr().unwrap().port()
+    );
+    drop(free);
+    let chosen = "server=y,suspend=n".to_owned();
+    let on_demand = "server=y,suspend=n,onjcmd=y".to_owned();
+    for options in [Some(named), Some(chosen), Some(on_demand), None] {
+        let mut command = Command::new(tool(&jdk, "java"));
+        if let Some(options) = &options {
+            command.arg(format!("-agentlib:jdwp=transport=dt_socket,{options}"));
+        }
+        let mut child = command
+            .arg("-cp")
+            .arg(&out)
+            .arg("demo.Wait")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.starts_with("tick") {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "{options:?}");
+        }
+        // The program goes on only as long as someone reads.
+        let reader = std::thread::spawn(move || stdout.lines().map_while(Result::ok).count());
+        let mut client = Client::start();
+        let arguments = json!({"pid": child.id(), "cwd": dir});
+        if options.is_none() {
+            let response = client.response("attach", arguments).to_string();
+            assert!(
+                response.contains("was not started for debugging"),
+                "{response}"
+            );
+        } else {
+            client.request("attach", arguments);
+            client.wait_event("initialized");
+            client.request(
+                "setBreakpoints",
+                json!({"source": {"path": source}, "breakpoints": [{"line": 7}]}),
+            );
+            client.request("configurationDone", json!({}));
+            let thread = client.wait_stopped("breakpoint");
+            assert_eq!(client.top_frame(thread).1, "demo.Wait.main", "{options:?}");
+            // It runs on when the debugger leaves.
+            client.request("disconnect", json!({"terminateDebuggee": false}));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(child.try_wait().unwrap().is_none(), "{options:?}");
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        reader.join().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `restartFrame`：弹出栈帧后停在方法开头，参数不变；线程最底下的帧不能重新开始。
 #[test]
 fn restart_frame_stops_at_the_start_of_the_method() {

@@ -5,17 +5,17 @@ use std::path::{Path, PathBuf};
 
 use crate::Library;
 
-const GROUP_AND_NAME: &str = "org.jetbrains.kotlin:kotlin-stdlib";
+const GROUP: &str = "org.jetbrains.kotlin";
 
 /// Where tools keep the standard library.
 #[derive(Default)]
 pub(crate) struct Places {
     /// `kotlinc`: its directory with `lib/kotlin-stdlib.jar`.
-    compilers: Vec<PathBuf>,
+    pub(crate) compilers: Vec<PathBuf>,
     /// `~/.gradle`.
-    gradle_home: Option<PathBuf>,
+    pub(crate) gradle_home: Option<PathBuf>,
     /// `~/.m2/repository`.
-    maven_repository: Option<PathBuf>,
+    pub(crate) maven_repository: Option<PathBuf>,
 }
 
 impl Places {
@@ -52,10 +52,15 @@ impl Places {
 /// would compile the files, else the newest one that Gradle or Maven
 /// downloaded.
 pub(crate) fn find(places: &Places) -> Option<Library> {
+    find_named(places, "kotlin-stdlib")
+}
+
+/// Another library that comes with the compiler, found the same way.
+pub(crate) fn find_named(places: &Places, name: &str) -> Option<Library> {
     let of_compiler = places.compilers.iter().find_map(|home| {
         let library = home.join("lib");
-        let jar = library.join("kotlin-stdlib.jar");
-        let sources = library.join("kotlin-stdlib-sources.jar");
+        let jar = library.join(format!("{name}.jar"));
+        let sources = library.join(format!("{name}-sources.jar"));
         jar.is_file().then(|| Library {
             coordinates: None,
             jar,
@@ -63,23 +68,26 @@ pub(crate) fn find(places: &Places) -> Option<Library> {
         })
     });
     of_compiler.or_else(|| {
-        downloaded(places)
+        downloaded(places, name)
             .into_iter()
             .max_by_key(|(version, _)| order(version))
             .map(|(_, library)| library)
     })
 }
 
-fn downloaded(places: &Places) -> Vec<(String, Library)> {
+fn downloaded(places: &Places, name: &str) -> Vec<(String, Library)> {
     let mut found = Vec::new();
     if let Some(gradle) = &places.gradle_home {
-        let cache = gradle.join("caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib");
+        let cache = gradle
+            .join("caches/modules-2/files-2.1")
+            .join(GROUP)
+            .join(name);
         for version in entries(&cache) {
             // Each file is in a directory named by its hash.
             let files = entries(&version)
                 .into_iter()
                 .flat_map(|hash| entries(&hash));
-            found.extend(library_among(&version, files.collect()));
+            found.extend(library_among(name, &version, files.collect()));
         }
         // What Gradle itself runs with.
         let distributions = gradle.join("wrapper/dists");
@@ -92,27 +100,30 @@ fn downloaded(places: &Places) -> Vec<(String, Library)> {
             let version = library
                 .file_name()
                 .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix("kotlin-stdlib-")?.strip_suffix(".jar"))
+                .and_then(|file| {
+                    let version = file.strip_prefix(name)?.strip_prefix('-')?;
+                    version.strip_suffix(".jar")
+                })
                 .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()));
             if let Some(version) = version {
                 found.push((
                     version.to_owned(),
-                    of_version(version, library.clone(), None),
+                    of_version(name, version, library.clone(), None),
                 ));
             }
         }
     }
     if let Some(repository) = &places.maven_repository {
-        for version in entries(&repository.join("org/jetbrains/kotlin/kotlin-stdlib")) {
+        for version in entries(&repository.join("org/jetbrains/kotlin").join(name)) {
             let files = entries(&version);
-            found.extend(library_among(&version, files));
+            found.extend(library_among(name, &version, files));
         }
     }
     found
 }
 
 /// The library of `version`, a directory named so, among its `files`.
-fn library_among(version: &Path, files: Vec<PathBuf>) -> Option<(String, Library)> {
+fn library_among(name: &str, version: &Path, files: Vec<PathBuf>) -> Option<(String, Library)> {
     let version = version.file_name()?.to_str()?;
     let named = |name: String| {
         files
@@ -120,14 +131,14 @@ fn library_among(version: &Path, files: Vec<PathBuf>) -> Option<(String, Library
             .find(|file| file.file_name().is_some_and(|own| *own == *name))
             .cloned()
     };
-    let jar = named(format!("kotlin-stdlib-{version}.jar"))?;
-    let sources = named(format!("kotlin-stdlib-{version}-sources.jar"));
-    Some((version.to_owned(), of_version(version, jar, sources)))
+    let jar = named(format!("{name}-{version}.jar"))?;
+    let sources = named(format!("{name}-{version}-sources.jar"));
+    Some((version.to_owned(), of_version(name, version, jar, sources)))
 }
 
-fn of_version(version: &str, jar: PathBuf, sources_jar: Option<PathBuf>) -> Library {
+fn of_version(name: &str, version: &str, jar: PathBuf, sources_jar: Option<PathBuf>) -> Library {
     Library {
-        coordinates: Some(format!("{GROUP_AND_NAME}:{version}")),
+        coordinates: Some(format!("{GROUP}:{name}:{version}")),
         jar,
         sources_jar,
     }

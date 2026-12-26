@@ -22,6 +22,7 @@ mod hotswap;
 pub mod jdwp;
 mod launch;
 mod protocol;
+mod running;
 mod session;
 mod smap;
 mod sources;

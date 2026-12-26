@@ -1,4 +1,5 @@
-# Tests every push. A tag such as v0.1.0 also makes the release that `semadex plugin install` takes.
+# Tests every push. A tag such as v0.1.0, pushed or made with a release on GitHub's page, also makes the
+# release that `semadex plugin install` takes.
 name: Plugin
 on:
   push:
@@ -33,6 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./package.sh x86_64-linux aarch64-linux x86_64-macos aarch64-macos
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+      # Published on GitHub's page, the release is there already and only needs the files.
+      - run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
         env:
           GH_TOKEN: ${{ github.token }}

@@ -302,7 +302,7 @@ mod tests {
 
         let mut model = discover(&root);
         model.set_standard_library(|| None);
-        let note = model.missing_libraries_note().unwrap();
+        let note = model.missing_libraries_note(None).unwrap();
         assert!(note.contains("Kotlin's standard library"), "{note}");
 
         // A build says itself which one, but only once it is exported.

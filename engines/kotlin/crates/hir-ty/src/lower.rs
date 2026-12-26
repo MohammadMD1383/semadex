@@ -173,14 +173,16 @@ pub enum KnownPackage {
     KotlinCollections,
     KotlinEnums,
     KotlinReflect,
+    JavaIo,
 }
 
 impl KnownPackage {
-    const ALL: [KnownPackage; 4] = [
+    const ALL: [KnownPackage; 5] = [
         KnownPackage::Kotlin,
         KnownPackage::KotlinCollections,
         KnownPackage::KotlinEnums,
         KnownPackage::KotlinReflect,
+        KnownPackage::JavaIo,
     ];
 
     fn spelled(self) -> &'static str {
@@ -189,12 +191,13 @@ impl KnownPackage {
             KnownPackage::KotlinCollections => "kotlin.collections",
             KnownPackage::KotlinEnums => "kotlin.enums",
             KnownPackage::KotlinReflect => "kotlin.reflect",
+            KnownPackage::JavaIo => "java.io",
         }
     }
 
     /// The package as a path, parsed once.
     pub fn path(self) -> &'static Path {
-        static PATHS: std::sync::OnceLock<[Path; 4]> = std::sync::OnceLock::new();
+        static PATHS: std::sync::OnceLock<[Path; 5]> = std::sync::OnceLock::new();
         let paths =
             PATHS.get_or_init(|| KnownPackage::ALL.map(|known| Path::parse(known.spelled())));
         &paths[self as usize]

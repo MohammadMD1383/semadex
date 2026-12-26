@@ -127,23 +127,24 @@ pub(super) fn changed_formatting_config(settings: &Value) -> Option<FormattingCo
     ours.get("formatting").map(read_formatting)
 }
 
-/// `formatter`: `ktrs` (the default), `ktfmt` or `off`; `style`:
-/// `kotlinlang` (the default), `meta` or `google`; `path`: the formatter's
-/// executable or jar, else its name on `PATH`. A value not understood is
-/// the default.
+/// `formatter`: `ktrs`, `ktfmt` or `off`; `style`: `kotlinlang` (the
+/// default), `meta` or `google`; `path`: the formatter's executable or jar,
+/// else its name on `PATH`, for ktrs unless `formatter` says otherwise.
+/// Without a formatter or path, the project's build decides (semadex). A
+/// value not understood is the default.
 fn read_formatting(formatting: &Value) -> FormattingConfig {
     let setting = |key: &str| formatting.get(key).and_then(Value::as_str);
-    let formatter = match setting("formatter") {
-        Some("off") => return FormattingConfig::Off,
-        Some(name) => Formatter::from_setting(name).unwrap_or(Formatter::Ktrs),
-        None => Formatter::Ktrs,
+    let path = setting("path").filter(|path| !path.is_empty());
+    let named = setting("formatter").and_then(Formatter::from_setting);
+    let formatter = match (setting("formatter"), named) {
+        (Some("off"), _) => return FormattingConfig::Off,
+        (_, None) if path.is_none() => return FormattingConfig::AsProject,
+        (_, named) => named.unwrap_or(Formatter::Ktrs),
     };
     let style = setting("style")
         .and_then(Style::from_setting)
         .unwrap_or_default();
-    let program = setting("path")
-        .filter(|path| !path.is_empty())
-        .map_or(Program::OnPath, |path| Program::at(PathBuf::from(path)));
+    let program = path.map_or(Program::OnPath, |path| Program::at(PathBuf::from(path)));
     FormattingConfig::On(FormatterSetup {
         formatter,
         style,
@@ -195,10 +196,11 @@ mod tests {
     }
 
     #[test]
-    fn formatting_defaults_to_ktrs_in_kotlinlang_style_on_path() {
-        assert_eq!(formatting_config(None), FormattingConfig::default());
-        let FormattingConfig::On(default) = FormattingConfig::default() else {
-            panic!("formatting is on by default");
+    fn formatting_follows_the_project_unless_a_formatter_is_named() {
+        assert_eq!(formatting_config(None), FormattingConfig::AsProject);
+        let named = serde_json::json!({ "formatting": { "formatter": "ktrs" } });
+        let FormattingConfig::On(default) = formatting_config(Some(&named)) else {
+            panic!("a named formatter is used");
         };
         assert_eq!(default.formatter, Formatter::Ktrs);
         assert_eq!(default.style, Style::Kotlinlang);

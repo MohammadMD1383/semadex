@@ -148,6 +148,15 @@ pub struct AttachArgs {
 
 impl AttachArgs {
     pub fn parse(args: &Value) -> anyhow::Result<AttachArgs> {
+        // semadex: the number of a process instead of a port.
+        let mut args = args.clone();
+        if let Some(pid) = args.get("pid").and_then(Value::as_u64) {
+            let java = java_executable(None, None);
+            let (host, port) = crate::running::listener(pid, &java)?;
+            args["hostName"] = host.into();
+            args["port"] = port.into();
+        }
+        let args = &args;
         let host_name = args
             .get("hostName")
             .and_then(Value::as_str)
