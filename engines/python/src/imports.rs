@@ -243,7 +243,7 @@ pub fn rewrite(s: &Source, moved: &Moved, before: &str, after: &str, was_init: b
     for i in &imports.0 {
         match i {
             Import::Plain(i) => r.plain_import(i, before)?,
-            Import::From(i) => r.from_import(i, before, old_package, new_package),
+            Import::From(i) => r.import_from(i, before, old_package, new_package),
         }
     }
     let mut uses = Uses { r: &mut r, problem: None };
@@ -303,7 +303,7 @@ impl Rewriter<'_, '_> {
         Ok(())
     }
 
-    fn from_import(&mut self, i: &ast::StmtImportFrom, module: &str, old_package: &str, new_package: &str) {
+    fn import_from(&mut self, i: &ast::StmtImportFrom, module: &str, old_package: &str, new_package: &str) {
         let Some(from) = absolute(i.level, i.module.as_ref().map(|m| m.as_str()), old_package) else { return };
         let now = self.moved.modules.get(&from).cloned().unwrap_or_else(|| from.clone());
         // Names that are elsewhere now: (index, module, name).

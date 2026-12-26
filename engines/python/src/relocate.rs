@@ -645,7 +645,7 @@ fn joined(t: &Source, mut edits: Edits, at: TextSize, code: &str, needs: &[Impor
     }
     let is_end = at.to_usize() == all.len();
     let text = if is_end {
-        let gap = if all.trim().is_empty() { "" } else if all.ends_with("\n\n\n") { "" } else if all.ends_with('\n') { "\n\n" } else { "\n\n\n" };
+        let gap = if all.trim().is_empty() || all.ends_with("\n\n\n") { "" } else if all.ends_with('\n') { "\n\n" } else { "\n\n\n" };
         format!("{gap}{code}")
     } else {
         format!("{code}\n\n")

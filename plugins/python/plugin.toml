@@ -7,6 +7,8 @@ notes = [
   '''Errors are what Python fails on when it gets to that line. A type that contradicts an annotation is a warning, because Python runs such code. In a project without a type checker, what follows only from guessed types is an info: `check --severity info`.''',
   '''Without installed packages much stays unknown: `semadex run install` makes or fills the environment of the project, with its own tool (uv, Poetry, PDM, Pipenv or pip).''',
   '''`check` includes rules of Ruff: those the project has configured, or else only those that find mistakes. `verify` runs the project's own mypy, Pyright, Pyrefly or ty.''',
+  '''After a change, `semadex run test --affected` runs only the tests that can notice it; `semadex run affected-tests src/shop/cart.py:12` names those of one function.''',
+  '''`fixes` with a name for a signature takes the whole list, such as `--name 'self, item, count: int = 1 -> bool'`; values given to parameters without a default go into the calls. For a move `--name` is the module, such as `shop.prices`.''',
   '''Names that a program puts together at run time (`getattr`, `setattr`, strings) are not found by `refs` and `rename`.''',
 ]
 
@@ -26,7 +28,7 @@ check = "certain"
 name = "test"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "test"]
-about = "[PYTEST-ARGS]: pytest, else unittest or `manage.py test`"
+about = "[--affected [--since COMMIT]] [PYTEST-ARGS]: pytest, else unittest or `manage.py test`; --affected runs only the tests that a change can break"
 problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 details = 12
 
@@ -127,3 +129,13 @@ about = "[FILE[:LINE]..] [--since COMMIT]: tests that can notice a change of a f
 name = "import-cycles"
 engine = "python"
 about = "modules that need each other while they load, and which of them fail to"
+
+[[task]]
+name = "coverage"
+engine = "python"
+about = "[PATH..] [--since COMMIT] [-- TEST-ARGS]: lines that no test runs, or only those changed since a commit; with a path or commit it runs only the tests that can get there"
+
+[[task]]
+name = "profile"
+engine = "python"
+about = "[--seconds N] FILE.py | -m MODULE | test | COMMAND [ARGS..]: which functions and lines take the time, over all threads and processes"

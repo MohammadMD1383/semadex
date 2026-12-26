@@ -3,8 +3,12 @@
 //! means comes from ty. Built anew for each question.
 
 mod affected;
+mod packages;
 mod tests;
 mod unused;
+
+pub use affected::tests_for;
+pub use tests::is_test_file;
 
 use crate::imports::{self, ProjectFiles, Source, absolute, package_of};
 use crate::moving::{is_init, module_at, roots};
@@ -787,6 +791,8 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
         let (own_ok, own_text, own_data) = match p["task"].as_str().unwrap_or("") {
             "unused" => unused::run(db, &args, &cwd)?,
             "affected-tests" => affected::run(db, &args, &cwd)?,
+            "coverage" => crate::coverage::run(db, &args, &cwd)?,
+            "profile" => crate::profile::run(db, &args, &cwd)?,
             "import-cycles" => crate::cycles::run(db, &args, &cwd)?,
             other => return Err(format!("no task `{other}`")),
         };

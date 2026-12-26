@@ -4,6 +4,7 @@
 //! What fails is printed as `@path:line:column: error: message [code]`, whatever tool found it.
 
 use crate::env;
+use ruff_db::system::SystemPathBuf;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -22,13 +23,7 @@ pub fn main(root: &Path, args: &[String]) -> ExitCode {
         eprintln!("usage: semadex-python run TASK [ARGS..]");
         return ExitCode::from(2);
     };
-    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
-    let p = Project {
-        root: root.to_path_buf(),
-        python: env::python(root),
-        pyproject: read("pyproject.toml").parse().unwrap_or_default(),
-        setup_cfg: read("setup.cfg") + &read("tox.ini"),
-    };
+    let p = Project::at(root);
     let done = match task.as_str() {
         "test" => p.test(args),
         "lint" => p.lint(args),
@@ -51,6 +46,38 @@ pub fn main(root: &Path, args: &[String]) -> ExitCode {
 }
 
 impl Project {
+    pub fn at(root: &Path) -> Project {
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+        Project { root: root.to_path_buf(), python: env::python(root), pyproject: read("pyproject.toml").parse().unwrap_or_default(), setup_cfg: read("setup.cfg") + &read("tox.ini") }
+    }
+
+    /// A list of `[tool.coverage.run]` or `[tool.coverage.report]`, or of `.coveragerc`.
+    pub fn coverage_list(&self, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for section in ["run", "report"] {
+            let value = self.tool("coverage").and_then(|c| c.get(section)?.get(key));
+            out.extend(value.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_string));
+        }
+        let ini = std::fs::read_to_string(self.root.join(".coveragerc")).unwrap_or_default() + "\n" + &self.setup_cfg;
+        let mut is_in = false;
+        for l in ini.lines() {
+            let is_deeper = l.starts_with([' ', '\t']);
+            if let Some((k, v)) = l.split_once('=').filter(|_| !is_deeper) {
+                is_in = k.trim() == key;
+                out.extend(Some(v.trim()).filter(|v| is_in && !v.is_empty()).map(str::to_string));
+            } else if is_in && is_deeper && !l.trim().is_empty() {
+                out.push(l.trim().to_string());
+            } else if !l.trim().is_empty() {
+                is_in = false;
+            }
+        }
+        out
+    }
+
+    pub fn uses_pytest(&self) -> bool {
+        !self.runs_django() && self.can_import("pytest")
+    }
+
     fn has(&self, file: &str) -> bool {
         self.root.join(file).exists()
     }
@@ -60,12 +87,12 @@ impl Project {
     }
 
     /// A program of the environment, else one that is installed for the user.
-    fn program(&self, name: &str) -> Option<PathBuf> {
+    pub fn program(&self, name: &str) -> Option<PathBuf> {
         let own = self.python.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.join(name)).filter(|p| p.is_file());
         own.or_else(|| on_path(name))
     }
 
-    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut c = Command::new(program);
         c.current_dir(&self.root);
         if let Some(bin) = self.python.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -90,7 +117,7 @@ impl Project {
         std::env::join_paths(all.iter().filter(|p| !p.as_os_str().is_empty())).unwrap_or(given)
     }
 
-    fn python(&self) -> Command {
+    pub fn python(&self) -> Command {
         self.command(&self.python)
     }
 
@@ -100,25 +127,69 @@ impl Project {
     }
 
     fn test(&self, args: &[String]) -> Done {
-        if self.has("manage.py") && self.tool("pytest").is_none() && !self.has("pytest.ini") {
-            return ends(self.python().args(["manage.py", "test"]).args(args), traceback);
+        let mut args = args.to_vec();
+        if args.first().is_some_and(|a| a == "--affected") {
+            args.remove(0);
+            let since = if args.first().is_some_and(|a| a == "--since") && args.len() > 1 { args.drain(..2).nth(1) } else { None };
+            match self.affected(since.as_deref().unwrap_or("HEAD"))? {
+                Some(names) => args.splice(0..0, names),
+                None => return Ok(ExitCode::SUCCESS),
+            };
+        }
+        let mut c = self.test_command(&args)?;
+        if self.runs_django() { ends(&mut c, traceback) } else { ends(&mut c, as_it_is) }
+    }
+
+    /// The tests that a change can break; none if there are none.
+    fn affected(&self, since: &str) -> Result<Option<Vec<String>>, String> {
+        if !self.uses_pytest() {
+            return Err("`--affected` needs pytest; `semadex run affected-tests` names the tests".into());
+        }
+        let root = SystemPathBuf::from_path_buf(self.root.clone()).map_err(|p| format!("{} is no text", p.display()))?;
+        let changed = crate::git::changed(&root, since, true)?;
+        let system = ruff_db::system::OsSystem::new(&root);
+        let mut metadata = ty_project::ProjectMetadata::discover(&root, &system).map_err(|e| e.to_string())?;
+        metadata.apply_configuration_files(&system).map_err(|e| e.to_string())?;
+        let db = ty_project::ProjectDatabase::fallible(metadata, system).map_err(|e| e.to_string())?;
+        let found = crate::graph::tests_for(&db, &changed.lines, &root);
+        if changed.lines.is_empty() {
+            println!("Nothing changed since {since}.");
+            return Ok(None);
+        }
+        if found.names.is_empty() {
+            println!("No test gets to what changed since {since}, as far as the code shows.");
+            return Ok(None);
+        }
+        println!("{} of {} tests can notice what changed since {since}.", found.count, found.all);
+        Ok(Some(found.names))
+    }
+
+    fn runs_django(&self) -> bool {
+        self.has("manage.py") && self.tool("pytest").is_none() && !self.has("pytest.ini")
+    }
+
+    /// pytest, else unittest or `manage.py test`.
+    pub fn test_command(&self, args: &[String]) -> Result<Command, String> {
+        let mut c = self.python();
+        if self.runs_django() {
+            c.args(["manage.py", "test"]).args(args);
+            return Ok(c);
         }
         if self.can_import("pytest") {
             let path = self.search_path(Some(scripts()?));
-            let mut c = self.python();
             c.env("PYTHONPATH", path).args(["-m", "pytest", "-p", "semadex_pytest", "-q", "--tb=no"]).args(args);
-            return ends(&mut c, as_it_is);
+            return Ok(c);
         }
         let configured = self.tool("pytest").is_some() || self.has("pytest.ini") || self.has("conftest.py") || self.has("tests/conftest.py");
         if configured {
             return Err(self.missing("pytest"));
         }
-        let mut c = self.python();
         c.arg(scripts()?.join("semadex_unittest.py"));
         if args.is_empty() {
             c.arg("discover");
         }
-        ends(c.args(args), as_it_is)
+        c.args(args);
+        Ok(c)
     }
 
     fn missing(&self, tool: &str) -> String {
@@ -352,11 +423,14 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 pub fn scripts() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")));
     let dir = base.unwrap_or_else(std::env::temp_dir).join("semadex/python").join(env!("CARGO_PKG_VERSION"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir.join("site")).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (name, text) in [
         ("semadex_pytest.py", include_str!("py/semadex_pytest.py")),
         ("semadex_unittest.py", include_str!("py/semadex_unittest.py")),
         ("semadex_compile.py", include_str!("py/semadex_compile.py")),
+        ("semadex_coverage.py", include_str!("py/semadex_coverage.py")),
+        ("semadex_profile.py", include_str!("py/semadex_profile.py")),
+        ("site/sitecustomize.py", include_str!("py/site/sitecustomize.py")),
     ] {
         let path = dir.join(name);
         if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {

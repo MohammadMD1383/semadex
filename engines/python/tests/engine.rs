@@ -785,3 +785,25 @@ fn names_circles_of_imports() {
     assert!(now["text"].as_str().unwrap().contains("b.py:1 imports c"), "{now:#}");
     assert!(now["data"][0]["failures"][0].as_str().unwrap().contains("c.py:1 needs `A` from `a`"), "{now:#}");
 }
+
+/// The interpreter that the tests run with has no packages, so these projects use `unittest`.
+#[test]
+fn tells_which_lines_no_test_runs_and_where_time_goes() {
+    let files = [
+        ("shop.py", "import typing\n\nif typing.TYPE_CHECKING:\n    import os\n\n\ndef total(a):\n    if a:\n        return 1\n    x = [\n        1,\n    ]\n    return x\n\n\ndef old():  # pragma: no cover\n    return 1\n"),
+        ("lone.py", "x = 1\n"),
+        ("test_shop.py", "import unittest\nimport shop\n\n\nclass T(unittest.TestCase):\n    def test_it(self): self.assertEqual(shop.total(1), 1)\n    def test_bad(self): self.assertEqual(shop.total(1), 2)\n"),
+        ("slow.py", "def busy():\n    s = 0\n    for i in range(2000000): s += i\n    return s\n\nbusy()\n"),
+    ];
+    let mut e = Engine::new("v1", &files);
+    let cwd = e.root.to_str().unwrap().to_string();
+    let now = e.ask("semadex/task", json!({"task": "coverage", "args": ["shop.py", "lone.py"], "cwd": cwd}));
+    let files = now["data"]["files"].as_array().unwrap();
+    let of = |n: &str| files.iter().find(|f| f["file"].as_str().unwrap().ends_with(n)).unwrap();
+    assert_eq!(of("shop.py")["missing"], json!([[10, 13]]), "{now:#}");
+    assert_eq!(of("lone.py")["loaded"], false);
+    assert_eq!(now["data"]["failed"].as_array().unwrap().len(), 1, "{now:#}");
+    let now = e.ask("semadex/task", json!({"task": "profile", "args": ["slow.py"], "cwd": cwd}));
+    let first = &now["data"]["own"][0];
+    assert_eq!((first["name"].as_str(), first["line"].as_u64()), (Some("busy"), Some(1)), "{now:#}");
+}

@@ -453,9 +453,26 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
   `requirements.txt` lists are warnings.
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
-- `rename` changes every use, and a module's imports when its file gets a new name in the same folder.
+- `rename` changes every use. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
+  names in strings and settings that lead to them. A move after which some module couldn't be imported any more, because of a
+  circular import, is refused with the line that would fail.
+- `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
+  overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
+  them down, extract a superclass or a protocol, and delete what nothing uses. Each does all of it, or refuses and names the place
+  in the way. Where the type before a call is unknown, it tells which calls it left alone.
 - `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
+- `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
+  packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used
+  unless you add `--public`. What decorators register, frameworks load by its place, and settings or templates name is left out.
+- `run affected-tests` names the tests that can notice a change: of what git shows as changed, since a commit (`--since main`), or
+  of a file or `FILE:LINE`. It follows calls, fixtures, `conftest.py`, overrides and what decorators register, and tells the tests that
+  surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
+  ran the function was missing.
+- `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
+  can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
+  the time, over all threads and processes. Both need nothing installed.
+- `run import-cycles` lists modules that need each other while they load, and which of them fail when they are imported first.
 - `run test` uses pytest, unittest or `manage.py test`, and names the line in your code where each test failed. Folders that
   hold packages, such as `src`, are on the search path, so nothing has to be installed first.
 - `verify` runs the type checker that the project is set up for: mypy, Pyright, basedpyright, Pyrefly or ty. Without one, it
@@ -463,7 +480,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
 - Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 1.1 GB, a repeated one about a second.
 
-Not there yet: refactorings other than `rename`, moving a module to another folder, coverage, profiling, and the debugger.
+Not there yet: the debugger.
 
 ## Licence
 

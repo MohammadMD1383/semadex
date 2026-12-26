@@ -1,6 +1,6 @@
 //! `semadex run unused`: code that nothing uses, or only tests.
 
-use super::{Graph, Kind, Node, shown, tests};
+use super::{Graph, Kind, Node, packages, shown, tests};
 use crate::imports;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use rustc_hash::FxHashSet;
@@ -31,8 +31,8 @@ fn is_special(name: &str) -> bool {
 }
 
 /// Words of files that name code: settings, templates, scripts, documentation of commands.
-struct Words {
-    all: FxHashSet<String>,
+pub struct Words {
+    pub all: FxHashSet<String>,
 }
 
 impl Words {
@@ -71,7 +71,7 @@ fn is_library(root: &SystemPath) -> bool {
     is_built && !is_off || read("setup.py").contains("setup(") || read("setup.cfg").contains("[metadata]")
 }
 
-const NOT_OFFERED: &[&str] = &["tests", "test", "docs", "doc", "examples", "example", "scripts", "benchmarks", "tools", "setup", "noxfile", "tasks"];
+pub const NOT_OFFERED: &[&str] = &["tests", "test", "docs", "doc", "examples", "example", "scripts", "benchmarks", "tools", "setup", "noxfile", "tasks"];
 
 impl Graph {
     fn is_offered(&self, n: &Node) -> bool {
@@ -253,7 +253,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         format!("{}:{}: {what} `{}`{}", shown(&g.modules[n.file].path, cwd), n.line, n.name, if size > 3 { format!(" ({size} lines)") } else { String::new() })
     };
     let mut out: Vec<String> = Vec::new();
-    let mut section = |title: String, lines: Vec<String>| {
+    let mut section = |title: &str, lines: Vec<String>| {
         if !lines.is_empty() {
             let more = lines.len().saturating_sub(PRINTED);
             out.push(format!("{title}:"));
@@ -264,9 +264,13 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         }
     };
     let files: Vec<String> = lone.iter().filter(|m| wanted(g.modules[**m].nodes[0])).map(|m| shown(&g.modules[*m].path, cwd)).collect();
-    section("Nothing uses".into(), unused.iter().map(line).collect());
-    section("Only tests use".into(), only_tests.iter().map(line).collect());
-    section("Nothing imports these files".into(), files.clone());
+    section("Nothing uses", unused.iter().map(line).collect());
+    section("Only tests use", only_tests.iter().map(line).collect());
+    section("Nothing imports these files", files.clone());
+    let found = if paths.is_empty() { packages::compare(&g, &root, &words) } else { packages::Packages::default() };
+    let undeclared: Vec<String> = found.undeclared.iter().map(|(p, m, l)| format!("{p}, imported in {}:{l}", shown(&g.modules[*m].path, cwd))).collect();
+    section("Nothing imports these packages, which the project asks for", found.unused.clone());
+    section("Imported, but the project doesn't ask for them", undeclared);
     if out.is_empty() {
         out.push("Everything here is used.".into());
     }
@@ -277,7 +281,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         let n = &g.nodes[*i];
         json!({"file": g.modules[n.file].path.as_str(), "line": n.line, "end": n.last_line, "kind": n.kind.title(), "name": n.name})
     };
-    let data = json!({"unused": unused.iter().map(item).collect::<Vec<_>>(), "onlyTests": only_tests.iter().map(item).collect::<Vec<_>>(), "files": files, "library": library});
+    let data = json!({"unused": unused.iter().map(item).collect::<Vec<_>>(), "onlyTests": only_tests.iter().map(item).collect::<Vec<_>>(), "files": files, "library": library, "packages": found.unused, "undeclared": found.undeclared.iter().map(|(p, m, l)| json!({"package": p, "file": g.modules[*m].path.as_str(), "line": l})).collect::<Vec<_>>()});
     Ok((true, out.join("\n"), data))
 }
 

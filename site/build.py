@@ -76,7 +76,7 @@ LANGUAGES = {
     "python": (
         "Python",
         "Python code intelligence for AI agents",
-        "Give AI agents Python definitions, usages, error and type checks, Ruff's rules and fixes, renames and test runs, over MCP or the command line.",
+        "Give AI agents Python definitions, usages, error and type checks, Ruff's rules and fixes, refactorings, affected tests, coverage and profiles, over MCP or the command line.",
         None,
         ["Python"],
         ["plugin install python", "check --changed", "refs 'Cart#total'", "run test"],

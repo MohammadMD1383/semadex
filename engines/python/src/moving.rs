@@ -87,8 +87,8 @@ pub fn module_at(roots: &[SystemPathBuf], path: &SystemPath) -> Option<String> {
             parts.push(path.file_stem()?);
         }
     }
-    let is_name = |p: &&str| !p.is_empty() && !p.starts_with(|c: char| c.is_ascii_digit()) && p.chars().all(|c| c == '_' || c.is_alphanumeric());
-    (!parts.is_empty() && parts.iter().all(|p| is_name(&p))).then(|| parts.join("."))
+    let is_name = |p: &str| !p.is_empty() && !p.starts_with(|c: char| c.is_ascii_digit()) && p.chars().all(|c| c == '_' || c.is_alphanumeric());
+    (!parts.is_empty() && parts.iter().all(|p| is_name(p))).then(|| parts.join("."))
 }
 
 /// `workspace/willRenameFiles`: every import and every use of what moves, in code and settings.

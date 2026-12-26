@@ -34,7 +34,7 @@ fn trimmed(s: &Source, range: TextRange) -> TextRange {
         range.contains_range(t.range()) && !t.range().is_empty() && !matches!(t.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline | TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent)
     });
     let Some(first) = tokens.next() else { return TextRange::empty(range.start()) };
-    let last = tokens.last().unwrap_or(first);
+    let last = tokens.next_back().unwrap_or(first);
     TextRange::new(first.start(), last.end())
 }
 

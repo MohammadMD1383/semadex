@@ -214,7 +214,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
 /// Code that only works in the class where it stands.
 fn refuse_bound(s: &Source, b: &Stmt) -> Result<(), String> {
     let Stmt::FunctionDef(f) = b else { return Ok(()) };
-    if does(&Selected::Statements(&f.body)).needs_class {
+    if does(&Selected::Statements(&f.body)).needs_class || s.str(f.range()).contains("super(") {
         return Err(format!("{}: it calls `super()`, which would mean another class", s.place(f.name.start())));
     }
     if let Some((n, at)) = read_from_self(&[b]).iter().find(|(n, _)| n.starts_with("__") && !n.ends_with("__")) {

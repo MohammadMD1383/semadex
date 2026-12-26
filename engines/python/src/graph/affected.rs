@@ -5,6 +5,7 @@ use crate::git;
 use crate::imports;
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
+use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use ty_project::{Db, ProjectDatabase};
@@ -82,35 +83,8 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         start.extend(users.map(|(m, _)| g.body(m)));
     }
 
-    let mut users: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); g.nodes.len()];
-    let mut sure = users.clone();
-    let mut vague: BTreeSet<&str> = BTreeSet::new();
-    for (i, all) in g.uses.iter().enumerate() {
-        for t in all {
-            users[*t].insert(i);
-            if !g.unsure.contains(&(i, *t)) {
-                sure[*t].insert(i);
-            }
-        }
-        // An assertion calls little of what a test gives it.
-        if g.nodes[i].kind != Kind::Class && !g.modules[g.nodes[i].file].is_test {
-            g.given[i].iter().for_each(|t| _ = users[*t].insert(i));
-        }
-        for name in &g.maybe[i] {
-            let all: Vec<usize> = g.by_name.get(name).into_iter().flatten().copied().filter(|n| g.nodes[*n].parent.is_some()).collect();
-            if all.len() <= SHARED {
-                all.iter().for_each(|t| _ = users[*t].insert(i));
-            } else {
-                vague.insert(name);
-            }
-        }
-    }
-    let far = Graph::reach(&users, start.iter().copied());
-    let near = Graph::reach(&sure, start.iter().copied());
-    let is_test = |i: usize| g.nodes[i].is_test && matches!(g.nodes[i].kind, Kind::Function | Kind::Method);
-    // Those that surely get there go first.
-    let mut tests: Vec<(bool, usize, usize)> = far.iter().filter(|(n, _)| is_test(**n)).map(|(n, (d, _))| (!near.contains_key(n), near.get(n).map_or(*d, |(d, _)| *d), *n)).collect();
-    tests.sort_by_key(|(unsure, d, n)| (*unsure, *d, g.nodes[*n].file, g.nodes[*n].line));
+    let Reached { near, far, tests, vague } = g.reached(&start);
+    let is_test = |i: usize| g.is_test(i);
     let all_tests = (0..g.nodes.len()).filter(|i| is_test(*i)).count();
     let names = |unsure: bool| {
         let mut by_file: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -154,7 +128,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
             out.push(format!("  and {more} more; `--json` has all"));
         }
     }
-    let related: Vec<&str> = vague.into_iter().filter(|v| far.keys().any(|n| imports::last(&g.nodes[*n].name) == *v)).collect();
+    let related: Vec<String> = vague.into_iter().filter(|v| far.keys().any(|n| imports::last(&g.nodes[*n].name) == v.as_str())).collect();
     if !related.is_empty() {
         let shown: Vec<String> = related.iter().map(|r| format!("`.{r}`")).collect();
         notes.push(format!("Uses of {} on objects of unknown type were not followed.", some_of(&shown)));
@@ -188,7 +162,87 @@ fn some_of(all: &[String]) -> String {
     all[..all.len().min(5)].join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() }
 }
 
+struct Reached {
+    /// By uses that are sure, and by all.
+    near: FxHashMap<usize, (usize, usize)>,
+    far: FxHashMap<usize, (usize, usize)>,
+    /// Whether it is unsure, the steps to it, and the test.
+    tests: Vec<(bool, usize, usize)>,
+    /// Names that were not followed.
+    vague: BTreeSet<String>,
+}
+
+pub struct Tests {
+    /// As pytest takes them; a file where all of its tests count.
+    pub names: Vec<String>,
+    pub count: usize,
+    pub all: usize,
+}
+
+/// The tests that can get to these lines, sure or not.
+pub fn tests_for(db: &ProjectDatabase, changed: &crate::coverage::Lines, root: &SystemPath) -> Tests {
+    let g = Graph::new(db);
+    let mut start: BTreeSet<usize> = BTreeSet::new();
+    for (m, module) in g.modules.iter().enumerate() {
+        match changed.get(&module.path) {
+            Some(None) => start.extend(module.nodes.iter().copied()),
+            Some(Some(lines)) => start.extend(lines.iter().flat_map(|l| g.changed_at(db, m, *l))),
+            None => {}
+        }
+    }
+    let found = g.reached(&start);
+    let mut by_file: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    found.tests.iter().for_each(|(_, _, n)| by_file.entry(g.nodes[*n].file).or_default().push(*n));
+    let mut names = Vec::new();
+    for (f, own) in by_file {
+        let path = shown(&g.modules[f].path, root);
+        let there = g.modules[f].nodes.iter().filter(|n| g.is_test(**n)).count();
+        if own.len() == there {
+            names.push(path);
+        } else {
+            names.extend(own.iter().map(|n| format!("{path}::{}", g.nodes[*n].name.replace('.', "::"))));
+        }
+    }
+    Tests { names, count: found.tests.len(), all: (0..g.nodes.len()).filter(|i| g.is_test(*i)).count() }
+}
+
 impl Graph {
+    fn is_test(&self, i: usize) -> bool {
+        self.nodes[i].is_test && matches!(self.nodes[i].kind, Kind::Function | Kind::Method)
+    }
+
+    fn reached(&self, start: &BTreeSet<usize>) -> Reached {
+        let mut users: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.nodes.len()];
+        let mut sure = users.clone();
+        let mut vague: BTreeSet<&str> = BTreeSet::new();
+        for (i, all) in self.uses.iter().enumerate() {
+            for t in all {
+                users[*t].insert(i);
+                if !self.unsure.contains(&(i, *t)) {
+                    sure[*t].insert(i);
+                }
+            }
+            // An assertion calls little of what a test gives it.
+            if self.nodes[i].kind != Kind::Class && !self.modules[self.nodes[i].file].is_test {
+                self.given[i].iter().for_each(|t| _ = users[*t].insert(i));
+            }
+            for name in &self.maybe[i] {
+                let all: Vec<usize> = self.by_name.get(name).into_iter().flatten().copied().filter(|n| self.nodes[*n].parent.is_some()).collect();
+                if all.len() <= SHARED {
+                    all.iter().for_each(|t| _ = users[*t].insert(i));
+                } else {
+                    vague.insert(name);
+                }
+            }
+        }
+        let far = Graph::reach(&users, start.iter().copied());
+        let near = Graph::reach(&sure, start.iter().copied());
+        // Those that surely get there go first.
+        let mut tests: Vec<(bool, usize, usize)> = far.iter().filter(|(n, _)| self.is_test(**n)).map(|(n, (d, _))| (!near.contains_key(n), near.get(n).map_or(*d, |(d, _)| *d), *n)).collect();
+        tests.sort_by_key(|(unsure, d, n)| (*unsure, *d, self.nodes[*n].file, self.nodes[*n].line));
+        Reached { near, far, tests, vague: vague.into_iter().map(str::to_string).collect() }
+    }
+
     /// The items that a changed line belongs to.
     fn changed_at(&self, db: &ProjectDatabase, m: usize, line: usize) -> Vec<usize> {
         let module = &self.modules[m];

@@ -10,7 +10,7 @@ use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef, AnyParameterRef, Expr, ExprRef, Stmt};
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::HasType;
@@ -388,13 +388,10 @@ pub fn family(db: &ProjectDatabase, s: &Source, f: &Found) -> Result<Family, Str
                 if !is_ours(&up) && !matches!(found, Ok(None)) {
                     return Err(format!("`{title}.{name}`, which it overrides, is not part of the project"));
                 }
-                match found? {
-                    Some(m) => {
-                        classes.push(up.clone());
-                        work.push(up.clone());
-                        members.push(m);
-                    }
-                    None => {}
+                if let Some(m) = found? {
+                    classes.push(up.clone());
+                    work.push(up.clone());
+                    members.push(m);
                 }
                 above.push(up);
             }
@@ -945,7 +942,7 @@ pub fn unknown_receivers(db: &ProjectDatabase, name: &str, known: &FxHashSet<(Fi
         let s = Source::new(db, file);
         let mut f = Finder { s: &s, name, found: vec![] };
         salsa::attach(db, || s.body().iter().for_each(|b| f.visit_stmt(b)));
-        f.found.into_iter().filter(|r| !known.contains(&(file, *r))).map(|r| s.place(TextSize::from(r.start()))).collect::<Vec<_>>()
+        f.found.into_iter().filter(|r| !known.contains(&(file, *r))).map(|r| s.place(r.start())).collect::<Vec<_>>()
     });
     found.into_iter().flatten().collect()
 }
