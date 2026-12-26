@@ -194,6 +194,8 @@ pub(crate) fn change(
             let moved = move_refactoring::move_edit(db, position, &choice, kind);
             complete(db, moved)?
         }
+        // Not offered: a client that has moved it asks for the rest.
+        "facade" => crate::facade::change(db, position, name)?,
         "push_down" => {
             let members = [own_member(
                 hierarchy_refactor::push_down_info(db, position),

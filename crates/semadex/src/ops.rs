@@ -1006,7 +1006,101 @@ impl Call<'_> {
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
         }
+        let parts = a["data"]["java"].as_array().cloned().unwrap_or_default();
+        if let (false, Some((reader, writer))) = (parts.is_empty(), self.ws.pair(&s)?) {
+            let mut edit = Merged::default();
+            edit.add(&a["edit"], |_| true)?;
+            for part in &parts {
+                self.change_reader(&reader, part, &mut edit)?;
+            }
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
+        }
         self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, std::slice::from_ref(&s), &path)
+    }
+
+    /// Changes the code of the language that reads the stubs along with a declaration that they are
+    /// made of. The engine of the declaration says how in `part`.
+    fn change_reader(&self, reader: &Arc<Session>, part: &Value, edit: &mut Merged) -> Result<()> {
+        // The first that finds code to change does it for all that override each other.
+        for place in part["places"].as_array().into_iter().flatten() {
+            if self.change_reader_at(reader, place, &part["change"], edit)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn change_reader_at(&self, reader: &Arc<Session>, place: &Value, change: &Value, edit: &mut Merged) -> Result<bool> {
+        let number = |k: &str| place["position"][k].as_u64().unwrap_or(0) as usize;
+        let source = place["uri"].as_str().and_then(text::path_of).ok_or_else(|| Error::internal("a part of the change has no file"))?;
+        let dir = reader.stubs_dir.as_deref().unwrap_or(Path::new("/"));
+        let mut changed = false;
+        for n in stubs::names_for(dir, &source, number("line"), number("character")) {
+            let uri = text::uri(&n.path);
+            let at = text::position(n.line, n.character);
+            let asked = json!({"textDocument": {"uri": uri}, "position": at, "context": {"includeDeclaration": false}});
+            let uses = reader.query("textDocument/references", asked)?;
+            let first = uses.as_array().into_iter().flatten().find(|u| !self.ws.is_stub_uri(&u["uri"]));
+            let refuse = |why: &str| match first {
+                None => Ok(()),
+                Some(u) => {
+                    let place = self.location(&u["uri"], &u["range"], &mut Lines::default());
+                    let (file, line) = (place["path"].as_str().unwrap_or(""), &place["line"]);
+                    Err(Error::usage(format!("{file}:{line} uses `{}`; {why}", n.name)))
+                }
+            };
+            let content = session::read(&n.path)?;
+            let line = content.lines().nth(n.line).unwrap_or("");
+            // A class is at the place of its constructor too.
+            let is_method = line.split_once(n.name.as_str()).is_some_and(|(_, rest)| rest.starts_with('('));
+            let (named, name) = if let Some(all) = change["parameters"].as_object() {
+                let list = |k: &str| all[k].as_array().cloned().unwrap_or_default();
+                let (old, new) = (list("old"), list("new"));
+                let old: Vec<&str> = old.iter().filter_map(Value::as_str).collect();
+                let new: Vec<_> = new.iter().map(|p| (p["name"].as_str().unwrap_or(""), p["declared"].as_str())).collect();
+                // Without parameters is what a constructor has whose parameters all have default values.
+                if all["overloads"] != json!(true) && !old.is_empty() && line.contains(&format!("{}()", n.name)) {
+                    refuse("the call leaves out what has a default value now, and has to give all of it then")?;
+                    continue;
+                }
+                match stubs::parameters(line, &old, &new) {
+                    Some(text) if is_method && (first.is_some() || all["overridden"] == json!(true)) => ("signature", text),
+                    _ => continue,
+                }
+            } else if let (Some(from), Some(to)) = (change["invert"]["from"].as_str(), change["invert"]["to"].as_str()) {
+                match stubs::renamed(&n.name, from, to) {
+                    // What it is set to would have to change as well.
+                    Some(new) if n.name == from || !n.name.starts_with("set") => ("invert_boolean", new),
+                    _ => {
+                        refuse("it can't be changed along")?;
+                        continue;
+                    }
+                }
+            } else if let Some(class) = change["class"].as_str() {
+                ("facade", class.to_owned())
+            } else if let Some(package) = change["package"].as_str() {
+                // An object has a field at its place, too.
+                if !line.contains(" {") || is_method {
+                    continue;
+                }
+                ("move", package.to_owned())
+            } else {
+                refuse(change["refused"].as_str().unwrap_or("it can't be changed along"))?;
+                continue;
+            };
+            if first.is_none() && matches!(named, "facade" | "move") {
+                continue;
+            }
+            let range = json!({"start": at, "end": at});
+            let action = json!({"title": named, "data": {"uri": uri, "range": range, "named": named, "newName": name}});
+            let found = reader.query("codeAction/resolve", action)?;
+            if let Some(why) = found["disabled"]["reason"].as_str() {
+                return Err(Error::usage(format!("code in another language that uses `{}` can't be changed along: {why}", n.name)));
+            }
+            edit.add(&found["edit"], |u| !self.ws.is_stub_uri(u))?;
+            changed |= text_edits(&found["edit"]).any(|(u, _)| !self.ws.is_stub_uri(&u));
+        }
+        Ok(changed)
     }
 
     /// The engine changes only its own language, so code of the other one must not use the declaration.

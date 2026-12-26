@@ -551,7 +551,7 @@ class Outer {
 }
 
 #[test]
-fn package_move_with_fully_qualified_refs_is_refused() {
+fn package_move_with_fully_qualified_refs_changes_them() {
     let fx = fixture(
         r#"
 //- /app/Dog.java
@@ -566,19 +566,16 @@ class Main {
 "#,
     );
     let position = at(&fx, "class Dog");
-    let error = crate::move_refactoring::move_edit(
+    let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
         position,
         &choice("package", "app.text"),
         crate::MoveKind::Type,
     )
-    .unwrap_err();
-    assert!(
-        error
-            .iter()
-            .any(|m| m.contains("fully") || m.contains("限定")),
-        "{error:?}"
-    );
+    .unwrap();
+    let edits = change.edits.iter().flat_map(|(_, edits)| edits);
+    let written: Vec<&str> = edits.map(|edit| edit.new_text.as_str()).collect();
+    assert_eq!(written, ["app.text", "app.text"]);
 }
 
 #[test]

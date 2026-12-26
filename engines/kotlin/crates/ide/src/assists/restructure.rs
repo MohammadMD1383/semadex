@@ -4,9 +4,10 @@
 use hir::{FileId, ItemContainer, ItemId, ItemLocation, Language, Modifiers, Visibility};
 use syntax::{SyntaxNode, TextRange};
 
+use super::java::{JavaChange, tell_java};
 use super::{
     Change, Changes, Context, Offer, ancestors, first_byte, has_word, insert, is_name,
-    is_unqualified, names, names_of_others, not_in_java, overrides_unknown, replace,
+    is_unqualified, names, names_of_others, overrides_unknown, replace,
 };
 use crate::diagnostics::TextEdit;
 use crate::references::references;
@@ -42,14 +43,11 @@ fn family(
     context: &Context<'_>,
     name: SyntaxNode<'_>,
     changes: &mut Changes<'_, '_>,
+    in_java: JavaChange,
 ) -> Result<Vec<(FileId, TextRange)>, String> {
     let mut out = vec![(context.file(), TextRange::of(name))];
     let Some(item) = item_named(context, name) else {
-        let says_override = ancestors(name)
-            .take(3)
-            .flat_map(syntax::named_children)
-            .any(|n| n.kind() == "modifiers" && has_word(context.text(n), "override"));
-        return match says_override {
+        return match super::says_override(context, name) {
             true => Err("change the declaration that it overrides, and it follows".to_owned()),
             false => Ok(out),
         };
@@ -59,7 +57,8 @@ fn family(
     if modifiers.contains(Modifiers::EXPECT) || modifiers.contains(Modifiers::ACTUAL) {
         return Err("it is `expect` or `actual`, and has to change on each platform".to_owned());
     }
-    not_in_java(context, item)?;
+    let changes_java = context.java.is_some() && matches!(in_java, JavaChange::Invert { .. });
+    tell_java(context, item, in_java)?;
     overrides_unknown(context, item)?;
     let own = ItemLocation::in_file(context.source, item);
     let members = hir::override_family(context.db, own);
@@ -68,25 +67,14 @@ fn family(
         out.push((local.file, local.range));
     }
     for member in &members {
-        let shared = [Modifiers::EXPECT, Modifiers::ACTUAL];
-        let there = hir::item_tree(context.db, member.container);
-        let mut above = Some(member.item);
-        while let Some(id) = above {
-            if shared
-                .iter()
-                .any(|word| there.item(id).modifiers.contains(*word))
-            {
-                return Err(
-                    "it is of a class that is `expect` or `actual`, and has to change on each platform"
-                        .to_owned(),
-                );
-            }
-            above = there.item(id).parent;
-        }
+        super::on_one_platform(context, *member)?;
         let ItemContainer::File(file) = member.container else {
             return Err("it overrides a member of a library".to_owned());
         };
         if file.language(context.db) != Language::Kotlin {
+            if changes_java {
+                continue;
+            }
             return Err("it overrides a member of Java, or Java overrides it".to_owned());
         }
         let file = file.file_id(context.db);
@@ -306,7 +294,11 @@ impl Opposites {
 
 fn inverted(context: &Context<'_>, name: SyntaxNode<'_>, new: &str) -> Change {
     let mut changes = Changes::new(context);
-    let family = family(context, name, &mut changes)?;
+    let in_java = JavaChange::Invert {
+        from: context.text(name).trim_matches('`').to_owned(),
+        to: new.to_owned(),
+    };
+    let family = family(context, name, &mut changes, in_java)?;
     let (declaration, _) = declared(context).ok_or("it isn't readable")?;
     is_free(context, declaration, name, new)?;
     if declaration.kind() == "class_parameter" {
@@ -350,6 +342,7 @@ fn inverted(context: &Context<'_>, name: SyntaxNode<'_>, new: &str) -> Change {
             changes.edit(used.file, replace(node, new));
             continue;
         }
+        super::is_settled(&there, node)?;
         if node.kind() == "interpolated_identifier" {
             let start = node
                 .prev_sibling()
@@ -671,7 +664,8 @@ fn with_object(
     let mut changes = Changes::new(context);
     let place = class_code(context, function, item, all, &object)?;
     changes.edit(context.file(), place);
-    let family = family(context, name, &mut changes)?;
+    let in_java = JavaChange::Refused("it can't be changed along".to_owned());
+    let family = family(context, name, &mut changes, in_java)?;
     let own = ItemLocation::in_file(context.source, item);
     for (file, _) in &family {
         let there = changes.context(*file)?;
@@ -709,6 +703,7 @@ fn with_object(
         if ancestors(node).any(|n| n.kind() == "import_header") {
             continue;
         }
+        super::is_settled(&there, node)?;
         let call = whole(node);
         let Some(suffix) = syntax::named_children(call)
             .last()

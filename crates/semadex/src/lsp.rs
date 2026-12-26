@@ -373,6 +373,8 @@ fn client_capabilities() -> Value {
             "rename": {"prepareSupport": true},
             "callHierarchy": {},
             "typeHierarchy": {}
-        }
+        },
+        // An engine whose files another one reads as stubs says what a refactoring needs there.
+        "experimental": {"changesJava": true}
     })
 }

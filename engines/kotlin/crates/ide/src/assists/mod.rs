@@ -7,6 +7,7 @@ mod convert;
 mod extract;
 mod hierarchy;
 mod inline;
+mod java;
 mod members;
 mod quickfix;
 mod relocate;
@@ -26,6 +27,8 @@ use syntax::{Parse, SyntaxNode, TextRange};
 use crate::diagnostics::TextEdit;
 use crate::diagnostics::imports::ImportPlacement;
 use crate::references::SourceChange;
+use java::not_in_java;
+pub use java::{InJava, JavaChange, JavaParameter};
 
 /// What can be done with the selected code.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -93,6 +96,8 @@ struct Context<'db> {
     name: Option<String>,
     /// Whether the change is wanted, not only what there is to choose from.
     chosen: bool,
+    /// Takes what Java code needs, if the client sees to that.
+    java: Option<java::Sink>,
 }
 
 type Make = fn(&Context<'_>) -> Vec<Offer>;
@@ -137,25 +142,34 @@ const ASSISTS: [(&[&str], Make); 13] = [
 ];
 
 /// What can be done with the code in `range` of `file`.
-pub(crate) fn assists(db: &RootDatabase, file: FileId, range: TextRange) -> Vec<Assist> {
-    let Some(context) = Context::new(db, file, range, None) else {
+pub(crate) fn assists(
+    db: &RootDatabase,
+    file: FileId,
+    range: TextRange,
+    changes_java: bool,
+) -> Vec<Assist> {
+    let Some(mut context) = Context::new(db, file, range, None) else {
         return Vec::new();
     };
+    context.java = changes_java.then(java::Sink::default);
     let offers = ASSISTS.iter().flat_map(|(_, make)| make(&context));
     offers.map(|offer| offer.assist).collect()
 }
 
-/// The change of the assist `id`, with the name that was chosen.
+/// The change of the assist `id`, with the name that was chosen, and what Java code needs then
+/// if `changes_java` says that the client sees to it.
 pub(crate) fn resolve(
     db: &RootDatabase,
     file: FileId,
     range: TextRange,
     id: &str,
     name: Option<&str>,
-) -> Change {
+    changes_java: bool,
+) -> Result<(SourceChange, Vec<InJava>), String> {
     let context = Context::new(db, file, range, name.map(str::to_owned));
     let mut context = context.ok_or("not a Kotlin file of the project without syntax errors")?;
     context.chosen = true;
+    context.java = changes_java.then(java::Sink::default);
     let mut makers = ASSISTS.iter();
     let maker = makers.find(|(ids, _)| ids.iter().any(|start| id.starts_with(start)));
     let offers = maker.map_or_else(Vec::new, |(_, make)| make(&context));
@@ -163,7 +177,7 @@ pub(crate) fn resolve(
     let offer = offer.ok_or("the code has changed; ask for the fixes again")?;
     match offer.assist.disabled {
         Some(why) => Err(why),
-        None => Ok(offer.change),
+        None => Ok((offer.change, context.for_java())),
     }
 }
 
@@ -195,7 +209,14 @@ impl<'db> Context<'db> {
             parse,
             name,
             chosen: false,
+            java: None,
         })
+    }
+
+    fn for_java(&self) -> Vec<InJava> {
+        self.java
+            .as_ref()
+            .map_or_else(Vec::new, |java| java.borrow().clone())
     }
 
     fn text(&self, node: SyntaxNode<'_>) -> &str {
@@ -376,6 +397,22 @@ impl<'db> Context<'db> {
             Reference::Declaration(location) => Some(location),
             _ => None,
         }
+    }
+
+    /// One of the functions of a package that a name can mean, when which isn't known.
+    fn any_of_package(&self, name: SyntaxNode<'_>) -> Option<ItemLocation> {
+        let found = self.inference.name_at(name.start_byte() as u32)?;
+        let Reference::Candidates(all) = &found.reference else {
+            return None;
+        };
+        let package = |location: &ItemLocation| {
+            let tree = hir::item_tree(self.db, location.container);
+            let is_top = tree.item(location.item).parent.is_none();
+            is_top.then(|| tree.package.to_string())
+        };
+        let first = package(all.first()?)?;
+        let same = all.iter().all(|one| package(one).as_ref() == Some(&first));
+        same.then(|| all[0])
     }
 
     /// The space a line starts with.
@@ -903,7 +940,9 @@ fn names_beside(
                     _ => None,
                 }
             }
-            _ if is_name(name) => owner.declaration(name),
+            _ if is_name(name) => owner
+                .declaration(name)
+                .or_else(|| owner.any_of_package(name)),
             _ => None,
         };
         let Some(mut declaration) = declaration else {
@@ -957,10 +996,13 @@ pub(crate) fn relocated(
     from: &std::path::Path,
     path: &std::path::Path,
     to: Option<FileId>,
-) -> Change {
+    changes_java: bool,
+) -> Result<(SourceChange, Vec<InJava>), String> {
     let context = Context::new(db, file, range, None);
-    let context = context.ok_or("not a Kotlin file of the project without syntax errors")?;
-    relocate::relocate(&context, from, path, to)
+    let mut context = context.ok_or("not a Kotlin file of the project without syntax errors")?;
+    context.java = changes_java.then(java::Sink::default);
+    let change = relocate::relocate(&context, from, path, to)?;
+    Ok((change, context.for_java()))
 }
 
 fn has_word(text: &str, name: &str) -> bool {
@@ -969,34 +1011,44 @@ fn has_word(text: &str, name: &str) -> bool {
         .any(|(i, _)| !text[..i].ends_with(is_word) && !text[i + name.len()..].starts_with(is_word))
 }
 
-/// Fails when Java code may use a declaration of the file, as only Kotlin code is changed.
-fn not_in_java(context: &Context<'_>, item: hir::ItemId) -> Result<(), String> {
-    let tree = hir::file_item_tree(context.db, context.source);
-    let mut above = Some(item);
+/// Whether the declaration of a name says that it overrides another.
+fn says_override(context: &Context<'_>, name: SyntaxNode<'_>) -> bool {
+    ancestors(name)
+        .take(3)
+        .flat_map(syntax::named_children)
+        .any(|n| n.kind() == "modifiers" && has_word(context.text(n), "override"))
+}
+
+/// Fails for a member of a class that each platform declares.
+fn on_one_platform(context: &Context<'_>, member: ItemLocation) -> Result<(), String> {
+    let shared = [hir::Modifiers::EXPECT, hir::Modifiers::ACTUAL];
+    let there = hir::item_tree(context.db, member.container);
+    let mut above = Some(member.item);
     while let Some(id) = above {
-        if tree.item(id).visibility == hir::Visibility::Private {
-            return Ok(());
+        let modifiers = there.item(id).modifiers;
+        if shared.iter().any(|word| modifiers.contains(*word)) {
+            return Err(
+                "it is of a class that is `expect` or `actual`, and has to change on each platform"
+                    .to_owned(),
+            );
         }
-        above = tree.item(id).parent;
+        above = there.item(id).parent;
     }
-    let name = tree.item(item).name.to_string();
-    let mut words = vec![name.clone()];
-    if let hir::ItemKind::Property { .. } = tree.item(item).kind {
-        let mut rest = name.chars();
-        let first = rest.next().map(|c| c.to_ascii_uppercase());
-        let capital: String = first.into_iter().chain(rest).collect();
-        words.extend(["get", "set"].map(|start| format!("{start}{capital}")));
+    Ok(())
+}
+
+/// Fails for a use that can also be one of another declaration of the name.
+fn is_settled(there: &Context<'_>, used: SyntaxNode<'_>) -> Result<(), String> {
+    let found = there.inference.name_at(used.start_byte() as u32);
+    if found.is_none_or(
+        |found| !matches!(&found.reference, Reference::Candidates(all) if all.len() > 1),
+    ) {
+        return Ok(());
     }
-    let package = tree.package.to_string();
-    let uses = |file: hir::SourceFile| {
-        let text = file.text(context.db);
-        file.language(context.db) == hir::Language::Java
-            && words.iter().any(|word| has_word(text, word))
-            && (text.contains(&package)
-                || hir::file_item_tree(context.db, file).package == tree.package)
-    };
-    match context.db.all_files().into_iter().any(uses) {
-        true => Err(format!("Java code may use `{name}`, and isn't changed")),
-        false => Ok(()),
-    }
+    let before = &there.parse.text()[..used.start_byte()];
+    Err(format!(
+        "the use in line {} can be of another `{}`",
+        before.matches('\n').count() + 1,
+        there.text(used)
+    ))
 }

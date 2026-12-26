@@ -229,6 +229,14 @@ List every change to engine code here, so upstream fixes can still be merged.
   rename follows it into other files, reaches what `object : Base { … }` and classes in functions override
   (`InferenceResult::local_overrides`) and every platform's `actual`, and keeps an import that others of the name need.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
+- `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
+  resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at
+  the stubs. Refactorings refuse a use that can be of another overload, an overload that is there already, and code
+  that is private where it would go.
+- `java/crates/ide/src/facade.rs`: `facade`, a refactoring that isn't offered: what uses a static member finds it in a class
+  that another engine makes. `move_class.rs`: names written in full don't stop a move.
+- `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
+  imported, the sources and Kotlin classes of its modules are found by their folders.
 
 ## Not a fork: `js/`
 

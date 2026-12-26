@@ -40,7 +40,7 @@ use std::sync::Arc;
 use hir::{FileChange, FileId, ProjectModel, RootDatabase, SourceDatabase};
 use syntax::{SyntaxError, TextRange};
 
-pub use assists::Assist;
+pub use assists::{Assist, InJava, JavaChange, JavaParameter};
 pub use code_lens::{CodeLens, CodeLensKind, TestTarget};
 pub use completion::{CompletionItem, CompletionKind, Completions};
 pub use diagnostics::{Check, Diagnostic, DiagnosticsConfig, Fix, Severity, Stability, TextEdit};
@@ -249,8 +249,14 @@ impl Analysis {
     }
 
     /// semadex: what can be done with the code in a range.
-    pub fn assists(&self, file: FileId, range: TextRange) -> Cancellable<Vec<Assist>> {
-        self.with_db(|db| assists::assists(db, file, range))
+    /// With `changes_java` the client changes Java code along.
+    pub fn assists(
+        &self,
+        file: FileId,
+        range: TextRange,
+        changes_java: bool,
+    ) -> Cancellable<Vec<Assist>> {
+        self.with_db(|db| assists::assists(db, file, range, changes_java))
     }
 
     /// semadex: a name for the file that the selected declaration could be moved to.
@@ -266,8 +272,9 @@ impl Analysis {
         from: &std::path::Path,
         path: &std::path::Path,
         to: Option<FileId>,
-    ) -> Cancellable<Result<SourceChange, String>> {
-        self.with_db(|db| assists::relocated(db, file, range, from, path, to))
+        changes_java: bool,
+    ) -> Cancellable<Result<(SourceChange, Vec<InJava>), String>> {
+        self.with_db(|db| assists::relocated(db, file, range, from, path, to, changes_java))
     }
 
     /// semadex: the change of an assist, with the name that was chosen, or why it can't be done.
@@ -277,8 +284,9 @@ impl Analysis {
         range: TextRange,
         id: &str,
         name: Option<&str>,
-    ) -> Cancellable<Result<SourceChange, String>> {
-        self.with_db(|db| assists::resolve(db, file, range, id, name))
+        changes_java: bool,
+    ) -> Cancellable<Result<(SourceChange, Vec<InJava>), String>> {
+        self.with_db(|db| assists::resolve(db, file, range, id, name, changes_java))
     }
 
     /// The edits that organize `file`'s imports; none when they are.

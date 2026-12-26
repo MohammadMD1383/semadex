@@ -561,3 +561,59 @@ fn what_may_be_used_stays() {
         refused(source, "delete", "", why);
     }
 }
+
+#[test]
+fn uses_find_a_static_member_in_a_class_that_another_engine_makes() {
+    let class = "\
+//- /src/a/BoxKt.java
+package a;
+public class BoxKt {
+    private BoxKt() {}
+    public static int $0top(int n) { return n; }
+    REST
+}
+//- /src/a/Near.java
+package a;
+class Near { int x = BoxKt.top(1); }
+//- /src/b/Far.java
+package b;
+
+import a.BoxKt;
+import java.util.function.IntUnaryOperator;
+
+class Far {
+    IntUnaryOperator all = BoxKt::top;
+    int x = a.BoxKt.top(BoxKt.top(1));
+}
+//- /src/b/Static.java
+package b;
+
+import static a.BoxKt.top;
+
+class Static { int x = top(1); }
+//- /src/b/Star.java
+package b;
+
+import static a.BoxKt.*;
+
+class Star { int x = top(1); }
+";
+    let alone = class.replace("    REST\n", "");
+    let parts = [
+        "class Near { int x = OtherKt.top(1); }",
+        "package b;\n\nimport c.OtherKt;\nimport java.util.function",
+        "all = OtherKt::top;\n    int x = OtherKt.top(OtherKt.top(1));",
+        "import static c.OtherKt.top;\n\nclass Static { int x = top(1); }",
+        "class Star { int x = OtherKt.top(1); }",
+    ];
+    check(&alone, "facade", "c.OtherKt", &parts[1..]);
+    check(&alone, "facade", "a.OtherKt", &parts[..1]);
+    let after = told(&alone, "facade", "c.OtherKt").unwrap();
+    assert!(!after.contains("import static a.BoxKt.*"), "{after}");
+    let several = class.replace("REST", "public static long top(long n) { return n; }");
+    let parts = [
+        "import static a.BoxKt.top;\nimport static c.OtherKt.top;",
+        "import static a.BoxKt.*;",
+    ];
+    check(&several, "facade", "c.OtherKt", &parts);
+}

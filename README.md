@@ -189,7 +189,10 @@ The last column counts the errors that follow from a mistake elsewhere too. What
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its `package` line and every import. For Java it refuses
   and lists the places that could no longer see each other. `rename com.shop.cart basket` renames a package of
   Java and Kotlin, with the ones below it and its folders in all source roots.
-- A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
+- Kotlin refactorings change the Java code that uses the declaration too: calls and overrides for other parameters, the
+  opposite of a boolean, and imports and `UtilsKt.` for a move. What has no way to be written in Java refuses and names the
+  place there: inlining, a class for the parameters, a new parameter whose value is more than a constant, and a type
+  that isn't a basic one or written with its package. Java refactorings refuse where Kotlin code uses the declaration.
 
 ## JavaScript and TypeScript projects
 

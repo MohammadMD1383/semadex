@@ -3,7 +3,7 @@
 use base_db::fixture::Fixture;
 use syntax::TextRange;
 
-use crate::Analysis;
+use crate::{Analysis, JavaChange, JavaParameter};
 
 /// The files after the assist `id` on the first place that has the text `selected`; or why not.
 fn after(files: &str, selected: &str, id: &str, name: Option<&str>) -> String {
@@ -15,10 +15,13 @@ fn after(files: &str, selected: &str, id: &str, name: Option<&str>) -> String {
     let text = fixture.vfs.contents(file).unwrap();
     let start = text.find(selected).expect("the selected text is there");
     let range = TextRange::new(start, start + selected.len());
-    let offered = analysis.assists(file, range).unwrap();
+    let offered = analysis.assists(file, range, false).unwrap();
     assert!(offered.iter().any(|a| a.id == id), "offered: {offered:?}");
-    let change = match analysis.resolve_assist(file, range, id, name).unwrap() {
-        Ok(change) => change,
+    let change = match analysis
+        .resolve_assist(file, range, id, name, false)
+        .unwrap()
+    {
+        Ok((change, _)) => change,
         Err(why) => return format!("refused: {why}"),
     };
     applied(&fixture, change)
@@ -322,9 +325,11 @@ val x = 1
             std::path::Path::new("/app/a/Main.kt"),
             path,
             Some(to),
+            false,
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(
         applied(&fixture, change),
         "\
@@ -357,9 +362,11 @@ class Shop(val helper: Helper, val kind: Kind)
             std::path::Path::new("/app/a/Main.kt"),
             path,
             None,
+            false,
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     let expected = "package a\n\nimport b.Helper\n\n/** Sells. */\nclass Shop(val helper: Helper, val kind: Kind)\n";
     assert_eq!(change.created[0].1, expected);
     assert_eq!(change.edits.len(), 1);
@@ -393,8 +400,8 @@ val x = 1
     let range = TextRange::new(start, start);
     let to = Some(fixture.file("/app/d/Target.kt"));
     let [from, path] = ["/app/a/One.kt", "/app/d/Target.kt"].map(std::path::Path::new);
-    let change = analysis.relocated(file, range, from, path, to);
-    let after = applied(&fixture, change.unwrap().unwrap());
+    let change = analysis.relocated(file, range, from, path, to, false);
+    let after = applied(&fixture, change.unwrap().unwrap().0);
     assert!(after.contains("import a.put\nimport d.put\n"), "{after}");
 }
 
@@ -416,7 +423,11 @@ fn what_an_assignment_writes_is_no_value_and_no_changed_variable() {
     let analysis = Analysis {
         db: fixture.database.clone(),
     };
-    let offered = analysis.assists(fixture.file("/app/a/Main.kt"), TextRange::new(30, 31));
+    let offered = analysis.assists(
+        fixture.file("/app/a/Main.kt"),
+        TextRange::new(30, 31),
+        false,
+    );
     let offered = offered.unwrap();
     assert!(
         offered.iter().all(|a| a.id != "extract.variable"),
@@ -1340,4 +1351,122 @@ import a.load
 fun use() = "".load() + 1.read()
 "#
     );
+}
+
+/// What the client is told to change in Java code.
+fn in_java(files: &str, at: &str, id: &str, name: Option<&str>) -> Vec<JavaChange> {
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let start = fixture.vfs.contents(file).unwrap().find(at).unwrap();
+    let range = TextRange::new(start, start + at.len());
+    let [from, path] = ["/app/a/Main.kt", name.unwrap_or("")].map(std::path::Path::new);
+    let change = match id {
+        "move" => analysis.relocated(file, range, from, path, None, true),
+        _ => analysis.resolve_assist(file, range, id, name, true),
+    };
+    let all = change.unwrap().unwrap().1;
+    assert!(all.iter().all(|part| part.file == file));
+    all.into_iter().map(|part| part.change).collect()
+}
+
+#[test]
+fn a_client_that_changes_java_is_told_how() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+interface Door {
+    fun isOpen(level: Int, name: String): Boolean
+}
+fun twice(n: Int): Int = n * 2
+private fun hidden(n: Int): Int = n
+//- /app/a/Front.java
+package a;
+class Front implements Door {
+    public boolean isOpen(int level, String name) { return UtilsKt.twice(1) > level; }
+}
+";
+    let signature = |new| in_java(files, "isOpen", "signature", Some(new));
+    let parameter = |name: &str, declared: Option<&str>| JavaParameter {
+        name: name.to_owned(),
+        declared: declared.map(str::to_owned),
+    };
+    let expected = JavaChange::Parameters {
+        old: vec!["level".to_owned(), "name".to_owned()],
+        new: vec![
+            parameter("name", None),
+            parameter("level", Some("long level")),
+            parameter("deep", Some("Integer deep = null")),
+        ],
+        is_overridden: true,
+        has_overloads: false,
+    };
+    assert_eq!(
+        signature("name, level: Long, deep: Int? = null"),
+        [expected]
+    );
+    for new in [
+        "name, level, all: List<Int> = emptyList()",
+        "name, level, n: Int = twice(1)",
+    ] {
+        assert!(
+            matches!(signature(new)[..], [JavaChange::Refused(_)]),
+            "{new}"
+        );
+    }
+    let inverted = JavaChange::Invert {
+        from: "isOpen".to_owned(),
+        to: "isShut".to_owned(),
+    };
+    assert_eq!(
+        in_java(files, "isOpen", "invert", Some("isShut")),
+        [inverted]
+    );
+    let to = |path| in_java(files, "twice", "move", Some(path));
+    assert_eq!(
+        to("/app/a/math.kt"),
+        [JavaChange::Facade("a.MathKt".to_owned())]
+    );
+    assert_eq!(
+        in_java(files, "hidden", "signature", Some("n, m: Int = 1")),
+        []
+    );
+}
+
+#[test]
+fn what_would_not_compile_is_refused() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Box(private val size: Int) {
+    fun total() = size
+    fun put(x: Int) = x
+    fun put(x: Int, y: String) = x
+}
+data class Row(val id: Int)
+fun use(box: Box) = box.total()
+interface Shape { fun area(): Int }
+val square = object : Shape { override fun area() = 1 }
+fun open(x: Shape) = true
+fun open(x: Box) = true
+val both = open(missing())
+";
+    let check = |at, id, name, why: &str| {
+        let after = after(files, at, id, name);
+        assert!(after.contains(why), "{after}");
+    };
+    check("total", "inline", None, "`size`, which is private");
+    let twin = Some("x, y: String = \"\"");
+    check("put", "signature", twin, "line 5 has a `put`");
+    let plain = Some("id, n: Int = 1");
+    check("Row", "signature", plain, "write `val n: Int`");
+    let unsure = "line 13 can be of another `open`";
+    let other = Some("x, n: Int = 1");
+    check("open", "signature", other, unsure);
+    check("open", "invert", None, unsure);
+    let area = "override fun area() = 1";
+    check(area, "delete", None, "it overrides another");
+    check(area, "signature", Some("n: Int = 1"), "it overrides");
 }
