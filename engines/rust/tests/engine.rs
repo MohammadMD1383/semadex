@@ -524,6 +524,35 @@ fn lines_that_no_test_runs_are_told() {
     assert_eq!(run(&mut e, &["--", "odd"])["result"]["data"]["failed"], json!(["test odd ... FAILED"]));
 }
 
+/// The kernel has to allow it: `sysctl kernel.perf_event_paranoid=2`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_profile_names_what_takes_the_time() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"slow\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n"),
+        (
+            "src/lib.rs",
+            "#[inline(never)]\npub fn heavy<T: Copy + Into<u64>>(n: T) -> u64 {\n    let mut x = 1u64;\n    for i in 0..n.into() * 100_000_000 {\n        \
+             x = std::hint::black_box(x.wrapping_mul(31) ^ i);\n    }\n    x\n}\n#[inline(always)]\npub fn both() {\n    heavy(1u8);\n    heavy(1u32);\n}\n\
+             #[test]\nfn long() {\n    both();\n}\n",
+        ),
+        ("src/main.rs", "fn main() {\n    std::thread::spawn(slow::both).join().unwrap();\n    while std::env::args().count() > 1 {}\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let mut run = |args: &[&str]| e.answer("semadex/task", json!({"task": "profile", "args": args, "cwd": cwd}))["result"].clone();
+    let a = run(&["run"]);
+    let d = &a["data"];
+    assert_eq!((&d["functions"][0]["name"], &d["functions"][0]["file"]), (&json!("slow::heavy"), &json!("src/lib.rs")), "{a}");
+    assert!(matches!(d["lines"][0]["line"].as_u64(), Some(4 | 5)), "the loop or what is in it: {a}");
+    assert!(d["functions"][0]["own"].as_f64() > Some(90.0), "both kinds of it are one function: {a}");
+    let of = |name: &str| d["project"].as_array().unwrap().iter().find(|f| f["name"] == name).and_then(|f| f["all"].as_f64());
+    assert!(of("slow::both") > Some(90.0), "an inlined function is seen: {a}");
+    let a = run(&["test", "long"]);
+    assert_eq!((&a["ok"], &a["data"]["functions"][0]["name"]), (&json!(true), &json!("slow::heavy")), "{a}");
+    let a = run(&["--seconds", "1", "run", "--", "forever"]);
+    assert_eq!((&a["data"]["stopped"], &a["data"]["seconds"].as_f64().map(|s| s < 3.0)), (&json!(true), &Some(true)), "{a}");
+}
+
 #[test]
 fn unused_code_and_affected_tests_are_found() {
     let mut e = Engine::on(&[
@@ -569,4 +598,54 @@ fn unused_code_and_affected_tests_are_found() {
     assert_eq!(a["changed"], json!(["Square::area"]));
     assert_eq!(a["groups"][0]["command"], "cargo test -p used --test starts", "through a trait and a program that the test starts: {a}");
     assert_eq!((&a["count"], &a["tests"]), (&json!(1), &json!(3)), "{a}");
+}
+
+#[test]
+fn a_module_moves_with_its_file() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"tree\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod base;\nmod user;\nmod shop {\n    pub mod cart;\n    use std::fmt::Debug;\n    #[derive(Debug)]\n    struct Price(u32);\n    fn show(x: impl Debug) -> String {\n        format!(\"{x:?}\")\n    }\n}\n\
+             pub use user::total;\n",
+        ),
+        ("src/base.rs", "pub mod inner;\n"),
+        ("src/base/inner.rs", "pub struct Inner;\n"),
+        (
+            "src/shop/cart.rs",
+            "use super::*;\nmod line;\n/// What is bought.\npub struct Cart {\n    line: line::Line,\n}\nimpl Cart {\n    pub(super) fn text(&self) -> String {\n        \
+             show(self.line.0.0) + include_str!(\"../note.txt\")\n    }\n    pub fn new() -> Cart {\n        Cart { line: line::Line(Price(1)) }\n    }\n    \
+             pub fn sum(&self) -> usize {\n        self.text().len()\n    }\n}\nimpl Debug for Cart {\n    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        f.write_str(\"\")\n    }\n}\n",
+        ),
+        ("src/shop/cart/line.rs", "pub struct Line(pub super::super::Price);\n"),
+        ("src/note.txt", "note"),
+        (
+            "src/user.rs",
+            "use crate::{base::inner::Inner, shop::cart::{self, Cart}};\npub fn total(_: Inner) -> usize {\n    cart::Cart::new().sum() + Cart::new().sum()\n}\n",
+        ),
+    ]);
+    let ask = |e: &Engine, a: &str, b: &str| json!({"files": [{"oldUri": e.uri(a), "newUri": e.uri(b)}]});
+    let p = ask(&e, "src/shop/cart.rs", "src/base/inner/basket.rs");
+    let r = e.ask("workspace/willRenameFiles", p);
+    let all = r["documentChanges"].as_array().unwrap().clone();
+    let along = all.last().unwrap();
+    assert_eq!(
+        (&along["kind"], &along["newUri"]),
+        (&json!("rename"), &json!(e.uri("src/base/inner/basket"))),
+        "its own modules go along: {r}"
+    );
+    for f in ["src/lib.rs", "src/user.rs", "src/base/inner.rs", "src/shop/cart.rs", "src/shop/cart/line.rs"] {
+        let text = e.edited(&r, f);
+        std::fs::write(e.root.join(f), text).unwrap();
+    }
+    std::fs::create_dir_all(e.root.join("src/base/inner")).unwrap();
+    for (a, b) in [("src/shop/cart.rs", "src/base/inner/basket.rs"), ("src/shop/cart", "src/base/inner/basket")] {
+        std::fs::rename(e.root.join(a), e.root.join(b)).unwrap();
+    }
+    let out = std::process::Command::new("cargo").args(["check", "--offline", "-q"]).current_dir(&e.root).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let user = e.text("src/user.rs");
+    assert!(user.contains("basket::Cart::new()") && !user.contains("shop"), "{user}");
+    let p = ask(&e, "src/base.rs", "src/base/base.rs");
+    assert!(e.answer("workspace/willRenameFiles", p)["error"]["message"].as_str().unwrap().contains("into itself"));
 }

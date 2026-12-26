@@ -34,6 +34,7 @@ tsrs_parser = "=7.1.0"
 tsrs_scanner = "=7.1.0"
 tsrs_tsoptions = "=7.1.0"
 tsrs_vfs = "=7.1.0"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

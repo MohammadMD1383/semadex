@@ -193,7 +193,7 @@ pub fn package(module: &str) -> Option<&str> {
 
 /// In a repository of several packages, one may have what another has not.
 pub fn has_package(file: &Path, name: &str) -> bool {
-    file.ancestors().skip(1).any(|d| d.join("node_modules").join(name).exists())
+    file.ancestors().skip(1).any(|d| crate::pnp::real(&d.join("node_modules").join(name)).exists())
 }
 
 /// How files here write the names of their neighbours.

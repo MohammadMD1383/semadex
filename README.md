@@ -178,7 +178,8 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   `semadex run packages/a:verify` checks one package.
 - In Vue, Svelte, Astro and MDX files `refs` and `rename` find what is imported there, in scripts and
   in markup. Everything that needs types is missing in them: checks, members, their own functions.
-- Yarn Plug'n'Play is not supported.
+- With Yarn Plug'n'Play, the packages that are looked at are unpacked to `~/.cache/semadex/yarn`, where
+  their files can be read. Imports that a package does not list are errors, as Yarn has it.
 
 ## PHP
 
@@ -201,6 +202,9 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   and name the place, where a call might be missed: a value of unknown type, a computed name.
 - A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
   of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
+- `rename OLD_PATH NEW_PATH` moves a file or folder with its namespace, its class and every use, and
+  changes the paths in `require`, after `__DIR__` and in `composer.json`.
+  Names that a program puts together at run time are not found.
 - `fixes` on a name that nothing declares creates the class, method, property, constant or function,
   with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
@@ -291,6 +295,10 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- When `semadex rename` moves the file or folder of a module, its `mod` line, all paths and imports, the `super` paths
+  in it and `include_str!` follow, `net/` goes along with `net.rs`, and what it could see only because of its place
+  becomes `pub(crate)`. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
+  where the new parent is compiled under other conditions, or `#[macro_use]` or `#[path]` ties the module to its place.
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
@@ -299,6 +307,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
+- `run profile run -- ARGS` runs the program optimized and tells where its time goes: the lines and functions of the
+  project with what they call, and all functions by their own time, with threads, inlined functions, time in the
+  system and memory. `run profile test NAME`, `run profile bench NAME` and `run profile ./some-program` work too, and
+  `--seconds 10` before them ends a program that doesn't end by itself. It is built apart, in
+  `target/semadex-profile`. It needs Linux with `kernel.perf_event_paranoid` at 2 or less, and no other tool.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
   use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
   and through programs that a test starts.

@@ -23,6 +23,7 @@ jobs:
       - if: steps.bin.outputs.cache-hit != 'true'
         run: scripts/build-engines.sh rust
       - run: sudo apt-get update && sudo apt-get install -y gdb
+      - run: sudo sysctl kernel.perf_event_paranoid=2
       - run: cargo test --locked
         working-directory: engines/rust
       - run: cargo clippy --locked --all-targets -- -D warnings

@@ -15,6 +15,7 @@ mod graph;
 
 mod moving;
 mod nested;
+mod profile;
 mod shape;
 mod signature;
 mod text;
@@ -76,6 +77,7 @@ struct Engine {
 
 fn main() {
     coverage::stand_in();
+    profile::stand_in();
     if std::env::args().nth(1).as_deref() == Some("debug") {
         return debug::main();
     }
@@ -206,6 +208,9 @@ impl Engine {
         caps["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
         caps["codeActionProvider"] =
             json!({"codeActionKinds": ["quickfix", "refactor", "source.organizeImports"], "resolveProvider": true});
+        let of =
+            |kind: &str| json!({"scheme": "file", "pattern": {"glob": if kind == "folder" { "**" } else { "**/*.rs" }, "matches": kind}});
+        caps["workspace"]["fileOperations"]["willRename"] = json!({"filters": [of("file"), of("folder")]});
         caps["experimental"] = json!({"expandMacro": true, "newErrors": true});
         let _ = self.root.set(root);
         let _ = self.ridx.set(server);
@@ -354,10 +359,12 @@ impl Engine {
             "workspace/diagnostic" => return self.all_diagnostics(),
             "textDocument/codeAction" => return self.actions(&p),
             "codeAction/resolve" => return self.resolve(p),
+            "workspace/willRenameFiles" => return self.files_move(&p),
             "semadex/expandMacro" => return self.expand(&p),
             "semadex/newErrors" => return self.new_errors(&p),
             "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
             "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests")) => return graph::run(self, &p),
+            "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
             _ => {}
         }
@@ -731,6 +738,33 @@ impl Engine {
         }
         action["edit"] = json!({"documentChanges": changes});
         Ok(action)
+    }
+
+    /// What changes in the code when files or folders get another name or place.
+    fn files_move(&self, p: &Value) -> Answer {
+        let mut changes = Vec::new();
+        let mut along = Vec::new();
+        for f in p["files"].as_array().into_iter().flatten() {
+            let of = |k: &str| f[k].as_str().and_then(text::path_of).ok_or_else(|| failure("a file has no path"));
+            let (old, new) = (of("oldUri")?, of("newUri")?);
+            let near = if old.is_dir() { old.join("Cargo.toml") } else { old.clone() };
+            let Some(w) = self.workspace(&near) else { continue };
+            let ask = json!({"textDocument": {"uri": text::uri(&w.root.join("Cargo.toml"))}});
+            self.prepare(self.ridx()?, "textDocument/rename", &ask)?;
+            let files: Vec<PathBuf> = text::files_below(self.root()).collect();
+            let view = View { engine: self, targets: Default::default() };
+            let moved =
+                moving::module::plan(&view, &old, &new, self.root(), &files).map_err(|e| failure(format!("nothing was moved: {e}")))?;
+            for (f, edits) in &moved.edits {
+                let content = self.content(f)?;
+                let range = |e: &moving::Edit| json!({"start": text::position(&content, e.at.0), "end": text::position(&content, e.at.1)});
+                let edits: Vec<Value> = edits.iter().map(|e| json!({"range": range(e), "newText": e.text})).collect();
+                changes.push(json!({"textDocument": {"uri": text::uri(f), "version": null}, "edits": edits}));
+            }
+            along.extend(moved.along.iter().map(|(a, b)| json!({"kind": "rename", "oldUri": text::uri(a), "newUri": text::uri(b)})));
+        }
+        changes.extend(along);
+        Ok(json!({"documentChanges": changes}))
     }
 
     fn resolve(&self, action: Value) -> Answer {
