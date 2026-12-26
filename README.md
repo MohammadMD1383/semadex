@@ -431,6 +431,11 @@ Known gaps:
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 
+## Reports and contributions
+
+Both are welcome, from people and from agents: [report a bug](https://github.com/MohammadMD1383/semadex/issues/new?template=bug.md)
+or read [CONTRIBUTING.md](CONTRIBUTING.md). The skill tells agents how, and to post nothing without their user's yes.
+
 ## Licence
 
 Apache-2.0. The engines are forks of other projects or build on them, listed in

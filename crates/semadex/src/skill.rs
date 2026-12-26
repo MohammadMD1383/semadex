@@ -105,6 +105,7 @@ pub fn main_file(cli: &Command) -> String {
     TEMPLATE
         .replace("{marker}", &marker(None))
         .replace("{mcp}", &mcp.join("\n"))
+        .replace("{repository}", env!("CARGO_PKG_REPOSITORY"))
         .replace("{about}", about)
         .replace("{commands}", text.trim())
         .replace("{options}", &options.join("\n"))

@@ -517,7 +517,12 @@ mod tests {
         }
         let notes = ours().into_iter().flat_map(|p| p.notes.iter().flat_map(|n| commands(n)).map(|c| (Some(p.clone()), c)).collect::<Vec<_>>());
         for (plugin, c) in found.into_iter().map(|c| (None, c)).chain(notes) {
-            let cli = Cli::try_parse_from(&c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+            let cli = match Cli::try_parse_from(&c) {
+                Ok(cli) => cli,
+                // --version and --help are no commands.
+                Err(e) if !e.use_stderr() => continue,
+                Err(e) => panic!("{c:?}: {e}"),
+            };
             if let (Some(p), Cmd::Run { task, .. }) = (plugin, cli.command) {
                 assert!(task.contains(':') || p.tasks.iter().any(|t| t.name == task), "{} has no task `{task}`", p.id);
             }

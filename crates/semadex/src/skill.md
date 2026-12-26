@@ -55,6 +55,23 @@ refactorings or `debug`. If it is missing, `semadex skill` prints it.
 If you have semadex as MCP tools, use those. They do the same and are named like the commands, except:
 {mcp}
 
+## When semadex gets it wrong
+
+A false error, a missed usage, a refactoring that breaks code, a crash, a tip here that doesn't hold, or something
+you had to do by hand because semadex can't: the people who make it want to know, and reports and fixes from agents
+are welcome. Finish your user's task first. Then:
+
+1. Make the smallest example that shows it, with code and names you invent. Issues and pull requests are public, so
+   nothing from the user's project may be in them: no code, paths, names, logs or secrets.
+2. Look whether it is known: {repository}/issues
+3. Show your user the text and ask whether you may post it. **Never post without their yes**, and don't ask again
+   if they say no.
+4. Post it with their account, or give them the text and this link: {repository}/issues/new?template=bug.md
+   Say what you ran, what came out, what you expected, and what `semadex --version` and `semadex plugin list` say,
+   without the folders.
+
+To fix it yourself, ask your user in the same way, then follow {repository}/blob/main/CONTRIBUTING.md
+
 ## Commands
 
 {about}
