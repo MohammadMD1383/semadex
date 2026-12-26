@@ -663,3 +663,37 @@ fn joined(t: &Source, mut edits: Edits, at: TextSize, code: &str, needs: &[Impor
     // Imports go first where both are at the same place.
     cycles::apply(all, &sorted(edits))
 }
+
+/// A name that a file wants to have: its module, itself, and whether only for type checkers.
+pub type Wanted = (String, String, bool);
+
+/// Imports of names, in the way that the file writes its own.
+pub fn import_names(t: &Source, into: &str, is_init: bool, names: &[Wanted]) -> Edits {
+    let package = package_of(into, is_init);
+    let top = |module: &str| module.split('.').next().unwrap_or("").to_string();
+    let is_relative = imports_of(t.body(), package).iter().any(|i| i.is_relative);
+    let there = imports_of(t.body(), package);
+    let mut edits: Edits = Vec::new();
+    let mut needs: Vec<Import> = Vec::new();
+    for (module, name, for_types) in names {
+        // Behind the last name of a statement that imports from there already.
+        let last = there.iter().rfind(|i| i.module == *module && i.for_types == *for_types && i.name.as_deref().is_some_and(|n| n != "*"));
+        let alias = last.and_then(|l| t.body().iter().chain(t.body().iter().filter_map(is_type_checking).flat_map(|i| &i.body)).find_map(|b| b.as_import_from_stmt().filter(|i| i.range() == l.range)?.names.last()));
+        if let Some(a) = alias {
+            edits.push((TextRange::empty(a.end()), format!(", {name}")));
+            continue;
+        }
+        needs.push(Import {
+            is_relative: is_relative && !package.is_empty() && top(module) == top(package),
+            module: module.clone(),
+            name: Some(name.clone()),
+            alias: None,
+            for_types: *for_types,
+            range: TextRange::default(),
+            n: 0,
+        });
+    }
+    edits.extend(with_imports(t, &needs, package));
+    // Several names behind the same one.
+    crate::turn::merged(edits)
+}

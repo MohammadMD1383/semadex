@@ -799,9 +799,15 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
             "profile" => crate::profile::run(db, &args, &cwd)?,
             "import-cycles" => crate::cycles::run(db, &args, &cwd)?,
             "dependencies" => crate::dependencies::run(db, &args, &cwd)?,
+            "package-api" => crate::package_api::run(db, &args)?,
             "api-diff" => crate::api_diff::run(db, &args, &cwd)?,
             task @ ("find" | "replace") => {
                 let (ok, text, data, own) = crate::shape::run(db, task, &args, &cwd)?;
+                edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());
+                (ok, text, data)
+            }
+            "annotate" => {
+                let (ok, text, data, own) = crate::annotate::run(db, &args, &cwd)?;
                 edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());
                 (ok, text, data)
             }

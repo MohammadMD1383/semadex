@@ -4,6 +4,7 @@ use crate::text;
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
 use ruff_db::source::source_text;
+use ruff_db::system::SystemPath;
 use ruff_linter::Locator;
 use ruff_linter::directives::{Flags, extract_directives};
 use ruff_linter::line_width::LineLength;
@@ -70,6 +71,18 @@ const MISTAKES: &[&str] = &[
     "PIE794", "PIE796", "PT010", "PT014", "PT015", "PT020", "PT024", "PT025", "PT026", "PT031", "RUF006", "RUF008", "RUF009", 
     "RUF016", "RUF018", "RUF019", "RUF024", "RUF026", "RUF028", "RUF030", "RUF032", "RUF033", "RUF034", "RUF040", "RUF043",
     "W605", "S102", "S307", "S501", "S506", "S602", "TRY203", "YTT",
+];
+
+/// Rules whose fix is another way to write the same: offered where one asks, whether the project uses
+/// the rule or not.
+const REWRITES: &[&str] = &[
+    "UP003", "UP004", "UP006", "UP007", "UP008", "UP010", "UP012", "UP015", "UP018", "UP024", "UP025", "UP028", "UP030", "UP031", "UP032", "UP034", "UP035",
+    "UP037", "UP039", "UP040", "UP045", "UP046", "UP047", "SIM101", "SIM102", "SIM103", "SIM105", "SIM108", "SIM109", "SIM110", "SIM114", "SIM117", "SIM118",
+    "SIM201", "SIM202", "SIM208", "SIM210", "SIM211", "SIM212", "SIM220", "SIM221", "SIM222", "SIM223", "SIM300", "SIM401", "SIM910", "C4", "PLR1714", "PLR1722",
+    "PLR1730", "PLR2044", "PLR5501", "RET501", "RET502", "RET503", "RET504", "RET505", "RET506", "RET507", "RET508", "PERF401", "PERF402", "PERF403", "PTH", "FLY002",
+    "FURB105", "FURB116", "FURB129", "FURB136", "FURB161", "FURB163", "FURB166", "FURB167", "FURB168", "FURB169", "FURB177", "FURB181", "FURB188", "PIE790",
+    "PIE800", "PIE804", "PIE807", "PIE808", "PIE810", "PT006", "PT007", "PT009", "PT018", "PT027", "RUF005", "RUF010", "RUF015", "RUF017", "RUF057", "B007", "B009",
+    "B010", "B011", "E703", "E711", "E712", "E731", "ISC003", "TRY201", "TRY400", "G004", "G201", "DTZ011",
 ];
 
 /// Reported by ty with more knowledge, so not twice.
@@ -139,6 +152,23 @@ pub fn check(db: &dyn ruff_db::Db, file: File) -> Vec<Diagnostic> {
     }
 }
 
+/// Why Ruff can't use a file with settings that can be read.
+pub fn refused(path: &Path) -> Option<String> {
+    let folder = path.parent()?;
+    if find_settings_toml(folder).ok().flatten()? != path {
+        return None;
+    }
+    resolve_root_settings(path, &AsIs, ConfigurationOrigin::Ancestor).err().map(|e| if e.root_cause().is::<std::io::Error>() { format!("{e:#}") } else { e.root_cause().to_string() })
+}
+
+/// What is wrong with `pyproject.toml` by the rules for packages.
+pub fn check_settings(path: &Path, code: &str) -> Vec<Diagnostic> {
+    let mut linter = rules_for(path).settings.linter.clone();
+    linter.rules = RuleTable::empty();
+    linter.rules.enable(Rule::InvalidPyprojectToml, true);
+    ruff_linter::toml::lint_toml(path, code, &linter, ruff_python_ast::TomlSourceType::Pyproject)
+}
+
 fn source_kind(db: &dyn ruff_db::Db, file: File) -> SourceKind {
     let source = source_text(db, file);
     match source.as_notebook() {
@@ -181,6 +211,24 @@ fn check_source(path: &Path, kind: &SourceKind, only: Option<&[Rule]>) -> Vec<Di
     );
     // ty tells these too.
     found.retain(|d| !d.is_invalid_syntax());
+    found
+}
+
+/// Other ways to write the code of these lines that Ruff knows. Those of rules that the project uses
+/// are not among them: they come with what `check` reports.
+pub fn rewrites(db: &dyn ruff_db::Db, file: File, range: TextRange) -> Vec<Diagnostic> {
+    let Some(path) = text::disk_path(db, file).map(SystemPath::as_std_path) else { return vec![] };
+    let source = source_text(db, file);
+    let code = source.as_str();
+    let start = code[..range.start().to_usize()].rfind('\n').map_or(0, |i| i + 1);
+    let end = code[range.end().to_usize()..].find('\n').map_or(code.len(), |i| range.end().to_usize() + i);
+    let lines = TextRange::new(text::size(start), text::size(end));
+    let used = &rules_for(path).settings.linter.rules;
+    let all = REWRITES.iter().filter_map(|s| RuleSelector::from_str(s).ok()).flat_map(|s| s.rules(&PreviewOptions::default()).collect::<Vec<_>>());
+    let rules: Vec<Rule> = all.filter(|r| !used.enabled(*r)).collect();
+    let mut found = check_source(path, &source_kind(db, file), Some(&rules));
+    // What begins here, or is selected as a whole.
+    found.retain(|d| d.fix().is_some() && d.range().is_some_and(|r| lines.contains(r.start()) || r.contains_range(lines) && r.start() == lines.start()));
     found
 }
 
