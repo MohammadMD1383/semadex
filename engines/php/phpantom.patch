@@ -10041,17 +10041,19 @@ index 9805833..efdcac5 100644
              let range = match self.offset_range_to_lsp_range(
                  uri,
 diff --git a/src/diagnostics/unknown_functions.rs b/src/diagnostics/unknown_functions.rs
-index 5c575b7..6166b17 100644
+index 5c575b7..7789d94 100644
 --- a/src/diagnostics/unknown_functions.rs
 +++ b/src/diagnostics/unknown_functions.rs
-@@ -143,6 +143,19 @@ impl Backend {
+@@ -143,6 +143,21 @@ impl Backend {
                  continue;
              }
  
 +            // `@uses name()` in a class names a method of it.
 +            let of_a_class = || {
 +                let before = &content[..span.start as usize];
-+                before.rfind("/*") > before.rfind("*/")
++                let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
++                line.contains("@uses")
++                    && before.rfind("/*") > before.rfind("*/")
 +                    && ctx.file.classes.iter().any(|class| {
 +                        let methods = &class.methods;
 +                        methods.iter().any(|m| m.name.eq_ignore_ascii_case(name))
@@ -10985,10 +10987,10 @@ index 0fb609c..99c3f11 100644
          if normalize::absorb_non_empty_refinements(&mut members) && members.len() == 1 {
              return members.into_iter().next().unwrap();
 diff --git a/src/php_type/intern.rs b/src/php_type/intern.rs
-index 2bd8be0..77b78a3 100644
+index 2bd8be0..778f525 100644
 --- a/src/php_type/intern.rs
 +++ b/src/php_type/intern.rs
-@@ -30,7 +30,159 @@ use std::sync::{Arc, Weak};
+@@ -30,7 +30,193 @@ use std::sync::{Arc, Weak};
  
  use parking_lot::RwLock;
  
@@ -11126,8 +11128,8 @@ index 2bd8be0..77b78a3 100644
 +        }
 +    }
 +
-+    /// This type with each array it is one of called just `array` when it is
-+    /// heavier than `limit`.
++    /// This type with each array it is one of told by what its entries have in
++    /// common when it is heavier than `limit`.
 +    fn with_plain_arrays(&self, limit: u32) -> PhpType {
 +        if self.0.heaviest_array <= limit {
 +            return self.clone();
@@ -11142,14 +11144,48 @@ index 2bd8be0..77b78a3 100644
 +            TypeKind::Nullable(inner) => {
 +                TypeKind::Nullable(inner.with_plain_arrays(limit)).into()
 +            }
-+            _ => PhpType::named(crate::atom::atom("array")),
++            _ => {
++                // What all its entries have in common, where that is short enough. A bare
++                // `array` would say nothing about them, and a union would go on as if its
++                // other arrays had all the entries there are.
++                let mut values: Vec<PhpType> = Vec::new();
++                if let TypeKind::ArrayShape(entries, _) = self.kind() {
++                    for value in entries.iter().flat_map(|e| e.value_type.union_members()) {
++                        let value = value.with_plain_arrays(limit);
++                        if !values.contains(&value) {
++                            values.push(value);
++                        }
++                        if values.len() as u32 > limit {
++                            break;
++                        }
++                    }
++                }
++                let value = match values.len() as u32 {
++                    0 => PhpType::mixed(),
++                    1 => values.remove(0),
++                    n if n <= limit => PhpType::union(values),
++                    _ => PhpType::mixed(),
++                };
++                let is_list = matches!(self.kind(), TypeKind::ArrayShape(entries, _)
++                    if !entries.is_empty() && entries.iter().all(|e| e.key.is_none()));
++                let general = match self.iterable_key_type() {
++                    _ if is_list => PhpType::list(value),
++                    Some(key) => PhpType::generic_array(key, value),
++                    None => PhpType::generic_array_val(value),
++                };
++                if general.0.heaviest_array <= 2 * limit {
++                    general
++                } else {
++                    PhpType::generic_array_val(PhpType::mixed())
++                }
++            }
 +        }
 +    }
 +}
  
  /// Number of independently locked shards. Interning happens on every
  /// parse worker in parallel, so the table is sharded to keep the
-@@ -114,12 +266,12 @@ type Buckets = HashMap<u64, Bucket, BuildHasherDefault<PassThroughHasher>>;
+@@ -114,12 +300,12 @@ type Buckets = HashMap<u64, Bucket, BuildHasherDefault<PassThroughHasher>>;
  /// The forms sharing one content hash.  Almost every hash has exactly one,
  /// so that case is stored inline rather than as its own heap allocation.
  enum Bucket {
@@ -11165,7 +11201,7 @@ index 2bd8be0..77b78a3 100644
          match self {
              Bucket::One(weak) => std::slice::from_ref(weak),
              Bucket::Many(weaks) => weaks,
-@@ -129,7 +281,7 @@ impl Bucket {
+@@ -129,7 +315,7 @@ impl Bucket {
      /// Store `weak`, reusing the slot of an entry whose handles are gone:
      /// such entries hash to this same bucket forever, so the bucket would
      /// otherwise keep growing.
@@ -11174,7 +11210,7 @@ index 2bd8be0..77b78a3 100644
          match self {
              Bucket::One(slot) if slot.strong_count() == 0 => *slot = weak,
              Bucket::One(slot) => {
-@@ -181,6 +333,7 @@ fn content_hash(kind: &TypeKind) -> u64 {
+@@ -181,6 +367,7 @@ fn content_hash(kind: &TypeKind) -> u64 {
  /// Return the canonical handle for `kind`, allocating only if this exact
  /// form is not currently live anywhere.
  pub(super) fn intern(kind: TypeKind) -> PhpType {
@@ -11182,7 +11218,7 @@ index 2bd8be0..77b78a3 100644
      let hash = content_hash(&kind);
      // Shard on middle bits. `hashbrown` picks a bucket from the low bits of
      // the key and its control byte from the top seven, so taking the shard
-@@ -205,12 +358,12 @@ pub(super) fn intern(kind: TypeKind) -> PhpType {
+@@ -205,12 +392,12 @@ pub(super) fn intern(kind: TypeKind) -> PhpType {
              if let Some(existing) = lookup(bucket.get().as_slice(), &kind) {
                  return PhpType(existing);
              }
@@ -11197,7 +11233,7 @@ index 2bd8be0..77b78a3 100644
              slot.insert(Bucket::One(Arc::downgrade(&interned)));
              interned
          }
-@@ -225,11 +378,11 @@ pub(super) fn intern(kind: TypeKind) -> PhpType {
+@@ -225,11 +412,11 @@ pub(super) fn intern(kind: TypeKind) -> PhpType {
  }
  
  #[inline]
@@ -11393,10 +11429,10 @@ index 39b61ab..d047df2 100644
  }
  
 diff --git a/src/php_type/normalize.rs b/src/php_type/normalize.rs
-index c7f3dd5..6b2fb50 100644
+index c7f3dd5..c636b72 100644
 --- a/src/php_type/normalize.rs
 +++ b/src/php_type/normalize.rs
-@@ -1008,6 +1008,72 @@ pub(super) fn simplify_empty_string_union(types: &mut Vec<PhpType>) {
+@@ -1008,6 +1008,82 @@ pub(super) fn simplify_empty_string_union(types: &mut Vec<PhpType>) {
      }
  }
  
@@ -11419,24 +11455,40 @@ index c7f3dd5..6b2fb50 100644
 +    if members.iter().map(spelled).sum::<usize>() <= SPELLED_LITERALS_LIMIT {
 +        return false;
 +    }
-+    let mut ints: Vec<i64> = Vec::new();
-+    let mut strings = 0;
-+    let mut never_empty = true;
++    // Several members may spell out the same ones.
++    let mut ints: std::collections::HashSet<i64> = Default::default();
++    let mut strings: std::collections::HashSet<std::borrow::Cow<str>> =
++        Default::default();
 +    for member in members.iter().flat_map(|ty| ty.union_members()) {
 +        match member.as_literal() {
-+            Some(LiteralValue::Int(_)) => ints.extend(member.as_literal().and_then(LiteralValue::parse_i64)),
++            Some(int @ LiteralValue::Int(_)) => ints.extend(int.parse_i64()),
 +            Some(text @ LiteralValue::String(_)) => {
-+                strings += 1;
-+                never_empty &= text.string_content().is_none_or(|text| !text.is_empty());
++                strings.insert(text.string_content().unwrap_or("x".into()));
 +            }
 +            _ => {}
 +        }
 +    }
 +    let ints_go = ints.len() > SPELLED_LITERALS_LIMIT;
-+    let strings_go = strings > SPELLED_LITERALS_LIMIT;
++    let strings_go = strings.len() > SPELLED_LITERALS_LIMIT;
 +    if !ints_go && !strings_go {
 +        return false;
 +    }
++    let kind_of_string = strings_go.then(|| {
++        let all = |has: &dyn Fn(&str) -> bool| strings.iter().all(|text| has(text));
++        if all(&|text| text.parse::<i64>().is_ok_and(|int| int.to_string() == text)) {
++            return PhpType::intersection(vec![PhpType::literal_string(), PhpType::numeric_string()]);
++        }
++        let mut kinds = vec![PhpType::literal_string()];
++        if all(&|text| !text.bytes().any(|byte| byte.is_ascii_uppercase())) {
++            kinds.push(PhpType::named(crate::atom::atom("lowercase-string")));
++        }
++        if all(&|text| !text.is_empty() && text != "0") {
++            kinds.push(PhpType::non_falsy_string());
++        } else if all(&|text| !text.is_empty()) {
++            kinds.push(PhpType::non_empty_string());
++        }
++        PhpType::intersection(kinds)
++    });
 +    let goes = |ty: &PhpType| match ty.as_literal() {
 +        Some(literal @ LiteralValue::Int(_)) => ints_go && literal.parse_i64().is_some(),
 +        Some(LiteralValue::String(_)) => strings_go,
@@ -11455,13 +11507,7 @@ index c7f3dd5..6b2fb50 100644
 +    if ints_go && let (Some(min), Some(max)) = (ints.iter().min(), ints.iter().max()) {
 +        kept.push(PhpType::int_range(min.to_string(), max.to_string()));
 +    }
-+    if strings_go {
-+        kept.push(if never_empty {
-+            PhpType::non_empty_literal_string()
-+        } else {
-+            PhpType::literal_string()
-+        });
-+    }
++    kept.extend(kind_of_string);
 +    *members = kept;
 +    true
 +}
@@ -11469,7 +11515,7 @@ index c7f3dd5..6b2fb50 100644
  /// How many entry values the array shapes of one join may spell out between
  /// them, the shapes kept apart below them included (see
  /// [`ShapeValueBudget`]), before they are folded into one general array
-@@ -1617,6 +1683,12 @@ pub(crate) fn absorb_subsumed_shapes(types: &mut Vec<PhpType>) {
+@@ -1617,6 +1693,12 @@ pub(crate) fn absorb_subsumed_shapes(types: &mut Vec<PhpType>) {
      crate::util::retain_by_mask(types, &keep);
  }
  
@@ -11482,7 +11528,7 @@ index c7f3dd5..6b2fb50 100644
  /// Whether the keys two sealed shapes spell out already show that every
  /// array `narrower` describes is not one `wider` describes: `narrower` may
  /// hold a key `wider` does not list, or lacks one `wider` requires.
-@@ -1635,7 +1707,7 @@ pub(crate) fn keys_rule_out_nesting(narrower: &[ShapeEntry], wider: &[ShapeEntry
+@@ -1635,7 +1717,7 @@ pub(crate) fn keys_rule_out_nesting(narrower: &[ShapeEntry], wider: &[ShapeEntry
                  entry
                      .key
                      .as_deref()
