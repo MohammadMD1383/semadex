@@ -18,7 +18,7 @@ from markdown_it import MarkdownIt
 URL = "https://mohammadmd1383.github.io/semadex/"
 REPO = "https://github.com/MohammadMD1383/semadex"
 # The content of the tags with which search engines check who owns the site. Files they ask for go into site/static.
-GOOGLE = ""
+GOOGLE = "JeZ3iyoZm6JIGL20j2rtHYUq0rA6eSWtGVtq-AqjL-E"
 BING = ""
 
 root = Path(__file__).resolve().parent.parent
