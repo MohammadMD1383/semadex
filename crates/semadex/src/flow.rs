@@ -41,6 +41,7 @@ const CONSTRUCTORS: &[&str] = &["constructor", "__init__", "__construct"];
 const FUNCTION: &[&str] = &["fun", "fn", "func", "function", "def"];
 const NONE: usize = usize::MAX;
 
+#[derive(Debug, PartialEq)]
 /// How a pattern gets from a value to a part of it.
 enum Taking {
     /// `Some(x)`
@@ -674,7 +675,7 @@ impl Source {
             while from < r.end {
                 let e = self.end(from).min(r.end);
                 all.push(from..e);
-                if self.w(e) != "," {
+                if self.w(e) != "," || self.ext == "rs" {
                     break;
                 }
                 from = e + 1;
@@ -803,7 +804,8 @@ impl Source {
         for step in path {
             match step {
                 Taking::Whole => {}
-                Taking::Part => return Some(Err("part of another value")),
+                // What is around it, which is as far as the way is known.
+                Taking::Part => break,
                 Taking::Nth(n) => match self.nth(value.clone(), n) {
                     Some(r) => value = r,
                     None if which.is_none() => which = Some(n),
@@ -812,6 +814,15 @@ impl Source {
             }
         }
         Some(Ok((value, which)))
+    }
+
+    /// Rust: whether a name stands in a `use`.
+    fn imported(&self, name: usize) -> bool {
+        let mut i = name;
+        while self.ext == "rs" && self.outer[i] != NONE && self.w(self.outer[i]) == "{" && self.w(self.outer[i].wrapping_sub(1)) == "::" {
+            i = self.outer[i];
+        }
+        self.ext == "rs" && (self.begin(i)..i).any(|x| self.w(x) == "use")
     }
 
     /// Rust: `Order { price }`
@@ -876,7 +887,7 @@ impl Source {
                     }
                     Some(i + 1..end)
                 }
-                "=>" | "if" if o != NONE && self.w(o) == "{" => {
+                "=>" | "if" if o != NONE && self.w(o) == "{" && !before(&["if"]) => {
                     let word = self.match_of(o)?;
                     Some(word + 1..o)
                 }
@@ -887,6 +898,10 @@ impl Source {
                 return Some((v, path));
             }
             if o == NONE || !matches!(self.w(o), "(" | "[" | "{") || self.mate[o] == NONE {
+                return None;
+            }
+            // Statements, and not `Name { field }`.
+            if self.w(o) == "{" && !self.w(o.wrapping_sub(1)).starts_with(char::is_uppercase) {
                 return None;
             }
             path.push(match self.w(o) {
@@ -1179,7 +1194,11 @@ impl Source {
 
     /// The `if` or `match` around a block or a branch, as an expression.
     fn choice(&self, brace: usize) -> Option<(usize, usize)> {
-        let start = self.value_start(brace);
+        let mut start = self.value_start(brace);
+        // `if let Some(a) = b {`
+        while self.ext == "rs" && start > 0 && self.w(start - 1) == "=" && self.conditional(start - 1) {
+            start = (0..start - 1).rev().find(|i| matches!(self.w(*i), "if" | "while" | "match") && self.outer[*i] == self.outer[brace])?;
+        }
         let word = (start..brace).find(|i| self.outer[*i] == self.outer[brace] && matches!(self.w(*i), "if" | "match" | "when" | "try" | "unsafe"))?;
         Some((word, self.end(word)))
     }
@@ -1315,6 +1334,7 @@ impl<'a> Flow<'a> {
         let all = self.knows.used(&here)?;
         let mut all: Vec<Place> = all.iter().filter_map(|s| self.place(s)).filter(|p| *p != at).collect();
         all.dedup();
+        all.retain(|p| !self.files[p.0].imported(p.1));
         // What the program does comes before its tests.
         all.sort_by_key(|p| of_tests(&self.knows.shown(&self.files[p.0].path)));
         Ok(all)
@@ -1407,7 +1427,7 @@ impl<'a> Flow<'a> {
                     let what = if call { format!("{how} from {word}()") } else { format!("{how} from {word}") };
                     let there = self.files[to.0].clone();
                     if call && !there.is_function(to.1) {
-                        let class = to.1 > 0 && matches!(there.w(to.1 - 1), "class" | "object" | "struct" | "enum" | "record" | "interface");
+                        let class = there.ext == "rs" && word.starts_with(char::is_uppercase) || to.1 > 0 && matches!(there.w(to.1 - 1), "class" | "object" | "struct" | "enum" | "record" | "interface");
                         self.step(under, (file, t), format!("{how}: {}", if class { "a new object" } else { "what a function value returns" }), Some(word));
                         continue;
                     }
@@ -1448,7 +1468,7 @@ impl<'a> Flow<'a> {
             self.arguments(under, at, function, index, todo)?;
         } else if s.ext == "rs" && matches!(s.w(at.1.wrapping_sub(1)), "|" | ",") && (at.1..s.all.len()).find(|i| matches!(s.w(*i), "|" | "=" | ";" | "{" | "=>")).is_some_and(|i| s.w(i) == "|") && s.pattern_value(at.1).is_none() {
             self.step(under, at, "a parameter of a closure", Some(s.w(at.1).to_owned()));
-        } else if s.outer[at.1] != NONE && s.w(s.outer[at.1]) == "(" && s.mate[s.outer[at.1]] != NONE && s.w(s.mate[s.outer[at.1]] + 1) == "=>" {
+        } else if s.ext != "rs" && s.outer[at.1] != NONE && s.w(s.outer[at.1]) == "(" && s.mate[s.outer[at.1]] != NONE && s.w(s.mate[s.outer[at.1]] + 1) == "=>" {
             self.step(under, at, "a parameter of a lambda", Some(s.w(at.1).to_owned()));
         }
         let mut all = vec![at];
@@ -1493,6 +1513,7 @@ impl<'a> Flow<'a> {
                     // The default of a parameter.
                     let how = match there.w(r.start.wrapping_sub(1)) {
                         _ if p == at && parameter => "default",
+                        _ if there.ext == "rs" && there.pattern_value(p.1).is_some_and(|(_, way)| way.contains(&Taking::Part)) => "taken",
                         "in" if there.ext == "rs" => "each element",
                         "match" if there.ext == "rs" => "matched",
                         _ => "assigned",
@@ -1774,6 +1795,8 @@ mod tests {
         assert_eq!(way("rs", text, "h", false), ["16 each element is item", "  17 passed to libprint() of a library"]);
         assert_eq!(way("rs", text, "d", false), ["10 matched as big", "  12 assigned to g", "    15 passed to libread() of a library", "10 matched as other", "  13 assigned to g, as above"]);
         assert_eq!(way("rs", text, "a", false), ["6 assigned to d", "  10 matched as big", "    12 assigned to g", "      15 passed to libread() of a library", "  10 matched as other", "    13 assigned to g, as above"]);
+        let arms = "fn lex(start: char) -> Token {\n    match start {\n        'a' => { libone(start) }\n        _ if libtwo(start) => return start,\n        _ => Token { start },\n    }\n}\nfn main() {\n    lex('x');\n}\n";
+        assert_eq!(way("rs", arms, "start", true), ["9 passed to lex: a constant `'x'`"]);
         assert_eq!(way("rs", text, "z", true), ["19 a parameter of a closure `z`"]);
         assert_eq!(way("rs", text, "y", true), ["19 a parameter of a closure `y`"]);
     }
