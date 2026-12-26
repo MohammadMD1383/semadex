@@ -73,7 +73,7 @@ fn is_synthetic_function_type(name: &str) -> bool {
 
 /// What kind of declaration a missing name needs.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum Wanted {
+pub(crate) enum Wanted {
     /// A type name.
     Classifier,
     /// A name on its own in an expression: a class, function or property
@@ -405,7 +405,12 @@ fn missing_name(
 }
 
 /// The qualified names an import could bring `name` in by.
-fn importable(db: &RootDatabase, file: SourceFile, name: Name, wanted: &Wanted) -> Vec<String> {
+pub(crate) fn importable(
+    db: &RootDatabase,
+    file: SourceFile,
+    name: Name,
+    wanted: &Wanted,
+) -> Vec<String> {
     let own_package = hir::file_item_tree(db, file).package.clone();
     let mut qualified = Vec::new();
     for package in hir::packages_declaring(db, file, name) {

@@ -1005,6 +1005,37 @@ fn files_tell_what_they_use() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// semadex: `semadex/shape` finds and replaces code in the files asked about.
+#[test]
+fn code_is_found_and_replaced_by_its_shape() {
+    let root = workspace("shape");
+    let file = root.join("src/main/kotlin/app/Shapes.kt");
+    std::fs::write(&file, "package app\nfun top(a: Int) = 1\nval x = top(2)\n").unwrap();
+    let mut client = Client::start(&root);
+    client.wait_for_load(1);
+    let ask = |more: serde_json::Value| {
+        let mut params = json!({ "uris": [uri(&root.join("None.kt")), uri(&file)] });
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        params
+    };
+    let range = json!({
+        "start": { "line": 2, "character": 8 },
+        "end": { "line": 2, "character": 14 },
+    });
+    let answer = client.request("semadex/shape", ask(json!({ "pattern": "top($a)" })));
+    let place = json!({ "range": range, "meanings": [["top", "app.top"]] });
+    assert_eq!(answer["files"][0]["places"], json!([place]));
+    let new = ask(json!({ "pattern": "top($a)", "new": "$a + 1" }));
+    let answer = client.request("semadex/shape", new);
+    let edit = json!({ "range": range, "newText": "2 + 1" });
+    assert_eq!(answer["files"][0]["edits"], json!([edit]));
+    let answer = client.request("semadex/shape", ask(json!({ "pattern": "top(" })));
+    assert!(answer["error"].as_str().unwrap().contains("no expression"));
+    client.shut_down();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// semadex: what `semadex/javaStubs` writes, and that asking again only
 /// touches what changed.
 #[test]

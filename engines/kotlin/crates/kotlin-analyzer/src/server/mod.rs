@@ -27,6 +27,7 @@ mod progress;
 mod pull_diagnostics;
 mod semantic_tokens;
 mod settings;
+mod shape;
 #[cfg(test)]
 mod tests;
 mod uses;
@@ -2642,6 +2643,7 @@ const KNOWN_METHODS: &[&str] = &[
     "textDocument/diagnostic",
     "workspace/diagnostic",
     java_stubs::METHOD,
+    shape::METHOD,
     uses::METHOD,
     "workspace/executeCommand",
     "workspace/willRenameFiles",

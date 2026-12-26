@@ -123,8 +123,19 @@ pub enum CoreTask {
     AffectedTests,
     Coverage,
     Profile,
+    /// Code by its shape.
+    Find,
+    Replace,
     /// Of every language, so it is no plugin's.
     Duplicates,
+}
+
+impl CoreTask {
+    /// Whether it runs programs of the project, which see the caller's environment, or needs no engine. The
+    /// others ask an engine that is loaded already.
+    pub fn is_of_caller(self) -> bool {
+        matches!(self, CoreTask::Coverage | CoreTask::Profile | CoreTask::Duplicates)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -362,7 +373,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
     }
     for t in &p.tasks {
         if t.core.is_some_and(|c| c == CoreTask::Duplicates || t.engine.is_none()) {
-            return Err(bad(format!("task `{}`: `core` takes \"dependencies\", \"unused\" or \"affected-tests\", and needs an engine", t.name)));
+            return Err(bad(format!("task `{}`: `core` is a task that semadex does itself, such as \"unused\", and needs an engine", t.name)));
         }
         match &t.engine {
             None if t.command.is_empty() => return Err(bad(format!("task `{}` has no command", t.name))),

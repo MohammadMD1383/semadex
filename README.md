@@ -193,6 +193,19 @@ Questions about the packages of a project, its libraries, or any jar or Maven co
 | `mappings` | names of obfuscated code, one or all in a stack trace, from Tiny, ProGuard, SRG and TSRG files |
 | `check-mods` | errors in the metadata of Minecraft mods: Fabric, Quilt, Forge, NeoForge and mixins |
 
+`run find '$a.equals(null)'` lists code by its shape, however it is laid out, in both languages. `$a` is one expression,
+type, statement or name, and `$$$a` any number of arguments, statements, members or parameters; the same name twice means the
+same code twice. `run replace '$a.equals(null)' '$a == null'` shows what it would change, and with `--apply` writes it, with
+imports and parentheses as needed, and reports new errors.
+
+- Names mean what they mean in the project: `List<$t>` tells `java.util.List` from another `List`. A name written with its
+  package, or `--at FILE:LINE`, settles which one. `Objects.hash($a)` also finds `hash(a)` where it is imported.
+- `--where a=String` keeps places where `$a` has that type or one below it. In Kotlin only `String?` includes what may be `null`.
+- A file or folder after the pattern limits it. Statements of Java want their semicolon. Annotations and modifiers of a
+  declaration may be left out. A place where a comment or a value would be lost is named and left as it is.
+- In Kotlin `f($a, $b)` also finds `f(1) { }`; arguments with a name are found by `f(name = $a)` or `f($$$a)`. In a string
+  `$a` stays Kotlin's; `"${$a}"` has a placeholder.
+
 ## How much `check` finds in Java and Kotlin
 
 `scripts/compare-check.py` plants random mistakes in a real project (a wrong argument, a missing import, another

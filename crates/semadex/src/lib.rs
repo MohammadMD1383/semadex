@@ -21,6 +21,7 @@ pub mod render;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod shape;
 pub mod skill;
 pub mod stubs;
 pub mod tasks;
