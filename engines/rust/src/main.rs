@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The Rust release that ridx is built with and runs inside. Projects keep their own.
-pub const TOOLCHAIN: &str = "1.100.0";
+pub const TOOLCHAIN: &str = include_str!("../toolchain").trim_ascii();
 /// The token of the only progress the core hears about.
 const LOADING: &str = "rust-engine/load";
 /// How many re-exports of a name are looked into.

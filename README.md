@@ -356,7 +356,7 @@ Known gaps:
 
 ## Rust
 
-Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.100.0
+Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.101.0
 with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
 
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
@@ -444,7 +444,7 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   ```
 
   Each build has an index of its own in `target`, which takes as long as the first one. For another platform,
-  `rustup target add` is needed once for the project's toolchain and once with `--toolchain 1.100.0`; answers say
+  `rustup target add` is needed once for the project's toolchain and once with `--toolchain 1.101.0`; answers say
   which one is missing. Without `builds`, usages and renames name the places in code that is left out.
 
 Known gaps:
@@ -455,8 +455,8 @@ Known gaps:
   are not known at the new place. The refusal has the compiler's words.
 - The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
   itself with the arguments it gets.
-- Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
-  1.100 knows the unstable features they use.
+- Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
+  that version knows the unstable features they use. The plugin moves on with each release of Rust.
 
 ## Licence
 

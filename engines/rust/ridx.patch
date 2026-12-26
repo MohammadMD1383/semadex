@@ -1,3 +1,296 @@
+diff --git a/crates/ridx-driver/src/macro_extract.rs b/crates/ridx-driver/src/macro_extract.rs
+index 71eb5c4..da77c1a 100644
+--- a/crates/ridx-driver/src/macro_extract.rs
++++ b/crates/ridx-driver/src/macro_extract.rs
+@@ -16,8 +16,8 @@ use std::collections::HashMap;
+ use ridx_format::{IndexWriter, MacroDelim, MacroEdition, RawMacroDef, MACRO_FLAG_BUILTIN, MACRO_FLAG_EXPORTED, MACRO_FLAG_LOCAL_INNER, MACRO_FLAG_MACRO_RULES};
+ use rustc_ast::ast::MacroDef;
+ use rustc_ast::token::Delimiter;
+-use rustc_hir::attrs::AttributeKind;
+-use rustc_hir::{self as hir, Attribute};
++use rustc_attr_ir::{Attribute, AttributeKind};
++use rustc_hir as hir;
+ use rustc_metadata::creader::{CStore, LoadedMacro};
+ use rustc_middle::ty::TyCtxt;
+ use rustc_span::def_id::{DefId, LocalDefId};
+diff --git a/crates/ridx-driver/src/main.rs b/crates/ridx-driver/src/main.rs
+index f319cc5..30667ec 100644
+--- a/crates/ridx-driver/src/main.rs
++++ b/crates/ridx-driver/src/main.rs
+@@ -15,6 +15,7 @@
+ extern crate rustc_abi;
+ extern crate rustc_ast;
+ extern crate rustc_ast_pretty;
++extern crate rustc_attr_ir;
+ extern crate rustc_driver;
+ extern crate rustc_hir;
+ extern crate rustc_interface;
+@@ -227,7 +228,7 @@ pub fn run_driver_with_env(mut args: Vec<String>, env: DriverEnv) -> Result<(),
+     let is_query = args.iter().any(|a| a == "-vV" || a == "-V" || a == "--version" || a == "-h" || a == "--help" || a == "--print" || a.starts_with("--print="));
+ 
+     if is_query {
+-        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut NoopCallbacks));
++        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(&args, &mut NoopCallbacks));
+         return res.map_err(|_| ());
+     }
+ 
+@@ -250,7 +251,7 @@ fn compile_crate(mut args: Vec<String>, mut env: DriverEnv) -> Result<(), ()> {
+     }
+     let build_script = matches!(crate_name_arg, Some("build_script_build" | "build_script_main"));
+     if build_script && !local_package {
+-        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut NoopCallbacks));
++        let res = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(&args, &mut NoopCallbacks));
+         return res.map_err(|_| ());
+     }
+ 
+@@ -281,7 +282,7 @@ fn compile_crate(mut args: Vec<String>, mut env: DriverEnv) -> Result<(), ()> {
+ 
+ #[allow(clippy::result_unit_err)]
+ pub fn run_with_callbacks<C: Callbacks + Send>(args: &[String], callbacks: &mut C) -> Result<(), ()> {
+-    let res = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(args, callbacks));
++    let res = rustc_driver::catch_fatal_errors(|| rustc_driver::compiler_entrypoint(args, callbacks));
+     res.map_err(|_| ())
+ }
+ 
+diff --git a/crates/ridx-driver/src/notes.rs b/crates/ridx-driver/src/notes.rs
+index 1bf0753..df031a8 100644
+--- a/crates/ridx-driver/src/notes.rs
++++ b/crates/ridx-driver/src/notes.rs
+@@ -14,7 +14,7 @@
+ 
+ use super::*;
+ use ridx_format::{raw_names, RawNote, NOTE_CALL_ARGS, NOTE_LAYOUT};
+-use rustc_middle::ty::{GenericArgsRef, Ty, TypingEnv};
++use rustc_middle::ty::{GenericArgs, Ty, TypingEnv};
+ 
+ /// `ty` printed with its paths cut to their last segment, as rust-analyzer prints types; closures as `{closure}`.
+ pub(crate) fn short_ty<'tcx>(ty: Ty<'tcx>) -> String {
+@@ -26,7 +26,7 @@ pub(crate) fn short_ty<'tcx>(ty: Ty<'tcx>) -> String {
+ 
+ /// `` `T` = `String`, `A` = `Global` `` for a call of `def_id` with `args`; `None` when it has no type or const
+ /// parameters (lifetimes and `Self` are not listed) or an argument is not known.
+-pub(crate) fn call_args_text<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, args: GenericArgsRef<'tcx>) -> Option<String> {
++pub(crate) fn call_args_text<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, args: GenericArgs<'tcx>) -> Option<String> {
+     if args.is_empty() || args.has_infer() || args.references_error() {
+         return None;
+     }
+@@ -69,7 +69,7 @@ pub(crate) fn layout_text<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<
+     let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         let layout = tcx.layout_of(env.as_query_input(ty)).ok()?;
+         let drops = ty.needs_drop(tcx, env);
+-        Some((layout.size.bytes(), layout.align.abi.bytes(), drops))
++        Some((layout.size.bytes(), layout.align.bytes(), drops))
+     }))
+     .ok()
+     .flatten()?;
+diff --git a/crates/ridx-driver/src/owner.rs b/crates/ridx-driver/src/owner.rs
+index 3efc127..516b6da 100644
+--- a/crates/ridx-driver/src/owner.rs
++++ b/crates/ridx-driver/src/owner.rs
+@@ -11,7 +11,7 @@
+ //! Canonical owner type and generic trait bound resolution for `.ridx` format v3.
+ 
+ use crate::item_path::item_path;
+-use rustc_middle::ty::TyCtxt;
++use rustc_middle::ty::{CallerBoundsIterator, TyCtxt};
+ 
+ /// Resolves the canonical owner path string for an inferred expression or pattern type.
+ ///
+@@ -71,7 +71,7 @@ pub fn resolve_owner_from_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: rustc_middle::ty::Ty<'
+ pub fn resolve_owner_from_param<'tcx>(tcx: TyCtxt<'tcx>, param_ty: rustc_middle::ty::ParamTy, param_env: rustc_middle::ty::ParamEnv<'tcx>) -> Option<String> {
+     let mut candidate_traits = Vec::new();
+ 
+-    for clause in param_env.caller_bounds() {
++    for clause in param_env.caller_bounds().all_clauses(tcx).iter() {
+         if let rustc_middle::ty::ClauseKind::Trait(trait_pred) = clause.kind().skip_binder() {
+             let self_ty = trait_pred.self_ty();
+             if let rustc_middle::ty::TyKind::Param(p) = self_ty.kind() {
+diff --git a/crates/ridx-driver/src/tests/macro_defs.rs b/crates/ridx-driver/src/tests/macro_defs.rs
+index 35f629c..6bebc65 100644
+--- a/crates/ridx-driver/src/tests/macro_defs.rs
++++ b/crates/ridx-driver/src/tests/macro_defs.rs
+@@ -255,7 +255,7 @@ pub fn passthrough_pm(input: TokenStream) -> TokenStream {
+     let probe_src = temp_dir.join("probe_sys_g8.rs");
+     fs::write(&probe_src, "pub fn noop() {}\n").unwrap();
+     let mut chk = SysrootG8Check(false);
+-    rustc_driver::run_compiler(
++    rustc_driver::compiler_entrypoint(
+         &[
+             "rustc".into(),
+             probe_src.to_str().unwrap().into(),
+diff --git a/crates/ridx-driver/src/tests/uses_and_vis.rs b/crates/ridx-driver/src/tests/uses_and_vis.rs
+index 22c19e9..64af043 100644
+--- a/crates/ridx-driver/src/tests/uses_and_vis.rs
++++ b/crates/ridx-driver/src/tests/uses_and_vis.rs
+@@ -247,7 +247,7 @@ pub fn scoped_fn() -> u32 {
+     let probe_src = temp_dir.join("probe_sys.rs");
+     fs::write(&probe_src, "pub fn noop() {}\n").unwrap();
+     let mut chk = SysrootG7Check(false);
+-    rustc_driver::run_compiler(
++    rustc_driver::compiler_entrypoint(
+         &[
+             "rustc".into(),
+             probe_src.to_str().unwrap().into(),
+diff --git a/crates/ridx-driver/src/ty_lower/bounds.rs b/crates/ridx-driver/src/ty_lower/bounds.rs
+index a33fa8e..f922c73 100644
+--- a/crates/ridx-driver/src/ty_lower/bounds.rs
++++ b/crates/ridx-driver/src/ty_lower/bounds.rs
+@@ -35,7 +35,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             match pred.skip_binder() {
+                 ty::ExistentialPredicate::Trait(tr) => {
+                     let trait_def = self.lower_def(tr.def_id, writer);
+-                    let (args, exprs) = self.lower_generic_args(tr.args, writer);
++                    let (args, exprs) = self.lower_generic_args(tr.args.as_slice(), writer);
+                     owned_bounds.push(OwnedBound { trait_did: tr.def_id, trait_def, args, exprs, assocs: Vec::new(), is_maybe: false });
+                 }
+                 ty::ExistentialPredicate::AutoTrait(auto_did) => {
+@@ -63,7 +63,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let trait_ref = alias_ty.trait_ref(self.tcx);
+                     let trait_def = self.lower_def(trait_ref.def_id, writer);
+                     let self_ty = self.lower_ty(alias_ty.self_ty(), writer);
+-                    let trait_args_slice = if trait_ref.args.len() > 1 { &trait_ref.args[1..] } else { &[] };
++                    let trait_args_slice = if trait_ref.args.len() > 1 { &trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (owned_args, exprs) = self.lower_generic_args(trait_args_slice, writer);
+                     let raw_args = build_raw_generic_args(&owned_args, &exprs);
+                     writer.intern_ty(RawTy::Assoc { trait_def, name: name.as_str(), self_ty, trait_args: &raw_args })
+@@ -87,7 +87,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+         }
+     }
+ 
+-    fn lower_item_bounds_as_opaque(&mut self, def_id: DefId, args: ty::GenericArgsRef<'tcx>, writer: &mut IndexWriter) -> TyId {
++    fn lower_item_bounds_as_opaque(&mut self, def_id: DefId, args: ty::GenericArgs<'tcx>, writer: &mut IndexWriter) -> TyId {
+         if self.alias_stack.contains(&def_id) {
+             return writer.intern_ty(RawTy::Unknown);
+         }
+@@ -110,7 +110,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                         continue;
+                     }
+                     let trait_def = self.lower_def(trait_did, writer);
+-                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args[1..] } else { &[] };
++                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (b_args, exprs) = self.lower_generic_args(args_slice, writer);
+                     owned_bounds.push(OwnedBound { trait_did, trait_def, args: b_args, exprs, assocs: Vec::new(), is_maybe });
+                 }
+diff --git a/crates/ridx-driver/src/ty_lower/generics.rs b/crates/ridx-driver/src/ty_lower/generics.rs
+index 68d1227..0993854 100644
+--- a/crates/ridx-driver/src/ty_lower/generics.rs
++++ b/crates/ridx-driver/src/ty_lower/generics.rs
+@@ -157,7 +157,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let flags = base_flags | if is_pos { 0 } else { WHERE_FLAG_NEGATIVE };
+                     let lhs_ty = self.lower_ty(tp.self_ty(), writer);
+                     let trait_def = self.lower_def(trait_did, writer);
+-                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args[1..] } else { &[] };
++                    let args_slice = if tp.trait_ref.args.len() > 1 { &tp.trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (args, exprs) = self.lower_generic_args(args_slice, writer);
+                     owned_preds.push(OwnedPred::TraitBound { lhs_ty, trait_def, args, exprs, flags });
+                 }
+@@ -165,7 +165,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let trait_did = hp.trait_ref.def_id;
+                     let lhs_ty = self.lower_ty(hp.self_ty(), writer);
+                     let trait_def = self.lower_def(trait_did, writer);
+-                    let args_slice = if hp.trait_ref.args.len() > 1 { &hp.trait_ref.args[1..] } else { &[] };
++                    let args_slice = if hp.trait_ref.args.len() > 1 { &hp.trait_ref.args.as_slice()[1..] } else { &[] };
+                     let (args, exprs) = self.lower_generic_args(args_slice, writer);
+                     owned_preds.push(OwnedPred::TraitBound { lhs_ty, trait_def, args, exprs, flags: base_flags | WHERE_FLAG_CONST });
+                 }
+@@ -175,7 +175,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                             let self_ty = self.lower_ty(pp.projection_term.self_ty(), writer);
+                             let trait_did = self.tcx.parent(assoc_did);
+                             let trait_def = self.lower_def(trait_did, writer);
+-                            let args_slice = if pp.projection_term.args.len() > 1 { &pp.projection_term.args[1..] } else { &[] };
++                            let args_slice = if pp.projection_term.args.len() > 1 { &pp.projection_term.args.as_slice()[1..] } else { &[] };
+                             let (args, exprs) = self.lower_generic_args(args_slice, writer);
+                             let rhs_ty = pp.term.as_type().map(|t| self.lower_ty(t, writer));
+                             owned_preds.push(OwnedPred::ProjectionEq { self_ty, trait_def, args, exprs, assoc_name: sym.to_string(), rhs_ty, flags: base_flags });
+@@ -220,7 +220,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                     let ty_or_default = if has_default && !is_self { Some(self.lower_ty(self.tcx.type_of(p.def_id).skip_binder(), writer)) } else { None };
+                     owned_params.push(OwnedParam { def_index, name: p.name.to_string(), param_idx, kind: GenericParamKind::Type, ty_or_default, flags });
+                 }
+-                ty::GenericParamDefKind::Const { has_default } => {
++                ty::GenericParamDefKind::Const { has_default, .. } => {
+                     let flags = if has_default { GENERIC_PARAM_FLAG_HAS_DEFAULT } else { 0 };
+                     let const_ty = self.lower_ty(self.tcx.type_of(p.def_id).skip_binder(), writer);
+                     owned_params.push(OwnedParam { def_index, name: p.name.to_string(), param_idx, kind: GenericParamKind::Const, ty_or_default: Some(const_ty), flags });
+diff --git a/crates/ridx-driver/src/ty_lower/impls.rs b/crates/ridx-driver/src/ty_lower/impls.rs
+index dfed197..37341aa 100644
+--- a/crates/ridx-driver/src/ty_lower/impls.rs
++++ b/crates/ridx-driver/src/ty_lower/impls.rs
+@@ -41,7 +41,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             let hdr = self.tcx.impl_trait_header(impl_did);
+             let tr = hdr.trait_ref.skip_binder();
+             let t_def = self.lower_def(tr.def_id, writer);
+-            let args_after_self = if tr.args.is_empty() { &[][..] } else { &tr.args[1..] };
++            let args_after_self = if tr.args.is_empty() { &[][..] } else { &tr.args.as_slice()[1..] };
+             let (oa, ex) = self.lower_generic_args(args_after_self, writer);
+             let mut fl = IMPL_FLAG_TRAIT;
+             match hdr.polarity {
+diff --git a/crates/ridx-driver/src/ty_lower/mod.rs b/crates/ridx-driver/src/ty_lower/mod.rs
+index c3651e3..1d05146 100644
+--- a/crates/ridx-driver/src/ty_lower/mod.rs
++++ b/crates/ridx-driver/src/ty_lower/mod.rs
+@@ -23,7 +23,6 @@ use std::collections::HashMap;
+ 
+ use crate::item_path::{compiler_path, item_path};
+ use ridx_format::{FloatTyWidth, FnAbiKind, IndexWriter, IntTyWidth, RawGenericArg, RawTy, RawTyDef, TyDefId, TyId, TyMutability, UintTyWidth, LIFETIME_ELIDED, LIFETIME_STATIC};
+-use rustc_middle::ty::consts::ConstExt;
+ use rustc_middle::ty::{self, FloatTy, IntTy, Mutability, Ty, TyCtxt, TyKind, UintTy};
+ use rustc_span::def_id::{CrateNum, DefId};
+ 
+@@ -129,13 +128,13 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             }
+             TyKind::Adt(adt_def, args) => {
+                 let def = self.lower_def(adt_def.did(), writer);
+-                let (owned_args, exprs) = self.lower_generic_args(args, writer);
++                let (owned_args, exprs) = self.lower_generic_args(args.as_slice(), writer);
+                 let raw_args = build_raw_generic_args(&owned_args, &exprs);
+                 writer.intern_ty(RawTy::Adt { def, args: &raw_args })
+             }
+             TyKind::FnDef(did, args) => {
+                 let def = self.lower_def(did, writer);
+-                let (owned_args, exprs) = self.lower_generic_args(args.skip_binder(), writer);
++                let (owned_args, exprs) = self.lower_generic_args(args.skip_binder().as_slice(), writer);
+                 let raw_args = build_raw_generic_args(&owned_args, &exprs);
+                 writer.intern_ty(RawTy::FnDef { def, args: &raw_args })
+             }
+diff --git a/crates/ridx-driver/src/ty_lower/uses.rs b/crates/ridx-driver/src/ty_lower/uses.rs
+index e7f6e56..431980f 100644
+--- a/crates/ridx-driver/src/ty_lower/uses.rs
++++ b/crates/ridx-driver/src/ty_lower/uses.rs
+@@ -15,6 +15,7 @@
+ use std::collections::HashMap;
+ 
+ use ridx_format::{IndexWriter, ItemVis, RawUse, TyDefId, UseOwner, UsePrimTy, USE_FLAG_EXTERN_CRATE, USE_FLAG_GLOB, USE_FLAG_PRELUDE, USE_FLAG_REEXPORT, USE_FLAG_UNDERSCORE};
++use rustc_attr_ir::{Attribute, AttributeKind};
+ use rustc_hir as hir;
+ use rustc_hir::def::{DefKind, Res};
+ use rustc_middle::middle::resolve::{ModChild, Reexport};
+@@ -22,7 +23,7 @@ use rustc_middle::ty::{self, FloatTy, IntTy, TyCtxt, UintTy};
+ use rustc_span::def_id::{CrateNum, DefId, LocalDefId, CRATE_DEF_ID, LOCAL_CRATE};
+ use rustc_span::edition::Edition;
+ use rustc_span::hygiene::{AstPass, ExpnKind};
+-use rustc_span::symbol::{kw, sym, Ident};
++use rustc_span::symbol::{kw, Ident};
+ 
+ use super::fields::def_visibility;
+ use super::TcxTypeLowerer;
+@@ -207,7 +208,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+                             flags |= USE_FLAG_GLOB;
+                             let is_prelude = owner == UseOwner::CrateRoot
+                                 && (matches!(item.span.ctxt().outer_expn_data().kind, ExpnKind::AstPass(AstPass::StdImports))
+-                                    || tcx.hir_attrs(item.hir_id()).iter().any(|a| a.has_name(sym::prelude_import)));
++                                    || tcx.hir_attrs(item.hir_id()).iter().any(|a| matches!(a, Attribute::Parsed(AttributeKind::PreludeImport))));
+                             if is_prelude {
+                                 flags |= USE_FLAG_PRELUDE;
+                             }
+@@ -277,7 +278,7 @@ impl<'tcx, 'a> TcxTypeLowerer<'tcx, 'a> {
+             }
+         }
+ 
+-        let no_implicit_prelude = tcx.hir_attrs(hir::CRATE_HIR_ID).iter().any(|a| a.has_name(sym::no_implicit_prelude));
++        let no_implicit_prelude = tcx.hir_attrs(hir::CRATE_HIR_ID).iter().any(|a| matches!(a, Attribute::Parsed(AttributeKind::NoImplicitPrelude)));
+         if !emitted_prelude && !no_implicit_prelude {
+             if let Some(prelude_did) = std_imports_cnum.and_then(|c| resolve_edition_prelude_did(tcx, c)) {
+                 let target_def = self.lower_def(prelude_did, writer);
 diff --git a/crates/ridx-format/src/large_unit.rs b/crates/ridx-format/src/large_unit.rs
 index 54890f8..d85a84d 100644
 --- a/crates/ridx-format/src/large_unit.rs
@@ -1557,3 +1850,12 @@ index 50fdffb..5c9e53a 100644
  }
  
  struct RootState {
+diff --git a/rust-toolchain.toml b/rust-toolchain.toml
+index bc68590..ca48129 100644
+--- a/rust-toolchain.toml
++++ b/rust-toolchain.toml
+@@ -1,3 +1,3 @@
+ [toolchain]
+-channel = "1.100.0"
++channel = "1.101.0"
+ components = ["rustfmt", "clippy", "rustc-dev", "llvm-tools-preview", "rust-src"]

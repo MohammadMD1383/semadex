@@ -25,9 +25,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: plugins/rust/bin
-          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh') }}
+          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh', 'engines/rust/toolchain') }}
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: rustup toolchain install 1.100.0 --profile minimal --component rust-src,rustc-dev,llvm-tools
+      - run: rustup toolchain install "$(cat engines/rust/toolchain)" --profile minimal --component rust-src,rustc-dev,llvm-tools
       - if: steps.bin.outputs.cache-hit != 'true'
         run: scripts/build-engines.sh rust
       # At once, so that a failing test doesn't lose them.

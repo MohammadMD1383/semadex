@@ -577,7 +577,7 @@ fn lines_that_no_test_runs_are_told() {
     let mut e = Engine::on(&[
         ("Cargo.toml", "[package]\nname = \"runs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         // The one with the LLVM tools, which `build-engines.sh` adds.
-        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\n"),
+        ("rust-toolchain.toml", &format!("[toolchain]\nchannel = \"{}\"\n", include_str!("../toolchain").trim())),
         ("src/lib.rs", "pub fn half(n: u32) -> Option<u32> {\n    if n % 2 == 1 {\n        return None;\n    }\n    Some(n / 2)\n}\n"),
         ("src/main.rs", "fn main() {\n    println!(\"{:?}\", runs::half(3));\n}\n"),
         ("tests/it.rs", "#[test]\nfn even() {\n    assert_eq!(runs::half(4), Some(2));\n}\n"),

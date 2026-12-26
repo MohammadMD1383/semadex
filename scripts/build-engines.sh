@@ -14,7 +14,7 @@ build() { # folder of the engine, plugin, program
 build_rust() {
     # ridx reads the compiler's own data, so it is built with and runs with exactly this compiler.
     # Projects keep the toolchain they have.
-    v=1.100.0
+    v=$(cat engines/rust/toolchain)
     rustup toolchain install $v --profile minimal --component rustc-dev,rust-src,llvm-tools
     engines/rust/fetch.sh
     (cd engines/rust/ridx && cargo +$v build --release --locked -p ridx &&
