@@ -100,6 +100,13 @@ when = "Cargo.toml"
 command = ["cargo", "tree"]
 show = true
 
+# Those with a newer version, also one that `Cargo.toml` doesn't allow.
+[[task]]
+name = "outdated"
+when = "Cargo.toml"
+command = ["cargo", "update", "--dry-run", "--verbose"]
+show = true
+
 [[task]]
 name = "clean"
 when = "Cargo.toml"

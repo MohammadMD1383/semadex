@@ -337,7 +337,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   and through programs that a test starts.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
-  items it leaves out because a line with their name could not be followed.
+  items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
+  that neither the code of their package nor a macro mentions. `run outdated` lists crates with a newer version.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a

@@ -179,6 +179,138 @@ fn packages(root: &Path) -> Vec<Value> {
     known["packages"].as_array().cloned().unwrap_or_default()
 }
 
+/// A line of a `Cargo.toml` that asks for a crate.
+pub struct Dependency {
+    pub manifest: PathBuf,
+    pub line: usize,
+    pub name: String,
+    /// It asks for features, which is a reason to have it without naming it.
+    pub features: bool,
+}
+
+/// Dependencies that no Rust file and no text of their package names, not even in a comment, and no macro that
+/// it may call.
+pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
+    // With the crates themselves, whose names may differ from those of their packages.
+    let o = command("cargo")
+        .args(["metadata", "--all-features", "--offline", "--format-version=1", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .stderr(Stdio::null())
+        .output();
+    let known: Value = o.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    let all = known["packages"].as_array().map_or(&[][..], Vec::as_slice);
+    let members = known["workspace_members"].as_array().map_or(&[][..], Vec::as_slice);
+    let nodes = known["resolve"]["nodes"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut written: HashMap<&str, String> = HashMap::new();
+    let mut out = Vec::new();
+    for p in all.iter().filter(|p| members.contains(&p["id"])) {
+        let Some(manifest) = p["manifest_path"].as_str().map(PathBuf::from) else { continue };
+        let Ok(toml) = std::fs::read_to_string(&manifest) else { continue };
+        let folder = manifest.parent().unwrap_or(root);
+        let mut words: HashSet<String> = HashSet::new();
+        for f in crate::text::files_below(folder).filter(|f| f.extension().is_some_and(|e| e == "rs" || e == "md")) {
+            let nearest = f.ancestors().skip(1).find(|d| d.join("Cargo.toml").is_file());
+            if nearest == Some(folder)
+                && let Ok(t) = std::fs::read_to_string(&f)
+            {
+                words.extend(t.split(|c: char| !crate::text::is_name_char(c)).filter(|w| !w.is_empty()).map(str::to_owned));
+            }
+        }
+        let resolved = nodes.iter().find(|n| n["id"] == p["id"]).and_then(|n| n["deps"].as_array()).map_or(&[][..], Vec::as_slice);
+        let switched: Vec<&str> = p["features"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, v)| v.as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        let mut macros: Option<Vec<&str>> = None;
+        for d in p["dependencies"].as_array().into_iter().flatten() {
+            let Some(package) = d["name"].as_str() else { continue };
+            let name = d["rename"].as_str().unwrap_or(package);
+            // Its own feature switches it, or passes one on to it.
+            let by_feature = |f: &&str| {
+                let f = f.trim_start_matches("dep:");
+                f.split(['/', '?']).next() == Some(name)
+            };
+            if switched.iter().any(by_feature) || d["optional"] == true {
+                continue;
+            }
+            let found = resolved.iter().filter_map(|r| {
+                let of = all.iter().find(|p| p["id"] == r["pkg"])?;
+                (of["name"] == package).then_some((r["name"].as_str()?, of))
+            });
+            let found: Vec<(&str, &Value)> = found.collect();
+            // One that is not here can't be judged; one for a C library is linked without a word.
+            if found.is_empty()
+                || found.iter().any(|(n, of)| words.contains(*n) || of["links"].is_string())
+                || words.contains(&name.replace('-', "_"))
+            {
+                continue;
+            }
+            let ignored = |tool: &str| p["metadata"][tool]["ignored"].as_array().is_some_and(|l| l.iter().any(|i| i == name));
+            if ignored("cargo-machete") || ignored("cargo-udeps") || ignored("cargo-shear") {
+                continue;
+            }
+            let asks = |l: &str| {
+                let l = l.trim();
+                let key = l.trim_start_matches(['"', '\'']).strip_prefix(name).map(|r| r.trim_start_matches(['"', '\'']).trim_start());
+                key.is_some_and(|r| r.starts_with(['=', '.'])) || l.ends_with(&format!("dependencies.{name}]"))
+            };
+            if macros.is_none() {
+                macros = Some(macros_below(p["id"].as_str().unwrap_or(""), all, nodes, &mut written));
+            }
+            if macros.iter().flatten().any(|m| found.iter().any(|(n, _)| is_written(&written[m], n)) || is_written(&written[m], name)) {
+                continue;
+            }
+            let Some(line) = toml.lines().position(asks) else { continue };
+            if out.iter().any(|o: &Dependency| o.manifest == manifest && o.line == line + 1) {
+                continue;
+            }
+            let features = d["features"].as_array().is_some_and(|f| !f.is_empty());
+            out.push(Dependency { manifest: manifest.clone(), line: line + 1, name: name.to_owned(), features });
+        }
+    }
+    out
+}
+
+/// The packages with procedural macros that a package can reach; `written` gets their code.
+fn macros_below<'a>(of: &'a str, all: &'a [Value], nodes: &'a [Value], written: &mut HashMap<&'a str, String>) -> Vec<&'a str> {
+    let (mut todo, mut seen, mut out) = (vec![of], HashSet::new(), Vec::new());
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let deps = nodes.iter().find(|n| n["id"] == id).and_then(|n| n["dependencies"].as_array());
+        todo.extend(deps.into_iter().flatten().filter_map(Value::as_str));
+        let Some(p) = all.iter().find(|p| p["id"] == id) else { continue };
+        let is_macro = |t: &Value| t["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "proc-macro"));
+        if id == of || !p["targets"].as_array().into_iter().flatten().any(is_macro) {
+            continue;
+        }
+        out.push(id);
+        written.entry(id).or_insert_with(|| {
+            let folder = p["manifest_path"].as_str().and_then(|m| Path::new(m).parent()).unwrap_or(Path::new("/nowhere")).join("src");
+            let rust = crate::text::files_below(&folder).filter(|f| f.extension().is_some_and(|e| e == "rs"));
+            rust.filter_map(|f| std::fs::read_to_string(f).ok()).collect()
+        });
+    }
+    out
+}
+
+/// Whether the code of a macro writes the name of a crate: `::serde::`, `extern crate serde`, `"serde"`.
+fn is_written(code: &str, name: &str) -> bool {
+    let under = name.replace('-', "_");
+    [name, &under].iter().any(|n| {
+        code.match_indices(*n).any(|(i, _)| {
+            let (before, after) = (&code[..i], &code[i + n.len()..]);
+            let is_path = |b: &str| b.strip_suffix("::").is_some_and(|b| !b.ends_with(|c: char| crate::text::is_name_char(c) || c == '>'));
+            !after.starts_with(crate::text::is_name_char)
+                && (is_path(before) || before.ends_with("extern crate ") || before.ends_with('"') && after.starts_with('"'))
+        })
+    })
+}
+
 /// Folders of the packages in the workspace at `root`.
 pub fn members(root: &Path) -> HashSet<PathBuf> {
     packages(root).iter().filter_map(|p| Path::new(p["manifest_path"].as_str()?).parent().map(Path::to_owned)).collect()

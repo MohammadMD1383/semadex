@@ -610,7 +610,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     for f in &g.unread {
         e.left_out(&format!("{} could not be read", shown(e, f)));
     }
-    if unused { Ok(g.unused(e, &paths, public)) } else { g.affected(e, &w.root, &paths, since.as_deref()) }
+    if unused { Ok(g.unused(e, &w.root, &paths, public)) } else { g.affected(e, &w.root, &paths, since.as_deref()) }
 }
 
 fn shown(e: &Engine, f: &Path) -> String {
@@ -618,7 +618,7 @@ fn shown(e: &Engine, f: &Path) -> String {
 }
 
 impl Graph {
-    fn unused(&self, e: &Engine, paths: &[PathBuf], public: bool) -> Value {
+    fn unused(&self, e: &Engine, root: &Path, paths: &[PathBuf], public: bool) -> Value {
         let all = 0..self.nodes.len();
         let private: HashSet<PathBuf> = self.targets.iter().filter(|t| !t.published).map(|t| t.package.clone()).collect();
         // Others may use what a published library offers.
@@ -691,6 +691,16 @@ impl Graph {
                 text.push(String::new());
             }
         }
+        let mut idle = cargo::unnamed_dependencies(root);
+        idle.retain(|d| paths.is_empty() || paths.iter().any(|p| d.manifest.starts_with(p)));
+        if !idle.is_empty() {
+            text.push("No code of their package names these dependencies:".into());
+            text.extend(idle.iter().map(|d| {
+                let why = if d.features { "  (it may be there for the features it turns on)" } else { "" };
+                format!("{}:{}  {}{why}", shown(e, &d.manifest), d.line, d.name)
+            }));
+            text.push(String::new());
+        }
         if text.is_empty() {
             text.push("no unused code".into());
         }
@@ -706,7 +716,11 @@ impl Graph {
         let data = |l: &[usize]| -> Vec<Value> {
             l.iter().map(|&n| json!({"file": shown(e, &self.files[self.nodes[n].file]), "line": self.nodes[n].at.0, "kind": self.nodes[n].what, "name": self.nodes[n].name})).collect()
         };
-        json!({"ok": true, "text": text.join("\n").trim_end(), "data": {"unused": data(&nothing), "only_tests": data(&tests), "public_not_listed": open, "not_built": other, "unsure": unsure}})
+        let idle: Vec<Value> = idle
+            .iter()
+            .map(|d| json!({"file": shown(e, &d.manifest), "line": d.line, "name": d.name, "for_features": d.features}))
+            .collect();
+        json!({"ok": true, "text": text.join("\n").trim_end(), "data": {"unused": data(&nothing), "only_tests": data(&tests), "dependencies": idle, "public_not_listed": open, "not_built": other, "unsure": unsure}})
     }
 
     fn affected(&self, e: &Engine, root: &Path, paths: &[PathBuf], since: Option<&str>) -> Answer {
