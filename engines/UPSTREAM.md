@@ -140,7 +140,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   extension of their name (`call.rs`, `declarations.rs`). Also there: annotation arguments, values and objects that
   can't be called (a local that can't no longer hides a function of its name), what an operator is given, and
   literals that are no element of the collection wanted (`listOf(1)`), comparisons of what is never equal, `val`s that `++` and `+=` change, calls of local functions and
-  function values, and more values whose type is certain (`type_operations.rs`). `base-db/src/fixture.rs`: more of the small standard library.
+  function values, and more values whose type is certain (`type_operations.rs`), what superclass constructors, `this(…)`, `super(…)` and enum entries
+  are given (`construct` in `call.rs`), elements of arrays, lists and maps that are assigned (`element_wanted`). `base-db/src/fixture.rs`: more of the small standard library.
 
 - `kotlin/crates/syntax/src/lib.rs`: declarations that follow a `}` on the same line are parsed.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read

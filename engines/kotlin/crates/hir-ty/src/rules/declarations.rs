@@ -246,6 +246,15 @@ impl Check<'_> {
             return;
         };
         let is_abstract = item.modifiers.contains(Modifiers::ABSTRACT);
+        let private = says(self.text, node, "private");
+        if is_abstract && private {
+            found.add(
+                Rule::InvalidDeclaration,
+                name,
+                format!("Function `{}` needs a body: it is private", item.name),
+            );
+            return;
+        }
         if is_abstract {
             self.abstract_member(item, parent, name, found);
             if function.has_body() {
@@ -259,7 +268,7 @@ impl Check<'_> {
         }
         let in_interface = parent.is_some_and(super::is_interface);
         let needs_body = !function.has_body() && !says(self.text, node, "external");
-        if needs_body && (!in_interface || item.visibility == Visibility::Private) {
+        if needs_body && !in_interface {
             found.add(
                 Rule::InvalidDeclaration,
                 name,
@@ -332,7 +341,7 @@ impl Check<'_> {
         }
         if modifiers.contains(Modifiers::CONST) {
             let ty = self.types.property_type(location);
-            let is_known = matches!(ty, Ty::Class(_) | Ty::Function(_));
+            let is_known = matches!(ty, Ty::Class(_) | Ty::Function(_) | Ty::Nothing { .. });
             let at_top = parent.is_none_or(|parent| {
                 matches!(
                     parent.kind,
@@ -360,6 +369,13 @@ impl Check<'_> {
                 item.name
             ));
         }
+        if is_abstract && says(self.text, node, "private") {
+            invalid(format!(
+                "Abstract property `{}` can't be private",
+                item.name
+            ));
+            return;
+        }
         if is_abstract {
             self.abstract_member(item, parent, name, found);
             return;
@@ -367,8 +383,6 @@ impl Check<'_> {
         if parent.is_some_and(super::is_interface) {
             if initialized {
                 invalid("A property of an interface can't have an initializer".to_owned());
-            } else if item.visibility == Visibility::Private && !has_accessors && !delegated {
-                invalid("An abstract property of an interface can't be private".to_owned());
             }
             return;
         }

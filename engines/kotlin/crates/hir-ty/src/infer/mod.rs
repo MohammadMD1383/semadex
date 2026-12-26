@@ -141,6 +141,9 @@ pub enum NameSite {
     Static(ItemLocation),
     /// After a package (`java.time.Instant`).
     Package,
+    /// semadex: the constructors of a class known otherwise (`: Base(…)`,
+    /// `this(…)`, an enum's entry): nothing else has a say.
+    Constructor,
 }
 
 /// Whether everything a lookup had to search was modelled completely: only
