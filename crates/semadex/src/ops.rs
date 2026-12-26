@@ -23,7 +23,7 @@ use crate::text;
 use crate::unused;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,8 @@ struct View {
     session: Arc<Session>,
     params: Value,
     name: Option<String>,
+    /// Files in which the name stands, if the engine is of a project that only depends on the symbol's.
+    files: Vec<PathBuf>,
 }
 
 /// Some engines have an error for the callers of what is no function, or the subtypes of what is no
@@ -64,24 +66,21 @@ pub struct Call<'a> {
     settings: OnceCell<Settings>,
     /// Whether a name can only mean a type.
     types: Cell<bool>,
+    /// Files of other projects in which the name stands, and of which no engine could tell more.
+    uncovered: RefCell<Vec<PathBuf>>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false) };
+    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
-    // Once it is renamed, the name is gone.
-    let before = (op == "rename").then(|| c.elsewhere()).flatten();
     let mut answer = c.answer(op);
     if let Ok(v) = &mut answer {
         name_projects(ws, v);
     }
-    let mut notes: Vec<String> = before.into_iter().collect();
-    if matches!(op, "refs" | "impl" | "callers" | "subs") {
-        notes.extend(c.elsewhere());
-    }
+    let mut notes: Vec<String> = c.note_uncovered().into_iter().collect();
     for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
         if !notes.contains(&note) {
             notes.push(note);
@@ -311,26 +310,6 @@ impl Call<'_> {
         Ok((s, place, p))
     }
 
-    /// Where else the name may be used that is asked about: in projects of this repository with an engine of their own.
-    fn elsewhere(&self) -> Option<String> {
-        const MOST: usize = 5;
-        let (s, place, _) = self.at().ok().filter(|(_, p, _)| p.path.starts_with(&self.ws.root))?;
-        let content = session::read(&place.path).ok()?;
-        let name = text::word_at(&content, place.line, place.character).filter(|n| !n.is_empty())?;
-        // Nobody else sees what is local to a function.
-        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&place.path)}})).ok()?;
-        fn has(tree: &Value, name: &str) -> bool {
-            tree.as_array().into_iter().flatten().any(|t| last_part(workspace::name_of(t)) == name || has(&t["children"], name))
-        }
-        if !has(&tree, name) {
-            return None;
-        }
-        let files = self.ws.in_dependents(&place.path, name);
-        let shown: Vec<String> = files.iter().take(MOST).map(|f| self.ws.shown(f)).collect();
-        let more = if files.len() > MOST { format!(" and {} more", files.len() - MOST) } else { String::new() };
-        (!files.is_empty()).then(|| format!("`{name}` also stands in {} of other projects here that use this one, which this doesn't cover: {}{more}", if files.len() == 1 { "a file".to_owned() } else { format!("{} files", files.len()) }, shown.join(", ")))
-    }
-
     fn require(&self, s: &Session, provider: &str) -> Result<()> {
         if s.client.supports(provider) {
             return Ok(());
@@ -345,6 +324,7 @@ impl Call<'_> {
         let Some(p) = text::path_of(uri) else {
             return json!({"path": uri, "line": line, "col": ch + 1});
         };
+        let p = self.ws.real(p);
         let (p, line, ch) = self.ws.unstub(p, line as usize - 1, ch);
         let line = line as u64 + 1;
         let l = lines.get(&p, line as usize - 1).unwrap_or("");
@@ -604,13 +584,53 @@ impl Call<'_> {
         Ok(uri.as_str().and_then(text::path_of).map(|path| (path, range["start"].clone())))
     }
 
+    /// The symbol at a place, in its own engine and in those of the projects of this repository that depend on its
+    /// project.
+    fn views_of_projects(&self, s: Arc<Session>, place: Place, p: Value) -> Result<Vec<View>> {
+        /// Engines take memory, and time to start.
+        const MOST: usize = 6;
+        let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
+        let path = path.canonicalize().unwrap_or(path);
+        let as_asked = |s, params| Ok(vec![View { session: s, params, name: None, files: Vec::new() }]);
+        if !path.starts_with(&self.ws.root) || !self.ws.handles(&s.spec, &path) {
+            return as_asked(s, p);
+        }
+        let content = session::read(&path)?;
+        let (line, character) = (line_of(&start) as usize - 1, start["character"].as_u64().unwrap_or(0) as usize);
+        let Some(name) = text::word_at(&content, line, character).filter(|n| !n.is_empty()) else { return as_asked(s, p) };
+        let mut dependents = self.ws.dependents(&path, name);
+        if dependents.is_empty() {
+            return as_asked(s, p);
+        }
+        let home = self.ws.session_for(&path)?;
+        home.open(&path)?;
+        // Nobody else sees what is local to a function.
+        let tree = home.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&path)}}))?;
+        fn has(tree: &Value, name: &str) -> bool {
+            tree.as_array().into_iter().flatten().any(|t| last_part(workspace::name_of(t)) == name || has(&t["children"], name))
+        }
+        if !has(&tree, name) {
+            return as_asked(s, p);
+        }
+        let left = dependents.split_off(dependents.len().min(MOST));
+        self.uncovered.borrow_mut().extend(left.into_iter().flat_map(|(_, files)| files));
+        let here = json!({"textDocument": {"uri": text::uri(&path)}, "position": start});
+        let mut views = vec![View { session: home.clone(), params: here.clone(), name: None, files: Vec::new() }];
+        for (root, files) in dependents {
+            let session = self.ws.session(&home.spec, &root)?;
+            session.open(&path)?;
+            views.push(View { session, params: here.clone(), name: None, files });
+        }
+        Ok(views)
+    }
+
     /// The symbol at the place asked about, in every engine that knows uses of it. The first is
     /// the engine of the language it is declared in.
     fn views(&self) -> Result<Vec<View>> {
         let (s, place, p) = self.at()?;
-        let alone = |s, params| Ok(vec![View { session: s, params, name: None }]);
+        let alone = |s, params| Ok(vec![View { session: s, params, name: None, files: Vec::new() }]);
         let Some((reader, writer)) = self.ws.pair(&s)? else {
-            return alone(s, p);
+            return self.views_of_projects(s, place, p);
         };
         let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
         let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
@@ -619,7 +639,7 @@ impl Call<'_> {
             return alone(s, p);
         }
         let here = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
-        let view = |s: &Arc<Session>, params: Value, name| View { session: s.clone(), params, name };
+        let view = |s: &Arc<Session>, params: Value, name| View { session: s.clone(), params, name, files: Vec::new() };
         if reader.spec.language_of(&path).is_some() {
             reader.open(&path)?;
             return Ok(vec![view(&reader, here.clone(), None), view(&writer, here, None)]);
@@ -634,6 +654,15 @@ impl Call<'_> {
         Ok(views)
     }
 
+    fn note_uncovered(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let files = self.uncovered.take();
+        let shown: Vec<String> = files.iter().take(NAMED).map(|f| self.ws.shown(f)).collect();
+        let more = if files.len() > NAMED { format!(" and {} more", files.len() - NAMED) } else { String::new() };
+        let count = if files.len() == 1 { "a file".to_owned() } else { format!("{} files", files.len()) };
+        (!files.is_empty()).then(|| format!("the name also stands in {count} of other projects here that depend on this one, which this doesn't cover: {}{more}", shown.join(", ")))
+    }
+
     /// Asks every view that can answer, and puts the lists together.
     fn ask_views(&self, method: &str, provider: &str, more: Value) -> Result<Vec<Value>> {
         let views = self.views()?;
@@ -642,7 +671,13 @@ impl Call<'_> {
         for v in views.into_iter().filter(|v| v.session.client.supports(provider)) {
             let mut p = v.params;
             more.as_object().into_iter().flatten().for_each(|(k, x)| p[k] = x.clone());
-            match nothing_if_unfit(v.session.query(method, p))? {
+            let answer = nothing_if_unfit(v.session.query(method, p))?;
+            // The packages of that project may not be installed.
+            let known = |l: &Value| target(l).0.as_str().and_then(text::path_of).is_some_and(|f| v.files.contains(&self.ws.real(f)));
+            if !answer.as_array().is_some_and(|a| a.iter().any(known)) {
+                self.uncovered.borrow_mut().extend(v.files);
+            }
+            match answer {
                 Value::Array(a) => all.extend(a),
                 Value::Null => {}
                 one => all.push(one),
@@ -777,7 +812,7 @@ impl Call<'_> {
     /// Asks one operation about one place.
     fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
         let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
-        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.answer(op);
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.answer(op);
         let all = match answer {
             Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
             Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
@@ -931,6 +966,9 @@ impl Call<'_> {
         let mut start = Vec::new();
         for v in views.into_iter().filter(|v| v.session.client.supports(&provider)) {
             let found = nothing_if_unfit(v.session.query(&prepare, v.params))?;
+            if found.as_array().is_none_or(Vec::is_empty) {
+                self.uncovered.borrow_mut().extend(v.files);
+            }
             start.extend(found.as_array().into_iter().flatten().map(|i| (v.session.clone(), i.clone())));
         }
         let mut lines = Lines::default();
@@ -1623,7 +1661,9 @@ impl Call<'_> {
         let from = from.ok_or_else(|| Error::usage("this can't be renamed"))?;
         let from = from.trim_matches('`');
         edit.add(&own, |u| !self.ws.is_stub_uri(u))?;
+        let mut engines = vec![s];
         for v in others {
+            engines.push(v.session.clone());
             match &v.name {
                 // Declared in the language the stubs are made of.
                 Some(name) => {
@@ -1634,7 +1674,11 @@ impl Call<'_> {
                 None => self.rename_uses(&v, &own, from, &to, &mut edit)?,
             }
         }
-        self.finish(Plan::from_workspace_edit(&edit.into_workspace_edit())?)
+        let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?;
+        if engines.iter().any(|e| e.spec.id != engines[0].spec.id) {
+            return self.finish(plan);
+        }
+        self.finish_checked(plan, &engines, &path)
     }
 
     /// Renames what the writer of the stubs knows of a symbol of the reader's language: its uses,
@@ -1655,15 +1699,17 @@ impl Call<'_> {
                 }
             }
         }
+        let mut any = false;
         for mut p in asks {
             p["context"] = json!({"includeDeclaration": true});
             for l in v.session.query("textDocument/references", p)?.as_array().into_iter().flatten() {
-                let Some(path) = l["uri"].as_str().and_then(text::path_of) else {
+                let Some(path) = l["uri"].as_str().and_then(text::path_of).map(|p| self.ws.real(p)) else {
                     continue;
                 };
                 if v.session.spec.language_of(&path).is_none() || !path.starts_with(&self.ws.root) {
                     continue;
                 }
+                any |= v.files.contains(&path);
                 let now = text::between(&session::read(&path)?, &l["range"]).unwrap_or_default();
                 let new = if now.trim_matches('`') == from {
                     to.to_owned()
@@ -1675,8 +1721,11 @@ impl Call<'_> {
                 } else {
                     continue;
                 };
-                edit.add(&json!({"changes": {l["uri"].as_str().unwrap_or(""): [{"range": l["range"], "newText": new}]}}), |_| true)?;
+                edit.add(&json!({"changes": {text::uri(&path): [{"range": l["range"], "newText": new}]}}), |_| true)?;
             }
+        }
+        if !any {
+            self.uncovered.borrow_mut().extend(v.files.iter().cloned());
         }
         Ok(())
     }
@@ -1836,7 +1885,7 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.finish_checked(plan, engines, near)?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.finish_checked(plan, engines, near)?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {

@@ -35,6 +35,8 @@ struct Files {
 pub struct Session {
     pub spec: EngineSpec,
     pub root: PathBuf,
+    /// Other projects of the repository whose code this one uses.
+    uses: Vec<PathBuf>,
     pub client: Client,
     files: Mutex<Files>,
     pub used: Mutex<Instant>,
@@ -118,9 +120,10 @@ fn related(answer: &mut Value) -> Reports {
 }
 
 impl Session {
-    pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
+    pub fn start(spec: &EngineSpec, root: &Path, uses: Vec<PathBuf>, log: std::process::Stdio) -> Result<Session> {
         // Stamped first: a change made while the engine loads is then reported to it.
-        let seen = followed(root, spec).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+        let folders = || uses.iter().map(PathBuf::as_path).chain([root]);
+        let seen = folders().flat_map(|d| followed(d, spec)).filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
         let started_with = read_at_start(spec, root);
         let stubs_dir = spec.stubs.is_some().then(|| crate::stubs::folder(root));
         let spec = &stubs_dir.as_ref().map_or_else(|| spec.clone(), |d| spec.with_stubs(d));
@@ -128,6 +131,7 @@ impl Session {
         Ok(Session {
             spec: spec.clone(),
             root: root.to_owned(),
+            uses,
             client,
             files: Mutex::new(Files { seen, open: HashMap::new() }),
             used: Mutex::new(Instant::now()),
@@ -184,8 +188,9 @@ impl Session {
     pub fn sync(&self) -> Result<()> {
         *self.used.lock().unwrap() = Instant::now();
         let mut f = self.files.lock().unwrap();
+        let folders = self.uses.iter().chain([&self.root]);
         let now: HashMap<PathBuf, Stamp> =
-            followed(&self.root, &self.spec).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+            folders.flat_map(|d| followed(d, &self.spec)).filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
         let mut changes = Vec::new();
         for (p, s) in &now {
             match f.seen.get(p) {

@@ -62,6 +62,10 @@ fn has_project(p: &Plugin, dir: &Path) -> bool {
     p.engines.iter().any(|e| e.roots.iter().any(|r| dir.join(r).exists()))
 }
 
+fn is_root_of(spec: &EngineSpec, f: &Path) -> bool {
+    f.file_name().and_then(|n| n.to_str()).is_some_and(|n| spec.roots.iter().any(|r| r == n))
+}
+
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
@@ -115,6 +119,14 @@ impl Workspace {
         }
     }
 
+    /// The file itself, where a project has another one of this repository as a link among its packages.
+    pub fn real(&self, p: PathBuf) -> PathBuf {
+        if !p.starts_with(&self.root) {
+            return p;
+        }
+        p.canonicalize().ok().filter(|r| r.starts_with(&self.root)).unwrap_or(p)
+    }
+
     pub fn shown(&self, p: &Path) -> String {
         p.strip_prefix(&self.root).unwrap_or(p).display().to_string()
     }
@@ -159,33 +171,79 @@ impl Workspace {
             .last()
     }
 
-    /// Files with a name in projects that another engine of the same kind has loaded or would load, and that depend on
-    /// the project of `file`. What is asked about that one doesn't cover them.
-    pub fn in_dependents(&self, file: &Path, name: &str) -> Vec<PathBuf> {
+    /// The projects of this repository that have an engine of their own for this language, each with those among them
+    /// that it depends on.
+    fn projects(&self, spec: &EngineSpec) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        // One is known by its folder, as in `path = "../core"`, or by its name.
+        let named = regex_lite::Regex::new(r#"(?m)^\s*"?name"?\s*[:=]\s*["']([^"'\s]+)["']"#).expect("valid");
+        let mut all: Vec<(PathBuf, Vec<String>, String)> = Vec::new();
+        for f in session::walk(&self.root, |f| is_root_of(spec, f)) {
+            let root = self.engine_root(spec, &f);
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            let name = named.captures(&text).filter(|_| f.parent() == Some(&root)).map(|c| c[1].to_owned());
+            if let Some((_, names, texts)) = all.iter_mut().find(|(r, ..)| *r == root) {
+                names.extend(name);
+                texts.push_str(&text);
+            } else {
+                let folder = root.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                all.push((root, folder.into_iter().chain(name).collect(), text));
+            }
+        }
+        let uses = |text: &str, names: &[String]| text.lines().any(|l| names.iter().any(|n| text::find_word(l, n).is_some()));
+        let of = |root: &PathBuf, text: &str| all.iter().filter(|(r, names, _)| r != root && uses(text, names)).map(|(r, ..)| r.clone()).collect();
+        all.iter().map(|(root, _, text)| (root.clone(), of(root, text))).collect()
+    }
+
+    /// The projects with engines of their own that the one at `root` depends on.
+    fn dependencies(&self, spec: &EngineSpec, root: &Path) -> Vec<PathBuf> {
+        if root == self.root || !root.starts_with(&self.root) {
+            return Vec::new();
+        }
+        let projects = self.projects(spec);
+        let mut found = vec![root.to_owned()];
+        let mut at = 0;
+        while at < found.len() {
+            let more = projects.iter().filter(|(r, _)| *r == found[at]).flat_map(|(_, on)| on);
+            let more: Vec<PathBuf> = more.filter(|r| !found.contains(r)).cloned().collect();
+            found.extend(more);
+            at += 1;
+        }
+        found.split_off(1)
+    }
+
+    /// The projects with engines of their own that depend on the one of `file`, each with its files in which `name`
+    /// stands.
+    pub fn dependents(&self, file: &Path, name: &str) -> Vec<(PathBuf, Vec<PathBuf>)> {
         let Some(spec) = self.spec_for(file) else { return Vec::new() };
         let own = self.engine_root(spec, file);
         if own == self.root || !own.starts_with(&self.root) {
             return Vec::new();
         }
-        let of_root = |f: &Path| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| spec.roots.iter().any(|r| r == n));
-        let read = |f: &Path| std::fs::read_to_string(f).unwrap_or_default();
-        // It is known by its folder, as in `path = "../core"`, or by its name.
-        let named = regex_lite::Regex::new(r#"(?m)^\s*"?name"?\s*[:=]\s*["']([^"'\s]+)["']"#).expect("valid");
-        let mut names: Vec<String> = own.file_name().and_then(|n| n.to_str()).map(str::to_owned).into_iter().collect();
-        names.extend(spec.roots.iter().filter_map(|r| Some(named.captures(&read(&own.join(r)))?[1].to_owned())));
-        let mut dependents: Vec<PathBuf> = Vec::new();
-        for f in session::walk(&self.root, of_root) {
+        let projects = self.projects(spec);
+        let mut found = vec![own];
+        let mut at = 0;
+        while at < found.len() {
+            let more: Vec<PathBuf> = projects.iter().filter(|(r, on)| on.contains(&found[at]) && !found.contains(r)).map(|(r, _)| r.clone()).collect();
+            found.extend(more);
+            at += 1;
+        }
+        let mut found: Vec<(PathBuf, Vec<PathBuf>)> = found.split_off(1).into_iter().map(|r| (r, Vec::new())).collect();
+        if found.is_empty() {
+            return found;
+        }
+        let has = |f: &Path| std::fs::read_to_string(f).is_ok_and(|t| t.lines().any(|l| text::find_word(l, name).is_some()));
+        for f in self.files_where(|f| self.handles(spec, f) && !is_root_of(spec, f)) {
             let root = self.engine_root(spec, &f);
-            if root != own && !dependents.contains(&root) && names.iter().any(|n| read(&f).lines().any(|l| text::find_word(l, n).is_some())) {
-                dependents.push(root);
+            if let Some((_, files)) = found.iter_mut().find(|(r, _)| *r == root)
+                && has(&f)
+            {
+                files.push(f);
             }
         }
-        if dependents.is_empty() {
-            return Vec::new();
-        }
-        let code = |f: &Path| self.handles(spec, f) && !of_root(f) && dependents.iter().any(|d| f.starts_with(d));
-        let mut found = self.files_where(code);
-        found.retain(|f| read(f).lines().any(|l| text::find_word(l, name).is_some()));
+        found.retain(|(_, files)| !files.is_empty());
+        found.iter_mut().for_each(|(_, files)| files.sort());
+        // Those with the most to tell first.
+        found.sort_by(|(a, m), (b, n)| (n.len(), a).cmp(&(m.len(), b)));
         found
     }
 
@@ -318,7 +376,7 @@ impl Workspace {
                             .as_ref()
                             .and_then(|l| std::fs::OpenOptions::new().create(true).append(true).open(l).ok())
                             .map_or(std::process::Stdio::null(), Into::into);
-                        let s = Arc::new(Session::start(spec, root, log)?);
+                        let s = Arc::new(Session::start(spec, root, self.dependencies(spec, root), log)?);
                         let mut all = self.sessions.lock().unwrap();
                         let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|s| s.current());
                         *all = keep;

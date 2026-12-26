@@ -1095,22 +1095,33 @@ fn a_task_that_hangs_can_be_stopped_and_shows_what_it_printed() {
 }
 
 #[test]
-fn an_answer_names_the_files_of_other_projects_that_it_does_not_cover() {
+fn projects_that_depend_on_the_one_asked_about_are_asked_too() {
     let p = Project::new();
     std::fs::remove_file(p.root.join("toy.root")).unwrap();
-    for dir in ["core", "app", "alone"] {
+    let project = |dir: &str, root: &str| {
         std::fs::create_dir(p.root.join(dir)).unwrap();
+        p.write(&format!("{dir}/toy.root"), root);
         p.write(&format!("{dir}/u.toy"), "use thing\n");
-    }
-    p.write("core/toy.root", "name = \"the-core\"\n");
+    };
+    project("core", "name = \"the-core\"\n");
     p.write("core/a.toy", "def thing\n");
-    p.write("app/toy.root", "needs ../core\n");
-    p.write("alone/toy.root", "");
-    let note = "note: `thing` also stands in a file of other projects here that use this one, which this doesn't cover: app/u.toy\n";
+    project("app", "needs ../core\n");
+    project("alone", "");
     let refs = p.ok(&["refs", "core/a.toy:1:thing"]);
-    assert!(refs.starts_with("core/u.toy\n  1:5  use thing\n") && refs.ends_with(note), "{refs}");
+    assert_eq!(refs, "app/u.toy\n  1:5  use thing\ncore/u.toy\n  1:5  use thing\n");
     let renamed = p.ok(&["rename", "core/a.toy:1:thing", "other", "--apply"]);
-    assert!(renamed.contains("changed core/u.toy") && renamed.ends_with(note), "{renamed}");
-    // What nobody uses, and what has no such project beside it, needs no word.
-    assert!(!p.ok(&["refs", "core/a.toy:1:other"]).contains("note"));
+    assert!(renamed.contains("changed app/u.toy") && renamed.contains("changed core/a.toy") && !renamed.contains("alone"), "{renamed}");
+    assert_eq!((p.read("app/u.toy"), p.read("alone/u.toy")), ("use other\n".into(), "use thing\n".into()));
+
+    // Its engine hears of what changes in the project it uses.
+    assert!(p.ok(&["check", "app"]).starts_with("0 errors"));
+    p.write("core/a.toy", "def thing\n");
+    let (code, out, _) = p.run(&["check", "app"]);
+    assert!(code == 1 && out.starts_with("app/u.toy:1:5: error"), "{out}");
+
+    // Not so many that they fill the memory: the rest is named.
+    p.write("core/a.toy", "def thing\n");
+    (0..7).for_each(|i| project(&format!("p{i}"), "needs the-core\n"));
+    let refs = p.ok(&["refs", "core/a.toy:1:thing"]);
+    assert!(refs.ends_with("note: the name also stands in a file of other projects here that depend on this one, which this doesn't cover: p6/u.toy\n"), "{refs}");
 }

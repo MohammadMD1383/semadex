@@ -127,6 +127,10 @@ and says so. It does not weigh conditions: it lists every way the value can take
 
 ## Several projects in one folder
 
+Projects of one repository may use each other without a common workspace, such as packages with `"file:../core"` or
+crates with `path = "../core"`. `refs`, `rename`, `impl`, `callers` and `subs` then go on into the projects that use the
+one you ask about, and name the files that they can't be sure about.
+
 In a monorepo, or in a build with modules, each result has a `project` in `--json` and `--yaml`: the folder of the
 package or module that its file is in, or `.` for the root. Without the word, all of them are in the root's project.
 

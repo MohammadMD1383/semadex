@@ -51,7 +51,8 @@ comments, configuration and plain words.
 - `semadex.toml` in the root turns a check off, changes its severity or limits it to folders, for every language:
   `[checks]` with `unused-import = "off"`, under the code that `check` prints in brackets.
 - With several projects in one repository, `run` takes the one of the folder you are in: `cd api && semadex run test`. From
-  the root it is `semadex run api:test`, and `semadex tasks` lists them. Questions and `check` cover all of them.
+  the root it is `semadex run api:test`, and `semadex tasks` lists them. Questions and `check` cover all of them,
+  and `refs` and `rename` go on into the projects that use the one you ask about.
 - If a file's language has no plugin, the message names the command that installs it.
 
 ## Languages
