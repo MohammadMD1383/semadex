@@ -373,7 +373,7 @@ func loadAPI(ctx context.Context, dir, pattern string) (*apiModule, error) {
 	list, err := packages.Load(&packages.Config{
 		Context: ctx,
 		Dir:     dir,
-		Env:     append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "PWD="+dir),
+		Env:     append(os.Environ(), "GOFLAGS="+strings.TrimSpace(os.Getenv("GOFLAGS")+" -mod=mod"), "GOWORK=off", "PWD="+dir),
 		Mode:    packages.NeedName | packages.NeedTypes | packages.NeedImports | packages.NeedDeps | packages.NeedModule | packages.NeedExportFile,
 	}, pattern)
 	if err != nil {
