@@ -86,6 +86,7 @@ impl Call<'_> {
             "check" => self.check(),
             "fixes" => self.fixes(),
             "rename" => self.rename(),
+            "trace" => crate::trace::find(self.ws, self.need("text")?, self.cwd(), self.limit()),
             "format" => self.format(),
             "imports" => self.imports(),
             "tasks" => Ok(self.tasks()),

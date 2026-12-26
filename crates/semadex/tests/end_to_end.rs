@@ -274,6 +274,17 @@ fn a_problem_says_which_fix_to_take() {
 }
 
 #[test]
+fn a_stack_trace_leads_to_its_code() {
+    let p = Project::new();
+    p.write("trace.txt", "no\n  at one (/ci/project/a.toy:2:5)\n  at x (node:internal/x:3:1)\n");
+    let shown = "a.toy:2:5  use two  in one\n1 call in code from elsewhere left out\n";
+    assert_eq!(p.ok(&["trace", "trace.txt"]), shown);
+    let o = p.command(&["trace"]).stdin(std::fs::File::open(p.root.join("trace.txt")).unwrap()).output().unwrap();
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), shown);
+    assert_eq!(p.run(&["trace", "b.toy"]).0, 1);
+}
+
+#[test]
 fn a_macro_is_expanded() {
     let p = Project::new();
     assert_eq!(p.ok(&["expand", "a.toy:2:two"]), "two two\n");

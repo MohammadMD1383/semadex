@@ -16,4 +16,5 @@ pub mod skill;
 pub mod stubs;
 pub mod tasks;
 pub mod text;
+pub mod trace;
 pub mod workspace;

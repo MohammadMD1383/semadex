@@ -49,6 +49,19 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}  {}", place(i), s(i, "text"));
             }
         }
+        "trace" => {
+            for i in items(v) {
+                let name = if s(i, "function").is_empty() { String::new() } else { format!("  in {}", s(i, "function")) };
+                let code = if i["missing"] == Value::Bool(true) { "(no such line: inlined code, or the file has changed)" } else { s(i, "text") };
+                let _ = writeln!(o, "{}  {code}{name}", place(i));
+                for p in i["or"].as_array().into_iter().flatten() {
+                    let _ = writeln!(o, "  or {}:{}", p.as_str().unwrap_or(""), i["line"]);
+                }
+            }
+            if let Some(n) = v["others"].as_u64().filter(|n| *n > 0) {
+                let _ = writeln!(o, "{n} call{} in code from elsewhere left out", if n == 1 { "" } else { "s" });
+            }
+        }
         "refs" => {
             let mut file = "";
             for i in items(v) {
