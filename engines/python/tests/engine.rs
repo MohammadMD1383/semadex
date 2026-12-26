@@ -370,6 +370,10 @@ fn a_rename_follows_exports_and_stubs() {
     let now = renamed("n8", &files, "g").unwrap();
     assert_eq!(now["p/__init__.py"], "from a import g as g, g as k\n");
     assert_eq!(now["p/b.py"], "from . import g\nimport p\ng(), p.g(), p.k()\n");
+    let a = "def make(x):\n    if x:\n        def |f(): return f.a\n    else:\n        def f(): return 1\n    f = str(f)\n    return f\n";
+    assert_eq!(renamed("n10", &[("a.py", a)], "g").unwrap()["a.py"], "def make(x):\n    if x:\n        def g(): return g.a\n    else:\n        def g(): return 1\n    g = str(g)\n    return g\n");
+    let said = renamed("n11", &[("a.py", "try:\n    import json\nexcept ImportError:\n    |json = None\n")], "g").unwrap_err();
+    assert_eq!(said, "this can't be renamed");
     let now = renamed("n9", &[("a.pyi", "def |f() -> int: ...\n"), ("a.py", "def f(): return 1\n\nf()\n")], "g").unwrap();
     assert_eq!((now["a.pyi"].as_str(), now["a.py"].as_str()), ("def g() -> int: ...\n", "def g(): return 1\n\ng()\n"));
 }

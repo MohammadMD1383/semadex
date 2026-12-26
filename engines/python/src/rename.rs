@@ -56,12 +56,14 @@ pub fn done(db: &ProjectDatabase, file: File, at: TextSize, new: &str) -> Result
     }
     let mut r = Rename { db, old, new, found: FxHashSet::default(), classes: vec![], heirs: vec![], is_by_key: false };
     r.follow(file, at);
+    r.siblings()?;
     r.exports();
     r.fixtures(file, at)?;
     r.hierarchy()?;
     r.strings();
     r.parameters()?;
     r.twins();
+    r.siblings()?;
     r.refuse_conflicts()?;
     r.finish()
 }
@@ -159,6 +161,37 @@ impl Rename<'_> {
             // An operand of `import a.b` and the like may say something else.
             if &source_text(self.db, r.file()).as_str()[r.range()] == self.old.as_str() {
                 self.found.insert(place);
+            }
+        }
+    }
+
+    /// All that one scope calls by the name is one variable, such as a function defined once in `if` and once in `else`.
+    fn siblings(&mut self) -> Result<(), String> {
+        let mut seen: FxHashSet<(File, TextRange)> = FxHashSet::default();
+        loop {
+            let next: Vec<_> = self.places().into_iter().filter(|p| !seen.contains(p)).collect();
+            if next.is_empty() {
+                return Ok(());
+            }
+            for (f, r) in next {
+                seen.insert((f, r));
+                let s = Source::new(self.db, f);
+                if !matches!(kind_at(&s, r), Kind::Name | Kind::Parameter(_)) {
+                    continue;
+                }
+                let around = scopes_around(&s, r);
+                let own = around.iter().enumerate().find(|(n, a)| (*n == 0 || !a.is_class) && a.names.iter().any(|(n, _)| *n == self.old));
+                let all: Vec<TextRange> = own.into_iter().flat_map(|(_, a)| &a.names).filter(|(n, _)| *n == self.old).map(|(_, r)| *r).collect();
+                for at in all {
+                    if self.found.iter().any(|(x, r)| *x == f && at.contains_range(*r)) {
+                        continue;
+                    }
+                    if s.str(at) != self.old || matches!(covering_node(s.parsed.syntax().into(), at).node(), AnyNodeRef::Alias(_)) {
+                        return Err(format!("{}: `{}` is also imported there", s.place(at.start()), self.old));
+                    }
+                    self.follow(f, at.start());
+                    self.found.insert((f, at));
+                }
             }
         }
     }
