@@ -49,6 +49,9 @@ pub struct EngineSpec {
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,
+    /// One engine for all roots of a project, which use each other: it starts in the folder with all of them.
+    #[serde(default)]
+    pub together: bool,
     /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
     #[serde(default)]
     pub watch: Vec<String>,

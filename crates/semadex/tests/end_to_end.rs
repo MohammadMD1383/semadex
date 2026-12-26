@@ -569,6 +569,31 @@ fn some_files_are_only_checked() {
 }
 
 #[test]
+fn one_engine_can_serve_all_roots() {
+    let p = Project::new();
+    std::fs::remove_file(p.root.join("toy.root")).unwrap();
+    for dir in ["parts/lib", "parts/app"] {
+        std::fs::create_dir_all(p.root.join(dir)).unwrap();
+        p.write(&format!("{dir}/toy.root"), "");
+    }
+    let users = |p: &Project| {
+        // The toy engine hears of files in inner folders only when they change.
+        p.write("parts/lib/l.toy", "def before\n");
+        p.write("parts/app/a.toy", "use before\n");
+        p.ok(&["outline", "parts/lib/l.toy"]);
+        p.write("parts/lib/l.toy", "def shared\n");
+        p.write("parts/app/a.toy", "use shared\n");
+        p.run(&["refs", "parts/lib/l.toy:1:shared"]).1
+    };
+    assert_eq!(users(&p), "");
+    p.ok(&["stop"]);
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replacen("roots =", "together = true\nroots =", 1)).unwrap();
+    assert_eq!(users(&p), "parts/app/a.toy\n  1:5  use shared\n");
+}
+
+#[test]
 fn two_languages_see_each_other() {
     let p = with_two_languages();
     assert!(p.ok(&["check", "d.toy"]).starts_with("0 errors"));
@@ -626,8 +651,8 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
     ));
     // A program away from this checkout, which has plugins of its own.
     let program = base.join("bin/semadex");
-    std::fs::create_dir(base.join("bin")).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_semadex"), &program).unwrap();
+    // Not copied by this process: what other tests start meanwhile would keep it open, "text file busy".
+    sh(&format!("mkdir bin; cp '{}' bin/semadex", env!("CARGO_BIN_EXE_semadex")));
     let run = |args: &[&str]| {
         let like = p.command(args);
         let mut c = Command::new(&program);

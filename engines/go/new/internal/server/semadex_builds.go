@@ -25,10 +25,40 @@ const mostBuilds = 12
 
 // describe names a build as a person would, such as "GOOS=windows GOARCH=amd64".
 func describe(b *cache.SemadexBuild) string {
+	if b.Module != "" {
+		return "the module in " + strings.Join(append([]string{b.Module}, b.Env...), " with ")
+	}
 	if len(b.Env) == 0 {
 		return "the usual build"
 	}
 	return strings.Join(b.Env, " ")
+}
+
+// elsewhere returns the other builds of the project, and the other modules of the repository that
+// belong to it, as far as they have files that are wanted.
+func (s *server) elsewhere(ctx context.Context, snapshot *cache.Snapshot, wanted func(protocol.DocumentURI, []byte) bool) ([]*cache.SemadexBuild, error) {
+	out, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, err
+	}
+	modules, err := s.session.SemadexNeighbours(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range modules {
+		out = append(out, m)
+		if err := s.session.SemadexIn(ctx, m, func(other *cache.Snapshot) error {
+			builds, err := s.session.SemadexOtherBuilds(ctx, other, wanted)
+			for _, b := range builds {
+				b.Module = m.Module
+			}
+			out = append(out, builds...)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // verify refuses changes that would not compile, also not for the systems and build tags of files
@@ -41,7 +71,7 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 	if err != nil || wanted == nil {
 		return err
 	}
-	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
 	if err != nil {
 		return err
 	}
@@ -81,7 +111,7 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 	if wanted == nil {
 		return changes, nil
 	}
-	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
 	if err != nil || len(builds) == 0 {
 		return changes, err
 	}
@@ -155,7 +185,7 @@ func (s *server) referencesInOtherBuilds(ctx context.Context, snapshot *cache.Sn
 	if wanted == nil {
 		return refs, nil
 	}
-	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
 	if err != nil {
 		return nil, err
 	}

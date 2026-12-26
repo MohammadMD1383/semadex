@@ -338,7 +338,9 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `rename OLD_PATH NEW_PATH` corrects imports, package names that follow their folder, and relative paths
   in `go.mod` and `go.work`, for other systems too. A single file can go to another package: what it and
   the others use of each other gets the right qualifier. That needs exported names and no import cycle,
-  otherwise it says which name is in the way. Moving between modules is refused.
+  otherwise it says which name is in the way.
+- A repository with several modules needs no `go.work`: where they use each other through `replace` with a
+  folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
   place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
   have is no error.

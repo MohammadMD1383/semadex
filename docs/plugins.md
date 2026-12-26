@@ -45,6 +45,7 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+together = true                           # optional: one engine for all roots of a project, started in the innermost folder with all of them
 shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
 checks = ["c", "h"]                       # other files below a root in which `check` finds errors, and nothing more
 check = "complete"                        # default "certain", see Diagnostics

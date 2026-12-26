@@ -22,6 +22,8 @@ languages = { go = "go", mod = "go.mod", work = "go.work", s = "go.s", tmpl = "t
 shared = ["tmpl", "gotmpl", "gohtml", "html"]
 checks = ["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "m", "mm"]
 roots = ["go.work", "go.mod"]
+# Modules of one repository often use each other through `replace`.
+together = true
 watch = ["go.sum", "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.m", "*.mm", "go.work.sum", "modules.txt"]
 exclude = ['/vendor/', '/testdata/', '/node_modules/']
 check = "complete"

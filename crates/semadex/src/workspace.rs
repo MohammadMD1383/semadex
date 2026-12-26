@@ -6,6 +6,7 @@ use crate::plugin::{EngineSpec, Plugin, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,6 +19,8 @@ pub struct Workspace {
     sessions: Mutex<Vec<Arc<Session>>>,
     /// Held while an engine starts, so two queries don't start it twice.
     starting: Mutex<()>,
+    /// By engine, for those that serve all roots of a project together.
+    common_roots: Mutex<HashMap<String, PathBuf>>,
     log: Option<PathBuf>,
     failures: Mutex<Vec<String>>,
     /// Written while an engine is shown text that is not on disk, read by every other query.
@@ -53,7 +56,7 @@ pub fn find_root(from: &Path, plugins: &[Plugin]) -> PathBuf {
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
-        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), log, failures: Default::default(), drafts: Default::default() }
+        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), common_roots: Default::default(), log, failures: Default::default(), drafts: Default::default() }
     }
 
     pub fn sessions(&self) -> Vec<Arc<Session>> {
@@ -108,7 +111,26 @@ impl Workspace {
     }
 
     fn engine_root(&self, spec: &EngineSpec, file: &Path) -> PathBuf {
-        self.marked_root(spec, file).unwrap_or(&self.root).to_owned()
+        match self.marked_root(spec, file) {
+            Some(root) if spec.together && root != self.root => self.common_root(spec, root),
+            root => root.unwrap_or(&self.root).to_owned(),
+        }
+    }
+
+    /// The innermost folder with all roots of the project for this engine, `root` among them.
+    fn common_root(&self, spec: &EngineSpec, root: &Path) -> PathBuf {
+        let mut known = self.common_roots.lock().unwrap();
+        if let Some(c) = known.get(&spec.id).filter(|c| root.starts_with(c)) {
+            return c.clone();
+        }
+        let mut common = root.to_owned();
+        for marker in crate::session::walk(&self.root, |p| p.file_name().is_some_and(|n| spec.roots.iter().any(|r| n == r.as_str()))) {
+            while !marker.starts_with(&common) {
+                common.pop();
+            }
+        }
+        known.insert(spec.id.clone(), common.clone());
+        common
     }
 
     fn marked_root<'a>(&self, spec: &EngineSpec, file: &'a Path) -> Option<&'a Path> {
