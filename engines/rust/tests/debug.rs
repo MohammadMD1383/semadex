@@ -211,8 +211,8 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
         assert_eq!(a.event("exited")["exitCode"], json!(3));
         let (out, err) = (a.output("stdout"), a.output("stderr"));
         assert!(out.contains("Some(\"one two\")"), "lldb: {lldb}, {out:?}");
-        // GDB passes both on as one.
-        let both = if lldb { &err } else { &out };
+        // GDB passes both on as one. On macOS it is always LLDB.
+        let both = if lldb || cfg!(target_os = "macos") { &err } else { &out };
         assert!(both.contains("colors: false"), "lldb: {lldb}, {out:?} {err:?}");
     }
 }
