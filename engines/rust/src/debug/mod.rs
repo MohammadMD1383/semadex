@@ -2,7 +2,8 @@
 //! and speaks the Debug Adapter Protocol. What it lacks is added here: cargo commands become the program
 //! they run, values are written the way Rust writes them, and a panic stops the program.
 //!
-//! LLDB was tried too. Version 18 hangs when Rust's own formatters list a `Vec`.
+//! Where there is no GDB, as on macOS, LLDB does it. It takes Rust for C++, so `lldb_rust.py` inside of it
+//! writes the values and follows paths; Rust's own formatters for LLDB 18 hang on a `Vec`.
 
 pub mod target;
 mod value;
@@ -24,12 +25,29 @@ const LIMIT: Duration = Duration::from_secs(60);
 const OURS: u64 = 1 << 40;
 /// Keeps GDB from reading long lists to their end.
 const PRINTERS: &str = include_str!("printers.py");
+/// Two commands for LLDB: `semadex-locals` and `semadex-eval`.
+const LLDB: &str = include_str!("lldb_rust.py");
 /// So many entries of a list are gone through for one far behind.
 const FAR: usize = 100_000;
 /// What a panic runs through when nothing catches it before the program unwinds.
 const PANIC: [&str; 2] = ["__rustc::rust_panic", "rust_panic"];
 
+/// The program that does the work.
+#[derive(Clone, Debug, PartialEq)]
+enum Backend {
+    Gdb(PathBuf),
+    /// `lldb-dap`.
+    Lldb(PathBuf),
+}
+
 struct Debugger {
+    lldb: bool,
+    /// Holds the script for LLDB.
+    _files: Option<tempfile::TempDir>,
+    /// LLDB answers `launch` only when the program runs.
+    launched: Mutex<Option<std::sync::mpsc::Receiver<Value>>>,
+    /// Thread and place in its stack, by the frame's number.
+    frames: Mutex<HashMap<u64, (u64, u64)>>,
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     next: AtomicI64,
@@ -105,7 +123,13 @@ impl Debugger {
     }
 
     fn request(&self, command: &str, arguments: Value) -> Result<Value, String> {
-        self.finish(self.begin(command, arguments), LIMIT)
+        let of = (command == "stackTrace").then(|| (arguments["threadId"].as_u64(), arguments["startFrame"].as_u64().unwrap_or(0)));
+        let r = self.finish(self.begin(command, arguments), LIMIT);
+        if let (Some((Some(thread), first)), Ok(r)) = (of, &r) {
+            let ids = r["stackFrames"].as_array().into_iter().flatten().zip(first..);
+            lock(&self.frames).extend(ids.filter_map(|(f, i)| Some((f["id"].as_u64()?, (thread, i)))));
+        }
+        r
     }
 
     fn parts(&self, reference: u64, most: usize) -> Vec<Value> {
@@ -127,7 +151,24 @@ impl Debugger {
         all
     }
 
+    /// One of our commands inside LLDB.
+    fn command(&self, name: &str, frame: &Value, more: &str) -> Result<Value, String> {
+        // Some versions run it in the thread that was chosen last, so it is told which one is meant.
+        let place = frame.as_u64().and_then(|f| lock(&self.frames).get(&f).copied());
+        let (thread, index) = place.ok_or("the program has gone on since")?;
+        let r = self
+            .request("evaluate", json!({"expression": format!("`{name} {thread} {index} {more}"), "frameId": frame, "context": "repl"}))?;
+        let text = r["result"].as_str().unwrap_or("");
+        let json = text.lines().find(|l| l.starts_with('{')).and_then(|l| serde_json::from_str::<Value>(l).ok());
+        let r =
+            json.ok_or_else(|| if text.is_empty() { "LLDB has no Python, which this needs".to_owned() } else { text.trim().to_owned() })?;
+        r["error"].as_str().map_or(Ok(r.clone()), |e| Err(e.to_owned()))
+    }
+
     fn evaluate(&self, code: &str, frame: &Value) -> Result<Value, String> {
+        if self.lldb {
+            return value::evaluate(code, &|c| self.command("semadex-eval", frame, &ascii(c)), None);
+        }
         let ask = |c: &str| self.request("evaluate", json!({"expression": c, "frameId": frame, "context": "watch"}));
         let far = value::furthest(code).filter(|n| *n >= 200);
         let limit = |n: usize| {
@@ -140,7 +181,7 @@ impl Debugger {
             }
             limit(n + 1);
         }
-        let r = value::evaluate(code, &ask, &|r, n| self.parts(r, n));
+        let r = value::evaluate(code, &ask, Some(&|r, n| self.parts(r, n)));
         if far.is_some() {
             limit(200);
         }
@@ -148,6 +189,9 @@ impl Debugger {
     }
 
     fn render(&self, v: &Value) -> String {
+        if self.lldb {
+            return v["value"].as_str().unwrap_or("").to_owned();
+        }
         value::render(v, &|r, n| self.parts(r, n))
     }
 }
@@ -258,7 +302,7 @@ impl Session {
 
     /// Starts the debugger with the program loaded, so that breakpoints find their place. The program runs
     /// from `configurationDone` on.
-    fn start(self: &Arc<Self>, program: &Path, cwd: &Path, t: target::Target, mut env: Vec<(String, String)>) -> Result<(), String> {
+    fn start(self: &Arc<Self>, backend: &Backend, cwd: &Path, t: target::Target, mut env: Vec<(String, String)>) -> Result<(), String> {
         if self.ended.load(Ordering::SeqCst) {
             return Err("ended".into());
         }
@@ -267,32 +311,54 @@ impl Session {
         // The standard library names its files after the commit it was built from.
         let sources = root.as_ref().map(|r| r.join("lib/rustlib/src/rust")).filter(|s| s.is_dir());
         let mapped = sources.and_then(|s| Some((format!("/rustc/{}", commit(cwd)?), s.display().to_string())));
+        let (Backend::Gdb(program) | Backend::Lldb(program)) = backend;
+        let lldb = matches!(backend, Backend::Lldb(_));
         let mut c = Command::new(program);
         c.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         env.retain(|(k, _)| !t.env.iter().any(|(n, _)| n == k));
         env.extend(t.env);
         let mut launch = json!({"program": t.program, "args": t.args, "cwd": t.cwd});
-        c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
-        // Steps go through the user's code.
-        for library in ["core", "alloc", "std"] {
-            c.arg("-iex").arg(format!("skip -rfu ^<*{library}::"));
+        let mut files = None;
+        if lldb {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let script = dir.path().join("lldb_rust.py");
+            std::fs::write(&script, LLDB).map_err(|e| format!("{}: {e}", script.display()))?;
+            launch["initCommands"] = json!([
+                "settings set symbols.enable-external-lookup false",
+                format!("command script import \"{}\"", script.display()),
+                "settings set target.process.thread.step-avoid-regexp ^<?(core|alloc|std)::",
+            ]);
+            launch["sourceMap"] = mapped.iter().map(|(from, to)| json!([from, to])).collect();
+            // Each version takes the list, only later ones an object.
+            launch["env"] = env.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+            files = Some(dir);
+        } else {
+            c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
+            // Steps go through the user's code.
+            for library in ["core", "alloc", "std"] {
+                c.arg("-iex").arg(format!("skip -rfu ^<*{library}::"));
+            }
+            if let Some(e) = &etc {
+                c.arg(format!("--directory={}", e.display()))
+                    .arg("-iex")
+                    .arg(format!("add-auto-load-safe-path {}", e.display()))
+                    .env("PYTHONPATH", e);
+                // A JSON string is one for Python too.
+                c.arg("-iex").arg(format!("python exec({}, globals())", json!(PRINTERS)));
+            }
+            if let Some((from, to)) = &mapped {
+                c.arg("-iex").arg(format!("set substitute-path {from} {to}"));
+            }
+            c.args(["-i", "dap"]).arg(&t.program);
+            launch["env"] = env.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
         }
-        if let Some(e) = &etc {
-            c.arg(format!("--directory={}", e.display()))
-                .arg("-iex")
-                .arg(format!("add-auto-load-safe-path {}", e.display()))
-                .env("PYTHONPATH", e);
-            // A JSON string is one for Python too.
-            c.arg("-iex").arg(format!("python exec({}, globals())", json!(PRINTERS)));
-        }
-        if let Some((from, to)) = &mapped {
-            c.arg("-iex").arg(format!("set substitute-path {from} {to}"));
-        }
-        c.args(["-i", "dap"]).arg(&t.program);
-        launch["env"] = env.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
         let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
         let d = Debugger {
+            lldb,
+            _files: files,
+            launched: Default::default(),
+            frames: Default::default(),
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             next: AtomicI64::new(1),
@@ -321,14 +387,29 @@ impl Session {
             json!({"clientID": "semadex", "adapterID": "rust", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path",
             "supportsVariableType": true, "supportsVariablePaging": true}),
         )?;
-        let _ = LAUNCH.set(launch);
+        let mut refused = None;
+        if lldb {
+            // It gets ready once it knows the program.
+            refused = Some(d.begin("launch", launch));
+        } else {
+            let _ = LAUNCH.set(launch);
+        }
         let begin = Instant::now();
         while begin.elapsed() < LIMIT {
+            if let Some(r) = refused.as_ref().and_then(|r| r.try_recv().ok()) {
+                // Some versions say yes before they are ready.
+                if r["success"] != json!(true) {
+                    let why = r["body"]["error"]["format"].as_str().or(r["message"].as_str()).unwrap_or("LLDB can't start the program");
+                    return Err(why.to_owned());
+                }
+                refused = None;
+            }
             match heard.recv_timeout(Duration::from_millis(100)) {
                 Ok(m) if m["event"] == json!("initialized") => {
                     if let Some(n) = &t.note {
                         self.note(n);
                     }
+                    *lock(&d.launched) = refused;
                     let me = self.clone();
                     std::thread::spawn(move || {
                         for m in heard {
@@ -360,6 +441,13 @@ impl Session {
                 Ok(json!({}))
             }
             "configurationDone" => {
+                if d.lldb {
+                    d.request(command, json!({}))?;
+                    if let Some(l) = lock(&d.launched).take() {
+                        d.finish(l, LIMIT)?;
+                    }
+                    return Ok(json!({}));
+                }
                 // Some versions of GDB run the program on `launch`, and later ones here. Both have the breakpoints by now.
                 let launched = d.begin("launch", LAUNCH.get().cloned().unwrap_or_default());
                 let _ = d.begin(command, json!({}));
@@ -371,6 +459,7 @@ impl Session {
                 self.panicked.store(false, Ordering::SeqCst);
                 lock(&self.state).scopes.clear();
                 lock(&d.counts).clear();
+                lock(&d.frames).clear();
                 d.request(command, p.clone())
             }
             "stackTrace" => {
@@ -384,6 +473,21 @@ impl Session {
                     // The panic's own machinery is not where it happened.
                     let own = |f: &Value| f["source"]["path"].as_str().is_some_and(|p| !p.contains("/library/") && Path::new(p).is_file());
                     all.drain(..all.iter().position(own).unwrap_or(0));
+                }
+                Ok(r)
+            }
+            // The one scope has the number of its frame.
+            "scopes" if d.lldb => {
+                let id = self.scope.fetch_add(1, Ordering::SeqCst);
+                lock(&self.state).scopes.insert(id, vec![p["frameId"].as_u64().unwrap_or(0)]);
+                Ok(json!({"scopes": [{"name": "Locals", "variablesReference": id, "expensive": false}]}))
+            }
+            "variables" if d.lldb => {
+                let scope = p["variablesReference"].as_u64().unwrap_or(0);
+                let frame = lock(&self.state).scopes.get(&scope).and_then(|f| f.first().copied());
+                let mut r = d.command("semadex-locals", &json!(frame), "")?;
+                for v in r["variables"].as_array_mut().into_iter().flatten() {
+                    v["variablesReference"] = json!(0);
                 }
                 Ok(r)
             }
@@ -407,7 +511,10 @@ impl Session {
                 for v in from.into_iter().flat_map(|r| d.parts(r, 200)) {
                     // What `for`, `match` or `async` keep for themselves, and variables hidden by one of the same name.
                     if v["name"].as_str().is_some_and(|n| {
-                        n.starts_with("__") || n == "_task_context" || n.contains(" #") || n == "iter" && v["type"].as_str().is_some_and(|t| t.contains("::iter::"))
+                        n.starts_with("__")
+                            || n == "_task_context"
+                            || n.contains(" #")
+                            || n == "iter" && v["type"].as_str().is_some_and(|t| t.contains("::iter::"))
                     }) {
                         continue;
                     }
@@ -432,7 +539,9 @@ impl Session {
         for b in p["breakpoints"].as_array_mut().into_iter().flatten() {
             let (condition, log) = (b["condition"].as_str().map(str::to_owned), b["logMessage"].as_str().map(str::to_owned));
             // Comparing numbers is quicker in the debugger. It can't call `len()` or look into a `Vec`.
-            let simple = condition.as_ref().is_none_or(|c| !c.contains(['(', '[', '"', '\'']));
+            // LLDB takes no `.` after a reference either.
+            let beyond = |c: char| matches!(c, '(' | '[' | '"' | '\'') || d.lldb && matches!(c, '.' | '*');
+            let simple = condition.as_ref().is_none_or(|c| !c.contains(beyond));
             if simple && log.is_none() {
                 ours.push(None);
                 continue;
@@ -462,7 +571,13 @@ impl Session {
         Ok(r)
     }
 
-    fn heard(&self, m: Value) {
+    fn heard(&self, mut m: Value) {
+        if m["event"] == json!("output")
+            && let Some(t) = m["body"]["output"].as_str()
+        {
+            // LLDB runs the program in a terminal, which ends lines its own way.
+            m["body"]["output"] = json!(t.replace("\r\n", "\n"));
+        }
         let body = &m["body"];
         match m["event"].as_str().unwrap_or("") {
             "stopped" => return self.stopped(body.clone()),
@@ -495,6 +610,10 @@ impl Session {
     }
 
     fn stopped(&self, mut body: Value) {
+        // LLDB's `breakpoint 1.1` says nothing that the rest doesn't.
+        if let Some(b) = body.as_object_mut() {
+            b.remove("description");
+        }
         let hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
         let (panic, special) = {
             let s = lock(&self.state);
@@ -546,7 +665,7 @@ impl Session {
 
     /// `src/lib.rs:3:9: index out of bounds`. It is written to stderr before the program unwinds.
     fn panic_message(&self) -> String {
-        for _ in 0..10 {
+        for _ in 0..50 {
             {
                 let mut s = lock(&self.state);
                 if let Some(m) = message(&s.said) {
@@ -613,18 +732,66 @@ fn commit(cwd: &Path) -> Option<String> {
     String::from_utf8(o.stdout).ok()?.lines().find_map(|l| l.strip_prefix("commit-hash: ")).map(str::to_owned)
 }
 
-/// The GDB to use. Only from version 14 on it speaks the protocol well enough.
-fn installed() -> Result<PathBuf, String> {
-    let program = std::env::var("SEMADEX_GDB").unwrap_or_else(|_| "gdb".into());
-    let o = Command::new(&program).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output();
-    let said = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    // "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1"
-    let version = said.lines().next().and_then(|l| l.rsplit(' ').next()).unwrap_or("");
-    match version.split('.').next().and_then(|v| v.parse::<u32>().ok()) {
-        Some(14..) => Ok(program.into()),
-        Some(_) => Err(format!("debugging Rust needs GDB 14 or newer, and this is {version}; SEMADEX_GDB can name another one")),
-        None => Err("debugging Rust needs GDB 14 or newer, which is not installed (for example: apt install gdb)".into()),
+/// A JSON string without letters that a command line could spoil.
+fn ascii(code: &str) -> String {
+    let mut out = String::new();
+    for c in json!(code).to_string().chars() {
+        match c {
+            ' '..='~' => out.push(c),
+            c => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| out.push_str(&format!("\\u{u:04x}"))),
+        }
     }
+    out
+}
+
+/// The first line that a program says about its version.
+fn version(program: &Path) -> Option<String> {
+    let o = Command::new(program).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    Some(String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_owned())
+}
+
+/// The debugger to use: one that is named, then GDB from version 14 on, which speaks the protocol well enough, then
+/// LLDB. On macOS GDB can't be used.
+fn installed() -> Result<Backend, String> {
+    let named = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = named("SEMADEX_LLDB") {
+        return Ok(Backend::Lldb(p));
+    }
+    let mut old = String::new();
+    if !cfg!(target_os = "macos") {
+        let gdb = named("SEMADEX_GDB").unwrap_or_else(|| "gdb".into());
+        // "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1"
+        if let Some(said) = version(&gdb) {
+            let number = said.rsplit(' ').next().unwrap_or("");
+            if number.split('.').next().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 14) {
+                return Ok(Backend::Gdb(gdb));
+            }
+            old = format!(" The GDB here is {number}; SEMADEX_GDB can name another one.");
+        }
+    }
+    if let Some(p) = lldb() {
+        return Ok(Backend::Lldb(p));
+    }
+    Err(if cfg!(target_os = "macos") {
+        "debugging Rust needs lldb-dap, which comes with Xcode 16 or its command line tools (xcode-select --install); SEMADEX_LLDB can name another one".into()
+    } else {
+        format!("debugging Rust needs GDB 14 or newer (for example: apt install gdb), or lldb-dap from LLVM 18 or newer.{old}")
+    })
+}
+
+fn lldb() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let o = Command::new("xcrun").args(["--find", "lldb-dap"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+        let found = o.ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+        if let Some(p) = found.filter(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    folders.extend(["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"].map(PathBuf::from));
+    let names = || std::iter::once("lldb-dap".to_owned()).chain((18..40).rev().map(|v| format!("lldb-dap-{v}")));
+    names().find_map(|n| folders.iter().map(|d| d.join(&n)).find(|p| p.is_file()))
 }
 
 #[cfg(test)]

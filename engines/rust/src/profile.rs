@@ -1,14 +1,17 @@
 //! Where a program spends its time. The kernel interrupts it a thousand times a second and hands out a piece of the
 //! stack; the unwinding tables of the program tell the functions on it, and the debug information their lines.
+//! Only Linux gives that to anyone. On macOS a profiler has to be signed for it, so there samply does the looking.
+
+mod samply;
 
 use crate::{Engine, child::Answer, debug, failure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::process::CommandExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Set for the rustc calls that cargo makes through this program.
 const WRAPPER: &str = "SEMADEX_PROFILE";
@@ -57,10 +60,11 @@ struct Seen {
 struct Ran {
     seen: Seen,
     elapsed: f64,
+    /// In the program itself, and in the system for it; all of it together where the system doesn't tell them apart.
     user: f64,
-    system: f64,
+    system: Option<f64>,
     /// Bytes at most.
-    memory: u64,
+    memory: Option<u64>,
     /// None when it was stopped.
     status: Option<std::process::ExitStatus>,
     output: String,
@@ -199,9 +203,8 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     let args: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let cwd = Path::new(p["cwd"].as_str().unwrap_or("/"));
     let asked = Asked::read(&args).map_err(failure)?;
-    if !cfg!(target_os = "linux") {
-        return Err(failure("the profiler needs Linux"));
-    }
+    // Before a build that may take minutes.
+    let samply = samply::wanted().then(samply::find).transpose().map_err(failure)?;
     let root = e
         .workspace(&cwd.join("Cargo.toml"))
         .or_else(|| e.workspace(&e.root().join("Cargo.toml")))
@@ -222,7 +225,12 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     if asked.command.get(1).is_some_and(|a| a == "bench") && !t.args.iter().any(|a| a == "--bench") {
         c.arg("--bench");
     }
-    let ran = sampler::watch(c, Duration::from_secs(asked.seconds)).map_err(failure)?;
+    let limit = Duration::from_secs(asked.seconds);
+    let ran = match samply {
+        Some(s) => samply::watch(&s, &c, limit),
+        None => sampler::watch(c, limit),
+    }
+    .map_err(failure)?;
     if let Some(n) = &t.note {
         e.left_out(n);
     }
@@ -285,11 +293,11 @@ fn told(e: &Engine, root: &Path, ran: &Ran, asked: &Asked) -> Value {
     let mut text = Vec::new();
     let many = if ran.seen.threads.len() == 1 { "1 thread".into() } else { format!("{} threads", ran.seen.threads.len()) };
     text.push(format!(
-        "{:.2} s, with {:.2} s of work in {many} and {:.2} s in the system; at most {} MB of memory",
+        "{:.2} s, with {:.2} s of work in {many}{}{}",
         ran.elapsed,
         ran.user,
-        ran.system,
-        ran.memory.div_ceil(1 << 20)
+        ran.system.map(|s| format!(" and {s:.2} s in the system")).unwrap_or_default(),
+        ran.memory.map(|m| format!("; at most {} MB of memory", m.div_ceil(1 << 20))).unwrap_or_default()
     ));
     // Less than one in two hundred is noise.
     let counts = |n: u64| n * 200 >= all && n > 1;
@@ -346,10 +354,23 @@ fn told(e: &Engine, root: &Path, ran: &Ran, asked: &Asked) -> Value {
     json!({"ok": ok, "text": text.join("\n"), "data": data})
 }
 
+/// Reads all, so that the program can go on, and keeps the end.
+fn tail(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let (mut kept, mut b) = (Vec::new(), [0u8; 1 << 14]);
+        while let Ok(n @ 1..) = from.read(&mut b) {
+            kept.extend_from_slice(&b[..n]);
+            let more = kept.len().saturating_sub(4000);
+            kept.drain(..more);
+        }
+        kept
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 mod sampler {
     pub fn watch(_: super::Command, _: super::Duration) -> Result<super::Ran, String> {
-        Err("the profiler needs Linux".into())
+        Err("this system needs samply for it".into())
     }
 }
 
@@ -358,11 +379,14 @@ mod sampler {
     use super::*;
     use framehop::{ExplicitModuleSectionInfo, FrameAddress, Module};
     use object::{Object, ObjectSection, ObjectSegment};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::ops::Range;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering, fence};
+    use std::time::Instant;
 
     #[cfg(target_arch = "x86_64")]
     mod arch {
@@ -777,17 +801,6 @@ mod sampler {
         let child = spawned.join().map_err(|_| "could not start the program")?;
         let rings = rings.map_err(|e| refused(&e))?;
         let mut child = child.map_err(|e| format!("{program}: {e}"))?;
-        fn tail(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-            std::thread::spawn(move || {
-                let (mut kept, mut b) = (Vec::new(), [0u8; 1 << 14]);
-                while let Ok(n @ 1..) = from.read(&mut b) {
-                    kept.extend_from_slice(&b[..n]);
-                    let more = kept.len().saturating_sub(4000);
-                    kept.drain(..more);
-                }
-                kept
-            })
-        }
         let (out, err) = (tail(child.stdout.take().expect("piped")), tail(child.stderr.take().expect("piped")));
         let mut reader = Reader::default();
         let mut records = Vec::new();
@@ -826,8 +839,8 @@ mod sampler {
             seen: reader.seen,
             elapsed,
             user: seconds(usage.ru_utime),
-            system: seconds(usage.ru_stime),
-            memory: usage.ru_maxrss as u64 * 1024,
+            system: Some(seconds(usage.ru_stime)),
+            memory: Some(usage.ru_maxrss as u64 * 1024),
             status: (!stopped).then(|| std::os::unix::process::ExitStatusExt::from_raw(status)),
             output,
         })

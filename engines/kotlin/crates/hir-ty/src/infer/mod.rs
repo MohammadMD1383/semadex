@@ -259,6 +259,9 @@ pub enum MismatchSite {
     Caught,
     /// semadex: `for (x in value)`, whose type has no `iterator()`.
     Iterated,
+    /// semadex: `text == 1`, `when (text) { 1 -> … }`: values of which none
+    /// can equal one of the other type.
+    Comparison,
 }
 
 /// semadex: an operator, or what Kotlin calls a function for (`val (a, b) =

@@ -27,8 +27,13 @@ pub(super) fn diagnostics(
         for mismatch in inference.argument_mismatches() {
             let name = file.text(db)[mismatch.range.start as usize..mismatch.range.end as usize]
                 .to_owned();
+            // semadex: `a + b` whole: the operator's name isn't written.
+            let is_name = name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_`$ ".contains(c));
             let message = match mismatch.candidates.len() {
-                1 => format!("No `{name}` takes these arguments"),
+                _ if !is_name => format!("The operator doesn't take the right side of `{name}`"),
+                0 | 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),
             };
             found.push(Diagnostic {
@@ -86,6 +91,7 @@ pub(super) fn diagnostics(
             MismatchSite::Condition => (Check::TypeMismatch, "Condition"),
             MismatchSite::Thrown => (Check::TypeMismatch, "`throw`"),
             MismatchSite::Iterated => (Check::TypeMismatch, "`for`"),
+            MismatchSite::Comparison => (Check::TypeMismatch, "Comparison"),
             MismatchSite::Caught => (Check::TypeMismatch, "`catch`"),
         };
         if config.runs(check) {
@@ -98,6 +104,9 @@ pub(super) fn diagnostics(
                 message: match mismatch.site {
                     MismatchSite::Iterated => {
                         format!("`for` can't go through a `{actual}`: it has no `iterator()`")
+                    }
+                    MismatchSite::Comparison => {
+                        format!("A `{expected}` can't be compared with a `{actual}`: they are never equal")
                     }
                     _ => format!("{what} type mismatch: expected `{expected}`, actual `{actual}`"),
                 },
@@ -126,15 +135,12 @@ fn missing_parts(
         fixes: Vec::new(),
     };
     let operators = inference.missing_operators().into_iter().map(|missing| {
-        error(
-            Check::MissingOperator,
-            missing.range,
-            format!(
-                "`{}` has no `{}()`, which this needs",
-                hir::display_type(db, &missing.receiver),
-                missing.function
-            ),
-        )
+        let receiver = hir::display_type(db, &missing.receiver);
+        let message = match missing.function.as_str() {
+            "invoke" => format!("`{receiver}` can't be called: it has no `invoke()`"),
+            function => format!("`{receiver}` has no `{function}()`, which this needs"),
+        };
+        error(Check::MissingOperator, missing.range, message)
     });
     let incomplete = inference.incomplete_expressions().iter().map(|range| {
         error(

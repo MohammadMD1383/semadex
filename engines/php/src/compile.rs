@@ -22,7 +22,7 @@ use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, DiagnosticSeverity, Mess
 use crate::certainty::FileFacts;
 use crate::text::Lines;
 
-/// Checks one file, and collects what `certainty` needs to know about it.
+/// Checks one file, for [`bugs`](crate::bugs) too, and collects what `certainty` needs to know about it.
 pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
     let arena = LocalArena::new();
     let file = File::ephemeral(Cow::Borrowed(b"file.php"), Cow::Owned(text.as_bytes().to_vec()));
@@ -56,12 +56,15 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
         }
     }
     let lines = Lines::new(text);
+    let bugs = crate::bugs::check(b, text, program, &names).into_iter().map(|b| (b.at, b.code, b.message, b.severity));
     let list = found
         .into_iter()
-        .map(|(span, message, severity)| Diagnostic {
+        .map(|(span, message, severity)| (span, "compile_error", message, severity))
+        .chain(bugs)
+        .map(|(span, code, message, severity)| Diagnostic {
             range: Range { start: lines.position(span.start.offset as usize), end: lines.position(span.end.offset as usize) },
             severity: Some(severity),
-            code: Some(Code::String("compile_error".into())),
+            code: Some(Code::String(code.into())),
             source: Some("php".into()),
             message: Message::String(message),
             ..Diagnostic::default()

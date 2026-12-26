@@ -12,10 +12,13 @@ use syntax::{Parse, SyntaxNode, TextRange, has_token, named_children};
 use super::{Findings, Rule, class_of, is_multiplatform, node_at, says};
 use crate::infer::{InferenceResult, LocalId, LocalKind, Reference, infer_file};
 use crate::members::{Types, is_java};
+use crate::ty::Ty;
+use rustc_hash::FxHashSet;
 
 pub(super) fn check(db: &dyn SourceDatabase, file: SourceFile, found: &mut Findings) {
     let parse = base_db::parse(db, file);
     labels(&parse, found);
+    instances(&parse, found);
     let inference = infer_file(db, file);
     uninitialized(&parse, &inference, found);
     let uses = Uses {
@@ -25,10 +28,8 @@ pub(super) fn check(db: &dyn SourceDatabase, file: SourceFile, found: &mut Findi
         types: Types::new(db, file),
         sees_invisible: parse.text().contains("\"INVISIBLE_"),
     };
+    let with_value = with_value(&parse, &inference);
     for (start, resolved) in inference.names() {
-        let Reference::Declaration(declaration) = resolved.reference else {
-            continue;
-        };
         let start = start as usize;
         let Some(name) = parse
             .root()
@@ -37,8 +38,52 @@ pub(super) fn check(db: &dyn SourceDatabase, file: SourceFile, found: &mut Findi
         else {
             continue;
         };
-        uses.used(name, declaration, found);
+        let declaration = match resolved.reference {
+            Reference::Declaration(declaration) => declaration,
+            Reference::Local(local) => {
+                // The others are `local_findings`' (`ide`).
+                let adds = !is_stepped(name) && !is_assigned(name);
+                if adds
+                    && with_value.contains(&local)
+                    && is_changed(name, &resolved.ty, &uses.types)
+                {
+                    found.add(
+                        Rule::ValReassignment,
+                        TextRange::of(name),
+                        format!("`{}` is a `val` and can't be assigned", parse.text_of(name)),
+                    );
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        uses.used(name, declaration, &resolved.ty, found);
     }
+}
+
+/// The locals that have their one value from the start: a `val x = 1`, a
+/// parameter, a loop's variable.
+fn with_value(parse: &Parse, inference: &InferenceResult) -> FxHashSet<LocalId> {
+    inference
+        .locals()
+        .filter(|(_, local)| match local.kind {
+            LocalKind::Parameter | LocalKind::LambdaParameter | LocalKind::ImplicitIt => true,
+            LocalKind::Value => parse
+                .root()
+                .named_descendant_for_byte_range(
+                    local.name_range.start as usize,
+                    local.name_range.end as usize,
+                )
+                .and_then(|name| name.parent())
+                .and_then(|variable| variable.parent())
+                .is_none_or(|property| {
+                    property.kind() != "property_declaration"
+                        || crate::infer::initializer_of(property).is_some()
+                }),
+            _ => false,
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// `val x: Int; print(x)`: a local read before anything gives it a value.
@@ -116,7 +161,7 @@ struct Uses<'a> {
 }
 
 impl Uses<'_> {
-    fn used(&self, name: SyntaxNode<'_>, declaration: ItemLocation, found: &mut Findings) {
+    fn used(&self, name: SyntaxNode<'_>, declaration: ItemLocation, ty: &Ty, found: &mut Findings) {
         // `f(name = 1)` names a parameter, which may be a private property too.
         let names_parameter = name.parent().is_some_and(|parent| {
             parent.kind() == "value_argument"
@@ -145,9 +190,10 @@ impl Uses<'_> {
         if called.is_some() {
             self.constructed(name, declaration, item, found);
             self.suspending(name, item, found);
+            self.recursive(name, declaration, item, found);
         }
         if let ItemKind::Property { mutable } = item.kind
-            && is_assigned(name)
+            && is_changed(name, ty, &self.types)
         {
             self.assigned(name, declaration, item, mutable, found);
         }
@@ -304,6 +350,22 @@ impl Uses<'_> {
         if is_supertype {
             return;
         }
+        // Called through its `invoke`, the name would mean that function.
+        let is_object = matches!(kind, ClassKind::Object)
+            && item.kind != ItemKind::Constructor
+            && self.types.hierarchy_complete(class)
+            && hir_def::def_map::classpath_complete(self.db, self.file);
+        if is_object {
+            found.add(
+                Rule::InvalidConstruction,
+                range,
+                format!(
+                    "`{}` is an object: it has no constructor and no `invoke()`",
+                    class_item.name
+                ),
+            );
+            return;
+        }
         let abstract_class = kind == ClassKind::Class
             && (class_item.modifiers.contains(Modifiers::ABSTRACT)
                 || class_item.modifiers.contains(Modifiers::SEALED));
@@ -384,6 +446,52 @@ impl Uses<'_> {
 
     /// A suspending function called where the code around surely doesn't
     /// suspend: not in a lambda, which may be a coroutine's.
+    /// `fun depth(n: Int) = depth(n - 1)`: a result that is only what the
+    /// function itself gives has to be written.
+    fn recursive(
+        &self,
+        name: SyntaxNode<'_>,
+        declaration: ItemLocation,
+        item: &Item,
+        found: &mut Findings,
+    ) {
+        let hir_def::item_tree::Signature::Function {
+            return_type: None, ..
+        } = &item.signature
+        else {
+            return;
+        };
+        if declaration.container != ItemContainer::File(self.file) {
+            return;
+        }
+        let Some(function) = around(name).find(|node| {
+            matches!(
+                node.kind(),
+                "function_declaration" | "anonymous_function" | "class_body"
+            )
+        }) else {
+            return;
+        };
+        let declared = item_source_map(self.db, declaration.container)
+            .ranges(declaration.item)
+            .range;
+        let is_itself =
+            function.kind() == "function_declaration" && TextRange::of(function) == declared;
+        let gives_expression = named_children(function).any(|part| {
+            part.kind() == "function_body" && self.parse.text_of(part).starts_with('=')
+        });
+        if is_itself && gives_expression {
+            found.add(
+                Rule::InvalidDeclaration,
+                TextRange::of(name),
+                format!(
+                    "`{}` calls itself: the type it returns has to be written",
+                    item.name
+                ),
+            );
+        }
+    }
+
     fn suspending(&self, name: SyntaxNode<'_>, item: &Item, found: &mut Findings) {
         if item.kind != ItemKind::Function || !item.modifiers.contains(Modifiers::SUSPEND) {
             return;
@@ -510,6 +618,51 @@ fn call_of(name: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
 }
 
 /// Whether `name` is what `name = …`, `x.name += …` assigns.
+/// `name` with what it is a member of: `a.b` for `b`.
+fn whole(name: SyntaxNode<'_>) -> SyntaxNode<'_> {
+    let mut whole = name;
+    while let Some(parent) = whole.parent().filter(|parent| {
+        parent.kind() == "navigation_suffix"
+            || parent.kind() == "navigation_expression"
+                && named_children(*parent).last() == Some(whole)
+    }) {
+        whole = parent;
+    }
+    whole
+}
+
+/// `x++`, `--x`.
+fn is_stepped(name: SyntaxNode<'_>) -> bool {
+    whole(name).parent().is_some_and(|parent| {
+        matches!(parent.kind(), "postfix_expression" | "prefix_expression")
+            && (has_token(parent, "++") || has_token(parent, "--"))
+    })
+}
+
+/// Whether `name`, of type `ty`, is given a value where it stands: `x++` and,
+/// on what has no `plusAssign`, `x += 1` too.
+fn is_changed(name: SyntaxNode<'_>, ty: &Ty, types: &Types<'_>) -> bool {
+    if is_stepped(name) || is_assigned(name) {
+        return true;
+    }
+    let whole = whole(name);
+    let adds = whole
+        .parent()
+        .filter(|target| {
+            target.kind() == "directly_assignable_expression"
+                && named_children(*target).last() == Some(whole)
+        })
+        .and_then(|target| target.parent())
+        .is_some_and(|assignment| {
+            ["+=", "-=", "*=", "/=", "%="]
+                .into_iter()
+                .any(|token| has_token(assignment, token))
+        });
+    adds && ["Int", "Long", "Double", "Float", "Short", "Byte", "String"]
+        .into_iter()
+        .any(|name| types.builtin(name) == *ty)
+}
+
 fn is_assigned(name: SyntaxNode<'_>) -> bool {
     let mut target = name;
     while let Some(parent) = target.parent() {
@@ -526,6 +679,79 @@ fn is_assigned(name: SyntaxNode<'_>) -> bool {
         }
     }
     false
+}
+
+/// `private fun step() {}` in a body: who sees a local isn't written.
+fn local_modifiers(parse: &Parse, local: SyntaxNode<'_>, found: &mut Findings) {
+    let is_declaration = matches!(
+        local.kind(),
+        "function_declaration" | "property_declaration" | "class_declaration"
+    );
+    if !is_declaration {
+        return;
+    }
+    let visibility = named_children(local)
+        .filter(|part| part.kind() == "modifiers")
+        .flat_map(named_children)
+        .find(|modifier| modifier.kind() == "visibility_modifier");
+    if let Some(visibility) = visibility {
+        found.add(
+            Rule::InvalidDeclaration,
+            TextRange::of(visibility),
+            format!(
+                "What is local can't be `{}`",
+                parse.text_of(visibility).trim()
+            ),
+        );
+    }
+}
+
+/// `this` and `super` where nothing around is an instance: in a plain
+/// function outside a class. A lambda may have a receiver, a script is one.
+fn instances(parse: &Parse, found: &mut Findings) {
+    let of_top_level = |declaration: SyntaxNode<'_>| {
+        declaration
+            .parent()
+            .is_some_and(|parent| parent.kind() == "source_file")
+    };
+    for name in syntax::descendants(parse.root()) {
+        if name
+            .parent()
+            .is_some_and(|parent| parent.kind() == "statements")
+        {
+            local_modifiers(parse, name, found);
+        }
+        let keyword = match name.kind() {
+            "this_expression" => "this",
+            "super_expression" => "super",
+            _ => continue,
+        };
+        if parse.text_of(name) != keyword {
+            continue;
+        }
+        let has_instance = around(name).any(|node| {
+            matches!(
+                node.kind(),
+                "lambda_literal"
+                    | "anonymous_function"
+                    | "class_declaration"
+                    | "object_declaration"
+                    | "object_literal"
+                    | "ERROR"
+            ) || named_children(node).any(|part| part.kind() == "receiver_type")
+        });
+        let in_declaration = around(name).any(|node| {
+            of_top_level(node)
+                && matches!(node.kind(), "function_declaration" | "property_declaration")
+        });
+        if in_declaration && !has_instance {
+            found.add(
+                Rule::UnresolvedLabel,
+                TextRange::of(name),
+                format!("`{keyword}` has no instance to mean here"),
+            );
+        }
+    }
 }
 
 /// `break` outside a loop, `break@name` and `return@name` for a label

@@ -50,6 +50,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   `forward_walk/includes.rs`: what an included file leaves behind is kept for the whole project, a file gets only
   the variables that it names, and a `require_once` of a file that has certainly run does nothing. For semadex
   (`Backend::serves_semadex`) a check doesn't wait for more typing, and nothing is computed ahead of time.
+  Its closed files always sleep (`indexing/dormant.rs`, upstream's `sleep-workspace-files`). A file that wakes
+  unchanged only gets its parse back, and whatever goes through all files (`Backend::indexed_uris`) sees sleeping
+  ones too.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
@@ -131,8 +134,12 @@ List every change to engine code here, so upstream fixes can still be merged.
   type arguments, `suspend` calls, construction, labels. In `infer/`: numbers, conditions, lambdas,
   `throw`, `catch` and `for` in `type_mismatches.rs`, operators a type doesn't have, an `if` or `when` that
   lacks an `else` (`validation.rs`), and private members of other classes that no longer hide an
-  extension of their name (`call.rs`, `declarations.rs`). `base-db/src/fixture.rs`: more of the small standard library.
+  extension of their name (`call.rs`, `declarations.rs`). Also there: annotation arguments, values and objects that
+  can't be called (a local that can't no longer hides a function of its name), what an operator is given, and
+  literals that are no element of the collection wanted (`listOf(1)`), comparisons of what is never equal, `val`s that `++` and `+=` change, calls of local functions and
+  function values, and more values whose type is certain (`type_operations.rs`). `base-db/src/fixture.rs`: more of the small standard library.
 
+- `kotlin/crates/syntax/src/lib.rs`: declarations that follow a `}` on the same line are parsed.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read
   as one source set, with the standard library of an installed `kotlinc` or the newest one Gradle or
   Maven downloaded; without any, `semadex/note` says so.

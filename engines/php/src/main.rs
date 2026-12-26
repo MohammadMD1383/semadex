@@ -5,6 +5,7 @@
 
 mod api;
 mod api_diff;
+mod bugs;
 mod certainty;
 mod compile;
 mod coverage;
@@ -12,6 +13,7 @@ mod debug;
 mod guess;
 mod hover;
 mod moves;
+mod patterns;
 mod process;
 mod project;
 mod text;
@@ -141,7 +143,9 @@ async fn diagnostic(b: &Backend, mut params: DocumentDiagnosticParams) -> Result
 
 /// Turns PHPantom's findings on a file into the engine's.
 fn finish(b: &Backend, text: &str, found: &mut Vec<Diagnostic>, native: &[Diagnostic]) {
-    let (compile, mut facts) = compile::check(b, text);
+    // A request that panics is never answered, so a mistake in a rule may cost no more than its findings.
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile::check(b, text)));
+    let (compile, mut facts) = checked.unwrap_or_default();
     facts.see(text, found);
     for d in found.iter_mut() {
         certainty::adjust(b, &facts, text, native, d);
