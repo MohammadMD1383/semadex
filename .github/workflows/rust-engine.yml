@@ -22,7 +22,7 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal --component rust-src,rustc-dev,llvm-tools
       - if: steps.bin.outputs.cache-hit != 'true'
         run: scripts/build-engines.sh rust
-      - run: sudo apt-get update && sudo apt-get install -y gdb
+      - run: sudo apt-get update && sudo apt-get install -y gdb lldb
       - run: sudo sysctl kernel.perf_event_paranoid=2
       - run: cargo test --locked
         working-directory: engines/rust

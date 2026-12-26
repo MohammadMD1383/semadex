@@ -351,7 +351,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
-  panic. Values are shown as Rust writes them. It needs GDB 14 or newer.
+  panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which is
+  what macOS has. On macOS it has not been tried yet: it was built and tested with LLDB on Linux.
 - To index other features or another target, put this into `Cargo.toml`:
 
   ```toml
@@ -367,8 +368,8 @@ Known gaps:
   refuses when the name is mentioned there.
 - About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
   not import what it used, and extracting code can run into the borrow checker.
-- The debugger follows one program, doesn't step into closures that the standard library calls, and has
-  nothing for macOS, where GDB can't be used.
+- The debugger follows one program and doesn't step into closures that the standard library calls. With LLDB the
+  program writes to a terminal, so it may color its output.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 
