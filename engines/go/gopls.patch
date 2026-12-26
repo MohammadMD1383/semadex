@@ -25,6 +25,47 @@ index 4803576..e8669a8 100644
  
  // New Creates a new cache for gopls operation results, using the given file
  // set, shared store, and session options.
+diff --git a/internal/cache/check.go b/internal/cache/check.go
+index 0aec859..8d0735f 100644
+--- a/internal/cache/check.go
++++ b/internal/cache/check.go
+@@ -1475,6 +1475,7 @@ type typeCheckInputs struct {
+ 	supportsRelatedInformation bool
+ 	linkTarget                 string
+ 	viewType                   ViewType
++	assumesC                   bool // C names have unknown types (semadex)
+ }
+ 
+ func (s *Snapshot) typeCheckInputs(ctx context.Context, mp *metadata.Package) (*typeCheckInputs, error) {
+@@ -1523,6 +1524,7 @@ func (s *Snapshot) typeCheckInputs(ctx context.Context, mp *metadata.Package) (*
+ 		supportsRelatedInformation: s.Options().RelatedInformationSupported,
+ 		linkTarget:                 s.Options().LinkTarget,
+ 		viewType:                   s.view.typ,
++		assumesC:                   s.view.assumesC(),
+ 	}, nil
+ }
+ 
+@@ -1581,6 +1583,9 @@ func localPackageKey(inputs *typeCheckInputs) file.Hash {
+ 	fmt.Fprintf(hasher, "relatedInformation: %t\n", inputs.supportsRelatedInformation)
+ 	fmt.Fprintf(hasher, "linkTarget: %s\n", inputs.linkTarget)
+ 	fmt.Fprintf(hasher, "viewType: %d\n", inputs.viewType)
++	if inputs.assumesC {
++		fmt.Fprintln(hasher, "assumesC")
++	}
+ 
+ 	var hash [sha256.Size]byte
+ 	hasher.Sum(hash[:0])
+@@ -1788,6 +1793,10 @@ func (b *typeCheckBatch) typesConfig(ctx context.Context, inputs *typeCheckInput
+ 
+ 	// We want to type check cgo code if go/types supports it.
+ 	// We passed typecheckCgo to go/packages when we Loaded.
++	if inputs.assumesC {
++		cfg.FakeImportC = true
++		return cfg
++	}
+ 	typesinternal.SetUsesCgo(cfg)
+ 	return cfg
+ }
 diff --git a/internal/cache/errors.go b/internal/cache/errors.go
 index d7c1ca9..4119263 100644
 --- a/internal/cache/errors.go
@@ -91,7 +132,7 @@ index 380ebf6..535de05 100644
  }
  
 diff --git a/internal/cache/load.go b/internal/cache/load.go
-index 351ffcd..d849122 100644
+index 351ffcd..4ac23a2 100644
 --- a/internal/cache/load.go
 +++ b/internal/cache/load.go
 @@ -365,8 +365,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
@@ -101,7 +142,7 @@ index 351ffcd..d849122 100644
 -		Fset:    nil, // we do our own parsing
 -		Overlay: s.buildOverlays(),
 +		Fset:    nil,                           // we do our own parsing
-+		Overlay: s.withoutC(s.buildOverlays()), // semadex
++		Overlay: s.assumingC(s.withoutC(s.buildOverlays())), // semadex
  		Logf: func(format string, args ...any) {
  			if s.view.folder.Options.VerboseOutput {
  				event.Log(ctx, fmt.Sprintf(format, args...))
@@ -246,7 +287,7 @@ index be360df..dc7b05c 100644
  	path = filepath.Clean(path)
  	if !filepath.IsAbs(path) {
 diff --git a/internal/cache/session.go b/internal/cache/session.go
-index 117190f..f1a1778 100644
+index 117190f..fb4678b 100644
 --- a/internal/cache/session.go
 +++ b/internal/cache/session.go
 @@ -43,7 +43,7 @@ func NewSession(ctx context.Context, c *Cache) *Session {
@@ -258,9 +299,12 @@ index 117190f..f1a1778 100644
  		viewMap:     make(map[protocol.DocumentURI]*View),
  	}
  	event.Log(ctx, "New session", KeyCreateSession.Of(s))
-@@ -744,9 +744,7 @@ func matchingView[V viewDefiner](fh file.Handle, relevantViews []V) V {
+@@ -742,11 +742,9 @@ func matchingView[V viewDefiner](fh file.Handle, relevantViews []V) V {
+ 	// Find the first view that matches constraints.
+ 	// Content trimming is nontrivial, so do this outside of the loop below.
  	path := fh.URI().Path()
- 	content = buildConstraintFile(kind, content)
+-	content = buildConstraintFile(kind, content)
++	content = constraintsAndC(kind, content)
  	for _, v := range relevantViews {
 -		def := v.definition()
 -		viewPort := port{def.GOOS(), def.GOARCH()}
@@ -269,6 +313,15 @@ index 117190f..f1a1778 100644
  			return v
  		}
  	}
+@@ -871,7 +869,7 @@ func (s *Session) DidModifyFiles(ctx context.Context, modifications []file.Modif
+ 		kind := fileKind(fh)
+ 		if old, ok := replaced[c.URI]; ok && !checkViews && zeroConfigSupported(kind) {
+ 			if new, ok := fh.(*overlay); ok {
+-				if !bytes.Equal(buildConstraintFile(kind, old.content), buildConstraintFile(kind, new.content)) {
++				if !bytes.Equal(constraintsAndC(kind, old.content), constraintsAndC(kind, new.content)) {
+ 					checkViews = true
+ 				}
+ 			}
 diff --git a/internal/cache/snapshot.go b/internal/cache/snapshot.go
 index 2394bd2..499cbd3 100644
 --- a/internal/cache/snapshot.go
@@ -302,7 +355,7 @@ index 2394bd2..499cbd3 100644
  }
  
 diff --git a/internal/cache/view.go b/internal/cache/view.go
-index a696b08..f1149ec 100644
+index a696b08..e65b149 100644
 --- a/internal/cache/view.go
 +++ b/internal/cache/view.go
 @@ -67,6 +67,7 @@ type GoEnv struct {
@@ -313,10 +366,19 @@ index a696b08..f1149ec 100644
  	GO111MODULE string
  	GOTOOLCHAIN string
  	GOROOT      string
-@@ -871,18 +872,8 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+@@ -374,6 +375,7 @@ func (v *View) Env() []string {
+ 		v.folder.Options.EnvSlice(),
+ 		[]string{"GO111MODULE=" + v.adjustedGO111MODULE()},
+ 		v.EnvOverlay(),
++		v.withoutCgo(), // semadex
+ 	)
+ }
+ 
+@@ -870,19 +872,10 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+ 				// does not have any constraints. See the related note in [RelevantViews]: this
  				// choice of behavior shouldn't actually matter. In this case, we should
  				// only call defineView with Overlays, which always have content.
- 				content = buildConstraintFile(kind, content)
+-				content = buildConstraintFile(kind, content)
 -				viewPort := port{def.folder.Env.GOOS, def.folder.Env.GOARCH}
 -				if !viewPort.matches(path, content) {
 -					for _, p := range preferredPorts {
@@ -329,12 +391,14 @@ index a696b08..f1149ec 100644
 -							break
 -						}
 -					}
++				content = constraintsAndC(kind, content)
 +				if !def.semadexMatches(path, content) {
 +					def.envOverlay = def.semadexEnv(path, content)
++					def.assumeC(ctx, fs, forFile.URI(), content)
  				}
  			}
  		}
-@@ -1033,6 +1024,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
+@@ -1033,6 +1026,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
  		"GOPRIVATE":   &env.GOPRIVATE,
  		"GOMODCACHE":  &env.GOMODCACHE,
  		"GOFLAGS":     &env.GOFLAGS,
