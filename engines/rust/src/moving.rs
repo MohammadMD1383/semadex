@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+pub mod module;
+
 /// What has to be asked about the project.
 pub trait Project {
     fn text(&self, file: &Path) -> Result<String, String>;
@@ -538,7 +540,17 @@ fn all_members(i: &syn::Item, module: &[String], out: &mut Vec<Member>) {
     if let Some((name, v)) = head(i) {
         out.push(Member {
             number: None,
-            mentions: if let syn::Item::Fn(f) = i { names_in(&f.sig.to_token_stream()) } else { Vec::new() },
+            mentions: match i {
+                syn::Item::Fn(f) => names_in(&f.sig.to_token_stream()),
+                syn::Item::Trait(x) => {
+                    let sigs =
+                        x.items.iter().filter_map(|i| if let syn::TraitItem::Fn(f) = i { Some(f.sig.to_token_stream()) } else { None });
+                    names_in(&sigs.collect())
+                }
+                syn::Item::Static(x) => names_in(&x.ty.to_token_stream()),
+                syn::Item::Const(x) => names_in(&x.ty.to_token_stream()),
+                _ => Vec::new(),
+            },
             name: name.to_string(),
             at: bytes(name.span()).start,
             seen: Seen::of(v, module),
@@ -549,6 +561,30 @@ fn all_members(i: &syn::Item, module: &[String], out: &mut Vec<Member>) {
         && let Some((_, items)) = wrapped(x)
     {
         items.iter().for_each(|i| all_members(i, module, out));
+    } else if let syn::Item::Macro(x) = i
+        && x.mac.path.segments.last().is_some_and(|s| s.ident.to_string().ends_with("thread_local"))
+    {
+        let all: Vec<TokenTree> = x.mac.tokens.clone().into_iter().collect();
+        for (n, w) in all.windows(2).enumerate() {
+            if let [TokenTree::Ident(k), TokenTree::Ident(name)] = w
+                && k == "static"
+                && (n == 0
+                    || matches!(&all[n - 1], TokenTree::Punct(p) if p.as_char() == ';')
+                    || matches!(&all[n - 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket))
+            {
+                let of_type = all[n + 2..].iter().take_while(|t| !matches!(t, TokenTree::Punct(p) if p.as_char() == '='));
+                let mentions = names_in(&of_type.cloned().collect());
+                let start = bytes(k.span()).start;
+                out.push(Member {
+                    number: None,
+                    mentions,
+                    name: name.to_string(),
+                    at: bytes(name.span()).start,
+                    seen: Seen::Below(module.to_vec()),
+                    written: start..start,
+                });
+            }
+        }
     }
     if let syn::Item::Mod(syn::ItemMod { ident, content: Some((_, items)), .. }) = i {
         let below = [module.to_vec(), vec![ident.to_string()]].concat();
@@ -796,6 +832,12 @@ impl Mover<'_> {
         }
         let s = &self.sources[file];
         walk(&s.file.items, file, &base, file.parent().unwrap_or(file), m, &mut out);
+        // `#![cfg(windows)]` at the head of a file.
+        for (f, c) in &mut out {
+            let of_file = |t: String| syn::parse_file(&t).map(|x| conditions_in(&x.attrs)).unwrap_or_default();
+            let given = self.p.text(f).ok().filter(|t| t.contains("#![cfg(")).map(of_file).unwrap_or_default();
+            c.steps.last_mut().expect("below the root").cfg.extend(given.into_iter().map(|g| g.replacen("#!", "#", 1)));
+        }
         // One file declared twice, as `mod x;` and `pub mod x;` for different settings: what holds for both.
         let mut once: Vec<(PathBuf, Module)> = Vec::new();
         for (f, c) in out {
@@ -1810,9 +1852,9 @@ fn destination(m: &mut Mover, file: &Path, from: &Module, root: &Path, to: &str)
         let Some(p) = m.module(&c) else { continue };
         if p.krate == from.krate && folder(&c, p.path.is_empty() || c.ends_with("mod.rs")) == dir {
             m.load(&c)?;
-            if m.sources[&c].file.items.iter().filter_map(head).any(|(n, _)| *n == name)
-                && m.sources[&c].file.items.iter().any(|i| matches!(i, syn::Item::Mod(x) if x.ident == name))
-            {
+            // With a type of that name it gets along.
+            let is_mod = |at: usize| m.sources[&c].text[..at].trim_end().ends_with("mod");
+            if named(&m.sources[&c].file.items).into_iter().any(|(n, at, _)| n == name && is_mod(at)) {
                 return Err(format!("there is a module `{name}` already in {}", m.p.shown(&c)));
             }
             let mut module = p.clone();
