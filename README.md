@@ -78,7 +78,8 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Java, Kotlin, Go, Rust, Node.js, Deno and Chrome, and `debug stop` lets
+that one go on.
 
 Works for:
 
@@ -86,6 +87,8 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+  `debug attach PID` joins a JVM that was started with
+  `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`, also from `JAVA_TOOL_OPTIONS`.
 - **PHP**, **Go** and **Rust**, see [PHP](#php), [Go](#go) and [Rust](#rust).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test

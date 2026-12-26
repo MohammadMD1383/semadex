@@ -45,6 +45,8 @@ command = ["{plugin}/bin/java-analyzer", "dap"]
 programs = ["java", "kotlin", "gradle", "gradlew", "mvn", "mvnw"]
 files = ["java", "kt", "kts"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}", stepFilters = ["kotlin.*", "kotlinx.*", "org.junit.*", "junit.*", "org.testng.*", "org.gradle.*", "worker.org.gradle.*", "org.apache.maven.*"], skipSynthetics = true }
+# A JVM with the debug agent, `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`.
+attach = { pid = "{pid}", cwd = "{cwd}", stepFilters = ["kotlin.*", "kotlinx.*", "org.junit.*", "junit.*", "org.testng.*", "org.gradle.*", "worker.org.gradle.*", "org.apache.maven.*"], skipSynthetics = true }
 
 # javac:  /path/File.java:12: error: message
 # kotlinc: e: file:///path/File.kt:12:5 message

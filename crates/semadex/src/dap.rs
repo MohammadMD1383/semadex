@@ -45,7 +45,8 @@ impl Shared {
 }
 
 impl Client {
-    /// Starts an adapter. `event` gets every event, with its name, and `terminated` at the end.
+    /// Starts an adapter. `event` gets every event, with its name, `semadex/refused` when the
+    /// program can't be debugged, and `terminated` at the end.
     pub fn start(command: &[String], cwd: &std::path::Path, attached: bool, log: Stdio, event: impl Fn(&str, &Value) + Send + 'static) -> Result<Client> {
         let mut child = Command::new(&command[0])
             .args(&command[1..])
@@ -65,8 +66,13 @@ impl Client {
                     Some("event") => event(m["event"].as_str().unwrap_or(""), &m["body"]),
                     Some("response") => {
                         let waits = m["request_seq"].as_i64().and_then(|n| s.pending.lock().unwrap().as_mut()?.remove(&n));
+                        let refused = m["success"] == json!(false) && matches!(m["command"].as_str(), Some("launch" | "attach"));
                         if let Some(tx) = waits {
                             let _ = tx.send(m);
+                        }
+                        // After the answer, because this one ends the wait for `initialized`.
+                        if refused {
+                            event("semadex/refused", &Value::Null);
                         }
                     }
                     // `runInTerminal` and the like: we have no terminal to give.

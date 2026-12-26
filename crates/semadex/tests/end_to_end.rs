@@ -496,6 +496,11 @@ fn a_program_that_runs_already_is_debugged_and_let_go() {
     p.write("c.toy.runs-on", "still there");
     p.ok(&["debug", "stop"]);
     assert_eq!(p.read("c.toy.runs-on"), "still there");
+    // The reason comes at once, not when the wait for the debugger ends.
+    let asked = std::time::Instant::now();
+    let (code, _, err) = p.run(&["debug", "attach", "404", "--at", "c.toy:2"]);
+    assert_eq!((code, err.contains("no such toy")), (1, true), "{err}");
+    assert!(asked.elapsed().as_secs() < 15, "{:?}", asked.elapsed());
 }
 
 #[test]
