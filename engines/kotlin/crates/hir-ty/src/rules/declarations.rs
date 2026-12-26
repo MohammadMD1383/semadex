@@ -156,7 +156,7 @@ impl Check<'_> {
                 .ranges(id)
                 .range;
             let head = &self.text[range.start as usize..range.end as usize];
-            let head = &head[..head.find('(').map_or(head.len(), |at| at)];
+            let head = &head[..head.find('(').unwrap_or(head.len())];
             if generic || head.contains("context") {
                 return None;
             }

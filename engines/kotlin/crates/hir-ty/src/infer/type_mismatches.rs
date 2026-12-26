@@ -411,14 +411,14 @@ impl Inferrer<'_> {
             && !self.in_uncertain_scope()
             && hir_def::def_map::classpath_complete(self.db, self.file)
             && self.examinable(iterated);
-        let finding = known
-            .then(|| self.operator_result(ty, "iterator", Vec::new()).is_none())
-            .unwrap_or(false)
-            .then(|| TypeMismatch {
-                site: MismatchSite::Iterated,
-                range: salient_range(iterated),
-                expected: ty.clone(),
-                actual: ty.clone(),
+        let finding =
+            (known && self.operator_result(ty, "iterator", Vec::new()).is_none()).then(|| {
+                TypeMismatch {
+                    site: MismatchSite::Iterated,
+                    range: salient_range(iterated),
+                    expected: ty.clone(),
+                    actual: ty.clone(),
+                }
             });
         if finding.is_some() {
             self.record_type_mismatch(iterated.start_byte() as u32, finding);
