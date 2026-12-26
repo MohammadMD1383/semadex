@@ -214,6 +214,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `check` also finds code that runs but can't do what it was written for: a key, case or condition given
   twice, `=` where `===` was meant, a format or pattern that PHP can't read, an exception that is made
   and not thrown, an attribute in the wrong place, a value that nothing uses.
+- `check` knows how many arguments PHP's own functions and methods take, and tells constants that nothing
+  defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.

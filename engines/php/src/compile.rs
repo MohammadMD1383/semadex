@@ -56,7 +56,7 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
         }
     }
     let lines = Lines::new(text);
-    let bugs = crate::bugs::check(b, text, program, &names).into_iter().map(|b| (b.at, b.code, b.message, b.severity));
+    let bugs = crate::bugs::check(b, text, program, &names, &own.facts).into_iter().map(|b| (b.at, b.code, b.message, b.severity));
     let list = found
         .into_iter()
         .map(|(span, message, severity)| (span, "compile_error", message, severity))
@@ -277,9 +277,10 @@ impl<'arena> Checker<'_, 'arena> {
     /// `function_exists('x')` and its like, which say that `x` may be missing.
     fn existence_guard(&mut self, call: &FunctionCall<'arena>) {
         let Expression::Identifier(id) = call.function else { return };
-        match text_of(id.value()).trim_start_matches('\\').to_lowercase().as_str() {
+        let function = text_of(id.value()).trim_start_matches('\\').to_lowercase();
+        match function.as_str() {
             "extension_loaded" => self.facts.guards_anything = true,
-            "function_exists" | "class_exists" | "interface_exists" | "enum_exists" | "trait_exists" | "is_callable" => {
+            "function_exists" | "class_exists" | "interface_exists" | "enum_exists" | "trait_exists" | "is_callable" | "defined" | "define" => {
                 let name = match call.argument_list.arguments.iter().next().map(|a| a.value()) {
                     Some(Expression::Literal(Literal::String(s))) => s.value.map(|v| text_of(v).into_owned()),
                     Some(Expression::Access(Access::ClassConstant(c))) => {
@@ -288,9 +289,12 @@ impl<'arena> Checker<'_, 'arena> {
                     _ => None,
                 };
                 match name {
+                    // The project's index has those.
+                    Some(_) if function == "define" => {}
                     Some(n) => {
                         self.facts.guarded.insert(n.replace("\\\\", "\\").trim_start_matches('\\').to_lowercase());
                     }
+                    None if function.starts_with("define") => self.facts.defines_anything = true,
                     None => self.facts.guards_anything = true,
                 }
             }

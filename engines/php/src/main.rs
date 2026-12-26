@@ -133,7 +133,7 @@ async fn diagnostic(b: &Backend, mut params: DocumentDiagnosticParams) -> Result
             let found = &mut r.full_document_diagnostic_report.items;
             tokio::task::block_in_place(|| {
                 let native = b.native_type_mismatches(&uri, &text, found, &|d| certainty::may_be_certain(b, d));
-                finish(b, &text, found, &native);
+                finish(b, &uri, &text, found, &native);
             });
         }
         r.full_document_diagnostic_report.result_id = None;
@@ -142,7 +142,7 @@ async fn diagnostic(b: &Backend, mut params: DocumentDiagnosticParams) -> Result
 }
 
 /// Turns PHPantom's findings on a file into the engine's.
-fn finish(b: &Backend, text: &str, found: &mut Vec<Diagnostic>, native: &[Diagnostic]) {
+fn finish(b: &Backend, uri: &str, text: &str, found: &mut Vec<Diagnostic>, native: &[Diagnostic]) {
     // A request that panics is never answered, so a mistake in a rule may cost no more than its findings.
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile::check(b, text)));
     let (compile, mut facts) = checked.unwrap_or_default();
@@ -150,6 +150,7 @@ fn finish(b: &Backend, text: &str, found: &mut Vec<Diagnostic>, native: &[Diagno
     for d in found.iter_mut() {
         certainty::adjust(b, &facts, text, native, d);
     }
+    certainty::without_packages(b, &facts, uri, text, found);
     // One mistake, one error.
     let known: Vec<_> = found.iter().filter(|d| d.severity == Some(DiagnosticSeverity::Error)).map(|d| d.range).collect();
     found.extend(compile.into_iter().filter(|d| !known.iter().any(|k| overlap(k, &d.range))));

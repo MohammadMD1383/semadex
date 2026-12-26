@@ -21,6 +21,11 @@ fn last_name(text: &str) -> (&str, &str) {
 
 fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) -> bool {
     let e = expression.trim();
+    if depth <= 5
+        && let Some(results) = results(e)
+    {
+        return results.iter().any(|r| follow(b, text, at, r, depth + 1));
+    }
     let first = last_name(&e[..e.find(|c: char| !is_name(c)).unwrap_or(e.len())]).1.to_ascii_lowercase();
     if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) {
         return false;
@@ -28,7 +33,8 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
     if e.ends_with(')') {
         let Some(open) = opening(e) else { return false };
         let (before, name) = last_name(e[..open].trim_end());
-        return !name.is_empty() && call(b, before.trim_end(), name);
+        let given = || arguments(&e[open + 1..e.len() - 1]).iter().any(|a| follow(b, text, at, a, depth + 1));
+        return !name.is_empty() && call(b, before.trim_end(), name, given);
     }
     if e.ends_with(']') {
         // An element, not `[1, 2]`: arrays have no types for what is in them.
@@ -49,25 +55,108 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
     false
 }
 
-/// Whether any function or method of this name leaves its result to a docblock.
-fn call(b: &Backend, before: &str, name: &str) -> bool {
+/// What `a ? b : c` or `a ?? b` may give.
+fn results(e: &str) -> Option<Vec<&str>> {
+    let cuts = top_level(e, |rest, before| match rest.as_bytes() {
+        [b'?', b'?', ..] => 2,
+        [b'?', b'-', b'>', ..] => 0,
+        [b'?', ..] => 1,
+        [b':', b':', ..] => 0,
+        [b':', ..] if !before.ends_with(':') => 1,
+        _ => 0,
+    });
+    let &(first, length) = cuts.first()?;
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (at, n) in cuts {
+        parts.push(e[from..at].trim());
+        from = at + n;
+    }
+    parts.push(e[from..].trim());
+    // The condition is a result only of `??` and `?:`.
+    if length == 1 && !e[first + 1..].trim_start().starts_with(':') {
+        parts.remove(0);
+    }
+    parts.retain(|p| !p.is_empty());
+    Some(parts)
+}
+
+fn arguments(list: &str) -> Vec<&str> {
+    let mut from = 0;
+    let mut out = Vec::new();
+    for (at, _) in top_level(list, |rest, _| usize::from(rest.starts_with(','))) {
+        out.push(&list[from..at]);
+        from = at + 1;
+    }
+    out.push(&list[from..]);
+    out
+}
+
+/// The places outside of brackets and strings where `cut`, given the text from there and before it,
+/// says how many bytes to cut out.
+fn top_level(text: &str, cut: impl Fn(&str, &str) -> usize) -> Vec<(usize, usize)> {
+    let (mut depth, mut quote, mut skip, mut out) = (0i32, None, 0, Vec::new());
+    for (i, c) in text.char_indices() {
+        if i < skip {
+            continue;
+        }
+        match (quote, c) {
+            (Some(_), '\\') => skip = i + 2,
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth -= 1,
+            _ if depth == 0 => {
+                let n = cut(&text[i..], &text[..i]);
+                if n > 0 {
+                    out.push((i, n));
+                    skip = i + n;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether any function or method of this name leaves its result to a docblock. `given` says whether
+/// an argument is a guess.
+fn call(b: &Backend, before: &str, name: &str, given: impl FnOnce() -> bool) -> bool {
     let vague = |t: Option<String>| t.is_none_or(|t| ["mixed", "object", "iterable", "array"].contains(&t.trim_start_matches('?').to_ascii_lowercase().as_str()));
     if before.ends_with("->") || before.ends_with("::") {
         let index = b.fqn_class_index().read();
-        let mut all = index.values().flat_map(|c| c.methods.iter()).filter(|m| m.name.eq_ignore_ascii_case(name));
-        return all.any(|m| vague(m.native_return_type.as_ref().map(ToString::to_string)));
+        let mut all = index.values().flat_map(|c| c.methods.iter()).filter(|m| m.name.eq_ignore_ascii_case(name)).peekable();
+        // One of a package that isn't there.
+        return all.peek().is_none() || all.any(|m| vague(m.native_return_type.as_ref().map(ToString::to_string)));
     }
     if before.ends_with('$') {
         return true;
     }
     let below = |n: &str| n.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(name));
-    b.global_functions().read().iter().any(|(n, (from, f))| below(n) && from.starts_with("file:") && vague(f.native_return_type_str()))
+    let depends = {
+        let all = b.global_functions().read();
+        let mut depends = false;
+        for (_, (from, f)) in all.iter().filter(|(n, _)| below(n)) {
+            let returns = f.native_return_type_str();
+            if from.starts_with("file:") && vague(returns.clone()) {
+                return true;
+            }
+            // `str_replace` gives an array for an array, and `current` what is in one.
+            depends |= returns.is_none_or(|t| t == "mixed" || t.contains("array"));
+        }
+        depends
+    };
+    depends && given()
 }
 
 /// Looks backwards for what gave a variable its value: an assignment, a loop or a parameter.
 fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> bool {
     let wanted = format!("${name}");
-    for (i, _) in text[..at.min(text.len())].rmatch_indices(&wanted) {
+    let at = at.min(text.len());
+    let start = function_start(&text[..at]);
+    for (i, _) in text[start..at].rmatch_indices(&wanted) {
+        let i = start + i;
         let after = &text[i + wanted.len()..];
         if after.starts_with(is_name) {
             continue;
@@ -88,10 +177,59 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
         if rest.ends_with("->") && word.is_empty() {
             continue;
         }
+        let value = statement(value);
+        // `$a = f($a)`, seen from the argument.
+        if value.as_ptr() as usize + value.len() >= text.as_ptr() as usize + at {
+            continue;
+        }
         // The value may name the variable itself, as it was before.
-        return follow(b, text, i, statement(value), depth + 1);
+        if follow(b, text, i, value, depth + 1) {
+            return true;
+        }
+        // One in an `if` that is over may not have happened: then it is the one before.
+        if !leaves_a_block(&text[i..at]) {
+            return false;
+        }
     }
     false
+}
+
+fn leaves_a_block(text: &str) -> bool {
+    let mut depth = 0i32;
+    text.bytes().any(|c| {
+        depth += match c {
+            b'{' => 1,
+            b'}' => -1,
+            _ => 0,
+        };
+        depth < 0
+    })
+}
+
+/// Where the parameters begin of the function or method that the end of the text is in. Closures
+/// don't count, as they get variables from around them.
+fn function_start(text: &str) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in text.bytes().enumerate().rev() {
+        match c {
+            b'}' => depth += 1,
+            b'{' if depth > 0 => depth -= 1,
+            b'{' => {
+                let Some(end) = text[..i].rfind(')') else { return 0 };
+                let result = text[end + 1..i].trim();
+                if !result.is_empty() && !result.starts_with(':') {
+                    continue;
+                }
+                let Some(open) = opening(&text[..=end]) else { continue };
+                let (before, name) = last_name(text[..open].trim_end());
+                if !name.is_empty() && last_name(before.trim_end().trim_end_matches('&').trim_end()).1.eq_ignore_ascii_case("function") {
+                    return open;
+                }
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 /// The start of the text, up to where its statement or bracket ends.

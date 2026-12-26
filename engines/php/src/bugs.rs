@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use tower_lsp_server::gen_lsp_types::DiagnosticSeverity as Severity;
 
+use crate::certainty::FileFacts;
 use crate::patterns::{self, Format};
 
 pub struct Bug {
@@ -23,8 +24,8 @@ pub struct Bug {
     pub severity: Severity,
 }
 
-pub fn check<'arena>(b: &Backend, text: &str, program: &Program<'arena>, names: &ResolvedNames<'arena>) -> Vec<Bug> {
-    let mut finder = Finder { b, text, names, found: Vec::new(), counters: vec![Vec::new()], this: vec![This::Unknown] };
+pub fn check<'arena>(b: &Backend, text: &str, program: &Program<'arena>, names: &ResolvedNames<'arena>, facts: &FileFacts) -> Vec<Bug> {
+    let mut finder = Finder { b, text, names, facts, found: Vec::new(), counters: vec![Vec::new()], this: vec![This::Unknown] };
     finder.walk_program(program, &mut ());
     finder.found
 }
@@ -59,6 +60,7 @@ struct Finder<'a, 'arena> {
     b: &'a Backend,
     text: &'a str,
     names: &'a ResolvedNames<'arena>,
+    facts: &'a FileFacts,
     found: Vec<Bug>,
     /// For each function around, the variables that its `for` loops around count with.
     counters: Vec<Vec<Vec<&'arena [u8]>>>,
@@ -478,6 +480,18 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Finder<'_, 'arena> {
     }
     fn walk_out_arrow_function(&mut self, _: &'ast ArrowFunction<'arena>, _: &mut ()) {
         self.leave();
+    }
+
+    fn walk_in_constant_access(&mut self, c: &'ast ConstantAccess<'arena>, _: &mut ()) {
+        let written = text_of(c.name.value());
+        let full = self.names.resolve(&c.name.position()).map_or_else(|| written.clone(), |n| text_of(n));
+        let (full, short) = (full.trim_start_matches('\\'), written.trim_start_matches('\\'));
+        // Only a name without a namespace is also looked for outside of the file's.
+        let names = [full, if short.contains('\\') || written.starts_with('\\') { full } else { short }];
+        let guarded = || self.facts.defines_anything || names.iter().any(|n| self.facts.guarded.contains(&n.to_lowercase()));
+        if !self.b.constant_exists(&names) && !guarded() {
+            self.report(c, Severity::Warning, "unknown_constant", format!("Constant {short} not found"));
+        }
     }
 
     fn walk_in_direct_variable(&mut self, v: &'ast DirectVariable<'arena>, _: &mut ()) {
