@@ -56,7 +56,7 @@ impl Adapter {
         std::fs::write(root.join("src/lib.rs"), lib).unwrap();
         std::fs::write(
             root.join("src/main.rs"),
-            "fn main() {\n    println!(\"{:?}\", std::env::args().nth(1));\n    std::process::exit(3);\n}\n",
+            "fn main() {\n    println!(\"{:?}\", std::env::args().nth(1));\n    let colors = std::io::IsTerminal::is_terminal(&std::io::stdout());\n    eprintln!(\"colors: {colors}\");\n    std::process::exit(3);\n}\n",
         )
         .unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_rust-engine"));
@@ -209,7 +209,11 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
         let mut a = Adapter::with(LIB, lldb);
         a.start(&["cargo", "run", "--", "one two"], json!([]));
         assert_eq!(a.event("exited")["exitCode"], json!(3));
-        assert!(a.output("stdout").contains("Some(\"one two\")"));
+        let (out, err) = (a.output("stdout"), a.output("stderr"));
+        assert!(out.contains("Some(\"one two\")"), "lldb: {lldb}, {out:?}");
+        // GDB passes both on as one.
+        let both = if lldb { &err } else { &out };
+        assert!(both.contains("colors: false"), "lldb: {lldb}, {out:?} {err:?}");
     }
 }
 

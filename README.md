@@ -430,8 +430,8 @@ Known gaps:
   refuses when the name is mentioned there.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
-- The debugger follows one program and doesn't step into closures that the standard library calls. With LLDB the
-  program writes to a terminal, so it may color its output.
+- The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
+  itself with the arguments it gets.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 

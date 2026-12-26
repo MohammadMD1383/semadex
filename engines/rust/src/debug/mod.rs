@@ -12,7 +12,10 @@ use crate::cargo;
 use crate::child::{read, write};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::BufReader;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -390,6 +393,7 @@ impl Session {
         env.extend(t.env);
         let mut launch = json!({"program": t.program, "args": t.args, "cwd": t.cwd});
         let mut files = None;
+        let mut pipes = Vec::new();
         if lldb {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let script = dir.path().join("lldb_rust.py");
@@ -402,11 +406,20 @@ impl Session {
             launch["sourceMap"] = mapped.iter().map(|(from, to)| json!([from, to])).collect();
             // Each version takes the list, only later ones an object.
             launch["env"] = env.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-            files = Some(dir);
             if let Some(pid) = pid {
                 launch["pid"] = json!(pid);
                 launch["stopOnEntry"] = json!(false);
+            } else {
+                // By itself LLDB gives the program a terminal, where it writes colors and mixes both kinds of output.
+                let commands = launch["initCommands"].as_array_mut().expect("just made");
+                commands.push(json!("settings set target.input-path /dev/null"));
+                for (category, setting) in [("stdout", "output"), ("stderr", "error")] {
+                    let path = dir.path().join(category);
+                    pipes.push((category, pipe(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+                    commands.push(json!(format!("settings set target.{setting}-path \"{}\"", path.display())));
+                }
             }
+            files = Some(dir);
         } else {
             c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
             // Steps go through the user's code.
@@ -446,6 +459,10 @@ impl Session {
         let _ = self.debugger.set(d);
         let d = self.debugger()?;
         let (events, heard) = channel::<Value>();
+        for (category, from) in pipes {
+            let events = events.clone();
+            std::thread::spawn(move || copy_output(from, category, &events));
+        }
         let me = self.clone();
         std::thread::spawn(move || {
             let mut out = BufReader::new(stdout);
@@ -830,6 +847,34 @@ impl Session {
             std::thread::sleep(Duration::from_millis(30));
         }
         "panic".into()
+    }
+}
+
+/// Makes a named pipe that the program writes to. It is open for writing here too, so that neither side waits for
+/// the other and it doesn't end between two writers.
+fn pipe(path: &Path) -> std::io::Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` is a string that ends in a zero byte.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    File::options().read(true).write(true).open(path)
+}
+
+/// Passes on what the program writes, without cutting characters in two.
+fn copy_output(mut from: File, category: &str, events: &Sender<Value>) {
+    let (mut buffer, mut text) = ([0; 8192], Vec::new());
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        text.extend_from_slice(&buffer[..n]);
+        let whole = match std::str::from_utf8(&text) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => text.len(),
+        };
+        let rest = text.split_off(whole);
+        let out = String::from_utf8_lossy(&std::mem::replace(&mut text, rest)).into_owned();
+        if !out.is_empty() && events.send(json!({"event": "output", "body": {"category": category, "output": out}})).is_err() {
+            return;
+        }
     }
 }
 
