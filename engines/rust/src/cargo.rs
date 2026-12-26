@@ -193,6 +193,13 @@ pub struct Target {
     pub root: PathBuf,
     /// As paths write it.
     pub name: String,
+    /// As `cargo` is told.
+    pub written: String,
+    /// `lib`, `bin`, `test`, `bench`, `example` or `custom-build`.
+    pub kind: String,
+    pub package_name: String,
+    /// Whether others can get the package.
+    pub published: bool,
 }
 
 pub fn targets(root: &Path) -> Vec<Target> {
@@ -201,7 +208,20 @@ pub fn targets(root: &Path) -> Vec<Target> {
         let Some(package) = p["manifest_path"].as_str().and_then(|m| Path::new(m).parent()) else { continue };
         for t in p["targets"].as_array().into_iter().flatten() {
             let (Some(root), Some(name)) = (t["src_path"].as_str(), t["name"].as_str()) else { continue };
-            out.push(Target { package: package.to_owned(), root: root.into(), name: name.replace('-', "_") });
+            let kind = match t["kind"][0].as_str().unwrap_or("") {
+                "bin" | "test" | "bench" | "example" | "custom-build" => t["kind"][0].as_str().unwrap_or(""),
+                _ => "lib",
+            };
+            out.push(Target {
+                package: package.to_owned(),
+                root: root.into(),
+                name: name.replace('-', "_"),
+                written: name.to_owned(),
+                kind: kind.to_owned(),
+                package_name: p["name"].as_str().unwrap_or("").to_owned(),
+                // `publish = false` is an empty list of registries.
+                published: p["publish"].as_array().is_none_or(|l| !l.is_empty()),
+            });
         }
     }
     out

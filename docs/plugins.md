@@ -70,7 +70,8 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
-one plugin can serve several build tools. `semadex run some/folder:test` looks for `when` and
+one plugin can serve several build tools. When plugins share a task's name, a task whose engine has a project
+here goes first, and `semadex run rust:unused` names the plugin. `semadex run some/folder:test` looks for `when` and
 `scripts` in that folder, for `when` in the root as well, and runs the task there. Other tasks run
 in the project root. All have the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the

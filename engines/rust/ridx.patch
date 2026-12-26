@@ -1,3 +1,81 @@
+diff --git a/crates/ridx-format/src/workspace/cursor_path.rs b/crates/ridx-format/src/workspace/cursor_path.rs
+index 6bd3bc1..b1e7557 100644
+--- a/crates/ridx-format/src/workspace/cursor_path.rs
++++ b/crates/ridx-format/src/workspace/cursor_path.rs
+@@ -196,12 +196,46 @@ pub(super) fn is_in_string_or_comment(lines: &[&str], target_line: usize, target
+     !matches!(state, LexState::Normal)
+ }
+ 
++thread_local! {
++    /// Files read so far, while [`WorkspaceIndex::reading_once`] runs.
++    static SOURCES: std::cell::RefCell<Option<std::collections::HashMap<String, Option<String>>>> = const { std::cell::RefCell::new(None) };
++}
++
+ impl WorkspaceIndex {
+     /// The text the index compiled `file` from, whose lines and columns its spans count: the file on disk while it
+     /// hashes as the index records, else the snapshot the indexer kept of the recorded text (the file was edited, saved
+     /// or checked out since). Reading the newer disk text instead put the index's positions on other lines: a hover
+     /// inside `cart` resolved the `Product` one line below.
+     pub fn read_source_file(&self, file: &str) -> Option<String> {
++        SOURCES.with(|read| {
++            if let Some(known) = read.borrow().as_ref().and_then(|r| r.get(file)) {
++                return known.clone();
++            }
++            let text = self.read_source_file_now(file);
++            if let Some(read) = read.borrow_mut().as_mut() {
++                read.insert(file.to_string(), text.clone());
++            }
++            text
++        })
++    }
++
++    /// Runs `ask` with each source file read once, for many questions about the same file.
++    pub(crate) fn reading_once<T>(&self, ask: impl FnOnce() -> T) -> T {
++        struct Forget;
++        impl Drop for Forget {
++            fn drop(&mut self) {
++                SOURCES.with(|r| *r.borrow_mut() = None);
++            }
++        }
++        if SOURCES.with(|r| r.borrow().is_some()) {
++            return ask();
++        }
++        SOURCES.with(|r| *r.borrow_mut() = Some(std::collections::HashMap::new()));
++        let _forget = Forget;
++        ask()
++    }
++
++    fn read_source_file_now(&self, file: &str) -> Option<String> {
+         let full = self.source_file_path(file);
+         let disk = full.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+         let Some(recorded) = self.source_hash_for_file(file) else { return disk };
+diff --git a/crates/ridx-format/src/workspace/navigation/search.rs b/crates/ridx-format/src/workspace/navigation/search.rs
+index 71aca1b..337c059 100644
+--- a/crates/ridx-format/src/workspace/navigation/search.rs
++++ b/crates/ridx-format/src/workspace/navigation/search.rs
+@@ -218,13 +218,15 @@ impl WorkspaceIndex {
+     /// [`Self::resolve_definitions_at`] with the file's `(reader, file id)` pairs from
+     /// [`Self::resolved_reader_file_ids`], for callers that resolve in one file many times.
+     pub fn resolve_definitions_in<'a>(&'a self, pairs: &[(usize, u32)], file: &str, positions: &[(u32, u32)]) -> Vec<Option<ResolvedDefinition<'a>>> {
+-        positions
+-            .iter()
+-            .map(|&(line, col)| {
+-                let (exact, fallback_wide_ref, fallback_mod) = self.find_indexed_definition_candidates_in_pairs(pairs, file, line, col);
+-                exact.or_else(|| self.written_definition_at(file, line, col, fallback_wide_ref.as_ref())).or(fallback_wide_ref).or(fallback_mod)
+-            })
+-            .collect()
++        self.reading_once(|| {
++            positions
++                .iter()
++                .map(|&(line, col)| {
++                    let (exact, fallback_wide_ref, fallback_mod) = self.find_indexed_definition_candidates_in_pairs(pairs, file, line, col);
++                    exact.or_else(|| self.written_definition_at(file, line, col, fallback_wide_ref.as_ref())).or(fallback_wide_ref).or(fallback_mod)
++                })
++                .collect()
++        })
+     }
+ 
+     /// Finds all references to the symbol at cursor location across the workspace, including
 diff --git a/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs b/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
 index c84630c..f03c97a 100644
 --- a/crates/ridx-format/src/workspace/navigation/workspace_symbol.rs
@@ -634,3 +712,43 @@ index a46af4b..d02584c 100644
      }
  
      /// For `ridx/status`: the files changed that no loaded index covers yet (sorted), and how long the current run of
+diff --git a/crates/ridx/src/lsp/ridx_methods.rs b/crates/ridx/src/lsp/ridx_methods.rs
+index 80a8b13..23dc643 100644
+--- a/crates/ridx/src/lsp/ridx_methods.rs
++++ b/crates/ridx/src/lsp/ridx_methods.rs
+@@ -71,6 +71,35 @@ pub fn dispatch(method: &str, msg: &Value, ws: Option<&WorkspaceIndex>, ov: &Ove
+             Ok(expanded.map_or(Value::Null, |(name, expansion)| serde_json::json!({ "name": name, "expansion": expansion })))
+         }
+         "ridx/structuralReplace" => super::editing::ssr::structural_replace(msg, ws, ov),
++        // What each place `[line, column]` of a saved file names, counted from 1 and in characters: `null`, or `[file, line,
++        // column]` with the number of the file in `files`. For questions about all code at once.
++        "ridx/definitions" => {
++            let p = &msg["params"];
++            let ws = ws.ok_or_else(|| LspError::invalid_params("No index answers this workspace yet"))?;
++            let file = uri_to_path(p["textDocument"]["uri"].as_str().ok_or_else(|| LspError::invalid_params("Missing textDocument.uri"))?);
++            let number = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
++            let places: Vec<(u32, u32)> = p["places"].as_array().into_iter().flatten().map(|v| (number(&v[0]), number(&v[1]))).collect();
++            let mut files: Vec<String> = Vec::new();
++            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
++            let share = places.len().div_ceil(threads).max(32);
++            let resolved: Vec<_> = std::thread::scope(|s| {
++                let all: Vec<_> = places.chunks(share).map(|part| s.spawn(|| ws.resolve_definitions_at(&file, part))).collect();
++                all.into_iter().flat_map(|t| t.join().expect("a question about places")).collect()
++            });
++            let found: Vec<Value> = resolved
++                .into_iter()
++                .map(|d| {
++                    let Some(d) = d.filter(|d| d.kind != ridx_format::DefKind::Local) else { return Value::Null };
++                    let path = d.resolved_path().to_string_lossy().into_owned();
++                    let at = files.iter().position(|f| *f == path).unwrap_or_else(|| {
++                        files.push(path);
++                        files.len() - 1
++                    });
++                    serde_json::json!([at, d.start_line, d.start_col])
++                })
++                .collect();
++            Ok(serde_json::json!({ "files": files, "definitions": found }))
++        }
+         "ridx/modulePath" => {
+             let uri = msg["params"]["textDocument"]["uri"].as_str().ok_or_else(|| LspError::invalid_params("Missing textDocument.uri"))?;
+             module_path(ws, &uri_to_path(uri))
