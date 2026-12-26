@@ -10,7 +10,8 @@ LSP is the interface because most good engines already speak it, and what it lac
 150 lines, and [`plugins/jvm/plugin.toml`](../plugins/jvm/plugin.toml) a real manifest.
 
 **Start with [`examples/plugin-cpp`](../examples/plugin-cpp)**: C and C++ with clangd, an existing language server without
-any change, laid out as a repository of its own with tests and a release workflow. Copy it and put your language server in.
+any change, with tests and a release workflow. It is a sample, not the official C++ support, and is also published from
+[a repository of its own](https://github.com/MohammadMD1383/semadex-plugin-cpp-sample). Copy it and put your language server in.
 
 ## Where plugins are found
 

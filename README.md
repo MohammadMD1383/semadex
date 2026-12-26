@@ -34,7 +34,7 @@ This puts the program in `~/.local/bin` and adds the plugins named. Languages co
 `semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
 takes the address or path of an archive or folder. Anyone can write a plugin for another language in a repository of
 their own: `semadex plugin install owner/repository` gets it from there ([how](docs/plugins.md#publishing-a-plugin)).
-[`examples/plugin-cpp`](examples/plugin-cpp) is one to copy: C and C++ with clangd. Linux on x86-64 and ARM64, macOS on Apple and Intel
+[`examples/plugin-cpp`](examples/plugin-cpp) is a sample to copy: C and C++ with clangd. Linux on x86-64 and ARM64, macOS on Apple and Intel
 processors. The tests of all languages run on Linux and on macOS with an Apple processor. No release has been
 published yet, so for now build it:
 

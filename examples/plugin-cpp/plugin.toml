@@ -1,6 +1,7 @@
 schema = 1
-id = "cpp"
-name = "C and C++"
+# Not `cpp`: that is for the official plugin.
+id = "cpp-sample"
+name = "C and C++ (sample)"
 version = "0.1.0"
 notes = [
   '''clangd reads how files are compiled from `compile_commands.json`, in the root or in `build/`. `semadex run configure` writes it with CMake. Without it, only files that were opened are known, and headers are not found.''',

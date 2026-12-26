@@ -20,14 +20,14 @@ for system; do
         *) echo "no clangd for $system" >&2; exit 1 ;;
     esac
     dir=$work/$system
-    mkdir -p "$dir/cpp"
+    mkdir -p "$dir/cpp-sample"
     python3 -m pip download --quiet --disable-pip-version-check --no-deps --only-binary :all: --platform "$wheel" --dest "$dir" "clangd==$clangd"
     # A wheel is a zip file. clangd finds the headers of the compiler in ../lib.
     unzip -q "$dir"/*.whl -d "$dir/wheel"
-    mv "$dir/wheel/clangd/data/bin" "$dir/wheel/clangd/data/lib" "$dir/cpp/"
-    chmod +x "$dir/cpp/bin/clangd"
-    cp plugin.toml LICENSE "$dir/cpp/"
-    tar -czf "dist/semadex-plugin-cpp-$system.tar.gz" -C "$dir" cpp
+    mv "$dir/wheel/clangd/data/bin" "$dir/wheel/clangd/data/lib" "$dir/cpp-sample/"
+    chmod +x "$dir/cpp-sample/bin/clangd"
+    cp plugin.toml LICENSE "$dir/cpp-sample/"
+    tar -czf "dist/semadex-plugin-cpp-sample-$system.tar.gz" -C "$dir" cpp-sample
 done
 cd dist
 if command -v sha256sum > /dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi

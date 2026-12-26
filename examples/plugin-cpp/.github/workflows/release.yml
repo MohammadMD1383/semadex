@@ -14,9 +14,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # The released semadex, or while there is none, the one of today.
       - run: |
-          curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          if curl -fsSL -o install.sh https://github.com/MohammadMD1383/semadex/releases/latest/download/install.sh; then
+            sh install.sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            cargo install --git https://github.com/MohammadMD1383/semadex semadex
+          fi
       - run: ./package.sh
       - run: test/run.sh
   release:
