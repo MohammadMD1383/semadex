@@ -329,7 +329,8 @@ Known gaps:
   `eval` can call only functions that the program uses itself, and not on values that live on the
   stack. It has been tried on Linux only.
 - Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
-  Assembly is read, but not refactored.
+- Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
+  function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
   frameworks, and not in tests.
 

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/goasm"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
@@ -380,4 +382,22 @@ func (r *buildReport) addTo(all diagMap) {
 // with the name of another package, or none that can be built.
 func onPurpose(d *cache.Diagnostic) bool {
 	return d.Source == cache.ListError || d.Code == "MismatchedPkgName"
+}
+
+// declaredInGo turns a rename that starts in an assembly file into one of the Go declaration.
+func declaredInGo(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, at protocol.TextDocumentPositionParams) (file.Handle, protocol.TextDocumentPositionParams, error) {
+	if snapshot.FileKind(fh) != file.Asm {
+		return fh, at, nil
+	}
+	locs, err := goasm.Definition(ctx, snapshot, fh, at.Range)
+	if err != nil {
+		return nil, at, err
+	}
+	if len(locs) != 1 || filepath.Ext(locs[0].URI.Path()) != ".go" {
+		return nil, at, fmt.Errorf("this name is not declared in Go; only names that Go declares can be renamed in assembly")
+	}
+	if fh, err = snapshot.ReadFile(ctx, locs[0].URI); err != nil {
+		return nil, at, err
+	}
+	return fh, protocol.LocationTextDocumentPositionParams(locs[0]), nil
 }
