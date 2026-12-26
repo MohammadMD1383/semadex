@@ -244,7 +244,7 @@ fn rest_after(stmt: &SyntaxNode) -> TextRange {
 
 /// 语句能否正常结束（JLS §14.22）：`Some(false)` 表示一定不能（`return`、`throw` …），
 /// `None` 表示这里判断不了。lambda 体的值兼容性也用它。
-pub(super) fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
+pub fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
     match stmt {
         ast::Stmt::ReturnStmt(_)
         | ast::Stmt::ThrowStmt(_)

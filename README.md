@@ -87,7 +87,9 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions and statements. Lambdas, `switch`, `try` and classes in them are compiled with the program's own
-  JDK, and may use private members: `eval 'items.stream().filter(i -> i.price > 3).count()'`. In Kotlin code it also takes `item?.price`, `list[0]`, `a == b` and extension receivers.
+  JDK, and may use private members: `eval 'items.stream().filter(i -> i.price > 3).count()'`. In Kotlin code
+  it takes all of Kotlin: `eval 'items.map { it.name }.sorted()'`. The compiler that Gradle or Maven has downloaded does
+  what goes beyond simple expressions, which takes some seconds the first time in a place.
   `debug attach PID` joins a JVM that was started with
   `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`, also from `JAVA_TOOL_OPTIONS`.
 - **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).

@@ -18,7 +18,7 @@ use crate::{
     },
     session::Session,
     smap::path_of,
-    sources::SourceClasses,
+    sources::{read_lossy, SourceClasses},
 };
 
 #[derive(Debug)]
@@ -64,6 +64,8 @@ pub(crate) struct SourceBreakpoints {
     pub breakpoints: Vec<Breakpoint>,
     /// 已经处理过的类
     pub examined: Vec<u64>,
+    /// semadex: from the line of the `{` to that of the `}`, for each class
+    pub bodies: Vec<(i32, i32)>,
 }
 
 impl SourceBreakpoints {
@@ -448,6 +450,13 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
         if !exact && !bp.requests.is_empty() {
             continue;
         }
+        // semadex: the code of a class in there is in a class file of its own, which will be loaded later.
+        let inner = (source.bodies.iter())
+            .filter(|(start, end)| *start < bp.line && bp.line < *end)
+            .max_by_key(|(start, _)| *start);
+        if !exact && inner.is_some_and(|(_, end)| line > *end) {
+            continue;
+        }
         if exact && bp.moved {
             for request in bp.requests.drain(..) {
                 let _ = vm.clear_event(event_kind::BREAKPOINT, request);
@@ -486,6 +495,22 @@ fn install_class(vm: &Vm, source: &mut SourceBreakpoints, class: u64) -> Vec<usi
         }
     }
     changed
+}
+
+/// semadex: from the line of the `{` to that of the `}`, for each class of a source file. In Kotlin a lambda can be one.
+fn class_bodies(path: &std::path::Path) -> Vec<(i32, i32)> {
+    let Some(text) = read_lossy(path) else {
+        return Vec::new();
+    };
+    if path.extension().is_some_and(|e| e == "kt" || e == "kts") {
+        return crate::compiled_kotlin::class_bodies(&text);
+    }
+    let line = |at: syntax::TextSize| text[..usize::from(at)].matches('\n').count() as i32 + 1;
+    let root = syntax::ast::CompilationUnit::parse(&text).syntax_node();
+    (root.descendants())
+        .filter(|n| n.kind() == syntax::SyntaxKind::CLASS_BODY)
+        .map(|n| (line(n.text_range().start()), line(n.text_range().end())))
+        .collect()
 }
 
 impl Session {
@@ -564,6 +589,7 @@ impl Session {
                 prepare_requests: Vec::new(),
                 breakpoints,
                 examined: Vec::new(),
+                bodies: class_bodies(&path),
             },
         );
         self.install_source(&path);

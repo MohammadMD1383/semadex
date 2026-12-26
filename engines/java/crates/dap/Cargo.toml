@@ -8,6 +8,7 @@ description = "Java 调试适配器：DAP over stdio，经 JDWP 直连目标 JVM
 [dependencies]
 anyhow.workspace = true
 base-db.workspace = true
+brokk-tree-sitter-kotlin.workspace = true
 classfile.workspace = true
 crossbeam-channel.workspace = true
 decompiler.workspace = true
@@ -16,4 +17,5 @@ serde.workspace = true
 serde_json.workspace = true
 syntax.workspace = true
 tracing.workspace = true
+tree-sitter.workspace = true
 zip.workspace = true

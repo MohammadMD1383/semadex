@@ -4939,3 +4939,212 @@ public class Shop {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// semadex: a compiler for Kotlin from Gradle's cache, with all jars that it needs, and the library of that version.
+fn kotlin_compiler() -> Option<(Vec<PathBuf>, PathBuf)> {
+    let cache = match std::env::var_os("GRADLE_USER_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".gradle"),
+    };
+    let cache = cache.join("caches/modules-2/files-2.1");
+    let kotlin = cache.join("org.jetbrains.kotlin");
+    let jar = |folder: PathBuf| -> Option<PathBuf> {
+        let hashes = std::fs::read_dir(folder).ok()?.flatten();
+        let files = hashes.filter_map(|hash| std::fs::read_dir(hash.path()).ok());
+        (files.flatten().flatten().map(|f| f.path())).find(|f| {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".jar") && !name.ends_with("-sources.jar")
+        })
+    };
+    let newest = |folder: PathBuf| -> Option<PathBuf> {
+        let versions = std::fs::read_dir(folder).ok()?.flatten();
+        let mut jars: Vec<_> = versions.filter_map(|v| jar(v.path())).collect();
+        jars.sort();
+        jars.pop()
+    };
+    let versions = std::fs::read_dir(kotlin.join("kotlin-compiler-embeddable")).ok()?;
+    versions.flatten().find_map(|version| {
+        let version = version.file_name().into_string().ok()?;
+        if !version.starts_with("2.") {
+            return None;
+        }
+        let library = jar(kotlin.join("kotlin-stdlib").join(&version))?;
+        let mut jars = vec![library.clone()];
+        for name in [
+            "kotlin-compiler-embeddable",
+            "kotlin-script-runtime",
+            "kotlin-daemon-embeddable",
+        ] {
+            jars.push(jar(kotlin.join(name).join(&version))?);
+        }
+        // The one it asks for, 1.6.10, or another that is not newer than the library.
+        let reflect = std::fs::read_dir(kotlin.join("kotlin-reflect")).ok()?;
+        let mut reflect: Vec<_> = (reflect.flatten().map(|v| v.path()))
+            .filter_map(jar)
+            .collect();
+        reflect.sort();
+        jars.extend(reflect.into_iter().next());
+        jars.extend(newest(cache.join("org.jetbrains/annotations")));
+        jars.extend(newest(cache.join("org.jetbrains.intellij.deps/trove4j")));
+        let coroutines = cache.join("org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm");
+        jars.extend(newest(coroutines));
+        Some((jars, library))
+    })
+}
+
+/// semadex: all of Kotlin, with what the interpreter for Java can't do.
+#[test]
+fn evaluates_kotlin_with_its_compiler() {
+    const SHOP: &str = r#"package demo
+
+data class Item(val name: String, val price: Int)
+
+private fun top(n: Int) = n * 2
+
+class Shop(private val items: List<Item>) {
+    private var sold = 1
+    private fun tax(n: Int) = n / 10
+
+    fun run(factor: Int): Int {
+        var acc = 0
+        val names = items.map { it.name }
+        items.forEach { item ->
+            acc += item.price // copied
+        }
+        val later = { n: Int ->
+            println(n + acc + sold) // lambda
+        }
+        later(3)
+        val any: Any = names
+        if (any is List<*>) {
+            println(any.size) // cast
+        }
+        val shape = object : Runnable {
+            override fun run() {
+                println("shape $sold") // anonymous
+            }
+        }
+        shape.run()
+        return acc
+    }
+
+    fun short() = items.size + sold // short
+}
+
+fun Shop.ext(k: Long): String {
+    val s = "k$k"
+    return s // extension
+}
+
+fun main() {
+    val shop = Shop(listOf(Item("tea", 2), Item("milk", 5)))
+    shop.run(3)
+    shop.short()
+    shop.ext(4)
+    println("last line")
+}
+"#;
+    let jdk = require_jdk!();
+    let Some((compiler, library)) = kotlin_compiler() else {
+        eprintln!("no Kotlin compiler in Gradle's cache, skipped");
+        return;
+    };
+    let dir = temp_dir("kotlin");
+    let source = dir.join("src/demo/Shop.kt");
+    write(&source, SHOP);
+    let out = dir.join("out");
+    let status = std::process::Command::new(tool(&jdk, "java"))
+        .arg("-cp")
+        .arg(std::env::join_paths(compiler).unwrap())
+        .args(["org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib"])
+        .args(["-no-reflect", "-module-name", "shop", "-cp"])
+        .arg(&library)
+        .arg("-d")
+        .args([&out, &source])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.ShopKt", "projectRoot": dir, "classPaths": [out, library], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let stops: [(&str, &[(&str, &str)]); 7] = [
+        (
+            "// copied",
+            &[
+                ("item.price * factor", "6"),
+                ("names.map { \"${item.name}$it\" }.last()", "\"teamilk\""),
+                ("acc += 100", "void"),
+                ("acc", "100"),
+                ("tax(item.price * 10) + top(4)", "10"),
+            ],
+        ),
+        (
+            "// lambda",
+            &[
+                ("(1..n).sum() + acc", "113"),
+                ("if (acc > 3) \"big\" else \"small\"", "\"big\""),
+                ("sold = 7", "void"),
+                ("this@Shop.sold", "7"),
+            ],
+        ),
+        (
+            "// cast",
+            &[
+                ("any.size + any.indexOf(\"milk\")", "3"),
+                (
+                    "when (factor) { 3 -> \"three\"; else -> null }",
+                    "\"three\"",
+                ),
+                ("names.find { it == \"x\" } ?: \"none\"", "\"none\""),
+                ("for (n in names) acc++; acc", "109"),
+            ],
+        ),
+        (
+            "// anonymous",
+            &[("this@Shop.items.count { it.price > 2 }", "1")],
+        ),
+        ("// short", &[("listOf(short(), sold).max()", "9")]),
+        (
+            "// extension",
+            &[("s.uppercase() + k + this.short()", "\"K449\"")],
+        ),
+        ("last line", &[("shop.ext(9)", "\"k9\"")]),
+    ];
+    let lines: Vec<Value> = stops
+        .iter()
+        .map(|(stop, _)| json!({"line": line_of(SHOP, stop)}))
+        .collect();
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": lines}),
+    );
+    client.request("configurationDone", json!({}));
+    for (at, (stop, texts)) in stops.into_iter().enumerate() {
+        let thread = client.wait_stopped("breakpoint");
+        for (text, value) in texts {
+            let (frame, _, line, _) = client.top_frame(thread);
+            assert_eq!(line, line_of(SHOP, stop) as i64, "{stop}");
+            assert_eq!(client.evaluate(frame, text), *value, "{text}");
+        }
+        if at == 0 {
+            let (frame, ..) = client.top_frame(thread);
+            let error = evaluate_error(&mut client, frame, "names.map { it.nope }");
+            assert!(error.contains("nresolved reference"), "{error}");
+            let error = evaluate_error(&mut client, frame, "names.map { 1 / 0 }");
+            assert!(error.contains("java.lang.ArithmeticException"), "{error}");
+            // The second item
+            client.request("continue", json!({"threadId": thread}));
+            let thread = client.wait_stopped("breakpoint");
+            client.request("continue", json!({"threadId": thread}));
+            continue;
+        }
+        client.request("continue", json!({"threadId": thread}));
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("last line"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}

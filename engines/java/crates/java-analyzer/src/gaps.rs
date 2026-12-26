@@ -5,7 +5,7 @@
 //! sources not generated yet, for a project whose build couldn't be read, and for a file no
 //! source set of the build has.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base_db::{DependencyTarget, ModuleId, ProjectGraph};
 use project_model::{LoadedProject, ProjectKind};
@@ -52,11 +52,14 @@ pub struct Gaps {
     missing: Vec<String>,
     /// Modules whose generated sources aren't there yet.
     ungenerated: Vec<String>,
+    /// Files that the build excludes.
+    left_out: Vec<String>,
 }
 
 impl Gaps {
     pub fn of(project: &LoadedProject) -> Gaps {
         Gaps {
+            left_out: left_out(&project.graph),
             graph: project.graph.clone(),
             guessed: project.guessed,
             has_build: project.kind != ProjectKind::Plain,
@@ -106,6 +109,12 @@ impl Gaps {
                 some(&self.ungenerated)
             ));
         }
+        if !self.left_out.is_empty() {
+            notes.push(format!(
+                "the build leaves these files out, so they are not checked for errors: {}",
+                some(&self.left_out)
+            ));
+        }
         notes
     }
 
@@ -147,7 +156,8 @@ impl Gaps {
         };
         // A file the build doesn't compile may stand for one of the same name in it (GWT's
         // `super` sources), so nothing it refers to is known to be what it means.
-        let is_compiled = module.is_some() || !self.has_build || self.guessed;
+        let is_excluded = is_left_out(&self.graph, path);
+        let is_compiled = !is_excluded && (module.is_some() || !self.has_build || self.guessed);
         // One that is no Java from its first character on is a template.
         let is_java = is_compiled
             || !diagnostics
@@ -159,7 +169,7 @@ impl Gaps {
                         && u32::from(diagnostic.range.start()) == 0
                 }));
         diagnostics.retain(|diagnostic| {
-            if !is_compiled && diagnostic.severity == ide::Severity::Error {
+            if is_excluded || !is_compiled && diagnostic.severity == ide::Severity::Error {
                 return is_java && diagnostic.code.as_str() == "syntax-error";
             }
             let is_missing_class = match diagnostic.code.as_str() {
@@ -190,4 +200,46 @@ impl Gaps {
             !(is_open && is_missing_class)
         });
     }
+}
+
+/// Whether every compilation that has the folder of the file excludes the file itself.
+fn is_left_out(graph: &ProjectGraph, path: &Path) -> bool {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let folder_name = folder.to_string_lossy().replace('\\', "/");
+    let name = name.to_string_lossy();
+    let compilations = graph.modules.iter().flat_map(|m| &m.compilations);
+    let mut folders = compilations
+        .flat_map(|compilation| &compilation.sources)
+        .filter(|source| folder.starts_with(&source.path))
+        .peekable();
+    folders.peek().is_some() && !folders.any(|source| source.compiles(&folder_name, &name))
+}
+
+/// The names of the Java files that the build leaves out with a pattern.
+fn left_out(graph: &ProjectGraph) -> Vec<String> {
+    let compilations = graph.modules.iter().flat_map(|m| &m.compilations);
+    let mut folders: Vec<PathBuf> = compilations
+        .flat_map(|compilation| &compilation.sources)
+        .filter(|source| !source.filters.is_empty())
+        .map(|source| source.path.clone())
+        .collect();
+    let mut names = Vec::new();
+    let mut seen = FxHashSet::default();
+    while let Some(folder) = folders.pop() {
+        if !seen.insert(folder.clone()) {
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "java") && is_left_out(graph, &path) {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    names.sort();
+    names
 }
