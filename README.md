@@ -287,6 +287,8 @@ uses the whole object. It also lists the packages in each
   count. So do their configuration files: a rule that is off there is off here, and any of the 62 rules of
   typescript-eslint that need types can be switched on there. The files are read, not run, so presets and
   what they work out are not followed. All other rules come from the project's own `lint` task.
+- `check` also reports mistakes in the `tsconfig.json` that a file is under: options that do not exist, types that are
+  not installed, a config to extend that is missing, and options that the project's TypeScript has given up.
 - A file that no `tsconfig.json` includes is checked with the options of the nearest one. What depends on
   options is left out, and errors in types are warnings marked as a guess.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
