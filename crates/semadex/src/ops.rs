@@ -77,8 +77,13 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
     let mut answer = c.answer(op);
-    if let Ok(v) = &mut answer {
-        name_projects(ws, v);
+    match &mut answer {
+        Ok(v) => name_projects(ws, v),
+        // A refusal names files as well.
+        Err(e) => {
+            let from = ws.sessions().iter().map(|s| from_root(&ws.root, &s.root, &e.message)).find(|m| *m != e.message);
+            e.message = from.unwrap_or_else(|| std::mem::take(&mut e.message));
+        }
     }
     let mut notes: Vec<String> = c.note_uncovered().into_iter().collect();
     for s in ws.sessions() {
@@ -121,6 +126,22 @@ fn from_root(root: &Path, project: &Path, said: &str) -> String {
             whole(word) + &part[word.len()..]
         })
         .collect()
+}
+
+/// The same for the data of a task.
+fn paths_from_root(root: &Path, project: &Path, data: &mut Value) {
+    match data {
+        Value::Array(all) => all.iter_mut().for_each(|v| paths_from_root(root, project, v)),
+        Value::Object(all) => {
+            for (k, v) in all {
+                match v {
+                    Value::String(file) if k == "path" || k == "file" => *file = from_root(root, project, file),
+                    _ => paths_from_root(root, project, v),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Says of every result which project it is in, if not all are in the root's.
@@ -2037,6 +2058,10 @@ impl Call<'_> {
         let s = if t.early { self.ws.started(spec, &self.ws.root)? } else { self.ws.session(spec, &self.ws.root)? };
         let params = json!({"task": own, "args": args, "cwd": self.cwd()});
         let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
+        if let Some(text) = v["text"].as_str() {
+            v["text"] = json!(from_root(&self.ws.root, &s.root, text));
+        }
+        paths_from_root(&self.ws.root, &s.root, &mut v["data"]);
         if !v["edit"].is_null() {
             self.write_for(&s, &mut v)?;
         }
@@ -2247,6 +2272,9 @@ mod tests {
         let note = "not changed: src/a.py:19, src/b.py:2, `src/a.py`, version 1.2";
         assert_eq!(from_root(root, &project, note), "not changed: libs/core/src/a.py:19, src/b.py:2, `libs/core/src/a.py`, version 1.2");
         assert_eq!(from_root(&project, &project, note), note);
+        let mut data = json!({"unused": [{"path": "src/a.py", "name": "src/a.py"}]});
+        paths_from_root(root, &project, &mut data);
+        assert_eq!(data, json!({"unused": [{"path": "libs/core/src/a.py", "name": "src/a.py"}]}));
     }
 
     #[test]
