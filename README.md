@@ -59,7 +59,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go and Node.js, and `debug stop` lets that one go on.
+program that runs already, so far for Go, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -71,7 +71,19 @@ Works for:
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
-  afterwards; worker threads that run already are not seen. Not for Deno, Bun or browsers.
+  afterwards; worker threads that run already are not seen.
+- **Deno and Bun**, such as `debug start -- deno test` or `debug start -- bun run dev`, and what these start.
+  Bun from 1.4.5 on. Attaching works for a Deno that was started with `--inspect`.
+- **Pages in Chrome, Chromium or Edge**: `debug start --at src/App.tsx:27 -- browser http://localhost:5173`
+  opens the page in a browser of its own that nobody sees (`--headed` shows it), with breakpoints set
+  before the first script. When the page has loaded, `debug eval 'document.querySelector("button").click()'`
+  uses it, and stops where that hits a breakpoint; console and network errors are shown. Works with dev
+  servers and with built sites that have source maps, but in minified code variables have their short names.
+  Workers and frames are debugged too. `debug attach PID` takes a browser started with
+  `--remote-debugging-port`.
+- **Playwright and Puppeteer**: `debug start --at src/App.tsx:27 -- npx playwright test --timeout 0` stops in
+  the test and in the code of the page it drives. The same for `next dev` and other servers, for the code
+  that runs in them.
 
 ## Exit codes
 

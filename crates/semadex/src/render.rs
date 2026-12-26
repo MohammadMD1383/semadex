@@ -319,7 +319,10 @@ fn debug(v: &Value, o: &mut String) {
                 let _ = writeln!(o, "  ({} more of libraries or further out)", left("hidden"));
             }
         }
-        "running" => o.push_str("still running; `debug wait` waits on, `debug pause` stops it\n"),
+        "running" => {
+            let more = if v["evaluates"] == true { ", `debug eval` runs code in it" } else { "" };
+            o.push_str(&format!("still running; `debug wait` waits on, `debug pause` stops it{more}\n"));
+        }
         "ended" => {
             let _ = writeln!(o, "ended{}", v["exit"].as_i64().map_or(String::new(), |c| format!(" with exit code {c}")));
         }

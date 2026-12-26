@@ -71,6 +71,8 @@ struct State {
     stops: VecDeque<Stop>,
     code: Option<i64>,
     ended: bool,
+    /// It runs, but does nothing until its user does, such as a page in a browser.
+    idle: bool,
     output: Tail,
     /// Text without a line end yet.
     partial: String,
@@ -90,6 +92,8 @@ struct Program {
     command: String,
     /// It ran already, and goes on when debugging ends.
     attached: bool,
+    /// Its adapter also runs code while the program runs.
+    evaluates: bool,
 }
 
 impl Shared {
@@ -100,6 +104,7 @@ impl Shared {
     fn event(&self, name: &str, p: &Value) {
         let mut s = self.state();
         match name {
+            "semadex/waiting" => s.idle = true,
             "initialized" => s.initialized = true,
             "progressStart" => s.preparing = true,
             "progressEnd" => s.preparing = false,
@@ -180,6 +185,7 @@ pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
         "continue" | "next" | "into" | "out" => {
             let thread = {
                 let mut s = program.shared.state();
+                s.idle = false;
                 s.stops.pop_front().ok_or_else(|| Error::usage("the program is running; `debug wait` or `debug pause` first"))?.thread
             };
             let command = match action {
@@ -207,9 +213,17 @@ pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
         }
         "eval" => {
             let code = p["expr"].as_str().filter(|e| !e.is_empty()).ok_or_else(|| Error::usage("`expr` is missing"))?;
-            let frames = program.frames()?;
-            let frame = &frames[program.frame_number(ws, p, &frames)? - 1];
-            let r = program.client.request("evaluate", json!({"expression": code, "frameId": frame["id"], "context": "repl"}))?;
+            let mut asked = json!({"expression": code, "context": "repl"});
+            let running = program.evaluates && program.shared.state().stops.is_empty();
+            if !running {
+                let frames = program.frames()?;
+                asked["frameId"] = frames[program.frame_number(ws, p, &frames)? - 1]["id"].clone();
+            }
+            let r = program.client.request("evaluate", asked)?;
+            // A click, say, whose handler has a breakpoint.
+            if running && !program.shared.state().stops.is_empty() {
+                return program.report(ws, p);
+            }
             let mut value = short(r["result"].as_str().unwrap_or(""));
             // Adapters that show only the outside of a value.
             if let Some(more) = r["variablesReference"].as_u64().filter(|n| *n > 0) {
@@ -218,7 +232,17 @@ pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
                     value = format!("{value} {}", Value::Object(parts));
                 }
             }
-            Ok(json!({"value": value, "type": r["type"]}))
+            let mut v = json!({"value": value, "type": r["type"]});
+            if running {
+                // What the code made the program write.
+                let said = program.report(ws, p)?;
+                for k in ["output", "logs"] {
+                    if !said[k].is_null() {
+                        v[k] = said[k].clone();
+                    }
+                }
+            }
+            Ok(v)
         }
         "break" | "clear" => {
             let given = breakpoints(ws, p)?;
@@ -262,7 +286,8 @@ fn close(program: Option<Arc<Program>>) {
 /// Waits for the next stop and reports it. A program that ended is forgotten.
 fn finish(ws: &Workspace, p: &Value, program: &Arc<Program>) -> Result<Value> {
     let limit = Duration::from_secs(p["timeout"].as_u64().unwrap_or(WAIT));
-    program.shared.wait(limit, |s| !s.stops.is_empty() || s.ended);
+    let waits = p["action"] == "wait";
+    program.shared.wait(limit, |s| !s.stops.is_empty() || s.ended || s.idle && !waits);
     let v = program.report(ws, p);
     if program.shared.state().ended {
         let mut c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -414,7 +439,7 @@ fn start(ws: &Workspace, p: &Value) -> Result<Program> {
         Some(arguments) => client.begin("attach", arguments),
         None => client.begin("launch", spec.launch(&command, cwd, &p["env"])),
     };
-    let program = Program { client, shared, command: name, attached: pid.is_some() };
+    let program = Program { client, shared, command: name, attached: pid.is_some(), evaluates: about["semadexEvaluatesWhileRunning"] == json!(true) };
     let mut ready = program.shared.wait(Duration::from_secs(WAIT), |s| s.initialized || s.ended);
     if !ready && program.shared.state().preparing {
         ready = program.shared.wait(PREPARE, |s| s.initialized || s.ended || !s.preparing)
@@ -523,6 +548,9 @@ impl Program {
             }
             let Some(stop) = s.stops.front() else {
                 v["state"] = json!("running");
+                if self.evaluates {
+                    v["evaluates"] = json!(true);
+                }
                 return Ok(v);
             };
             (stop.reason.clone(), stop.text.clone())

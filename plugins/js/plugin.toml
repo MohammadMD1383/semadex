@@ -15,7 +15,8 @@ check = "complete"
 [[debugger]]
 id = "node"
 command = ["{plugin}/bin/js-engine", "debug"]
-programs = ["node", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "vitest", "jest", "mocha"]
+programs = ["node", "deno", "bun", "bunx", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "vitest", "jest", "mocha", "playwright",
+  "browser", "google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "chrome-headless-shell", "msedge", "microsoft-edge", "brave-browser", "brave"]
 files = ["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
 attach = { processId = "{pid}" }
