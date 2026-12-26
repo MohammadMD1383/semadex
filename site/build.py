@@ -73,6 +73,15 @@ LANGUAGES = {
         ["plugin install rust", "check --changed", "run find '$a.unwrap()'", "run unused"],
         "<code>cargo check</code> with fixes, <code>Cargo.toml</code> support, search by code shape, profiling and coverage",
     ),
+    "python": (
+        "Python",
+        "Python code intelligence for AI agents",
+        "Give AI agents Python definitions, usages, error and type checks, Ruff's rules and fixes, refactorings, affected tests, coverage and a debugger, over MCP or the command line.",
+        None,
+        ["Python"],
+        ["plugin install python", "check --changed", "refs 'Cart#total'", "debug start -- pytest -k total"],
+        "Checks that keep certain errors apart from type hints, Ruff inside, and the project's own environment, tests and type checker",
+    ),
 }
 PAGES = {
     "install": (
@@ -85,7 +94,7 @@ PAGES = {
     "debugging": (
         "Debugging",
         "A debugger for AI agents",
-        "How AI agents debug Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust with semadex: breakpoints, steps and values from the command line or MCP.",
+        "How AI agents debug Java, Kotlin, JavaScript, TypeScript, PHP, Go, Rust and Python with semadex: breakpoints, steps and values from the command line or MCP.",
         "An agent can stop in a running program and look at its values instead of adding print statements.",
         ["Debugging"],
     ),
@@ -268,7 +277,7 @@ home = (root / "site/home.html").read_text()
 for key, value in {"nav": nav(""), "repo": REPO, "status": status, "languages": rows}.items():
     home = home.replace("{" + key + "}", value)
 about = ("semadex is an IDE for AI agents: definitions, usages, compile errors, refactorings and debugging for Java, Kotlin, "
-         "JavaScript, TypeScript, PHP, Go and Rust, over MCP or CLI.")
+         "JavaScript, TypeScript, PHP, Go, Rust and Python, over MCP or CLI.")
 page("", "semadex: the IDE for AI agents, over MCP and CLI", about, home, {
     "@context": "https://schema.org", "@type": "SoftwareApplication", "name": "semadex", "description": about, "url": URL,
     "applicationCategory": "DeveloperApplication", "operatingSystem": "Linux, macOS", "softwareVersion": version,

@@ -303,3 +303,25 @@ Every six weeks. `.github/workflows/new-rust.yml` looks once a week, tries it, a
 4. Run the script again. The driver's tests compile items of every kind and compare what it wrote, so they find what
    changed its meaning and still compiles.
 5. Try some real projects: `semadex check --all`, usages and renames in ripgrep and Tokio give what they gave before.
+
+## Not a fork: `python/`
+
+Our own program around [Ruff](https://github.com/astral-sh/ruff), whose repository also holds the type checker ty (1.5.0), at a
+fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it and applies `ruff.patch`:
+
+- `ty_server/src/extension.rs`: a program around the server can answer requests itself, with the server's databases. All of
+  the project is checked, not only open files.
+- `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
+  what is certain to fail (`python/src/certain.rs`).
+- `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
+  exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
+- `ty_python_semantic/src/types/definition_resolution.rs` and `bound_super.rs`: `super().name` leads to the member of the class that follows,
+  so that usages and renames find it.
+- `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
+- `ty_ide`: some functions are public, and a symbol tells where its name is.
+
+The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, change the pin in `fetch.sh`, apply the patch by hand
+in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.
+
+[debugpy](https://github.com/microsoft/debugpy) 1.8.23, MIT, Copyright Microsoft Corporation, comes with the plugin as published on
+PyPI, without what is only for Windows. `src/debug.rs` talks to it, and `src/py/semadex_debug.py` puts it into each Python process.

@@ -1,0 +1,548 @@
+//! `semadex run test`, `lint`, `verify` and the like: with the tools that the project has, in its
+//! own environment.
+//!
+//! What fails is printed as `@path:line:column: error: message [code]`, whatever tool found it.
+
+use crate::env;
+use ruff_db::system::SystemPathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+pub struct Project {
+    pub root: PathBuf,
+    pub python: PathBuf,
+    pyproject: toml::Table,
+    setup_cfg: String,
+}
+
+type Done = Result<ExitCode, String>;
+
+pub fn main(root: &Path, args: &[String]) -> ExitCode {
+    let Some((task, args)) = args.split_first() else {
+        eprintln!("usage: semadex-python run TASK [ARGS..]");
+        return ExitCode::from(2);
+    };
+    let p = Project::at(root);
+    let done = match task.as_str() {
+        "test" => p.test(args),
+        "lint" => p.lint(args),
+        "format" => p.format(args),
+        "verify" => p.verify(args),
+        "install" => p.install(args),
+        "add" | "remove" => p.change(task, args),
+        "packages" => p.pip(&["list"], args),
+        "outdated" => p.pip(&["list", "--outdated"], args),
+        "why" => p.why(args),
+        "audit" => p.audit(args),
+        "build" => p.build(args),
+        "run" => p.start(args),
+        _ => Err(format!("no task `{task}`")),
+    };
+    done.unwrap_or_else(|e| {
+        println!("{e}");
+        ExitCode::FAILURE
+    })
+}
+
+impl Project {
+    pub fn at(root: &Path) -> Project {
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+        Project { root: root.to_path_buf(), python: env::python(root), pyproject: read("pyproject.toml").parse().unwrap_or_default(), setup_cfg: read("setup.cfg") + &read("tox.ini") }
+    }
+
+    /// A list of `[tool.coverage.run]` or `[tool.coverage.report]`, or of `.coveragerc`.
+    pub fn coverage_list(&self, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for section in ["run", "report"] {
+            let value = self.tool("coverage").and_then(|c| c.get(section)?.get(key));
+            out.extend(value.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_string));
+        }
+        let ini = std::fs::read_to_string(self.root.join(".coveragerc")).unwrap_or_default() + "\n" + &self.setup_cfg;
+        let mut is_in = false;
+        for l in ini.lines() {
+            let is_deeper = l.starts_with([' ', '\t']);
+            if let Some((k, v)) = l.split_once('=').filter(|_| !is_deeper) {
+                is_in = k.trim() == key;
+                out.extend(Some(v.trim()).filter(|v| is_in && !v.is_empty()).map(str::to_string));
+            } else if is_in && is_deeper && !l.trim().is_empty() {
+                out.push(l.trim().to_string());
+            } else if !l.trim().is_empty() {
+                is_in = false;
+            }
+        }
+        out
+    }
+
+    pub fn uses_pytest(&self) -> bool {
+        !self.runs_django() && self.can_import("pytest")
+    }
+
+    fn has(&self, file: &str) -> bool {
+        self.root.join(file).exists()
+    }
+
+    fn tool(&self, name: &str) -> Option<&toml::Value> {
+        self.pyproject.get("tool")?.get(name)
+    }
+
+    /// A program of the environment, else one that is installed for the user.
+    pub fn program(&self, name: &str) -> Option<PathBuf> {
+        let own = self.python.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.join(name)).filter(|p| p.is_file());
+        own.or_else(|| on_path(name))
+    }
+
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut c = Command::new(program);
+        c.current_dir(&self.root);
+        if let Some(bin) = self.python.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let all = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path));
+            c.env("PATH", std::env::join_paths(all).unwrap_or(path.clone()));
+        }
+        // The packages of a project that isn't installed yet, as an IDE has it.
+        c.env("PYTHONPATH", self.search_path(None));
+        c
+    }
+
+    fn search_path(&self, more: Option<PathBuf>) -> std::ffi::OsString {
+        let roots = std::env::var_os("SEMADEX_SOURCE_ROOTS").unwrap_or_default();
+        let given = std::env::var_os("PYTHONPATH").unwrap_or_default();
+        let mut all: Vec<PathBuf> = more.into_iter().chain(std::env::split_paths(&roots)).collect();
+        let src = self.root.join("src");
+        if src.is_dir() && !src.join("__init__.py").exists() && !all.contains(&src) {
+            all.push(src);
+        }
+        all.extend(std::env::split_paths(&given));
+        std::env::join_paths(all.iter().filter(|p| !p.as_os_str().is_empty())).unwrap_or(given)
+    }
+
+    pub fn python(&self) -> Command {
+        self.command(&self.python)
+    }
+
+    pub fn can_import(&self, module: &str) -> bool {
+        let test = format!("import importlib.util,sys; sys.exit(importlib.util.find_spec({module:?}) is None)");
+        self.python().args(["-c", &test]).stdin(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    fn test(&self, args: &[String]) -> Done {
+        let mut args = args.to_vec();
+        if args.first().is_some_and(|a| a == "--affected") {
+            args.remove(0);
+            let since = if args.first().is_some_and(|a| a == "--since") && args.len() > 1 { args.drain(..2).nth(1) } else { None };
+            match self.affected(since.as_deref().unwrap_or("HEAD"))? {
+                Some(names) => args.splice(0..0, names),
+                None => return Ok(ExitCode::SUCCESS),
+            };
+        }
+        let mut c = self.test_command(&args)?;
+        if self.runs_django() {
+            return ends(&mut c, traceback);
+        }
+        // Our own reporter has named the failed tests already.
+        ends(&mut c, |l| if ["FAILED ", "ERROR ", "=====", "!!!!!"].iter().any(|s| l.starts_with(s)) { String::new() } else { l.to_string() })
+    }
+
+    /// The tests that a change can break; none if there are none.
+    fn affected(&self, since: &str) -> Result<Option<Vec<String>>, String> {
+        if !self.uses_pytest() {
+            return Err("`--affected` needs pytest; `semadex run affected-tests` names the tests".into());
+        }
+        let root = SystemPathBuf::from_path_buf(self.root.clone()).map_err(|p| format!("{} is no text", p.display()))?;
+        let changed = crate::git::changed(&root, since, true)?;
+        let system = ruff_db::system::OsSystem::new(&root);
+        let mut metadata = ty_project::ProjectMetadata::discover(&root, &system).map_err(|e| e.to_string())?;
+        metadata.apply_configuration_files(&system).map_err(|e| e.to_string())?;
+        let db = ty_project::ProjectDatabase::fallible(metadata, system).map_err(|e| e.to_string())?;
+        let found = crate::graph::tests_for(&db, &changed.lines, &root);
+        if changed.lines.is_empty() {
+            println!("Nothing changed since {since}.");
+            return Ok(None);
+        }
+        if found.names.is_empty() {
+            println!("No test gets to what changed since {since}, as far as the code shows.");
+            return Ok(None);
+        }
+        println!("{} of {} tests can notice what changed since {since}.", found.count, found.all);
+        Ok(Some(found.names))
+    }
+
+    /// Tests that `unittest` doesn't find: functions of their own, or with `import pytest`.
+    fn has_plain_tests(&self) -> bool {
+        let files = ignore::WalkBuilder::new(&self.root).max_depth(Some(5)).build().flatten();
+        let mut tests = files.filter(|f| f.file_name().to_str().is_some_and(|n| n.ends_with(".py") && (n.starts_with("test_") || n.ends_with("_test.py"))));
+        tests.any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.starts_with("import pytest") || ["\nimport pytest", "\nfrom pytest", "\ndef test_", "\nasync def test_"].iter().any(|s| t.contains(s))))
+    }
+
+    fn runs_django(&self) -> bool {
+        self.has("manage.py") && self.tool("pytest").is_none() && !self.has("pytest.ini")
+    }
+
+    /// pytest, else unittest or `manage.py test`.
+    pub fn test_command(&self, args: &[String]) -> Result<Command, String> {
+        let mut c = self.python();
+        if self.runs_django() {
+            c.args(["manage.py", "test"]).args(args);
+            return Ok(c);
+        }
+        if self.can_import("pytest") {
+            let path = self.search_path(Some(scripts()?));
+            c.env("PYTHONPATH", path).args(["-m", "pytest", "-p", "semadex_pytest", "-q", "--tb=no"]).args(args);
+            return Ok(c);
+        }
+        let configured = self.tool("pytest").is_some() || self.has("pytest.ini") || self.has("conftest.py") || self.has("tests/conftest.py") || self.has_plain_tests();
+        if configured {
+            return Err(self.missing("pytest"));
+        }
+        c.arg(scripts()?.join("semadex_unittest.py"));
+        if args.is_empty() {
+            c.arg("discover");
+        }
+        c.args(args);
+        Ok(c)
+    }
+
+    fn missing(&self, tool: &str) -> String {
+        format!("{tool} is not installed for {}: try `semadex run install` or `semadex run add {tool}`", self.python.display())
+    }
+
+    fn lint(&self, args: &[String]) -> Done {
+        let paths = if args.is_empty() { &[".".to_string()][..] } else { args };
+        if (self.has(".flake8") || self.setup_cfg.contains("[flake8]"))
+            && let Some(p) = self.program("flake8")
+        {
+            return ends(self.command(p).args(paths), |l| coded(l, false));
+        }
+        if (self.has(".pylintrc") || self.has("pylintrc") || self.tool("pylint").is_some())
+            && let Some(p) = self.program("pylint")
+        {
+            let format = "--msg-template={path}:{line}:{column}: {msg_id} {msg}";
+            let all = if args.is_empty() { &["--recursive=y".to_string(), ".".to_string()][..] } else { args };
+            return ends(self.command(p).arg(format).args(all), |l| coded(l, false));
+        }
+        // The project's own Ruff knows the rules of its version.
+        if let Some(p) = self.program("ruff") {
+            return ends(self.command(p).args(["check", "--output-format=concise", "--no-fix"]).args(paths), |l| coded(l, false));
+        }
+        Err("no linter is installed: `semadex check --all` includes the rules of Ruff, with the project's configuration".into())
+    }
+
+    fn format(&self, args: &[String]) -> Done {
+        let paths = if args.is_empty() { &[".".to_string()][..] } else { args };
+        let black = self.tool("black").is_some() && self.tool("ruff").is_none_or(|r| r.get("format").is_none());
+        let mut done = Ok(ExitCode::SUCCESS);
+        if self.tool("isort").is_some() || self.has(".isort.cfg") || self.setup_cfg.contains("[isort]") {
+            let p = self.program("isort").ok_or_else(|| self.missing("isort"))?;
+            done = ends(self.command(p).arg("-q").args(paths), as_it_is);
+        }
+        if black {
+            let p = self.program("black").ok_or_else(|| self.missing("black"))?;
+            return ends(self.command(p).arg("-q").args(paths), as_it_is).and(done);
+        }
+        if let Some(p) = self.program("ruff") {
+            return ends(self.command(p).args(["format", "-q"]).args(paths), as_it_is).and(done);
+        }
+        Err("no formatter is installed: `semadex format FILE..` formats as Ruff and Black do".into())
+    }
+
+    /// The type checker that the project is set up for. Without one, Python's own compiler.
+    fn verify(&self, args: &[String]) -> Done {
+        let mypy = self.tool("mypy").is_some() || self.has("mypy.ini") || self.has(".mypy.ini") || self.setup_cfg.contains("[mypy]");
+        if mypy {
+            let p = self.program("mypy").ok_or_else(|| self.missing("mypy"))?;
+            let known = self.tool("mypy").is_some_and(|m| m.get("files").is_some() || m.get("packages").is_some());
+            let all = [".".to_string()];
+            let paths = if args.is_empty() && !known && !self.setup_cfg.contains("\nfiles") { &all[..] } else { args };
+            let flags = ["--no-error-summary", "--show-column-numbers", "--no-pretty", "--no-color-output"];
+            return ends(self.command(p).args(flags).args(paths), typed);
+        }
+        for (name, config, section) in [
+            ("basedpyright", "basedpyrightconfig.json", "basedpyright"),
+            ("pyright", "pyrightconfig.json", "pyright"),
+            ("pyrefly", "pyrefly.toml", "pyrefly"),
+            ("ty", "ty.toml", "ty"),
+        ] {
+            if !self.has(config) && self.tool(section).is_none() {
+                continue;
+            }
+            let p = self.program(name).ok_or_else(|| self.missing(name))?;
+            return match name {
+                "ty" => ends(self.command(p).args(["check", "--output-format=concise"]).args(args), typed),
+                "pyrefly" => ends(self.command(p).args(["check", "--output-format=min-text"]).args(args), |l| {
+                    let l = l.trim_start();
+                    l.strip_prefix("ERROR ").map(|r| format!("@{}", r.replacen(": ", ": error: ", 1))).unwrap_or_else(|| l.to_string())
+                }),
+                _ => ends(self.command(p).args(args), |l| typed(l.trim_start())),
+            };
+        }
+        self.compile(args)
+    }
+
+    fn compile(&self, args: &[String]) -> Done {
+        let roots = if args.is_empty() { vec![self.root.clone()] } else { args.iter().map(|a| self.root.join(a)).collect() };
+        let mut names = Vec::new();
+        for root in roots {
+            for f in ignore::WalkBuilder::new(root).build().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "py")) {
+                names.extend_from_slice(f.path().strip_prefix(&self.root).unwrap_or(f.path()).as_os_str().as_encoded_bytes());
+                names.push(0);
+            }
+        }
+        let mut c = self.python();
+        c.arg(scripts()?.join("semadex_compile.py")).stdin(Stdio::piped());
+        let mut child = c.spawn().map_err(|e| format!("{}: {e}", self.python.display()))?;
+        let _ = child.stdin.take().expect("it is piped").write_all(&names);
+        let ok = child.wait().map_err(|e| e.to_string())?.success();
+        Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    }
+
+    /// uv, Poetry, PDM, Pipenv or pip, by the project's files.
+    fn manager(&self) -> &'static str {
+        match () {
+            () if self.has("uv.lock") || self.tool("uv").is_some() => "uv",
+            () if self.has("poetry.lock") || self.tool("poetry").is_some() => "poetry",
+            () if self.has("pdm.lock") || self.tool("pdm").is_some() => "pdm",
+            () if self.has("Pipfile") => "pipenv",
+            () => "pip",
+        }
+    }
+
+    fn need(&self, name: &str) -> Result<Command, String> {
+        on_path(name).map(|p| self.command(p)).ok_or_else(|| format!("this project uses {name}, which is not installed"))
+    }
+
+    fn install(&self, args: &[String]) -> Done {
+        match self.manager() {
+            "uv" => plain(self.need("uv")?.arg("sync").args(args)),
+            "poetry" => plain(self.need("poetry")?.args(["install", "--no-interaction"]).args(args)),
+            "pdm" => plain(self.need("pdm")?.arg("sync").args(args)),
+            "pipenv" => plain(self.need("pipenv")?.args(["install", "--dev"]).args(args)),
+            _ => {
+                let mut wanted: Vec<String> = Vec::new();
+                for f in ["requirements.txt", "requirements-dev.txt", "requirements_dev.txt", "dev-requirements.txt", "requirements/dev.txt", "test-requirements.txt"] {
+                    if self.has(f) {
+                        wanted.extend(["-r".into(), f.into()]);
+                    }
+                }
+                if self.pyproject.contains_key("project") || self.has("setup.py") {
+                    wanted.extend(["-e".into(), ".".into()]);
+                }
+                if wanted.is_empty() && args.is_empty() {
+                    return Err("nothing here says what to install: no pyproject.toml with a project, no setup.py, no requirements.txt".into());
+                }
+                let venv = self.own_environment()?;
+                let mut c = match on_path("uv") {
+                    Some(uv) => {
+                        let mut c = self.command(uv);
+                        c.args(["pip", "install", "--python"]).arg(&venv);
+                        c
+                    }
+                    None => {
+                        let mut c = self.command(&venv);
+                        c.args(["-m", "pip", "install", "--disable-pip-version-check"]);
+                        c
+                    }
+                };
+                plain(c.args(wanted).args(args))
+            }
+        }
+    }
+
+    /// Makes `.venv` where the project has no environment, so that nothing is installed for the whole machine.
+    fn own_environment(&self) -> Result<PathBuf, String> {
+        if env::chosen(&self.root).is_some() {
+            return Ok(self.python.clone());
+        }
+        let ok = match on_path("uv") {
+            Some(uv) => self.command(uv).args(["venv", ".venv"]).status(),
+            None => self.command("python3").args(["-m", "venv", ".venv"]).status(),
+        };
+        if ok.is_ok_and(|s| s.success()) { Ok(self.root.join(".venv/bin/python")) } else { Err("a virtual environment could not be made in .venv".into()) }
+    }
+
+    fn change(&self, task: &str, args: &[String]) -> Done {
+        if args.is_empty() {
+            return Err(format!("which package? `semadex run {task} NAME`"));
+        }
+        match self.manager() {
+            "pipenv" => plain(self.need("pipenv")?.arg(if task == "add" { "install" } else { "uninstall" }).args(args)),
+            "pip" if self.pyproject.contains_key("project") && on_path("uv").is_some() => plain(self.need("uv")?.arg(task).args(args)),
+            "pip" => {
+                let file = if self.pyproject.contains_key("project") { "`dependencies` in pyproject.toml" } else { "requirements.txt" };
+                Err(format!("no tool here keeps the list of packages: change {file} yourself, then `semadex run install`"))
+            }
+            m => plain(self.need(m)?.arg(task).args(args)),
+        }
+    }
+
+    fn pip(&self, what: &[&str], args: &[String]) -> Done {
+        if env::chosen(&self.root).is_none() {
+            return Err("the project has no virtual environment: `semadex run install` makes one".into());
+        }
+        if let Some(uv) = on_path("uv") {
+            return plain(self.command(uv).arg("pip").args(what).arg("--python").arg(&self.python).args(args));
+        }
+        plain(self.python().args(["-m", "pip", "--disable-pip-version-check"]).args(what).args(args))
+    }
+
+    /// Which packages need this one, up to the project.
+    fn why(&self, args: &[String]) -> Done {
+        let [name] = args else { return Err("which package? `semadex run why NAME`".into()) };
+        plain(self.python().args(["-c", include_str!("py/why.py"), name]))
+    }
+
+    fn audit(&self, args: &[String]) -> Done {
+        if let Some(p) = self.program("pip-audit") {
+            return plain(self.command(p).args(args));
+        }
+        let uvx = on_path("uvx").ok_or("this needs pip-audit, or uv, which can fetch it: neither is installed")?;
+        let list = self.root.join(".venv");
+        let mut c = self.command(uvx);
+        c.args(["pip-audit", "--progress-spinner=off"]);
+        let path = env::chosen(&self.root).unwrap_or(list);
+        let site = ignore::WalkBuilder::new(path.join("lib")).max_depth(Some(2)).standard_filters(false).build().flatten().find(|f| f.file_name() == "site-packages");
+        if let Some(site) = site {
+            c.arg("--path").arg(site.path());
+        }
+        plain(c.args(args))
+    }
+
+    fn build(&self, args: &[String]) -> Done {
+        match self.manager() {
+            m @ ("poetry" | "pdm") => plain(self.need(m)?.arg("build").args(args)),
+            _ if on_path("uv").is_some() => plain(self.need("uv")?.arg("build").args(args)),
+            _ if self.can_import("build") => plain(self.python().args(["-m", "build"]).args(args)),
+            _ => Err(self.missing("build")),
+        }
+    }
+
+    fn start(&self, args: &[String]) -> Done {
+        let Some((first, rest)) = args.split_first() else { return Err("run what? `semadex run run -- script.py` or `-- -m module`".into()) };
+        if first.starts_with('-') || first.ends_with(".py") {
+            return ends(self.python().args(args), traceback);
+        }
+        let p = self.program(first).ok_or_else(|| format!("no `{first}` in the project's environment"))?;
+        ends(self.command(p).args(rest), traceback)
+    }
+}
+
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// Helper scripts are part of this program; Python needs them as files.
+pub fn scripts() -> Result<PathBuf, String> {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")));
+    let dir = base.unwrap_or_else(std::env::temp_dir).join("semadex/python").join(env!("CARGO_PKG_VERSION"));
+    std::fs::create_dir_all(dir.join("site")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, text) in [
+        ("semadex_pytest.py", include_str!("py/semadex_pytest.py")),
+        ("semadex_unittest.py", include_str!("py/semadex_unittest.py")),
+        ("semadex_compile.py", include_str!("py/semadex_compile.py")),
+        ("semadex_coverage.py", include_str!("py/semadex_coverage.py")),
+        ("semadex_attach.py", include_str!("py/semadex_attach.py")),
+        ("semadex_debug.py", include_str!("py/semadex_debug.py")),
+        ("semadex_profile.py", include_str!("py/semadex_profile.py")),
+        ("site/sitecustomize.py", include_str!("py/site/sitecustomize.py")),
+    ] {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+            continue;
+        }
+        // Another process may read it at this moment.
+        let new = dir.join(format!("{name}.{}", std::process::id()));
+        std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(dir)
+}
+
+/// Runs it and shows what it prints as it comes.
+fn plain(c: &mut Command) -> Done {
+    let status = c.stdin(Stdio::null()).status().map_err(|e| format!("{}: {e}", c.get_program().display()))?;
+    Ok(code(status))
+}
+
+fn code(status: std::process::ExitStatus) -> ExitCode {
+    ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+}
+
+/// Runs it and rewrites each line that names a problem.
+fn ends(c: &mut Command, line: impl Fn(&str) -> String) -> Done {
+    let out = c.stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", c.get_program().display()))?;
+    let all = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let mut text = String::new();
+    // `....F..   [ 12%]`
+    let is_progress = |l: &str| l.trim_end().ends_with("%]") && l.split_once('[').is_some_and(|(dots, _)| dots.chars().all(|c| ".sxXFEpP ".contains(c)));
+    for l in all.lines().filter(|l| !is_progress(l)) {
+        let new = line(l);
+        if !new.is_empty() || !text.ends_with("\n\n") && !text.is_empty() {
+            text += &new;
+            text.push('\n');
+        }
+    }
+    let _ = std::io::stdout().write_all(text.as_bytes());
+    Ok(code(out.status))
+}
+
+fn as_it_is(l: &str) -> String {
+    l.to_string()
+}
+
+/// `path:line:column: CODE message`.
+fn coded(l: &str, error: bool) -> String {
+    let mut parts = l.splitn(4, ':');
+    let (Some(path), Some(line), Some(column), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return l.to_string() };
+    if line.parse::<u32>().is_err() || column.parse::<u32>().is_err() {
+        return l.to_string();
+    }
+    let rest = rest.trim();
+    let (code, message) = rest.split_once(' ').unwrap_or(("", rest));
+    let is_code = code.ends_with(|c: char| c.is_ascii_digit()) && code.starts_with(|c: char| c.is_ascii_uppercase());
+    let level = if error || code.starts_with("E9") || !is_code { "error" } else { "warning" };
+    if is_code { format!("@{path}:{line}:{column}: {level}: {message} [{code}]") } else { format!("@{path}:{line}:{column}: {level}: {rest}") }
+}
+
+/// `path:line:column: error: message [code]`, `path:line: …`, `path:line:column - error: …`,
+/// `path:line:column: error[code] message`.
+fn typed(l: &str) -> String {
+    let l = l.replacen(" - ", ": ", 1);
+    for level in ["error", "warning"] {
+        for (sign, end) in [(": ", ": "), ("[", "] ")] {
+            let Some((place, rest)) = l.split_once(&format!(": {level}{sign}")) else { continue };
+            if !place.contains(' ') && place.rsplit(':').next().is_some_and(|n| n.parse::<u32>().is_ok()) {
+                return match sign {
+                    "[" => rest.split_once(end).map_or_else(|| l.clone(), |(code, m)| format!("@{place}: {level}: {m} [{code}]")),
+                    _ => format!("@{place}: {level}: {rest}"),
+                };
+            }
+        }
+    }
+    // Notes of mypy belong to the error before.
+    l
+}
+
+/// `  File "path", line 3, in name` of a traceback.
+fn traceback(l: &str) -> String {
+    let found = l.trim_start().strip_prefix("File \"").and_then(|r| {
+        let (path, rest) = r.split_once("\", line ")?;
+        let (line, place) = rest.split_once(", in ").unwrap_or((rest, ""));
+        let own = !path.starts_with('<') && !path.contains("site-packages") && !path.contains("/lib/python");
+        own.then(|| format!("@{path}:{}: error: in {}", line.trim(), if place.is_empty() { "this file" } else { place }))
+    });
+    found.unwrap_or_else(|| l.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_tools_print() {
+        assert_eq!(coded("a.py:1:8: F401 [*] `os` imported but unused", false), "@a.py:1:8: warning: [*] `os` imported but unused [F401]");
+        assert_eq!(typed("a.py:3:5: error: Bad thing  [arg-type]"), "@a.py:3:5: error: Bad thing  [arg-type]");
+        assert_eq!(typed("/p/a.py:3:5 - error: Bad: thing (reportX)"), "@/p/a.py:3:5: error: Bad: thing (reportX)");
+        assert_eq!(typed("a.py:3:5: error[invalid-argument] Bad"), "@a.py:3:5: error: Bad [invalid-argument]");
+        assert_eq!(typed("Found 1 error in 1 file"), "Found 1 error in 1 file");
+        assert_eq!(traceback("  File \"/p/a.py\", line 3, in f"), "@/p/a.py:3: error: in f");
+    }
+}

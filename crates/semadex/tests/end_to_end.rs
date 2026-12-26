@@ -480,7 +480,7 @@ fn a_program_is_debugged() {
     assert_eq!((code, err.contains("debug start")), (1, true), "{err}");
     let missed = p.ok(&["debug", "start", "--at", "a.toy:1", "--", "toy", "c.toy"]);
     assert!(missed.ends_with("ended with exit code 0\nbreakpoint a.toy:1: not reached\n"), "{missed}");
-    assert_eq!(p.run(&["debug", "start", "--", "python", "x"]).0, 4);
+    assert_eq!(p.run(&["debug", "start", "--", "perl", "x"]).0, 4);
     assert_eq!(p.run(&["debug", "start", "--at", "c.toy:99", "--", "toy", "c.toy"]).0, 3);
 }
 
