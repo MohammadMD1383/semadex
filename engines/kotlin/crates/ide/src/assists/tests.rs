@@ -1647,3 +1647,39 @@ fn a_new_parameter_has_a_call_as_its_value() {
         "package a\nfun give(c: Int): Int = 1\nval b = give(give())\n"
     );
 }
+
+#[test]
+fn an_inlined_variable_keeps_the_order_of_what_happens() {
+    let start = "fun tick(n: Int): Int { println(n); return n }\n";
+    let refused = |code: &str, why: &str| {
+        let line = code.lines().find(|it| it.contains("val a = ")).unwrap();
+        let text = one(&format!("{start}{code}"), line.trim(), "inline");
+        assert!(text.contains(why), "{text}");
+    };
+    refused(
+        "fun f(): Int {\n    val a = tick(1)\n    val b = tick(2)\n    return b - a\n}\n",
+        "happen after others",
+    );
+    refused(
+        "fun f(): Int {\n    val a = tick(1)\n    return tick(2) - a\n}\n",
+        "happen after others",
+    );
+    refused(
+        "fun f(c: Boolean): Int {\n    val a = tick(1)\n    return if (c) a else 0\n}\n",
+        "not always happen",
+    );
+    refused(
+        "class T {\n    val w: Int get() = tick(9)\n    fun f(): Int {\n        val a = w\n        return a + a\n    }\n}\n",
+        "happen 2 times",
+    );
+    refused(
+        "class T {\n    var w = 1\n    fun f(): Int {\n        val a = w\n        tick(1)\n        return a\n    }\n}\n",
+        "can change",
+    );
+    let kept = one(
+        &format!("{start}fun f(): Int {{\n    val a = tick(1)\n    return tick(a) - tick(2)\n}}\n"),
+        "val a = tick(1)",
+        "inline",
+    );
+    assert!(kept.contains("return tick(tick(1)) - tick(2)"), "{kept}");
+}
