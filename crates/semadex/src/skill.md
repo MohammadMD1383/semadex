@@ -20,11 +20,13 @@ comments, configuration and plain words.
 4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
    line, without touching the file.
 5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
-   and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it changes the
-   signature, moves or deletes; on lines, `semadex fixes src/cart.ts:12-20`, it extracts. It lists what is possible,
-   and `--pick 2` shows that one as a diff. With `--apply` a command writes its change, all files or none.
-6. **Check after every edit:** `semadex check --changed`. It takes a moment where a build takes minutes. Fix what it
-   finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
+   and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it can change
+   the signature, move or delete; on lines, `semadex fixes src/cart.ts:12-20`, it extracts. It lists what is possible,
+   and `--pick 2` shows that one as a diff. With `--apply` a command writes its change, all files or none. A rename
+   leaves most comments, documents and names in strings alone, so search for the old name afterwards.
+6. **Check after every edit:** `semadex check --changed`. It takes a moment where a build takes minutes. If other
+   files use what you changed, `semadex check --all`, because `--changed` looks only at the files you edited. Fix what
+   it finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
 7. **Before you are done:** `semadex verify` asks the real compiler, `semadex tasks` lists what else the project has,
    and `semadex run test` runs its tests and prints what failed.
 8. **When a value is not what you expect,** look at it instead of adding print statements:
@@ -34,7 +36,8 @@ comments, configuration and plain words.
 ## Good to know
 
 - Files are read from disk before every answer, so nothing has to be saved, reloaded or restarted.
-- An ambiguous name exits with 2 and lists the candidates. Repeat the command with one of them, as printed.
+- An ambiguous name exits with 2 and lists the candidates. Repeat the command with one of them, as printed,
+  or name an overload by its parameters: `semadex body 'Cart#total(int, String)'`.
 - Quote names with `#`, `$` or spaces for the shell.
 - The first question in a project loads it, which can take from seconds to minutes. `--within 60` limits the wait;
   the loading goes on, so ask again. Later answers take milliseconds.
