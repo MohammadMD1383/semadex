@@ -28,6 +28,7 @@ mod on_type;
 mod references;
 mod selection_range;
 mod semantic_tokens;
+mod shape;
 mod signature_help;
 mod source_actions;
 mod statistics;
@@ -60,6 +61,7 @@ pub use navigation_target::{NavigationFile, NavigationTarget, SymbolKind};
 pub use on_type::CommentContinuation;
 pub use references::{Access, FileRange, Highlight, RenameError, SourceChange};
 pub use semantic_tokens::{SemanticToken, TokenKind, TokenModifiers};
+pub use shape::{Shape, ShapeChange, ShapeHit};
 pub use signature_help::{SignatureHelp, SignatureInformation};
 pub use statistics::{BodyStatistics, DeclarationStatistics, UnsettledName};
 pub use stored_memory::{StoredKind, StoredMemory};
@@ -170,6 +172,21 @@ impl Analysis {
             Some(source) => java_stubs::java_stubs(db, source, stem.to_owned()),
             None => Arc::default(),
         })
+    }
+
+    /// semadex: the code of a file that has a shape.
+    pub fn shape_hits(&self, file: FileId, shape: &Shape) -> Cancellable<Vec<ShapeHit>> {
+        self.with_db(|db| shape::find(db, file, shape))
+    }
+
+    /// semadex: what replacing code of a shape changes in a file, or why it
+    /// can't be done.
+    pub fn shape_change(
+        &self,
+        file: FileId,
+        shape: &Shape,
+    ) -> Cancellable<Result<ShapeChange, String>> {
+        self.with_db(|db| shape::replace(db, file, shape))
     }
 
     /// Every file of the workspace's source sets.

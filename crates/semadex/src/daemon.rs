@@ -2,7 +2,7 @@
 //! The CLI and the MCP server start it when needed; it leaves by itself when idle.
 
 use crate::error::{Error, Kind, Result};
-use crate::plugin::TaskSpec;
+use crate::plugin::{CoreTask, TaskSpec};
 use crate::ops;
 use crate::workspace::{Workspace, find_root};
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     // What an engine does itself needs the engine.
     if matches!(op, "run" | "tasks") {
         let ws = Workspace::new(root.to_owned(), None);
-        let here = |t: TaskSpec| t.engine.is_none() || t.core.is_some();
+        let here = |t: TaskSpec| t.core.map_or(t.engine.is_none(), CoreTask::is_of_caller);
         if op == "tasks" || here(ws.task(params["task"].as_str().unwrap_or(""))?) {
             return ops::run(&ws, op, params);
         }

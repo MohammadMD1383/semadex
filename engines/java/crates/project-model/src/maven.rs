@@ -3128,7 +3128,64 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     roots
 }
 
-/// semadex: whether a plugin of the module's `pom.xml` generates sources and hasn't run.
+/// semadex: whether an annotation processor of the module writes classes that code may name: one
+/// that its `pom.xml` or those above give the compiler, or a well-known one among its dependencies.
+fn has_class_writing_processor(module: &Path, pom: &str) -> bool {
+    const WRITE_NONE: [&str; 9] = [
+        "lombok",
+        "spring-",
+        "error_prone",
+        "errorprone",
+        "nullaway",
+        "auto-service",
+        "picocli-codegen",
+        "log4j-core",
+        "checker",
+    ];
+    // Found by the compiler on the class path.
+    const KNOWN: [&str; 7] = [
+        "dagger-compiler",
+        "mapstruct-processor",
+        "querydsl-apt",
+        "jpamodelgen",
+        "auto-value",
+        "jmh-generator-annprocess",
+        "record-builder-processor",
+    ];
+    let artifacts = |text: &str| -> Vec<String> {
+        let parts = text.split("<artifactId>").skip(1);
+        parts
+            .filter_map(|part| part.split_once("</artifactId>"))
+            .map(|(name, _)| name.trim().to_owned())
+            .collect()
+    };
+    let given = |pom: &str| {
+        pom.split("<annotationProcessorPaths>").skip(1).any(|part| {
+            let paths = part.split("</annotationProcessorPaths>").next();
+            artifacts(paths.unwrap_or_default())
+                .iter()
+                .any(|name| !WRITE_NONE.iter().any(|none| name.starts_with(none)))
+        })
+    };
+    if given(pom) || pom.contains("<groupId>org.immutables</groupId>") {
+        return true;
+    }
+    let dependencies = pom.split("<plugins>").next().unwrap_or_default();
+    if artifacts(dependencies)
+        .iter()
+        .any(|name| KNOWN.iter().any(|known| name.contains(known)))
+    {
+        return true;
+    }
+    module
+        .ancestors()
+        .skip(1)
+        .map_while(|above| std::fs::read_to_string(above.join("pom.xml")).ok())
+        .any(|pom| given(&pom))
+}
+
+/// semadex: whether a plugin of the module's `pom.xml` or an annotation processor generates
+/// sources and hasn't run.
 pub(crate) fn is_ungenerated(module: &Path) -> bool {
     const GENERATORS: [&str; 17] = [
         "antlr",
@@ -3162,6 +3219,15 @@ pub(crate) fn is_ungenerated(module: &Path) -> bool {
     let Ok(pom) = std::fs::read_to_string(module.join("pom.xml")) else {
         return false;
     };
+    // What was compiled had all it needs.
+    if module.join("target/classes").is_dir() || !module.join("src").is_dir() {
+        return false;
+    }
+    if !module.join("target/generated-sources/annotations").is_dir()
+        && has_class_writing_processor(module, &pom)
+    {
+        return true;
+    }
     let mut plugins = pom.split("<plugin>").skip(1).filter_map(|plugin| {
         let (_, artifact) = plugin.split_once("<artifactId>")?;
         artifact.split_once("</artifactId>").map(|(name, _)| name)
@@ -4428,7 +4494,8 @@ mod tests {
     fn a_generator_that_has_not_run_is_noticed() {
         let dir = std::env::temp_dir().join(format!("ja-ungenerated-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("app/src")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
         let pom = |plugin: &str| {
             let plugin = format!("<plugin><artifactId>{plugin}</artifactId></plugin>");
             std::fs::write(dir.join("pom.xml"), plugin).unwrap();
@@ -4441,6 +4508,26 @@ mod tests {
         assert!(is_ungenerated(&dir));
         std::fs::create_dir_all(dir.join("target/generated-sources/protobuf")).unwrap();
         assert!(!is_ungenerated(&dir));
+
+        let app = dir.join("app");
+        let processed_by = |processor: &str| {
+            let parent = format!("<annotationProcessorPaths><path><artifactId>{processor}</artifactId></path></annotationProcessorPaths>");
+            std::fs::write(dir.join("pom.xml"), parent).unwrap();
+        };
+        let depends_on = |artifact: &str| {
+            let app_pom = format!("<dependency><artifactId>{artifact}</artifactId></dependency>");
+            std::fs::write(app.join("pom.xml"), app_pom).unwrap();
+        };
+        processed_by("lombok");
+        depends_on("guava");
+        assert!(!is_ungenerated(&app));
+        depends_on("dagger-compiler");
+        assert!(is_ungenerated(&app));
+        depends_on("guava");
+        processed_by("mapstruct-processor");
+        assert!(is_ungenerated(&app));
+        std::fs::create_dir_all(app.join("target/classes")).unwrap();
+        assert!(!is_ungenerated(&app), "it was compiled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

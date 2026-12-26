@@ -413,9 +413,12 @@ fn parenthesized_length(text: &str) -> Option<usize> {
     None
 }
 
-/// semadex: `text` with spaces for the parentheses of `(name) infix …` where a statement
-/// starts, which the grammar takes for a destructuring declaration.
+/// semadex: `text` with spaces for the parentheses of `(name) infix …`, `(name) ?: …` and `(name)` where a
+/// statement starts, which the grammar takes for a destructuring declaration.
 fn without_leading_parentheses(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    const OPERATORS: [&str; 13] = [
+        "?:", "==", "!=", "&&", "||", "<", ">", "+", "-", "*", "/", "%", "..",
+    ];
     let is_name_char = |char: char| char.is_alphanumeric() || char == '_';
     let mut found = Vec::new();
     for (open, _) in text.match_indices('(') {
@@ -428,9 +431,12 @@ fn without_leading_parentheses(text: std::borrow::Cow<'_, str>) -> std::borrow::
         let Some(after) = inside[length..].strip_prefix(')') else {
             continue;
         };
-        let next = after.trim_start_matches([' ', '\t']).chars().next();
-        let is_infix = next.is_some_and(|next| next.is_alphabetic() || next == '`');
-        if length > 0 && is_infix {
+        let next = after.trim_start_matches([' ', '\t']);
+        let is_operator = OPERATORS.iter().any(|operator| next.starts_with(operator));
+        let is_infix = next.starts_with(|next: char| next.is_alphabetic() || next == '`');
+        let is_all = next.starts_with(['\n', '\r', '}']);
+        let is_pattern = next.trim_start().starts_with("->");
+        if length > 0 && (is_infix || is_operator || is_all) && !is_pattern {
             found.extend([open, open + 1 + length]);
         }
     }
@@ -830,6 +836,15 @@ mod tests {
         let tree = parse.debug_tree();
         assert_eq!(tree.matches("infix_expression").count(), 2, "{tree}");
         assert_eq!(tree.matches("etter").count(), 2, "{tree}");
+    }
+
+    #[test]
+    fn parentheses_at_the_start_are_no_destructuring() {
+        let text = "fun f(a: Int?) = run { (a) ?: 1 }\nfun g(a: Int) {\n    (a) + 1\n    (a) == 2\n    \
+                    h { (a) -> a }\n    (a)\n}\n";
+        let parse = parse(Arc::from(text), Language::Kotlin);
+        assert_eq!(parse.errors(), []);
+        assert_eq!(parse.text(), text);
     }
 
     #[test]

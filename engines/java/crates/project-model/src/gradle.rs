@@ -433,9 +433,20 @@ allprojects { p ->
                         }
                     }
                     def javaSet = ss.java
+                    // semadex: where annotation processors write classes, also while they haven't.
+                    def processed = []
+                    try {
+                        def processors = p.configurations.findByName(ss.annotationProcessorConfigurationName)
+                        def writesNone = ~/lombok.*|spring-.*|error_?prone.*|nullaway|auto-service|picocli-codegen|log4j-core|checker/
+                        if (processors != null && processors.allDependencies.any { !(it.name ==~ writesNone) }) {
+                            def dir = p.tasks.findByName(ss.compileJavaTaskName)?.options?.generatedSourceOutputDirectory?.asFile?.getOrNull()
+                            if (dir != null) processed << dir
+                        }
+                    } catch (Throwable ignored) {
+                    }
                     sets << [
                         name       : ss.name,
-                        srcDirs    : (javaSet.srcDirs + javaAnalyzerGroovySrcDirs(ss)).collect { it.absolutePath }.unique(),
+                        srcDirs    : (javaSet.srcDirs + javaAnalyzerGroovySrcDirs(ss) + processed).collect { it.absolutePath }.unique(),
                         classpath  : classpath,
                         outputDirs : ss.output.classesDirs.files.collect { it.absolutePath },
                         coordinates: coordinates,
@@ -1596,7 +1607,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 }
             }
             for dir in &set.src_dirs {
-                let is_missing = !dir.is_dir() && dir.starts_with(&project.build_dir);
+                // What was compiled had all it needs: nothing is written there.
+                let is_missing = !dir.is_dir()
+                    && dir.starts_with(&project.build_dir)
+                    && !set.output_dirs.iter().any(|output| output.is_dir())
+                    && set.src_dirs.iter().any(|dir| dir.is_dir());
                 if is_missing && !import.ungenerated.contains(&this_module) {
                     import.ungenerated.push(this_module);
                 }

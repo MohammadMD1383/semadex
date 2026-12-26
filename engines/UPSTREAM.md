@@ -257,6 +257,13 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `semadex/uses` (`uses.rs` in both `ide` crates, `server/uses.rs`, `handlers.rs`): for a list of files every name with
   the declaration of the project it means, and which members override what. The core finds unused code and affected
   tests with it.
+- `semadex/shape` (`shape/` in both `ide` crates, `server/shape.rs`, `handlers.rs`): code with gaps such as `$a.size() == 0`, where
+  files have code like it, and what they would be with other code there, for `run find` and `run replace`.
+- Generated sources: the models (`gradle.rs` and its script, `maven.rs`, `kotlin-analyzer.init.gradle`, `project-model/src/lib.rs`) have
+  the folders of annotation processors and of all Maven plugins, also before the build wrote them. A module that was compiled
+  lacks nothing. `gaps.rs` and `say_what_is_not_checked` tell what is missing, and the first or last generated file of a folder that
+  `didChangeWatchedFiles` names loads the project again.
+- `kotlin/crates/syntax/src/lib.rs`: `(name) ?: …` and the like at the start of a statement or lambda is an expression.
 - `kotlin/crates/hir-ty/src/infer/fit.rs`: a function that is overridden further down doesn't count for a functional
   interface.
 - `kotlin/crates/ide/src/document_symbols.rs`: a property's range has its accessors on lines of their own.
