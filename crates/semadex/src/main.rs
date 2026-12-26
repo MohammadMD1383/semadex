@@ -147,9 +147,11 @@ enum Cmd {
         #[arg(long, requires = "pick")]
         apply: bool,
     },
-    /// Rename a symbol everywhere
+    /// Rename a symbol everywhere, or move a file or folder and correct what names it
     Rename {
+        /// A symbol, a position, or the path of a file or folder
         at: String,
+        /// The new name; for a file or folder also a path, or a folder to move it into
         to: String,
         /// Write the change instead of showing it
         #[arg(long)]
