@@ -25,7 +25,9 @@ var K mobile.Kind
 package app
 
 var W = K.Nope
--- mobile/m_linux.go --
+-- mobile/m.go --
+//go:build !windows
+
 package mobile
 
 type Kind int

@@ -237,14 +237,17 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 	})
 	// A whole declaration, or several, can move.
 	loc := protocol.Location{URI: fh.URI(), Range: rng}
-	names, _ := moveDeclTargets(f.pkg.TypesInfo(), f.pgf, start, end)
+	var names []string
+	if start != end || f.atHead(start) {
+		names, _ = moveDeclTargets(f.pkg.TypesInfo(), f.pgf, start, end)
+	}
 	if len(names) == 0 && ok {
 		if loc, err = f.pgf.NodeLocation(id); err != nil {
 			return nil, err
 		}
 		names, _ = moveDeclTargets(f.pkg.TypesInfo(), f.pgf, id.Pos(), id.End())
 	}
-	if len(names) > 0 {
+	if len(names) > 0 && !slices.Contains(names, "_") {
 		dest := strings.ToLower(names[0][strings.LastIndex(names[0], ".")+1:])
 		if isTest(fh.URI()) {
 			dest = strings.TrimPrefix(dest, "test") + "_test"
@@ -253,6 +256,27 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 		add(opMove, loc, dest, "Move %s to another file; a name without a folder stays in this package, else give a path from the project's root", strings.Join(names, ", "))
 	}
 	return out, nil
+}
+
+// atHead reports whether a cursor is at what a declaration begins with, not somewhere in its body.
+func (f *changeFile) atHead(pos token.Pos) bool {
+	for _, d := range f.pgf.File.Decls {
+		if pos < d.Pos() || pos > d.End() {
+			continue
+		}
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			return pos <= d.Type.End()
+		case *ast.GenDecl:
+			for _, s := range d.Specs {
+				if s, ok := s.(*ast.TypeSpec); ok && s.Name.End() < pos && pos <= s.End() {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (f *changeFile) topLevel(spec inspector.Cursor) bool {

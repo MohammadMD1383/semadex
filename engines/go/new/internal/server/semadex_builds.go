@@ -71,9 +71,28 @@ type buildError struct {
 func (e *buildError) Error() string { return fmt.Sprintf("with %s, %v", e.build, e.err) }
 func (e *buildError) Unwrap() error { return e.err }
 
+// ours refuses changes to the code of others. A library from the module cache can use what is declared
+// here: a module of the repository builds it with this code through a replace directive.
+func ours(snapshot *cache.Snapshot, changes []protocol.DocumentChange) error {
+	env := snapshot.View().Folder().Env
+	for _, ch := range changes {
+		for _, uri := range changedURIs(ch) {
+			for _, dir := range []string{env.GOMODCACHE, env.GOROOT} {
+				if name, ok := strings.CutPrefix(uri.Path(), dir+string(filepath.Separator)); ok && dir != "" {
+					return fmt.Errorf("%s uses it too, and that is not part of this project", filepath.ToSlash(name))
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // verify refuses changes that would not compile, also not for the systems and build tags of files
 // that are not in this build.
 func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) error {
+	if err := ours(snapshot, changes); err != nil {
+		return err
+	}
 	if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
 		return err
 	}
@@ -85,6 +104,10 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 	if err != nil {
 		return err
 	}
+	return s.verifyIn(ctx, builds, changes)
+}
+
+func (s *server) verifyIn(ctx context.Context, builds []*cache.SemadexBuild, changes []protocol.DocumentChange) error {
 	for _, b := range builds {
 		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
 			return golang.SemadexVerify(ctx, other, changes)
@@ -124,8 +147,8 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 		return changes, nil
 	}
 	builds, err := s.elsewhere(ctx, snapshot, wanted)
-	if err != nil || len(builds) == 0 {
-		return changes, err
+	if err != nil {
+		return nil, err
 	}
 	var renamed []protocol.Location
 	for _, ch := range changes {
@@ -162,6 +185,16 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 		if err != nil {
 			return nil, err
 		}
+	}
+	// A type may no longer implement an interface there.
+	if wanted, err = golang.SemadexImplementing(ctx, snapshot, changes); err != nil || wanted == nil {
+		return changes, err
+	}
+	if builds, err = s.elsewhere(ctx, snapshot, wanted); err != nil {
+		return nil, err
+	}
+	if err := s.verifyIn(ctx, builds, changes); err != nil {
+		return nil, refusal(s, err)
 	}
 	return changes, nil
 }

@@ -1301,10 +1301,10 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..fbd782e 100644
+index e12e915..fc8ab51 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -26,14 +26,37 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -26,14 +26,40 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  	}
  	defer release()
  
@@ -1331,6 +1331,9 @@ index e12e915..fbd782e 100644
 +	if changes, err = s.renameInOtherBuilds(ctx, snapshot, fh, params, changes); err != nil {
 +		return nil, err
 +	}
++	if err := ours(snapshot, changes); err != nil {
++		return nil, refusal(s, err)
++	}
 +	outside, err := golang.SemadexRenameOutside(ctx, snapshot, fh, params.Range, params.NewName, changes)
 +	if err != nil {
 +		return nil, err
@@ -1342,7 +1345,7 @@ index e12e915..fbd782e 100644
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +76,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +79,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
