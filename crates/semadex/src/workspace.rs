@@ -322,7 +322,13 @@ impl Workspace {
                 return Ok(TaskSpec { name: name.to_owned(), dir: Some(dir), ..t.clone() });
             }
         }
-        let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+        // Those of languages that the project has, if it has any at its root.
+        let mut names: Vec<&str> = all.iter().filter(|t| self.is_here(t)).map(|t| t.name.as_str()).collect();
+        if names.is_empty() {
+            names = all.iter().map(|t| t.name.as_str()).collect();
+        }
+        let mut met = std::collections::HashSet::new();
+        names.retain(|n| met.insert(*n));
         let have = if names.is_empty() { "none apply here".into() } else { names.join(", ") };
         Err(Error::not_found(format!("no task `{name}`; tasks here: {have}")))
     }

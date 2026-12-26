@@ -15,6 +15,7 @@ mod graph;
 
 mod moving;
 mod nested;
+mod profile;
 mod shape;
 mod signature;
 mod text;
@@ -76,6 +77,7 @@ struct Engine {
 
 fn main() {
     coverage::stand_in();
+    profile::stand_in();
     if std::env::args().nth(1).as_deref() == Some("debug") {
         return debug::main();
     }
@@ -362,6 +364,7 @@ impl Engine {
             "semadex/newErrors" => return self.new_errors(&p),
             "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
             "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests")) => return graph::run(self, &p),
+            "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
             _ => {}
         }

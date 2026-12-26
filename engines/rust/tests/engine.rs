@@ -524,6 +524,35 @@ fn lines_that_no_test_runs_are_told() {
     assert_eq!(run(&mut e, &["--", "odd"])["result"]["data"]["failed"], json!(["test odd ... FAILED"]));
 }
 
+/// The kernel has to allow it: `sysctl kernel.perf_event_paranoid=2`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_profile_names_what_takes_the_time() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"slow\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n"),
+        (
+            "src/lib.rs",
+            "#[inline(never)]\npub fn heavy<T: Copy + Into<u64>>(n: T) -> u64 {\n    let mut x = 1u64;\n    for i in 0..n.into() * 100_000_000 {\n        \
+             x = std::hint::black_box(x.wrapping_mul(31) ^ i);\n    }\n    x\n}\n#[inline(always)]\npub fn both() {\n    heavy(1u8);\n    heavy(1u32);\n}\n\
+             #[test]\nfn long() {\n    both();\n}\n",
+        ),
+        ("src/main.rs", "fn main() {\n    std::thread::spawn(slow::both).join().unwrap();\n    while std::env::args().count() > 1 {}\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let mut run = |args: &[&str]| e.answer("semadex/task", json!({"task": "profile", "args": args, "cwd": cwd}))["result"].clone();
+    let a = run(&["run"]);
+    let d = &a["data"];
+    assert_eq!((&d["functions"][0]["name"], &d["functions"][0]["file"]), (&json!("slow::heavy"), &json!("src/lib.rs")), "{a}");
+    assert!(matches!(d["lines"][0]["line"].as_u64(), Some(4 | 5)), "the loop or what is in it: {a}");
+    assert!(d["functions"][0]["own"].as_f64() > Some(90.0), "both kinds of it are one function: {a}");
+    let of = |name: &str| d["project"].as_array().unwrap().iter().find(|f| f["name"] == name).and_then(|f| f["all"].as_f64());
+    assert!(of("slow::both") > Some(90.0), "an inlined function is seen: {a}");
+    let a = run(&["test", "long"]);
+    assert_eq!((&a["ok"], &a["data"]["functions"][0]["name"]), (&json!(true), &json!("slow::heavy")), "{a}");
+    let a = run(&["--seconds", "1", "run", "--", "forever"]);
+    assert_eq!((&a["data"]["stopped"], &a["data"]["seconds"].as_f64().map(|s| s < 3.0)), (&json!(true), &Some(true)), "{a}");
+}
+
 #[test]
 fn unused_code_and_affected_tests_are_found() {
     let mut e = Engine::on(&[
