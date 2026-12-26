@@ -530,6 +530,19 @@ fn a_signature_changes_in_overrides_and_constructors() {
 }
 
 #[test]
+fn an_override_keeps_its_own_types() {
+    let files = [
+        ("a.py", "import typing as t\n\nclass A:\n    def |go(self, x: t.Any) -> t.Any: return x\n"),
+        ("b.py", "from a import A\n\nclass B(A):\n    def go(self, x): return 1\n"),
+        ("c.py", "from a import A\n\nclass C(A):\n    def go(self, x: int) -> int: return 1\n"),
+    ];
+    let now = refactored("o4", &files, "ignature", "self, x: t.Any, y: t.Any = 0 -> t.Any").unwrap();
+    assert_eq!(now["a.py"], "import typing as t\n\nclass A:\n    def go(self, x: t.Any, y: t.Any = 0) -> t.Any: return x\n");
+    assert_eq!(now["b.py"], "from a import A\n\nclass B(A):\n    def go(self, x, y=0): return 1\n");
+    assert_eq!(now["c.py"], "from a import A\nimport typing as t\n\nclass C(A):\n    def go(self, x: int, y: t.Any = 0) -> int: return 1\n");
+}
+
+#[test]
 fn a_signature_that_others_rely_on_is_refused() {
     let refused = |name: &str, code: &str, to: &str| signed(name, code, to).unwrap_err();
     let why = refused("r1", "def |f(a): return a\n\nmap(f, [1])\n", "a, b");
@@ -718,4 +731,57 @@ fn tasks_name_the_line_of_a_problem() {
     assert!(out.contains("@wrong/bad.py:1"), "{out}");
     let out = run(&e, &["run", "fails.py"]);
     assert!(out.contains("fails.py:2: error") && out.contains("ZeroDivisionError"), "{out}");
+}
+
+fn asked(name: &str, files: &[(&str, &str)], task: &str, args: &[&str]) -> Value {
+    let mut e = Engine::new(name, files);
+    let cwd = e.root.to_str().unwrap().to_string();
+    e.ask("semadex/task", json!({"task": task, "args": args, "cwd": cwd}))
+}
+
+#[test]
+fn names_what_nothing_uses() {
+    let files = [
+        ("shop/__init__.py", ""),
+        (
+            "shop/cart.py",
+            "import re\nfrom functools import cached_property\nfrom shop import web\n\n_LIMIT = 3\n_old, _new = 1, 2\n_word = re.compile('a')\n\n\nclass Cart:\n    unit = 'x'\n\n    def add(self): return self._check(_LIMIT, _new)\n    def _check(self, *a): return a\n    def _left(self): return self._lost()\n    def _lost(self): return 1\n    def _get_size(self): return 1\n    size = property(_get_size)\n    @cached_property\n    def total(self): return 1\n    def visit_x(self): return 1\n    def go(self, k): return getattr(self, f'visit_{k}')()\n    def by_name(self): return 1\n\n\nclass Big(Cart):\n    def _check(self, *a): return 2\n\n\ndef old():\n    return older()\n\n\ndef older(): ...\n\n\ndef helper(): ...\n\n\n@web.route('/')\ndef page(): ...\n\n\nclass Out:\n    def dumps(self, x): ...\n    def never(self): ...\n\n\nif __name__ == '__main__':\n    c = Big()\n    c.add(), c.size, c.go(1), getattr(c, 'by_name'), c.unit\n    print(1, file=Out())\n",
+        ),
+        ("shop/web.py", "def route(p):\n    return lambda f: f\n"),
+        ("shop/lone.py", "x = 1\n"),
+        ("tests/test_cart.py", "import pytest\nfrom shop.cart import helper\n\n@pytest.fixture\ndef lamp(): return 1\n\n@pytest.fixture\ndef dark(): return 1\n\ndef test_it(lamp): helper()\n"),
+    ];
+    let now = asked("u1", &files, "unused", &[]);
+    let names = |k: &str| now["data"][k].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert_eq!(names("unused"), ["_old", "_word", "Cart._left", "Cart._lost", "Cart.total", "old", "older", "dark"], "{now:#}");
+    assert_eq!(names("onlyTests"), ["helper"]);
+    assert_eq!(now["data"]["files"], json!(["shop/lone.py"]));
+}
+
+#[test]
+fn names_the_tests_that_a_change_can_break() {
+    let files = [
+        ("shop/__init__.py", ""),
+        ("shop/base.py", "RATE = 2\n\ndef double(x): return x * RATE\n\ndef other(): return 1\n"),
+        ("shop/cart.py", "from shop.base import double\n\nclass Cart:\n    def __init__(self): self.n = double(1)\n    def __eq__(self, o): return True\n    def empty(self): return 1\n"),
+        ("tests/conftest.py", "import pytest\nfrom shop.cart import Cart\n\n@pytest.fixture\ndef cart(): return Cart()\n"),
+        ("tests/test_a.py", "from shop.base import other\n\ndef test_cart(cart): assert cart.n\n\ndef test_other(): other()\n\nclass TestEmpty:\n    def test_empty(self, cart): cart.empty()\n"),
+    ];
+    let of = |name: &str, at: &str| {
+        let now = asked(name, &files, "affected-tests", &[at]);
+        now["data"]["tests"].as_array().unwrap().iter().map(|t| format!("{} {}", t["name"].as_str().unwrap(), t["sure"])).collect::<Vec<_>>()
+    };
+    assert_eq!(of("t1", "shop/base.py:1"), ["test_cart true", "TestEmpty.test_empty true"]);
+    assert_eq!(of("t2", "shop/base.py:5"), ["test_other true"]);
+    assert_eq!(of("t3", "shop/cart.py:5"), ["test_cart false", "TestEmpty.test_empty false"]);
+    assert_eq!(of("t4", "shop/cart.py:6"), ["TestEmpty.test_empty false"]);
+}
+
+#[test]
+fn names_circles_of_imports() {
+    let files = [("a.py", "import b\n\nclass A: ...\n"), ("b.py", "from c import C\n"), ("c.py", "from a import A\n\nclass C(A): ...\n"), ("d.py", "def f(): import e\n"), ("e.py", "import d\n")];
+    let now = asked("i1", &files, "import-cycles", &[]);
+    assert_eq!(now["data"][0]["circles"], json!([["a", "b", "c"]]), "{now:#}");
+    assert!(now["text"].as_str().unwrap().contains("b.py:1 imports c"), "{now:#}");
+    assert!(now["data"][0]["failures"][0].as_str().unwrap().contains("c.py:1 needs `A` from `a`"), "{now:#}");
 }

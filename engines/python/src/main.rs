@@ -12,6 +12,8 @@ mod cycles;
 mod env;
 mod extract;
 mod flow;
+mod git;
+mod graph;
 mod imports;
 mod inline;
 mod lint;
@@ -52,6 +54,7 @@ const HANDLED: &[&str] = &[
     "textDocument/implementation",
     "typeHierarchy/supertypes",
     "workspace/willRenameFiles",
+    "semadex/task",
 ];
 
 fn main() -> std::process::ExitCode {
@@ -86,6 +89,7 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         "workspace/diagnostic" => return Ok(everything(projects, &params)),
         "workspace/symbol" => return Ok(symbols::search(projects, params["query"].as_str().unwrap_or(""))),
         "workspace/willRenameFiles" => return moving::files(projects, &params).map_err(refuse),
+        "semadex/task" => return graph::task(projects, &params).map_err(refuse),
         "codeAction/resolve" => return actions::resolved(context, params).map_err(refuse),
         "workspaceSymbol/resolve" => return Ok(symbols::resolve(projects, params)),
         _ => {}

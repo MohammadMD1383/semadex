@@ -65,7 +65,7 @@ fn members<'a>(s: &'a Source, range: TextRange) -> Option<Members<'a>> {
     (!all.is_empty()).then_some(Members { class, all })
 }
 
-fn class_at<'a>(s: &'a Source, at: TextRange) -> Option<&'a ast::StmtClassDef> {
+pub fn class_at<'a>(s: &'a Source, at: TextRange) -> Option<&'a ast::StmtClassDef> {
     covering_node(s.parsed.syntax().into(), at).ancestors().find_map(|n| match n {
         AnyNodeRef::StmtClassDef(c) if c.name.range().contains_range(at) => Some(c),
         _ => None,
@@ -76,7 +76,7 @@ fn place(i: ty_ide::TypeHierarchyItem) -> (String, Place) {
     (i.name.to_string(), Place { file: i.file, name: i.selection_range })
 }
 
-fn above(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
+pub fn above(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
     ty_ide::type_hierarchy_supertypes(db, db.program_file(c.file), c.name.start()).into_iter().map(place).filter(|(n, _)| n != "object").collect()
 }
 
@@ -89,7 +89,7 @@ fn is_ours(db: &ProjectDatabase, file: File) -> bool {
 }
 
 /// Every name that the class itself gives its objects.
-fn given(c: &ast::StmtClassDef) -> FxHashSet<String> {
+pub fn given(c: &ast::StmtClassDef) -> FxHashSet<String> {
     struct Finder(FxHashSet<String>);
     impl<'a> SourceOrderVisitor<'a> for Finder {
         fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
@@ -234,6 +234,15 @@ struct Cut {
 }
 
 fn cut(s: &Source, m: &Members) -> Result<Cut, String> {
+    // What the class reads itself while it is made, such as `tag = to_json`.
+    let names = m.names();
+    let stays: Vec<Stmt> = m.class.body.iter().filter(|b| !m.all.iter().any(|x| x.range() == b.range())).cloned().collect();
+    let deleted = stays.iter().filter_map(|b| b.as_delete_stmt()).flat_map(|d| &d.targets).filter_map(|t| t.as_name_expr()).map(|n| (n.id.to_string(), n.start()));
+    // In a class, names above it are looked up as they come, so what it binds further down is free here too.
+    let read = stays.iter().filter(|b| !b.is_delete_stmt()).flat_map(|b| scopes::free(std::slice::from_ref(b), s.text.as_str())).filter(|f| !f.is_late).map(|f| (f.name, f.range.start()));
+    if let Some((n, at)) = read.chain(deleted).find(|(n, _)| names.contains(&n.as_str())) {
+        return Err(format!("{}: the class itself uses `{n}` there", s.place(at)));
+    }
     let mut regions: Vec<TextRange> = Vec::new();
     let mut code = String::new();
     for b in &m.all {
@@ -338,9 +347,39 @@ fn put_in(t: &Source, class: &ast::StmtClassDef, code: &str, names: &[&str]) -> 
     Ok(edits)
 }
 
-fn module(db: &ProjectDatabase, s: &Source) -> (String, bool) {
+pub fn module(db: &ProjectDatabase, s: &Source) -> (String, bool) {
     let roots = moving::roots(db, s.file);
     text::disk_path(db, s.file).and_then(|p| Some((module_at(&roots, p)?, is_init(p)))).unwrap_or_default()
+}
+
+/// The code as another module can have it: `from .x import y` in a function means something else there.
+fn for_module(db: &ProjectDatabase, s: &Source, m: &Members, t: &Source, code: &str) -> String {
+    struct Finder<'a>(Vec<&'a ast::StmtImportFrom>);
+    impl<'a> SourceOrderVisitor<'a> for Finder<'a> {
+        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+            if let AnyNodeRef::StmtImportFrom(i) = node
+                && i.level > 0
+            {
+                self.0.push(i);
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    let mut f = Finder(vec![]);
+    m.all.iter().for_each(|b| f.visit_stmt(b));
+    let ((from, from_init), (to, to_init)) = (module(db, s), module(db, t));
+    let (old, new) = (imports::package_of(&from, from_init), imports::package_of(&to, to_init));
+    if old == new {
+        return code.to_string();
+    }
+    let mut out = code.to_string();
+    for i in f.0 {
+        let Some(target) = imports::absolute(i.level, i.module.as_ref().map(|m| m.as_str()), old) else { continue };
+        let end = i.module.as_ref().map_or(i.start() + TextSize::new(5 + i.level), |m| m.end());
+        let head = s.str(TextRange::new(i.start(), end));
+        out = out.replace(&format!("{head} import"), &format!("from {} import", imports::written(true, &target, new)));
+    }
+    out
 }
 
 /// The imports that the members need in another file.
@@ -360,8 +399,7 @@ fn needed(db: &ProjectDatabase, s: &Source, m: &Members, t: &Source) -> Result<E
     }
     let ((from, from_init), (to, to_init)) = (module(db, s), module(db, t));
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let lines = relocate::bring((s, &from, from_init), (t, &to, to_init), &names)?;
-    Ok(if lines.is_empty() { vec![] } else { vec![imports::add_imports(t, &[lines.join("\n")])] })
+    relocate::bring((s, &from, from_init), (t, &to, to_init), &names)
 }
 
 /// Names of the module that the members read while the class is made have to exist above the other class.
@@ -406,7 +444,7 @@ fn pull_up(db: &ProjectDatabase, s: &Source, m: &Members, to: &str) -> Result<Ch
     refuse_early(s, m, &t, class)?;
     let cut = cut(s, m)?;
     let mut change = Change::default();
-    change.add(db, t.file, put_in(&t, class, &cut.code, &names)?);
+    change.add(db, t.file, put_in(&t, class, &for_module(db, s, m, &t, &cut.code), &names)?);
     change.add(db, t.file, needed(db, s, m, &t)?);
     change.add(db, s.file, without(s, m, &cut.regions));
     checked(db, s.file, change)
@@ -463,7 +501,7 @@ fn push_down(db: &ProjectDatabase, s: &Source, m: &Members) -> Result<Change, St
         if let Some(n) = has.first() {
             return Err(format!("{}: `{}` has its own `{n}`, but not the others; push them down one by one", t.place(class.name.start()), class.name));
         }
-        change.add(db, p.file, put_in(&t, class, &cut.code, &[])?);
+        change.add(db, p.file, put_in(&t, class, &for_module(db, s, m, &t, &cut.code), &[])?);
         change.add(db, p.file, needed(db, s, m, &t)?);
     }
     change.add(db, s.file, without(s, m, &cut.regions));

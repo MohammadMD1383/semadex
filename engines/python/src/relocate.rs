@@ -398,14 +398,14 @@ fn moved(db: &ProjectDatabase, file: File, range: TextRange, to: &str, types_apa
     Ok(change)
 }
 
-/// `import` lines that give a module the names that another one has at its top.
-pub fn bring(from: (&Source, &str, bool), to: (&Source, &str, bool), names: &[&str]) -> Result<Vec<String>, String> {
+/// Imports that give a module the names that another one has at its top.
+pub fn bring(from: (&Source, &str, bool), to: (&Source, &str, bool), names: &[&str]) -> Result<Edits, String> {
     let ((s, module, s_init), (t, into, t_init)) = (from, to);
     let imports = imports_of(s.body(), package_of(module, s_init));
     let package = package_of(into, t_init);
     let there = imports_of(t.body(), package);
     let bound = scopes::bound(t.body());
-    let mut lines = Vec::new();
+    let mut needs: Vec<Import> = Vec::new();
     for n in names {
         let own: Vec<&Import> = imports.iter().filter(|i| i.bound() == *n).collect();
         let is_relative = imports.iter().any(|i| i.is_relative);
@@ -414,16 +414,18 @@ pub fn bring(from: (&Source, &str, bool), to: (&Source, &str, bool), names: &[&s
             [one] => (*one).clone(),
             _ => return Err(format!("`{n}` is imported more than once in {module}")),
         };
-        if wanted.module == into && wanted.name.as_deref() == Some(n) || there.iter().any(|i| i.is_same(&wanted) && !i.for_types) {
+        if wanted.module == into && wanted.name.as_deref() == Some(n) || there.iter().any(|i| i.is_same(&wanted) && (!i.for_types || wanted.for_types)) {
             continue;
         }
         if let Some((_, at)) = bound.iter().find(|(b, _)| b == n) {
             return Err(format!("{} means something else by `{n}`", t.place(at.start())));
         }
-        lines.push(wanted.line(package));
+        if wanted.for_types && !there.iter().any(|i| is_future(i) && i.name.as_deref() == Some("annotations")) {
+            return Err(format!("`{n}` is only imported for type checkers in {module}, and annotations in {into} are read while it loads"));
+        }
+        needs.push(wanted);
     }
-    lines.dedup();
-    Ok(lines)
+    Ok(with_imports(t, &needs, package))
 }
 
 fn unique(frees: &[Free]) -> Vec<&Free> {
@@ -596,8 +598,9 @@ fn new_module(code: &str, needs: &[Import], future: Option<&Import>, package: &s
 }
 
 /// An existing module with the code and its imports.
-fn joined(t: &Source, mut edits: Edits, at: TextSize, code: &str, needs: &[Import], future: Option<&Import>, package: &str) -> String {
-    let all = t.text.as_str();
+/// New imports for a module: those that run, and those for type checkers.
+fn with_imports(t: &Source, needs: &[Import], package: &str) -> Edits {
+    let mut edits: Edits = Vec::new();
     let (mut run, types) = (import_lines(needs, package, false), import_lines(needs, package, true));
     let block = t.body().iter().find_map(is_type_checking);
     if !types.is_empty() {
@@ -625,6 +628,12 @@ fn joined(t: &Source, mut edits: Edits, at: TextSize, code: &str, needs: &[Impor
     if !lines.is_empty() {
         edits.push(imports::add_imports(t, &[lines]));
     }
+    edits
+}
+
+fn joined(t: &Source, mut edits: Edits, at: TextSize, code: &str, needs: &[Import], future: Option<&Import>, package: &str) -> String {
+    let all = t.text.as_str();
+    edits.extend(with_imports(t, needs, package));
     if let Some(f) = future {
         let first = t.body().iter().position(|s| !imports::is_docstring(s)).unwrap_or(t.body().len());
         let line = f.line(package);

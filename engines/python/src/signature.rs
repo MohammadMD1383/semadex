@@ -33,7 +33,7 @@ enum Kind {
     Keywords,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Parameter {
     name: String,
     kind: Kind,
@@ -196,9 +196,29 @@ pub fn offer(db: &ProjectDatabase, file: File, range: TextRange) -> Option<Offer
 }
 
 /// What the agent asked for, as far as it can be read without the function.
+#[derive(Clone)]
 struct Wish {
     parameters: Vec<Parameter>,
     result: Option<String>,
+}
+
+impl Wish {
+    /// The same for an override: what stays as it is in the first function also stays in the others.
+    fn for_others(&self, f: &Found, s: &Source, first: &Plan) -> Wish {
+        let mut out = self.clone();
+        for p in &mut out.parameters {
+            if first.old.iter().any(|o| o.name == p.name && o.annotation == p.annotation && o.default == p.default) {
+                (p.annotation, p.default) = (None, None);
+            }
+        }
+        let was = f.function.returns.as_ref().map(|r| s.str(r.range()));
+        out.result = out.result.filter(|r| was != Some(r.as_str()));
+        out
+    }
+}
+
+fn has_types(f: &ast::StmtFunctionDef) -> bool {
+    f.returns.is_some() || f.parameters.iter().any(|p| p.annotation().is_some())
 }
 
 fn wish(text: &str) -> Result<Wish, String> {
@@ -430,12 +450,18 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
     let is_easy = is_compatible(&first.old, &first.new);
     let mut change = Change::default();
     let mut plans: Vec<(Place, Plan)> = Vec::new();
+    let mut for_others = wish.for_others(&f, &s, &first);
     let mut passes_all = Vec::new();
     for m in &family.members {
         let s = Source::new(db, m.file);
         let Some(f) = function_at(s.body(), m.name) else { continue };
         let is_first = m.file == file && m.name == family.members[0].name;
-        let plan = plan_of(&s, &f, &mut wish, (!is_first).then_some(&first))?;
+        let mut plan = if is_first { plan_of(&s, &f, &mut wish, None)? } else { plan_of(&s, &f, &mut for_others, Some(&first))? };
+        if !is_first && !has_types(f.function) {
+            for n in &mut plan.new {
+                n.now.annotation = None;
+            }
+        }
         // `def f(self, *args, **kwargs)` hands on whatever it gets.
         if !is_first && plan.old.iter().skip(usize::from(plan.has_receiver)).all(|p| matches!(p.kind, Kind::Rest | Kind::Keywords)) {
             passes_all.push(m.clone());
@@ -488,12 +514,35 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
         }
         change.add(db, file, edits);
     }
+    let mut imported: FxHashMap<File, Vec<String>> = FxHashMap::default();
     for (m, plan) in &plans {
         let s = Source::new(db, m.file);
         let Some(f) = function_at(s.body(), m.name) else { continue };
         let none = vec![];
-        let edits = rewrite_definition(&s, &f, plan, &wish, dropped.get(&m.file).unwrap_or(&none))?;
+        let is_first = m.file == file && m.name == family.members[0].name;
+        let asked = if is_first { &wish } else { &for_others };
+        let result = asked.result.as_ref().filter(|_| is_first || has_types(f.function));
+        let edits = rewrite_definition(&s, &f, plan, result, dropped.get(&m.file).unwrap_or(&none))?;
+        if m.file != file {
+            let texts = plan.new.iter().filter(|n| n.was.is_none_or(|w| plan.old[w] != n.now)).flat_map(|n| [&n.now.annotation, &n.now.default]).flatten();
+            imported.entry(m.file).or_default().extend(texts.chain(result).cloned());
+        }
         change.add(db, m.file, edits);
+    }
+    for (to, texts) in imported {
+        let (from, to) = (Source::new(db, file), Source::new(db, to));
+        let known: FxHashSet<String> = scopes::bound(from.body()).into_iter().map(|(n, _)| n).collect();
+        let mut names: Vec<String> = Vec::new();
+        for t in &texts {
+            if let Ok(e) = ruff_python_parser::parse_expression(t) {
+                names.extend(scopes::free_in(&e.syntax().body, t).into_iter().map(|f| f.name).filter(|n| known.contains(n)));
+            }
+        }
+        names.sort();
+        names.dedup();
+        let ((a, a_init), (b, b_init)) = (crate::members::module(db, &from), crate::members::module(db, &to));
+        let edits = crate::relocate::bring((&from, &a, a_init), (&to, &b, b_init), &names.iter().map(String::as_str).collect::<Vec<_>>())?;
+        change.add(db, to.file, edits);
     }
     let unsure = if is_easy || f.class.is_none() || name == "__init__" { vec![] } else { unknown_receivers(db, &name, &uses.iter().map(|(f, r, ..)| (*f, *r)).collect()) };
     let note = (!unsure.is_empty()).then(|| {
@@ -707,6 +756,9 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
             None => others.push(a),
         }
     }
+    if let Some(name) = others.iter().filter_map(|a| a.name.as_ref()).find(|n| plan.new.iter().any(|p| p.was.is_none() && p.now.name == **n)) {
+        return Err(format!("{}: it passes a `{name}` already", place()));
+    }
     let has_keywords = others.iter().any(|a| a.is_starred);
     // Behind all others, it only fills `*args`.
     let is_rest_only = starred.is_some_and(|n| n >= old_positional.len()) && rest.is_some();
@@ -826,7 +878,7 @@ fn listed(s: &Source, old: TextRange, items: &[TextRange], new: &[String]) -> St
     format!("({})", new.join(", "))
 }
 
-fn rewrite_definition(s: &Source, f: &Found, plan: &Plan, wish: &Wish, dropped: &[TextRange]) -> Result<Edits, String> {
+fn rewrite_definition(s: &Source, f: &Found, plan: &Plan, result: Option<&String>, dropped: &[TextRange]) -> Result<Edits, String> {
     let mut edits: Edits = Vec::new();
     let function = f.function;
     let own = s.text.as_str();
@@ -860,7 +912,7 @@ fn rewrite_definition(s: &Source, f: &Found, plan: &Plan, wish: &Wish, dropped: 
         let items: Vec<TextRange> = function.parameters.iter_source_order().map(|p| p.range()).collect();
         edits.push((range, listed(s, range, &items, &texts)));
     }
-    if let Some(result) = &wish.result {
+    if let Some(result) = result {
         match &function.returns {
             Some(r) if s.str(r.range()) != result => edits.push((r.range(), result.clone())),
             None => edits.push((TextRange::empty(function.parameters.end()), format!(" -> {result}"))),

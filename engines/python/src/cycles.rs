@@ -9,6 +9,7 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::{Value, json};
 use ty_project::ProjectDatabase;
 
 pub const CIRCULAR: &str = "a circular import";
@@ -458,6 +459,105 @@ pub fn new_failure(
         let old = names.get(name)?;
         (then.failure(old).is_none() && seen.insert(old)).then(|| format!("`import {name}` would fail: {why}"))
     })
+}
+
+/// `semadex run import-cycles`: modules that need each other while they load.
+pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPath) -> Result<(bool, String, Value), String> {
+    if let Some(a) = args.first() {
+        return Err(format!("`{a}` is too much; it takes no arguments"));
+    }
+    let Some(first) = db.project_files().next() else { return Ok((true, "No Python files here.".into(), json!([]))) };
+    let roots = crate::moving::roots(db, first);
+    let p = project(db, None, &|path| crate::moving::module_at(&roots, path));
+    // What `import` statements name, without the packages around it: those load first anyway.
+    let next: Vec<Vec<(usize, u32)>> = p.modules.iter().enumerate().map(|(i, m)| {
+        let mut all: Vec<(usize, u32)> = Vec::new();
+        for s in &m.steps {
+            match &s.what {
+                Do::Import(module, ..) | Do::Star(module) => all.extend(p.by_name.get(module).map(|t| (*t, s.at))),
+                Do::From(module, names) => {
+                    let subs: Vec<Option<&usize>> = names.iter().map(|(n, _)| p.by_name.get(&format!("{module}.{n}"))).collect();
+                    all.extend(subs.iter().flatten().map(|t| (**t, s.at)));
+                    if subs.iter().any(Option::is_none) {
+                        all.extend(p.by_name.get(module).map(|t| (*t, s.at)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        all.retain(|(t, _)| *t != i);
+        all.sort_unstable();
+        all.dedup_by_key(|(t, _)| *t);
+        all
+    }).collect();
+    let plain: Vec<Vec<usize>> = next.iter().map(|n| n.iter().map(|(t, _)| *t).collect()).collect();
+    let (mut lines, mut data) = (Vec::new(), Vec::new());
+    let mut circles: Vec<Vec<usize>> = groups(&plain).into_iter().filter(|g| g.len() > 1).collect();
+    circles.iter_mut().for_each(|c| c.sort_by_key(|m| &p.modules[*m].name));
+    circles.sort_by_key(|c| (c.len(), &p.modules[c[0]].name));
+    for group in &circles {
+        let inside: FxHashSet<usize> = group.iter().copied().collect();
+        // The shortest way round for each import in the group, each circle once.
+        let mut seen: FxHashSet<Vec<usize>> = FxHashSet::default();
+        let mut ways: Vec<Vec<usize>> = Vec::new();
+        for start in group {
+            if let Some(way) = way_round(&plain, *start, &inside) {
+                let mut key = way.clone();
+                key.sort_unstable();
+                if seen.insert(key) {
+                    ways.push(way);
+                }
+            }
+        }
+        ways.sort_by_key(Vec::len);
+        lines.push(format!("{} modules need each other:", group.len()));
+        for way in ways.iter().take(10) {
+            let steps: Vec<String> = way.iter().enumerate().map(|(i, m)| {
+                let to = way[(i + 1) % way.len()];
+                let line = next[*m].iter().find(|(t, _)| *t == to).map_or(0, |(_, l)| *l);
+                let place = SystemPath::new(&p.modules[*m].place);
+                format!("    {}:{line} imports {}", crate::graph::shown(place, cwd), p.modules[to].name)
+            }).collect();
+            lines.push(format!("  {}", way.iter().map(|m| p.modules[*m].name.as_str()).collect::<Vec<_>>().join(", ")));
+            lines.extend(steps);
+        }
+        if ways.len() > 10 {
+            lines.push(format!("  and {} more ways round", ways.len() - 10));
+        }
+        let start = format!("{}/", cwd);
+        let failing: Vec<String> = group.iter().filter_map(|m| Some(format!("  `import {}` fails in a new Python: {}", p.modules[*m].name, p.failure(&p.modules[*m].name)?.replacen(&start, "", 1)))).collect();
+        lines.extend(failing.iter().take(5).cloned());
+        let name = |m: &usize| p.modules[*m].name.clone();
+        data.push(json!({"modules": group.iter().map(name).collect::<Vec<_>>(), "circles": ways.iter().map(|w| w.iter().map(name).collect::<Vec<_>>()).collect::<Vec<_>>(), "failures": failing.iter().map(|f| f.trim()).collect::<Vec<_>>()}));
+    }
+    if circles.is_empty() {
+        lines.push("No modules need each other while they load.".into());
+    }
+    Ok((true, lines.join("\n"), json!(data)))
+}
+
+/// The shortest way from a module back to itself.
+fn way_round(next: &[Vec<usize>], start: usize, inside: &FxHashSet<usize>) -> Option<Vec<usize>> {
+    let mut from: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut work = std::collections::VecDeque::from([start]);
+    while let Some(m) = work.pop_front() {
+        for n in next[m].iter().filter(|n| inside.contains(n)) {
+            if *n == start {
+                let (mut way, mut at) = (vec![m], m);
+                while at != start {
+                    at = from[&at];
+                    way.push(at);
+                }
+                way.reverse();
+                return Some(way);
+            }
+            if !from.contains_key(n) {
+                from.insert(*n, m);
+                work.push_back(*n);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -562,11 +562,10 @@ pub fn list_of<'a>(s: &'a Source, statement: &Stmt) -> Option<&'a [Stmt]> {
 /// Whether the value is the same whenever it is computed, and nobody can change it.
 fn is_fixed(e: &Expr) -> bool {
     match e {
-        Expr::Name(_) => true,
+        Expr::Name(n) => n.id.chars().all(|c| !c.is_lowercase()),
         Expr::UnaryOp(u) => is_fixed(&u.operand),
         Expr::BinOp(b) => is_fixed(&b.left) && is_fixed(&b.right),
         Expr::BoolOp(b) => b.values.iter().all(is_fixed),
-        Expr::Compare(c) => c.operands.iter().all(is_fixed),
         Expr::Tuple(t) => t.elts.iter().all(is_fixed),
         _ => e.is_literal_expr(),
     }
@@ -616,6 +615,9 @@ fn parameter(s: &Source, e: &Expr, a: &Around, name: &str) -> Result<(TextRange,
     let new = format!("{name}={}", standing(s, e));
     let mut parts: Vec<&str> = crate::signature::parts(list);
     parts.retain(|p| !p.is_empty());
+    if let Some(all) = parts.iter().find(|p| p.starts_with("**")) {
+        return Err(format!("callers can pass anything in `{all}`, also something of this name"));
+    }
     let at = parts.iter().position(|p| p.starts_with('*'));
     let is_rest = at.is_some_and(|i| parts[i] != "*" && !parts[i].starts_with("**"));
     let at = if is_rest { parts.iter().position(|p| p.starts_with("**")).unwrap_or(parts.len()) } else { at.unwrap_or(parts.len()) };

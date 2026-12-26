@@ -112,3 +112,18 @@ about = "[-m MODULE | FILE.py | COMMAND] [ARGS..]: in the project's environment"
 problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 details = 3
 show = true
+
+[[task]]
+name = "unused"
+engine = "python"
+about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what a library offers too"
+
+[[task]]
+name = "affected-tests"
+engine = "python"
+about = "[FILE[:LINE]..] [--since COMMIT]: tests that can notice a change of a function or file, by default what git shows as changed"
+
+[[task]]
+name = "import-cycles"
+engine = "python"
+about = "modules that need each other while they load, and which of them fail to"

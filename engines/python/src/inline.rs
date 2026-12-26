@@ -381,10 +381,7 @@ fn function(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change
                 return Err(format!("`{n}` only exists in {}", own_module.0));
             }
             let to = module(&t).unwrap_or_default();
-            let lines = relocate::bring((s, &own_module.0, own_module.1), (&t, &to.0, to.1), &wanted)?;
-            if !lines.is_empty() {
-                edits.push(imports::add_imports(&t, &[lines.join("\n")]));
-            }
+            edits.extend(relocate::bring((s, &own_module.0, own_module.1), (&t, &to.0, to.1), &wanted)?);
         }
         // The inner ones first: their text goes into the outer ones.
         sites.sort_by_key(|x| std::cmp::Reverse(x.call.start()));
