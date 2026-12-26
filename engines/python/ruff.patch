@@ -185,7 +185,7 @@ index 014e419..037dda9 100644
      // Workspace symbol searches scan every project file, so release closed files' ASTs as we go.
      let module = parsed.load_then_clear_on_drop(db);
 diff --git a/crates/ty_project/src/metadata/options.rs b/crates/ty_project/src/metadata/options.rs
-index fc12002..0799b18 100644
+index fc12002..c59b43a 100644
 --- a/crates/ty_project/src/metadata/options.rs
 +++ b/crates/ty_project/src/metadata/options.rs
 @@ -452,6 +452,13 @@ impl Options {
@@ -202,6 +202,30 @@ index fc12002..0799b18 100644
              let is_package = |dir: &SystemPath| {
                  system.is_file(&dir.join("__init__.py"))
                      || system.is_file(&dir.join("__init__.pyi"))
+@@ -1789,7 +1796,7 @@ pub struct AnalysisOptions {
+     /// Functions in stubs and `if TYPE_CHECKING` blocks are never considered for return type
+     /// inference.
+     #[option(
+-        default = r#""never""#,
++        default = r#""always""#,
+         value_type = r#""never" | "always""#,
+         example = r#"
+             return-type-inference = "always"
+diff --git a/crates/ty_python_semantic/src/lib.rs b/crates/ty_python_semantic/src/lib.rs
+index 468d46c..74ddc68 100644
+--- a/crates/ty_python_semantic/src/lib.rs
++++ b/crates/ty_python_semantic/src/lib.rs
+@@ -152,9 +152,9 @@ impl Default for AnalysisSettings {
+ pub enum ReturnTypeInference {
+     /// Do not infer return types from function bodies. Unannotated functions
+     /// will have an inferred return type of `Unknown`.
+-    #[default]
+     Never,
+     /// Infer return types for unannotated functions and methods.
++    #[default]
+     Always,
+ }
+ 
 diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
 index 6435c9c..e133a29 100644
 --- a/crates/ty_python_semantic/src/types.rs
@@ -250,10 +274,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..538d302
+index 0000000..45b7e19
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,356 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -373,8 +397,11 @@ index 0000000..538d302
 +}
 +
 +fn is_own_or_standard(db: &dyn Db, file: ProgramFile<'_>) -> bool {
-+    // A script outside any package is no module.
-+    search_path(db, file).is_none_or(|path| path.is_first_party() || path.is_standard_library())
++    // A script outside any package is no module. A stub of the project describes compiled code, and
++    // nothing says that it names all of it.
++    search_path(db, file).is_none_or(|path| {
++        path.is_first_party() && !file.file(db).is_stub(db) || path.is_standard_library()
++    })
 +}
 +
 +/// Whether the code that a stub describes, where it is Python, has this name anywhere.
@@ -620,6 +647,263 @@ index 3dc16d4..36c3f51 100644
          if !self.has_decorators(db) {
              return &[];
          }
+diff --git a/crates/ty_python_semantic/src/types/dedicated/pytest.rs b/crates/ty_python_semantic/src/types/dedicated/pytest.rs
+index 04b5464..7f83578 100644
+--- a/crates/ty_python_semantic/src/types/dedicated/pytest.rs
++++ b/crates/ty_python_semantic/src/types/dedicated/pytest.rs
+@@ -9,6 +9,7 @@ mod collection;
+ mod fixtures;
+ 
+ pub use collection::{PytestTest, pytest_tests_in_file};
++pub(crate) use fixtures::fixture_type_for_parameter;
+ pub use fixtures::{
+     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
+     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
+diff --git a/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs b/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs
+index d973aa7..224f1f0 100644
+--- a/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs
++++ b/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs
+@@ -67,12 +67,13 @@ use ty_python_core::{
+ use super::collection::{PytestTestKind, pytest_test_for_binding};
+ use super::is_available_definition;
+ use crate::lexical_name_path::lexical_name_path_for_definition;
++use crate::place::known_module_symbol;
+ use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
+ use crate::types::function::{FunctionType, KnownFunction};
+ use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
+ use crate::types::signatures::{Parameter as SignatureParameter, Parameters};
+ use crate::types::{
+-    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, definition_expression_type,
++    ClassBase, ClassLiteral, GeneratorTypeMode, KnownClass, ProgramEnvironment, Type, UnionType, definition_expression_type,
+     extract_fixed_length_iterable_element_types, may_exist_at_runtime,
+ };
+ use crate::{Db, FxIndexMap, FxIndexSet};
+@@ -96,8 +97,8 @@ use crate::{Db, FxIndexMap, FxIndexSet};
+ /// ```
+ ///
+ /// At present, we search the parameter's class hierarchy, module, enclosing
+-/// conftest hierarchy, plugins registered through `pytest_plugins`, and installed
+-/// core pytest plugins. Fixtures from other plugins are not yet supported.
++/// conftest hierarchy, plugins registered through `pytest_plugins`, plugins that installed
++/// packages register, and installed core pytest plugins.
+ ///
+ /// The resolution implemented here matches what pytest will actually resolve at
+ /// runtime for context A, but not necessarily for context B. To see why,
+@@ -226,6 +227,19 @@ pub fn fixture_bindings_for_parameter<'db>(
+         }
+     }
+ 
++    // Sixth, search the plugins that other installed packages register. Pytest loads them after its
++    // own plugins, so their fixtures take precedence.
++    for plugin in pytest_installed_plugin_files(db, program) {
++        let bindings = bindings_in_search_scope(
++            db,
++            &request,
++            FixtureSearchScope::Scope(global_scope(db, *plugin)),
++        );
++        if !bindings.is_empty() {
++            return bindings;
++        }
++    }
++
+     // Finally, search installed core plugins in reverse registration order.
+     if !BUILTIN_FIXTURE_NAMES.contains(&request.name.as_str()) {
+         return Box::default();
+@@ -251,6 +265,129 @@ pub fn fixture_bindings_for_parameter<'db>(
+     Box::default()
+ }
+ 
++/// Returns the type of the value that pytest passes for `parameter`, if `parameter` requests a
++/// fixture that is known.
++///
++/// The type is what the fixture function returns, or what it yields. A type that only the body of
++/// the function tells is joined with `Unknown`: a fixture of the same name that is closer to
++/// another test can return something else.
++pub(crate) fn fixture_type_for_parameter<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    parameter: Definition<'db>,
++) -> Option<Type<'db>> {
++    let [binding] = fixture_bindings_for_parameter(db, parameter) else {
++        let request = fixture_request_for_parameter(db, parameter)?;
++        if request.name != "request" {
++            return assigned_fixture_type(db, env, parameter.program_file(db).program(db), &request);
++        }
++        return known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
++            .place
++            .ignore_possibly_undefined()
++            .and_then(|class| class.to_instance_approximation(db, env));
++    };
++    let fixture = binding.fixture();
++    let DefinitionKind::Function(node) = fixture.kind(db) else {
++        return None;
++    };
++    let module = parsed_module(db, fixture.python_file(db)).load(db);
++    let node = node.node(&module);
++    // Another decorator below `@pytest.fixture` can change what the function returns.
++    match &*node.decorator_list {
++        [_] => {}
++        [first, _]
++            if matches!(&first.expression, ast::Expr::Name(name) if name.id == "staticmethod") => {}
++        _ => return None,
++    }
++    let inference = infer_definition_types(db, fixture);
++    let Type::FunctionLiteral(function) = inference
++        .undecorated_type()
++        .unwrap_or_else(|| inference.binding_type(fixture))
++    else {
++        return None;
++    };
++    fixture_value_type(db, env, function)
++}
++
++/// Returns the type of a fixture that an installed plugin makes with an assignment:
++///
++/// ```py
++/// mocker = pytest.fixture()(_mocker)
++/// session_mocker = pytest.fixture(scope="session")(_mocker)
++/// ```
++fn assigned_fixture_type<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    program: Program<'db>,
++    request: &FixtureRequest<'db>,
++) -> Option<Type<'db>> {
++    let mut definition = pytest_installed_plugin_files(db, program)
++        .iter()
++        .find_map(|plugin| end_of_scope_definition(db, *plugin, request.name.as_str()))?;
++    // The plugin can be a package that imports it from one of its modules.
++    if let DefinitionKind::ImportFrom(import) = definition.kind(db) {
++        let module = parsed_module(db, definition.python_file(db)).load(db);
++        let importing = definition.program_file(db).as_importing_file(db);
++        let file = resolve_module_for_import_from(db, importing, import.import(&module))?.file(db)?;
++        let name = import.alias(&module).name.as_str();
++        definition = end_of_scope_definition(db, ProgramFile::new(db, file, program), name)?;
++    }
++    let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
++        return None;
++    };
++    let module = parsed_module(db, definition.python_file(db)).load(db);
++    let call = assignment.value(&module).as_call_expr()?;
++    let decorator = call.func.as_call_expr()?;
++    let is_fixture = match &*decorator.func {
++        ast::Expr::Attribute(attribute) => attribute.attr.as_str() == "fixture",
++        ast::Expr::Name(name) => name.id == "fixture",
++        _ => false,
++    };
++    let [function] = &*call.arguments.args else {
++        return None;
++    };
++    match definition_expression_type(db, definition, function) {
++        Type::FunctionLiteral(function) if is_fixture => fixture_value_type(db, env, function),
++        _ => None,
++    }
++}
++
++/// Returns the type of the value of a fixture that `function` makes.
++fn fixture_value_type<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    function: FunctionType<'db>,
++) -> Option<Type<'db>> {
++    let signature = function.signature_with_inferred_return_type(db);
++    let [signature] = signature.overloads.as_slice() else {
++        return None;
++    };
++    let returned = signature.return_ty;
++    let scope = function.literal(db).last_definition.body_scope(db);
++    let is_generator = !semantic_index(db, scope.program_file(db))
++        .yield_expressions(scope.file_scope_id(db))
++        .is_empty();
++    let module = parsed_module(db, scope.python_file(db)).load(db);
++    let node = scope.node(db).as_function()?.node(&module);
++    let value = if is_generator {
++        returned
++            .generator_types(db, env, GeneratorTypeMode::IteratorDefaults)?
++            .yield_ty?
++    } else if node.is_async {
++        returned.coroutine_return_type(db)?
++    } else {
++        returned
++    };
++    if value.is_unknown() || value.is_never() {
++        return None;
++    }
++    Some(if node.returns.is_some() {
++        value
++    } else {
++        UnionType::from_two_elements(db, env, Type::unknown(), value)
++    })
++}
++
+ /// A pytest fixture request and the fixture selected by static fixture lookup.
+ #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+ pub struct FixtureBinding<'db> {
+@@ -639,6 +776,64 @@ pub fn pytest_global_plugin_files<'db>(
+         .map_or_default(|file| pytest_global_plugin_files_from_config(db, file))
+ }
+ 
++/// Returns the plugins that installed packages register through the entry point `pytest11`.
++fn pytest_installed_plugin_files<'db>(
++    db: &'db dyn Db,
++    program: Program<'db>,
++) -> &'db [ProgramFile<'db>] {
++    pytest_config_file(db, program)
++        .map_or_default(|file| pytest_installed_plugin_files_beside_config(db, file))
++}
++
++/// Reads the entry points of the packages that are installed in the same directory as pytest.
++#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
++fn pytest_installed_plugin_files_beside_config<'db>(
++    db: &'db dyn Db,
++    config_file: ProgramFile<'db>,
++) -> Box<[ProgramFile<'db>]> {
++    let module = file_to_module(db, config_file.resolver_file(db));
++    let Some(directory) = module
++        .and_then(|module| module.search_path(db))
++        .and_then(SearchPath::as_system_path)
++    else {
++        return Box::default();
++    };
++    // Nothing tells when a package is installed.
++    db.report_untracked_read();
++    let Ok(entries) = db.system().read_directory(directory) else {
++        return Box::default();
++    };
++    let mut names: Vec<String> = entries
++        .flatten()
++        .filter(|entry| entry.path().extension() == Some("dist-info"))
++        .filter_map(|entry| {
++            db.system()
++                .read_to_string(&entry.path().join("entry_points.txt"))
++                .ok()
++        })
++        .flat_map(|text| {
++            text.lines()
++                .map(str::trim)
++                .skip_while(|line| *line != "[pytest11]")
++                .skip(1)
++                .take_while(|line| !line.starts_with('['))
++                .filter_map(|line| Some(line.split_once('=')?.1.trim().to_owned()))
++                .collect::<Vec<_>>()
++        })
++        .collect();
++    names.sort();
++    names.dedup();
++    names
++        .iter()
++        .filter_map(|name| {
++            let name = ModuleName::new(name.split(':').next()?)?;
++            let module =
++                resolve_real_module_confident(db, config_file.resolver_environment(db), &name)?;
++            Some(ProgramFile::new(db, module.file(db)?, config_file.program(db)))
++        })
++        .collect()
++}
++
+ /// Reads the installed core pytest plugin files from the resolved configuration module.
+ #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+ fn pytest_global_plugin_files_from_config<'db>(
 diff --git a/crates/ty_python_semantic/src/types/definition_resolution.rs b/crates/ty_python_semantic/src/types/definition_resolution.rs
 index 68b465f..2654453 100644
 --- a/crates/ty_python_semantic/src/types/definition_resolution.rs
@@ -679,6 +963,48 @@ index f50b940..6e90fc6 100644
          let previous = match previous.ty {
              Ok(ty) => ty,
              Err(error) => error.fallback_type,
+diff --git a/crates/ty_python_semantic/src/types/infer/builder/class.rs b/crates/ty_python_semantic/src/types/infer/builder/class.rs
+index ff39d35..823eefe 100644
+--- a/crates/ty_python_semantic/src/types/infer/builder/class.rs
++++ b/crates/ty_python_semantic/src/types/infer/builder/class.rs
+@@ -619,6 +619,16 @@ fn is_unknown_decorator_result<'db>(db: &'db dyn Db, result_ty: Type<'db>) -> bo
+             .subclass_of()
+             .into_dynamic()
+             .is_some_and(|dynamic| Type::Dynamic(dynamic).is_unknown()),
++        // What an unannotated decorator returns is often known only in part, such as for one that
++        // can be written with and without arguments.
++        Type::Union(union) => union
++            .elements(db)
++            .iter()
++            .any(|element| is_unknown_decorator_result(db, *element)),
++        Type::Intersection(intersection) => intersection
++            .positive(db)
++            .iter()
++            .any(|element| is_unknown_decorator_result(db, *element)),
+         result_ty => result_ty.is_unknown(),
+     }
+ }
+diff --git a/crates/ty_python_semantic/src/types/infer/builder/function.rs b/crates/ty_python_semantic/src/types/infer/builder/function.rs
+index 3d78d1d..2b4628f 100644
+--- a/crates/ty_python_semantic/src/types/infer/builder/function.rs
++++ b/crates/ty_python_semantic/src/types/infer/builder/function.rs
+@@ -12,6 +12,7 @@ use crate::{
+         constraints::ConstraintSetBuilder,
+         context::InferContext,
+         cyclic::ActiveRecursionDetector,
++        dedicated::pytest::fixture_type_for_parameter,
+         diagnostic::{
+             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
+             FINAL_ON_NON_METHOD, INVALID_ARGUMENT_TYPE, INVALID_PARAMETER_DEFAULT,
+@@ -1215,7 +1216,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
+             } else if let Some(ty) = self.special_first_method_parameter_type(parameter) {
+                 ty
+             } else {
+-                Type::unknown()
++                fixture_type_for_parameter(db, env, definition).unwrap_or_else(Type::unknown)
+             };
+ 
+             self.add_binding(parameter.into(), definition)
 diff --git a/crates/ty_server/src/extension.rs b/crates/ty_server/src/extension.rs
 new file mode 100644
 index 0000000..e8ca068

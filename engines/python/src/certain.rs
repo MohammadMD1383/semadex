@@ -61,8 +61,23 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
         || matches!(name.as_str(), "missing-attribute" | "missing-union-attribute" | "possibly-missing-attribute" | "possibly-missing-submodule"
             | "invalid-attribute-access" | "not-subscriptable" | "not-callable" | "not-iterable" | "unsupported-operator" | "unsupported-base"
             | "unsupported-dynamic-base" | "unsupported-bool-conversion" | "invalid-context-manager" | "no-matching-overload");
-    let is_doubtful = is_guessed && !policy.is_typed || name.as_str() == "missing-attribute" && is_in_mixin(db, file, range);
+    // These also compare with what is written down, such as an annotation.
+    let is_half_guessed = matches!(name.as_str(), "invalid-argument-type" | "invalid-assignment" | "invalid-await" | "invalid-base" | "invalid-explicit-return" | "invalid-yield"
+            | "missing-argument" | "unknown-argument" | "too-many-positional-arguments" | "parameter-already-assigned");
+    let is_doubtful = is_guessed && !policy.is_typed || (is_guessed || is_half_guessed) && !is_checked(db, policy, file, range)
+        || name.as_str() == "missing-attribute" && is_in_mixin(db, file, range);
     Some(if is_doubtful { Severity::Info } else { d.severity().min(Warning) })
+}
+
+/// Whether a type checker would look here. mypy leaves out functions without annotations.
+fn is_checked(db: &ProjectDatabase, policy: &Policy, file: File, range: TextRange) -> bool {
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    policy.checks_everything || ancestors(parsed.syntax().into(), range).iter().all(|n| match n {
+        AnyNodeRef::StmtFunctionDef(f) if f.body.first().is_some_and(|s| s.start() <= range.start()) => {
+            f.returns.is_some() || f.parameters.iter().any(|p| p.annotation().is_some())
+        }
+        _ => true,
+    })
 }
 
 /// Whether it is about `self` in a class that others combine with more classes.
@@ -80,6 +95,8 @@ fn is_in_mixin(db: &ProjectDatabase, file: File, range: TextRange) -> bool {
 pub struct Policy {
     /// Whether it uses a type checker.
     is_typed: bool,
+    /// Whether that is ty, which looks into functions without annotations too.
+    checks_everything: bool,
     /// Rules of ty that it calls errors.
     errors: FxHashSet<String>,
 }
@@ -98,7 +115,7 @@ pub fn policy(db: &ProjectDatabase) -> Policy {
     let rules = ty.as_ref().and_then(|t| t.get("rules")?.as_table());
     let is_error = |level: &toml::Value| level.as_str().or_else(|| level.get("level")?.as_str()) == Some("error");
     let errors = rules.into_iter().flatten().filter(|(_, level)| is_error(level)).map(|(rule, _)| rule.clone()).collect();
-    Policy { is_typed, errors }
+    Policy { is_typed, checks_everything: ty.is_some(), errors }
 }
 
 /// Whether names can come from a star import that isn't there, `exec` or `globals()`.
@@ -381,11 +398,29 @@ fn is_missing_everywhere(db: &ProjectDatabase, file: File, range: TextRange) -> 
     // Libraries can make attributes in ways no stub knows. What the project's own classes and the
     // standard library have is known.
     match certainty::receiver(&model, &attribute.value, &attribute.attr) {
-        Receiver::Known => true,
+        Receiver::Known => !may_be_of_a_subclass(db, &model, attribute),
         // A mixin uses what the classes it is mixed into have.
         Receiver::SelfOf(class) => !source_text(db, file).as_str().contains("setattr(") && !has_other_relatives(db, class),
         Receiver::Unknown => false,
     }
+}
+
+/// Whether a subclass has this attribute in another way. An object that is said to be a `date` can
+/// be a `datetime`: that is all that is left of "a `date` or a `datetime`".
+fn may_be_of_a_subclass(db: &ProjectDatabase, model: &SemanticModel, attribute: &ast::ExprAttribute) -> bool {
+    let name = attribute.attr.as_str();
+    // What a class makes when it is called is of this class.
+    if let Expr::Call(c) = &*attribute.value
+        && certainty::callee(model, &c.func).is_some_and(|c| c.is_class)
+    {
+        return false;
+    }
+    certainty::classes(model, &attribute.value).into_iter().flatten().filter_map(|all| all.first().copied()).any(|(file, class)| {
+        let source = source_text(db, file);
+        let is_base = |l: &str| l.starts_with("class ") && l.split_once('(').is_some_and(|(_, bases)| text::has_word(bases, class));
+        file.is_stub(db) && text::has_word(source.as_str(), name) && source.as_str().lines().any(is_base)
+            || !file.is_stub(db) && is_defined_again(db, name) && !subclasses(db, Word::new(db, class.to_string(), false)).is_empty()
+    })
 }
 
 /// Whether a call goes to one function or class that is written as it is called.
@@ -414,6 +449,11 @@ fn is_plain_call(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnos
         && let Receiver::SelfOf(class) = certainty::receiver(&model, &a.value, &a.attr)
         && is_named(db, class, false)
         && (is_defined_again(db, a.attr.as_str()) || has_other_relatives(db, class))
+    {
+        return false;
+    }
+    if let Expr::Attribute(a) = &*call.func
+        && may_be_of_a_subclass(db, &model, a)
     {
         return false;
     }
