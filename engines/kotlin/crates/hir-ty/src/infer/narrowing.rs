@@ -67,13 +67,20 @@ impl Inferrer<'_> {
                 };
                 let left = self.condition(left);
                 // The right side runs only where the left held.
-                let (right, _) = self.fork(|this| {
+                let (right, end) = self.fork(|this| {
                     this.narrow(&left.when_true);
                     this.condition(right)
                 });
+                // semadex: a cast on the right was made where both hold.
+                let cast = self.learned(&end);
                 Narrowing {
                     when_false: self.join_narrowings(&left.when_false, &right.when_false),
-                    when_true: left.when_true.into_iter().chain(right.when_true).collect(),
+                    when_true: left
+                        .when_true
+                        .into_iter()
+                        .chain(cast)
+                        .chain(right.when_true)
+                        .collect(),
                 }
             }
             "disjunction_expression" => {
@@ -270,6 +277,14 @@ impl Inferrer<'_> {
         if holders.is_empty() {
             return target.non_null();
         }
+        // semadex: `x as Box<Int>` for an `x: Box<*>` tells its arguments.
+        if current
+            .class()
+            .is_some_and(|class| class.class == target_class)
+            && !target.has_unknown_part()
+        {
+            return target.non_null();
+        }
         if self.types.as_supertype(current, target_class).is_some() {
             return current.clone().non_null();
         }
@@ -303,7 +318,11 @@ impl Inferrer<'_> {
     /// `x is Value` for `x: ReferenceOr<Schema>`: a generic class tested
     /// without arguments gets the ones `x`'s type gives it (`Value<A> :
     /// ReferenceOr<A>`, so `Value<Schema>`); what it can't tell is unknown.
-    pub(super) fn with_inferred_arguments(&self, holders: &[ClassType], target: ClassType) -> ClassType {
+    pub(super) fn with_inferred_arguments(
+        &self,
+        holders: &[ClassType],
+        target: ClassType,
+    ) -> ClassType {
         let declared = self.types.self_type(target.class);
         let written_arguments = target.arguments.len() == declared.arguments.len()
             && target

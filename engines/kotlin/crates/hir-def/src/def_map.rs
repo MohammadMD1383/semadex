@@ -91,6 +91,37 @@ fn add_file(map: &mut DefMap, file: SourceFile, tree: &ItemTree) {
     }
 }
 
+/// semadex: whether other modules have a `name` of `package` that `from`
+/// doesn't see (`internal`): the build may say that it does.
+pub fn hidden_top_level(
+    db: &dyn SourceDatabase,
+    from: SourceFile,
+    package: &Path,
+    name: Name,
+) -> bool {
+    source_set_input(db, from)
+        .is_some_and(|source_set| !workspace_top_level(db, source_set, package, name).is_empty())
+}
+
+/// semadex: whether a source directory in the build's output isn't there,
+/// here or in a source set this one sees: the build that writes it hasn't
+/// run.
+pub fn generated_sources_missing(db: &dyn SourceDatabase, from: SourceFile) -> bool {
+    let Some(own) = from.source_set(db) else {
+        return false;
+    };
+    let model = db.workspace().model(db);
+    let seen = model.source_set(own).dependencies.iter().copied();
+    seen.chain([own]).any(|id| {
+        let source_set = model.source_set(id);
+        let output = &model.module(source_set.module).build_directory;
+        source_set
+            .directories
+            .iter()
+            .any(|directory| directory.starts_with(output) && !directory.is_dir())
+    })
+}
+
 /// The top-level declarations named `name` in `package` that `from` sees.
 ///
 /// Workspace sources first: its source set's and the source sets it depends
@@ -648,10 +679,16 @@ fn is_visible(db: &dyn SourceDatabase, from: SourceFile, location: ItemLocation)
     let tree = file_item_tree(db, file);
     match tree.item(location.item).visibility {
         Visibility::Private => file == from,
-        Visibility::Internal => same_module(db, from, file),
+        // semadex: `@Suppress("INVISIBLE_MEMBER")` is how others use it.
+        Visibility::Internal => same_module(db, from, file) || *uses_invisible(db, from),
         Visibility::PackagePrivate => file_item_tree(db, from).package == tree.package,
         Visibility::Public | Visibility::Protected => true,
     }
+}
+
+#[salsa::tracked]
+fn uses_invisible(db: &dyn SourceDatabase, file: SourceFile) -> bool {
+    file.text(db).contains("\"INVISIBLE_")
 }
 
 fn same_module(db: &dyn SourceDatabase, left: SourceFile, right: SourceFile) -> bool {

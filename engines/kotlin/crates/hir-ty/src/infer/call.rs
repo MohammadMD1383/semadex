@@ -151,6 +151,8 @@ enum Level {
     /// semadex: what only the Java class behind a Kotlin one has:
     /// `MutableMap.putIfAbsent`.
     JavaMembers(Ty),
+    /// semadex: the static methods of a class and its Java superclasses.
+    InheritedStatics(ItemLocation),
 }
 
 /// The number of top-level levels `top_level_levels` gives.
@@ -174,12 +176,26 @@ impl<'db> Inferrer<'db> {
             }
             _ => {
                 let callee_type = self.expression(callee, None);
-                let function = match callee_type {
-                    Ty::Function(function) => Some(*function),
-                    _ => None,
-                };
-                self.invoke(function, &mut arguments)
+                self.invoke_value(callee_type, &mut arguments)
             }
+        }
+    }
+
+    /// semadex: a value called: a function, or what has an `invoke`.
+    fn invoke_value(&mut self, value: Ty, arguments: &mut [Argument<'_>]) -> Ty {
+        let value = match value {
+            Ty::Function(function) => return self.invoke(Some(*function), arguments),
+            other => other,
+        };
+        if value.is_unknown() {
+            return self.invoke(None, arguments);
+        }
+        let levels = self.receiver_levels(&value);
+        let name = Name::new("invoke");
+        let site = NameSite::Member(value);
+        match self.resolve(None, name, site, levels, arguments, &[], None) {
+            Some(result) => result,
+            None => self.invoke(None, arguments),
         }
     }
 
@@ -195,13 +211,24 @@ impl<'db> Inferrer<'db> {
             self.capture(None);
         }
         let name = self.name(callee);
-        if let Some(local) = self.lookup_local(name) {
+        // semadex: a local function value that doesn't take the arguments
+        // isn't what is called when a function does (`where { … }` with
+        // `where: Builder.() -> Op`).
+        let mut local = self.lookup_local(name);
+        if let Some(found) = local
+            && let Ty::Function(function) = self.local_type(found)
+            && function.receiver.is_some()
+            && function.parameters.len() != arguments.len()
+            && arguments.last().is_some_and(|last| last.trailing)
+        {
+            let levels = self.simple_levels(name, callee.start_byte());
+            if self.any_shape_fits(&levels, name, arguments) {
+                local = None;
+            }
+        }
+        if let Some(local) = local {
             let local_type = self.local_type(local);
-            let function = match &local_type {
-                Ty::Function(function) => Some((**function).clone()),
-                _ => None,
-            };
-            let result = self.invoke(function, arguments);
+            let result = self.invoke_value(local_type, arguments);
             self.record(callee, Reference::Local(local), result.clone());
             return result;
         }
@@ -230,8 +257,10 @@ impl<'db> Inferrer<'db> {
         }
         // A property of function type, called: `handler(event)`.
         let callee_value = self.identifier(callee);
-        if let Typed::Value(Ty::Function(function)) = callee_value {
-            return self.invoke(Some(*function), arguments);
+        if let Typed::Value(ty) = &callee_value
+            && !ty.is_unknown()
+        {
+            return self.invoke_value(ty.clone(), arguments);
         }
         self.type_remaining(arguments);
         match callee_value {
@@ -345,9 +374,7 @@ impl<'db> Inferrer<'db> {
         receiver: &Typed,
         name: Name,
     ) -> Option<(ItemLocation, Box<FunctionType>)> {
-        let Typed::Value(receiver_type) = receiver else {
-            return None;
-        };
+        let receiver_type = &self.value_of(receiver.clone());
         match self.property_of(receiver_type, name) {
             Some((location, Ty::Function(function))) => Some((location, function)),
             _ => None,
@@ -366,6 +393,13 @@ impl<'db> Inferrer<'db> {
     ) -> Ty {
         if let Some((location, function)) = self.invocable_property(receiver, name) {
             let result = self.invoke(Some(*function), arguments);
+            self.record(name_node, Reference::Declaration(location), result.clone());
+            return result;
+        }
+        // semadex: a property with an `invoke`: `theme.danger(text)`.
+        let receiver_type = self.value_of(receiver.clone());
+        if let Some((location, ty)) = self.property_of(&receiver_type, name) {
+            let result = self.invoke_value(ty, arguments);
             self.record(name_node, Reference::Declaration(location), result.clone());
             return result;
         }
@@ -461,10 +495,29 @@ impl<'db> Inferrer<'db> {
             self.check_receiver_not_null(receiver_node, receiver_type, name_node, location);
         }
         let result = match result {
+            // semadex: an array's `clone` gives an array.
+            Some(_) if name.as_str() == "clone" && self.is_array(&receiver) => {
+                self.value_of(receiver.clone()).non_null()
+            }
             Some(result) => result,
-            None => self.member_call_fallback(name_node, &receiver, name, arguments),
+            None => {
+                let called_on = match &receiver {
+                    Typed::Value(ty) if safe => Typed::Value(ty.clone().without_question_mark()),
+                    other => other.clone(),
+                };
+                self.member_call_fallback(name_node, &called_on, name, arguments)
+            }
         };
         if safe { result.nullable() } else { result }
+    }
+
+    fn is_array(&self, receiver: &Typed) -> bool {
+        let Typed::Value(Ty::Class(class)) = receiver else {
+            return false;
+        };
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        tree.item(class.class.item).name.as_str().ends_with("Array")
+            && tree.package.to_string() == "kotlin"
     }
 
     /// `left name right`.
@@ -562,6 +615,9 @@ impl<'db> Inferrer<'db> {
         for index in (0..self.receivers.len()).rev() {
             let receiver = self.receiver_type(index);
             levels.push(Level::Members(receiver.clone()));
+            if let Some(class) = receiver.class() {
+                levels.push(Level::InheritedStatics(class.class));
+            }
             levels.push(Level::MemberExtensions(receiver.clone()));
             for level in 0..TOP_LEVEL_LEVELS {
                 levels.push(Level::Extensions {
@@ -584,6 +640,9 @@ impl<'db> Inferrer<'db> {
         }
         for index in (0..self.receivers.len()).rev() {
             levels.push(Level::JavaMembers(self.receiver_type(index)));
+        }
+        for class in self.static_scopes.iter().rev() {
+            levels.push(Level::InheritedStatics(*class));
         }
         levels
     }
@@ -614,9 +673,7 @@ impl<'db> Inferrer<'db> {
         receiver: &Typed,
         name: Name,
     ) -> Option<(ItemLocation, FunctionType)> {
-        let Typed::Value(receiver_type) = receiver else {
-            return None;
-        };
+        let receiver_type = &self.value_of(receiver.clone());
         let (location, function) = self.function_property_in_scope(name)?;
         let declared_receiver = function.receiver.as_ref()?;
         let receiver_fits = self.types.fits(receiver_type, declared_receiver) != Fit::No;
@@ -624,9 +681,7 @@ impl<'db> Inferrer<'db> {
     }
 
     fn local_extension(&self, receiver: &Typed, name: Name) -> Option<(LocalId, FunctionType)> {
-        let Typed::Value(receiver_type) = receiver else {
-            return None;
-        };
+        let receiver_type = &self.value_of(receiver.clone());
         let local = self.lookup_local(name)?;
         let Ty::Function(function) = self.local_type(local) else {
             return None;
@@ -692,6 +747,11 @@ impl<'db> Inferrer<'db> {
             Level::Declarations(declarations) => {
                 let declarations = declarations.clone();
                 self.plain_candidates(&declarations)
+            }
+            Level::InheritedStatics(class) => {
+                let mut statics = self.types.static_members_named(*class, name);
+                statics.retain(|found| self.item_kind(*found) == ItemKind::Function);
+                self.plain_candidates(&statics)
             }
             Level::JavaMembers(receiver) => {
                 let views = self.types.java_views(receiver);
@@ -1922,44 +1982,13 @@ impl<'db> Inferrer<'db> {
         let mut is_static = false;
         let declarations: Vec<ItemLocation> = match &receiver_type {
             Some(receiver_type) => {
-                let mut found: Vec<ItemLocation> = self
-                    .types
-                    .members_named(receiver_type, name)
-                    .into_iter()
-                    .map(|member| member.location)
-                    .collect();
-                if found.is_empty() {
-                    found.extend(
-                        self.property_of(receiver_type, name)
-                            .map(|(location, _)| location),
-                    );
-                }
-                if found.is_empty() {
-                    let levels = self.receiver_levels(receiver_type);
-                    found.extend(self.first_level_locations(&levels, name));
-                }
-                // semadex: `System::getenv`, `Result::Success`, and what a
-                // companion object has.
-                if found.is_empty()
-                    && receiver.is_some_and(|node| self.names_type(node))
-                    && let Some(class) = receiver_type.class().map(|class| class.class)
-                {
-                    let levels = self.static_levels(class);
-                    found.extend(self.types.static_members_named(class, name));
-                    if found.is_empty() {
-                        found.extend(self.first_level_locations(&levels, name));
-                    }
-                    if found.is_empty()
-                        && let Some(instance) = self.types.object_instance(class)
-                    {
-                        found.extend(
-                            self.property_of(&Ty::Class(instance), name)
-                                .map(|(location, _)| location),
-                        );
-                    }
-                    is_static = !found.is_empty();
-                }
-                found
+                let class = receiver
+                    .filter(|node| self.names_type(*node))
+                    .and_then(|_| receiver_type.class())
+                    .map(|class| class.class);
+                let found = self.referable(receiver_type, class, name);
+                is_static = found.1;
+                found.0
             }
             None => {
                 if let Some(local) = self.lookup_local(name) {
@@ -2000,6 +2029,51 @@ impl<'db> Inferrer<'db> {
                 Ty::Unknown
             }
         }
+    }
+
+    /// semadex: what `receiver::name` can mean, and whether it is no member
+    /// of a value: `System::getenv`, `Result::Success`, and what the
+    /// companion object of `class` has.
+    pub(super) fn referable(
+        &mut self,
+        receiver_type: &Ty,
+        class: Option<ItemLocation>,
+        name: Name,
+    ) -> (Vec<ItemLocation>, bool) {
+        let mut found: Vec<ItemLocation> = self
+            .types
+            .members_named(receiver_type, name)
+            .into_iter()
+            .map(|member| member.location)
+            .collect();
+        if found.is_empty() {
+            found.extend(
+                self.property_of(receiver_type, name)
+                    .map(|(location, _)| location),
+            );
+        }
+        if found.is_empty() {
+            let levels = self.receiver_levels(receiver_type);
+            found.extend(self.first_level_locations(&levels, name));
+        }
+        let Some(class) = class.filter(|_| found.is_empty()) else {
+            return (found, false);
+        };
+        found.extend(self.types.static_members_named(class, name));
+        if found.is_empty() {
+            let levels = self.static_levels(class);
+            found.extend(self.first_level_locations(&levels, name));
+        }
+        if found.is_empty()
+            && let Some(instance) = self.types.object_instance(class)
+        {
+            found.extend(
+                self.property_of(&Ty::Class(instance), name)
+                    .map(|(location, _)| location),
+            );
+        }
+        let is_static = !found.is_empty();
+        (found, is_static)
     }
 
     /// Whether what is before `::` is a type: `V::open`, not `v::open`.
@@ -2110,7 +2184,12 @@ fn match_arguments(
     let mut position = 0;
     for argument in arguments {
         let index = if argument.trailing {
-            parameters.len().checked_sub(1)?
+            // semadex: a `vararg` takes no lambda after the parentheses.
+            let last = parameters.len().checked_sub(1)?;
+            if parameters[last].vararg {
+                return None;
+            }
+            last
         } else if let Some(name) = argument.name {
             if signature.java {
                 return None;

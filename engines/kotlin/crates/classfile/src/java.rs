@@ -27,9 +27,7 @@ pub(crate) fn read(class: &ClassFile) -> ClassContents {
         Some(entry) => (entry.access, true),
         None => (class.access, false),
     };
-    let Some(visibility) = visibility_of(flags) else {
-        return ClassContents::Nothing;
-    };
+    let visibility = visibility_of(flags);
     let kind = if flags & access::ANNOTATION != 0 {
         ClassKind::Annotation
     } else if flags & access::INTERFACE != 0 {
@@ -59,11 +57,12 @@ pub(crate) fn read(class: &ClassFile) -> ClassContents {
             members.push(member);
         }
     }
-    ClassContents::Class(LibraryClass {
+    let is_hidden = visibility.is_none();
+    let class = LibraryClass {
         name: names.class_name(&class.name),
         kind,
         origin: Origin::Java,
-        visibility,
+        visibility: visibility.unwrap_or(Visibility::Public),
         modifiers: Modifiers {
             is_abstract: flags & access::ABSTRACT != 0 && !is_interface,
             is_open: flags & access::FINAL == 0 && !is_interface,
@@ -79,7 +78,11 @@ pub(crate) fn read(class: &ClassFile) -> ClassContents {
         enum_entries,
         sealed_subclasses: Vec::new(),
         source_file: class.source_file.clone(),
-    })
+    };
+    match is_hidden {
+        true => ClassContents::Hidden(class),
+        false => ClassContents::Class(class),
+    }
 }
 
 fn visibility_of(flags: u16) -> Option<Visibility> {

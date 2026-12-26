@@ -155,6 +155,26 @@ impl Inferrer<'_> {
             .collect()
     }
 
+    /// semadex: `function` as a member of `receiver`.
+    fn member_at(&self, receiver: &Ty, function: ItemLocation) -> Option<crate::members::Member> {
+        let tree = hir_def::item_tree(self.db, function.container);
+        self.types
+            .members_named(receiver, tree.item(function.item).name)
+            .into_iter()
+            .find(|member| member.location == function)
+    }
+
+    /// semadex: the `this` a call without a receiver is made on.
+    fn implicit_subject(&self, function: ItemLocation) -> Option<Narrowed> {
+        (0..self.receivers.len())
+            .rev()
+            .find(|index| {
+                self.member_at(&self.receiver_type(*index), function)
+                    .is_some()
+            })
+            .map(|index| Narrowed::Receiver(index as u32))
+    }
+
     fn condition_narrowings(
         &self,
         called: &CalledContract<'_>,
@@ -173,24 +193,38 @@ impl Inferrer<'_> {
                 ty,
                 negated: false,
             } => {
-                let Some(narrowed) = called
-                    .subject(*subject)
-                    .and_then(|node| self.narrowable(node))
-                else {
+                let written = called.subject(*subject);
+                let implicit = *subject == ContractSubject::Receiver && written.is_none();
+                let narrowed = match written {
+                    Some(node) => self.narrowable(node),
+                    None if implicit => self.implicit_subject(called.declaration),
+                    None => None,
+                };
+                let Some(narrowed) = narrowed else {
                     return Vec::new();
                 };
+                let current = self.narrowed_type(narrowed);
                 let scope = TypeScope::of_declaration(self.db, self.file, called.declaration);
                 // `assertIs<X509Certificate>(x)`: `T` is the written type
                 // argument; one the call infers isn't followed.
-                let target = lower_type(self.db, scope, ty).substitute(&called.type_arguments);
-                let generic = target.has_type_parameter() || target.is_unknown();
-                if generic {
+                let mut target = lower_type(self.db, scope, ty).substitute(&called.type_arguments);
+                if *subject == ContractSubject::Receiver
+                    && let Some(member) = self.member_at(&current, called.declaration)
+                {
+                    target = target.substitute(&member.substitution);
+                }
+                let mut unknown = Substitution::default();
+                let signature = self
+                    .types
+                    .signature(crate::signature::Callable::Function(called.declaration));
+                for parameter in signature.iter().flat_map(|one| &one.type_parameters) {
+                    unknown.insert(*parameter, Ty::Unknown);
+                }
+                let target = target.substitute(&unknown);
+                if target.is_unknown() {
                     return Vec::new();
                 }
-                vec![(
-                    narrowed,
-                    self.smart_cast(&self.narrowed_type(narrowed), target),
-                )]
+                vec![(narrowed, self.smart_cast(&current, target))]
             }
             // `require(x != null && y is T)`: the argument is the condition.
             ContractCondition::Holds {

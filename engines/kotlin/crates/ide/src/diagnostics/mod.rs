@@ -242,10 +242,8 @@ impl Check {
     }
 
     pub fn stability(self) -> Stability {
-        match self {
-            Check::UnresolvedReference => Stability::Experimental,
-            _ => Stability::Stable,
-        }
+        // semadex: names nothing has were experimental before.
+        Stability::Stable
     }
 }
 

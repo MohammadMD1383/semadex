@@ -664,6 +664,30 @@ impl<'db> Types<'db> {
     /// The getters a Java class has for the property `name` Kotlin lets you
     /// write: `user.name` for `getName()`, `page.url` for `getURL()`,
     /// `user.isActive` for `isActive()`.
+    fn overrides_java_getter(&self, receiver: &Ty, member: &Member, name: Name) -> bool {
+        let tree = item_tree(self.db, member.location.container);
+        let item = tree.item(member.location.item);
+        let takes_nothing = matches!(
+            &item.signature,
+            Signature::Function { parameters, receiver: None, .. } if parameters.is_empty()
+        );
+        takes_nothing
+            && item.modifiers.contains(Modifiers::OVERRIDE)
+            && self.member_holders(receiver).iter().any(|holder| {
+                self.all_supertypes(holder).iter().any(|supertype| {
+                    let class = supertype.class;
+                    let tree = item_tree(self.db, class.container);
+                    tree.named(Some(class.item), name).iter().any(|child| {
+                        let location = ItemLocation {
+                            container: class.container,
+                            item: *child,
+                        };
+                        is_java_getter(self.db, location)
+                    })
+                })
+            })
+    }
+
     pub fn java_getters(&self, receiver: &Ty, name: Name) -> Vec<Member> {
         let spelled = name.as_str();
         let names_property = |member: &Member| {
@@ -673,6 +697,22 @@ impl<'db> Types<'db> {
         let Some(first) = spelled.chars().next() else {
             return Vec::new();
         };
+        // semadex: a Java annotation's values are properties.
+        let values: Vec<Member> = self
+            .members_named(receiver, name)
+            .into_iter()
+            .filter(|member| {
+                let tree = item_tree(self.db, member.location.container);
+                let owner = tree.item(member.location.item).parent;
+                is_java_getter(self.db, member.location)
+                    && owner.is_some_and(|owner| {
+                        tree.item(owner).kind == ItemKind::Class(ClassKind::Annotation)
+                    })
+            })
+            .collect();
+        if !values.is_empty() {
+            return values;
+        }
         // A getter's name is looked up, never interned: one nothing declares
         // isn't interned, and the interner keeps every name for good.
         let mut getter = String::with_capacity(spelled.len() + 3);
@@ -685,13 +725,22 @@ impl<'db> Types<'db> {
             Name::existing(&getter)
         };
         if let Some(likely_getter) = likely_getter {
-            let getters: Vec<Member> = self
-                .members_named(receiver, likely_getter)
-                .into_iter()
-                .filter(names_property)
+            let named = self.members_named(receiver, likely_getter);
+            let getters: Vec<Member> = named
+                .iter()
+                .filter(|m| names_property(m))
+                .cloned()
                 .collect();
             if !getters.is_empty() {
                 return getters;
+            }
+            // semadex: a Java getter that a Kotlin class overrides still is one.
+            let overriding: Vec<Member> = named
+                .into_iter()
+                .filter(|member| self.overrides_java_getter(receiver, member, likely_getter))
+                .collect();
+            if !overriding.is_empty() {
+                return overriding;
             }
         }
         // An acronym's getter: `getURL` for `url`, `getURLName` for `urlName`
@@ -716,7 +765,10 @@ impl<'db> Types<'db> {
             found.extend(
                 self.members_named(receiver, acronym)
                     .into_iter()
-                    .filter(names_property),
+                    .filter(|member| {
+                        names_property(member)
+                            || self.overrides_java_getter(receiver, member, acronym)
+                    }),
             );
         }
         found
@@ -800,10 +852,14 @@ impl<'db> Types<'db> {
         // is reachable through the subclass, and so are a superclass's
         // overloads of a static method — unless the nearer class hides one
         // with the same parameter types.
-        if !is_java(self.db, class) {
+        // semadex: a Kotlin class's code sees its Java superclasses' too.
+        if !is_java(self.db, class) && !found.is_empty() {
             return found;
         }
         for supertype in self.hierarchy(class).iter() {
+            if !is_java(self.db, supertype.class) {
+                continue;
+            }
             let tree = item_tree(self.db, supertype.class.container);
             let from_nearer_classes = found.len();
             for child in tree.named(Some(supertype.class.item), name) {

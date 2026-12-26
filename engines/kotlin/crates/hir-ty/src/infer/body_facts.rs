@@ -52,7 +52,7 @@ impl<'db> BodyFacts<'_, 'db> {
                 node.start_byte(),
             ) {
                 hir_def::resolver::Resolution::Declaration(class) => {
-                    let mut class_type = self.types.self_type(class);
+                    let mut class_type = self.types.self_type(self.types.unaliased(class));
                     class_type.arguments =
                         class_type.arguments.iter().map(|_| Ty::Unknown).collect();
                     Ty::Class(class_type)

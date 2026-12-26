@@ -395,11 +395,15 @@ impl Types<'_> {
     /// The functions the compiler generates named `name` for a workspace
     /// class: `copy` of a data class, `valueOf` and `values` of an enum.
     pub fn generated_functions(&self, class: ItemLocation, name: Name) -> Vec<Callable> {
-        if !matches!(class.container, ItemContainer::File(_)) {
-            return Vec::new();
-        }
         let tree = item_tree(self.db, class.container);
         let item = tree.item(class.item);
+        // semadex: a library's class has its `copy`, a Java enum all, but a
+        // Kotlin enum's metadata doesn't have `valueOf` and `values`.
+        let is_enum = item.kind == ItemKind::Class(hir_def::item_tree::ClassKind::Enum);
+        let in_library = matches!(class.container, ItemContainer::Library(_));
+        if in_library && (!is_enum || crate::members::is_java(self.db, class)) {
+            return Vec::new();
+        }
         let candidates: &[GeneratedFunction] = match item.kind {
             ItemKind::Class(hir_def::item_tree::ClassKind::Enum) => {
                 &[GeneratedFunction::ValueOf, GeneratedFunction::Values]

@@ -319,7 +319,16 @@ impl<'parse> Lowering<'parse> {
                     type_parameters: Box::new([]),
                     signature: Signature::Property {
                         receiver: None,
-                        type_ref: parameter.type_node().map(|node| self.interned_type(node)),
+                        type_ref: parameter.type_node().map(|node| {
+                            // semadex: `vararg val x: T` is an array.
+                            let is_vararg = parameter
+                                .modifiers()
+                                .is_some_and(|all| all.words().any(|one| has_token(one, "vararg")));
+                            match is_vararg {
+                                true => vararg_array(self.type_ref(node)).interned(),
+                                false => self.interned_type(node),
+                            }
+                        }),
                     },
                 };
                 children.push(self.push(property, Some(index)));
@@ -718,4 +727,37 @@ fn preceded_by_suspend(node: SyntaxNode<'_>) -> bool {
         .is_some_and(|modifiers| {
             syntax::descendants(modifiers).any(|token| token.kind() == "suspend")
         })
+}
+/// semadex: `Array<out T>`, or `IntArray` for an `Int`.
+fn vararg_array(element: TypeRef) -> TypeRef {
+    const PRIMITIVES: [&str; 8] = [
+        "Int", "Long", "Short", "Byte", "Char", "Boolean", "Float", "Double",
+    ];
+    let primitive = match &element {
+        TypeRef::Named {
+            segments,
+            nullable: false,
+        } => match &segments[..] {
+            [only] => PRIMITIVES
+                .iter()
+                .find(|name| **name == only.name.as_str())
+                .map(|name| format!("{name}Array")),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (name, arguments): (_, Box<[TypeArgument]>) = match primitive {
+        Some(name) => (Name::new(&name), Box::new([])),
+        None => {
+            let argument = TypeArgument::Type {
+                variance: Variance::Out,
+                type_ref: element.interned(),
+            };
+            (Name::new("Array"), Box::new([argument]))
+        }
+    };
+    TypeRef::Named {
+        segments: Box::new([TypeSegment { name, arguments }]),
+        nullable: false,
+    }
 }
