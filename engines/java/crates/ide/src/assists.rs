@@ -749,11 +749,7 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut made = vec![lines];
     // semadex: the constructor that a class has without writing one goes away.
     let is_implicit = !data.constructors().any(|(_, ctor)| ctor.decl != data.decl);
-    if arity > 0
-        && is_implicit
-        && (ctx.text.contains(&format!("new {}()", data.name))
-            || ctx.text.contains(&format!("extends {} ", data.name)))
-    {
+    if arity > 0 && is_implicit && needs_no_arguments(ctx, class, &data.name) {
         made.insert(0, vec![format!("public {}() {{}}", data.name)]);
     }
     let Some(edit) = ctx.insert_members(&decl, &made) else {
@@ -768,6 +764,36 @@ fn generate_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         AssistKind::Generate,
         edits,
     ));
+}
+
+/// semadex: whether some file makes an object of `class` without arguments, or extends it.
+fn needs_no_arguments(ctx: &AssistCtx<'_>, class: ClassId, name: &str) -> bool {
+    let needs = |text: &str| {
+        let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$');
+        let mut before = "";
+        let extends = words.any(|word| {
+            let found = word == name && before == "extends";
+            before = if word.is_empty() { before } else { word };
+            found
+        });
+        let made = text.match_indices(name).any(|(at, _)| {
+            let rest = text[at + name.len()..].trim_start();
+            let rest = rest.strip_prefix("<>").unwrap_or(rest).trim_start();
+            let is_empty = rest
+                .strip_prefix('(')
+                .is_some_and(|r| r.trim_start().starts_with(')'));
+            is_empty && text[..at].trim_end().ends_with("new") || rest.starts_with("::new")
+        });
+        extends || made
+    };
+    if needs(ctx.text) {
+        return true;
+    }
+    let users = ide_db::search::find_references(ctx.db, &Definition::Class(class));
+    let files: rustc_hash::FxHashSet<_> = users.iter().map(|user| user.file_id).collect();
+    files
+        .into_iter()
+        .any(|file| base_db::source_file(ctx.db, file).is_some_and(|file| needs(file.text(ctx.db))))
 }
 
 /// 生成的构造器怎么调用父类构造器：父类有可用的无参构造器时靠隐式的 `super()`，返回空的形参；

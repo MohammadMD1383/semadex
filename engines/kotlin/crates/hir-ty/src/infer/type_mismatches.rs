@@ -527,6 +527,10 @@ impl Inferrer<'_> {
                 | "call_expression"
                 | "indexing_expression",
             ) => from != to && self.examinable(value),
+            // `size + 1`; `1 + 1` is a number of any type.
+            Some("additive_expression" | "multiplicative_expression") => {
+                from != to && !super::type_operations::converts(value) && self.examinable(value)
+            }
             _ => false,
         }
     }
@@ -535,6 +539,88 @@ impl Inferrer<'_> {
         NUMBERS.into_iter().find(
             |name| matches!(self.types.builtin(name), Ty::Class(number) if number.class == class),
         )
+    }
+
+    /// semadex: whether a function that takes a `taken` can't be called with a `value`.
+    pub(super) fn cannot_be_given(&self, value: &Ty, taken: &Ty) -> bool {
+        let only_null_differs = value.nullability() == Nullability::Nullable
+            && matches!((value, taken), (Ty::Class(_), Ty::Class(_)))
+            && taken.nullability() == Nullability::NotNull
+            && self.types.fits(&value.clone().non_null(), taken) == Fit::Yes;
+        only_null_differs || self.class_mismatch(value, taken)
+    }
+
+    pub(super) fn record_wrong_function(
+        &mut self,
+        value: SyntaxNode<'_>,
+        actual: &Ty,
+        expected: &Ty,
+    ) {
+        let finding = TypeMismatch {
+            site: MismatchSite::Argument,
+            range: TextRange::of(value),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        };
+        self.record_type_mismatch(value.start_byte() as u32, Some(finding));
+    }
+
+    /// semadex: a value looked for among others (`1 in names`, `ages[name]`),
+    /// of a class none of them, of type `held`, can be of.
+    pub(super) fn check_is_among(&mut self, value: SyntaxNode<'_>, ty: &Ty, held: &Ty) {
+        let is_wrong = self.class_mismatch(ty, held)
+            && self.class_mismatch(held, ty)
+            && self.class_examinable(value);
+        if is_wrong {
+            let finding = TypeMismatch {
+                site: MismatchSite::Argument,
+                range: salient_range(value),
+                expected: held.clone(),
+                actual: ty.clone(),
+            };
+            self.record_type_mismatch(value.start_byte() as u32, Some(finding));
+        }
+    }
+
+    /// semadex: what Kotlin's own lists, arrays and maps are indexed with.
+    pub(super) fn check_index(
+        &mut self,
+        access: IndexAccess,
+        indexed: SyntaxNode<'_>,
+        ty: &Ty,
+        (index, index_type): (SyntaxNode<'_>, &Ty),
+    ) {
+        let Ty::Class(class) = ty else {
+            return;
+        };
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        let name = tree.item(class.class.item).name;
+        let by_key = match (tree.package.to_string().as_str(), name.as_str()) {
+            ("kotlin.collections", "Map" | "MutableMap") => true,
+            ("kotlin.collections", "List" | "MutableList") | ("kotlin", "Array" | "String") => {
+                false
+            }
+            _ => return,
+        };
+        let function = match access {
+            IndexAccess::Read => "get",
+            IndexAccess::Write => "set",
+        };
+        if !self.has_only_own_operator(ty, function) {
+            return;
+        }
+        match (by_key, access, class.arguments.first()) {
+            (false, ..) => {
+                let int = self.types.builtin("Int");
+                self.check_value(MismatchSite::Argument, index, index_type, &int);
+            }
+            (true, _, Some(key)) if key.is_unknown() || !self.examinable(indexed) => {}
+            (true, IndexAccess::Read, Some(key)) => self.check_is_among(index, index_type, key),
+            (true, IndexAccess::Write, Some(key)) => {
+                self.check_value(MismatchSite::Argument, index, index_type, key);
+            }
+            (true, _, None) => {}
+        }
     }
 
     /// semadex: a condition's value, which must be a `Boolean`.
@@ -754,6 +840,13 @@ impl Inferrer<'_> {
     fn is_number(&self, class: hir_def::ItemLocation) -> bool {
         self.number_name(class).is_some()
     }
+}
+
+/// semadex: what `values[index]` is there for.
+#[derive(Clone, Copy)]
+pub(super) enum IndexAccess {
+    Read,
+    Write,
 }
 
 /// The number an integer's literal writes (`1_000`, `0xFF`, `0b11`).
