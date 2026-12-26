@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -101,11 +100,7 @@ func TestC(t *testing.T) {
 		env.RegexpReplace("num.go", `C\.add`, "C.sub")
 		check()
 		env.RegexpReplace("num.go", `add\(n, n\);`, "add(n, n)")
-		if runtime.GOOS == "darwin" {
-			check("num.go:5 expected ';' after return statement") // clang
-		} else {
-			check("num.go:5 expected ';' before '}' token")
-		}
+		check("num.go:5 expected ';' before '}' token")
 		env.RegexpReplace("num.go", `add\(n, n\)`, "add(n, n);")
 		check()
 		// Sent from here, because the editor of these tests does it in its own time.

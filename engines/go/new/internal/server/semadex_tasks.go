@@ -61,7 +61,7 @@ func (s *server) inGraphs(ctx context.Context, do func(root string, g *golang.Se
 	if len(s.session.Views()) == 0 {
 		return errors.New("no Go project is open")
 	}
-	for _, v := range s.session.Views() {
+	for _, v := range s.usualViews() {
 		snapshot, release, err := v.Snapshot()
 		if err != nil {
 			return err
@@ -162,7 +162,7 @@ func (s *server) unusedTask(ctx context.Context, cwd string, args []string) (*ta
 	if kept > 0 {
 		fmt.Fprintf(&text, "%s unused here, but other modules can use them; --public lists them.\n", plural(kept, "exported name is", "exported names are"))
 	}
-	text.WriteString("Not seen: names found at run time through reflection.\n")
+	text.WriteString("Not seen: names found at run time through reflection, and what is declared only for other systems or build tags.\n")
 	return &taskAnswer{true, text.String(), data}, nil
 }
 

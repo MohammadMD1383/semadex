@@ -330,8 +330,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 
 Known gaps:
 
-- Files that need C for another system get syntax errors only, as do those that merely say which
-  systems they are not for.
+- In files that need C for another system, what depends on C names is not checked. In those that merely
+  say which systems they are not for, missing names are not reported, since that may be on purpose.
 - Changing a signature refuses where it can't be sure, for example when the result is used inside a
   larger expression. The message names the place.
 - The debugger runs `go test` of one package, `go run`, and programs that are built already, and
@@ -345,7 +345,7 @@ Known gaps:
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
-  frameworks, and not in tests.
+  frameworks, and in tests only where the test fails if the template does.
 
 ## Rust
 
