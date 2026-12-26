@@ -522,7 +522,7 @@ impl Reader<'_, '_> {
         let mut members: Vec<P<Symbol>> = Vec::new();
         if s.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface | SymbolFlags::TypeAlias) {
             let written = |d: &P<Node>| d.kind() != Kind::TypeAliasDeclaration || d.type_node().is_some_and(|t| t.kind() == Kind::TypeLiteral);
-            if all.iter().all(|d| written(d)) {
+            if all.iter().all(written) {
                 let t = self.f.checker.get_declared_type_of_symbol_exported(s);
                 members.extend(self.f.checker.get_properties_of_type_exported(t));
             }

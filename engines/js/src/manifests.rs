@@ -197,7 +197,7 @@ impl Repository {
     }
 
     /// Whether the root's workspaces have a folder, so that installing there installs for it, too.
-    fn is_member(&self, dir: &Path) -> bool {
+    pub fn is_member(&self, dir: &Path) -> bool {
         let Ok(inside) = dir.strip_prefix(&self.root) else { return false };
         let Some(json) = json_of(&self.root.join("package.json")) else { return false };
         let of_npm = json["workspaces"].as_array().or(json["workspaces"]["packages"].as_array());
@@ -398,9 +398,9 @@ impl Check<'_> {
                     continue;
                 }
                 let at = self.r.installed(self.dir, &d.key);
-                if wanted.starts_with("workspace:") {
+                if let Some(of) = wanted.strip_prefix("workspace:") {
                     // `workspace:a@*` names another.
-                    let name = wanted[10..].rfind('@').filter(|i| *i > 0).map_or(d.key.as_str(), |i| &wanted[10..10 + i]);
+                    let name = of.rfind('@').filter(|i| *i > 0).map_or(d.key.as_str(), |i| &of[..i]);
                     if at.is_none() && self.r.named(name).is_none() && !wanted.contains("workspace:.") && !wanted.contains('/') {
                         self.warn(&d.at, "workspace", format!("no package of this repository has the name `{name}`"));
                     }
@@ -524,7 +524,7 @@ impl Check<'_> {
                             continue;
                         }
                         let at = self.place(s, &u.at);
-                        let right = nearest(&name, known.iter().map(String::as_str), (name.len() + 2) / 3).map_or_else(String::new, |r| format!("; did you mean `{r}`?"));
+                        let right = nearest(&name, known.iter().map(String::as_str), name.len().div_ceil(3)).map_or_else(String::new, |r| format!("; did you mean `{r}`?"));
                         let of = if u.dir == self.dir { "" } else { " in that folder" };
                         self.warn(&at, "missing-script", format!("there is no script `{name}`{of}{right}"));
                     }

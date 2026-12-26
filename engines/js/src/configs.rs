@@ -50,8 +50,9 @@ impl Problems {
     }
 
     /// As `relatedDocuments` of an answer.
-    pub fn related(self) -> Value {
-        let reports = self.by_file.into_iter().map(|(path, items)| (text::uri(&path), json!({"kind": "full", "items": items})));
+    pub fn related(mut self, e: &Engine) -> Value {
+        self.by_file.iter_mut().for_each(|(path, items)| crate::absent::forgive(e, path, items));
+        let reports = self.by_file.into_iter().filter(|(_, items)| !items.is_empty()).map(|(path, items)| (text::uri(&path), json!({"kind": "full", "items": items})));
         reports.collect::<serde_json::Map<_, _>>().into()
     }
 }

@@ -112,8 +112,11 @@ fn whole(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, added: &mut Ad
     for f in &loose {
         files.entry(f.clone()).or_default().push(config.clone());
     }
-    let options = json!({"module": "esnext", "moduleResolution": "bundler", "target": "esnext", "jsx": "react-jsx", "allowJs": true, "allowImportingTsExtensions": true, "strict": false, "strictNullChecks": true,
+    let mut options = json!({"module": "esnext", "moduleResolution": "bundler", "target": "esnext", "jsx": "react-jsx", "allowJs": true, "allowImportingTsExtensions": true, "strict": false, "strictNullChecks": true,
         "strictFunctionTypes": true, "resolveJsonModule": true, "noEmit": true, "types": ["*"]});
+    if let Some(node) = crate::node_types::folder(root) {
+        options["typeRoots"] = json!([root.join("node_modules/@types"), node]);
+    }
     added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": loose, "include": [], "compilerOptions": options}).to_string());
 }
 

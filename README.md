@@ -260,12 +260,28 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
 | `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
+| `verify` | the project's own TypeScript over all of it. In plain JavaScript Node reads every file, and a monorepo without a `tsconfig.json` at its root has each package compiled |
+| `dependencies` | which folders and files use which, how often and where first, and those that need each other; for one file or folder what it uses, what uses it, and its packages. `--cycles` fails if there are circles, for CI |
+| `api-diff` | what breaks between the installed version of a package and the newest or another one, and where the project uses it: `run api-diff zod@4`. `--used` shows only that |
+| `install`, `add`, `remove`, `update`, `why`, `outdated`, `audit` | the package manager of the project, whichever it is |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
 In CommonJS files `unused` counts what is written as `exports.a = ..` or `module.exports = { a, b }`, unless somebody
 uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
+
+`check` of plain JavaScript needs no settings: names that nothing defines, assignments to constants, imports and
+exports that aren't there, and members that a value surely lacks. It knows the globals in ESLint's settings, `/* global */`
+and `// eslint-disable`, and what other scripts of a page define is no error. Node's types are fetched once, into
+`~/.cache/semadex`, where `@types/node` isn't installed (`SEMADEX_NO_FETCH=1` turns that off).
+
+`check` also reads each `package.json`: keys, versions and ranges, files in `exports`, `main` and `bin` that aren't
+there, scripts that call a missing script or file, and packages that aren't installed. `def`, `refs`, `doc` and `rename`
+work on its scripts and dependencies, such as `semadex refs package.json#test:unit`.
+
+Packages that aren't installed or built give one note with the command that installs them. What follows from it is left
+out, and so are test cases that the settings of ESLint or Prettier ignore and no `tsconfig.json` includes.
 
 ## Known gaps in JavaScript and TypeScript
 

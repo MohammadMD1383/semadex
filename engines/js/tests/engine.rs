@@ -29,6 +29,7 @@ impl Engine {
             .env("XDG_CACHE_HOME", root.join(".cache"))
             // The usual place depends on the system.
             .env("DENO_DIR", root.join(".cache/deno"))
+            .env("SEMADEX_NO_FETCH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -2386,4 +2387,80 @@ fn what_is_extracted_keeps_the_types_it_had() {
     // `T[number]` needs a list.
     let out = refactor("a.ts", "export type E<T> = T extends readonly unknown[] ? Set<«T[number]»> : never;\n", "Extract to type alias").unwrap();
     assert!(out.contains("type Fresh<T extends readonly unknown[]> = T[number];") || out.contains("<T extends readonly unknown[]> = T[number];"), "{out}");
+}
+
+#[test]
+fn packages_that_are_not_there_are_said_once() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"name": "all", "dependencies": {"near": "1", "gone": "1", "here": "1", "there": "1"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "types": []}}"#),
+        ("node_modules/here/package.json", r#"{"name": "here", "types": "i.d.ts"}"#),
+        ("node_modules/here/i.d.ts", "export const here: number\n"),
+        ("node_modules/there/package.json", r#"{"name": "there", "types": "i.d.ts"}"#),
+        ("node_modules/there/i.d.ts", "export const there: number\n"),
+        ("near/package.json", r#"{"name": "near", "types": "dist/i.d.ts"}"#),
+        // `gone` is not installed, `near` not built, and nobody lists `unknown`.
+        ("a.ts", "import { on } from 'gone'\nimport { near } from 'near'\nimport 'unknown/x'\nimport { x } from 'unknown'\nimport { here } from 'here'\non((e) => e)\nnear(x)\nconst t: string = here\nexport { t }\n"),
+        ("sample/package.json", r#"{"dependencies": {"gone": "1", "far": "1", "away": "1"}}"#),
+        ("sample/b.ts", "import { on } from 'gone'\nimport { nothing } from './c'\nconst t: string = 1\nexport { on, nothing, t }\n"),
+        ("sample/c.ts", "export {}\n"),
+    ]);
+    std::os::unix::fs::symlink(e.root.join("near"), e.root.join("node_modules/near")).unwrap();
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let of = |f: &str| -> Vec<String> {
+        let all = r["items"].as_array().unwrap().iter().filter(|i| i["uri"].as_str().unwrap().ends_with(f)).flat_map(|i| i["items"].as_array().unwrap().clone());
+        all.filter(|d| d["severity"] == 1).map(|d| format!("{} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"])).collect()
+    };
+    assert_eq!(of("/a.ts"), ["3 2882", "4 2307", "8 2322"]);
+    // Without most of its packages only what can't come from them stays.
+    assert_eq!(of("/sample/b.ts"), Vec::<String>::new());
+}
+
+#[test]
+fn what_the_tools_of_a_project_ignore_is_not_checked() {
+    let mut e = Engine::on(&[
+        ("package.json", "{}"),
+        ("eslint.config.js", "import { globalIgnores } from 'eslint/config';\nexport default [globalIgnores(['cases/**', '!cases/own.js']), { ignores: ['only.js'], rules: {} }];\n"),
+        (".prettierignore", "tests/input\nsrc/odd.js\n"),
+        ("cases/bad.js", "let = = 1;\n"),
+        ("cases/own.js", "let = = 1;\n"),
+        ("tests/input/bad.js", "let = = 1;\n"),
+        ("src/odd.js", "let = = 1;\n"),
+        ("only.js", "let = = 1;\n"),
+        ("old.js", "with (Math) { max(1, 2); }\nvar public = 010;\n"),
+    ]);
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let mut with: Vec<(String, String)> = r["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "unchanged" || i["items"].as_array().is_some_and(|a| a.iter().any(|d| d["severity"] == 1)))
+        .map(|i| (i["uri"].as_str().unwrap().rsplit('/').next().unwrap().to_owned(), i["kind"].as_str().unwrap().to_owned())).collect();
+    with.sort();
+    let shown: Vec<String> = with.iter().map(|(f, k)| format!("{f} {k}")).collect();
+    assert_eq!(shown, ["bad.js unchanged", "bad.js unchanged", "odd.js full", "only.js full", "own.js full"]);
+}
+
+#[test]
+fn node_reads_plain_javascript() {
+    let mut e = Engine::on(&[
+        ("package.json", "{}"),
+        ("bin.js", "#!/usr/bin/env node\nreturn;\n"),
+        ("esm.js", "import fs from 'fs';\nawait fs;\n"),
+        ("view.js", "exports.a = <div/>;\n"),
+    ]);
+    assert_eq!(task(&mut e, "verify", &[])["problems"], json!([]));
+    let mut e = Engine::on(&[("package.json", "{}"), ("a.cjs", "let a = 1;\nlet b = 2, a = 3;\n")]);
+    let cwd = e.root.display().to_string();
+    let v = e.ask("semadex/task", json!({"task": "verify", "args": [], "cwd": cwd}));
+    assert_eq!((v["ok"].clone(), v["data"]["problems"][0].clone()), (json!(false), json!({"file": "a.cjs", "line": 2, "col": 12, "severity": "error", "message": "Identifier 'a' has already been declared"})), "{v}");
+}
+
+#[test]
+fn each_callee_is_named_once() {
+    let mut e = Engine::on(&[
+        ("package.json", "{}"),
+        ("view.js", "function View(o) {\n  this.path = this.lookup(o);\n  JSON.parse(o);\n  [1].reduce(plus, 0);\n}\nView.prototype.lookup = function lookup(n) { return n; };\nfunction plus(a, b) { return a + b; }\n"),
+    ]);
+    let item = e.ask("textDocument/prepareCallHierarchy", json!({"textDocument": {"uri": e.uri("view.js")}, "position": {"line": 0, "character": 10}}))[0].clone();
+    let calls = e.ask("callHierarchy/outgoingCalls", json!({"item": item}));
+    let mut all: Vec<String> = calls.as_array().unwrap().iter().map(|c| c["to"]["name"].as_str().unwrap().to_owned()).collect();
+    all.sort();
+    assert_eq!(all, ["lookup", "parse", "reduce"]);
 }

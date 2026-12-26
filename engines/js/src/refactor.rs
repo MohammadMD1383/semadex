@@ -25,7 +25,7 @@ pub mod prototype;
 mod repairs;
 mod requires;
 mod rewrite;
-mod rules;
+pub mod rules;
 mod scope;
 pub mod shape;
 mod types;

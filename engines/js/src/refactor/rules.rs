@@ -2,8 +2,9 @@
 //! read and not run: presets and what a program works out are not followed.
 
 use globset::{GlobBuilder, GlobMatcher};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind};
+use oxc_ast::ast::{CallExpression, Expression, ObjectExpression, ObjectPropertyKind};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -38,6 +39,42 @@ struct Config {
     entries: Vec<Entry>,
     /// `root: true`: those in the folders above do not count.
     is_root: bool,
+    /// What no rule looks at, as lines of a `.gitignore`.
+    ignored: Vec<String>,
+}
+
+/// Files that nobody means to be right: those that ESLint leaves out, and tests and samples that
+/// Prettier does. Test cases of a parser are such.
+pub struct LeftOut(Vec<(Gitignore, bool)>);
+
+impl LeftOut {
+    /// `dirs` are the folders that may have settings.
+    pub fn new(dirs: impl Iterator<Item = PathBuf>) -> LeftOut {
+        let mut all = Vec::new();
+        for d in dirs {
+            let mut add = |lines: &[String], weak: bool| {
+                let mut b = GitignoreBuilder::new(&d);
+                lines.iter().for_each(|l| _ = b.add_line(None, l));
+                all.extend(b.build().ok().filter(|g| !g.is_empty()).map(|g| (g, weak)));
+            };
+            for names in [&FLAT, &NESTED] {
+                if let Some(c) = in_dir(&d, names) {
+                    add(&read(&c).ignored, false);
+                }
+            }
+            for (name, weak) in [(".eslintignore", false), (".prettierignore", true)] {
+                if let Ok(t) = std::fs::read_to_string(d.join(name)) {
+                    add(&t.lines().map(str::to_owned).collect::<Vec<_>>(), weak);
+                }
+            }
+        }
+        LeftOut(all)
+    }
+
+    pub fn has(&self, file: &Path) -> bool {
+        let is_sample = || file.iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "test" | "tests" | "spec" | "fixtures" | "fixture" | "testdata" | "samples" | "examples" | "vendor" | "vendors" | "third_party" | "third-party"));
+        self.0.iter().any(|(g, weak)| file.starts_with(g.path()) && g.matched_path_or_any_parents(file, false).is_ignore() && (!weak || is_sample()))
+    }
 }
 
 /// What each rule is set to for a file, by its name without the plugin.
@@ -148,7 +185,7 @@ fn yaml(text: &str) -> Config {
         let set = set.split('#').next().unwrap_or("").trim().trim_start_matches('[').split([',', ']']).next().unwrap_or("").trim().trim_matches(['"', '\'']);
         rules.extend(rule(name.trim_matches(['"', '\'']), &set.parse::<i64>().map_or_else(|_| json!(set), |n| json!(n))));
     }
-    Config { entries: vec![Entry { files: None, ignores: Vec::new(), rules }], is_root: text.lines().any(|l| l.trim_end() == "root: true") }
+    Config { entries: vec![Entry { files: None, ignores: Vec::new(), rules }], is_root: text.lines().any(|l| l.trim_end() == "root: true"), ignored: Vec::new() }
 }
 
 fn rule(name: &str, set: &Value) -> Option<(String, Setting)> {
@@ -179,6 +216,12 @@ impl<'a> Visit<'a> for Objects {
             })
         };
         self.config.is_root |= matches!(get("root"), Some(Expression::BooleanLiteral(b)) if b.value);
+        let named = |p: &ObjectPropertyKind| matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|n| n == "name" || n == "ignores"));
+        if self.is_flat && o.properties.iter().all(named) {
+            get("ignores").into_iter().for_each(|i| self.ignore(&value(i)));
+        } else if !self.is_flat {
+            get("ignorePatterns").into_iter().for_each(|i| self.ignore(&value(i)));
+        }
         if let Some(Expression::ObjectExpression(rules)) = get("rules") {
             let rules = rules.properties.iter().filter_map(|p| match p {
                 ObjectPropertyKind::ObjectProperty(p) => rule(&p.key.static_name()?.into_cow_str()?, &value(&p.value)),
@@ -192,9 +235,32 @@ impl<'a> Visit<'a> for Objects {
         }
         walk::walk_object_expression(self, o);
     }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        if matches!(&c.callee, Expression::Identifier(n) if n.name == "globalIgnores")
+            && let Some(first) = c.arguments.first().and_then(|a| a.as_expression())
+        {
+            self.ignore(&value(first));
+        }
+        walk::walk_call_expression(self, c);
+    }
 }
 
 impl Objects {
+    fn ignore(&mut self, v: &Value) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|v| self.ignore(v)),
+            Value::String(s) => {
+                let (not, glob) = s.strip_prefix('!').map_or(("", s.as_str()), |g| ("!", g));
+                let glob = glob.trim_start_matches("./");
+                // A flat config counts from its own folder.
+                let from = if self.is_flat && !glob.starts_with(['/', '*']) || glob.starts_with("*.") && self.is_flat { "/" } else { "" };
+                self.config.ignored.push(format!("{not}{from}{glob}"));
+            }
+            _ => {}
+        }
+    }
+
     fn globs(&self, v: &Value) -> Vec<GlobMatcher> {
         match v {
             Value::Array(a) => a.iter().flat_map(|v| self.globs(v)).collect(),

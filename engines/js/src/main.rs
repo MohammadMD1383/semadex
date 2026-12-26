@@ -4,6 +4,7 @@
 //! Messages from the core pass through `Engine::core_says`. Most go on to tsrs unchanged; a few
 //! are answered here, or held back until the projects they concern are loaded.
 
+mod absent;
 mod api;
 mod api_diff;
 mod calls;
@@ -22,6 +23,7 @@ mod heritage;
 mod libraries;
 mod manifests;
 mod moves;
+mod node_types;
 mod outline;
 mod packages;
 mod pnp;
@@ -38,6 +40,7 @@ mod to_typescript;
 mod uncovered;
 mod untyped;
 mod v8;
+mod verify;
 
 use docs::Docs;
 use projects::Projects;
@@ -306,7 +309,7 @@ impl Engine {
                 js.then(|| untyped::hover(self, p))
             }
             "textDocument/prepareCallHierarchy" => Some(calls::prepare(self, p)),
-            "callHierarchy/outgoingCalls" => calls::is_ours(&p["item"]).then(|| calls::callees(self, &p["item"])),
+            "callHierarchy/outgoingCalls" => Some(if calls::is_ours(&p["item"]) { calls::callees(self, &p["item"]) } else { calls::known_callees(self, p) }),
             "callHierarchy/incomingCalls" => {
                 self.load_projects_with(p["item"]["name"].as_str().unwrap_or(""), true);
                 Some(self.callers(p))
@@ -334,7 +337,8 @@ impl Engine {
                 if let Some(file) = p["textDocument"]["uri"].as_str().and_then(text::path_of) {
                     configs.of(self, &file);
                 }
-                r["relatedDocuments"] = configs.related();
+                r["relatedDocuments"] = configs.related(self);
+                absent::tell(self);
                 r
             })),
             "semadex/task" => Some(tasks::run(self, p)),
@@ -482,6 +486,17 @@ impl Engine {
             projects.retain(|_, files| !files.is_empty());
         }
         let loose = projects.remove(self.root()).unwrap_or_default();
+        let mut loose = loose;
+        // The core asks for a whole folder here. A file that is named is asked for on its own.
+        let dirs = manifests::Repository::new(self.root()).files().into_iter().filter_map(|f| f.parent().map(Path::to_owned));
+        let left_out = refactor::rules::LeftOut::new(dirs.chain([self.root().to_owned()]));
+        let mut ignored = Vec::new();
+        for files in projects.iter_mut().filter(|(c, _)| uncovered::is_guessed(c) || !c.exists()).map(|(_, f)| f).chain([&mut loose]) {
+            let (out, kept) = std::mem::take(files).into_iter().partition(|f| left_out.has(f));
+            *files = kept;
+            ignored.extend::<Vec<PathBuf>>(out);
+        }
+        projects.retain(|_, files| !files.is_empty());
         let few = projects.len() <= PROJECTS;
         let mut items = self.manifests_checked(p["files"].as_array());
         let mut configs = configs::Problems::default();
@@ -513,7 +528,10 @@ impl Engine {
             }
         }
         items.extend(self.loose_checked(loose));
-        json!({"items": items, "relatedDocuments": configs.related()})
+        items.extend(ignored.iter().map(|f| json!({"uri": text::uri(f), "kind": "unchanged"})));
+        let related = configs.related(self);
+        absent::tell(self);
+        json!({"items": items, "relatedDocuments": related})
     }
 
     /// Those that no config includes. tsrs takes each open one for a part of one project, and would
@@ -613,6 +631,11 @@ impl Engine {
                 }
                 true
             }
+            // A script without `"use strict"`, for which TypeScript 7 has no option any more.
+            Some(1100 | 1101 | 1102 | 1121 | 1487 | 1210..=1215) => {
+                let is_strict = |t: &str| t.contains("use strict") || t.lines().any(|l| l.starts_with("import ") || l.starts_with("export "));
+                !commonjs::is_js(uri) || uri.ends_with(".mjs") || self.text(uri).is_none_or(|t| is_strict(&t))
+            }
             // A package without types. Deno lets it be.
             Some(7016) => !file.ancestors().any(|d| deno::config_in(d).is_some()),
             // A type that a declaration file could not name. With Yarn every package can be named.
@@ -622,6 +645,7 @@ impl Engine {
             Some(6424 | 1340) => !commonjs::is_js(uri) || compat::version(&file).is_none_or(|v| v >= 7),
             _ => true,
         });
+        absent::forgive(self, &file, items);
         if !projects::has_config_above(&file, self.root()) {
             return Ok(r);
         }

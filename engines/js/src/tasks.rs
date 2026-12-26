@@ -22,8 +22,8 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         "find" | "replace" => crate::refactor::shape::run(e, cwd, p["task"] == "replace", &args),
         "dependencies" => crate::dependencies::run(e, cwd, &args),
         "import-cycles" => cycles(e, cwd, &args),
-        // Of a project with a deno.json.
-        "verify" => crate::deno::verify(e.root()),
+        "verify" if ["deno.json", "deno.jsonc"].iter().any(|f| e.root().join(f).is_file()) => crate::deno::verify(e.root()),
+        "verify" => crate::verify::run(e),
         t => Err(failure(format!("no task `{t}`"))),
     }
 }

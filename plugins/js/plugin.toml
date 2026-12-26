@@ -91,6 +91,12 @@ engine = "js"
 about = "runs `deno check`"
 
 [[task]]
+name = "verify"
+when = "package.json"
+engine = "js"
+about = "has Node read every JavaScript file, for projects without TypeScript"
+
+[[task]]
 name = "{script}"
 scripts = "package.json"
 when = "pnpm-lock.yaml"
@@ -117,6 +123,11 @@ command = ["pnpm", "add"]
 name = "remove"
 when = "pnpm-lock.yaml"
 command = ["pnpm", "remove"]
+
+[[task]]
+name = "update"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "update"]
 
 [[task]]
 name = "packages"
@@ -163,6 +174,16 @@ command = ["yarn", "add"]
 name = "remove"
 when = "yarn.lock"
 command = ["yarn", "remove"]
+
+[[task]]
+name = "update"
+when = ".yarnrc.yml"
+command = ["yarn", "up"]
+
+[[task]]
+name = "update"
+when = "yarn.lock"
+command = ["yarn", "upgrade"]
 
 # Yarn 2 and later, which has no list of outdated packages.
 [[task]]
@@ -224,6 +245,11 @@ when = "bun.lock"
 command = ["bun", "remove"]
 
 [[task]]
+name = "update"
+when = "bun.lock"
+command = ["bun", "update"]
+
+[[task]]
 name = "packages"
 when = "bun.lock"
 command = ["bun", "pm", "ls"]
@@ -268,6 +294,11 @@ command = ["bun", "add"]
 name = "remove"
 when = "bun.lockb"
 command = ["bun", "remove"]
+
+[[task]]
+name = "update"
+when = "bun.lockb"
+command = ["bun", "update"]
 
 [[task]]
 name = "packages"
@@ -316,6 +347,11 @@ when = "package.json"
 command = ["npm", "uninstall"]
 
 [[task]]
+name = "update"
+when = "package.json"
+command = ["npm", "update"]
+
+[[task]]
 name = "packages"
 when = "package.json"
 command = ["npm", "ls"]
@@ -358,6 +394,11 @@ command = ["deno", "add"]
 name = "remove"
 when = "deno.lock"
 command = ["deno", "remove"]
+
+[[task]]
+name = "update"
+when = "deno.lock"
+command = ["deno", "update"]
 
 [[task]]
 name = "outdated"

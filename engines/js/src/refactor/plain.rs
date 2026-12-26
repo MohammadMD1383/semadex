@@ -101,7 +101,7 @@ impl Words {
             }
             let bare = before.trim_end_matches(['\'', '"', '`']).trim_end_matches('[').trim_end_matches('.');
             let of_all = |w: &&str| bare.ends_with(*w);
-            if settings || set && ["window", "global", "globalThis", "self", "root", "exports"].iter().any(|w| of_all(&w)) || ["(global, ", "(globalThis, ", "(window, ", "(self, "].iter().any(|w| of_all(&w)) {
+            if settings || set && ["window", "global", "globalThis", "self", "root", "exports"].iter().any(&of_all) || ["(global, ", "(globalThis, ", "(window, ", "(self, "].iter().any(of_all) {
                 self.global.insert(h);
             }
         }
@@ -168,7 +168,7 @@ fn severity_of_member(f: &mut File, at: &std::ops::Range<usize>, typo: bool, wor
     if symbol.flags().intersects(SymbolFlags::ObjectLiteral) {
         // One that is built up piece by piece starts as `let`, or gets its keys from somewhere.
         let name = Some(of).filter(|o| o.kind() == Kind::Identifier).map(|o| f.slice(o))?;
-        let constant = f.checker.get_symbol_at_location_exported(of).is_some_and(|s| s.declarations().first().is_some_and(|d| ast::get_combined_node_flags(*d).intersects(tsrs_ast::NodeFlags::Const)));
+        let constant = f.checker.get_symbol_at_location_exported(of).map(|s| f.checker.skip_alias(s)).is_some_and(|s| s.declarations().first().is_some_and(|d| ast::get_combined_node_flags(*d).intersects(tsrs_ast::NodeFlags::Const)));
         if !constant || words.is_open(name) || f.text.contains(&format!("{name}[")) {
             return None;
         }
@@ -232,6 +232,11 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
             if dynamic || BROUGHT.contains(&word) || names.contains(&word) || f.text.contains(&asked) || words().is_global(word, script, &here) {
                 continue;
             }
+        }
+        // `module.exports = main; module.exports.more = ..`, of which TypeScript sees the first only.
+        let required = || super::node_at(f, &at).and_then(|n| n.parent()).is_some_and(|p| p.kind() == Kind::BindingElement);
+        if rule == "named" && words().is_member(word) && required() {
+            continue;
         }
         let severity = match rule {
             "no-undef" if script => 2,
