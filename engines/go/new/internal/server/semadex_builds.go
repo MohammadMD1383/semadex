@@ -455,7 +455,9 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				}
 				ds = withoutUnknownC(ctx, other, mp, withoutClashes(ctx, other, mp, notMeant(ctx, snapshot, other, mp, ds)))
 				for _, d := range ds {
-					if d.Severity != protocol.SeverityError || onPurpose(d) {
+					// A tag that we choose can also bring files of a library, such as programs that write its tables.
+					library := mp == nil && strings.Contains(d.Message, "found packages ") && len(other.View().SemadexChosenTags()) > 0
+					if d.Severity != protocol.SeverityError || onPurpose(d) || library {
 						continue
 					}
 					here := *d

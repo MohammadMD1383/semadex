@@ -33,21 +33,30 @@ func machineMemory() int64 {
 		return 0
 	}
 	total := kb << 10
-	// The groups around ours can have a limit too.
-	own, _ := os.ReadFile("/proc/self/cgroup")
-	_, group, _ := strings.Cut(string(own), "0::")
-	group, _, _ = strings.Cut(group, "\n")
-	for {
-		text, err := os.ReadFile("/sys/fs/cgroup" + group + "/memory.max")
-		if n, bad := strconv.ParseInt(strings.TrimSpace(string(text)), 10, 64); err == nil && bad == nil {
-			total = min(total, n)
+	// The groups around ours can have a limit too. Older systems have a tree of groups for memory alone.
+	groups, _ := os.ReadFile("/proc/self/cgroup")
+	for line := range strings.Lines(string(groups)) {
+		kind, group, _ := strings.Cut(strings.TrimPrefix(strings.TrimLeft(line, "0123456789"), ":"), ":")
+		group = strings.TrimSpace(group)
+		root, file := "/sys/fs/cgroup", "/memory.max"
+		if kind == "memory" {
+			root, file = "/sys/fs/cgroup/memory", "/memory.limit_in_bytes"
+		} else if kind != "" {
+			continue
 		}
-		i := strings.LastIndexByte(group, '/')
-		if i < 0 {
-			return total
+		for {
+			text, _ := os.ReadFile(root + group + file)
+			if n, err := strconv.ParseInt(strings.TrimSpace(string(text)), 10, 64); err == nil {
+				total = min(total, n)
+			}
+			i := strings.LastIndexByte(group, '/')
+			if i < 0 {
+				break
+			}
+			group = group[:i]
 		}
-		group = group[:i]
 	}
+	return total
 }
 
 func init() {
@@ -70,20 +79,26 @@ func limitFor(live, machine int64) int64 {
 	return max(memoryLimit, min(live+live/2+200<<20, machine/10*6))
 }
 
+// liveHeap returns how much memory was in use after the last garbage collection.
+func liveHeap() int64 {
+	live := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(live)
+	if live[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return int64(live[0].Value.Uint64())
+}
+
 // limitAfterGC sets the limit anew after each garbage collection.
 func limitAfterGC(machine int64) {
 	type sentinel struct{ _ *int } // with a pointer, so that it is not put together with others
 	limit := int64(memoryLimit)
 	var again func(*sentinel)
 	again = func(*sentinel) {
-		live := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
-		metrics.Read(live)
-		if live[0].Value.Kind() == metrics.KindUint64 {
-			// Setting it stops the program for a moment, so not for a small change.
-			if to := limitFor(int64(live[0].Value.Uint64()), machine); max(to-limit, limit-to) > 50<<20 {
-				limit = to
-				debug.SetMemoryLimit(limit)
-			}
+		// Setting it stops the program for a moment, so not for a small change.
+		if to := limitFor(liveHeap(), machine); max(to-limit, limit-to) > 50<<20 {
+			limit = to
+			debug.SetMemoryLimit(limit)
 		}
 		runtime.SetFinalizer(new(sentinel), again)
 	}

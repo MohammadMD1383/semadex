@@ -4,6 +4,7 @@ package semadex
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -418,6 +419,39 @@ func main() { os.Exit("") }
 		compare(t, checkAll(t, env), `
 android/main_android.go:5 cannot use "" (untyped string constant) as int value in argument to os.Exit
 ios/main.go:7 cannot use "" (untyped string constant) as int value in argument to os.Exit
+`)
+	})
+}
+
+// The go command loads nothing then, and one error says so instead of one for each import.
+func TestCheckWithoutTidyModule(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+
+require example.com/other v1.0.0
+-- go.work --
+go 1.99
+
+use .
+-- a/a.go --
+package a
+
+import "example.com/m/b"
+
+var A = b.B
+-- b/b.go --
+package b
+
+var B = (1
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, strings.Split(regexp.MustCompile(` \(running .*`).ReplaceAllString(strings.Join(checkAll(t, env), "\n"), ""), "\n"), `
+b/b.go:3 expected ')', found newline
+b/b.go:4 expected ';', found 'EOF'
+go.mod:1 go.work requires go >= 1.99
 `)
 	})
 }

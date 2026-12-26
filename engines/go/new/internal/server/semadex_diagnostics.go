@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
@@ -278,6 +279,11 @@ func moduleDiagnostics(ctx context.Context, snapshot *cache.Snapshot) (diagMap, 
 	if e := snapshot.InitializationError(); e != nil {
 		for uri, ds := range e.Diagnostics {
 			for _, d := range ds {
+				if _, said, ok := strings.Cut(d.Message, ": stderr: "); ok {
+					here := *d
+					here.Message = strings.TrimPrefix(strings.TrimSpace(said), "go: ")
+					d = &here
+				}
 				same := func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }
 				if !slices.ContainsFunc(all[uri], same) {
 					all[uri] = append(all[uri], d)
@@ -335,10 +341,8 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range modules {
-			if err := s.session.SemadexIn(ctx, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(ctx, snapshot, all) }); err != nil {
-				return nil, err
-			}
+		if err := s.diagnoseModules(ctx, modules, all); err != nil {
+			return nil, err
 		}
 	}
 	report := &protocol.WorkspaceDiagnosticReport{Items: []protocol.WorkspaceDocumentDiagnosticReport{}}
@@ -367,14 +371,104 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 	return report, nil
 }
 
+// diagnoseModules checks some modules at the same time: for a small one, most of the time goes by with
+// waiting for the go command. The memory for a large one would not do twice.
+func (s *server) diagnoseModules(ctx context.Context, modules []*cache.SemadexBuild, all diagMap) error {
+	const small = memoryLimit / 4
+	found := make([]diagMap, len(modules))
+	g, each := errgroup.WithContext(ctx)
+	done := make(chan struct{}, len(modules))
+	running := 0
+	for i, m := range modules {
+		for running > 0 && (running > runtime.GOMAXPROCS(0)/2 || liveHeap() > small) {
+			<-done
+			running--
+		}
+		if each.Err() != nil {
+			break
+		}
+		running++
+		g.Go(func() error {
+			defer func() { done <- struct{}{} }()
+			found[i] = make(diagMap)
+			return s.session.SemadexIn(each, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(each, snapshot, found[i]) })
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	for _, part := range found {
+		for uri, ds := range part {
+			have := all[uri]
+			for _, d := range ds {
+				if !slices.ContainsFunc(have, func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }) {
+					have = append(have, d)
+				}
+			}
+			all[uri] = have
+		}
+	}
+	return ctx.Err()
+}
+
 func (s *server) diagnoseAll(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
 	if err := s.diagnoseWorkspace(ctx, snapshot, all); err != nil {
+		return err
+	}
+	if nothing, err := diagnoseUnloaded(ctx, snapshot, all); nothing || err != nil {
 		return err
 	}
 	if err := diagnoseC(ctx, snapshot, all); err != nil {
 		return err
 	}
 	return s.diagnoseOtherBuilds(ctx, snapshot, all)
+}
+
+// diagnoseUnloaded deals with a project of which the go command loads nothing, such as when go.mod has
+// to be tidied first. One error says so, and the files have their syntax checked. To load them one by
+// one, as for a question about a single file, would take minutes and gigabytes.
+func diagnoseUnloaded(ctx context.Context, snapshot *cache.Snapshot, all diagMap) (bool, error) {
+	mps, err := snapshot.WorkspaceMetadata(ctx)
+	failed := snapshot.InitializationError()
+	mods := slices.DeleteFunc(snapshot.View().SemadexModFiles(), func(uri protocol.DocumentURI) bool {
+		return filepath.Base(uri.Path()) == "go.sum" || !exists(uri.Path())
+	})
+	if err != nil || len(mps) > 0 || failed == nil || len(mods) == 0 {
+		return false, err
+	}
+	if !slices.ContainsFunc(mods, func(uri protocol.DocumentURI) bool {
+		return slices.ContainsFunc(all[uri], func(d *cache.Diagnostic) bool { return d.Severity == protocol.SeverityError })
+	}) {
+		all[mods[0]] = append(all[mods[0]], &cache.Diagnostic{
+			URI: mods[0], Severity: protocol.SeverityError, Source: cache.ListError,
+			Message: "the go command loads nothing of this project: " + strings.TrimSpace(failed.MainError.Error()),
+		})
+	}
+	root := snapshot.View().Root().Path()
+	return true, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() {
+			name := d.Name()
+			mod := filepath.Join(path, "go.mod")
+			if path != root && (name == "vendor" || name == "node_modules" || ignoredByGo(name) || exists(mod) && !slices.Contains(mods, protocol.URIFromPath(mod))) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		uri := protocol.URIFromPath(path)
+		if _, done := all[uri]; done || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		fh, err := snapshot.ReadFile(ctx, uri)
+		if err != nil {
+			return nil
+		}
+		ds, err := outsideBuild(ctx, snapshot, fh, nil, false)
+		all[uri] = onlySyntax(ds)
+		return err
+	})
 }
 
 // diagnoseC reports on the C files that belong to packages.
