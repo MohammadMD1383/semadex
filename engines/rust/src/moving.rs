@@ -10,6 +10,7 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 pub mod module;
+mod opened;
 pub mod up;
 
 /// What has to be asked about the project.
@@ -22,6 +23,9 @@ pub trait Project {
     /// The root files of all targets in the package of a file, with the name each has in paths.
     fn targets(&self, file: &Path) -> Vec<(PathBuf, String)>;
     fn shown(&self, file: &Path) -> String;
+    fn exists(&self, file: &Path) -> bool {
+        file.is_file()
+    }
 }
 
 /// A module that is a file.
@@ -674,10 +678,10 @@ pub struct Edit {
 
 type Range2 = (usize, usize);
 
-/// The new texts of the files that change, and the file that is new.
+/// The new texts of the files that change, and the files that are new.
 pub struct Moved {
     pub edits: BTreeMap<PathBuf, Vec<Edit>>,
-    pub created: Option<(PathBuf, String)>,
+    pub created: Vec<(PathBuf, String)>,
 }
 
 /// What can be moved at a place: the name and the kind of the item.
@@ -799,13 +803,14 @@ impl Mover<'_> {
         }
         let mut out = Vec::new();
         let base = folder(file, m.path.is_empty() || file.ends_with("mod.rs"));
-        fn walk(items: &[syn::Item], file: &Path, base: &Path, given: &Path, m: &Module, out: &mut Vec<(PathBuf, Module)>) {
+        type Exists<'a> = &'a dyn Fn(&Path) -> bool;
+        fn walk(items: &[syn::Item], file: &Path, base: &Path, given: &Path, m: &Module, exists: Exists, out: &mut Vec<(PathBuf, Module)>) {
             for i in items {
                 if let syn::Item::Macro(x) = i
                     && let Some((mac, items)) = wrapped(x)
                 {
                     let from = out.len();
-                    walk(&items, file, base, given, m, out);
+                    walk(&items, file, base, given, m, exists, out);
                     for (_, c) in &mut out[from..] {
                         c.steps[m.steps.len()].cfg.insert(0, mac.clone());
                     }
@@ -819,7 +824,7 @@ impl Mover<'_> {
                 c.steps.push(Step { seen: Seen::of(&x.vis, &m.path), cfg, written: Some((file.to_owned(), (written.start, written.end))) });
                 c.path.push(name.clone());
                 match &x.content {
-                    Some((_, items)) => walk(items, file, &base.join(&name), &base.join(&name), &c, out),
+                    Some((_, items)) => walk(items, file, &base.join(&name), &base.join(&name), &c, exists, out),
                     None => {
                         let given_path = x.attrs.iter().find_map(|a| match &a.meta {
                             syn::Meta::NameValue(n) if n.path.is_ident("path") => match &n.value {
@@ -832,13 +837,13 @@ impl Mover<'_> {
                             Some(p) => vec![p],
                             None => vec![base.join(format!("{name}.rs")), base.join(&name).join("mod.rs")],
                         };
-                        out.extend(all.into_iter().find(|p| p.is_file()).map(|p| (p.canonicalize().unwrap_or(p), c)));
+                        out.extend(all.into_iter().find(|p| exists(p)).map(|p| (p.canonicalize().unwrap_or(p), c)));
                     }
                 }
             }
         }
         let s = &self.sources[file];
-        walk(&s.file.items, file, &base, file.parent().unwrap_or(file), m, &mut out);
+        walk(&s.file.items, file, &base, file.parent().unwrap_or(file), m, &|f| self.p.exists(f), &mut out);
         // `#![cfg(windows)]` at the head of a file.
         for (f, c) in &mut out {
             let of_file = |t: String| syn::parse_file(&t).map(|x| conditions_in(&x.attrs)).unwrap_or_default();
@@ -880,6 +885,14 @@ fn joined(path: &[String]) -> String {
 
 /// Moves the item whose name is at `at` to the module `to`: a file, or a path such as `crate::a::b`.
 pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> Result<Moved, String> {
+    let Some(o) = opened::Opened::needed(p, file, root, to, false)? else { return planned(p, file, at, root, to) };
+    let m = planned(&o, file, at, root, to)?;
+    let (edits, mut created) = o.back(m.edits);
+    created.extend(m.created);
+    Ok(Moved { edits, created })
+}
+
+fn planned(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> Result<Moved, String> {
     let mut m = Mover { p, sources: HashMap::new(), modules: HashMap::new(), edits: BTreeMap::new() };
     m.load(file)?;
     let from = m.module(file).ok_or("no target of its package includes this file")?;
@@ -1235,7 +1248,7 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         rest.insert(Edit { at: (at, at), text: within(&mine, &format!("{seen} use {here}::{name};\n{gap}")) });
     }
     let code = pieces.join("\n\n") + "\n";
-    let mut created = None;
+    let mut created = Vec::new();
     if let Some(parent) = parent {
         let mut text = String::new();
         for l in &needed {
@@ -1245,7 +1258,7 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         if !text.is_empty() {
             text += "\n";
         }
-        created = Some((target.clone(), text + &code));
+        created.push((target.clone(), text + &code));
         m.load(&parent)?;
         let (at, line) = declaration(&m.sources[&parent], target_module.path.last().expect("not the root"), &visibility, opened);
         let above = m.module(&parent);
@@ -1812,35 +1825,46 @@ fn declaration(s: &Source, name: &str, visibility: &Seen, opened: bool) -> (usiz
     }
 }
 
+/// The file that is meant: written as one, or as the path of a module.
+fn target_file(m: &mut Mover, from: &Module, root: &Path, to: &str) -> Result<PathBuf, String> {
+    let to = to.trim();
+    if to.ends_with(".rs") {
+        let target = root.join(to);
+        return Ok(target.canonicalize().unwrap_or(target));
+    }
+    let path: Vec<String> = to.split("::").map(str::to_owned).collect();
+    let good = path.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    let path = absolute(&path, &from.path)
+        .filter(|_| good)
+        .ok_or_else(|| format!("`{to}` is neither a file such as `src/cart.rs` nor a module such as `crate::cart`"))?;
+    // Down from the crate's root, as far as there are modules.
+    let mut at = (from.krate.clone(), Module { krate: from.krate.clone(), name: from.name.clone(), path: Vec::new(), steps: Vec::new() });
+    for n in 0..path.len() {
+        let next = m.children(&at.0.clone(), &at.1.clone()).into_iter().find(|(_, c)| c.path == path[..=n]);
+        let Some(next) = next else {
+            let mut new = folder(&at.0, at.1.path.is_empty() || at.0.ends_with("mod.rs"));
+            new.extend(&path[n..]);
+            return Ok(new.with_extension("rs"));
+        };
+        at = next;
+    }
+    Ok(at.0)
+}
+
+/// The module whose own modules have their files in a folder.
+fn holder(m: &mut Mover, file: &Path, from: &Module, dir: &Path) -> Option<(PathBuf, Module)> {
+    let candidates = [from.krate.clone(), dir.join("mod.rs"), dir.with_extension("rs"), file.to_owned()];
+    candidates.into_iter().filter(|c| m.p.exists(c)).collect::<Vec<_>>().into_iter().find_map(|c| {
+        let c = c.canonicalize().unwrap_or(c);
+        let p = m.module(&c)?;
+        (p.krate == from.krate && folder(&c, p.path.is_empty() || c.ends_with("mod.rs")) == dir).then_some((c, p))
+    })
+}
+
 /// The file, its module, and for a new one the file that has to declare it.
 fn destination(m: &mut Mover, file: &Path, from: &Module, root: &Path, to: &str) -> Result<(PathBuf, Module, Option<PathBuf>), String> {
-    let to = to.trim();
-    let target = if to.ends_with(".rs") {
-        root.join(to)
-    } else {
-        let path: Vec<String> = to.split("::").map(str::to_owned).collect();
-        let good = path.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_'));
-        let path = absolute(&path, &from.path)
-            .filter(|_| good)
-            .ok_or_else(|| format!("`{to}` is neither a file such as `src/cart.rs` nor a module such as `crate::cart`"))?;
-        // Down from the crate's root, as far as there are modules.
-        let mut at =
-            (from.krate.clone(), Module { krate: from.krate.clone(), name: from.name.clone(), path: Vec::new(), steps: Vec::new() });
-        for (n, name) in path.iter().enumerate() {
-            let next = m.children(&at.0.clone(), &at.1.clone()).into_iter().find(|(_, c)| c.path == path[..=n]);
-            match next {
-                Some(c) => at = c,
-                None if n + 1 == path.len() => {
-                    at.0 = folder(&at.0, at.1.path.is_empty() || at.0.ends_with("mod.rs")).join(format!("{name}.rs"));
-                    break;
-                }
-                None => return Err(format!("there is no module `{}`", joined(&path[..=n]))),
-            }
-        }
-        at.0
-    };
-    let target = target.canonicalize().unwrap_or(target);
-    if target.is_file() {
+    let target = target_file(m, from, root, to)?;
+    if m.p.exists(&target) {
         let module = m.module(&target).ok_or_else(|| format!("no target of the package includes {}", m.p.shown(&target)))?;
         if module.krate != from.krate {
             return Err(format!("{} belongs to another crate", m.p.shown(&target)));
@@ -1852,28 +1876,17 @@ fn destination(m: &mut Mover, file: &Path, from: &Module, root: &Path, to: &str)
         return Err(format!("`{name}` can't be the name of a module"));
     }
     let dir = target.parent().unwrap_or(root).to_owned();
-    let beside = dir.with_extension("rs");
-    let candidates = [from.krate.clone(), dir.join("mod.rs"), beside, file.to_owned()];
-    for c in candidates {
-        if !c.is_file() {
-            continue;
-        }
-        let c = c.canonicalize().unwrap_or(c);
-        let Some(p) = m.module(&c) else { continue };
-        if p.krate == from.krate && folder(&c, p.path.is_empty() || c.ends_with("mod.rs")) == dir {
-            m.load(&c)?;
-            // With a type of that name it gets along.
-            let is_mod = |at: usize| m.sources[&c].text[..at].trim_end().ends_with("mod");
-            if named(&m.sources[&c].file.items).into_iter().any(|(n, at, _)| n == name && is_mod(at)) {
-                return Err(format!("there is a module `{name}` already in {}", m.p.shown(&c)));
-            }
-            let mut module = p.clone();
-            module.steps.push(Step { seen: Seen::Below(p.path.clone()), cfg: Vec::new(), written: None });
-            module.path.push(name);
-            return Ok((target, module, Some(c)));
-        }
+    let (c, p) = holder(m, file, from, &dir).ok_or_else(|| format!("no module has its files in {}", m.p.shown(&dir)))?;
+    m.load(&c)?;
+    // With a type of that name it gets along.
+    let is_mod = |at: usize| m.sources[&c].text[..at].trim_end().ends_with("mod");
+    if named(&m.sources[&c].file.items).into_iter().any(|(n, at, _)| n == name && is_mod(at)) {
+        return Err(format!("there is a module `{name}` already in {}", m.p.shown(&c)));
     }
-    Err(format!("no module has its files in {}", m.p.shown(&dir)))
+    let mut module = p.clone();
+    module.steps.push(Step { seen: Seen::Below(p.path), cfg: Vec::new(), written: None });
+    module.path.push(name);
+    Ok((target, module, Some(c)))
 }
 
 #[cfg(test)]

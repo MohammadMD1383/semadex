@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -315,6 +316,32 @@ func TestSession(t *testing.T) {
 			}
 			c.ask("disconnect", map[string]any{"terminateDebuggee": true})
 		}
+	})
+	t.Run("core", func(t *testing.T) {
+		build := exec.Command("go", "test", "-c", "-gcflags=all=-N -l", "-o", "shop.exe", "./shop")
+		build.Dir = dir
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("%s", out)
+		}
+		crash := exec.Command("sh", "-c", "ulimit -c unlimited; ./shop.exe -test.run TestCrash")
+		crash.Dir, crash.Env = dir, append(os.Environ(), "GOTRACEBACK=crash")
+		crash.Run()
+		left, _ := filepath.Glob(filepath.Join(dir, "core*"))
+		if len(left) == 0 || runtime.GOOS != "linux" {
+			t.Skip("this system keeps no core file there")
+		}
+		c := start(t, program, dir, "dlv core ./shop.exe "+left[0])
+		stop := c.until("stopped")
+		frames := c.ask("stackTrace", map[string]any{"threadId": stop["threadId"], "levels": 50})["stackFrames"].([]any)
+		for _, f := range frames {
+			if f := f.(map[string]any); f["name"] == "shop.Crash" {
+				if r := c.ask("evaluate", map[string]any{"expression": "c", "frameId": f["id"]}); r["result"] != "*shop.Cart nil" {
+					t.Error(r)
+				}
+				return
+			}
+		}
+		t.Error(frames)
 	})
 	t.Run("log", func(t *testing.T) {
 		c := start(t, program, dir, "go test ./shop -run TestTotal", map[string]any{"line": 12, "logMessage": "price {item.Price}"})

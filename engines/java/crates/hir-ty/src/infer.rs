@@ -14,6 +14,12 @@ mod expr;
 mod pattern_scope;
 pub use pattern_scope::can_complete_normally;
 
+/// semadex: whether all supertypes of the class are known. When one is not, as
+/// without its library, a method found here may not be the one that is meant.
+pub fn hierarchy_is_resolved(db: &dyn Db, class: ClassId) -> bool {
+    expr::hierarchy_resolved(db, base_db::workspace(db), class)
+}
+
 use std::sync::Arc;
 
 use base_db::{Db, SourceFile};

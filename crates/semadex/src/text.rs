@@ -65,6 +65,11 @@ pub fn offset(text: &str, pos: &Value) -> usize {
             None => return text.len(),
         }
     }
+    in_line(text, start, col)
+}
+
+/// Byte offset of a UTF-16 column in the line that starts at `start`.
+fn in_line(text: &str, start: usize, col: usize) -> usize {
     let l = line(&text[start..], 0).unwrap_or("");
     let mut units = 0;
     for (i, c) in l.char_indices() {
@@ -91,13 +96,19 @@ pub fn find_word(line: &str, name: &str) -> Option<usize> {
 ///
 /// Engines write `\n`; a file with Windows line ends keeps those.
 pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
+    // A name in a large file can have thousands of places, so the lines are counted once.
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let offset = |pos: &Value| {
+        let (row, col) = (pos["line"].as_u64().unwrap_or(0) as usize, pos["character"].as_u64().unwrap_or(0) as usize);
+        starts.get(row).map_or(text.len(), |start| in_line(text, *start, col))
+    };
     let windows = text.find('\n').is_some_and(|at| text[..at].ends_with('\r'));
     let mut list: Vec<(usize, usize, usize, &str)> = edits
         .iter()
         .enumerate()
         .map(|(i, e)| {
             let r = &e["range"];
-            (offset(text, &r["start"]), offset(text, &r["end"]), i, e["newText"].as_str().unwrap_or(""))
+            (offset(&r["start"]), offset(&r["end"]), i, e["newText"].as_str().unwrap_or(""))
         })
         .collect();
     list.sort_by_key(|e| (e.0, e.1, e.2));

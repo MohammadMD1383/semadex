@@ -266,6 +266,18 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/ide-diagnostics/src/{typeck,language_level}.rs`: Java 26 and 27. Their only change to the language is in the
   preview of primitive types in patterns (JEP 530): constants are dominated by their value (`exact_constant`), and nothing
   follows a pattern that matches all. Also there: an `Integer` is never a `byte`.
+- `java/crates/ide-diagnostics/src/{mistakes,control,leaks,regexes}.rs` are new: about 40 inspections (issue 110), such as `remove(i)`
+  in a counting loop, a pattern that `Pattern` throws on, `return` in `finally`, files that are never closed. `collections.rs`
+  also looks at `StringBuilder`s and arrays, `ignored_results.rs` at files, paths, locks and collections. Lists, sets and maps of
+  different classes can be equal (`suspicious_calls.rs`), and a class with unknown supertypes says nothing about recursion.
+- `java/crates/hir-ty/src/method_resolution.rs`: when no overload takes `f(Map.of("a", 1))` as it stands, the one that fits by its
+  classes is asked for its type (`classes_fit`), not the first one in the text.
+- `kotlin/crates/ide/src/diagnostics/mistakes/` is new: 36 inspections (issue 110), the list is in `docs/spec/diagnostics.md`.
+- `kotlin/crates/hir-ty/src/infer/call.rs`: `f(*all)` isn't a call of an overload without `vararg`.
+  `members/overrides.rs`: what a superclass delegates (`: Connection by connection`) is implemented for its subclasses too.
+- `kotlin/crates/hir/src/lib.rs`: completion offers `Iterable<Int>.sum()` for a `List<Int>`, not the first `sum` there is.
+  `kotlin/editors/gradle/kotlin-analyzer.init.gradle`: a build without repositories or offline says which libraries it lacks.
+- `kotlin/crates/syntax/src/lib.rs`: a block below `val a = b` is a lambda of its own, not an argument of `b`.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 - `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
   resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at
@@ -336,7 +348,8 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
   Apache-2.0, Copyright Alexander Panasenko. It answers navigation, completion and rename from an
   index that rustc writes, so it is tied to one version of the compiler.
   `ridx.patch` adds: `workspace/symbol` for `name#` lists every kind of item, exact names first, where it
-  otherwise leaves functions out as soon as a type matches. A check that left a target without an index is
+  otherwise leaves functions out as soon as a type matches; `name#*` looks in libraries too. `derive(PartialEq)` leads to
+  that trait and not to the compiler's own markers, and tuples, `()` and closures are `Clone` and `Copy`. A check that left a target without an index is
   not repeated until something changed. `ridx/definitions` answers for many places of a file at once. `ridx/structuralReplace` can list its matches, looks into the arguments
   of macros such as `assert!`, ignores trailing commas, writes names of the standard library so that they
   resolve, and settles more names by the context file. It is also adapted to the version of Rust in `rust/toolchain`;

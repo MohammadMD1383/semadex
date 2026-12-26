@@ -49,6 +49,47 @@ whenever something it would need is `Unknown`, it stays silent.
 | `suspend-call` | error | a `suspend` function called outside a coroutine or another one (`ILLEGAL_SUSPEND_FUNCTION_CALL`) |
 | `invalid-construction` | error | an instance of an abstract class, an interface or an enum, or of an inner class without one of the class around it; an object called that has no `invoke` |
 | `unresolved-label` | error | `break`, `continue` or `return` to a label nothing around has, or outside a loop; `this` and `super` outside every class, extension and lambda |
+| `unused-expression` | lint | a statement whose value goes nowhere: a name, a literal, a comparison, arithmetic of numbers, `+ 3` on a line of its own, a lambda that nobody calls (also of `fun f() = { … }`); not the last one of a lambda or of a branch whose value is used |
+| `ignored-result` | lint | `sorted()`, `trim()`, `copy()` and the like as a statement, a sequence or flow that nothing reads; collections only where the class is Kotlin's or Java's own (another one may ask a database) |
+| `throwable-not-thrown` | lint | an exception created as a statement |
+| `deferred-result-unused` | lint | `async { }` as a statement |
+| `redundant-async` | lint | `async { }.await()` |
+| `blocking-in-suspend` | lint | `Thread.sleep` and `runBlocking` in a `suspend` function, not in a lambda there |
+| `self-assignment` | lint | `x = x`, `this.x = x` of the same property; not one with a setter |
+| `self-comparison` | lint | the same on both sides of a comparison, `&&` or `\|\|`; not of a `Double` (`x != x`), nor in `assert…(a == a)` |
+| `duplicate-condition` | lint | a condition that an `if` before it in the `else if` chain has |
+| `unused-private-member` | hint (unnecessary) | a private declaration whose name is nowhere else in the file, comments included; not one with an annotation or `operator` |
+| `unused-parameter` | hint (unnecessary) | a parameter that the function doesn't name; not where an override, an annotation, a reference `::f` or a body that is still `TODO()` explains it |
+| `equals-hash-code` | lint | `equals` without `hashCode`, or the other way round, and no superclass has it |
+| `covariant-equals` | lint | `equals(other: Point)` that overrides nothing |
+| `infinite-recursion` | lint | a function that calls itself whatever it is given, a getter that reads and a setter that writes its own property |
+| `array-equals` | lint | `==` or `equals` on two arrays |
+| `array-to-string` | lint | an array in a template, `println`, `toString()` or `hashCode()` |
+| `array-in-data-class` | lint | an array in the constructor of a data class without its own `equals` |
+| `empty-range` | lint | `10..0`, `xs.size - 1..0` |
+| `index-out-of-bounds` | lint | `for (i in 0..xs.size)` that reads `xs[i]` and doesn't ask for the size |
+| `remove-in-loop` | lint | `xs.removeAt(i)` in a loop that goes up over all places and goes on |
+| `modified-while-iterated` | lint | a collection changed in the `for` over it that goes on |
+| `destructuring-wrong-name` | lint | `val (last, first) = name` with the names of the data class at other places |
+| `invalid-regex` | lint | a pattern that `java.util.regex.Pattern` throws on; only on the JVM |
+| `suspicious-date-format` | lint | `YYYY`, `DD` or `mm` for the year, day or month |
+| `malformed-format-string` | lint | `format` with too few or too many values, or one its `%` throws on |
+| `mismatched-case` | lint | `s.uppercase() == "abc"` |
+| `inexact-decimal` | lint | `BigDecimal(0.1)` |
+| `random-cast` | lint | `Math.random().toInt()` |
+| `division-by-zero` | lint | `n / 0` and `n % 0` of whole numbers (`DIVISION_BY_ZERO`) |
+| `shift-out-of-range` | lint | `n shl 32` |
+| `overwritten-key` | lint | one constant key twice in `mapOf` |
+| `duplicate-element` | lint | one constant element twice in `setOf` |
+| `abrupt-finally` | lint | `return` or `throw` in `finally` |
+| `catch-rethrows` | lint | `catch (e: X) { throw e }` with no `catch` below it |
+| `sync-on-shared-value` | lint | `synchronized` on a text or a number |
+| `resource-not-closed` | lint | a file, socket or JDBC connection that is read from or written to where nothing can close it: `file.inputStream().readBytes()`, a local that is only read from |
+
+The rows from `unused-expression` on (`diagnostics/mistakes/`) are this
+fork's. Each goes by what inference recorded for the name: where a call may
+mean several declarations with different names, or none is known, nothing is
+said.
 
 A value *can't be null* when its type is a class or function type without
 `?`: after smart casts for a value that can't change (a `val`, a

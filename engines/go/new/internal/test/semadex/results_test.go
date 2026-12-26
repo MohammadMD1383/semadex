@@ -237,3 +237,82 @@ Added, or changed without harm (1):
 		}
 	})
 }
+
+func TestProfile(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- shop/shop.go --
+package shop
+
+import "strings"
+
+func Busy(n int) (sum int) {
+	for i := range n {
+		sum += len(strings.Repeat("ab", i%50))
+	}
+	return sum
+}
+-- shop/shop_test.go --
+package shop
+
+import "testing"
+
+func BenchmarkBusy(b *testing.B) {
+	for range b.N {
+		Busy(1000)
+	}
+}
+-- cmd/run/main.go --
+package main
+
+import (
+	"fmt"
+	"os"
+	"time"
+
+	"example.com/m/shop"
+)
+
+func main() {
+	switch os.Args[1] {
+	case "exit":
+		for begin := time.Now(); time.Since(begin) < 300*time.Millisecond; {
+			shop.Busy(1000)
+		}
+		os.Exit(3)
+	case "serve":
+		for {
+			shop.Busy(1000)
+		}
+	case "panic":
+		panic("no")
+	}
+	fmt.Println()
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		for _, test := range []struct {
+			args string
+			want []string
+		}{
+			{"./cmd/run exit", []string{"shop.Busy  shop/shop.go:5", "shop/shop.go:7  in shop.Busy", "main.main  cmd/run/main.go:11", "It ended with code 3", "make new objects"}},
+			{"cmd/run/main.go exit", []string{"shop.Busy  shop/shop.go:5"}},
+			{"--seconds 1 run ./cmd/run serve", []string{"shop.Busy  shop/shop.go:5"}},
+			{"test ./shop -bench Busy -benchtime 50ms", []string{"BenchmarkBusy", "shop.Busy  shop/shop.go:5"}},
+			{"./shop -bench=Busy -benchtime 50ms", []string{"shop.BenchmarkBusy  shop/shop_test.go:5"}},
+			{"./cmd/run panic", []string{"ended before it could write", "panic: no"}},
+			{"./shop", []string{"./shop is no program"}},
+			{"4711", []string{"serves net/http/pprof"}},
+		} {
+			text := shapeText(t, env, "profile", strings.Fields(test.args)...)
+			for _, want := range test.want {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s: want %q in\n%s", test.args, want, text)
+				}
+			}
+		}
+	})
+}

@@ -161,6 +161,25 @@ func render2(t *testing.T, text string) {
 	NoError(t, err)
 }
 
+type page struct {
+	t   *template.Template
+	err error
+}
+
+func load(text string) *page {
+	t, err := template.New("p").Parse(text)
+	return &page{t, err}
+}
+
+func TestLoaded(t *testing.T) {
+	if load("{{define").err == nil {
+		t.Fatal("no error")
+	}
+	if err := load("{{1}}").t.Execute(io.Discard, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func try(text string) error {
 	return template.Must(template.New("d").Parse(text)).Execute(io.Discard, User{})
 }
@@ -199,7 +218,103 @@ m_test.go:11 1
 m_test.go:14 2
 m_test.go:19 3
 m_test.go:20 4
-m_test.go:44 5
+m_test.go:63 5
+`)
+	})
+}
+
+// Several packages give their template to a function that makes it, and another executes it.
+func TestTemplateMaker(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/vt
+
+go 1.26
+-- tpl/t.go --
+package tpl
+
+import (
+	"strings"
+	"text/template"
+)
+
+type Opt func(*S) error
+
+func Template(raw string) Opt { return func(up *S) error { up.raw = raw; return nil } }
+
+type S struct {
+	raw  string
+	tmpl *template.Template
+}
+
+func New(opts ...Opt) (up S, err error) {
+	for _, o := range opts {
+		o(&up)
+	}
+	t, err := template.New("template").Parse(up.raw)
+	if err != nil {
+		return S{}, err
+	}
+	up.tmpl = t
+	return up, nil
+}
+
+func (up S) Generate(data any) (string, error) {
+	var b strings.Builder
+	err := up.tmpl.Execute(&b, data)
+	return b.String(), err
+}
+-- types/t.go --
+package types
+
+type Meta struct{ Display, Role string }
+-- a/a.go --
+package a
+
+import (
+	"example.com/vt/tpl"
+	"example.com/vt/types"
+)
+
+const def = ` + "`" + `x {{.Display}} {{.Rolle}}` + "`" + `
+
+type A struct{ p tpl.S }
+
+func (a *A) Init(s string) error {
+	if s == "" {
+		s = def
+	}
+	up, err := tpl.New(tpl.Template(s))
+	if err != nil {
+		return err
+	}
+	a.p = up
+	_, err = a.p.Generate(types.Meta{})
+	return err
+}
+
+func (a *A) New(m types.Meta) (string, error) { return a.p.Generate(m) }
+-- b/b.go --
+package b
+
+import "example.com/vt/tpl"
+
+const def = ` + "`" + `x {{.Type}}` + "`" + `
+
+type Meta struct{ Type string }
+
+func B() (string, error) {
+	up, err := tpl.New(tpl.Template(def))
+	if err != nil {
+		return "", err
+	}
+	return up.Generate(Meta{"x"})
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+a/a.go:8 b.Meta has no field or method Rolle
+a/a.go:8 types.Meta has no field or method Rolle
 `)
 	})
 }

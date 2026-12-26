@@ -23,6 +23,8 @@ struct Asked {
     /// The file in which the names of the pattern are read.
     at: Option<PathBuf>,
     apply: bool,
+    /// Placeholders and the types that they must have.
+    types: Vec<(String, String)>,
 }
 
 impl Asked {
@@ -33,6 +35,11 @@ impl Asked {
         while let Some(a) = all.next() {
             match *a {
                 "--at" => asked.at = Some(cwd.join(all.next().ok_or("`--at` needs a file")?)),
+                "--where" => {
+                    let what = all.next().and_then(|w| w.split_once('='));
+                    let (name, of) = what.ok_or("`--where` needs a placeholder and its type, such as `--where a=String`")?;
+                    asked.types.push((name.trim_start_matches('$').to_owned(), of.to_owned()));
+                }
                 "--apply" if replaces => asked.apply = true,
                 "--json" | "--yaml" => return Err(format!("`{a}` goes before the task: `semadex {a} run ..`")),
                 a if a.starts_with("--") => return Err(format!("no option `{a}`")),
@@ -44,6 +51,9 @@ impl Asked {
         if asked.pattern.contains("==>>") {
             return Err("write the pattern and what replaces it as two arguments, without `==>>`".into());
         }
+        if let Some((n, _)) = asked.types.iter().find(|(n, _)| !has(&asked.pattern, n)) {
+            return Err(format!("the pattern has no `${n}`"));
+        }
         if replaces {
             asked.replacement = Some(plain.next().ok_or("write what replaces it, such as '$a?'")?.to_owned());
         }
@@ -53,6 +63,49 @@ impl Asked {
         }
         Ok(asked)
     }
+}
+
+/// Whether a pattern has a placeholder of this name.
+fn has(pattern: &str, name: &str) -> bool {
+    pattern.split('$').skip(1).any(|p| p.strip_prefix(name).is_some_and(|rest| !rest.starts_with(text::is_name_char)))
+}
+
+/// Whether a type is the one that was asked for. `Vec` is any `Vec<..>`, and unless a reference is asked for, one to
+/// the type will do. Paths and lifetimes don't count.
+fn is_type(found: &str, asked: &str) -> bool {
+    let plain = |t: &str| -> String {
+        let mut out = String::new();
+        let mut rest = t.trim();
+        while let Some(c) = rest.chars().next() {
+            let end = match c {
+                // `'a `
+                '\'' => 1 + rest[1..].find(|c: char| !text::is_name_char(c)).unwrap_or(rest.len() - 1),
+                c if text::is_name_char(c) => rest.find(|c: char| !text::is_name_char(c)).unwrap_or(rest.len()),
+                c => c.len_utf8(),
+            };
+            let word = &rest[..end];
+            rest = &rest[end..];
+            if let Some(below) = rest.strip_prefix("::").filter(|_| c != '\'') {
+                rest = below;
+            } else if c == '\'' {
+                rest = rest.trim_start_matches([',', ' ']);
+            } else {
+                // Spaces only part words, as in `dyn Error`.
+                let parts = |s: &str| s.ends_with(text::is_name_char);
+                if !c.is_whitespace() || parts(&out) && rest.starts_with(text::is_name_char) {
+                    out += word;
+                }
+            }
+        }
+        out.replace("<>", "")
+    };
+    let (mut found, asked) = (plain(found), plain(asked));
+    if !asked.starts_with('&') {
+        while let Some(inner) = found.strip_prefix('&') {
+            found = inner.strip_prefix("mut ").unwrap_or(inner).to_owned();
+        }
+    }
+    found == asked || !asked.contains('<') && found.split_once('<').is_some_and(|(head, _)| head == asked)
 }
 
 /// The paths in a pattern, such as `Vec::new` in `Vec::new()`, without names of methods, fields and placeholders.
@@ -122,7 +175,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     // What was found with the names as they are in a file, where files differ.
     let mut readings: Vec<(PathBuf, Value)> = Vec::new();
     for (n, c) in contexts.into_iter().enumerate() {
-        let ask = json!({"rule": rule, "scope": null, "matches": true, "also": also, "textDocument": {"uri": text::uri(&c)}});
+        let ask = json!({"rule": rule, "scope": null, "matches": true, "types": asked.types.iter().map(|t| &t.0).collect::<Vec<_>>(), "also": also, "textDocument": {"uri": text::uri(&c)}});
         e.prepare(ridx, "ridx/structuralReplace", &ask)?;
         match ridx.request("ridx/structuralReplace", ask, LIMIT) {
             Ok(v) => {
@@ -162,9 +215,18 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
 
     let names_unknown: Vec<PathBuf> = found["unsure"].as_array().into_iter().flatten().filter_map(|u| text::path_of(u.as_str()?)).collect();
     let mut outside = BTreeSet::new();
+    let mut untyped: Vec<String> = Vec::new();
     let mut by_file: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
     for m in found["matches"].as_array_mut().map(std::mem::take).unwrap_or_default() {
         if let Some(f) = m["uri"].as_str().and_then(text::path_of).filter(|f| is_asked(f)) {
+            let known = |n: &str| m["types"][n].as_str().filter(|t| *t != "_" && *t != "{unknown}");
+            if asked.types.iter().any(|(n, of)| known(n).is_some_and(|t| !is_type(t, of))) {
+                continue;
+            }
+            if asked.types.iter().any(|(n, _)| known(n).is_none()) {
+                untyped.push(format!("{}:{}", shown(&f), m["range"]["start"]["line"].as_u64().unwrap_or(0) + 1));
+                continue;
+            }
             if m["indexed"] == json!(false) {
                 outside.insert(f.clone());
             }
@@ -179,6 +241,9 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
             let place = format!("{}:{line}:{column}", shown(f));
             let old = m["text"].as_str().unwrap_or("");
             let mut item = json!({"file": shown(f), "line": line, "column": column, "text": old});
+            if !asked.types.is_empty() {
+                item["types"] = m["types"].clone();
+            }
             if asked.replacement.is_none() {
                 lines.push(format!("{place}  {}", first_line(old)));
             } else if m["inside"] == json!(true) {
@@ -240,6 +305,14 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         0..=4 => all.join(", "),
         n => format!("{} and {} more files", all[..3].join(", "), n - 3),
     };
+    if !untyped.is_empty() {
+        let which = match untyped.len() {
+            0..=6 => untyped.join(", "),
+            n => format!("{} and {} more", untyped[..5].join(", "), n - 5),
+        };
+        missed += &format!(", and places where a type is not known: {which}");
+        answer["type_unknown"] = json!(untyped);
+    }
     if !names_unknown.is_empty() {
         let which = few(names_unknown.iter().map(|f| shown(f)).collect());
         missed += &format!(", and code like it in files that this build leaves out, where names can't be looked up: {which}");
@@ -276,5 +349,29 @@ mod tests {
         assert_eq!((a.pattern.as_str(), a.replacement.as_deref(), a.apply), ("$a.b()", Some("$a.c()"), true));
         assert!(Asked::read(&["$a.b()", "$a.c()"], false, Path::new("/")).unwrap_err().contains("single quotes"));
         assert!(Asked::read(&["$a.b()", "--apply"], false, Path::new("/")).is_err());
+        assert!(Asked::read(&["$ab.b()", "--where", "a=String"], false, Path::new("/")).is_err());
+        assert_eq!(
+            Asked::read(&["$ab.b()", "--where", "ab=String"], false, Path::new("/")).unwrap().types,
+            [("ab".into(), "String".into())]
+        );
+    }
+
+    #[test]
+    fn types_are_compared_as_they_are_meant() {
+        for (found, asked) in [
+            ("alloc::string::String", "String"),
+            ("&'a mut Vec<u32>", "Vec"),
+            ("&Vec<alloc::string::String>", "std::vec::Vec<String>"),
+            ("Box<dyn core::error::Error + Send>", "Box<dyn Error+Send>"),
+            ("&str", "str"),
+            ("&str", "&str"),
+            ("Cow<'static, str>", "Cow<str>"),
+            ("Token<'src>", "Token"),
+        ] {
+            assert!(is_type(found, asked), "{found} {asked}");
+        }
+        for (found, asked) in [("Option<String>", "String"), ("String", "&String"), ("Vec<u8>", "Vec<u32>"), ("&&str", "&str")] {
+            assert!(!is_type(found, asked), "{found} {asked}");
+        }
     }
 }

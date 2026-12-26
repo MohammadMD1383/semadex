@@ -28,10 +28,10 @@ const testsUsage = "use [FILE[:LINE]|FOLDER|NAME..] [--affected] [--since COMMIT
 
 // A testRun is one call of go test.
 type testRun struct {
-	dir    string // where it runs, always inside the module of the tests
-	where  []string
-	run    []string // regular expressions for -run, all if there are none
-	suite  []string // methods of testify suites
+	dir   string // where it runs, always inside the module of the tests
+	where []string
+	run   []string // regular expressions for -run, all if there are none
+	suite []string // methods of testify suites
 }
 
 type failedTestRun struct {
