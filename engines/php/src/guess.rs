@@ -26,6 +26,10 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
     {
         return results.iter().any(|r| follow(b, text, at, r, depth + 1));
     }
+    // A subclass can have another value for the constant.
+    if e.to_ascii_lowercase().strip_prefix("static::").is_some_and(|n| !n.is_empty() && n.chars().all(is_name)) {
+        return true;
+    }
     let first = last_name(&e[..e.find(|c: char| !is_name(c)).unwrap_or(e.len())]).1.to_ascii_lowercase();
     if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) {
         return false;
@@ -128,7 +132,11 @@ fn call(b: &Backend, before: &str, name: &str, given: impl FnOnce() -> bool) -> 
         let index = b.fqn_class_index().read();
         let mut all = index.values().flat_map(|c| c.methods.iter()).filter(|m| m.name.eq_ignore_ascii_case(name)).peekable();
         // One of a package that isn't there.
-        return all.peek().is_none() || all.any(|m| vague(m.native_return_type.as_ref().map(ToString::to_string)));
+        return all.peek().is_none()
+            || all.any(|m| {
+                let native = m.native_return_type.as_ref().map(ToString::to_string);
+                vague(native.clone()) || m.return_type.as_ref().is_some_and(|t| is_closer(&t.to_string(), native.as_deref().unwrap_or_default()))
+            });
     }
     if before.ends_with('$') {
         return true;
@@ -148,6 +156,13 @@ fn call(b: &Backend, before: &str, name: &str, given: impl FnOnce() -> bool) -> 
         depends
     };
     depends && given()
+}
+
+/// Whether the docblock names a class that the written type doesn't.
+fn is_closer(told: &str, written: &str) -> bool {
+    let classes = |t: &str| t.split(|c: char| !is_name(c) && c != '\\' && c != '$').filter(|w| w.starts_with(|c: char| c.is_uppercase() || c == '\\')).map(str::to_owned).collect::<Vec<_>>();
+    let written = classes(written);
+    !written.is_empty() && classes(told).iter().any(|c| !written.contains(c))
 }
 
 /// Looks backwards for what gave a variable its value: an assignment, a loop or a parameter.

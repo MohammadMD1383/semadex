@@ -365,7 +365,9 @@ uses the whole object. It also lists the packages in each
 PHP 7.4 to 8.6, with or without a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
-  depends on a value or on a type that only a docblock gives is a warning or an info.
+  depends on a value or on a type that only a docblock gives is a warning or an info. It knows the rules
+  for overriding methods, properties and constants, also those that only a newer PHP than yours has,
+  which are warnings.
 - `check` also finds code that runs but can't do what it was written for: a key, case or condition given
   twice, `=` where `===` was meant, a format or pattern that PHP can't read, an exception that is made
   and not thrown, an attribute in the wrong place, a value that nothing uses.
@@ -373,6 +375,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   on what is never null.
 - `check` knows how many arguments PHP's own functions and methods take, and tells constants that nothing
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
+- `doc array_map`, `doc 'DateTimeImmutable#modify'`, `refs`, `impl Countable` and `search` also
+  know what PHP and its extensions bring.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
 - `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
@@ -388,7 +392,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
   changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or
-  `--since main`, or that use the files you give, with the command for each test file. Calls are followed
+  `--since main`, or that use the files you give, or the line in `src/Cart.php:42`, with the command for
+  each test file. Calls are followed
   through interfaces, traits, callbacks and data providers, but not through data files that a test reads.
 - `run unused` lists classes, functions, methods, properties and constants that nothing uses, and those
   only tests use. What a library offers counts as used; `--public` lists that as well. What a string, a
