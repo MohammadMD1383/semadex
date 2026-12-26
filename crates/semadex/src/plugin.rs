@@ -39,6 +39,9 @@ pub struct EngineSpec {
     /// Extensions that others use too: such files belong to the engine only below one of `roots`.
     #[serde(default)]
     pub shared: Vec<String>,
+    /// Files name their package as in `package a.b` and lie in the folder `a/b` of a source root.
+    #[serde(default)]
+    pub packages: bool,
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,

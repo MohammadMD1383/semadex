@@ -6567,6 +6567,22 @@ fun branches(name: String): Boolean = when (name) { "a" -> "x"; else -> true }
     );
 }
 
+/// semadex: each call of a chain asked twice about the one before.
+#[test]
+fn a_long_chain_of_calls_is_checked_in_time() {
+    let chain = ".next()".repeat(40);
+    let chain_of_parts = ".part(1)".repeat(40);
+    let fixture = format!(
+        "//- /app/b/Use.kt\npackage b\nclass Step<T> {{ fun next(): Step<T> = this; fun <A> part(a: A): Step<T> = this; val size = 1 }}\nfun use(step: Step<Int>): String = step{chain}.size\nfun parts(step: Step<Int>): String = step{chain_of_parts}.next().size\n"
+    );
+    check_errors(
+        &fixture,
+        expect![[
+            r#"[return-type-mismatch] 3: Return type mismatch: expected `String`, actual `Int`"#
+        ]],
+    );
+}
+
 #[test]
 fn what_well_known_projects_write_is_right() {
     let cases = [

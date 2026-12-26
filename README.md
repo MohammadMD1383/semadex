@@ -163,6 +163,9 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   - turns a boolean around, and deletes what nothing uses.
 
   Each says why when it refuses, for example where Kotlin code uses the declaration.
+- `rename OLD_PATH NEW_PATH` moves a file or folder with its `package` line and every import. For Java it refuses
+  and lists the places that could no longer see each other. `rename com.shop.cart basket` renames a package of
+  Java and Kotlin, with the ones below it and its folders in all source roots.
 - A generated constructor can leave calls in other files without the one they need; `fixes --apply`
   lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.

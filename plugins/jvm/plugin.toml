@@ -17,6 +17,7 @@ notes = [
 id = "java"
 command = ["{plugin}/bin/java-analyzer"]
 languages = { java = "java" }
+packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
 exclude = ['/src/[^/]+/resources/']
@@ -29,6 +30,7 @@ stubs = { from = "kotlin", request = "semadex/javaStubs", files = ["kt"] }
 id = "kotlin"
 command = ["{plugin}/bin/kotlin-analyzer"]
 languages = { kt = "kotlin", kts = "kotlin" }
+packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties"]
 exclude = ['/src/[^/]+/resources/']

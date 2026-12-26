@@ -1085,18 +1085,26 @@ impl Call<'_> {
                 c => plain.push(c),
             }
         }
-        let target = plain;
-        if target.exists() {
-            return Err(Error::usage(format!("{} already exists", self.ws.shown(&target))));
-        }
-        if !target.starts_with(&self.ws.root) {
-            return Err(Error::usage(format!("{} is outside the project", target.display())));
-        }
-        if target.starts_with(from) {
-            return Err(Error::usage("a folder can't move into itself"));
+        self.move_all(&[(from.to_owned(), plain)])
+    }
+
+    /// Moves files or folders together, so that what they use of each other goes along.
+    fn move_all(&self, pairs: &[(PathBuf, PathBuf)]) -> Result<Value> {
+        for (from, target) in pairs {
+            if target.exists() {
+                return Err(Error::usage(format!("{} already exists", self.ws.shown(target))));
+            }
+            if !target.starts_with(&self.ws.root) {
+                return Err(Error::usage(format!("{} is outside the project", target.display())));
+            }
+            if target.starts_with(from) {
+                return Err(Error::usage("a folder can't move into itself"));
+            }
         }
         let source = |p: &Path| self.ws.specs().any(|e| e.language_of(p).is_some());
-        let files = if from.is_dir() { session::walk(from, source) } else { vec![from.to_owned()] };
+        let inside = |from: &PathBuf| if from.is_dir() { session::walk(from, source) } else { vec![from.clone()] };
+        let files: Vec<PathBuf> = pairs.iter().flat_map(|(from, _)| inside(from)).collect();
+        let moving = |plan: Plan| pairs.iter().fold(plan, |plan, (from, to)| plan.moving(from, to));
         let mut sessions: Vec<Arc<Session>> = Vec::new();
         for f in files.iter().filter(|f| source(f)) {
             self.ws.session_for_known(f, &mut sessions)?;
@@ -1120,27 +1128,73 @@ impl Call<'_> {
         let place = |old: &Path, new: &Path| json!({"oldUri": text::uri(old), "newUri": text::uri(new)});
         let mut edit = Merged::default();
         for s in sessions.iter().filter(|s| can(s)) {
-            let mut moves = vec![place(from, &target)];
+            let mut moves: Vec<Value> = pairs.iter().map(|(from, to)| place(from, to)).collect();
             if let Some(dir) = s.stubs_dir.as_deref().filter(|_| s.spec.stubs.is_some()) {
-                let soon = Plan::from_workspace_edit(&edit.clone().into_workspace_edit())?.moving(from, &target);
+                let soon = moving(Plan::from_workspace_edit(&edit.clone().into_workspace_edit())?);
                 for f in files.iter().filter(|f| s.spec.language_of(f).is_none()) {
                     let stubs = stubs::moved(dir, f, &soon.after(f), &soon.text_after(f).unwrap_or_default());
                     moves.extend(stubs.iter().map(|(old, new)| place(old, new)));
                 }
             }
-            let answer = s.query("workspace/willRenameFiles", json!({"files": moves}))?;
+            // A refusal names files in full.
+            let inner = |e: Error| Error { message: e.message.replace(&format!("{}/", self.ws.root.display()), ""), ..e };
+            let answer = s.query("workspace/willRenameFiles", json!({"files": moves})).map_err(inner)?;
             // Each engine speaks for its own language.
             let foreign = |p: &Path| s.spec.language_of(p).is_none() && sessions.iter().any(|o| o.spec.language_of(p).is_some());
             edit.add(&answer, |u| !self.ws.is_stub_uri(u) && !u.as_str().and_then(text::path_of).is_some_and(|p| foreign(&p)))?;
         }
-        let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?.moving(from, &target);
-        self.finish_checked(plan, &sessions, &target)
+        let plan = moving(Plan::from_workspace_edit(&edit.into_workspace_edit())?);
+        self.finish_checked(plan, &sessions, &pairs[0].1)
+    }
+
+    /// The package that `at` stands for, by its name or by a place in a line `package a.b`: there `a` is the
+    /// package around `a.b`.
+    fn package_named(&self, at: &str) -> Option<String> {
+        let file = |p: &Path| self.ws.specs().any(|e| e.packages && e.language_of(p).is_some());
+        if at.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            let has = |p: &PathBuf| session::read(p).is_ok_and(|t| stubs::package_of(&t) == at);
+            return session::walk(&self.ws.root, file).iter().any(has).then(|| at.to_owned());
+        }
+        let place = self.ws.locate(at, self.cwd()).ok().filter(|p| file(&p.path))?;
+        let text = session::read(&place.path).ok()?;
+        let line = text.lines().nth(place.line)?;
+        let start = line.find(|c: char| !c.is_whitespace()).filter(|&i| line[i..].starts_with("package "))? + "package ".len();
+        let column = text::from_utf16(line, place.character);
+        let end = line[column..].find(|c: char| !c.is_alphanumeric() && c != '_' && c != '`').map_or(line.len(), |i| column + i);
+        (column >= start).then(|| line[start..end].chars().filter(|c| !c.is_whitespace() && *c != '`').collect())
+    }
+
+    /// Gives a package and those below it another name: its folders move, in every source root.
+    fn rename_package(&self, old: &str, to: &str) -> Result<Value> {
+        let new = if to.contains('.') { to.to_owned() } else { old.rsplit_once('.').map_or(to.to_owned(), |(above, _)| format!("{above}.{to}")) };
+        let folder = |package: &str| package.split('.').collect::<PathBuf>();
+        let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let file = |p: &Path| self.ws.specs().any(|e| e.packages && e.language_of(p).is_some());
+        for f in session::walk(&self.ws.root, file) {
+            let package = stubs::package_of(&session::read(&f)?);
+            if package.strip_prefix(old).is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.')) {
+                continue;
+            }
+            let dir = f.parent().unwrap_or(&self.ws.root);
+            let Some(root) = dir.to_str().and_then(|d| d.strip_suffix(folder(&package).to_str()?)).filter(|r| r.ends_with('/')) else {
+                return Err(Error::usage(format!("{} says `package {package}` but is not in a folder of that name; nothing was changed", self.ws.shown(&f))));
+            };
+            let pair = (Path::new(root).join(folder(old)), Path::new(root).join(folder(&new)));
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        pairs.sort();
+        self.move_all(&pairs)
     }
 
     fn rename(&self) -> Result<Value> {
         let to = self.need("to")?.to_owned();
         if let Some(from) = self.file_or_folder(self.need("at")?, &to) {
             return self.rename_file(&from, &to);
+        }
+        if let Some(package) = self.package_named(self.need("at")?) {
+            return self.rename_package(&package, &to);
         }
         let mut views = self.views()?.into_iter();
         let View { session: s, params: p, .. } = views.next().expect("the place itself");
