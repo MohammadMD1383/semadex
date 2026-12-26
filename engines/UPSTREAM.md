@@ -261,6 +261,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   the statements of a script are inferred, and one that `kotlin` runs is judged like other code.
 - `kotlin/crates/hir-ty/src/infer/call.rs`: a top-level property that is a function is called rather than a function of its
   name from further away (`val run = { n: Int -> n }`).
+- `java/crates/dap/src/{compiled,class_patch}.rs`: `evaluate` and conditions of breakpoints take all of Java. What the interpreter
+  can't do (lambdas, method references, `switch`, `try`, classes) goes into a copy of the source as a nested class, `javac`
+  compiles it, and the class is loaded into the program, with its uses of private members turned into `invokedynamic`.
 - `java/crates/dap/src/running.rs`: `attach` takes the `pid` of a JVM and finds the port of its debug agent.
 - `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
   imported, the sources and Kotlin classes of its modules are found by their folders.
