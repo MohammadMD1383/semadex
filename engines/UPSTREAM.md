@@ -39,8 +39,12 @@ List every change to engine code here, so upstream fixes can still be merged.
   What is extracted can be named, and "extract function" keeps what the code does: native types only
   where the source proves them (`extract_function/facts.rs`), a refusal where a value would get lost.
   The other extract and inline refactorings refuse too where a value might differ or a call be missed.
+  `make_static.rs`, `introduce_parameter.rs` and, next to "pull up", `push_down.rs` and
+  `move_member.rs` are ours. "Pull up" now says why it refuses, and refuses what `__CLASS__`, a static
+  variable or a hidden constructor would change.
   `code_actions/create_from_use.rs` creates what is used and not declared. `indexing/watch.rs`: a change on
   disk to an open file counts as its save, so the open files that depend on it are checked again.
+  A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
@@ -127,8 +131,11 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
 - [Rust Intelligence](https://github.com/alex09x/rust-intelligence) (`ridx`), after 0.5.2, MIT or
   Apache-2.0, Copyright Alexander Panasenko. It answers navigation, completion and rename from an
   index that rustc writes, so it is tied to one version of the compiler.
-  `ridx.patch` adds one thing: `workspace/symbol` for `name#` lists every kind of item, exact names
-  first, where it otherwise leaves functions out as soon as a type matches. To move to another version,
+  `ridx.patch` adds: `workspace/symbol` for `name#` lists every kind of item, exact names first, where it
+  otherwise leaves functions out as soon as a type matches. A check that left a target without an index is
+  not repeated until something changed. `ridx/structuralReplace` can list its matches, looks into the arguments
+  of macros such as `assert!`, ignores trailing commas, writes names of the standard library so that they
+  resolve, and settles more names by the context file. To move to another version,
   change the pin, `TOOLCHAIN` in `rust/src/main.rs` and `v` in `scripts/build-engines.sh` together.
 - [rust-analyzer](https://github.com/rust-lang/rust-analyzer) 2026-12-21, MIT or Apache-2.0. It makes
   the refactorings. The one from rustup is not used: it fails in projects that pin a toolchain

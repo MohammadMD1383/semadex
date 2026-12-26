@@ -58,7 +58,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, and `debug stop` lets that one go on.
+program that runs already, so far for Go and Node.js, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -68,8 +68,9 @@ Works for:
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
 - **PHP** and **Go**, see below.
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
-  maps, also in processes that the command starts, such as those of test runners. Not in worker
-  threads, Deno, Bun or browsers.
+  maps, also in processes that the command starts, and in worker threads, such as those of test
+  runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
+  afterwards; worker threads that run already are not seen. Not for Deno, Bun or browsers.
 
 ## Exit codes
 
@@ -132,12 +133,13 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 
 ## JavaScript and TypeScript projects
 
-These tasks answer for a whole project or package, in a second or two:
+These tasks answer for a whole project or package, all but `tests` in a second or two:
 
 | task | answers |
 |---|---|
 | `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
-| `affected-tests` | the test files that a change can break, the nearest first: of the files git shows as changed, since a commit (`--since`), or of files you name |
+| `affected-tests` | the test files that a change can break, the nearest first: of what git shows as changed, since a commit (`--since`), or of a file, or the function at `FILE:LINE`. It goes by function, so that one changed helper does not bring every test that loads its file |
+| `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -145,8 +147,9 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
-- Refactorings so far: rename, extract to a constant, function, method or type, inline a variable
-  or function, move declarations to another file, change a signature with all calls, turn its
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
+  interface (from a class), extract members to a new superclass or pull them up to the one there is,
+  take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
@@ -154,7 +157,7 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 30 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`. Nothing looks for
@@ -162,32 +165,45 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
   count; their configuration files do not. All other rules come from the project's own `lint` task.
-- Projects are loaded when they mention the name asked for. A usage in another project that only
-  uses a different name for it, through a re-export or a default import, can be missed.
 - A file that no `tsconfig.json` includes gets syntax errors only.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
 - `verify` needs a `tsconfig.json` in the project root and TypeScript installed. Without one,
   `semadex run packages/a:verify` checks one package.
-- Yarn Plug'n'Play, Vue, Svelte and Astro files are not read.
+- In Vue, Svelte, Astro and MDX files `refs` and `rename` find what is imported there, in scripts and
+  in markup. Everything that needs types is missing in them: checks, members, their own functions.
+- Yarn Plug'n'Play is not supported.
 
 ## PHP
 
-PHP 7.4 to 8.6, for projects with a `composer.json`.
+PHP 7.4 to 8.6, with or without a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
   depends on a value or on a type that only a docblock gives is a warning or an info.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
+- `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
+  Composer; each script in `composer.json` is a task too.
+- `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
+  changed since then. It needs PCOV or Xdebug.
+- `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells
+  what breaks callers and what breaks subclasses, and where your code uses it (`--used` for only
+  that). Types that only a comment gives are not compared.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+- A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
+  of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
 - `fixes` on a name that nothing declares creates the class, method, property, constant or function,
   with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
   type only where the source proves it, and refuses code it can't move without changing what it does.
+- `fixes` on a member also pushes it down to the subclasses, pulls a method up, makes it static, or
+  moves it: a static member, constant or function to the class that `--name` gives, an instance
+  method to the class of one of its parameters. "Introduce parameter" on a selected constant value
+  makes it the default of a new parameter.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
   reach the method too. Extracting a call can change the order of calls inside one statement.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
@@ -262,6 +278,14 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
+  `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
+  new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
+  folder after the pattern limits it, and `--at FILE` settles a name that means several things. Arguments of
+  `assert!`, `println!`, `vec!` and similar macros are searched, other macros are not.
+- `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
+  looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
+  as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a

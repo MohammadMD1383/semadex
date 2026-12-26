@@ -2,7 +2,7 @@
 
 use crate::compat::{Configs, WithAdded};
 use crate::uncovered::{self, Added};
-use crate::text;
+use crate::{renamed, text};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,8 @@ pub struct Projects {
     /// Every source file, and the configs that include it.
     files: Option<HashMap<PathBuf, Vec<PathBuf>>>,
     loaded: HashSet<PathBuf>,
+    /// There are Vue files or the like.
+    components: bool,
     /// The configs that the last look at the disk gave another content.
     changed: Vec<PathBuf>,
     /// Names whose projects are all loaded.
@@ -82,8 +84,8 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
     parsed?.parsed_config.compiler_options
 }
 
-fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
-    let (mut files, mut configs) = (HashMap::new(), Vec::new());
+fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, bool) {
+    let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), false);
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
@@ -91,6 +93,8 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
             configs.push(p);
         } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.contains(&x)) {
             files.insert(p, Vec::new());
+        } else {
+            components |= crate::graph::is_mixed(&p);
         }
     }
     let mut read: HashMap<PathBuf, Config> = HashMap::new();
@@ -108,7 +112,7 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added) {
         read.insert(c, config);
     }
     let added = uncovered::add(&mut files, &read, read_config);
-    (files, added)
+    (files, added, components)
 }
 
 fn mentions(text: &str, word: &str, whole: bool) -> bool {
@@ -122,11 +126,17 @@ fn mentions(text: &str, word: &str, whole: bool) -> bool {
 impl Projects {
     fn known(&mut self, root: &Path) -> &HashMap<PathBuf, Vec<PathBuf>> {
         self.files.get_or_insert_with(|| {
-            let (files, added) = scan(root);
+            let (files, added, components) = scan(root);
+            self.components = components;
             let before = crate::compat::replace(added.clone());
             self.changed.extend(before.changes(&added).into_iter().map(PathBuf::from));
             files
         })
+    }
+
+    pub fn has_components(&mut self, root: &Path) -> bool {
+        self.known(root);
+        self.components
     }
 
     /// Finds out about all projects, unless that is known. Gives the configs that tsrs has to read
@@ -148,6 +158,32 @@ impl Projects {
             .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole)))
             .map(|(f, _)| f.clone())
             .collect();
+        out.sort();
+        out
+    }
+
+    /// Files of projects that are not loaded yet and that know the export `word` by another name.
+    pub fn by_other_names(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
+        // A key that no name can have.
+        if word.is_empty() || !self.done.insert((format!("as {word}"), true)) {
+            return Vec::new();
+        }
+        self.known(root);
+        let files = self.files.as_ref().expect("just looked");
+        let open: Vec<&PathBuf> = files.iter().filter(|(_, owners)| !owners.iter().any(|o| self.loaded.contains(o))).map(|(f, _)| f).collect();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let texts = |want: &dyn Fn(&str) -> bool| {
+            let read = |f: &PathBuf| std::fs::read_to_string(f).ok().filter(|t| want(t)).map(|t| (f.clone(), t));
+            files.keys().filter_map(read).collect::<Vec<_>>()
+        };
+        let others = renamed::others(root, word, &texts);
+        if others == renamed::Others::default() {
+            return Vec::new();
+        }
+        let known = |t: &str| others.names.iter().any(|n| mentions(t, n, true)) || renamed::imports(t, &others.modules);
+        let mut out: Vec<PathBuf> = open.into_iter().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| known(&t))).cloned().collect();
         out.sort();
         out
     }

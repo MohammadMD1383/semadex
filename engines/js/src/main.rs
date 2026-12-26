@@ -7,6 +7,7 @@
 mod api;
 mod calls;
 mod commonjs;
+mod components;
 mod compat;
 mod debug;
 mod docs;
@@ -17,9 +18,11 @@ mod libraries;
 mod outline;
 mod projects;
 mod refactor;
+mod renamed;
 mod siblings;
 mod syntax;
 mod tasks;
+mod testing;
 mod text;
 mod uncovered;
 mod untyped;
@@ -296,6 +299,11 @@ impl Engine {
         }
     }
 
+    /// Whether there are files of frameworks that hold scripts.
+    pub fn has_components(&self) -> bool {
+        self.projects.lock().unwrap().has_components(self.root())
+    }
+
     /// Who uses what, over all projects, as the disk has them.
     pub fn graph(&self) -> graph::Graph {
         let files = self.projects.lock().unwrap().everything(self.root());
@@ -310,6 +318,7 @@ impl Engine {
             siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
             outline::without_closing_tags(self, all);
             untyped::usages(self, p, all)?;
+            components::usages(self, p, all)?;
         }
         Ok(found)
     }
@@ -351,6 +360,8 @@ impl Engine {
         let Some(t) = p["textDocument"]["uri"].as_str().and_then(|u| self.text(u)) else { return };
         let word = text::word_at(&t, text::offset(&t, &p["position"]));
         self.load_projects_with(word, true);
+        // Another project may know it by another name only.
+        self.load(|projects| projects.by_other_names(self.root(), word));
     }
 
     /// tsrs only searches projects that have an open file. Opens one file in each project that
@@ -359,9 +370,14 @@ impl Engine {
         if word.is_empty() {
             return;
         }
+        self.load(|projects| projects.mentioning(self.root(), word, whole));
+    }
+
+    /// Loads the projects of some files.
+    fn load(&self, files: impl FnOnce(&mut Projects) -> Vec<PathBuf>) {
         // Held throughout: two queries must not load the same projects side by side.
         let mut projects = self.projects.lock().unwrap();
-        for file in projects.mentioning(self.root(), word, whole) {
+        for file in files(&mut projects) {
             if projects.is_loaded(&file) {
                 continue;
             }

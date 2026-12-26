@@ -172,11 +172,18 @@ fn fill(v: &toml::Value, whole: &dyn Fn(&str) -> Option<serde_json::Value>, part
     }
 }
 
+/// Whether a folder has a file, or for `*.php` any file with that ending.
+fn holds(dir: &Path, when: &str) -> bool {
+    let Some(ending) = when.strip_prefix('*') else { return dir.join(when).exists() };
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.map(|f| f.file_name()).any(|name| name.to_string_lossy().ends_with(ending))
+}
+
 impl TaskSpec {
     /// The tasks this one stands for in a folder of a project. What says which build tool the
     /// project has, such as a lock file, can also be in the root.
     pub fn in_project(&self, root: &Path, dir: &Path) -> Vec<TaskSpec> {
-        if self.when.as_ref().is_some_and(|w| !dir.join(w).exists() && !root.join(w).exists()) {
+        if self.when.as_ref().is_some_and(|w| !holds(dir, w) && !holds(root, w)) {
             return Vec::new();
         }
         let Some(file) = &self.scripts else { return vec![self.clone()] };
@@ -304,6 +311,16 @@ pub fn discover() -> (Vec<Plugin>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_can_need_any_file_with_an_ending() {
+        let dir = std::env::temp_dir().join(format!("semadex-when-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.php"), "").unwrap();
+        assert!(holds(&dir, "*.php") && holds(&dir, "a.php"));
+        assert!(!holds(&dir, "*.js") && !holds(&dir.join("sub"), "*.php") && !holds(&dir.join("none"), "*.php"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_bundled_manifests_parse() {

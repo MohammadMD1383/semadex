@@ -693,3 +693,118 @@ fn what_is_missing_can_be_created() {
     assert_eq!(create("format("), None);
     assert_eq!(create("go(..."), None);
 }
+
+#[test]
+fn a_class_named_in_a_string_is_a_usage() {
+    let run = r#"<?php
+namespace App;
+$a = ['App\Mail\Mailer', 'App\\Mail\\Mailer', "\App\Mail\Mailer", 'App\Nope\Mailer', '~\d\w~'];
+call_user_func('App\Mail\Mailer::send');
+"#;
+    let mailer = "<?php\nnamespace App\\Mail;\nclass Mailer { static function send() {} }\n";
+    let mut e = Engine::new("strings", &[COMPOSER, ("src/Mail/Mailer.php", mailer), ("src/run.php", run)]);
+    assert!(e.check_all().iter().all(|(_, errors)| errors.is_empty()));
+    e.open("src/Mail/Mailer.php");
+    let uri = e.uri("src/Mail/Mailer.php");
+    let at = json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": 8}});
+    let mut ask = at.clone();
+    ask["context"] = json!({"includeDeclaration": false});
+    assert_eq!(e.ask("textDocument/references", ask).as_array().unwrap().len(), 4);
+    let mut ask = at;
+    ask["newName"] = json!("Post");
+    let edit = e.ask("textDocument/rename", ask).to_string();
+    for new in [r"App\\Mail\\Post", r"App\\\\Mail\\\\Post", r"\\\\App\\\\Mail\\\\Post"] {
+        assert!(edit.contains(&format!("\"newText\":\"{new}\"")), "{new}: {edit}");
+    }
+    assert!(!edit.contains("Nope"));
+}
+
+const MEMBERS: &str = "<?php
+namespace App;
+abstract class Base {
+    final public function run(int $x = 1): int { return $x + $this->step(); }
+    protected function step(): int { return 2; }
+    public function twice(): int { return $this->run(5) * 2; }
+    public function plain(int $x): int { return $x * 10; }
+    public static function of(self $b): string { return self::class . static::class; }
+    public static function make(): string { return self::NAME . \\strlen('a'); }
+    public const NAME = 'n';
+}
+class One extends Base { public $size = 3; }
+class Two extends Base {
+    public $k = 1;
+    public function join(One $one, int $n): int { return $one->size + $this->k + $n; }
+}
+class Tools {}
+function all(One $a, Two $b): string {
+    return $b->join($a, 2) . Base::make() . call_user_func('App\\Base::make') . constant('App\\Base::NAME');
+}
+";
+
+#[test]
+fn members_move_with_their_usages_or_not_at_all() {
+    let mut e = Engine::new("members", &[COMPOSER, ("src/members.php", MEMBERS)]);
+    e.open("src/members.php");
+    e.check_all();
+    let at = |what: &str, skip: usize| {
+        let at = MEMBERS.find(what).unwrap() + skip;
+        let start = MEMBERS[..at].rfind('\n').unwrap() + 1;
+        (MEMBERS[..at].matches('\n').count() as u32, (at - start) as u32)
+    };
+    let mut change = |from: (u32, u32), to: (u32, u32), title: &str, name: Option<&str>| {
+        refactor_range(&mut e, "src/members.php", from, to, title, name).map(|edits| edits.join("\n"))
+    };
+
+    let run = at("run(int", 0);
+    let pushed = change(run, run, "Push 'run'", None).unwrap();
+    assert_eq!(pushed.matches("final public function run(int $x = 1): int { return $x + $this->step(); }").count(), 2, "{pushed}");
+    assert!(pushed.contains("abstract public function run(int $x = 1): int;"), "{pushed}");
+
+    let plain = at("plain(", 0);
+    assert!(change(plain, plain, "Make 'plain' static", None).unwrap().ends_with(": static"));
+    let ten = at("10;", 0);
+    let introduced = change(ten, (ten.0, ten.1 + 2), "Introduce parameter", Some("factor")).unwrap();
+    assert!(introduced.contains("int $x, int $factor = 10") && introduced.contains(": $factor"), "{introduced}");
+
+    let make = at("make()", 0);
+    let moved = change(make, make, "Move 'make' to another class", Some("Tools")).unwrap();
+    assert!(moved.contains("return Base::NAME . \\strlen('a');"), "{moved}");
+    assert!(moved.contains(": Tools\n") && moved.contains(": App\\Tools"), "{moved}");
+    let name = at("NAME =", 0);
+    let moved = change(name, name, "Move 'NAME' to another class", Some("Tools")).unwrap();
+    assert_eq!(moved.matches(": Tools").count(), 1, "{moved}");
+    assert!(moved.contains(": App\\Tools"), "{moved}");
+    let of = at("of(self", 0);
+    let late = change(of, of, "Move 'of' to another class", Some("Tools")).unwrap_err();
+    assert!(late.contains("names `static`"), "{late}");
+
+    let join = at("join(One", 0);
+    let moved = change(join, join, "Move 'join' to 'One'", None).unwrap();
+    assert!(moved.contains("join(Two $two, int $n): int { return $this->size + $two->k + $n; }"), "{moved}");
+    assert!(moved.contains(": $a") && moved.contains(": $b"), "{moved}");
+}
+
+#[test]
+fn what_a_new_version_breaks_is_told_with_its_usages() {
+    let old = "<?php\nnamespace Acme;\ninterface Job { public function run(int $n); }\nclass Tool {\n    public function cut(string $a) {}\n    public function dig() {}\n}\n";
+    let new = "<?php\nnamespace Acme;\ninterface Job { public function run(int $n): void; }\nclass Tool {\n    public function cut(string $a, int $deep) {}\n}\n";
+    let used = "<?php\nnamespace App;\nclass Work implements \\Acme\\Job {\n    public function run(int $n) { (new \\Acme\\Tool)->cut('a'); }\n}\n";
+    let package = r#"{"name": "acme/tool", "autoload": {"psr-4": {"Acme\\": "src/"}}}"#;
+    let installed = r#"{"packages": [{"name": "acme/tool", "version": "1.0.0", "install-path": "../acme/tool", "autoload": {"psr-4": {"Acme\\": "src/"}}}]}"#;
+    let files = [
+        COMPOSER,
+        ("src/Work.php", used),
+        ("vendor/composer/installed.json", installed),
+        ("vendor/acme/tool/composer.json", package),
+        ("vendor/acme/tool/src/all.php", old),
+        ("new/composer.json", package),
+        ("new/src/all.php", new),
+    ];
+    let mut e = Engine::new("api-diff", &files);
+    let root = e.root.display().to_string();
+    let told = e.ask("semadex/task", json!({"task": "api-diff", "args": ["acme/tool", "new"], "cwd": root}));
+    let row = |name: &str, what: &str, used: &[&str]| json!({"name": name, "what": what, "used_in": used});
+    let callers = [row("Acme\\Tool::cut()", "needs one more argument, int $deep", &["src/Work.php:4"]), row("Acme\\Tool::dig()", "method is gone", &[])];
+    assert_eq!(told["data"]["breaks_callers"], json!(callers), "{told}");
+    assert_eq!(told["data"]["breaks_subclasses"], json!([row("Acme\\Job::run()", "returns void, was anything", &["src/Work.php:4"])]), "{told}");
+}

@@ -68,8 +68,197 @@ fn fixes(f: &mut File, code: i64, message: &str, n: P<Node>, range: Range<usize>
         4112 | 4113 | 4117 => one("Remove `override`", remove_override(f, n)),
         4114 | 4116 => one("Add `override`", add_override(f, n)),
         6133 | 6138 | 6192 | 6196 | 6198 | 6199 => unused(f, n, &range),
+        1064 => one("Return a `Promise`", promised(f, n)),
+        1361 | 1362 => one("Import or export it as a value", as_value(f, n)),
+        2304 | 2552 => {
+            let mut out = spelling(f, n, &range, message);
+            out.extend(declare_function(f, n));
+            out
+        }
+        2352 => one("Convert through `unknown`", through_unknown(f, n)),
+        2531..=2533 | 2721..=2723 | 18047..=18049 => only_when_there(f, &range),
+        2834 => one("Name the file with its ending", with_ending(f, n)),
+        4111 => one("Read it as `[\"..\"]`", as_element(f, n)),
+        7006 => as_called(f, n),
+        7027 => one("Remove what never runs", Some(vec![gone(f, &range)])),
+        7028 => one("Remove the unused label", unlabelled(f, n)),
         _ => spelling(f, n, &range, message),
     }
+}
+
+/// Code taken out, with its line when nothing else is on it.
+fn gone(f: &File, range: &Range<usize>) -> Edit {
+    let (start, end) = (f.line_start(range.start), f.line_end(range.end));
+    let alone = f.text[start..range.start].trim().is_empty() && f.text[range.end..end].trim().is_empty();
+    let next = f.text[end..].find('\n').map_or(f.text.len(), |i| end + i + 1);
+    Edit { at: if alone { start..next } else { range.clone() }, text: String::new() }
+}
+
+fn promised(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+    let t = ast::find_ancestor(n, |n| n.parent().is_some_and(|p| ast::is_function_like(p) && p.type_node() == Some(n)))?;
+    Some(vec![insert(f.start(t), "Promise<"), insert(f.end(t), ">")])
+}
+
+/// Takes the `type` away from the import of a name that is needed when the code runs.
+fn as_value(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+    let symbol = f.checker.get_symbol_at_location_exported(n)?;
+    let s = scope::declarations(f, symbol).find(|d| matches!(d.kind(), Kind::ImportSpecifier | Kind::ImportClause | Kind::NamespaceImport))?;
+    let without = |from: usize| {
+        let at = tsrs_scanner::skip_trivia(f.text, from as u32) as usize;
+        f.text[at..].starts_with("type").then(|| vec![Edit { at: at..tsrs_scanner::skip_trivia(f.text, at as u32 + 4) as usize, text: String::new() }])
+    };
+    let own = f.slice(s).starts_with("type ") && s.kind() == Kind::ImportSpecifier && s.name().is_some_and(|n| f.start(n) != f.start(s));
+    if own {
+        return without(f.start(s));
+    }
+    let whole = ast::find_ancestor(s, |n| n.kind() == Kind::ImportDeclaration)?;
+    let mut edits = without(f.start(whole) + "import".len())?;
+    // The others are types still, and some projects want that said.
+    for &o in super::moving::specifiers(whole).iter().filter(|o| **o != s) {
+        let name = o.name()?;
+        let value = f.checker.get_symbol_at_location_exported(name).map(|s| f.checker.skip_alias(s)).is_some_and(|s| s.flags().intersects(SymbolFlags::Value));
+        if !value {
+            edits.push(insert(f.start(o), "type "));
+        }
+    }
+    Some(edits)
+}
+
+fn through_unknown(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+    let e = ast::find_ancestor(n, |n| matches!(n.kind(), Kind::AsExpression | Kind::TypeAssertionExpression))?;
+    let at = match e.kind() {
+        Kind::AsExpression => return Some(vec![insert(f.end(e.expression()?), " as unknown")]),
+        _ => f.start(e.expression()?),
+    };
+    Some(vec![insert(at, "<unknown>")])
+}
+
+/// `a.b` where `a` may be missing.
+fn only_when_there(f: &mut File, range: &Range<usize>) -> Found {
+    let Some(mut n) = at(f, range) else { return Vec::new() };
+    while n.parent().is_some_and(|p| f.end(p) == range.end && f.start(p) >= range.start) {
+        n = n.parent().expect("just seen");
+    }
+    let Some(p) = n.parent().filter(|p| matches!(p.kind(), Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression) && p.expression() == Some(n)) else { return Vec::new() };
+    // `a?.b = 1` and `new a?.b()` are not allowed.
+    let mut top = p;
+    while let Some(up) = top.parent().filter(|u| matches!(u.kind(), Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression | Kind::NonNullExpression) && u.expression() == Some(top)) {
+        top = up;
+    }
+    if ast::is_write_access(top) || p.kind() == Kind::PropertyAccessExpression && p.name().is_some_and(ast::is_write_access) || top.parent().is_some_and(|u| matches!(u.kind(), Kind::NewExpression | Kind::TaggedTemplateExpression)) {
+        return Vec::new();
+    }
+    let at = f.end(n);
+    let edit = match p.kind() {
+        Kind::PropertyAccessExpression if f.text[at..].trim_start().starts_with('.') => {
+            let dot = at + f.text[at..].find('.').unwrap_or(0);
+            insert(dot, "?")
+        }
+        Kind::ElementAccessExpression | Kind::CallExpression => insert(at, "?."),
+        _ => return Vec::new(),
+    };
+    vec![(format!("Go on only when `{}` is there (`?.`)", f.slice(n)), vec![edit])]
+}
+
+fn as_element(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+    let p = n.parent().filter(|p| p.kind() == Kind::PropertyAccessExpression && p.name() == Some(n))?;
+    let object = f.end(p.expression()?);
+    let chain = if f.text[object..f.start(n)].contains("?.") { "?." } else { "" };
+    let quote = if f.text.matches('\'').count() > f.text.matches('"').count() { '\'' } else { '"' };
+    Some(vec![Edit { at: object..f.end(n), text: format!("{chain}[{quote}{}{quote}]", n.text()) }])
+}
+
+fn with_ending(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+    let n = if n.kind() == Kind::StringLiteral { n } else { return None };
+    let here = std::path::Path::new(f.file.file_name());
+    let base = here.parent()?.join(n.text());
+    let ts_too = f.program.options().allow_importing_ts_extensions.is_true();
+    let endings = [("ts", "js"), ("tsx", "js"), ("mts", "mjs"), ("cts", "cjs"), ("js", "js"), ("jsx", "jsx"), ("mjs", "mjs"), ("cjs", "cjs"), ("d.ts", "js")];
+    let found = |folder: &str| endings.iter().find(|(source, _)| std::path::PathBuf::from(format!("{}{folder}.{source}", base.display())).is_file());
+    let (folder, (source, made)) = ["", "/index"].iter().find_map(|x| Some((*x, found(x)?)))?;
+    let end = f.end(n) - 1;
+    let ending = if ts_too && *source != "d.ts" { source } else { made };
+    Some(vec![insert(end, format!("{folder}.{ending}"))])
+}
+
+fn unlabelled(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+    let l = ast::find_ancestor(n, |n| n.kind() == Kind::LabeledStatement)?;
+    Some(vec![Edit { at: f.start(l)..f.start(l.statement()), text: String::new() }])
+}
+
+/// The types that a parameter gets in this file.
+fn as_called(f: &mut File, n: P<Node>) -> Found {
+    let find = |f: &mut File| {
+        let p = ast::find_ancestor(n, |n| n.kind() == Kind::Parameter)?;
+        let name = p.name().filter(|n| n.kind() == Kind::Identifier && p.type_node().is_none())?;
+        let function = p.parent()?;
+        let i = super::project::own_parameters(function).iter().position(|o| *o == p)?;
+        let named = function.name().or_else(|| ast::walk_up_parenthesized_expressions(function.parent()).and_then(|v| v.name()))?;
+        let symbol = f.checker.get_symbol_at_location_exported(named)?;
+        let mut types: Vec<P<Type>> = Vec::new();
+        for u in f.checker.get_references_to_symbol_in_file(f.file, symbol) {
+            let Some(call) = super::project::call_of(u) else { continue };
+            // `new A` has no list.
+            if call.argument_list().is_none() {
+                continue;
+            }
+            let Some(&a) = call.arguments().get(i) else { continue };
+            if a.kind() == Kind::SpreadElement {
+                return None;
+            }
+            let t = f.checker.get_type_at_location(a);
+            let t = wide(f, t);
+            if t.flags().intersects(TypeFlags::Any) {
+                return None;
+            }
+            if !types.contains(&t) {
+                types.push(t);
+            }
+        }
+        let mut imports = Vec::new();
+        let texts = types.into_iter().map(|t| written(f, t, function, &mut imports)).collect::<Option<Vec<_>>>().filter(|t| !t.is_empty() && t.len() < 5)?;
+        let text = texts.iter().map(|t| if t.contains("=>") && texts.len() > 1 { format!("({t})") } else { t.clone() }).collect::<Vec<_>>().join(" | ");
+        let bare = f.start(function) == f.start(p) && function.kind() == Kind::ArrowFunction;
+        let mut edits = vec![insert(f.end(name), if bare { format!(": {text})") } else { format!(": {text}") })];
+        if bare {
+            edits.push(insert(f.start(p), "("));
+        }
+        edits.extend(import_edit(f, &imports));
+        Some((format!("Give `{}` the type `{text}`, as calls here do", name.text()), edits))
+    };
+    find(f).into_iter().collect()
+}
+
+/// A function for a call of one that does not exist.
+fn declare_function(f: &mut File, n: P<Node>) -> Option<(String, Vec<Edit>)> {
+    let call = n.parent().filter(|c| c.kind() == Kind::CallExpression && c.expression() == Some(n) && n.kind() == Kind::Identifier)?;
+    let statement = ast::find_ancestor(call, |s| s.parent() == Some(f.file.as_node()))?;
+    let mut imports = Vec::new();
+    let mut parameters: Vec<String> = Vec::new();
+    for (i, &a) in call.arguments().iter().enumerate() {
+        if a.kind() == Kind::SpreadElement {
+            return None;
+        }
+        let known = |name: &str| parameters.iter().any(|p| p.split(':').next() == Some(name));
+        let name = if a.kind() == Kind::Identifier && a.text() != "undefined" && !known(a.text()) { a.text().to_owned() } else { format!("arg{i}") };
+        let t = f.checker.get_type_at_location(a);
+        let t = wide(f, t);
+        let text = if f.js { None } else { Some(written(f, t, statement, &mut imports).unwrap_or_else(|| "unknown".into())) };
+        parameters.push(text.map_or(name.clone(), |t| format!("{name}: {t}")));
+    }
+    let awaited = call.parent().is_some_and(|p| p.kind() == Kind::AwaitExpression);
+    let value = if awaited { call.parent()? } else { call };
+    let returned = if value.parent().is_some_and(|p| p.kind() == Kind::ExpressionStatement) { "void".to_owned() } else { wanted(f, value, statement, &mut imports).unwrap_or_else(|| "unknown".into()) };
+    let returned = match (f.js, awaited) {
+        (true, _) => String::new(),
+        (_, true) => format!(": Promise<{returned}>"),
+        _ => format!(": {returned}"),
+    };
+    let word = if awaited { "async function" } else { "function" };
+    let at = f.end(statement);
+    let mut edits = vec![insert(at, format!("\n\n{word} {}({}){returned} {{\n{}{TODO}{}\n}}", n.text(), parameters.join(", "), f.unit, f.semi))];
+    edits.extend(import_edit(f, &imports));
+    Some((format!("Declare function `{}`", n.text()), edits))
 }
 
 // Names
@@ -183,7 +372,7 @@ fn member(n: P<Node>) -> Option<P<Node>> {
     ast::find_ancestor(n, |n| n.parent().is_some_and(ast::is_class_like) || n.kind() == Kind::Parameter && n.modifiers().is_some())
 }
 
-fn add_override(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+pub fn add_override(f: &File, n: P<Node>) -> Option<Vec<Edit>> {
     let m = member(n)?;
     // `readonly`, `async` and `accessor` come after it.
     let later = |k: Kind| matches!(k, Kind::ReadonlyKeyword | Kind::AsyncKeyword | Kind::AccessorKeyword);
