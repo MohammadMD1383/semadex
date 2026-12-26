@@ -81,7 +81,7 @@ pub fn references(e: &Engine, p: &Value) -> Answer {
 }
 
 /// Where a rename edits a file, whichever of the two forms of `WorkspaceEdit` it uses.
-fn edited(edit: &Value) -> Vec<Value> {
+pub fn edited(edit: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let mut add = |uri: &Value, edits: &Value| {
         out.extend(edits.as_array().into_iter().flatten().map(|t| json!({"uri": uri, "range": t["range"]})));

@@ -1315,3 +1315,93 @@ fn a_package_is_known_by_its_declarations() {
     let r = e.answer("semadex/task", json!({"task": "package-api", "args": ["nothing"], "cwd": "/"}));
     assert!(r["error"]["message"].as_str().unwrap().contains("not installed"), "{r}");
 }
+
+/// Applies the edits of a move and gives the lines that changed.
+fn moved(e: &mut Engine, from: &str, to: &str) -> Vec<String> {
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": [{"oldUri": e.uri(from), "newUri": e.uri(to)}]}));
+    let mut out = Vec::new();
+    for d in edit["documentChanges"].as_array().into_iter().flatten() {
+        let file = d["textDocument"]["uri"].as_str().unwrap().strip_prefix(&e.uri("")).unwrap().to_owned();
+        let text = std::fs::read_to_string(e.root.join(&file)).unwrap();
+        for c in d["edits"].as_array().unwrap() {
+            let line = c["range"]["start"]["line"].as_u64().unwrap() as usize;
+            let (a, b) = (c["range"]["start"]["character"].as_u64().unwrap() as usize, c["range"]["end"]["character"].as_u64().unwrap() as usize);
+            out.push(format!("{file}:{} {} -> {}", line + 1, &text.lines().nth(line).unwrap()[a..b], c["newText"].as_str().unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn imports_follow_a_moved_file_or_folder() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "allowJs": true, "types": [], "paths": {"@/*": ["./src/*"]}}}"#),
+        ("src/a.ts", "import { b } from './lib/b'\nimport './look.css'\nexport const a = b\n"),
+        ("src/look.css", ""),
+        ("src/lib/b.ts", "import { c } from './c'\nexport const b = c\n"),
+        ("src/lib/c.ts", "export const c = 1\n"),
+        ("src/lib/b.test.ts", "import { b } from '@/lib/b'\ndeclare const vi: any\nvi.mock('./c', () => ({ c: 2 }))\nvi.mock('@/lib/c')\nnew URL('./c.ts', import.meta.url)\nb\n"),
+        ("src/old.js", "const { b } = require('./lib/b')\nmodule.exports = b\n"),
+        ("src/A.vue", "<script setup>\nimport { b } from './lib/b'\nimport { c } from '@/lib/c'\n</script>\n<template><img src=\"./look.css\"></template>\n"),
+        ("src/main.ts", "import A from './A.vue'\nA\n"),
+    ]);
+    assert_eq!(moved(&mut e, "src/lib/c.ts", "src/other/d.ts"), [
+        "src/A.vue:3 @/lib/c -> @/other/d",
+        "src/lib/b.test.ts:3 ./c -> ../other/d",
+        "src/lib/b.test.ts:4 @/lib/c -> @/other/d",
+        "src/lib/b.test.ts:5 ./c.ts -> ../other/d.ts",
+        "src/lib/b.ts:1 ./c -> ../other/d",
+    ]);
+    assert_eq!(moved(&mut e, "src/lib", "src/deep/er"), [
+        "src/A.vue:2 ./lib/b -> ./deep/er/b",
+        "src/A.vue:3 @/lib/c -> @/deep/er/c",
+        "src/a.ts:1 ./lib/b -> ./deep/er/b",
+        "src/lib/b.test.ts:1 @/lib/b -> @/deep/er/b",
+        "src/lib/b.test.ts:4 @/lib/c -> @/deep/er/c",
+        "src/old.js:1 ./lib/b -> ./deep/er/b",
+    ]);
+    assert_eq!(moved(&mut e, "src", "code"), ["tsconfig.json:1 ./src/* -> ./code/*"]);
+    assert_eq!(moved(&mut e, "src/A.vue", "src/ui/B.vue"), [
+        "src/A.vue:2 ./lib/b -> ../lib/b",
+        "src/A.vue:5 ./look.css -> ../look.css",
+        "src/main.ts:1 ./A.vue -> ./ui/B.vue",
+    ]);
+    assert_eq!(moved(&mut e, "src/look.css", "src/ui/look.css"), ["src/A.vue:5 ./look.css -> ./ui/look.css", "src/a.ts:2 ./look.css -> ./ui/look.css"]);
+}
+
+#[test]
+fn what_tsrs_leaves_out_follows_a_move_too() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "jsx": "react-jsx", "types": []}}"#),
+        ("package.json", "{\n  \"name\": \"me\",\n  \"exports\": {\"./more\": \"./lib/a/more.ts\"}\n}\n"),
+        ("user.ts", "import type { C } from 'me/more'\nexport type D = C\n"),
+        ("context.ts", "export interface Context { a: 1 }\n"),
+        ("jsx/jsx-runtime.ts", "export const jsx = 1\n"),
+        ("lib/more.ts", ""),
+        ("lib/a/more.ts", "import type { Context } from '../../context'\ndeclare module '../../context' {\n  interface Context { b: 2 }\n}\nexport type C = Context\n"),
+        ("lib/a/view.tsx", "/** @jsxImportSource ../../jsx */\nexport const v = 1\n"),
+    ]);
+    assert_eq!(moved(&mut e, "lib/a", "lib/b/c"), [
+        "lib/a/more.ts:1 ../../context -> ../../../context",
+        "lib/a/more.ts:2 ../../context -> ../../../context",
+        "lib/a/view.tsx:1 ../../jsx -> ../../../jsx",
+    ]);
+}
+
+#[test]
+fn a_check_does_not_depend_on_what_was_asked_before() {
+    let strict = |s: bool| format!(r#"{{"compilerOptions": {{"strict": {s}, "module": "esnext", "moduleResolution": "bundler", "types": []}}}}"#);
+    let mut e = Engine::on(&[
+        ("a/tsconfig.json", &strict(false)),
+        ("a/x.ts", "export const n: number = null\n"),
+        ("a/y.ts", "import { n } from './x'\nexport const m = n\n"),
+        ("b/tsconfig.json", &strict(true)),
+        ("b/z.ts", "import { n } from '../a/x'\nn\n"),
+    ]);
+    // Loads only the stricter project, which has `a/x.ts` as well.
+    e.at("textDocument/hover", "b/z.ts", "n", json!({}));
+    let r = e.ask("workspace/diagnostic", json!({}));
+    let errors: Vec<&Value> = r["items"].as_array().unwrap().iter().flat_map(|f| f["items"].as_array().unwrap()).filter(|d| d["severity"] == 1).collect();
+    assert_eq!(errors, Vec::<&Value>::new());
+}

@@ -11,6 +11,7 @@ $ semadex doc parseAnnotationWhere
 $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ semadex rename 'User#key' keyName --apply
+$ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify
 $ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test.ts
 ```
@@ -145,6 +146,10 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
+- `rename OLD_PATH NEW_PATH` corrects imports, `require`, `vi.mock` and the like, `new URL(.., import.meta.url)`,
+  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. Other settings that name the old
+  path, such as `package.json`, stay as they are; a note says where they are. A file that leaves its SvelteKit
+  app keeps its `$lib` imports.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
   take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
@@ -194,6 +199,9 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   and name the place, where a call might be missed: a value of unknown type, a computed name.
 - A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
   of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
+- `rename OLD_PATH NEW_PATH` moves a file or folder with its namespace, its class and every use, and
+  changes the paths in `require`, after `__DIR__` and in `composer.json`.
+  Names that a program puts together at run time are not found.
 - `fixes` on a name that nothing declares creates the class, method, property, constant or function,
   with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
