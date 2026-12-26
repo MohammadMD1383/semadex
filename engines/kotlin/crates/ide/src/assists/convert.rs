@@ -123,6 +123,7 @@ fn property(context: &Context<'_>) -> Option<Offer> {
         if names(value).any(|n| context.local(n).is_some()) {
             return Err("it uses a variable of the function".to_owned());
         }
+        super::extract::needs_only_its_class(context, value)?;
         let indent = context.indent(member.start_byte());
         let code = format!("private val {name} = {}\n\n{indent}", context.text(value));
         let start = super::first_byte(context, member);
@@ -257,6 +258,18 @@ fn inferred_type(context: &Context<'_>) -> Option<Offer> {
     let (place, Some(written), value) = typed(context)? else {
         return None;
     };
+    let is_strict = hir::compiler_options(context.db, context.source).explicit_api
+        != hir::WarningLevel::Disabled;
+    let declaration = at(context, &["function_declaration", "property_declaration"])?;
+    let is_local = declaration
+        .parent()
+        .is_some_and(|p| p.kind() == "statements");
+    if is_strict
+        && !is_local
+        && crate::diagnostics::explicit_api::is_public(declaration, context.parse.text())
+    {
+        return None;
+    }
     // Without it the type has to be the same.
     let (ty, _) = context.written(&context.type_of(value)?);
     let plain = |text: &str| text.split_whitespace().collect::<String>();

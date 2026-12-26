@@ -31,6 +31,33 @@ pub fn range(text: &str, start: usize, end: usize) -> Value {
     json!({"start": position(text, start), "end": position(text, end)})
 }
 
+/// Where each line begins, for many questions about one large text.
+pub struct Index<'a> {
+    text: &'a str,
+    lines: Vec<usize>,
+}
+
+impl<'a> Index<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Index { text, lines: std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect() }
+    }
+
+    pub fn offset(&self, pos: &Value) -> usize {
+        let line = pos["line"].as_u64().unwrap_or(0) as usize;
+        let Some(&start) = self.lines.get(line) else { return self.text.len() };
+        start + offset(&self.text[start..], &json!({"character": pos["character"]}))
+    }
+
+    pub fn position(&self, offset: usize) -> Value {
+        let line = self.lines.partition_point(|l| *l <= offset) - 1;
+        json!({"line": line, "character": self.text[self.lines[line]..offset].encode_utf16().count()})
+    }
+
+    pub fn range(&self, start: usize, end: usize) -> Value {
+        json!({"start": self.position(start), "end": self.position(end)})
+    }
+}
+
 pub fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }

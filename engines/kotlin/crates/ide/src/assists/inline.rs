@@ -6,8 +6,9 @@ use syntax::ast::kotlin::{FunctionValueParameters, PropertyDeclaration};
 use syntax::{SyntaxNode, TextRange};
 
 use super::{
-    Change, Changes, Context, Offer, ancestors, first_byte, insert, is_name, is_unqualified,
-    long_strings, names, not_in_java, overrides_unknown, reindented, replace, whole_lines,
+    Change, Changes, Context, Offer, ancestors, first_byte, insert, is_expression, is_name,
+    is_unqualified, long_strings, names, not_in_java, overrides_unknown, reindented, replace,
+    whole_lines,
 };
 use crate::diagnostics::TextEdit;
 use crate::references::{FileRange, SourceChange, is_written, references};
@@ -272,6 +273,37 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
         if !same_this(context, value, &there, node) {
             return Err("its value uses `this`, which is another object at a use".to_owned());
         }
+        let seen = there.scope_at(node).unwrap_or_default().locals;
+        for part in names(value) {
+            let Some((_, local)) = context.local(part) else {
+                continue;
+            };
+            let is_own = value
+                .byte_range()
+                .contains(&(local.name_range.start as usize));
+            let is_seen = seen.iter().any(|l| l.name_range == local.name_range);
+            // `class A(val end: Int)`: inside of the class it's the property of that name.
+            let is_property = is_unqualified(node)
+                && ancestors(part).any(|n| {
+                    n.kind() == "class_declaration"
+                        && n.byte_range().contains(&(used.range.start as usize))
+                        && has_unchanging_property(n, local.name_range)
+                })
+                && seen.iter().all(|l| l.name != local.name);
+            if !is_own && used.file == own && is_property {
+                continue;
+            }
+            if !is_own && !(is_seen && used.file == own) {
+                return Err(format!(
+                    "it uses `{}`, which isn't known at a use",
+                    local.name
+                ));
+            }
+        }
+        if effects && runs_apart(node, declaration) {
+            let why = "its value is computed by a call, which would then happen at another time";
+            return Err(why.to_owned());
+        }
         seen_from(context, [value], &there, node)?;
         let edit = put(node, code, is_atom(value));
         // `x.name` goes as a whole: the value doesn't need the object any more.
@@ -305,6 +337,40 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
     }
     changes.edit(own, removed(context, declaration));
     Ok(changes.finish())
+}
+
+/// Whether the constructor parameter with its name there is a `val` too.
+fn has_unchanging_property(class: SyntaxNode<'_>, name: TextRange) -> bool {
+    let constructor = syntax::named_children(class).find(|n| n.kind() == "primary_constructor");
+    let parameter = constructor
+        .into_iter()
+        .flat_map(syntax::descendants)
+        .filter(|n| n.kind() == "class_parameter")
+        .find(|n| n.byte_range().contains(&(name.start as usize)));
+    parameter
+        .into_iter()
+        .flat_map(syntax::named_children)
+        .any(|n| n.kind() == "binding_pattern_kind" && syntax::has_token(n, "val"))
+}
+
+/// Whether the code at a use runs at another time than a declaration, or more than once: in a
+/// function, a lambda or a loop that doesn't have the declaration.
+fn runs_apart(used: SyntaxNode<'_>, declaration: SyntaxNode<'_>) -> bool {
+    let around = declaration.parent();
+    ancestors(used).take_while(|n| Some(*n) != around).any(|n| {
+        matches!(
+            n.kind(),
+            "function_declaration"
+                | "anonymous_function"
+                | "lambda_literal"
+                | "getter"
+                | "setter"
+                | "secondary_constructor"
+                | "for_statement"
+                | "while_statement"
+                | "do_while_statement"
+        )
+    })
 }
 
 /// Whether a `this` in the code means the same object where it goes.
@@ -572,6 +638,97 @@ fn beside_object(
     Ok(out)
 }
 
+/// A lambda put where the function uses it: the code of the lambda, where the function calls it.
+fn lambda_at(
+    context: &Context<'_>,
+    there: &Context<'_>,
+    lambda: SyntaxNode<'_>,
+    used: SyntaxNode<'_>,
+) -> Result<TextEdit, String> {
+    let parent = used.parent().ok_or("isn't readable")?;
+    let is_called =
+        parent.kind() == "call_expression" && syntax::named_children(parent).next() == Some(used);
+    let head = syntax::named_children(lambda).find(|n| n.kind() == "lambda_parameters");
+    if !is_called {
+        // Its types come from what it is given to, or it says them itself.
+        let has_types = head.is_some_and(|head| {
+            let declared = syntax::named_children(head);
+            declared.count() == there.text(head).matches(':').count()
+        });
+        return match parent.kind() == "value_argument" || has_types {
+            true => Ok(put(used, there.text(lambda), true)),
+            false => Err("passes a lambda whose types wouldn't be known any more".to_owned()),
+        };
+    }
+    let suffix = syntax::named_children(parent).last();
+    let given: Vec<SyntaxNode<'_>> = suffix
+        .into_iter()
+        .flat_map(syntax::named_children)
+        .flat_map(|n| match n.kind() {
+            "value_arguments" => syntax::named_children(n).collect(),
+            _ => vec![n],
+        })
+        .filter_map(|n| match n.kind() {
+            "value_argument" => syntax::named_children(n).last(),
+            _ => Some(n),
+        })
+        .collect();
+    let statements = syntax::named_children(lambda).find(|n| n.kind() == "statements");
+    let mut statements = statements.into_iter().flat_map(syntax::named_children);
+    let only = statements.next().filter(|_| statements.next().is_none());
+    let labels =
+        |n: SyntaxNode<'_>| n.kind() == "jump_expression" && there.text(n).contains("return@");
+    let only = only.filter(|n| is_expression(*n) && !syntax::descendants(*n).any(labels));
+    let is_own = |n: SyntaxNode<'_>| {
+        let local = context.local(n);
+        local.is_none_or(|(_, local)| local.kind != LocalKind::Parameter)
+    };
+    // What it is given goes to where the lambda uses it, so it has to be a name or a number.
+    let simple = given.iter().all(|n| {
+        let is_name = is_name(*n) && is_own(*n);
+        is_name || (n.kind().ends_with("_literal") && n.named_child_count() == 0)
+    });
+    let Some(only) = only.filter(|_| simple) else {
+        return match given.is_empty() {
+            true => Ok(put(used, there.text(lambda), true)),
+            false => Err("passes a lambda that is called with something else".to_owned()),
+        };
+    };
+    let declared: Vec<Option<u32>> = match head {
+        Some(head) => syntax::named_children(head)
+            .map(|n| {
+                let name = syntax::named_children(n).find(|n| is_name(*n));
+                name.filter(|_| n.kind() == "variable_declaration")
+                    .map(|name| name.start_byte() as u32)
+            })
+            .collect(),
+        None => given
+            .iter()
+            .map(|_| Some(lambda.start_byte() as u32))
+            .collect(),
+    };
+    if declared.len() != given.len() || declared.contains(&None) {
+        return Err("passes a lambda that takes something apart".to_owned());
+    }
+    let mut code = there.text(only).to_owned();
+    let mut inside: Vec<SyntaxNode<'_>> = names(only).collect();
+    inside.sort_by_key(|n| std::cmp::Reverse(n.start_byte()));
+    for n in inside {
+        let Some((_, local)) = there.local(n) else {
+            continue;
+        };
+        let at = Some(local.name_range.start);
+        let Some(index) = declared.iter().position(|start| *start == at) else {
+            continue;
+        };
+        let edit = put(n, context.text(given[index]), true);
+        let start = edit.range.start as usize - only.start_byte();
+        let end = edit.range.end as usize - only.start_byte();
+        code.replace_range(start..end, &edit.new_text);
+    }
+    Ok(put(parent, &code, is_atom(only)))
+}
+
 /// One call replaced by what the function does.
 fn call(
     context: &Context<'_>,
@@ -609,6 +766,7 @@ fn call(
         return Err("it takes any number of arguments".to_owned());
     }
     let mut values: Vec<Option<(String, bool, bool)>> = vec![None; entries.len()];
+    let mut lambdas: Vec<Option<SyntaxNode<'_>>> = vec![None; entries.len()];
     let known = |name: &str| {
         let mut all = entries.iter();
         all.position(|e| e.parameter.name().is_some_and(|n| context.text(n) == name))
@@ -630,6 +788,9 @@ fn call(
                     let slot = index
                         .and_then(|i| values.get_mut(i))
                         .ok_or_else(|| at("has other arguments"))?;
+                    if let Some(index) = index.filter(|_| value.kind() == "lambda_literal") {
+                        lambdas[index] = Some(value);
+                    }
                     *slot = Some((
                         there.text(value).to_owned(),
                         is_atom(value),
@@ -640,6 +801,10 @@ fn call(
             "annotated_lambda" => {
                 let slot = values.last_mut().ok_or_else(|| at("has other arguments"))?;
                 *slot = Some((there.text(part).to_owned(), true, false));
+                let mut parts = syntax::named_children(part);
+                if let Some(last) = lambdas.last_mut() {
+                    *last = parts.find(|n| n.kind() == "lambda_literal");
+                }
             }
             _ => {}
         }
@@ -683,7 +848,8 @@ fn call(
         return Err("it makes an object, in which names would mean something else".to_owned());
     }
     let mut codes = outside;
-    for (entry, value) in entries.iter().zip(values.into_iter().flatten()) {
+    let values = values.into_iter().flatten().zip(lambdas);
+    for (entry, (value, lambda)) in entries.iter().zip(values) {
         let (code, atom, effects) = value;
         let parameter = entry
             .parameter
@@ -697,6 +863,13 @@ fn call(
             .flat_map(|p| names(*p))
             .filter(|n| id.is_some() && context.local(*n).map(|(id, _)| id) == id)
             .collect();
+        if let Some(lambda) = lambda {
+            for n in found {
+                let edit = lambda_at(context, there, lambda, n).map_err(|why| at(&why))?;
+                codes.push((edit.range, edit.new_text));
+            }
+            continue;
+        }
         // Code in a lambda or an object runs later, or more than once.
         let is_later = found.iter().any(|n| {
             ancestors(*n)

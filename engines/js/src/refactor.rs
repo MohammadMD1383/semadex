@@ -10,21 +10,28 @@ mod hierarchy;
 mod imports;
 mod inline;
 mod inline_function;
+mod invert;
 mod lint;
+mod lower;
 mod members;
 mod modules;
 mod moving;
 pub use moving::package;
 mod pattern;
+pub mod plain;
 mod project;
+pub use plain::Words;
+pub use project::own_parameters;
 mod promises;
 pub mod prototype;
 mod repairs;
 mod requires;
 mod rewrite;
-mod rules;
-mod scope;
+pub mod rules;
+pub mod scope;
 pub mod shape;
+mod statics;
+mod suspect;
 mod types;
 pub mod typescript;
 
@@ -33,12 +40,14 @@ pub use fixes::at as node_at;
 pub use scope::walk;
 use scope::Selection;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ops::Range;
 use std::sync::Arc;
 use tsrs_ast::{Kind, Node, SourceFile, SymbolFlags};
 use tsrs_checker::Checker;
 use tsrs_core::{P, TextPos};
-use tsrs_core::context::Context;
+use tsrs_core::context::{CheckerLifetime, Context, with_checker_lifetime};
+use tsrs_project::checkerpool::with_checker_data_lease;
 
 /// Why a refactoring can't be done here. Shown to the user.
 type Refusal = String;
@@ -73,6 +82,11 @@ pub struct File<'a> {
 impl File<'_> {
     pub fn js(&self) -> bool {
         self.js
+    }
+
+    /// The statements of the file, without those that JSDoc comments such as `@import` stand for.
+    pub fn statements(&self) -> Vec<P<Node>> {
+        self.file.statements().nodes().iter().copied().filter(|s| !s.flags().intersects(tsrs_ast::NodeFlags::Reparsed)).collect()
     }
 
     /// Where a node starts, after the space and comments before it.
@@ -159,12 +173,18 @@ impl File<'_> {
     }
 
     fn name_is_known(&mut self, name: &str, at: P<Node>) -> bool {
-        self.checker.resolve_name_exported(name, at, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace | SymbolFlags::Alias, false).is_some()
+        let found = self.checker.resolve_name_exported(name, at, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace | SymbolFlags::Alias, false);
+        found.is_some_and(|s| is_named(s, name))
     }
 
     fn name_is_free(&mut self, name: &str, at: &[P<Node>]) -> bool {
-        at.iter().all(|&n| self.checker.resolve_name_exported(name, n, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Alias, true).is_none())
+        at.iter().all(|&n| self.checker.resolve_name_exported(name, n, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Alias, true).is_none_or(|s| !is_named(s, name)))
     }
+}
+
+/// At the `require` of `require("a")` tsrs gives that for every name.
+fn is_named(s: P<tsrs_ast::Symbol>, name: &str) -> bool {
+    name == "require" || s.name() != "require"
 }
 
 pub fn offset(p: TextPos) -> usize {
@@ -188,7 +208,7 @@ fn indentation(source: &str) -> String {
 fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
     let (mut with, mut without) = (0, 0);
     scope::walk(file.as_node(), &mut |n| {
-        if matches!(n.kind(), Kind::VariableStatement | Kind::ExpressionStatement | Kind::ReturnStatement | Kind::ImportDeclaration) {
+        if matches!(n.kind(), Kind::VariableStatement | Kind::ExpressionStatement | Kind::ReturnStatement | Kind::ImportDeclaration | Kind::ExportDeclaration) {
             // The `;` of `;(a)` on the next line says the opposite.
             if source[..offset(n.end())].strip_suffix(';').is_some_and(|s| !s.ends_with('\n')) { with += 1 } else { without += 1 }
         }
@@ -199,15 +219,27 @@ fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
 
 /// Runs `f` on a file in its project, with the types at hand.
 pub fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
+    with_checker(e, uri, &Context::background(), f)
+}
+
+/// tsrs has several checkers, and each has to find out the types of all it meets. The context says
+/// which one it is.
+pub fn with_checker<R>(e: &Engine, uri: &str, context: &Context, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
     // Answered in order, so tsrs has seen every edit sent before, and has loaded the project.
     e.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}}))?;
     let server = e.tsrs.get().ok_or_else(|| failure("not started"))?;
-    let context = Context::background();
+    // Without a lease the checker and all it knows would stay until the project changes.
+    let context = with_checker_data_lease(context);
     let uri = tsrs_lsproto::DocumentUri::from(uri);
     let service = server.session().get_language_service(&context, &uri).map_err(|e| failure(format!("{e:?}")))?;
+    with_checker_of(&service, &uri, &context, f)
+}
+
+/// The same in a project that is known. The context has a lease.
+pub fn with_checker_of<R>(service: &tsrs_ls::LanguageService, uri: &tsrs_lsproto::DocumentUri, context: &Context, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
     let program = service.get_program();
     let file = program.get_source_file(&uri.file_name()).ok_or_else(|| failure("the file is in no project"))?;
-    let mut checker = program.get_type_checker_for_file(&context, file);
+    let mut checker = program.get_type_checker_for_file(context, file);
     let source = file.text();
     let mut file = File { file, text: source, js: file.is_js(), checker: &mut checker, program, unit: indentation(source), semi: semicolon(file, source) };
     Ok(f(&mut file))
@@ -226,18 +258,22 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     if let Some(out) = types::offered(f, &range, name) {
         return out;
     }
-    let mut out = inline::offered(f, &range);
-    out.extend(moving::offered(f, &range));
-    out.extend(project::offered(f, &range));
-    out.extend(convert::offered(f, &range, name));
-    out.extend(exports::offered(f, &range, name));
-    out.extend(rewrite::offered(f, &range));
-    out.extend(members::of_name(f, &range, name));
-    out.extend(hierarchy::offered(f, &range, name));
+    let mut out = Vec::new();
+    // One that fails takes nothing from the others.
+    let mut add = |more: &mut dyn FnMut() -> Vec<Refactoring>| out.extend(catch_unwind(AssertUnwindSafe(more)).unwrap_or_default());
+    add(&mut || inline::offered(f, &range).into_iter().collect());
+    add(&mut || moving::offered(f, &range).into_iter().collect());
+    add(&mut || project::offered(f, &range, name));
+    add(&mut || convert::offered(f, &range, name));
+    add(&mut || exports::offered(f, &range, name).into_iter().collect());
+    add(&mut || rewrite::offered(f, &range));
+    add(&mut || members::of_name(f, &range, name));
+    add(&mut || hierarchy::offered(f, &range, name));
+    add(&mut || lower::offered(f, &range).into_iter().collect());
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => {
-            out.extend(extract::offered(f, &s, name));
-            out.extend(members::of_value(f, &s, name));
+            add(&mut || extract::offered(f, &s, name));
+            add(&mut || members::of_value(f, &s, name));
         }
         Ok(None) => {}
         Err(reason) => out.push(Refactoring {
@@ -252,8 +288,18 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
 }
 
 /// Warnings beyond the compiler's.
-pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
-    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| lint::warnings(f, e.root())).unwrap_or_default()
+pub fn warnings(e: &Engine, f: &mut File) -> Vec<Value> {
+    // One that fails takes nothing from the others.
+    let mut out = catch_unwind(AssertUnwindSafe(|| plain::errors(e, f))).unwrap_or_default();
+    out.extend(catch_unwind(AssertUnwindSafe(|| lint::warnings(f, e.root()))).unwrap_or_default());
+    out.extend(catch_unwind(AssertUnwindSafe(|| suspect::warnings(f, e.root()))).unwrap_or_default());
+    out
+}
+
+/// Those of a file that is asked for on its own, from the checker that found its errors.
+pub fn warnings_of(e: &Engine, uri: &str) -> Vec<Value> {
+    let context = with_checker_lifetime(&Context::background(), CheckerLifetime::Diagnostics);
+    with_checker(e, uri, &context, |f| warnings(e, f)).unwrap_or_default()
 }
 
 /// What tsrs offers, and the refactorings possible in the range.
@@ -265,13 +311,29 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
     let only = p["context"]["only"].as_array();
     let wanted = |kind: &str| only.is_none_or(|w| w.iter().filter_map(Value::as_str).any(|k| k.starts_with(kind)));
     let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let importing = |a: &Value| a["edit"].is_object() && (a["kind"].as_str().is_some_and(|k| k.starts_with("source.")) || a["title"].as_str().is_some_and(|t| t.contains("import")));
+    if out.iter().any(importing) {
+        with_file(e, uri, |f| imports::as_written_here(f, uri, &mut out))?;
+    }
     if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
         // The name is there. It is what is done with it that is wrong.
         let known = |d: &Value| matches!(d["code"].as_i64(), Some(2689 | 2693));
         if p["context"]["diagnostics"].as_array().is_some_and(|d| d.iter().all(known)) {
             out.retain(|a| !a["title"].as_str().is_some_and(|t| t.contains(" import from ") || t.contains(" missing imports")));
         }
+        // A keyword with a slip in it looks like a name, and so does what stands around it.
+        let broken = with_file(e, uri, |f| {
+            let lines: Vec<usize> = f.file.diagnostics().iter().map(|d| f.line(d.pos().unwrap_or(0) as usize)).collect();
+            let asked = bytes(f.text, &p["range"]).start;
+            // The parser starts a new statement where it gives up on one, so the line next to it counts too.
+            let around = f.statements().iter().map(|s| f.start(*s)..f.end(*s)).find(|r| r.contains(&asked)).unwrap_or(asked..asked);
+            let near = f.line(around.start).saturating_sub(1)..=f.line(around.end) + 1;
+            // `type <S> = ..`, whose name is gone.
+            let word = f.text[asked..].starts_with("type ") || f.text[asked..].starts_with("as ") || f.text[asked..].starts_with("declare ");
+            (!lines.is_empty(), word || lines.iter().any(|l| near.contains(l)))
+        })?;
         let more = with_file(e, uri, |f| {
+            imports::right(f, uri, &p["context"]["diagnostics"], &mut out);
             imports::first(f, uri, &p["context"]["diagnostics"], &mut out);
             let found = fixes::offered(f, e.root(), &p["context"]["diagnostics"]);
             let edit = |f: &File, edits, other: Option<(String, &str)>| match other {
@@ -281,6 +343,15 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
             found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": edit(f, x.edits, x.other)})).collect::<Vec<_>>()
         })?;
         out.extend(more);
+        out.retain(|a| {
+            let title = a["title"].as_str().unwrap_or("");
+            let guess = [" import from ", "Add annotation of type ", "Rename unused ", "Remove unused ", "Declare function ", "Remove the unused label", "Remove what never runs"].iter().any(|g| title.contains(g));
+            // Any name that is near, unless the error itself says which.
+            let near = title.strip_prefix("Change to `").and_then(|t| t.strip_suffix('`'));
+            let said = |n: &str| a["diagnostics"].as_array().or(p["context"]["diagnostics"].as_array()).is_some_and(|l| l.iter().any(|d| d["message"].as_str().is_some_and(|m| m.contains(&format!("'{n}'")))));
+            let guess = guess || near.is_some_and(|n| !said(n));
+            !(broken.0 && title.starts_with("Add all missing ") || broken.1 && guess)
+        });
     }
     let file = text::path_of(uri).unwrap_or_default();
     let refused = |a: &Value| {
@@ -324,10 +395,13 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     if id == hierarchy::UP {
         return Some(hierarchy::resolve(e, action));
     }
+    if id == lower::ID {
+        return Some(lower::resolve(e, action));
+    }
     if id == exports::ID {
         return Some(exports::resolve(e, action));
     }
-    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS) {
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS | invert::ID | statics::STATIC | statics::FUNCTION) {
         return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {
@@ -351,7 +425,8 @@ fn changes(f: &File, uri: &str, edits: Vec<Edit>) -> Value {
 fn text_edits(source: &str, edits: Vec<Edit>) -> Vec<Value> {
     let crlf = source.contains("\r\n");
     let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
-    edits.into_iter().map(|e| json!({"range": text::range(source, e.at.start, e.at.end), "newText": lines(e.text)})).collect()
+    let index = text::Index::new(source);
+    edits.into_iter().map(|e| json!({"range": index.range(e.at.start, e.at.end), "newText": lines(e.text)})).collect()
 }
 
 fn bytes(source: &str, range: &Value) -> Range<usize> {

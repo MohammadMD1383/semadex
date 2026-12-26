@@ -57,7 +57,11 @@ pub(crate) enum Constant {
         bootstrap_index: u16,
         name_and_type_index: u16,
     },
-    /// A method type, module, package or dynamic constant: nothing read.
+    /// semadex: a package that a module exports or opens.
+    Package {
+        name_index: u16,
+    },
+    /// A method type, module or dynamic constant: nothing read.
     Other,
     /// The unusable slot after a long or double.
     Gap,
@@ -339,6 +343,45 @@ impl ClassFile {
     }
 }
 
+/// semadex: the packages (`java/util`) that the module of a `module-info.class` exports to every
+/// other.
+pub(crate) fn exported_packages(data: &[u8]) -> Option<Vec<String>> {
+    let mut bytes = Bytes { data, position: 0 };
+    if bytes.u32()? != MAGIC {
+        return None;
+    }
+    bytes.take(4)?;
+    let pool = read_constant_pool(&mut bytes)?;
+    // Its flags, name and superclass; it has no interfaces, fields or methods.
+    bytes.take(6 + 6)?;
+    for _ in 0..bytes.u16()? {
+        let name = utf8(&pool, bytes.u16()?)?;
+        let length = bytes.u32()? as usize;
+        let data = bytes.take(length)?;
+        if name != "Module" {
+            continue;
+        }
+        let mut module = Bytes { data, position: 0 };
+        module.take(6)?;
+        let required = usize::from(module.u16()?);
+        module.take(required * 6)?;
+        let mut packages = Vec::new();
+        for _ in 0..module.u16()? {
+            let package = module.u16()?;
+            module.u16()?;
+            let to = usize::from(module.u16()?);
+            module.take(to * 2)?;
+            if let Some(Constant::Package { name_index }) = pool.get(usize::from(package))
+                && to == 0
+            {
+                packages.push(utf8(&pool, *name_index)?.to_owned());
+            }
+        }
+        return Some(packages);
+    }
+    None
+}
+
 fn read_bootstrap_methods(bytes: &mut Bytes<'_>) -> Option<Vec<BootstrapMethod>> {
     let count = bytes.u16()?;
     let mut methods = Vec::with_capacity(count as usize);
@@ -469,7 +512,10 @@ fn read_constant_pool(bytes: &mut Bytes<'_>) -> Option<Vec<Constant>> {
             8 => Constant::String {
                 utf8_index: bytes.u16()?,
             },
-            16 | 19 | 20 => {
+            20 => Constant::Package {
+                name_index: bytes.u16()?,
+            },
+            16 | 19 => {
                 bytes.u16()?;
                 Constant::Other
             }

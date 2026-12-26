@@ -168,7 +168,13 @@ fn is_public(spec: &str, moves: &[Move]) -> bool {
         let package = m.old.ancestors().skip(1).find_map(|d| std::fs::read(d.join("package.json")).ok());
         let package: Value = package.and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
         let inside = package["name"].as_str().is_some_and(|n| !n.is_empty() && spec.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with('/')));
-        if inside && !package["exports"].is_null() {
+        // `"./*": "./src/*.ts"` gives a file that moved another name.
+        let by_pattern = |exports: &Value| {
+            let name = spec.find('/').map_or("", |_| package["name"].as_str().map_or("", |n| &spec[n.len()..]));
+            let covers = |k: &str| k.strip_prefix('.').and_then(|k| k.split_once('*')).is_some_and(|(a, z)| name.len() >= a.len() + z.len() && name.starts_with(a) && name.ends_with(z));
+            exports.as_object().is_some_and(|o| !o.keys().any(|k| k.strip_prefix('.') == Some(name)) && o.keys().any(|k| covers(k)))
+        };
+        if inside && !package["exports"].is_null() && !by_pattern(&package["exports"]) {
             return true;
         }
         let config = m.old.ancestors().skip(1).find_map(crate::deno::config_in).and_then(|c| crate::deno::read(&c)).unwrap_or_default();

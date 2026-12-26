@@ -239,8 +239,21 @@ def compilerOptionsOf = { project, task ->
         if (javaVersion != null) options.jdkRelease = Integer.parseInt(javaVersion.majorVersion)
     } catch (ignored) {
     }
+    // semadex: `explicitApi()`, which is for the code that others use, not for its tests.
+    try {
+        def mode = null
+        try {
+            mode = task.explicitApiMode.getOrNull()
+        } catch (ignored) {
+            if (!task.name.contains("Test")) mode = project.extensions.getByName("kotlin").explicitApi
+        }
+        def name = mode?.toString()?.toLowerCase()
+        if (name == "strict" || name == "warning") options.explicitApi = name
+    } catch (ignored) {
+    }
     free.eachWithIndex { argument, index ->
-        if (argument == "-Werror") options.warningsAsErrors = true
+        if (argument.startsWith("-Xexplicit-api=")) options.explicitApi = argument - "-Xexplicit-api="
+        else if (argument == "-Werror") options.warningsAsErrors = true
         else if (argument == "-nowarn") options.suppressWarnings = true
         else if (argument.startsWith("-Xsuppress-warning=")) options.warningLevels[argument - "-Xsuppress-warning="] = "disabled"
         else if (argument.startsWith("-Xwarning-level=")) {
@@ -290,6 +303,7 @@ def mergeCompilerOptions = { List all ->
     }
     if (same("apiVersion") != null) merged.apiVersion = same("apiVersion")
     if (same("languageVersion") != null) merged.languageVersion = same("languageVersion")
+    if (same("explicitApi") != null) merged.explicitApi = same("explicitApi")
     if (same("jdkRelease") != null) merged.jdkRelease = same("jdkRelease")
     return merged
 }

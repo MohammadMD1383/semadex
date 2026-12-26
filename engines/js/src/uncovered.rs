@@ -38,10 +38,10 @@ pub fn is_guessed(config: &Path) -> bool {
 /// Whether a problem is one with any options: a name, a member or a file that isn't there. Not the
 /// names that test frameworks and runtimes bring along.
 pub fn is_certain(problem: &Value) -> bool {
-    const GLOBALS: [&str; 20] = ["__dirname", "__filename", "require", "module", "exports", "process", "Buffer", "Deno", "Bun", "expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
+    const GLOBALS: [&str; 21] = ["__DEV__", "__dirname", "__filename", "require", "module", "exports", "process", "Buffer", "Deno", "Bun", "expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
     let message = problem["message"].as_str().unwrap_or("");
     match problem["code"].as_i64() {
-        Some(2304 | 2552) => !GLOBALS.iter().any(|g| message.contains(&format!("'{g}'"))),
+        Some(2304 | 2552) => !message.split('\'').nth(1).is_some_and(|n| GLOBALS.contains(&n) || crate::libraries::is_of_a_page(n)),
         Some(2305 | 2551 | 2554 | 2555 | 2614 | 2724) => true,
         // A package can be missing on purpose.
         // A bundler knows what `./App.vue` is.
@@ -55,10 +55,15 @@ pub fn is_certain(problem: &Value) -> bool {
     }
 }
 
+/// Whether a test reads a file as an example.
+pub fn is_sample(root: &Path, file: &Path) -> bool {
+    file.strip_prefix(root).unwrap_or(file).iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "fixtures" | "fixture" | "testfixtures" | "testdata"))
+}
+
 /// Leaves only what the options have no say in, and makes the rest warnings.
-pub fn mark_guesses(file: &Path, problems: &mut Vec<Value>) {
+pub fn mark_guesses(root: &Path, file: &Path, problems: &mut Vec<Value>) {
     // What a test reads is wrong on purpose, or a part of something.
-    let is_sample = file.iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "fixtures" | "fixture" | "testfixtures" | "testdata"));
+    let is_sample = is_sample(root, file);
     let code = |d: &Value| d["code"].as_i64().unwrap_or(0);
     // Without a package's types much that is right looks wrong.
     let lacks_types = problems.iter().any(|d| matches!(code(d), 2307 | 2882 | 7016) && !is_certain(d));
@@ -95,8 +100,33 @@ fn is_declarations(file: &Path) -> bool {
     [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e)) && !name.contains("/node_modules/")
 }
 
+/// Bytes of code without any config that are read as one project.
+const LARGE: u64 = 40 << 20;
+
+/// A project without any config, as most in JavaScript. tsrs would take each file for a project of
+/// its own until it is open, and start all over with each one that is opened. One made up for all
+/// lets it know them at once. The options are those that it has for such files.
+fn whole(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, added: &mut Added) {
+    let config = root.join("jsconfig.json");
+    let loose: BTreeSet<PathBuf> = files.iter().filter(|(f, owners)| owners.is_empty() && !crate::projects::has_config_above(f, root)).map(|(f, _)| f.clone()).collect();
+    // Without any package.json it can be anything, as a folder full of projects.
+    let size = || loose.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>();
+    if loose.len() < 2 || crate::pnp::has_deno() || !root.join("package.json").is_file() || size() > LARGE {
+        return;
+    }
+    for f in &loose {
+        files.entry(f.clone()).or_default().push(config.clone());
+    }
+    let mut options = json!({"module": "esnext", "moduleResolution": "bundler", "target": "esnext", "jsx": "react-jsx", "allowJs": true, "allowImportingTsExtensions": true, "strict": false, "strictNullChecks": true,
+        "strictFunctionTypes": true, "resolveJsonModule": true, "noEmit": true, "types": ["*"]});
+    if let Some(node) = crate::node_types::folder(root) {
+        options["typeRoots"] = json!([root.join("node_modules/@types"), node]);
+    }
+    added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": loose, "include": [], "compilerOptions": options}).to_string());
+}
+
 /// Gives the files without an owner one.
-pub fn add(files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, read: impl Fn(&Path) -> Option<Config>) -> Added {
+pub fn add(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, read: impl Fn(&Path) -> Option<Config>) -> Added {
     let mut groups: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     for (f, _) in files.iter().filter(|(f, owners)| owners.is_empty() && is_typescript(f)) {
         if let Some(c) = f.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|c| configs.contains_key(c)) {
@@ -104,6 +134,7 @@ pub fn add(files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf
         }
     }
     let mut added = Added::default();
+    whole(root, files, &mut added);
     for (main, mut rest) in groups {
         let mut own = |base: &Path, name: String, included: BTreeSet<PathBuf>, declarations: &[PathBuf], more: Value| {
             let path = main.with_file_name(name);

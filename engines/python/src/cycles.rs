@@ -1,8 +1,10 @@
 //! Whether every module still loads: runs the project's imports in thought, in the order that Python does.
 
+use crate::packages::Modules;
 use crate::imports::{self, Edits, ProjectFiles, absolute, package_of};
 use crate::moving::Change;
 use crate::text;
+use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_db::system::SystemPath;
 use ruff_python_ast::visitor::{self, Visitor};
@@ -204,7 +206,7 @@ impl<'a> Visitor<'a> for Reader<'_> {
 
 pub struct Project {
     modules: Vec<Module>,
-    by_name: FxHashMap<String, usize>,
+    by_name: Modules,
     /// Every module that is in a circle of imports, or leads to one.
     leads_to_circle: Vec<bool>,
     circle: Vec<usize>,
@@ -220,10 +222,33 @@ struct Run<'p> {
 }
 
 impl Project {
+    #[cfg(test)]
     pub fn new(modules: Vec<Module>) -> Self {
-        let by_name: FxHashMap<String, usize> = modules.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect();
+        let by_name = Modules::new(modules.iter().map(|m| (Some(m.name.as_str()), SystemPath::new(&m.place))));
+        Self { leads_to_circle: vec![false; modules.len()], modules, by_name, circle: vec![] }.with_circles()
+    }
+
+    /// Reads only the modules that some of them need, near or far: a circle through one of those has nothing else.
+    fn around(names: Vec<(String, String)>, starts: Vec<usize>, read: impl Fn(&[usize]) -> Vec<Module>) -> Self {
+        let modules: Vec<Module> = names.into_iter().map(|(name, place)| Module { name, place, steps: vec![], is_dynamic: false }).collect();
+        let by_name = Modules::new(modules.iter().map(|m| (Some(m.name.as_str()), SystemPath::new(&m.place))));
         let mut p = Self { leads_to_circle: vec![false; modules.len()], modules, by_name, circle: vec![] };
-        let next: Vec<Vec<usize>> = p.modules.iter().map(|m| p.needs(m)).collect();
+        let mut is_known = vec![false; p.modules.len()];
+        let mut next = starts;
+        next.retain(|i| !std::mem::replace(&mut is_known[*i], true));
+        while !next.is_empty() {
+            for (i, m) in next.iter().zip(read(&next)) {
+                p.modules[*i] = m;
+            }
+            next = next.iter().flat_map(|i| p.needs(*i, &p.modules[*i])).collect();
+            next.retain(|i| !std::mem::replace(&mut is_known[*i], true));
+        }
+        p.with_circles()
+    }
+
+    fn with_circles(mut self) -> Self {
+        let p = &mut self;
+        let next: Vec<Vec<usize>> = p.modules.iter().enumerate().map(|(i, m)| p.needs(i, m)).collect();
         let groups = groups(&next);
         for group in &groups {
             let is_circle = group.len() > 1;
@@ -234,15 +259,15 @@ impl Project {
             let leads = is_circle || group.iter().any(|m| next[*m].iter().any(|n| p.leads_to_circle[*n]));
             group.iter().for_each(|m| p.leads_to_circle[*m] = leads);
         }
-        p
+        self
     }
 
-    fn needs(&self, m: &Module) -> Vec<usize> {
+    fn needs(&self, from: usize, m: &Module) -> Vec<usize> {
         let mut all: Vec<usize> = Vec::new();
         let mut add = |name: &str| {
             let mut name = name;
             while !name.is_empty() {
-                all.extend(self.by_name.get(name));
+                all.extend(self.by_name.get(from, name));
                 name = imports::parent(name);
             }
         };
@@ -264,21 +289,24 @@ impl Project {
 
     /// The error of `import name` in a new Python, if it fails on a circle.
     pub fn failure(&self, name: &str) -> Option<String> {
-        let start = *self.by_name.get(name)?;
+        self.failure_of(self.modules.iter().position(|m| m.name == name)?)
+    }
+
+    fn failure_of(&self, start: usize) -> Option<String> {
         let mut run = Run { p: self, names: FxHashMap::default(), loading: vec![] };
-        run.import(&self.modules[start].name).err()
+        run.import(start, &self.modules[start].name).err()
     }
 }
 
 impl Run<'_> {
-    fn import(&mut self, name: &str) -> Result<(), String> {
+    fn import(&mut self, from: usize, name: &str) -> Result<(), String> {
         let ends = name.match_indices('.').map(|(i, _)| i).chain([name.len()]);
         for end in ends {
-            if let Some(m) = self.p.by_name.get(&name[..end]) {
-                self.load(*m)?;
+            if let Some(m) = self.p.by_name.get(from, &name[..end]) {
+                self.load(m)?;
                 let part = &name[..end];
-                if let Some(names) = self.p.by_name.get(imports::parent(part)).and_then(|p| self.names.get_mut(p)) {
-                    names.insert(imports::last(part).to_string(), Some(*m));
+                if let Some(names) = self.p.by_name.get(from, imports::parent(part)).and_then(|p| self.names.get_mut(&p)) {
+                    names.insert(imports::last(part).to_string(), Some(m));
                 }
             }
         }
@@ -320,30 +348,30 @@ impl Run<'_> {
         match &s.what {
             Do::Bind(n) => self.bind(m, n, None),
             Do::Import(full, bound, is_first) => {
-                self.import(full)?;
+                self.import(m, full)?;
                 let to = if *is_first { full.split('.').next().unwrap_or("") } else { full };
-                self.bind(m, bound, self.p.by_name.get(to).copied());
+                self.bind(m, bound, self.p.by_name.get(m, to));
             }
             Do::Star(full) => {
-                self.import(full)?;
-                if let Some(from) = self.p.by_name.get(full)
-                    && let Some(names) = self.names.get(from).cloned()
+                self.import(m, full)?;
+                if let Some(from) = self.p.by_name.get(m, full)
+                    && let Some(names) = self.names.get(&from).cloned()
                 {
                     names.into_iter().filter(|(n, _)| !n.starts_with('_')).for_each(|(n, to)| self.bind(m, &n, to));
                 }
             }
             Do::From(full, names) => {
-                self.import(full)?;
-                let from = self.p.by_name.get(full).copied();
+                self.import(m, full)?;
+                let from = self.p.by_name.get(m, full);
                 for (name, bound) in names {
                     let known = from.and_then(|f| self.names.get(&f)?.get(name).copied());
                     let to = match known {
                         Some(to) => to,
                         None => {
                             let sub = format!("{full}.{name}");
-                            let sub_module = self.p.by_name.get(&sub).copied();
+                            let sub_module = self.p.by_name.get(m, &sub);
                             if sub_module.is_some() {
-                                self.import(&sub)?;
+                                self.import(m, &sub)?;
                             } else if let Some(f) = from.filter(|f| self.is_unfinished(*f)) {
                                 return fails(name, f);
                             }
@@ -414,20 +442,30 @@ pub fn groups(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
-/// What the project's modules are after a change. `name` gives a file's place and module name then.
-fn project(db: &ProjectDatabase, change: Option<&Change>, name: &(dyn Fn(&SystemPath) -> Option<String> + Sync)) -> Project {
-    let files = db.project_files().collect();
-    let modules = imports::in_each(db, files, |db, file| {
-        let path = text::disk_path(db, file).filter(|p| p.extension() == Some("py"))?;
-        let name = name(path)?;
-        let source = source_text(db, file);
-        let edits = change.and_then(|c| c.edits.get(path)).map(|(_, e)| e);
-        let text = edits.map_or_else(|| source.as_str().to_string(), |e| apply(source.as_str(), e));
-        Some(read(&name, path.as_str(), path.file_stem() == Some("__init__"), &text))
-    });
-    let created = change.iter().flat_map(|c| &c.created).filter(|(p, _)| p.extension() == Some("py"));
-    let created = created.filter_map(|(path, text)| Some(read(&name(path)?, path.as_str(), path.file_stem() == Some("__init__"), text)));
-    Project::new(modules.into_iter().flatten().chain(created).collect())
+/// What the project's modules are after a change. `name` gives a file's place and module name then,
+/// and `starts` tells where to begin: at a file, by its name then.
+fn project(
+    db: &ProjectDatabase, change: Option<&Change>, name: &(dyn Fn(&SystemPath) -> Option<String> + Sync), starts: &dyn Fn(&SystemPath, &str) -> bool,
+) -> Project {
+    let is_init = |path: &SystemPath| path.file_stem() == Some("__init__");
+    let named = |file: Option<File>, path: &SystemPath| (path.extension() == Some("py")).then(|| Some((file, path.to_path_buf(), name(path)?))).flatten();
+    let mut all: Vec<_> = db.project_files().filter_map(|f| named(Some(f), text::disk_path(db, f)?)).collect();
+    all.extend(change.iter().flat_map(|c| c.created.keys()).filter_map(|p| named(None, p)));
+    let first = (0..all.len()).filter(|i| all[*i].0.is_none() || starts(&all[*i].1, &all[*i].2)).collect();
+    let places = all.iter().map(|(_, path, name)| (name.clone(), path.to_string())).collect();
+    Project::around(places, first, |wanted| {
+        let files: Vec<File> = wanted.iter().filter_map(|i| all[*i].0).collect();
+        let names: FxHashMap<File, &str> = wanted.iter().filter_map(|i| Some((all[*i].0?, all[*i].2.as_str()))).collect();
+        let mut found = imports::in_each(db, files, |db, file| {
+            let path = text::disk_path(db, file)?;
+            let source = source_text(db, file);
+            let edits = change.and_then(|c| c.edits.get(path)).map(|(_, e)| e);
+            let text = edits.map_or_else(|| source.as_str().to_string(), |e| apply(source.as_str(), e));
+            Some(read(names[&file], path.as_str(), is_init(path), &text))
+        }).into_iter().flatten();
+        let made = |path: &SystemPath, name: &str| read(name, path.as_str(), is_init(path), change.and_then(|c| c.created.get(path)).map_or("", |t| t.as_str()));
+        wanted.iter().filter_map(|i| if all[*i].0.is_some() { found.next() } else { Some(made(&all[*i].1, &all[*i].2)) }).collect()
+    })
 }
 
 pub fn apply(text: &str, edits: &Edits) -> String {
@@ -444,8 +482,9 @@ pub fn apply(text: &str, edits: &Edits) -> String {
 pub fn new_failure(
     db: &ProjectDatabase, change: &Change, before: &(dyn Fn(&SystemPath) -> Option<String> + Sync), after: &(dyn Fn(&SystemPath) -> Option<String> + Sync),
 ) -> Option<String> {
-    let now = project(db, Some(change), after);
-    let failed: Vec<(&str, String)> = now.circle.iter().filter_map(|m| Some((now.modules[*m].name.as_str(), now.failure(&now.modules[*m].name)?))).collect();
+    let is_changed = |path: &SystemPath, now: &str| change.edits.contains_key(path) || before(path).is_none_or(|b| b != now);
+    let now = project(db, Some(change), after, &is_changed);
+    let failed: Vec<(&str, String)> = now.circle.iter().filter_map(|m| Some((now.modules[*m].name.as_str(), now.failure_of(*m)?))).collect();
     if failed.is_empty() {
         return None;
     }
@@ -453,7 +492,8 @@ pub fn new_failure(
         let path = text::disk_path(db, f)?;
         Some((after(path)?, before(path)?))
     }).collect();
-    let then = project(db, None, before);
+    let old: FxHashSet<&str> = failed.iter().filter_map(|(n, _)| names.get(*n)).map(String::as_str).collect();
+    let then = project(db, None, before, &|_, name| old.contains(name));
     let mut seen = FxHashSet::default();
     failed.into_iter().find_map(|(name, why)| {
         let old = names.get(name)?;
@@ -468,18 +508,18 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPath) -> Result<(boo
     }
     let Some(first) = db.project_files().next() else { return Ok((true, "No Python files here.".into(), json!([]))) };
     let roots = crate::moving::roots(db, first);
-    let p = project(db, None, &|path| crate::moving::module_at(&roots, path));
+    let p = project(db, None, &|path| crate::moving::module_at(&roots, path), &|_, _| true);
     // What `import` statements name, without the packages around it: those load first anyway.
     let next: Vec<Vec<(usize, u32)>> = p.modules.iter().enumerate().map(|(i, m)| {
         let mut all: Vec<(usize, u32)> = Vec::new();
         for s in &m.steps {
             match &s.what {
-                Do::Import(module, ..) | Do::Star(module) => all.extend(p.by_name.get(module).map(|t| (*t, s.at))),
+                Do::Import(module, ..) | Do::Star(module) => all.extend(p.by_name.get(i, module).map(|t| (t, s.at))),
                 Do::From(module, names) => {
-                    let subs: Vec<Option<&usize>> = names.iter().map(|(n, _)| p.by_name.get(&format!("{module}.{n}"))).collect();
-                    all.extend(subs.iter().flatten().map(|t| (**t, s.at)));
+                    let subs: Vec<Option<usize>> = names.iter().map(|(n, _)| p.by_name.get(i, &format!("{module}.{n}"))).collect();
+                    all.extend(subs.iter().flatten().map(|t| (*t, s.at)));
                     if subs.iter().any(Option::is_none) {
-                        all.extend(p.by_name.get(module).map(|t| (*t, s.at)));
+                        all.extend(p.by_name.get(i, module).map(|t| (t, s.at)));
                     }
                 }
                 _ => {}
@@ -525,7 +565,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPath) -> Result<(boo
             lines.push(format!("  and {} more ways round", ways.len() - 10));
         }
         let start = format!("{}/", cwd);
-        let failing: Vec<String> = group.iter().filter_map(|m| Some(format!("  `import {}` fails in a new Python: {}", p.modules[*m].name, p.failure(&p.modules[*m].name)?.replacen(&start, "", 1)))).collect();
+        let failing: Vec<String> = group.iter().filter_map(|m| Some(format!("  `import {}` fails in a new Python: {}", p.modules[*m].name, p.failure_of(*m)?.replacen(&start, "", 1)))).collect();
         lines.extend(failing.iter().take(5).cloned());
         let name = |m: &usize| p.modules[*m].name.clone();
         data.push(json!({"modules": group.iter().map(name).collect::<Vec<_>>(), "circles": ways.iter().map(|w| w.iter().map(name).collect::<Vec<_>>()).collect::<Vec<_>>(), "failures": failing.iter().map(|f| f.trim()).collect::<Vec<_>>()}));

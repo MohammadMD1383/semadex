@@ -1,6 +1,6 @@
 //! From `cargo test some_name` to the program that runs it. Under a debugger, `cargo` itself is of no use.
 
-use crate::cargo;
+use crate::{away, cargo};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -117,10 +117,13 @@ pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: i
         }
         return Ok(Target { program, args: command[1..].to_vec(), cwd: cwd.to_owned(), ..Default::default() });
     }
-    let asked = parse(&command[1..])?;
+    let away = if command.iter().any(|a| a.starts_with("--manifest-path")) { None } else { away::to_debug(cwd, &command[1..])? };
+    let (args, more) = away.unwrap_or_else(|| (command[1..].to_vec(), Vec::new()));
+    let asked = parse(&args)?;
     let run = asked.command == "run";
     let mut c = cargo::command("cargo");
     c.current_dir(cwd).envs(env.iter().filter(|(k, _)| k != "RUSTUP_TOOLCHAIN" && k != "CARGO").map(|(k, v)| (k, v)));
+    c.envs(more);
     c.args(&asked.before).arg(if run { "build" } else { asked.command.as_str() });
     if !run {
         c.arg("--no-run");

@@ -70,6 +70,8 @@ struct CompilerOptionsEntry {
     language_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     jdk_release: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explicit_api: Option<String>,
 }
 
 impl CompilerOptionsEntry {
@@ -91,6 +93,17 @@ impl CompilerOptionsEntry {
             api_version: options.api_version.clone(),
             language_version: options.language_version.clone(),
             jdk_release: options.jdk_release,
+            explicit_api: match options.explicit_api {
+                WarningLevel::Disabled => None,
+                level => Some(
+                    if level == WarningLevel::Error {
+                        "strict"
+                    } else {
+                        "warning"
+                    }
+                    .into(),
+                ),
+            },
         }
     }
 
@@ -116,6 +129,11 @@ impl CompilerOptionsEntry {
             api_version: self.api_version.clone(),
             language_version: self.language_version.clone(),
             jdk_release: self.jdk_release,
+            explicit_api: match self.explicit_api.as_deref() {
+                Some("strict") => WarningLevel::Error,
+                Some("warning") => WarningLevel::Warning,
+                _ => WarningLevel::Disabled,
+            },
         }
     }
 }

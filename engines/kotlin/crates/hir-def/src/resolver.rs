@@ -852,11 +852,9 @@ impl<'db> HierarchyWalk<'db> {
             let mut found = self.nested_classifiers(file, class, name);
             // semadex: and what its companion object declares.
             if found.is_empty() {
-                let companion = tree.item(*index).children.iter().find(|child| {
-                    tree.item(**child).kind == ItemKind::Class(ClassKind::CompanionObject)
-                });
+                let companion = tree.companion(*index);
                 found.extend(companion.into_iter().flat_map(|companion| {
-                    let companion = ItemLocation::in_file(file, *companion);
+                    let companion = ItemLocation::in_file(file, companion);
                     self.nested_classifiers(file, companion, name)
                 }));
             }

@@ -662,12 +662,24 @@ impl Inlined {
         let Some(t) = p.type_node().filter(|_| !f.js) else { return false };
         let wanted = f.checker.get_type_from_type_node_exported(t);
         let own = value.map(|v| f.checker.get_type_at_location(v));
+        // What was learnt of `(a as B).c` is forgotten at the next `(a as B).c`.
+        if uses.len() > 1 && value.is_some_and(|v| matches!(ast::skip_parentheses(v).kind(), Kind::AsExpression | Kind::TypeAssertionExpression)) {
+            return true;
+        }
         let same = own.is_some_and(|o| f.checker.type_to_string_exported(o) == f.checker.type_to_string_exported(wanted));
         if same {
             return false;
         }
-        if wanted.flags().intersects(TypeFlags::Any) {
+        // `any[]` allows anything of its elements.
+        if text::mentions(&f.checker.type_to_string_exported(wanted), "any").next().is_some() {
             return true;
+        }
+        // `{ a: 1 }` can be given for `{ a: number; b?: number }`, but has no `b`.
+        if let Some(o) = own.filter(|o| o.flags().intersects(TypeFlags::Object | TypeFlags::Union | TypeFlags::Intersection)) {
+            let members = uses.iter().filter_map(|u| u.node.parent().filter(|p| p.kind() == Kind::PropertyAccessExpression && p.name() != Some(u.node))).filter_map(|p| p.name());
+            if members.into_iter().any(|n| f.checker.get_property_of_type_exported(wanted, n.text()).is_some() && f.checker.get_property_of_type_exported(o, n.text()).is_none()) {
+                return true;
+            }
         }
         // `a.replace(/x/, m => ..)`: `m` has its type from `a`.
         let untyped = |a: P<Node>| matches!(a.kind(), Kind::ArrowFunction | Kind::FunctionExpression) && own_parameters(a).iter().any(|p| p.type_node().is_none());
@@ -784,6 +796,7 @@ impl Inlined {
                 if name.kind() == Kind::Identifier && !is_rest {
                     let (_, uses) = self.uses(f, name)?;
                     cast = self.told_apart(f, p, value, &uses) && (wanted.flags().intersects(TypeFlags::Union) || p.as_parameter_declaration().question_token().is_some());
+                    cast |= keyword == "let" && value.is_none();
                 }
                 let optional = p.as_parameter_declaration().question_token().is_some() && (given.is_none() || own.is_some_and(|o| !f.checker.is_type_assignable_to_exported(o, wanted)) || keyword == "let");
                 annotation = match (optional, matches!(t.kind(), Kind::FunctionType | Kind::ConstructorType | Kind::ConditionalType)) {

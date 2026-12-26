@@ -1,6 +1,6 @@
 //! semadex: members that a class gets from its supertypes, written into it.
 
-use hir::{ItemKind, ItemLocation, Modifiers, Ty, Types, Visibility};
+use hir::{ClassKind, ItemKind, ItemLocation, Modifiers, Ty, Types, Visibility};
 use syntax::SyntaxNode;
 
 use super::{Change, Context, Offer, ancestors, insert};
@@ -84,6 +84,25 @@ fn name(context: &Context<'_>, member: ItemLocation) -> String {
 /// What the class inherits and may override, and doesn't yet.
 fn overridable(context: &Context<'_>, types: &Types<'_>, class: ItemLocation) -> Vec<ItemLocation> {
     let own = hir::file_item_tree(context.db, context.source);
+    let own_class = own.item(class.item);
+    let ItemKind::Class(kind) = own_class.kind else {
+        return Vec::new();
+    };
+    // An interface can't give what every object has, and equality is given already in a
+    // `data object` and a `value class`.
+    let is_fixed = |name: &str| match name {
+        "equals" | "hashCode" => {
+            kind == ClassKind::Interface
+                || own_class.modifiers.contains(Modifiers::VALUE)
+                || own_class.modifiers.contains(Modifiers::DATA)
+                    && matches!(kind, ClassKind::Object | ClassKind::CompanionObject)
+        }
+        "toString" => kind == ClassKind::Interface,
+        _ => false,
+    };
+    if kind == ClassKind::Annotation {
+        return Vec::new();
+    }
     let mut out: Vec<ItemLocation> = Vec::new();
     for member in types.all_members(&Ty::Class(types.self_type(class))) {
         let location = member.location;
@@ -110,7 +129,11 @@ fn overridable(context: &Context<'_>, types: &Types<'_>, class: ItemLocation) ->
         if is_own || !is_open || !is_member || is_static || has_it {
             continue;
         }
-        if item.visibility == Visibility::Private || item.modifiers.contains(Modifiers::FINAL) {
+        let is_any = item.kind == ItemKind::Function && is_fixed(item.name.as_str());
+        if item.visibility == Visibility::Private
+            || item.modifiers.contains(Modifiers::FINAL)
+            || is_any
+        {
             continue;
         }
         if !out

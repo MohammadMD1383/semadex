@@ -18,8 +18,8 @@ id = "rust"
 command = ["{plugin}/bin/rust-engine"]
 languages = { rs = "rust", "Cargo.toml" = "toml" }
 background-progress = ["rust-engine/load"]
-roots = ["Cargo.toml"]
-watch = ["Cargo.lock", "config.toml", "rust-toolchain.toml", "rust-toolchain"]
+roots = ["Cargo.toml", "rust-project.json"]
+watch = ["rust-project.json", ".rust-project.json", "Cargo.lock", "config.toml", "rust-toolchain.toml", "rust-toolchain"]
 # Problems come from `cargo check`, so nothing the compiler finds is missing.
 check = "complete"
 # The first index takes about as long as the first `cargo check` of the project.
@@ -163,6 +163,47 @@ show = true
 name = "clean"
 when = "Cargo.toml"
 command = ["cargo", "clean"]
+
+# Without a `Cargo.toml`: files for `rustc` alone, and crates that a `rust-project.json` lists.
+[[task]]
+name = "build"
+when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
+command = ["{plugin}/bin/rust-engine", "cargo", "build", "--workspace", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
+command = ["{plugin}/bin/rust-engine", "cargo", "test", "--workspace", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+counts = ['^test result: .*? (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<skipped>\d+) ignored']
+details = 8
+
+[[task]]
+name = "lint"
+when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
+command = ["{plugin}/bin/rust-engine", "cargo", "clippy", "--workspace", "--all-targets", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
+command = ["{plugin}/bin/rust-engine", "cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=short"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+
+[[task]]
+name = "format"
+when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
+command = ["{plugin}/bin/rust-engine", "cargo", "fmt"]
+
+# semadex run run tool.rs -- ARGS
+[[task]]
+name = "run"
+when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
+command = ["{plugin}/bin/rust-engine", "cargo", "run"]
+show = true
+problems = ['^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+details = 8
 
 [[task]]
 name = "audit"
