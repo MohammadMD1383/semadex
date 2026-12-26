@@ -289,6 +289,10 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- When `semadex rename` moves the file or folder of a module, its `mod` line, all paths and imports, the `super` paths
+  in it and `include_str!` follow, `net/` goes along with `net.rs`, and what it could see only because of its place
+  becomes `pub(crate)`. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
+  where the new parent is compiled under other conditions, or `#[macro_use]` or `#[path]` ties the module to its place.
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
