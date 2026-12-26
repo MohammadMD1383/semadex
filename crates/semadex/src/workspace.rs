@@ -158,7 +158,7 @@ impl Workspace {
 
     pub(crate) fn running(&self, spec: &EngineSpec, root: &Path) -> Option<Arc<Session>> {
         let all = self.sessions.lock().unwrap();
-        all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.client.alive()).cloned()
+        all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.current()).cloned()
     }
 
     /// Tells an engine of all that changed on disk.
@@ -169,6 +169,12 @@ impl Workspace {
     }
 
     pub(crate) fn session(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
+        let s = self.started(spec, root)?;
+        self.catch_up(&s)?;
+        if s.current() {
+            return Ok(s);
+        }
+        // Too much changed for this one. A new one reads the project as it is now.
         let s = self.started(spec, root)?;
         self.catch_up(&s)?;
         Ok(s)
@@ -191,8 +197,13 @@ impl Workspace {
                             .map_or(std::process::Stdio::null(), Into::into);
                         let s = Arc::new(Session::start(spec, root, log)?);
                         let mut all = self.sessions.lock().unwrap();
-                        all.retain(|s| s.client.alive());
+                        let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|s| s.current());
+                        *all = keep;
                         all.push(s.clone());
+                        drop(all);
+                        // Ending one takes a moment.
+                        drop(old);
+                        s.open_first()?;
                         Ok(s)
                     }
                 }

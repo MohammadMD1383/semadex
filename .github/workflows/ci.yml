@@ -21,6 +21,19 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+  # The example for plugins of others, installed as from a release of someone else.
+  outside-plugin:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
+      - run: examples/plugin-cpp/package.sh
+      - run: examples/plugin-cpp/test/run.sh
   js-engine:
     strategy:
       fail-fast: false

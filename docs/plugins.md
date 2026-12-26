@@ -9,6 +9,9 @@ LSP is the interface because most good engines already speak it, and what it lac
 (below). [`toy_engine.rs`](../crates/semadex/examples/toy_engine.rs) is a complete engine in
 150 lines, and [`plugins/jvm/plugin.toml`](../plugins/jvm/plugin.toml) a real manifest.
 
+**Start with [`examples/plugin-cpp`](../examples/plugin-cpp)**: C and C++ with clangd, an existing language server without
+any change, laid out as a repository of its own with tests and a release workflow. Copy it and put your language server in.
+
 ## Where plugins are found
 
 First match for an `id` wins:
@@ -54,7 +57,7 @@ outside, and never installs one by itself. Add yours with a pull request. A plug
 - answers `outline`, `def`, `refs` and `check` in a small project that is in its repository, tested there
 - says in its README what has to be installed first, and whether anything leaves the machine
 
-It leaves the list when it stops working and nobody repairs it.
+The plugin leaves the list when it stops working and nobody repairs it.
 
 `semadex status` also shows running engines.
 
@@ -77,6 +80,9 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+restart = ["build/compile_commands.json"]  # paths below the root that the engine reads only when it starts: a change starts a new one
+open-first = true                         # the engine reads the project only when a file is opened, so open one first
+open-changed = true                       # the engine hears of changes only in open files, so open what changed; after many, or when a file is gone, a new one starts
 shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
@@ -207,7 +213,7 @@ An operation works when the engine announces its capability, else semadex exits 
 |---|---|
 | `outline`, `body` | `textDocument/documentSymbol` |
 | `search`, and every symbol name | `workspace/symbol` |
-| `def`, `typedef`, `impl` | `textDocument/definition`, `typeDefinition`, `implementation` |
+| `def`, `typedef`, `impl` | `textDocument/definition`, `typeDefinition`, `implementation`. A definition that leads to its declaration, and back, is its own answer |
 | `refs` | `textDocument/references` |
 | `doc`, `signature` | `textDocument/hover`, `signatureHelp` |
 | `complete` | `textDocument/completion` |
@@ -305,7 +311,5 @@ and callers, and renames in both languages. `crates/semadex/examples/toy_engine.
 
 ## Not there yet
 
-- A memory limit per engine. `status` shows what each one uses.
 - A `project` field on results, for files in several projects.
-- Fix ids on diagnostics. Until then `fixes file:line` lists what is offered.
 - Windows: the background process uses a Unix socket.

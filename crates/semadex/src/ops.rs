@@ -70,7 +70,7 @@ impl Call<'_> {
         match op {
             "outline" => self.outline(),
             "search" => self.search(),
-            "def" => self.locations("textDocument/definition", "definitionProvider"),
+            "def" => self.definition(),
             "typedef" => self.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
             "impl" => self.implementations(),
             "refs" => self.refs(),
@@ -467,14 +467,43 @@ impl Call<'_> {
         some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
+    fn definition(&self) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        self.require(&s, "definitionProvider")?;
+        let items = self.location_list(&self.defined(&s, &p)?);
+        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+    }
+
+    /// The engine's answer to where the symbol at `p` is defined. Asked at the definition itself, engines of
+    /// languages with separate declarations lead back to the declaration, for people who jump between
+    /// the two. The definition is still the answer then.
+    fn defined(&self, s: &Session, p: &Value) -> Result<Value> {
+        let answer = s.query("textDocument/definition", p.clone())?;
+        let list = if answer.is_array() { answer.clone() } else { json!([answer]) };
+        let [one] = list.as_array().map_or(&[][..], Vec::as_slice) else { return Ok(answer) };
+        let (uri, range) = target(one);
+        let of_project = |uri: &Value| uri.as_str().and_then(text::path_of).is_some_and(|f| f.starts_with(&self.ws.root));
+        if !of_project(uri) || holds(uri, range, p) {
+            return Ok(answer);
+        }
+        let there = json!({"textDocument": {"uri": uri}, "position": range["start"]});
+        let back = s.query("textDocument/definition", there).unwrap_or_default();
+        let back = if back.is_array() { back } else { json!([back]) };
+        let own = back.as_array().into_iter().flatten().find(|b| {
+            let (uri, range) = target(b);
+            holds(uri, range, p)
+        });
+        Ok(own.map_or(answer, |own| json!([own])))
+    }
+
     /// Where the symbol at a place is declared, as its own engine sees it.
     fn declaration(&self, s: &Session, p: &Value) -> Result<Option<(PathBuf, Value)>> {
         if !s.client.supports("definitionProvider") {
             return Ok(None);
         }
-        let d = s.query("textDocument/definition", p.clone())?;
+        let d = self.defined(s, p)?;
         let first = if d.is_array() { d[0].clone() } else { d };
-        let (uri, range) = (first.get("targetUri").unwrap_or(&first["uri"]), first.get("targetSelectionRange").unwrap_or(&first["range"]));
+        let (uri, range) = target(&first);
         Ok(uri.as_str().and_then(text::path_of).map(|path| (path, range["start"].clone())))
     }
 
@@ -1390,6 +1419,17 @@ impl Call<'_> {
         json!({"version": env!("CARGO_PKG_VERSION"), "root": self.ws.root, "pid": std::process::id(),
             "memory_mb": memory::of(std::process::id()), "memory_limit_mb": memory::limit(), "engines": engines, "plugins": plugins, "problems": ([self.ws.plugin_problems.clone(), self.ws.failures()].concat())})
     }
+}
+
+/// The file and the name in it that a `Location` or a `LocationLink` points to.
+fn target(v: &Value) -> (&Value, &Value) {
+    (v.get("targetUri").unwrap_or(&v["uri"]), v.get("targetSelectionRange").unwrap_or(&v["range"]))
+}
+
+/// Whether the position asked about in `p` is in the range.
+fn holds(uri: &Value, range: &Value, p: &Value) -> bool {
+    let at = |v: &Value| (v["line"].as_u64(), v["character"].as_u64());
+    *uri == p["textDocument"]["uri"] && at(&range["start"]) <= at(&p["position"]) && at(&p["position"]) <= at(&range["end"])
 }
 
 fn step_name(step: &str) -> &'static str {

@@ -48,6 +48,16 @@ pub struct EngineSpec {
     /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
     #[serde(default)]
     pub watch: Vec<String>,
+    /// Files that the engine reads only when it starts, as paths below the root. It is started again when
+    /// one of them changes. Git may ignore them, as with what a build writes.
+    #[serde(default)]
+    pub restart: Vec<String>,
+    /// The engine starts to read the project when a file is opened, so the core opens one first.
+    #[serde(default)]
+    pub open_first: bool,
+    /// The engine hears of changes only in files that are open, so the core opens what changed.
+    #[serde(default)]
+    pub open_changed: bool,
     /// Regular expressions for files that are no source although they look like it, such as test
     /// data. Matched against `/path/in/project`; `--all` and folders leave them out.
     #[serde(default)]

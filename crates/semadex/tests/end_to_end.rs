@@ -122,6 +122,37 @@ fn queries_answer_in_text_json_and_yaml() {
 }
 
 #[test]
+fn an_engine_that_reads_the_project_late_gets_a_file_first() {
+    let p = Project::new();
+    let plugin = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    std::fs::write(&plugin, text.replace("roots =", "env = { TOY_LATE = '1' }\nopen-first = true\nopen-changed = true\nrestart = ['made/words.toy']\nroots =")).unwrap();
+    assert_eq!(p.ok(&["def", "one"]), "a.toy:1:5  def one\n");
+    // What a build writes is read by a new engine, also where git would ignore it.
+    assert_eq!(p.run(&["def", "three"]).0, 1);
+    std::fs::create_dir(p.root.join("made")).unwrap();
+    p.write(".gitignore", "made\n");
+    p.write("made/words.toy", "def three\n");
+    assert_eq!(p.ok(&["def", "three"]), "made/words.toy:1:5  def three\n");
+    p.write("made/words.toy", "def four\n");
+    assert_eq!(p.ok(&["def", "four"]), "made/words.toy:1:5  def four\n");
+    // It is told of changes by opening the file, and starts again when one is gone.
+    p.write("b.toy", "def two\ndef five\n");
+    assert_eq!(p.ok(&["def", "five"]), "b.toy:2:5  def five\n");
+    std::fs::remove_file(p.root.join("b.toy")).unwrap();
+    assert_eq!(p.run(&["def", "five"]).0, 1);
+}
+
+#[test]
+fn a_definition_does_not_lead_back_to_its_declaration() {
+    let p = Project::new();
+    p.write("a.toy", "def pair\n");
+    p.write("b.toy", "def pair\nuse one\n");
+    assert_eq!(p.ok(&["def", "a.toy:1:pair"]), "a.toy:1:5  def pair\n");
+    assert_eq!(p.ok(&["def", "b.toy#pair"]), "b.toy:1:5  def pair\n");
+}
+
+#[test]
 fn an_answer_says_what_it_leaves_out() {
     let p = Project::new();
     p.write("c.toy", "def far\nuse far\ndef farther\n");
