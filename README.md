@@ -240,6 +240,11 @@ The last column counts the errors that follow from a mistake elsewhere too. What
 
 `verify` runs the compiler and finds those.
 
+Beyond what a compiler says, `check` warns about code that never does what it says: about 40 kinds of mistakes in Java and
+36 in Kotlin, such as an element removed in the loop over its list, `trim()` whose result nobody takes, `equals` without
+`hashCode`, a pattern that throws, a file that is never closed, `return` in `finally`, or an `async` that nobody awaits.
+What nothing uses is a hint (`check --severity hint`). `@Suppress` and `@SuppressWarnings` with IntelliJ's names count.
+
 ## Known gaps in Java and Kotlin
 
 - Code that a build step writes (KSP, annotation processors, protobuf, OpenAPI) is unknown until that ran. Names that may come from

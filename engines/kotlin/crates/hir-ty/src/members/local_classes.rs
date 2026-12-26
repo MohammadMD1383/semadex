@@ -89,7 +89,7 @@ impl Types<'_> {
             .collect();
         if completeness == Completeness::Complete {
             let missing = self
-                .unimplemented_in(hierarchy)
+                .unimplemented_in(hierarchy, None)
                 .into_iter()
                 .find(|missing| !members.iter().any(|own| self.may_implement(own, missing)));
             found.extend(missing.map(|missing| LocalClassFinding::NotImplemented {

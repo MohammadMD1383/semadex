@@ -262,6 +262,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   different classes can be equal (`suspicious_calls.rs`), and a class with unknown supertypes says nothing about recursion.
 - `java/crates/hir-ty/src/method_resolution.rs`: when no overload takes `f(Map.of("a", 1))` as it stands, the one that fits by its
   classes is asked for its type (`classes_fit`), not the first one in the text.
+- `kotlin/crates/ide/src/diagnostics/mistakes/` is new: 36 inspections (issue 110), the list is in `docs/spec/diagnostics.md`.
+- `kotlin/crates/hir-ty/src/infer/call.rs`: `f(*all)` isn't a call of an overload without `vararg`.
+  `members/overrides.rs`: what a superclass delegates (`: Connection by connection`) is implemented for its subclasses too.
+- `kotlin/crates/syntax/src/lib.rs`: a block below `val a = b` is a lambda of its own, not an argument of `b`.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 - `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
   resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at
