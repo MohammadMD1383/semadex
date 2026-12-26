@@ -9,16 +9,22 @@ mod fixes;
 mod hierarchy;
 mod imports;
 mod inline;
+mod inline_function;
 mod lint;
 mod members;
 mod modules;
 mod moving;
 pub use moving::package;
+mod pattern;
 mod project;
+mod promises;
+pub mod prototype;
+mod repairs;
 mod requires;
 mod rewrite;
 mod rules;
 mod scope;
+pub mod shape;
 mod types;
 pub mod typescript;
 
@@ -207,6 +213,13 @@ pub fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Re
     Ok(f(&mut file))
 }
 
+/// The edit that makes a class of the function whose name is at a place.
+pub fn to_class(e: &Engine, uri: &str, at: &Value) -> Answer {
+    let usages = project::usages(e, uri, at)?;
+    let edits: serde_json::Map<String, Value> = prototype::convert(e, uri, at, &usages)?.into_iter().collect();
+    Ok(json!({"changes": edits}))
+}
+
 fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring> {
     // The type of `x => [x]` as an argument is another one until the call around it was checked.
     f.checker.get_diagnostics_exported(&Context::background(), f.file);
@@ -253,10 +266,19 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
     let wanted = |kind: &str| only.is_none_or(|w| w.iter().filter_map(Value::as_str).any(|k| k.starts_with(kind)));
     let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
     if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
+        // The name is there. It is what is done with it that is wrong.
+        let known = |d: &Value| matches!(d["code"].as_i64(), Some(2689 | 2693));
+        if p["context"]["diagnostics"].as_array().is_some_and(|d| d.iter().all(known)) {
+            out.retain(|a| !a["title"].as_str().is_some_and(|t| t.contains(" import from ") || t.contains(" missing imports")));
+        }
         let more = with_file(e, uri, |f| {
             imports::first(f, uri, &p["context"]["diagnostics"], &mut out);
             let found = fixes::offered(f, e.root(), &p["context"]["diagnostics"]);
-            found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": changes(f, uri, x.edits)})).collect::<Vec<_>>()
+            let edit = |f: &File, edits, other: Option<(String, &str)>| match other {
+                Some((path, text)) => json!({"changes": {text::uri(std::path::Path::new(&path)): text_edits(text, edits)}}),
+                None => changes(f, uri, edits),
+            };
+            found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": edit(f, x.edits, x.other)})).collect::<Vec<_>>()
         })?;
         out.extend(more);
     }
@@ -305,7 +327,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     if id == exports::ID {
         return Some(exports::resolve(e, action));
     }
-    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT) {
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS) {
         return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {
@@ -323,10 +345,13 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
 }
 
 fn changes(f: &File, uri: &str, edits: Vec<Edit>) -> Value {
-    let crlf = f.text.contains("\r\n");
+    json!({"changes": {uri: text_edits(f.text, edits)}})
+}
+
+fn text_edits(source: &str, edits: Vec<Edit>) -> Vec<Value> {
+    let crlf = source.contains("\r\n");
     let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
-    let edits: Vec<Value> = edits.into_iter().map(|e| json!({"range": text::range(f.text, e.at.start, e.at.end), "newText": lines(e.text)})).collect();
-    json!({"changes": {uri: edits}})
+    edits.into_iter().map(|e| json!({"range": text::range(source, e.at.start, e.at.end), "newText": lines(e.text)})).collect()
 }
 
 fn bytes(source: &str, range: &Value) -> Range<usize> {
