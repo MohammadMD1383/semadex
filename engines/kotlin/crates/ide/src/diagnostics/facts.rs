@@ -33,7 +33,7 @@ pub(super) fn diagnostics(
                 .all(|c| c.is_alphanumeric() || "_`$ ".contains(c));
             let message = match mismatch.candidates.len() {
                 _ if !is_name => format!("The operator doesn't take the right side of `{name}`"),
-                1 => format!("No `{name}` takes these arguments"),
+                0 | 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),
             };
             found.push(Diagnostic {
@@ -91,6 +91,7 @@ pub(super) fn diagnostics(
             MismatchSite::Condition => (Check::TypeMismatch, "Condition"),
             MismatchSite::Thrown => (Check::TypeMismatch, "`throw`"),
             MismatchSite::Iterated => (Check::TypeMismatch, "`for`"),
+            MismatchSite::Comparison => (Check::TypeMismatch, "Comparison"),
             MismatchSite::Caught => (Check::TypeMismatch, "`catch`"),
         };
         if config.runs(check) {
@@ -103,6 +104,9 @@ pub(super) fn diagnostics(
                 message: match mismatch.site {
                     MismatchSite::Iterated => {
                         format!("`for` can't go through a `{actual}`: it has no `iterator()`")
+                    }
+                    MismatchSite::Comparison => {
+                        format!("A `{expected}` can't be compared with a `{actual}`: they are never equal")
                     }
                     _ => format!("{what} type mismatch: expected `{expected}`, actual `{actual}`"),
                 },

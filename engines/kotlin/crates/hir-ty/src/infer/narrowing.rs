@@ -182,6 +182,7 @@ impl Inferrer<'_> {
             return Narrowing::default();
         };
         let is_not_equal = has_token(node, "!=") || has_token(node, "!==");
+        self.check_compared((left, &types[0]), (right, &types[1]));
         let compared = match (left.kind(), right.kind()) {
             (_, "null_literal") => Some((left, &types[0])),
             ("null_literal", _) => Some((right, &types[1])),
@@ -661,7 +662,7 @@ impl Inferrer<'_> {
                 self.recorded_at(value).map(|resolved| resolved.reference),
                 Some(super::Reference::Local(_))
             );
-        let is_call = value.kind() == "call_expression";
+        let is_call = matches!(value.kind(), "call_expression" | "indexing_expression");
         // semadex: `x?.name` is null when `x` is.
         if value.kind() == "navigation_expression"
             && let (Some(receiver), Some(suffix)) =

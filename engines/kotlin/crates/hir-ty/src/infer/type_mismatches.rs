@@ -22,7 +22,8 @@ use super::fit::Fit;
 use super::narrowing::NullKnowledge;
 use super::{MismatchSite, Reference, TypeMismatch};
 use crate::ty::{ClassType, Nullability, Ty};
-use hir_def::item_tree::Variance;
+use hir_def::ItemLocation;
+use hir_def::item_tree::{ClassKind, ItemKind, Variance};
 
 /// The classes the compiler converts an integer literal between
 /// (`fun f(): Long = 1`).
@@ -34,8 +35,8 @@ const NUMBERS: [&str; 10] = [
 /// `Expectation::HasType`), and what makes it so.
 #[derive(Clone, Debug)]
 pub(crate) struct Requirement {
-    site: MismatchSite,
-    ty: Ty,
+    pub(super) site: MismatchSite,
+    pub(super) ty: Ty,
 }
 
 impl Requirement {
@@ -334,6 +335,30 @@ impl Inferrer<'_> {
             })
     }
 
+    /// semadex: whether `value` calls a Java method that gives a class written
+    /// in it, no type parameter.
+    fn is_written_by_java(&self, value: SyntaxNode<'_>) -> bool {
+        let callee = named_children(value)
+            .next()
+            .filter(|_| value.kind() == "call_expression");
+        let name = callee.and_then(|callee| match callee.kind() {
+            "simple_identifier" => Some(callee),
+            "navigation_expression" => member_name(callee),
+            _ => None,
+        });
+        let Some(Reference::Declaration(location)) = name
+            .and_then(|name| self.recorded_at(name))
+            .map(|resolved| resolved.reference)
+        else {
+            return false;
+        };
+        self.types
+            .signature(crate::signature::Callable::Function(location))
+            .is_some_and(|signature| {
+                matches!(signature.result, Ty::Class(_)) && !signature.result.has_type_parameter()
+            })
+    }
+
     /// Whether `value`, of type `actual`, surely can't go where `expected` does.
     pub(super) fn is_certain_mismatch(
         &self,
@@ -343,19 +368,24 @@ impl Inferrer<'_> {
     ) -> bool {
         // A Java value's type (`T!`) may come through generics this
         // inference doesn't follow (a builder's `build(): T`).
-        let from_java = actual.nullability() == Nullability::Platform;
+        // One whose method writes its class (`String getProperty(…)`) is known.
+        let from_java =
+            actual.nullability() == Nullability::Platform && !self.is_written_by_java(value);
         // A nullable name where a nullable value goes may be smart-cast to
         // `Nothing?` (`if (token == null) copy(token = token)`).
         let both_nullable = actual.nullability() == Nullability::Nullable
             && expected.nullability() == Nullability::Nullable;
-        let may_be_null_only =
-            both_nullable && matches!(value.kind(), "simple_identifier" | "navigation_expression");
+        let may_be_null_only = || {
+            both_nullable
+                && matches!(value.kind(), "simple_identifier" | "navigation_expression")
+                && self.is_tested(value, &["== null", "is Nothing", "= "])
+        };
         // The class comparison first: whether the value is certain asks
         // receivers for members, and almost every value fits anyway.
         let class_mismatch = !from_java
-            && !may_be_null_only
             && ((self.class_mismatch(actual, expected) && self.class_examinable(value))
-                || (self.argument_mismatch(actual, expected) && self.examinable(value)));
+                || (self.argument_mismatch(actual, expected) && self.examinable(value)))
+            && !may_be_null_only();
         class_mismatch
             || self.is_null_misplaced(value, expected)
             // semadex: no literal is a `T`, whatever `T` stands for.
@@ -367,6 +397,78 @@ impl Inferrer<'_> {
                 && !self.in_uncertain_scope()
             || !from_java && self.number_mismatch(value, actual, expected)
             || self.null_mismatch(value, actual, expected)
+    }
+
+    /// semadex: whether the declaration around `value` compares it with one of
+    /// `tests` anywhere, which may leave it another type than its own.
+    fn is_tested(&self, value: SyntaxNode<'_>, tests: &[&str]) -> bool {
+        let around = std::iter::successors(value.parent(), |node| node.parent());
+        let Some(declaration) = around
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    "function_declaration" | "property_declaration" | "anonymous_initializer"
+                )
+            })
+            .last()
+        else {
+            return true;
+        };
+        let name = self.parse.text_of(value);
+        let text = self.parse.text_of(declaration);
+        // `when (x) { null -> …; is String -> … }` leaves the name out.
+        let in_when =
+            text.contains(&format!("({name})")) && (text.contains("null") || text.contains("is "));
+        in_when
+            || tests
+                .iter()
+                .any(|test| text.contains(&format!("{name} {test}")))
+    }
+
+    /// semadex: `text == 1`, for the types the compiler judges by their
+    /// class alone: numbers, `Char`, `Boolean`, `String` and enums.
+    pub(super) fn check_compared(
+        &mut self,
+        (left, left_type): (SyntaxNode<'_>, &Ty),
+        (right, right_type): (SyntaxNode<'_>, &Ty),
+    ) {
+        // A literal keeps its own type here: `long == 1` is an error too.
+        let int = self.types.builtin("Int");
+        let is_int = right.kind() == "integer_literal"
+            && integer(self.parse.text_of(right)).is_some_and(|value| value <= i32::MAX as u128);
+        let right_type = if is_int { &int } else { right_type };
+        let (Ty::Class(left_class), Ty::Class(right_class)) = (left_type, right_type) else {
+            return;
+        };
+        let is_enum = |class: ItemLocation| {
+            hir_def::item_tree(self.db, class.container)
+                .item(class.item)
+                .kind
+                == ItemKind::Class(ClassKind::Enum)
+        };
+        let is_plain = |class: ItemLocation| {
+            self.is_number(class)
+                || ["Char", "Boolean", "String"].into_iter().any(
+                    |name| matches!(self.types.builtin(name), Ty::Class(plain) if plain.class == class),
+                )
+        };
+        let (left_plain, right_plain) = (is_plain(left_class.class), is_plain(right_class.class));
+        let differ = left_class.class != right_class.class
+            && (left_plain && (right_plain || is_enum(right_class.class))
+                || right_plain && is_enum(left_class.class));
+        let is_certain = |value: SyntaxNode<'_>| {
+            self.class_examinable(value)
+                && (value.kind().ends_with("literal") || !self.is_tested(value, &["is ", "as "]))
+        };
+        if differ && is_certain(left) && is_certain(right) {
+            let finding = TypeMismatch {
+                site: MismatchSite::Comparison,
+                range: TextRange::of(right),
+                expected: left_type.clone(),
+                actual: right_type.clone(),
+            };
+            self.record_type_mismatch(right.start_byte() as u32, Some(finding));
+        }
     }
 
     /// semadex: `null` where a value that can't be null goes.

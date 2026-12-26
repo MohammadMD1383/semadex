@@ -130,7 +130,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   lacks an `else` (`validation.rs`), and private members of other classes that no longer hide an
   extension of their name (`call.rs`, `declarations.rs`). Also there: annotation arguments, values and objects that
   can't be called (a local that can't no longer hides a function of its name), what an operator is given, and
-  literals that are no element of the collection wanted (`listOf(1)`). `base-db/src/fixture.rs`: more of the small standard library.
+  literals that are no element of the collection wanted (`listOf(1)`), comparisons of what is never equal, `val`s that `++` and `+=` change, calls of local functions and
+  function values, and more values whose type is certain (`type_operations.rs`). `base-db/src/fixture.rs`: more of the small standard library.
 
 - `kotlin/crates/syntax/src/lib.rs`: declarations that follow a `}` on the same line are parsed.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read

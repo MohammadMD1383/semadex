@@ -6142,3 +6142,173 @@ fun use(names: List<String>) {
             [type-mismatch] 6: Initializer type mismatch: expected `Int`, actual `String`"#]],
     );
 }
+
+#[test]
+fn what_can_not_be_equal_and_values_that_change() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+enum class Hue { RED }
+class Rec(val name: Double, val file: Double?, val n: Int = 1)
+data class Src(val name: String, val file: String?)
+class Cnt { val pos = 0; var q = 0; fun up() { pos++; pos += 1; q++; q += 1; this.pos-- ; this.q--} }
+fun e1(s: Src, h: Hue, d: Double, l: Long, i: Int) {
+    Rec(name = s.name, file = s.file)
+    Rec(1.0, file = s.file, n = 2)
+    if (s.name == 1) return
+    if (d == 1) return
+    if (l == 1) return
+    if (l == i) return
+    if (h == "RED") return
+    if (s.file == 1) return
+}
+fun e2(s: Src, h: Hue, d: Double, l: Long, i: Int) {
+    when (s.name) { "a" -> 1; 'c' -> 2 }
+    when (l) { 1 -> 1; 2L -> 2; i -> 3 }
+    when (h) { Hue.RED -> 1; "x" -> 3 }
+    val total = 0; total += 1; total++
+    i++
+    listOf(1).forEach { it++ }
+    private fun local() {}
+    private val loc = 1
+    val later: Int; later = 1
+    for (k in listOf(1)) { k++ }
+}
+fun e3(s: Src, a: Any) {
+    if (a == 1) return
+    if (a is String && a == 1) return
+    val m = s.file; if (m == null) { Rec(1.0, m) }
+}
+"#,
+        expect![[r#"
+            [val-reassignment] 5: `pos` is a `val` and can't be assigned
+            [val-reassignment] 5: `pos` is a `val` and can't be assigned
+            [val-reassignment] 5: `pos` is a `val` and can't be assigned
+            [type-mismatch] 7: Argument type mismatch: expected `Double`, actual `String`
+            [type-mismatch] 7: Argument type mismatch: expected `Double?`, actual `String?`
+            [type-mismatch] 8: Argument type mismatch: expected `Double?`, actual `String?`
+            [type-mismatch] 9: A `String` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 10: A `Double` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 11: A `Long` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 12: A `Long` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 13: A `Hue` can't be compared with a `String`: they are never equal
+            [type-mismatch] 14: A `String?` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 18: A `Long` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 18: A `Long` can't be compared with a `Int`: they are never equal
+            [type-mismatch] 19: A `Hue` can't be compared with a `String`: they are never equal
+            [val-reassignment] 20: `total` is a `val` and can't be assigned
+            [val-reassignment] 20: `val` cannot be reassigned
+            [val-reassignment] 21: `val` cannot be reassigned
+            [val-reassignment] 22: `val` cannot be reassigned
+            [invalid-declaration] 23: What is local can't be `private`
+            [invalid-declaration] 24: What is local can't be `private`
+            [val-reassignment] 26: `val` cannot be reassigned"#]],
+    );
+}
+
+#[test]
+fn calls_of_locals_and_what_lambdas_are_given() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Dd(val isScala: Double = false, val s: String = "a")
+object Safety { fun size(entry: String, size: Long, artifact: String) {} }
+class Ent(val compressedSize: Long, val view: Map<String, Dv>, val l: List<Dv>)
+class Dv(val name: String?, val n: Int)
+fun g1(e: Ent, name: String) {
+    Safety.size(name, e.compressedSize,)
+    fun api(a: Int, b: Int = 1) = a > 0
+    api(null); api("x"); api(1); api(1, "b"); api(1, b = 2)
+    val v = e.view[name]
+    v.name
+    val q: Int = v?.name ?: return
+    val w = e.view[name] ?: return
+    val z: Int = w.name
+    e.l.filter { it.name }
+    e.l.filter { it.n > 1 }.map { it.n }
+    e.l.any { x -> x.n }
+    val f: (Int) -> Unit = {}
+    f(); f("a"); f(1); f(1, 2)
+}
+fun g2(cb: (String, Int) -> Unit, e: Ent) { cb("a"); cb("a", "b"); cb("a", 1); e.l.first().name.length }
+"#,
+        expect![[r#"
+            [type-mismatch] 2: Initializer type mismatch: expected `Double`, actual `Boolean`
+            [argument-mismatch] 7: No `size` takes these arguments
+            [type-mismatch] 9: Argument type mismatch: expected `Int`, actual `Nothing?`
+            [type-mismatch] 9: Argument type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 9: Argument type mismatch: expected `Int`, actual `String`
+            [unsafe-call] 11: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `Dv?`
+            [type-mismatch] 12: Initializer type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 14: Initializer type mismatch: expected `Int`, actual `String?`
+            [return-type-mismatch] 15: Return type mismatch: expected `Boolean`, actual `String?`
+            [return-type-mismatch] 17: Return type mismatch: expected `Boolean`, actual `Int`
+            [argument-mismatch] 19: No `f` takes these arguments
+            [type-mismatch] 19: Argument type mismatch: expected `Int`, actual `String`
+            [argument-mismatch] 19: No `f` takes these arguments
+            [argument-mismatch] 21: No `cb` takes these arguments
+            [type-mismatch] 21: Argument type mismatch: expected `Int`, actual `String`
+            [unsafe-call] 21: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`"#]],
+    );
+}
+
+#[test]
+fn comparisons_calls_and_changes_that_are_right() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Rec(val name: String, val file: String?, val any: Any, val ch: CharSequence)
+interface Marker
+open class Node
+fun <T> T.also2(block: (T) -> Unit): T = this
+class Counter { operator fun inc(): Counter = this }
+fun use(r: Rec, l: Long, node: Node, m: Marker, t: Int?) {
+    if (r.any == 1 || r.ch == "a" || r.file == null || l == 1L) return
+    if (node == m) return
+    if (t == 1) return
+    when (r.name) { "a" -> 1; in listOf("b") -> 2; is String -> 3 }
+    when (r.any) { 1 -> 1; "x" -> 2 }
+    var n = 0
+    n++
+    n += 1
+    val f: (Int) -> Int = { it + 1 }
+    f(1)
+    fun local(a: Int, vararg b: String, c: Boolean = true) = a
+    local(1); local(1, "a", "b"); local(1, c = false)
+    val x: String = r.file ?: return
+}
+"#,
+        expect![""],
+    );
+}
+
+#[test]
+fn a_choice_among_fitting_overloads_and_what_java_gives_is_known() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+fun String.trim2(): String = this
+fun CharSequence.trim2(): CharSequence = this
+class Pair2<A, B>(val a: A, val b: B)
+fun a(s: String): Int = s.trim2()
+fun b(s: CharSequence): String = s.trim2()
+fun c(s: String?): Byte = s ?: "x"
+fun d(): Pair2<String, Int> = Pair2(1, "a")
+fun e(): Double = J.name()
+fun f(): String = J.name()
+//- /app/b/J.java
+package b;
+public class J { public static String name() { return null; } }
+"#,
+        expect![[r#"
+            [return-type-mismatch] 5: Return type mismatch: expected `Int`, actual `String`
+            [return-type-mismatch] 6: Return type mismatch: expected `String`, actual `CharSequence`
+            [return-type-mismatch] 7: Return type mismatch: expected `Byte`, actual `String`
+            [return-type-mismatch] 7: Return type mismatch: expected `Byte`, actual `String`
+            [return-type-mismatch] 9: Return type mismatch: expected `Double`, actual `String!`"#]],
+    );
+}

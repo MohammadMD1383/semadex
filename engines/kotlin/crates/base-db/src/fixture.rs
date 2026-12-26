@@ -328,6 +328,8 @@ fun interface Comparator<T> {
 }
 class Int : Number(), Comparable<Int> {
     fun plus(other: Int): Int = TODO()
+    operator fun inc(): Int = TODO()
+    operator fun dec(): Int = TODO()
 }
 class Long : Number()
 class Double : Number()
@@ -423,6 +425,8 @@ typealias ArrayList<E> = java.util.ArrayList<E>
 fun <T> listOf(vararg elements: T): List<T> = TODO()
 fun <T> emptyList(): List<T> = TODO()
 fun <T, R> Iterable<T>.map(transform: (T) -> R): List<R> = TODO()
+fun <T> Iterable<T>.filter(predicate: (T) -> Boolean): List<T> = TODO()
+fun <T> Iterable<T>.any(predicate: (T) -> Boolean): Boolean = TODO()
 fun <T> Iterable<T>.forEach(action: (T) -> Unit) {}
 fun <T> Iterable<T>.sortedWith(comparator: Comparator<in T>): List<T> = TODO()
 fun <T> compareBy(vararg selectors: (T) -> Comparable<*>?): Comparator<T> = TODO()

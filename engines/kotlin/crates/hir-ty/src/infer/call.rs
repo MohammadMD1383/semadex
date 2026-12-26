@@ -14,7 +14,8 @@ use syntax::{SyntaxNode, has_token, named_children};
 use super::declarations::Inferrer;
 use super::expressions::Typed;
 use super::fit::Fit;
-use super::{ArgumentMismatch, Certainty, LocalId, NameSite, Reference};
+use super::type_mismatches::Requirement;
+use super::{ArgumentMismatch, Certainty, LocalId, LocalKind, NameSite, Reference};
 use crate::lower::{TypeScope, lower_type};
 use crate::members::{Member, class_substitution};
 use crate::signature::{Callable, CallableSignature, ParameterSignature};
@@ -242,9 +243,8 @@ impl<'db> Inferrer<'db> {
         let mut local = self.lookup_local(name);
         if let Some(found) = local
             && let Ty::Function(function) = self.local_type(found)
-            && function.receiver.is_some()
+            && self.local_kind(found) != LocalKind::Function
             && function.parameters.len() != arguments.len()
-            && arguments.last().is_some_and(|last| last.trailing)
         {
             let levels = self.simple_levels(name, callee.start_byte());
             if self.any_shape_fits(&levels, name, arguments) {
@@ -260,6 +260,13 @@ impl<'db> Inferrer<'db> {
         }
         if let Some(local) = local {
             let local_type = self.local_type(local);
+            if let Ty::Function(function) = &local_type {
+                let function = (**function).clone();
+                let result = self.invoke(Some(function.clone()), arguments);
+                self.record(callee, Reference::Local(local), result.clone());
+                self.check_invoked(callee, local, &function, arguments);
+                return result;
+            }
             return self.call_value(
                 callee,
                 Some(Reference::Local(local)),
@@ -302,6 +309,58 @@ impl<'db> Inferrer<'db> {
             // Nothing has the name.
             Typed::Value(Ty::Error) => Ty::Error,
             _ => Ty::Unknown,
+        }
+    }
+
+    /// semadex: judges what a local function, or a local that holds one, is
+    /// given.
+    fn check_invoked(
+        &mut self,
+        callee: SyntaxNode<'_>,
+        local: LocalId,
+        function: &FunctionType,
+        arguments: &[Argument<'_>],
+    ) {
+        let is_declared = self.local_kind(local) == LocalKind::Function;
+        let is_known = is_declared || self.certain_locals.contains(&local);
+        let in_order = arguments
+            .iter()
+            .all(|argument| argument.name.is_none() && !argument.spread);
+        if !is_known || !in_order || function.receiver.is_some() || self.in_uncertain_scope() {
+            return;
+        }
+        // One declared may have defaults and a `vararg`, which its type
+        // doesn't say.
+        if is_declared {
+            let range = self.local_range(local);
+            let declaration = self
+                .parse
+                .root()
+                .descendant_for_byte_range(range.start as usize, range.end as usize)
+                .and_then(|name| name.parent());
+            let has_vararg = declaration.is_none_or(|declaration| {
+                named_children(declaration)
+                    .filter(|part| part.kind() == "function_value_parameters")
+                    .any(|parameters| self.text(parameters).contains("vararg"))
+            });
+            if has_vararg || arguments.iter().any(|argument| argument.trailing) {
+                return;
+            }
+        } else if arguments.len() != function.parameters.len() {
+            self.record_argument_mismatch(ArgumentMismatch {
+                range: syntax::TextRange::of(callee),
+                candidates: Box::new([]),
+            });
+            return;
+        }
+        for (argument, declared) in arguments.iter().zip(&function.parameters) {
+            if let (ArgumentValue::Typed { ty, .. }, Some(written)) =
+                (&argument.value, argument.written)
+                && !declared.has_type_parameter()
+                && !declared.is_unknown()
+            {
+                self.check_value(super::MismatchSite::Argument, written, ty, declared);
+            }
         }
     }
 
@@ -371,6 +430,8 @@ impl<'db> Inferrer<'db> {
         if let Some(not_null) = &safely_called {
             self.narrow(not_null);
         }
+        let is_certain = matches!(receiver, Typed::Value(_)) && self.examinable(receiver_node);
+        let outer = std::mem::replace(&mut self.certain_receiver, is_certain);
         let ty = self.qualified_call_on(
             receiver_node,
             suffix,
@@ -380,6 +441,7 @@ impl<'db> Inferrer<'db> {
             type_arguments,
             expected,
         );
+        self.certain_receiver = outer;
         if let Some(null_way) = null_way {
             let call_way = std::mem::take(&mut self.flow);
             self.flow = self.merge(vec![null_way, call_way]);
@@ -1227,11 +1289,29 @@ impl<'db> Inferrer<'db> {
                 .iter()
                 .all(|one| result_class(one) == first_class);
         let several_applicable = applicable.len() > 1;
+        // semadex: what each takes, to tell a choice that leaves no doubt:
+        // `String.trim()` where `CharSequence.trim()` fits too.
+        let taken: Vec<Vec<Ty>> = applicable
+            .iter()
+            .map(|shaped| self.taken_types(shaped))
+            .collect();
         let best = self.most_specific(applicable, arguments);
         if let [only] = &best[..] {
             // Chosen among several by specificity, which isn't
             // modelled as fully as the compiler's.
             let guessed = self.receiver_is_guessed(only);
+            let own = self.taken_types(only);
+            let is_surely_best = only.candidate.signature.type_parameters.is_empty()
+                && self.arguments_fit(only, arguments) == Fit::Yes
+                && taken.iter().all(|other| {
+                    other.iter().zip(&own).all(|(other, own)| {
+                        own == other
+                            || !own.has_type_parameter()
+                                && !other.has_type_parameter()
+                                && self.types.fits(own, other) == Fit::Yes
+                    })
+                });
+            let several_applicable = several_applicable && !is_surely_best;
             self.mark_call_certainty(call.name_node, !several_applicable && !guessed);
             if let Some(name_node) = call.name_node
                 && is_one_class
@@ -1239,6 +1319,7 @@ impl<'db> Inferrer<'db> {
             {
                 self.one_class_calls.insert(name_node.start_byte() as u32);
             }
+            self.guessed_call = several_applicable || guessed;
             let result = self
                 .complete(
                     only,
@@ -1264,6 +1345,19 @@ impl<'db> Inferrer<'db> {
             .collect();
         self.record_callee(call.name_node, Reference::Candidates(locations), &result);
         Some(result)
+    }
+
+    /// semadex: what a candidate is called on and given, by its declaration.
+    fn taken_types(&self, shaped: &Shaped) -> Vec<Ty> {
+        let signature = &shaped.candidate.signature;
+        let receiver = signature.receiver.clone().unwrap_or(Ty::Unknown);
+        std::iter::once(receiver)
+            .chain(shaped.parameter_of.iter().map(|index| {
+                signature.parameters[*index]
+                    .ty
+                    .substitute(&shaped.candidate.substitution)
+            }))
+            .collect()
     }
 
     /// semadex: whether an extension was taken although its receiver may not
@@ -1541,6 +1635,8 @@ impl<'db> Inferrer<'db> {
         label: Option<Name>,
     ) -> Option<Ty> {
         let candidate = &shaped.candidate;
+        let certain_receiver = std::mem::take(&mut self.certain_receiver);
+        let guessed = std::mem::take(&mut self.guessed_call);
         let parameters = &candidate.signature.type_parameters;
         let mut substitution = candidate.substitution.clone();
         for (parameter, argument) in parameters.iter().zip(type_arguments) {
@@ -1552,6 +1648,9 @@ impl<'db> Inferrer<'db> {
             self.types
                 .unify(&declared, actual, parameters, &mut substitution);
         }
+        // semadex: what the receiver alone says of the lambdas' parameters.
+        let known = (!guessed && (candidate.receiver.is_none() || certain_receiver))
+            .then(|| substitution.clone());
         for (argument, parameter_index) in arguments.iter_mut().zip(&shaped.parameter_of) {
             let parameter = &candidate.signature.parameters[*parameter_index];
             if let ArgumentValue::Pending(node) = argument.value {
@@ -1591,7 +1690,32 @@ impl<'db> Inferrer<'db> {
             let parameter = &candidate.signature.parameters[*parameter_index];
             let declared = parameter.ty.substitute(&substitution);
             let expected_lambda = erase(&declared, parameters);
+            self.certain_lambda_parameters = match (&known, &parameter.ty) {
+                (Some(known), Ty::Function(function)) => function
+                    .parameters
+                    .iter()
+                    .map(|ty| {
+                        let ty = ty.substitute(known);
+                        !ty.has_type_parameter() && !ty.has_unknown_part()
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            // `filter { … }` wants a `Boolean` whatever it goes through.
+            let result = match &parameter.ty {
+                Ty::Function(function) if !guessed => Some(&function.result),
+                _ => None,
+            };
+            self.lambda_requirement = result
+                .filter(|result| {
+                    matches!(result, Ty::Class(_))
+                        && !result.has_type_parameter()
+                        && !self.is_unit(result)
+                        && !self.is_multiplatform(candidate.callable.location())
+                })
+                .map(|result| Requirement::new(super::MismatchSite::Return, result));
             let ty = self.function_value(node, Some(&expected_lambda), label);
+            self.lambda_requirement = None;
             // Against the declared `() -> T`, not `() -> X` with `T` already
             // bound: a lambda giving `X?` makes `T` nullable.
             self.types
@@ -1739,6 +1863,7 @@ impl<'db> Inferrer<'db> {
             .iter()
             .map(|shaped| shaped.candidate.signature.result.nullability())
             .collect();
+        self.guessed_call = true;
         let first = self
             .complete(&best[0], arguments, type_arguments, expected, Some(name))
             .unwrap_or(Ty::Unknown);

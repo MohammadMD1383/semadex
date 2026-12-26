@@ -32,7 +32,7 @@ whenever something it would need is `Unknown`, it stays silent.
 | `return-type-mismatch` | error | a returned value (`return x`, an expression body) whose class can't be the one the function declares (Kotlin's `RETURN_TYPE_MISMATCH`) — see "Type mismatches" below |
 | `type-mismatch` | error | the same for a declared property's or local's initializer, a parameter's default value, an assignment to a `var` that writes its type, and an argument of the only function a call can mean (`INITIALIZER_TYPE_MISMATCH`, `ASSIGNMENT_TYPE_MISMATCH`, `ARGUMENT_TYPE_MISMATCH`) |
 | `duplicate-branch-condition` | lint | a `when` condition an earlier branch already checks: the same literal, enum entry or object, or `is`/`!is` of the same type; branches with a guard don't count (`DUPLICATE_BRANCH_CONDITION_IN_WHEN`) |
-| `val-reassignment` | error | `x = …`, `x++`, `x--` where `x` is a local `val` that already has a value (a `val` declared without one may get its first), a parameter, a loop's or a lambda's variable (`VAL_REASSIGNMENT`); `x += …` isn't judged (`plusAssign` may take it) |
+| `val-reassignment` | error | `x = …`, `x++`, `x--` where `x` is a local `val` that already has a value (a `val` declared without one may get its first), a parameter, a loop's or a lambda's variable (`VAL_REASSIGNMENT`); a property's `val` too; `x += …` only where its type has no `plusAssign` (a number, text) |
 | `missing-return` | error | the closing brace of a block-bodied function whose result type isn't `Unit` when its end is reached: no statement jumps (`return`, `throw`, a call returning `Nothing`, `while (true)` without `break`, an in-place lambda that always does — `apply { return x }`) and every statement's type is known (`NO_RETURN_IN_FUNCTION_WITH_BLOCK_BODY`) |
 | `nothing-to-override` | error | `override` on a member no supertype has one of the same name, kind and JVM signature (`NOTHING_TO_OVERRIDE`) — see "Overrides" below |
 | `missing-override` | error | a member with an inherited, non-private member's name, kind and JVM signature that doesn't say `override` (`VIRTUAL_MEMBER_HIDDEN`) |
@@ -42,7 +42,7 @@ whenever something it would need is `Unknown`, it stays silent.
 | `uninitialized-variable` | error | a local declared without a value whose first use in the text reads it (`UNINITIALIZED_VARIABLE`); not where a loop or a lambda around the use may come after a value |
 | `invisible-member` | error | a private or protected member used from where it can't be seen (`INVISIBLE_MEMBER`, `INVISIBLE_REFERENCE`) |
 | `conflicting-declarations` | error | two declarations of one name, or two functions of one name and parameters, in one place (`REDECLARATION`, `CONFLICTING_OVERLOADS`) |
-| `invalid-declaration` | error | a function or property without a body where it needs one, `abstract` outside an abstract class, `lateinit` and `const` where they can't be, a data class's parameters, a secondary constructor that doesn't call the primary one, a declaration seen from further away than its type, a function that calls itself in its expression and has no type written |
+| `invalid-declaration` | error | a function or property without a body where it needs one, `abstract` outside an abstract class, `lateinit` and `const` where they can't be, a data class's parameters, a secondary constructor that doesn't call the primary one, a declaration seen from further away than its type, a function that calls itself in its expression and has no type written, `private` and the like on what is local |
 | `invalid-override` | error | an override of a final member, a less visible one, or one of another type |
 | `invalid-supertype` | error | two classes extended, a final class, a constructor call missing or on an interface, a class that extends itself |
 | `type-arguments` | error | as many type arguments as the class doesn't take, or one outside its bound |
@@ -121,7 +121,11 @@ member name of a call or property chain (`getOrThrow` of
 only when the value's class can't be the required one — no supertype of
 it is, every supertype known; a mutable collection required takes its
 read-only one (a Java `List` parameter is `(Mutable)List!`), and a class
-of the same qualified name counts as the same. Nullability alone is
+of the same qualified name counts as the same. What `==` compares
+and a `when` branch tests is judged too, for numbers, `Char`, `Boolean`,
+`String` and enum classes, which equal nothing of another class
+(`text == 1`, `long == 1`; Kotlin's `EQUALITY_NOT_APPLICABLE`,
+`INCOMPATIBLE_TYPES`). Nullability alone is
 reported for a local or a stable property, after the smart casts the
 data flow gives it (resolution.md), and for a call's value or a property
 the compiler never smart-casts (`feed(repo.find())`, `feed(holder.dog)`
@@ -138,9 +142,12 @@ missing library's contract would have narrowed a local. Silent:
   type arguments don't fit makes the compiler look further out);
 - for a value whose type isn't the compiler's for certain (also what
   cast checks require, below):
-  - anything but a name, property, `this`, literal or call of a function
-    without type parameters — a generic call may take its type from where
-    it goes; references; the left side of `?:`;
+  - anything but a name, property, `this`, literal, sum or product, an
+    element of one of Kotlin's own collections (`list[0]`), or a call — and
+    a call of a generic function only where its receiver decides the type
+    (`list.first()`, `list.filter { … }`), as any other may take its type
+    from where it goes; references; a call where several overloads fit and
+    none is the most specific for certain;
   - a local whose type is neither written nor that of such a value
     (`val charset = a ?: b`: a common supertype isn't followed);
   - a local or stable property after a call nothing resolves asserted

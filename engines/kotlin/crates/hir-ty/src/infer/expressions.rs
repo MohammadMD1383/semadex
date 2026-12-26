@@ -25,6 +25,8 @@ struct WhenSubject<'subject> {
     /// smart-cast.
     local: Option<Narrowed>,
     ty: Option<&'subject Ty>,
+    /// semadex: the subject as written.
+    value: Option<SyntaxNode<'subject>>,
     /// Whether the subject's type is the one the compiler gives it (see
     /// `examinable`).
     examinable: bool,
@@ -1085,6 +1087,13 @@ impl Inferrer<'_> {
         // first only.
         let not_null = self.not_null_chain(left);
         let ((), left_way) = self.fork(|this| this.narrow(&not_null));
+        // semadex: the left side is the value where it isn't null.
+        if let Some(requirement) = &requirement
+            && left.kind() != "null_literal"
+        {
+            let value = left_type.clone().non_null();
+            self.check_value(requirement.site, left, &value, &requirement.ty);
+        }
         let right_type = match requirement {
             Some(requirement) => self.required(right, expected, requirement),
             None => self.expression(right, expected),
@@ -1438,6 +1447,7 @@ impl Inferrer<'_> {
                     let subject = WhenSubject {
                         local: subject_local,
                         ty: subject_type.as_ref(),
+                        value: subject_value,
                         examinable: subject_examinable,
                         not_null_when_matched: &not_null_when_matched,
                     };
@@ -1652,7 +1662,13 @@ impl Inferrer<'_> {
                 _ => {
                     if subject_type.is_some() {
                         let matched = self.expression(child, subject_type);
-                        if self.excludes_null(&matched) {
+                        if let (Some(ty), Some(value), true) =
+                            (subject_type, subject.value, subject.examinable)
+                        {
+                            self.check_compared((value, ty), (child, &matched));
+                        }
+                        // A name nothing has (`Origin.LOCAL` without its import) is no null either.
+                        if self.excludes_null(&matched) || matches!(matched, Ty::Error) {
                             outcome
                                 .when_true
                                 .extend(subject.not_null_when_matched.iter().cloned());
@@ -1981,6 +1997,7 @@ impl Inferrer<'_> {
         expected: Option<&Ty>,
         label: Option<Name>,
     ) -> Ty {
+        let certain = std::mem::take(&mut self.certain_lambda_parameters);
         let expected_function = match expected {
             Some(Ty::Function(function)) => Some((**function).clone()),
             Some(Ty::Class(class)) => self.types.functional_interface_type(class),
@@ -2014,7 +2031,7 @@ impl Inferrer<'_> {
         if let Some(action) = &action {
             self.push_receiver(action.clone(), label);
         }
-        let parameters = self.lambda_parameters(node, expected_function.as_ref());
+        let parameters = self.lambda_parameters(node, expected_function.as_ref(), &certain);
         let expected_result = expected_function
             .as_ref()
             .map(|function| function.result.clone());
@@ -2066,7 +2083,9 @@ impl Inferrer<'_> {
         &mut self,
         node: SyntaxNode<'_>,
         expected: Option<&FunctionType>,
+        certain: &[bool],
     ) -> Vec<Ty> {
+        let is_certain = |index: usize| certain.get(index).copied().unwrap_or(false);
         let expected_parameters: &[Ty] = expected
             .map(|function| function.parameters.as_slice())
             .unwrap_or_default();
@@ -2078,7 +2097,10 @@ impl Inferrer<'_> {
             }
             let ty = expected_parameters.first().cloned().unwrap_or(Ty::Unknown);
             let brace = TextRange::new(node.start_byte(), node.start_byte() + 1);
-            self.declare(Name::new("it"), brace, ty.clone(), LocalKind::ImplicitIt);
+            let it = self.declare(Name::new("it"), brace, ty.clone(), LocalKind::ImplicitIt);
+            if is_certain(0) {
+                self.mark_certain_if_known(it, &ty);
+            }
             return vec![ty];
         };
         let mut parameters = Vec::new();
@@ -2090,8 +2112,12 @@ impl Inferrer<'_> {
             let written = self
                 .type_child(parameter)
                 .map(|written| self.written_type(written));
+            let certain = written.is_some() || is_certain(index);
             let ty = written.unwrap_or(expected_parameter);
-            self.declare_lambda_parameter(parameter, &ty);
+            let local = self.declare_lambda_parameter(parameter, &ty);
+            if let (Some(local), true) = (local, certain) {
+                self.mark_certain_if_known(local, &ty);
+            }
             parameters.push(ty);
         }
         parameters
@@ -2099,17 +2125,19 @@ impl Inferrer<'_> {
 
     /// One written lambda parameter: a name (`_` declares nothing) or a
     /// destructuring `(key, value)`.
-    fn declare_lambda_parameter(&mut self, parameter: SyntaxNode<'_>, ty: &Ty) {
+    fn declare_lambda_parameter(
+        &mut self,
+        parameter: SyntaxNode<'_>,
+        ty: &Ty,
+    ) -> Option<super::LocalId> {
         if parameter.kind() == "multi_variable_declaration" {
             self.destructure(parameter, ty, LocalKind::LambdaParameter);
-            return;
+            return None;
         }
-        if let Some(name) =
-            named_children(parameter).find(|part| part.kind() == "simple_identifier")
-            && self.text(name) != "_"
-        {
-            self.declare_node(name, ty.clone(), LocalKind::LambdaParameter);
-        }
+        named_children(parameter)
+            .find(|part| part.kind() == "simple_identifier")
+            .filter(|name| self.text(*name) != "_")
+            .map(|name| self.declare_node(name, ty.clone(), LocalKind::LambdaParameter))
     }
 
     /// The value of a lambda's body (`Unit` when it has none), a `return`

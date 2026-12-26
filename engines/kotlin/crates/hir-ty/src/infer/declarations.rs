@@ -110,6 +110,14 @@ pub(crate) struct Inferrer<'db> {
     pub(super) one_class_locals: FxHashSet<LocalId>,
     /// semadex: where the expression being inferred starts.
     pub(super) at: u32,
+    /// semadex: whether the type of what the call resolved next is called on
+    /// is the compiler's (see `examinable`).
+    pub(super) certain_receiver: bool,
+    /// semadex: whether the call resolved next is one overload of several.
+    pub(super) guessed_call: bool,
+    /// semadex: which parameters of the lambda inferred next have a type
+    /// that is certain, by the function it is passed to.
+    pub(super) certain_lambda_parameters: Vec<bool>,
     /// semadex: what the value of the lambda inferred next must be.
     pub(super) lambda_requirement: Option<Requirement>,
     /// Where a call was resolved without every argument known to fit, or
@@ -190,6 +198,9 @@ impl<'db> Inferrer<'db> {
             one_class_locals: FxHashSet::default(),
             at: u32::MAX,
             lambda_requirement: None,
+            certain_receiver: false,
+            guessed_call: false,
+            certain_lambda_parameters: Vec::new(),
             uncertain_calls: FxHashSet::default(),
             one_class_calls: FxHashSet::default(),
             flow: Flow::default(),
@@ -748,6 +759,11 @@ impl<'db> Inferrer<'db> {
         }
     }
 
+    /// semadex: where a local's name is declared.
+    pub(super) fn local_range(&self, local: LocalId) -> TextRange {
+        self.result.locals[local.0 as usize].name_range
+    }
+
     /// Records that `local`'s type is the compiler's, unless it's unknown.
     pub(super) fn mark_certain_if_known(&mut self, local: LocalId, ty: &Ty) {
         if !ty.is_unknown() {
@@ -1249,7 +1265,8 @@ impl<'db> Inferrer<'db> {
                 .skip_while(|child| !syntax::ast::kotlin::is_type(*child))
                 .nth(1);
             if let Some(default) = default {
-                self.expression(default, Some(ty));
+                let requirement = Requirement::new(super::MismatchSite::Initializer, ty);
+                self.required(default, Some(ty), requirement);
             }
         }
     }
