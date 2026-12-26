@@ -841,7 +841,10 @@ impl Function {
                 return Err(format!("a function in the range shares `{name}`, which changes"));
             }
             let again = declaration.is_some_and(|d| scope::runs_again(first, d));
-            if written && (again || !used.is_empty()) {
+            // What only the lines above use, no one needs back.
+            let home = ast::get_containing_function(first);
+            let needed = used.iter().any(|&u| f.start(u) >= s.range.start || ast::get_containing_function(u) != home);
+            if written && (again || needed) {
                 if let Some(line) = after_an_error(f, first, &used) {
                     return Err(format!("line {line} needs the `{name}` from before an error in the range"));
                 }
@@ -1079,6 +1082,22 @@ impl Function {
             let mixed = promised && promises > 0 && promises < facts.returns.len();
             let promised = promised && promises == 0;
             let Some(declared) = around.type_node().filter(|t| t.kind() != Kind::TypePredicate && !promised) else {
+                // A call already has the type that its place gives it.
+                let is_call = |e: P<Node>| matches!(e.kind(), Kind::CallExpression | Kind::NewExpression);
+                let given: Vec<P<Node>> = facts.returns.iter().filter_map(|r| r.expression()).collect();
+                let learns = |f: &mut File, e: P<Node>| learns_from_its_place(f, e) || e.kind() == Kind::NewExpression && e.type_arguments().is_empty();
+                let choice = |f: &mut File, e: P<Node>| f.checker.get_contextual_type_exported(e, ContextFlags::None).is_some_and(|t| t.flags().intersects(TypeFlags::Union));
+                if !promised && !facts.awaits && given.len() == facts.returns.len() && given.iter().all(|e| is_call(*e)) && given.iter().any(|e| learns(f, *e) && choice(f, *e)) {
+                    let mut texts: Vec<String> = Vec::new();
+                    for e in given {
+                        let t = f.checker.get_type_at_location(e);
+                        let text = self.written_type(f, t, e)?;
+                        if !texts.contains(&text) {
+                            texts.push(text);
+                        }
+                    }
+                    return Some(texts.join(" | "));
+                }
                 // A callback returns what its caller wants: `[a, b]` can be a pair.
                 let literal = facts.returns.iter().filter_map(|r| r.expression()).find(|e| learns_from_its_place(f, *e) || is_literal(*e) || matches!(e.kind(), Kind::ArrowFunction | Kind::FunctionExpression) || e.kind() == Kind::NewExpression && e.type_arguments().is_empty())?;
                 let wanted = f.checker.get_contextual_type_exported(literal, ContextFlags::None);
@@ -1228,7 +1247,7 @@ fn checked_through(f: &File, s: &Selection, facts: &Facts, used: &Use) -> Option
 /// assigns it.
 fn outside(f: &mut File, symbol: P<Symbol>, s: &Selection) -> (Vec<P<Node>>, bool) {
     let all = f.checker.get_references_to_symbol_in_file(f.file, symbol);
-    let used: Vec<_> = all.into_iter().filter(|&n| !s.has(n) && !scope::names(n, symbol)).collect();
+    let used: Vec<_> = all.into_iter().filter(|&n| !s.has(n) && !scope::names(n, symbol) && !n.flags().intersects(ast::NodeFlags::JSDoc)).collect();
     let assigned = used.iter().any(|&n| ast::is_write_access(n));
     (used, assigned)
 }
@@ -1329,8 +1348,10 @@ fn checkable(f: &mut File, nodes: &[P<Node>]) -> Vec<Checked> {
 
 impl Checked {
     fn is_narrowed(&self, f: &mut File, at: P<Node>) -> bool {
-        let choice = self.declared.flags().intersects(TypeFlags::Union | TypeFlags::Unknown) && !self.declared.flags().intersects(TypeFlags::Boolean);
         let here = f.checker.get_type_at_location(at);
+        // A type guard can make a `Dog` of an `Animal`.
+        let guarded = !self.variable && self.declared.flags().intersects(TypeFlags::Object) && here.flags().intersects(TypeFlags::Object | TypeFlags::Intersection);
+        let choice = guarded || self.declared.flags().intersects(TypeFlags::Union | TypeFlags::Unknown) && !self.declared.flags().intersects(TypeFlags::Boolean);
         choice && !ast::is_write_access(at) && !here.flags().intersects(TypeFlags::Unit) && f.checker.type_to_string_exported(self.declared) != f.checker.type_to_string_exported(here)
     }
 }
@@ -1434,7 +1455,7 @@ fn is_never_assigned(f: &mut File, variable: P<Node>) -> bool {
 }
 
 /// Nor does the code that follows know what a function or a constant has checked.
-fn checks_for_later(f: &mut File, s: &Selection, constant: bool) -> Result<(), Refusal> {
+pub fn checks_for_later(f: &mut File, s: &Selection, constant: bool) -> Result<(), Refusal> {
     if f.js || matches!(s.picked, Picked::Expression(e) if !f.checker.get_type_at_location(e).flags().intersects(TypeFlags::BooleanLike | TypeFlags::Union)) {
         return Ok(());
     }

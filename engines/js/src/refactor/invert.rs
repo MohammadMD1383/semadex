@@ -201,33 +201,39 @@ fn results(f: &File, function: P<Node>, out: &mut Turns) -> Result<(), Refusal> 
     empty.map_or(Ok(()), |l| Err(format!("line {l} returns nothing")))
 }
 
-/// Whether an object goes to a function whose types say nothing about this property of it.
-fn is_handed_out(f: &mut File, property: P<Node>, name: &str) -> bool {
+/// Whether code that is not among the usages reads this property of an object by its name.
+fn is_read_elsewhere(f: &mut File, property: P<Node>, name: &str, usages: &Usages) -> bool {
     let Some(object) = property.parent() else { return false };
-    let mut outer = object;
-    while let Some(p) = outer.parent().filter(|p| {
-        matches!(p.kind(), Kind::PropertyAssignment | Kind::ObjectLiteralExpression | Kind::ArrayLiteralExpression | Kind::ParenthesizedExpression | Kind::ConditionalExpression)
-    }) {
-        outer = p;
-    }
-    let argument = outer.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::NewExpression) && c.expression() != Some(outer));
-    if !argument {
-        return false;
-    }
     let wanted = f.checker.get_contextual_type_exported(object, ContextFlags::None).filter(|t| !t.flags().intersects(TypeFlags::AnyOrUnknown));
-    let Some(t) = wanted else { return true };
+    let Some(t) = wanted else {
+        let mut outer = object;
+        while let Some(p) = outer.parent().filter(|p| {
+            matches!(p.kind(), Kind::PropertyAssignment | Kind::ObjectLiteralExpression | Kind::ArrayLiteralExpression | Kind::ParenthesizedExpression | Kind::ConditionalExpression)
+        }) {
+            outer = p;
+        }
+        return outer.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::NewExpression) && c.expression() != Some(outer));
+    };
     let all = if t.flags().intersects(TypeFlags::Union) { t.types().to_vec() } else { vec![t] };
-    !all.into_iter().any(|t| f.checker.get_property_of_type_exported(t, name).is_some())
+    let known = |d: P<Node>| {
+        let (Some(file), Some(n)) = (ast::get_source_file_of_node(d), d.name()) else { return false };
+        let uri = text::uri(std::path::Path::new(file.file_name()));
+        let start = text::position(file.text(), super::offset(n.end()) - n.text().len());
+        usages.files.iter().any(|(u, places)| *u == uri && places.iter().any(|p| p["start"] == start))
+    };
+    // `Record<"open", boolean>` declares it nowhere.
+    let declared: Vec<Vec<P<Node>>> = all.into_iter().filter_map(|t| f.checker.get_property_of_type_exported(t, name)).map(|p| p.declarations().to_vec()).collect();
+    declared.is_empty() || declared.iter().any(|all| all.is_empty() || !all.iter().all(|d| known(*d)))
 }
 
 /// Everything about one mention of the name.
-fn mention(e: &Engine, f: &mut File, n: P<Node>, of: &Target, out: &mut Turns) -> Result<(), Refusal> {
+fn mention(e: &Engine, f: &mut File, n: P<Node>, of: &Target, usages: &Usages, out: &mut Turns) -> Result<(), Refusal> {
     let Target { new, member, called } = of;
     let Some(p) = n.parent() else { return Ok(()) };
     if n.kind() == Kind::StringLiteral {
         return Err(format!("{} names it in a text", place(e, f, n)));
     }
-    if *member && matches!(p.kind(), Kind::PropertyAssignment | Kind::ShorthandPropertyAssignment) && is_handed_out(f, p, n.text()) {
+    if *member && matches!(p.kind(), Kind::PropertyAssignment | Kind::ShorthandPropertyAssignment) && is_read_elsewhere(f, p, n.text(), usages) {
         return Err(format!("{} hands it to code that reads it by its name, and that isn't known here", place(e, f, n)));
     }
     let here = || place(e, f, n);
@@ -372,7 +378,7 @@ pub fn invert(e: &Engine, uri: &str, start: &Value, usages: &Usages, new: &str) 
                 if !matches!(n.kind(), Kind::Identifier | Kind::PrivateIdentifier | Kind::StringLiteral) {
                     continue;
                 }
-                mention(e, f, n, &target, &mut turns)?;
+                mention(e, f, n, &target, usages, &mut turns)?;
             }
             Ok(edited(f, file, turns.edits(f)))
         })?;

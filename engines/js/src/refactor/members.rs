@@ -19,10 +19,11 @@ pub fn of_value(f: &mut File, s: &Selection, name: Option<&str>) -> Vec<Refactor
     let Some(e) = value(s).filter(|e| s.first() == *e) else { return Vec::new() };
     let facts = Facts::of(f, s.nodes());
     let mut out = Vec::new();
+    let checks = super::extract::checks_for_later(f, s, false);
     if let Some(function) = function_around(e) {
         let default = unique(f, "newParameter", e);
         let n = name.unwrap_or(&default).to_owned();
-        let outcome = named(f, &n, &[e, function]).and_then(|()| parameter(f, &facts, e, function, &n));
+        let outcome = checks.clone().and_then(|()| named(f, &n, &[e, function])).and_then(|()| parameter(f, &facts, e, function, &n));
         let what = title_of(f, function);
         out.push(Refactoring { title: format!("Extract to parameter{what}"), kind: "refactor.extract.parameter", id: PARAMETER.into(), new_name: Some(n), outcome });
     }
@@ -31,7 +32,7 @@ pub fn of_value(f: &mut File, s: &Selection, name: Option<&str>) -> Vec<Refactor
         let n = name.unwrap_or(default).to_owned();
         if let Some(edits) = field(f, &facts, e, class, member, static_, &n) {
             let what = title_of(f, class);
-            out.push(Refactoring { title: format!("Extract to field{what}"), kind: "refactor.extract.field", id: "field".into(), new_name: Some(n), outcome: edits });
+            out.push(Refactoring { title: format!("Extract to field{what}"), kind: "refactor.extract.field", id: "field".into(), new_name: Some(n), outcome: checks.and(edits) });
         }
     }
     out

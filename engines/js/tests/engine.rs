@@ -1417,6 +1417,7 @@ fn a_boolean_means_the_opposite() {
     assert!(refused("declare const lib: any;\nlib.set({ open: true });\n").contains("isn't known here"));
     assert!(refused("function set(name: string, o: {}) { return [name, o]; }\nset(\"a\", { open: true });\n").contains("isn't known here"));
     assert!(refused("import { set } from \"lib\";\nset({ open: true });\n").contains("a package"));
+    assert!(refused("export const all: R = { open: true, b: true };\ntype R = Record<\"open\" | \"b\", boolean>;\n").contains("isn't known here"));
     let own = "function set(o: string | { open: boolean }) { return o; }\nset({ open: true });\n";
     let now = across(&[("a.ts", own)], "a.ts", "open", "Invert boolean", "closed").unwrap();
     assert_eq!(now["a.ts"], "function set(o: string | { closed: boolean }) { return o; }\nset({ closed: false });\n");
@@ -2783,6 +2784,25 @@ fn an_inlined_parameter_keeps_a_type_that_allows_more() {
     assert!(out.contains("  const e1 = e as { code?: string };\n  if (e1.code !== undefined && e1.code.length > 1) return 1;\n"), "{out}");
     let out = inline("function make(o?: { a: 1 }) {\n  o = { a: 1, ...o };\n  return o.a;\n}\nexport const n = make();\n", "make").unwrap();
     assert!(out.starts_with("let o = undefined as { a: 1 } | undefined;\no = { a: 1, ...o };\nexport const n = o.a;\n"), "{out}");
+}
+
+#[test]
+fn what_only_the_lines_above_use_is_not_given_back() {
+    let code = "class A {\n  /**\n   * @param {string} b\n   */\n  m(b) {\n    b.trim();\n    «b = b + 1;\n    this.log(b);»\n  }\n  /** @param {string} x */\n  log(x) {}\n}\nmodule.exports = A;\n";
+    let out = refactor("a.js", code, "Extract to method").unwrap();
+    assert!(out.contains("b.trim();\n    this.fresh(b);\n") && out.contains("fresh(b) {\n    b = b + 1;\n    this.log(b);\n  }"), "{out}");
+    let shared = "export function a(b: number) {\n  const c = () => b;\n  «b = b + 1;\n  console.log(b);»\n  c();\n}\n";
+    let out = refactor("a.ts", shared, "Extract to function in module").unwrap();
+    assert!(out.contains("b = fresh(b);"), "{out}");
+}
+
+#[test]
+fn a_function_does_not_know_what_a_guard_found_out() {
+    let types = "interface Node { kind: string }\ninterface Table extends Node { table: string }\ndeclare function is(n: Node): n is Table;\n";
+    let code = format!("{types}export function a(b: {{ node: Node }}) {{\n  if (is(b.node)) {{\n    «console.log(b.node.table);»\n  }}\n}}\n");
+    assert!(refactor("a.ts", &code, "Extract to function in module").unwrap_err().contains("`b.node` was checked before"));
+    let code = "export function a(b: string | undefined) {\n  if («!b») return 0;\n  return b.length;\n}\n";
+    assert!(refactor("a.ts", code, "Extract to parameter").unwrap_err().contains("line 3 relies on the check"));
 }
 
 #[test]
