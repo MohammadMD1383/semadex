@@ -5692,7 +5692,6 @@ class Main { app.Dog dog; }
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    assert!(crate::move_class::move_files_checked(&fx.db, &moves).is_err());
     let change = crate::move_class::move_files(&fx.db, &moves);
     let files = apply_change(&fx, &change);
     let dog = files
@@ -5735,7 +5734,7 @@ class Main { Dog dog; }
 }
 
 #[test]
-fn move_files_checked_refuses_fully_qualified_references() {
+fn move_files_checked_refuses_a_name_written_in_two_lines() {
     let fx = fixture(
         r#"
 //- /app/Dog.java
@@ -5744,7 +5743,7 @@ public class Dog {
 }
 //- /c/Main.java
 package c;
-class Main { app.Dog dog; }
+class Main { app .Dog dog; }
 "#,
     );
     let moves = [(
@@ -5815,7 +5814,7 @@ class Main { Outer.Inner inner; }
 }
 
 #[test]
-fn move_files_checked_refuses_fully_qualified_static_calls() {
+fn move_files_checked_changes_fully_qualified_static_calls() {
     let fx = fixture(
         r#"
 //- /app/Dog.java
@@ -5832,17 +5831,14 @@ class Main { Object value = app.Dog.create(); }
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
-    assert!(
-        error
-            .iter()
-            .any(|m| m.contains("Fully-qualified") || m.contains("限定")),
-        "{error:?}"
-    );
+    let change = crate::move_class::move_files_checked(&fx.db, &moves).unwrap();
+    let edits = change.edits.iter().flat_map(|(_, edits)| edits);
+    let written: Vec<&str> = edits.map(|edit| edit.new_text.as_str()).collect();
+    assert_eq!(written, ["app.text", "app.text"]);
 }
 
 #[test]
-fn move_files_checked_refuses_fully_qualified_self_references() {
+fn move_files_checked_changes_fully_qualified_self_references() {
     let fx = fixture(
         r#"
 //- /app/Dog.java
@@ -5857,13 +5853,10 @@ public class Dog {
         fx.file_by_path("/app/Dog.java").file_id,
         "app.text".to_owned(),
     )];
-    let error = crate::move_class::move_files_checked(&fx.db, &moves).unwrap_err();
-    assert!(
-        error
-            .iter()
-            .any(|m| m.contains("Fully-qualified") || m.contains("限定")),
-        "{error:?}"
-    );
+    let change = crate::move_class::move_files_checked(&fx.db, &moves).unwrap();
+    let edits = change.edits.iter().flat_map(|(_, edits)| edits);
+    let written: Vec<&str> = edits.map(|edit| edit.new_text.as_str()).collect();
+    assert_eq!(written, ["app.text", "app.text"]);
 }
 
 /// 在 rayon 线程上的查询里读类路径（模块声明、jar 里的资源）不能再排 rayon 任务：等这些任务

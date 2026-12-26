@@ -19,6 +19,9 @@ pub(super) struct CodeActionSupport {
     pub(super) resolves_edits: bool,
     /// It shows an action that can't apply, with why (`disabled`).
     pub(super) shows_disabled: bool,
+    /// semadex: it changes the Java code that an action says uses what is changed
+    /// (`experimental.changesJava`).
+    changes_java: bool,
 }
 
 impl CodeActionSupport {
@@ -33,9 +36,12 @@ impl CodeActionSupport {
         let shows_disabled = code_action
             .and_then(|code_action| code_action.disabled_support)
             .unwrap_or(false);
+        let experimental = capabilities.experimental.as_ref();
+        let changes_java = experimental.is_some_and(|all| all["changesJava"] == json!(true));
         CodeActionSupport {
             resolves_edits,
             shows_disabled,
+            changes_java,
         }
     }
 }
@@ -244,7 +250,8 @@ fn assists(
         return Ok(Vec::new());
     };
     let mut actions = Vec::new();
-    let mut offered = snapshot.analysis.assists(file, range)?;
+    let java = snapshot.code_actions.changes_java;
+    let mut offered = snapshot.analysis.assists(file, range, java)?;
     if let Some(name) = snapshot.analysis.movable(file, range)? {
         offered.push(ide::Assist {
             id: MOVE,
@@ -321,6 +328,7 @@ fn resolve_assist(snapshot: &Snapshot, action: &mut CodeAction, id: &str) -> Can
         return Ok(());
     };
     let name = data["newName"].as_str();
+    let java = snapshot.code_actions.changes_java;
     let change = match (id == MOVE, name) {
         (true, Some(name)) => {
             let Some(from) = snapshot.paths.get(file.index()) else {
@@ -333,16 +341,65 @@ fn resolve_assist(snapshot: &Snapshot, action: &mut CodeAction, id: &str) -> Can
             if to.is_none() && path.exists() {
                 Err(format!("`{}` is no file of the project", path.display()))
             } else {
-                snapshot.analysis.relocated(file, range, from, &path, to)?
+                snapshot
+                    .analysis
+                    .relocated(file, range, from, &path, to, java)?
             }
         }
-        _ => snapshot.analysis.resolve_assist(file, range, id, name)?,
+        _ => snapshot
+            .analysis
+            .resolve_assist(file, range, id, name, java)?,
     };
     match change {
-        Ok(change) => action.edit = Some(super::editing::workspace_edit(snapshot, change)?),
+        Ok((change, in_java)) => {
+            action.edit = Some(super::editing::workspace_edit(snapshot, change)?);
+            if !in_java.is_empty() {
+                let mut data = data;
+                let all = in_java.iter().map(|part| for_java(snapshot, part));
+                data["java"] = json!(all.collect::<Cancellable<Vec<_>>>()?);
+                action.data = Some(data);
+            }
+        }
         Err(reason) => action.disabled = Some(lsp_types::CodeActionDisabled { reason }),
     }
     Ok(())
+}
+
+/// semadex: what the client has to change in Java code.
+fn for_java(snapshot: &Snapshot, part: &ide::InJava) -> Cancellable<Value> {
+    use ide::JavaChange;
+    let place = |file: FileId, name: syntax::TextRange| {
+        let text = snapshot.analysis.file_text(file)?.unwrap_or_default();
+        let index = LineIndex::with_unit(&text, snapshot.encoding);
+        let position = convert::position(&index, &text, name.start as usize);
+        let path = snapshot.paths.get(file.index());
+        let uri = path.and_then(|path| convert::uri_of(path));
+        Ok(json!({ "uri": uri, "position": position }))
+    };
+    let own = std::iter::once((part.file, part.name));
+    let places = own.chain(part.family.iter().copied());
+    let places: Vec<Value> = places
+        .map(|(file, name)| place(file, name))
+        .collect::<Cancellable<_>>()?;
+    let change = match &part.change {
+        JavaChange::Refused(why) => json!({ "refused": why }),
+        JavaChange::Parameters {
+            old,
+            new,
+            is_overridden,
+            has_overloads,
+        } => {
+            let new: Vec<Value> = new
+                .iter()
+                .map(|p| json!({ "name": p.name, "declared": p.declared }))
+                .collect();
+            json!({ "parameters": { "old": old, "new": new, "overridden": is_overridden, "overloads": has_overloads } })
+        }
+        JavaChange::Invert { from, to } => json!({ "invert": { "from": from, "to": to } }),
+        JavaChange::Facade(class) => json!({ "class": class }),
+        JavaChange::Package(package) => json!({ "package": package }),
+    };
+    Ok(json!({ "places": places, "change": change }))
 }
 
 /// `codeAction/resolve`: a source action with its edit.

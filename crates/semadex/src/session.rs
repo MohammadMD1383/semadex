@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 /// Documents kept open in an engine. Older ones are closed to free its memory.
@@ -39,6 +40,10 @@ pub struct Session {
     pub used: Mutex<Instant>,
     /// Memory it took to load the project, in MB; 0 until that is known.
     pub loaded_mb: std::sync::atomic::AtomicU64,
+    /// The files of `restart`, as they were when the engine started.
+    started_with: Vec<Option<Stamp>>,
+    /// What changed is more than the engine can be told, see `open_changed`.
+    behind: std::sync::atomic::AtomicBool,
     /// Where the stubs this engine reads are, if it reads any.
     pub stubs_dir: Option<PathBuf>,
     pub stubs: Mutex<crate::stubs::State>,
@@ -80,6 +85,10 @@ pub fn stamp(p: &Path) -> Option<Stamp> {
     Some((m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
 }
 
+fn read_at_start(spec: &EngineSpec, root: &Path) -> Vec<Option<Stamp>> {
+    spec.restart.iter().map(|f| stamp(&root.join(f))).collect()
+}
+
 pub fn read(p: &Path) -> Result<String> {
     std::fs::read_to_string(p).map_err(|e| Error::io(p.display(), e))
 }
@@ -88,6 +97,7 @@ impl Session {
     pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
         // Stamped first: a change made while the engine loads is then reported to it.
         let seen = walk(root, |p| spec.watches(p)).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+        let started_with = read_at_start(spec, root);
         let stubs_dir = spec.stubs.is_some().then(|| crate::stubs::folder(root));
         let spec = &stubs_dir.as_ref().map_or_else(|| spec.clone(), |d| spec.with_stubs(d));
         let client = Client::start(spec, root, log)?;
@@ -98,10 +108,36 @@ impl Session {
             files: Mutex::new(Files { seen, open: HashMap::new() }),
             used: Mutex::new(Instant::now()),
             loaded_mb: Default::default(),
+            started_with,
+            behind: Default::default(),
             stubs_dir,
             stubs: Default::default(),
             reports: Default::default(),
         })
+    }
+
+    /// Whether the engine runs, and what it read when it started is still so.
+    pub fn current(&self) -> bool {
+        self.client.alive() && !self.behind.load(Relaxed) && self.started_with == read_at_start(&self.spec, &self.root)
+    }
+
+    /// Opens a file for an engine that reads the project only then, and lets it get that far.
+    pub fn open_first(&self) -> Result<()> {
+        if self.spec.open_first
+            && let Some(p) = walk(&self.root, |p| self.spec.language_of(p).is_some()).into_iter().min()
+        {
+            self.open_and_wait(&p)?;
+        }
+        Ok(())
+    }
+
+    /// Opens a file and lets the engine read it. It has when it answers about it.
+    fn open_and_wait(&self, p: &Path) -> Result<()> {
+        self.open(p)?;
+        if self.client.supports("documentSymbolProvider") {
+            let _ = self.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(p)}}));
+        }
+        Ok(())
     }
 
     /// What went wrong and may make this engine's answers wrong.
@@ -146,6 +182,26 @@ impl Session {
         }
         self.tell_changed(&changes)?;
         drop(f);
+        if self.spec.open_changed {
+            changes.retain(|(p, _)| self.spec.language_of(p).is_some());
+            // A file that is gone can't be opened, and of many only the last would stay open.
+            if changes.len() > MAX_OPEN / 2 || changes.iter().any(|(_, kind)| *kind == 3) {
+                self.behind.store(true, Relaxed);
+                return Ok(());
+            }
+            // What is open may include a file that changed, and an engine can answer about it from before
+            // the change. Opened anew when it is needed, it is read anew.
+            if !changes.is_empty() {
+                let mut f = self.files.lock().unwrap();
+                let others: Vec<PathBuf> = f.open.keys().filter(|o| !changes.iter().any(|(p, _)| p == *o)).cloned().collect();
+                for p in others {
+                    self.close(&mut f, &p)?;
+                }
+            }
+            for (p, _) in &changes {
+                self.open_and_wait(p)?;
+            }
+        }
         self.client.wait_ready(Duration::from_secs(self.spec.load_timeout))
     }
 
@@ -180,10 +236,14 @@ impl Session {
         f.open.insert(p.to_owned(), Doc { version: 1, text: content.clone(), used: Instant::now() });
         while f.open.len() > MAX_OPEN {
             let oldest = f.open.iter().min_by_key(|(_, d)| d.used).map(|(p, _)| p.clone()).unwrap();
-            f.open.remove(&oldest);
-            self.client.notify("textDocument/didClose", json!({"textDocument": {"uri": text::uri(&oldest)}}))?;
+            self.close(&mut f, &oldest)?;
         }
         Ok(content)
+    }
+
+    fn close(&self, f: &mut Files, p: &Path) -> Result<()> {
+        f.open.remove(p);
+        self.client.notify("textDocument/didClose", json!({"textDocument": {"uri": text::uri(p)}}))
     }
 
     /// Runs `ask` while the engine sees `draft` in place of the file on disk.

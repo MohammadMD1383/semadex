@@ -61,6 +61,15 @@ func (s *server) elsewhere(ctx context.Context, snapshot *cache.Snapshot, wanted
 	return out, nil
 }
 
+// A buildError says for which other build something does not compile.
+type buildError struct {
+	build string
+	err   error
+}
+
+func (e *buildError) Error() string { return fmt.Sprintf("with %s, %v", e.build, e.err) }
+func (e *buildError) Unwrap() error { return e.err }
+
 // verify refuses changes that would not compile, also not for the systems and build tags of files
 // that are not in this build.
 func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) error {
@@ -79,7 +88,7 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
 			return golang.SemadexVerify(ctx, other, changes)
 		}); err != nil {
-			return fmt.Errorf("with %s, %w", describe(b), err)
+			return &buildError{describe(b), err}
 		}
 	}
 	return nil
@@ -157,9 +166,9 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 }
 
 // refactorElsewhere adds what the refactoring changes in files that only other builds and modules
-// have. Files that are changed already need the same there. The second error is what was in the way
-// somewhere, which matters only if the result doesn't compile: where nothing uses it, nothing is to do.
-func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot, r golang.SemadexRefactoring, changes []protocol.DocumentChange) (_ []protocol.DocumentChange, obstacle, err error) {
+// have. Files that are changed already need the same there. What was in the way there is returned by
+// build. It matters only if the result doesn't compile: where nothing uses it, nothing is to do.
+func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot, r golang.SemadexRefactoring, changes []protocol.DocumentChange) (_ []protocol.DocumentChange, obstacles map[string]error, err error) {
 	wanted, err := golang.SemadexAffected(ctx, snapshot, changes)
 	if err != nil || wanted == nil {
 		return changes, nil, err
@@ -169,6 +178,7 @@ func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot
 		return nil, nil, err
 	}
 	r = r.Elsewhere(snapshot)
+	obstacles = make(map[string]error)
 	changed := make(map[protocol.DocumentURI]bool)
 	for _, ch := range changes {
 		for _, uri := range changedURIs(ch) {
@@ -186,9 +196,7 @@ func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot
 			}
 			more, err := golang.SemadexRefactor(ctx, other, fh, r)
 			if err != nil {
-				if obstacle == nil {
-					obstacle = fmt.Errorf("with %s: %w", describe(b), err)
-				}
+				obstacles[describe(b)] = err
 				return ctx.Err()
 			}
 			for _, ch := range more {
@@ -207,7 +215,7 @@ func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot
 			return nil, nil, err
 		}
 	}
-	return changes, obstacle, nil
+	return changes, obstacles, nil
 }
 
 func changedURIs(ch protocol.DocumentChange) []protocol.DocumentURI {

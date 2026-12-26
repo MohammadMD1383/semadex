@@ -348,6 +348,11 @@ impl<'db> Inferrer<'db> {
         if is_property {
             self.retract_mismatches(reported, arguments);
         } else if let Some(result) = result {
+            if let Some(resolved) = self.recorded_at(callee)
+                && let Reference::Declaration(location) = resolved.reference
+            {
+                self.check_implicit_receiver_not_null(callee, location);
+            }
             return result;
         }
         // A property of function type, called: `handler(event)`.
@@ -614,6 +619,14 @@ impl<'db> Inferrer<'db> {
             && name.as_str() == "invoke"
             && let Some(function) = self.as_function(value)
         {
+            // semadex: `block.invoke()` of a `(() -> Unit)?`.
+            if !safe
+                && matches!(value, Ty::Function(_))
+                && value.nullability() == Nullability::Nullable
+                && !self.has_nullable_extension(value, "invoke")
+            {
+                self.record_unsafe_receiver(receiver_node, value, name_node, true);
+            }
             let result = self.invoke(Some(function), arguments);
             return if safe { result.nullable() } else { result };
         }

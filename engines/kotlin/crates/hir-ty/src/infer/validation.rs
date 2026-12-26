@@ -11,9 +11,11 @@ use syntax::{SyntaxNode, TextRange, has_token, named_children};
 
 use super::body_facts::BodyFacts;
 use super::exhaustiveness::Completeness;
+use super::fit::Fit;
 use super::when_branches::redundant_else;
 use super::{LocalKind, NonExhaustiveWhen, Reference, UnsafeCall, WhenFinding};
 use crate::ty::Ty;
+use hir_def::item_tree::{ClassKind, ItemKind, Modifiers};
 
 /// What inference leaves for the checks after it.
 #[derive(Default)]
@@ -114,7 +116,11 @@ pub(super) fn validate(facts: &BodyFacts<'_, '_>, pending: &Pending) -> Findings
                 ));
             }
             "when_expression" => {
-                if is_used(node) && !has_else(node) && facts.needs_else(node, pending) {
+                if is_used(node)
+                    && !has_else(node)
+                    && facts
+                        .needs_else(node, pending.when_subjects.get(&(node.start_byte() as u32)))
+                {
                     findings.non_exhaustive_whens.push(NonExhaustiveWhen {
                         range: TextRange::new(node.start_byte(), node.start_byte() + "when".len()),
                         missing: Vec::new(),
@@ -190,24 +196,41 @@ fn when_with_subject(
 
 impl BodyFacts<'_, '_> {
     /// semadex: whether no branches but an `else` can cover all: a `when`
-    /// without a subject, or on a number or a text.
-    fn needs_else(&self, when: SyntaxNode<'_>, pending: &Pending) -> bool {
+    /// without a subject, or on a value of a class that is neither sealed nor
+    /// an enum.
+    pub(super) fn needs_else(&self, when: SyntaxNode<'_>, subject: Option<&Ty>) -> bool {
         let has_subject = named_children(when).any(|part| part.kind() == "when_subject");
         if !has_subject {
             return true;
         }
-        let subject = pending.when_subjects.get(&(when.start_byte() as u32));
         let Some(Ty::Class(class)) = subject else {
             return false;
         };
-        let endless = [
-            "Int", "Long", "Short", "Byte", "Char", "Double", "Float", "String",
-        ];
-        let is_endless = endless.iter().any(
-            |name| matches!(self.types.builtin(name), Ty::Class(one) if one.class == class.class),
-        );
-        // `is Int` covers all.
-        is_endless && !syntax::descendants(when).any(|part| part.kind() == "type_test")
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        let item = tree.item(class.class.item);
+        let has_cases = item.kind == ItemKind::Class(ClassKind::Enum)
+            || item.modifiers.contains(Modifiers::SEALED)
+            || item.modifiers.contains(Modifiers::EXPECT)
+            || matches!(self.types.builtin("Boolean"), Ty::Class(one) if one.class == class.class);
+        if has_cases || !self.types.hierarchy_complete(class.class) {
+            return false;
+        }
+        // Tested before, it may be of a class whose cases are known.
+        if self.is_tested_before(when) {
+            return false;
+        }
+        // `is Int` covers all of an `Int`.
+        let subject = Ty::Class(class.clone());
+        named_children(when)
+            .filter(|child| child.kind() == "when_entry")
+            .flat_map(named_children)
+            .filter(|child| child.kind() == "when_condition")
+            .flat_map(named_children)
+            .filter(|condition| condition.kind() == "type_test")
+            .all(|test| {
+                self.type_child(test)
+                    .is_some_and(|ty| self.types.fits(&subject, &self.written_type(ty)) == Fit::No)
+            })
     }
 }
 

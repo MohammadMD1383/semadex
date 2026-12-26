@@ -123,6 +123,37 @@ fn queries_answer_in_text_json_and_yaml() {
 }
 
 #[test]
+fn an_engine_that_reads_the_project_late_gets_a_file_first() {
+    let p = Project::new();
+    let plugin = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    std::fs::write(&plugin, text.replace("roots =", "env = { TOY_LATE = '1' }\nopen-first = true\nopen-changed = true\nrestart = ['made/words.toy']\nroots =")).unwrap();
+    assert_eq!(p.ok(&["def", "one"]), "a.toy:1:5  def one\n");
+    // What a build writes is read by a new engine, also where git would ignore it.
+    assert_eq!(p.run(&["def", "three"]).0, 1);
+    std::fs::create_dir(p.root.join("made")).unwrap();
+    p.write(".gitignore", "made\n");
+    p.write("made/words.toy", "def three\n");
+    assert_eq!(p.ok(&["def", "three"]), "made/words.toy:1:5  def three\n");
+    p.write("made/words.toy", "def four\n");
+    assert_eq!(p.ok(&["def", "four"]), "made/words.toy:1:5  def four\n");
+    // It is told of changes by opening the file, and starts again when one is gone.
+    p.write("b.toy", "def two\ndef five\n");
+    assert_eq!(p.ok(&["def", "five"]), "b.toy:2:5  def five\n");
+    std::fs::remove_file(p.root.join("b.toy")).unwrap();
+    assert_eq!(p.run(&["def", "five"]).0, 1);
+}
+
+#[test]
+fn a_definition_does_not_lead_back_to_its_declaration() {
+    let p = Project::new();
+    p.write("a.toy", "def pair\n");
+    p.write("b.toy", "def pair\nuse one\n");
+    assert_eq!(p.ok(&["def", "a.toy:1:pair"]), "a.toy:1:5  def pair\n");
+    assert_eq!(p.ok(&["def", "b.toy#pair"]), "b.toy:1:5  def pair\n");
+}
+
+#[test]
 fn an_answer_says_what_it_leaves_out() {
     let p = Project::new();
     p.write("c.toy", "def far\nuse far\ndef farther\n");
@@ -241,6 +272,60 @@ fn a_problem_says_which_fix_to_take() {
     assert_eq!(v["items"][0]["fixes"], json!([{"n": 1, "title": "Declare it"}]));
     p.ok(&["fixes", "a.toy:3:5", "--pick", "1", "--apply"]);
     assert_eq!(p.read("a.toy"), "def one\nuse two\nuse def it\n");
+}
+
+#[test]
+fn a_declaration_has_a_history() {
+    let p = Project::new();
+    let git = |args: &[&str]| {
+        let who = ["-C", p.root.to_str().unwrap(), "-c", "user.name=Dana", "-c", "user.email=d@example.com", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").args(who).args(args).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.toy"]);
+    git(&["commit", "-qm", "Add one"]);
+    let shown = p.ok(&["history", "one", "--patch"]);
+    assert!(shown.starts_with("a.toy\n  ") && shown.contains(" Dana  Add one\n@@ -0,0 +1") && shown.contains("+def one"), "{shown}");
+    let (code, _, err) = p.run(&["history", "two"]);
+    assert!(code == 1 && err.contains("not in any commit"), "{err}");
+}
+
+#[test]
+fn results_name_their_project() {
+    let p = Project::new();
+    let projects = |args: &[&str]| -> Vec<Value> {
+        let v: Value = serde_json::from_str(&p.ok(args)).unwrap();
+        v["items"].as_array().unwrap().iter().map(|i| i["project"].clone()).collect()
+    };
+    assert_eq!(projects(&["refs", "one", "--json"]), [Value::Null]);
+    std::fs::create_dir_all(p.root.join("packages/x/src")).unwrap();
+    p.write("packages/x/toy.root", "");
+    p.write("packages/x/src/c.toy", "use one\n");
+    assert_eq!(projects(&["refs", "one", "--json"]), [json!("."), json!("packages/x")]);
+}
+
+#[test]
+fn the_project_chooses_its_checks() {
+    let p = Project::new();
+    p.write("a.toy", "use nothing\n");
+    p.write("b.toy", "use nothing\n");
+    p.write("semadex.toml", "[checks]\nunknown = \"warning\"\n[[folder]]\npaths = [\"b.toy\"]\nchecks = { \"toy:*\" = \"off\" }\n");
+    let shown = p.ok(&["check", "--all"]);
+    assert!(shown.starts_with("a.toy:1:5: warning: `nothing` is not declared [unknown]") && shown.contains("\n1 turned off in semadex.toml"), "{shown}");
+    p.write("semadex.toml", "[checks]\nunknown = \"loud\"\n");
+    let (code, _, err) = p.run(&["check", "--all"]);
+    assert!(code == 3 && err.contains("semadex.toml"), "{err}");
+}
+
+#[test]
+fn a_stack_trace_leads_to_its_code() {
+    let p = Project::new();
+    p.write("trace.txt", "no\n  at one (/ci/project/a.toy:2:5)\n  at x (node:internal/x:3:1)\n");
+    let shown = "a.toy:2:5  use two  in one\n1 call in code from elsewhere left out\n";
+    assert_eq!(p.ok(&["trace", "trace.txt"]), shown);
+    let o = p.command(&["trace"]).stdin(std::fs::File::open(p.root.join("trace.txt")).unwrap()).output().unwrap();
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), shown);
+    assert_eq!(p.run(&["trace", "b.toy"]).0, 1);
 }
 
 #[test]
@@ -686,6 +771,65 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
     assert!(code == 3 && out.contains("was not installed by"), "{out}");
     let left: Vec<_> = std::fs::read_dir(to.parent().unwrap()).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn plugins_of_others_come_from_the_releases_of_their_repository() {
+    let p = Project::new();
+    let base = p.dir.path().canonicalize().unwrap();
+    let sh = |script: &str| {
+        let o = Command::new("sh").args(["-ec", script]).current_dir(&base).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let system = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    // `make REPOSITORY ID VERSION RELEASE SYSTEM`, in the shape of GitHub's addresses.
+    let make = |repo: &str, id: &str, version: &str, release: &str, system: &str| {
+        sh(&format!(
+            "to=hub/{repo}/releases/{release}; mkdir -p $to {id}
+            printf 'schema=1\\nid=\"{id}\"\\nname=\"C\"\\nversion=\"{version}\"\\n[[engine]]\\nid=\"{id}\"\\ncommand=[\"clangd\"]\\nlanguages={{c=\"c\"}}\\n' > {id}/plugin.toml
+            tar -czf $to/semadex-plugin-{id}-{system}.tar.gz {id}; cd $to; sha256sum *.tar.gz > SHA256SUMS"
+        ));
+    };
+    let run = |args: &[&str]| {
+        let mut c = p.command(args);
+        let o = c.env("SEMADEX_GITHUB_URL", format!("file://{}/hub", base.display())).output().unwrap();
+        (o.status.code().unwrap(), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
+    };
+    make("some/c", "c", "1", "download/v1", "any");
+    make("some/c", "c", "2", "latest/download", "any");
+    make("some/c", "c", "3", "latest/download", &system);
+    let to = base.join("none/semadex/plugins/c");
+    assert_eq!(run(&["plugin", "install", "some/c@v1"]), (0, format!("installed c 1 from some/c in {}\n", to.display())));
+    // The latest, and the archive that is made for this system.
+    assert_eq!(run(&["plugin", "install", "some/c"]), (0, format!("installed c 3 from some/c, was 1 in {}\n", to.display())));
+    assert!(run(&["plugin", "list"]).1.contains("  from some/c\n"));
+
+    // Someone else's of the same id doesn't take its place unasked.
+    make("other/c", "c", "9", "latest/download", "any");
+    let (code, out) = run(&["plugin", "install", "other/c"]);
+    assert!(code == 3 && out.contains("another `c` from some/c is in") && out.contains("--replace"), "{out}");
+    assert!(run(&["plugin", "install", "other/c", "--replace"]).1.starts_with("installed c 9 from other/c, was 3 in"));
+    make("other/go", "go", "1", "latest/download", "any");
+    let (code, out) = run(&["plugin", "install", "other/go"]);
+    assert!(code == 3 && out.contains("other/go calls its plugin `go`, and "), "{out}");
+
+    // Without checksums there is a word about it; with wrong ones nothing is installed.
+    sh("rm hub/other/c/releases/latest/download/SHA256SUMS; mkdir -p hub/api/v3/repos/other/c/releases
+        echo '{\"assets\": [{\"name\": \"semadex-plugin-c-any.tar.gz\"}]}' > hub/api/v3/repos/other/c/releases/latest
+        echo more >> hub/some/c/releases/download/v1/semadex-plugin-c-any.tar.gz");
+    let (code, out) = run(&["plugin", "install", "other/c"]);
+    assert!(code == 0 && out.contains("note: the download was not checked: the release has no SHA256SUMS"), "{out}");
+    let (code, out) = run(&["plugin", "install", "some/c@v1"]);
+    assert!(code == 5 && out.contains("the checksum is"), "{out}");
+    make("some/two", "a", "1", "latest/download", "any");
+    make("some/two", "b", "1", "latest/download", "any");
+    let (code, out) = run(&["plugin", "install", "some/two"]);
+    assert!(code == 3 && out.contains("several plugins"), "{out}");
+    make("some/far", "a", "1", "latest/download", "z80-cpm");
+    let (code, out) = run(&["plugin", "install", "some/far"]);
+    assert!(code == 1 && out.contains("has nothing for") && out.contains("semadex-plugin-a-z80-cpm.tar.gz"), "{out}");
+    let (code, out) = run(&["plugin", "install", "no/body"]);
+    assert!(code == 5 && out.contains("no release of no/body"), "{out}");
 }
 
 #[test]

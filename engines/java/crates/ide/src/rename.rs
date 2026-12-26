@@ -113,7 +113,7 @@ fn is_constructor(db: &dyn Db, method: MethodId) -> bool {
 }
 
 /// 构造器上的重命名实际是重命名它的类。
-fn rename_target(db: &dyn Db, def: Definition) -> Definition {
+pub(crate) fn rename_target(db: &dyn Db, def: Definition) -> Definition {
     match def {
         Definition::Method(method) if is_constructor(db, method) => Definition::Class(method.class),
         // 规范构造器的形参与记录组件同名，在它上面改名等于改组件
@@ -899,6 +899,10 @@ pub(crate) fn rename(
                             class: field.class,
                             idx: idx as u32,
                         });
+                        // semadex: one that is written out keeps the component's name.
+                        if data.methods[idx].decl != data.fields[field.idx as usize].decl {
+                            add_declaration(&method, &mut items);
+                        }
                         add_references(&method, &mut items);
                     }
                 }

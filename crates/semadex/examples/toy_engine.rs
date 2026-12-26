@@ -7,6 +7,9 @@
 //!
 //! Started with an argument it serves files of that extension instead, a second language whose
 //! names the first can use: it answers `toy/stubs` with its files written down as `.toy` files.
+//!
+//! With `TOY_LATE` it behaves like clangd: it finds nothing by name before a file was opened, and reads
+//! `made/words.toy`, which a build would write, only when it starts. Of other changes it hears in open files.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -117,6 +120,8 @@ fn main() {
     let extension = std::env::args().nth(1).unwrap_or("toy".to_owned());
     let mut files = Files::default();
     let mut library = String::new();
+    let like_clangd = std::env::var_os("TOY_LATE").is_some();
+    let mut late = like_clangd;
     while let Some(m) = receive() {
         let p = &m["params"];
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_owned();
@@ -139,6 +144,9 @@ fn main() {
                         files.load(&format!("file://{}", f.path().display()));
                     }
                 }
+                if late {
+                    files.load(&format!("{}/made/words.toy", p["rootUri"].as_str().unwrap()));
+                }
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
                     "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
@@ -147,6 +155,7 @@ fn main() {
                     "experimental": {"expandMacro": true, "newErrors": true}}})
             }
             "textDocument/didOpen" => {
+                late = false;
                 files.0.insert(uri, p["textDocument"]["text"].as_str().unwrap().to_owned());
                 continue;
             }
@@ -154,6 +163,7 @@ fn main() {
                 files.0.insert(uri, p["contentChanges"][0]["text"].as_str().unwrap().to_owned());
                 continue;
             }
+            "workspace/didChangeWatchedFiles" if like_clangd => continue,
             "workspace/didChangeWatchedFiles" => {
                 for c in p["changes"].as_array().unwrap() {
                     files.load(c["uri"].as_str().unwrap());
@@ -173,6 +183,7 @@ fn main() {
                 };
                 own().map(whole).collect()
             }
+            "workspace/symbol" if late => json!([]),
             "workspace/symbol" => {
                 let q = p["query"].as_str().unwrap();
                 // Of a library only the file is told, as by engines that would have to unpack it first.
@@ -188,6 +199,10 @@ fn main() {
             "typeHierarchy/supertypes" => {
                 let of = words.iter().find(|w| w.declares && json!(w.name) == p["item"]["name"]).unwrap();
                 parents(&files, &words, of).into_iter().map(item).collect()
+            }
+            // One of two declarations leads to the other.
+            "textDocument/definition" if here.is_some_and(|h| h.declares && h.name.starts_with("pair")) => {
+                named(true).filter(|w| w.uri != uri).map(Word::location).collect()
             }
             "textDocument/definition" => named(true).map(Word::location).collect(),
             "textDocument/references" => {
