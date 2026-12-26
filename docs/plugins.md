@@ -49,6 +49,7 @@ shared = ["html"]                         # extensions in `languages` that count
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
+background-progress = ["other-token"]     # still loading, but questions are answered or wait inside of the engine
 initialization-options = { staticcheck = true }
 env = { GOFLAGS = "-mod=readonly" }
 stubs = { from = "other-engine", request = "x/stubs", files = ["ext"] }   # see Stubs

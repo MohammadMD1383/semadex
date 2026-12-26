@@ -25,6 +25,8 @@ mod expressions;
 pub(crate) use declarations::initializer_of;
 pub(crate) mod fit;
 mod flow;
+mod judged;
+mod local_classes;
 mod local_usage;
 mod member_scope;
 mod narrowing;
@@ -166,6 +168,16 @@ pub struct ArgumentMismatch {
     /// The callee's name.
     pub range: TextRange,
     pub candidates: Box<[ItemLocation]>,
+    /// semadex: what is wrong with them.
+    pub reason: MismatchReason,
+}
+
+/// semadex: why no function is called.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MismatchReason {
+    NoneFits,
+    /// Several take the arguments, none of them is the closest.
+    Ambiguous,
 }
 
 /// `receiver.member` with a plain `.` where the receiver may be null.
@@ -332,6 +344,9 @@ pub struct InferenceResult {
     uncertain_names: rustc_hash::FxHashSet<u32>,
     /// semadex: by where they start.
     missing_operators: FxHashMap<(u32, u32), MissingOperator>,
+    /// semadex: what `object : Base { … }` and the classes in functions declare
+    /// against their supertypes.
+    local_class_findings: Vec<crate::declaration_checks::DeclarationFinding>,
 }
 
 impl InferenceResult {
@@ -405,6 +420,11 @@ impl InferenceResult {
 
     pub fn incomplete_expressions(&self) -> &[TextRange] {
         &self.incomplete_expressions
+    }
+
+    /// semadex: see [`crate::declaration_checks`].
+    pub fn local_class_findings(&self) -> &[crate::declaration_checks::DeclarationFinding] {
+        &self.local_class_findings
     }
 
     pub fn missing_operators(&self) -> Vec<&MissingOperator> {

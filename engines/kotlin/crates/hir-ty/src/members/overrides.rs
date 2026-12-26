@@ -19,7 +19,7 @@ pub(super) struct QualifiedName(u64);
 /// a server's copy of it). A function's own type parameter counts by its
 /// position (`<T> f(T)` overrides `<U> f(U)`); a class's, as itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ErasedType {
+pub(super) enum ErasedType {
     Class(QualifiedName),
     /// A non-null `Int`, `Long`, …: the JVM's `int`, `long`, which a boxed
     /// `Long` (nullable, a Java `Long`, a type argument from Java) isn't —
@@ -34,11 +34,11 @@ enum ErasedType {
 
 impl ErasedType {
     /// `None` for a type not known well enough to compare.
-    fn of(ty: &Ty, function: ItemLocation) -> Option<ErasedType> {
+    fn of(ty: &Ty, function: Option<ItemLocation>) -> Option<ErasedType> {
         match ty {
             // Classes are erased by their qualified names (see `erased_signature`).
             Ty::Class(_) => None,
-            Ty::TypeParameter { parameter, .. } if parameter.owner == function => {
+            Ty::TypeParameter { parameter, .. } if Some(parameter.owner) == function => {
                 Some(ErasedType::OwnTypeParameter(parameter.index))
             }
             Ty::TypeParameter { parameter, .. } => Some(ErasedType::TypeParameter(*parameter)),
@@ -163,7 +163,14 @@ impl Types<'_> {
     /// without parameters counts as implemented by a property of its name
     /// or its getter's (`size()`, `getName()`: Kotlin's `size`, `name`).
     pub fn unimplemented_members(&self, class: ItemLocation) -> Vec<ItemLocation> {
-        let hierarchy = self.all_supertypes(&self.self_type(class));
+        self.unimplemented_in(self.all_supertypes(&self.self_type(class)))
+            .into_iter()
+            .map(|missing| missing.location)
+            .collect()
+    }
+
+    /// semadex: as `unimplemented_members`, for a class with this `hierarchy`.
+    pub(super) fn unimplemented_in(&self, hierarchy: Vec<ClassType>) -> Vec<Member> {
         // Most classes inherit nothing abstract: only the names of what
         // they do are looked at further (and the Java getters that may
         // implement a property).
@@ -181,7 +188,7 @@ impl Types<'_> {
                     || self.implemented_in_other_terms(abstract_member, &concrete);
                 !implemented
             })
-            .map(|found| found.member.location)
+            .map(|found| found.member.clone())
             .collect()
     }
 
@@ -297,7 +304,7 @@ impl Types<'_> {
     }
 
     /// An `expect` or `actual` class.
-    fn is_multiplatform_class(&self, class: ItemLocation) -> bool {
+    pub(super) fn is_multiplatform_class(&self, class: ItemLocation) -> bool {
         let modifiers = item_tree(self.db, class.container)
             .item(class.item)
             .modifiers;
@@ -329,32 +336,34 @@ impl Types<'_> {
         }
     }
 
+    /// A type of `function`'s signature, erased; `None` when it isn't known.
+    pub(super) fn erased(&self, ty: &Ty, function: Option<ItemLocation>) -> Option<ErasedType> {
+        let primitive = match ty {
+            Ty::Class(class) if class.nullability == Nullability::NotNull => {
+                self.is_jvm_primitive(class.class)
+            }
+            _ => false,
+        };
+        match (primitive, ty) {
+            (true, Ty::Class(class)) => {
+                Some(ErasedType::Primitive(self.qualified_name(class.class)))
+            }
+            // Common code sees an `expect` class, a platform its `actual`
+            // — maybe a type alias to another class: not compared.
+            (false, Ty::Class(class)) if self.is_multiplatform_class(class.class) => None,
+            // `MutableList` and `List` are both the JVM's `java.util.List`.
+            (false, Ty::Class(class)) => Some(ErasedType::Class(
+                self.qualified_name(self.read_only_collection(class).unwrap_or(class.class)),
+            )),
+            _ => ErasedType::of(ty, function),
+        }
+    }
+
     /// A member's receiver and parameter types as the receiver's class sees
     /// them, erased; `None` when one isn't known.
-    fn erased_signature(&self, member: &Member) -> Option<Vec<ErasedType>> {
+    pub(super) fn erased_signature(&self, member: &Member) -> Option<Vec<ErasedType>> {
         let location = member.location;
-        let erase = |ty: &Ty| {
-            let ty = ty.substitute(&member.substitution);
-            let primitive = match &ty {
-                Ty::Class(class) if class.nullability == Nullability::NotNull => {
-                    self.is_jvm_primitive(class.class)
-                }
-                _ => false,
-            };
-            match (primitive, &ty) {
-                (true, Ty::Class(class)) => {
-                    Some(ErasedType::Primitive(self.qualified_name(class.class)))
-                }
-                // Common code sees an `expect` class, a platform its `actual`
-                // — maybe a type alias to another class: not compared.
-                (false, Ty::Class(class)) if self.is_multiplatform_class(class.class) => None,
-                // `MutableList` and `List` are both the JVM's `java.util.List`.
-                (false, Ty::Class(class)) => Some(ErasedType::Class(
-                    self.qualified_name(self.read_only_collection(class).unwrap_or(class.class)),
-                )),
-                _ => ErasedType::of(&ty, location),
-            }
-        };
+        let erase = |ty: &Ty| self.erased(&ty.substitute(&member.substitution), Some(location));
         let tree = item_tree(self.db, location.container);
         if matches!(tree.item(location.item).kind, ItemKind::Property { .. }) {
             return self.property_receiver(location).iter().map(erase).collect();
@@ -400,7 +409,7 @@ struct Declared {
 }
 
 /// The shape of a Java getter: a function without parameters.
-const JAVA_GETTER: MemberShape = MemberShape::Function {
+pub(super) const JAVA_GETTER: MemberShape = MemberShape::Function {
     parameters: 0,
     extension: false,
 };
@@ -425,7 +434,7 @@ fn abstract_names(types: &Types<'_>, hierarchy: &[ClassType]) -> Vec<Name> {
 
 /// semadex: what Kotlin calls the property of a JDK class that it maps to one
 /// of its own, where the name isn't the method's.
-fn renamed_built_in(method: Name) -> Option<&'static str> {
+pub(super) fn renamed_built_in(method: Name) -> Option<&'static str> {
     match method.as_str() {
         "entrySet" => Some("entries"),
         "keySet" => Some("keys"),

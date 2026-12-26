@@ -694,6 +694,72 @@ def semadex_eval(debugger, command, context, result, _):
     result.AppendMessage(json.dumps(answer))
 
 
+# LLDB steps around the standard library. A closure that the library calls would be missed with it, so all closures
+# of the files at hand stop the step.
+CLOSURES = {}
+ARMED = []
+
+
+def in_library(spec):
+    path = "%s/%s" % (spec.GetDirectory() or "", spec.GetFilename() or "")
+    return not spec.IsValid() or "/library/" in path or path.startswith("/rustc/") or "cargo/registry/" in path
+
+
+def closures_of(target):
+    if target.GetProcess().GetUniqueID() not in CLOSURES:
+        found = {}
+        for c in target.FindGlobalFunctions("[{]closure", 100000, lldb.eMatchTypeRegex):
+            f = c.GetFunction()
+            start = f.GetStartAddress()
+            start.OffsetAddress(f.GetPrologueByteSize())
+            spec = f.GetStartAddress().GetLineEntry().GetFileSpec()
+            if f.IsValid() and not in_library(spec):
+                found.setdefault(str(spec), []).append(start)
+        CLOSURES[target.GetProcess().GetUniqueID()] = found
+    return CLOSURES[target.GetProcess().GetUniqueID()]
+
+
+def disarm(target):
+    for n in ARMED:
+        target.BreakpointDelete(n)
+    del ARMED[:]
+
+
+def arm(target, thread, address):
+    b = target.BreakpointCreateBySBAddress(address)
+    b.SetThreadID(thread.GetThreadID())
+    ARMED.append(b.GetID())
+
+
+def semadex_disarm(debugger, command, context, result, _):
+    disarm(debugger.GetSelectedTarget())
+    result.AppendMessage("{}")
+
+
+def semadex_arm(debugger, command, context, result, _):
+    target = debugger.GetSelectedTarget()
+    disarm(target)
+    thread = frame_of(debugger, command)[0].GetThread()
+    files = [f.GetLineEntry().GetFileSpec() for f in thread]
+    for name in {str(f) for f in [f for f in files if not in_library(f)][:10]}:
+        for address in closures_of(target).get(name, ()):
+            arm(target, thread, address)
+    result.AppendMessage(json.dumps({"ids": ARMED}))
+
+
+def semadex_out(debugger, command, context, result, _):
+    """A stop at the next place outside of the library."""
+    semadex_arm(debugger, command, context, lldb.SBCommandReturnObject(), _)
+    thread = frame_of(debugger, command)[0].GetThread()
+    for f in list(thread)[1:]:
+        if not in_library(f.GetLineEntry().GetFileSpec()):
+            arm(debugger.GetSelectedTarget(), thread, f.GetPCAddress())
+            break
+    else:
+        disarm(debugger.GetSelectedTarget())
+    result.AppendMessage(json.dumps({"ids": ARMED}))
+
+
 def __lldb_init_module(debugger, _):
-    for name in ("semadex_locals", "semadex_eval"):
+    for name in ("semadex_locals", "semadex_eval", "semadex_arm", "semadex_out", "semadex_disarm"):
         debugger.HandleCommand("command script add -f %s.%s %s" % (__name__, name, name.replace("_", "-")))

@@ -15,6 +15,9 @@ use syntax::TextRange;
 
 use crate::members::{Types, is_java};
 
+/// semadex: the class a `NotImplemented` names for an `object : Base { … }`.
+pub const ANONYMOUS: &str = "<anonymous>";
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DeclarationFinding {
     /// `override` on a member no supertype has one like: where it's named.
@@ -35,6 +38,27 @@ pub enum DeclarationFinding {
         member: Name,
         owner: Name,
     },
+}
+
+impl DeclarationFinding {
+    pub fn range(&self) -> TextRange {
+        match self {
+            DeclarationFinding::NothingToOverride { name, .. }
+            | DeclarationFinding::HiddenMember { name, .. }
+            | DeclarationFinding::NotImplemented { name, .. } => *name,
+        }
+    }
+
+    /// semadex: the same, found in a part of a file that starts elsewhere.
+    pub(crate) fn placed(&self, place: impl Fn(TextRange) -> TextRange) -> Self {
+        let mut placed = self.clone();
+        match &mut placed {
+            DeclarationFinding::NothingToOverride { name, .. }
+            | DeclarationFinding::HiddenMember { name, .. }
+            | DeclarationFinding::NotImplemented { name, .. } => *name = place(*name),
+        }
+        placed
+    }
 }
 
 /// What `file`'s classes declare against their supertypes.
@@ -157,7 +181,7 @@ fn member_class(db: &dyn SourceDatabase, member: ItemLocation) -> Option<ItemLoc
 }
 
 /// The name of the class `member` is declared in.
-fn owner_name(db: &dyn SourceDatabase, member: ItemLocation) -> Name {
+pub(crate) fn owner_name(db: &dyn SourceDatabase, member: ItemLocation) -> Name {
     let tree = item_tree(db, member.container);
     let item = tree.item(member.item);
     match item.parent {

@@ -70,7 +70,7 @@ jobs:
         with:
           name: release
           path: dist
-      - run: rustup toolchain install 1.100.0 --profile minimal --component rust-src
+      - run: rustup toolchain install "$(cat engines/rust/toolchain)" --profile minimal --component rust-src
       - uses: actions/setup-go@v5
         with:
           go-version: stable

@@ -242,6 +242,9 @@ fn inherited_in_body(
             else {
                 continue;
             };
+            if is_interface(db, supertype) {
+                continue;
+            }
             let mut walk = HierarchyWalk::new(db);
             let found = walk.nested_classifiers(file, supertype, first);
             if let Some(Resolution::Declaration(found)) = Resolution::of_candidates(found) {
@@ -250,6 +253,11 @@ fn inherited_in_body(
         }
     }
     None
+}
+
+fn is_interface(db: &dyn SourceDatabase, class: ItemLocation) -> bool {
+    let kind = item_tree(db, class.container).item(class.item).kind;
+    matches!(kind, ItemKind::Class(ClassKind::Interface))
 }
 
 /// semadex: whether the type at `offset` is what a class extends.
@@ -637,8 +645,16 @@ impl<'db> HierarchyWalk<'db> {
         if !own.is_empty() {
             return own;
         }
+        // semadex: Kotlin has no classes from the interfaces: `Callback` in a
+        // class that implements `Query` isn't `Query.Callback`. Java has.
+        let is_java = class
+            .file()
+            .is_some_and(|file| file.language(self.db) == syntax::Language::Java);
         let mut inherited = Vec::new();
         for super_class in self.supertypes(from, class) {
+            if !is_java && is_interface(self.db, super_class) {
+                continue;
+            }
             inherited.extend(self.nested_classifiers(from, super_class, name));
         }
         inherited

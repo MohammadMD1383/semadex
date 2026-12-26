@@ -1,0 +1,87 @@
+<header class="brick">
+{nav}
+<div class="band hero">
+<h1>The IDE for AI agents</h1>
+<p>semadex gives coding agents what an IDE gives people: definitions, usages, compile errors, safe refactorings and a debugger. It answers over MCP or the command line, and is light enough for a 2-core machine with 4 GB of memory.</p>
+<div class="go"><a href="install/">Install semadex</a><a href="{repo}">Source on GitHub</a></div>
+<div class="pair">
+<figure><pre><code><span class="in">$ grep -rn 'save(' src</span>
+src/page.ts:6:  cart.save(session);
+src/draft.ts:3:  save() {
+src/checkout.ts:7:  note.save();
+src/checkout.ts:8:  cart.save(session);
+src/checkout.ts:9:  return new Order(cart).save();
+src/order.ts:6:  save() {
+src/cart.ts:12:  save(session: Storage) {</code></pre>
+<figcaption><b>Text search finds the word.</b> Three classes have a <code>save</code>, and the agent has to open files to tell them apart.</figcaption></figure>
+<figure><pre><code><span class="in">$ semadex refs 'Cart#save'</span>
+src/checkout.ts
+  8:8  <mark>cart.save(session);</mark>
+src/page.ts
+  6:8  <mark>cart.save(session);</mark></code></pre>
+<figcaption><b>semadex finds the method.</b> It knows the types, so only the two calls of the cart's own <code>save</code> come back.</figcaption></figure>
+</div>
+</div>
+</header>
+<main>
+{status}
+<section class="band">
+<div class="steps">
+<div><h2>It says when a name is ambiguous</h2><p>Nothing is guessed. The answer is exit code 2 and the candidates, ready to paste into the next command.</p></div>
+<pre><code><span class="in">$ semadex refs save</span>
+`save` matches 3 symbols; use one of these
+  src/cart.ts:12:save  (session: Storage)
+  src/draft.ts:3:save  ()
+  src/order.ts:6:save  ()</code></pre>
+</div>
+<div class="steps" style="margin-top:44px">
+<div><h2>It checks code right after an edit</h2><p>Errors come from an engine that stays loaded, without a build. The next question always sees the files as they are on disk.</p></div>
+<pre><code><span class="in">$ semadex check --changed</span>
+src/page.ts:6:8: <span class="minus">error</span>: Expected 1 arguments, but got 0. [2554]
+1 errors in 1 files</code></pre>
+</div>
+<div class="steps" style="margin-top:44px">
+<div><h2>It shows a change before it writes it</h2><p>Rename, move, extract, inline and change a signature across the project. <code>--apply</code> writes all files or none.</p></div>
+<pre><code><span class="in">$ semadex rename 'Cart#save' store</span>
+--- a/src/page.ts
++++ b/src/page.ts
+@@ -5,3 +5,3 @@
+   cart.add({ name: "Tea", price: 4, count: 2 });
+<span class="minus">-  cart.save(session);</span>
+<span class="plus">+  cart.store(session);</span>
+   return cart;
+<span class="out">(and the same for cart.ts and checkout.ts)</span>
+3 files would change; --apply writes them</code></pre>
+</div>
+</section>
+<section class="band soft">
+<h2>Languages</h2>
+<p>Each language is a plugin with a native engine. You install the ones you need.</p>
+<div class="wide"><table><thead><tr><th>Language</th><th>What it adds</th></tr></thead><tbody>
+{languages}
+</tbody></table></div>
+</section>
+<section class="band">
+<div class="steps">
+<div><h2>Connect it to your agent</h2><p>One command adds the MCP server and a skill that teaches the agent when to use semadex. It works with Claude Code, Codex, Cursor, GitHub Copilot, OpenCode, Kilo, Cline, Antigravity, Windsurf and AiderDesk.</p><p><a href="install/">Install and connect</a></p></div>
+<pre><code><span class="in">$ semadex setup claude-code</span>
+
+<span class="out"># or by hand, in any MCP client</span>
+{"mcpServers": {"semadex": {
+  "command": "/path/to/semadex",
+  "args": ["mcp"]
+}}}</code></pre>
+</div>
+</section>
+<section class="band soft">
+<h2>Questions</h2>
+<div class="cols">
+<div><h3>What is semadex?</h3><p>An open source program that gives AI coding agents compiler-grade code intelligence. It is written in Rust and works as an MCP server and as a command line tool.</p></div>
+<div><h3>How does it differ from a language server?</h3><p>Language servers are made for editors, which ask by cursor position. semadex takes names such as <code>Cart#save</code>, gives short text answers, and adds tasks, a debugger and refactorings on top of its engines.</p></div>
+<div><h3>Can scripts and CI use it?</h3><p>Yes. Every command has <code>--json</code> and <code>--yaml</code>, and <a href="commands/#exit-codes">exit codes</a> tell what happened.</p></div>
+<div><h3>Which systems does it run on?</h3><p>Linux on x86-64 and ARM64, and macOS on Apple and Intel processors. Windows is not supported.</p></div>
+<div><h3>Does it know frameworks?</h3><p>Not yet. It covers the languages themselves. What is missing is listed in the <a href="{repo}/issues">issues</a>.</p></div>
+<div><h3>What does it cost?</h3><p>Nothing. semadex is free under the Apache 2.0 licence.</p></div>
+</div>
+</section>
+</main>

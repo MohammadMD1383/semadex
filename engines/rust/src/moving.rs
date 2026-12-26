@@ -489,7 +489,11 @@ fn members(item: &syn::Item, module: &[String]) -> Vec<Member> {
 }
 
 fn cfg_of(i: &syn::Item) -> Vec<String> {
-    let attrs = match i {
+    conditions_in(attributes(i))
+}
+
+pub fn attributes(i: &syn::Item) -> &[syn::Attribute] {
+    match i {
         syn::Item::Const(x) => &x.attrs,
         syn::Item::Enum(x) => &x.attrs,
         syn::Item::Fn(x) => &x.attrs,
@@ -501,9 +505,8 @@ fn cfg_of(i: &syn::Item) -> Vec<String> {
         syn::Item::Mod(x) => &x.attrs,
         syn::Item::Impl(x) => &x.attrs,
         syn::Item::Use(x) => &x.attrs,
-        _ => return Vec::new(),
-    };
-    conditions_in(attrs)
+        _ => &[],
+    }
 }
 
 fn conditions_in(attrs: &[syn::Attribute]) -> Vec<String> {

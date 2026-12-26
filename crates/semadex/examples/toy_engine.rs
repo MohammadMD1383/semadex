@@ -202,6 +202,16 @@ fn main() {
                 if here.is_some_and(|w| w.name.starts_with("far")) {
                     send(json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": "the moon was not searched"}}));
                 }
+                // Known only once everything is loaded.
+                if here.is_some_and(|w| w.name.starts_with("late")) {
+                    let tell = |value: Value| {
+                        send(json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "toy/index", "value": value}}));
+                    };
+                    tell(json!({"kind": "begin", "title": "Indexing"}));
+                    tell(json!({"kind": "report", "message": "1 of 2"}));
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    tell(json!({"kind": "end"}));
+                }
                 named(false).map(Word::location).collect()
             }
             "textDocument/rename" => {

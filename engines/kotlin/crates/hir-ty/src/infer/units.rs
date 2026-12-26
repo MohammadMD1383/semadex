@@ -634,6 +634,11 @@ impl InferenceResult {
                 .iter()
                 .map(|found| range(*found)),
         );
+        self.local_class_findings.extend(
+            unit.local_class_findings
+                .iter()
+                .map(|finding| finding.placed(range)),
+        );
         for missing in unit.missing_operators.values() {
             let placed = super::MissingOperator {
                 range: range(missing.range),

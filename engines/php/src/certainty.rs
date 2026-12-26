@@ -82,6 +82,8 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         }
         // A closure can be bound to the class it reaches into.
         "inaccessible_member" if rebinds_this(text) => Severity::Warning,
+        // The test library isn't installed, and what it mocks may be all right.
+        "unknown_class" if message(d).starts_with("Cannot check ") && names_a_mock(message(d)) => Severity::Information,
         "unknown_class" | "unknown_function" => {
             let needed = code == "unknown_function" || needs_the_class(text, d);
             let known_package = installed(b, facts, text, code == "unknown_function", d);
@@ -373,6 +375,11 @@ fn other_signature(b: &Backend, text: &str, d: &Diagnostic) -> bool {
     let mut numbers = message(d).split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok());
     let (Some(expected), Some(given)) = (numbers.next(), numbers.next()) else { return false };
     receiver_is_guess(b, called) || given < expected && may_take_fewer(b, method, expected, given)
+}
+
+/// Whether a message names what PHPUnit, Mockery or Prophecy make.
+fn names_a_mock(message: &str) -> bool {
+    ["PHPUnit\\Framework\\MockObject\\", "Mockery\\", "Prophecy\\"].iter().any(|n| message.contains(n))
 }
 
 /// Libraries whose doubles answer to more than their class has.
