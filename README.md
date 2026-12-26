@@ -628,14 +628,20 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
 - Functions without annotations are understood by what they return, and the parameters of tests by the pytest fixture of that name:
   from the class, the module, `conftest.py`, `pytest_plugins`, or an installed plugin such as pytest-mock.
+- Jupyter notebooks are read as one program, cell after cell. Errors, usages, renames, `fixes` and `format` work in them, with the
+  lines of the `.ipynb` file, and leave outputs as they are. A name that only a later cell defines is a warning.
 - `rename` changes every use, with the methods that override or are overridden, pytest fixtures, `getattr(x, "name")`,
-  `patch("package.module.name")`, `__all__` and docstrings. It is refused where the new name is taken or would mean something else, and
+  `patch("package.module.name")`, `__all__` and docstrings. In `.rst`, `.md` and `.txt` files of the project it changes Sphinx roles
+  and directives, `:::` lines of mkdocs, full names, and code blocks, and names the lines that may mean something else; what a
+  changelog says of old versions stays. It is refused where the new name is taken or would mean something else, and
   tells the places that it left alone because the type there is unknown. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
   names in strings and settings that lead to them. A move after which some module couldn't be imported any more, because of a
   circular import, is refused with the line that would fail.
 - `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
   overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
-  them down, extract a superclass or a protocol, and delete what nothing uses. Each does all of it, or refuses and names the place
+  them down, extract a superclass or a protocol, turn a method into a function or a function into a method, invert a
+  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, and
+  delete what nothing uses. Each does all of it, or refuses and names the place
   in the way. Where the type before a call is unknown, it tells which calls it left alone.
 - `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.

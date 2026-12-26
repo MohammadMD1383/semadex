@@ -2,8 +2,10 @@
 //! that override it, the parameters of pytest fixtures, docstrings. It refuses where the new name
 //! would mean something else.
 
+use crate::docs;
 use crate::imports::{Edits, ProjectFiles, Source, in_each, is_docstring};
 use crate::moving::Change;
+use crate::names::Names;
 use crate::signature::{self, Place, unknown_receivers};
 use crate::{members, scopes, text};
 use ruff_db::files::File;
@@ -562,6 +564,10 @@ impl Rename<'_> {
             quoted = self.mentions();
         }
         let mut change = Change::default();
+        let mut told = Vec::new();
+        if !is_local && !is_private(&self.old) {
+            told = self.documentation(&mut change);
+        }
         let places = self.places();
         for f in places.iter().map(|(f, _)| *f).collect::<FxHashSet<_>>() {
             let edits: Edits = places.iter().filter(|(x, _)| *x == f).map(|(_, r)| (*r, self.new.to_string())).collect();
@@ -578,7 +584,63 @@ impl Rename<'_> {
         if !quoted.is_empty() {
             notes.push(format!("not changed, strings that may mean it: {}", listed(&quoted)));
         }
+        if !told.is_empty() {
+            notes.push(format!("not changed, documentation that may mean it: {}", listed(&told)));
+        }
         Ok((change, (!notes.is_empty()).then(|| notes.join("\n"))))
+    }
+
+    /// Changes the documentation of the project. Returns the places that may mean it as well.
+    fn documentation(&self, change: &mut Change) -> Vec<String> {
+        let all: Vec<_> = docs::files(self.db).into_iter().filter_map(|(f, is_history)| Some((f, is_history, docs::with_word(self.db, f, &self.old)?))).collect();
+        if all.is_empty() {
+            return vec![];
+        }
+        let is_member = !self.classes.is_empty();
+        let mut full: FxHashSet<String> = FxHashSet::default();
+        for c in self.classes.iter().chain(&self.heirs) {
+            let s = Source::new(self.db, c.file);
+            full.insert(format!("{}.{}", members::module(self.db, &s).0, s.str(c.name)));
+        }
+        if !is_member {
+            for (f, r) in self.places() {
+                let s = Source::new(self.db, f);
+                let is_definition = s.body().iter().any(|b| match b {
+                    Stmt::FunctionDef(d) => d.name.range() == r,
+                    Stmt::ClassDef(d) => d.name.range() == r,
+                    b => !matches!(b, Stmt::Import(_) | Stmt::ImportFrom(_)) && b.range().contains_range(r) && crate::scopes::bound(std::slice::from_ref(b)).iter().any(|(_, x)| *x == r),
+                });
+                if is_definition {
+                    full.insert(format!("{}.{}", members::module(self.db, &s).0, self.old));
+                }
+            }
+        }
+        let names = Names::new(self.db);
+        let known: std::cell::RefCell<rustc_hash::FxHashMap<String, bool>> = std::cell::RefCell::default();
+        let is_only_one = |name: &str| {
+            if let Some(k) = known.borrow().get(name) {
+                return *k;
+            }
+            let (all, is_variable) = names.meanings(self.db, name);
+            let is_it = !all.is_empty() && !(is_variable && is_member) && all.iter().all(|m| full.contains(&m.full));
+            known.borrow_mut().insert(name.to_string(), is_it);
+            is_it
+        };
+        let is_also_member = !is_member && self.db.project_files().any(|f| {
+            let source = source_text(self.db, f);
+            source.as_str().match_indices(&format!("def {}(", self.old)).any(|(i, _)| source.as_str()[..i].ends_with([' ', '\t']))
+        });
+        let thing = docs::Thing { db: self.db, names: &names, old: &self.old, full: full.clone(), is_member, is_only_one: &is_only_one, is_also_member };
+        let root = ty_project::Db::project(self.db).root(self.db);
+        let mut unsure = Vec::new();
+        for (file, is_history, text) in all {
+            let path = text::disk_path(self.db, file);
+            let found = docs::mentions(&thing, &text, path.is_some_and(|p| matches!(p.extension(), Some("md" | "mdx"))), is_history);
+            change.add(self.db, file, found.certain.into_iter().map(|r| (r, self.new.to_string())).collect());
+            let shown = path.map_or("", |p| p.strip_prefix(root).unwrap_or(p).as_str());
+            unsure.extend(found.unsure.into_iter().map(|n| format!("{shown}:{}", n + 1)));
+        }
+        unsure
     }
 
     /// Finds the name where text speaks of it: `"package.module.name"` and what docstrings put between

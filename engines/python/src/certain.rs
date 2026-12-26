@@ -34,6 +34,11 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
         return Some(d.severity());
     }
     let range = d.range().unwrap_or_default();
+    if name.as_str() == "unresolved-reference"
+        && let Some(level) = in_notebook(db, file, range)
+    {
+        return level;
+    }
     let certain = !is_expected(db, file, range) && match name.as_str() {
         "unresolved-reference" => !names_come_from_elsewhere(db, file, range) && !is_never_evaluated(db, file, range) && !is_skipped(db, file, range),
         "import-not-found" => !is_optional(db, file, range) && !is_known_elsewhere(db, file, range) && !is_skipped(db, file, range),
@@ -129,6 +134,21 @@ fn names_come_from_elsewhere(db: &ProjectDatabase, file: File, range: TextRange)
     // Sphinx gives this one to its configuration.
     let given = &source.as_str()[range] == "tags" && text::disk_path(db, file).is_some_and(|p| p.file_name() == Some("conf.py"));
     unknown_star || given || defines_at_run_time(source.as_str()) || source.as_str().contains("globals()[") || source.as_str().contains("globals().update") || source.as_str().contains("exec(")
+}
+
+/// What a name without a definition before it is in a notebook. None if that is no different there.
+fn in_notebook(db: &ProjectDatabase, file: File, range: TextRange) -> Option<Option<Severity>> {
+    let source = source_text(db, file);
+    source.as_notebook()?;
+    let name = &source.as_str()[range];
+    let is_of_history = |n: &str| n.trim_start_matches("_i").trim_start_matches('_').chars().all(|c| c.is_ascii_digit());
+    if matches!(name, "display" | "get_ipython" | "In" | "Out" | "exit" | "quit") || name.starts_with('_') && is_of_history(name) {
+        return Some(None);
+    }
+    // These define names that nobody sees. A cell further down may have run before.
+    let has_magic = ["%run", "%pylab", "%store", "%%capture", "%sql", "%%sql", "%R", "%%R", "%load"].iter().any(|m| source.as_str().contains(m));
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    (has_magic || crate::scopes::bound(&parsed.syntax().body).iter().any(|(n, _)| n == name)).then_some(Some(Severity::Warning))
 }
 
 /// ty doesn't look at what stands below this condition.
