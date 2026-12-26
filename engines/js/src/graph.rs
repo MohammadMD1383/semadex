@@ -1,7 +1,7 @@
 //! Which file uses what of which other file, over all projects. Built anew for each question: that
 //! takes less time than a type check, and nothing has to be kept in memory.
 
-mod parse;
+pub mod parse;
 mod roots;
 
 pub use parse::{Export, TESTS, Wanted, When, is_mixed, script_ranges};

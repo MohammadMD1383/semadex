@@ -106,6 +106,10 @@ pub(crate) struct Inferrer<'db> {
     /// Locals whose type is the compiler's for certain: written, or the
     /// type of an initializer that is (see `examinable`).
     pub(super) certain_locals: FxHashSet<LocalId>,
+    /// semadex: where the expression being inferred starts.
+    pub(super) at: u32,
+    /// semadex: what the value of the lambda inferred next must be.
+    pub(super) lambda_requirement: Option<Requirement>,
     /// Where a call was resolved without every argument known to fit, or
     /// chosen among several: by the start of its name.
     pub(super) uncertain_calls: FxHashSet<u32>,
@@ -181,6 +185,8 @@ impl<'db> Inferrer<'db> {
             probe: None,
             return_targets: Vec::new(),
             certain_locals: FxHashSet::default(),
+            at: u32::MAX,
+            lambda_requirement: None,
             uncertain_calls: FxHashSet::default(),
             one_class_calls: FxHashSet::default(),
             flow: Flow::default(),
@@ -349,6 +355,11 @@ impl<'db> Inferrer<'db> {
             certainty,
         });
         Ty::Error
+    }
+
+    pub(super) fn record_missing_operator(&mut self, missing: super::MissingOperator) {
+        let at = (missing.range.start, missing.range.end);
+        self.result.missing_operators.insert(at, missing);
     }
 
     pub(super) fn record_argument_mismatch(&mut self, mismatch: ArgumentMismatch) {
@@ -699,6 +710,38 @@ impl<'db> Inferrer<'db> {
                 "Array",
                 vec![element.clone()],
             ),
+        }
+    }
+
+    /// semadex: whether `location` is private in a class or file this code
+    /// isn't in: a name means it only when it can mean nothing else.
+    pub(super) fn is_private_elsewhere(&self, location: ItemLocation) -> bool {
+        let tree = hir_def::item_tree(self.db, location.container);
+        let item = tree.item(location.item);
+        let unknown_place = self.at == u32::MAX;
+        if unknown_place || item.visibility != hir_def::item_tree::Visibility::Private {
+            return false;
+        }
+        match location.container {
+            hir_def::ItemContainer::File(file) if file == self.file => {
+                item.parent.is_some_and(|owner| {
+                    let owner = match tree.item(owner) {
+                        companion
+                            if companion.kind
+                                == ItemKind::Class(
+                                    hir_def::item_tree::ClassKind::CompanionObject,
+                                ) =>
+                        {
+                            companion.parent.unwrap_or(owner)
+                        }
+                        _ => owner,
+                    };
+                    !self
+                        .placement
+                        .is_inside(self.db, file, owner, self.at as usize)
+                })
+            }
+            _ => true,
         }
     }
 
@@ -1287,8 +1330,14 @@ impl<'db> Inferrer<'db> {
             }
         }
         let body = named_children(node).find(|child| child.kind() == "function_body");
-        self.return_targets
-            .push(ReturnTarget::Function(return_type.clone()));
+        // semadex: a block without a type returns `Unit`.
+        let returns = match body {
+            Some(body) if return_type.is_none() && has_token(body, "{") => {
+                Some(self.types.builtin("Unit"))
+            }
+            _ => return_type.clone(),
+        };
+        self.return_targets.push(ReturnTarget::Function(returns));
         let outer_returned = std::mem::take(&mut self.returned);
         let result = match body {
             Some(body) => self.function_body(body, return_type.as_ref()),
@@ -1448,7 +1497,10 @@ impl<'db> Inferrer<'db> {
         let body = named_children(node).find(|part| part.kind() == "function_body")?;
         self.push_scope_of(ScopeKind::Function);
         self.declare_backing_field(node, stored);
+        // semadex: a `return` in it is its own.
+        self.return_targets.push(ReturnTarget::Function(None));
         let ty = self.function_body(body, stored);
+        self.return_targets.pop();
         self.pop_scope();
         has_token(body, "=").then_some(ty)
     }
@@ -1478,7 +1530,9 @@ impl<'db> Inferrer<'db> {
                     }
                 }
                 "function_body" => {
+                    self.return_targets.push(ReturnTarget::Function(None));
                     self.function_body(child, None);
+                    self.return_targets.pop();
                 }
                 _ => {}
             }
@@ -1512,6 +1566,14 @@ impl<'db> Inferrer<'db> {
                 "property_delegate" => {
                     let delegate = named_children(child).last()?;
                     let delegate_type = self.expression(delegate, None);
+                    let function = "getValue";
+                    if !matches!(delegate_type, Ty::Function(_))
+                        && self
+                            .operator_result(&delegate_type, function, vec![Ty::Unknown; 2])
+                            .is_none()
+                    {
+                        self.check_operator(delegate, delegate, &delegate_type, function);
+                    }
                     return Some(Initialized::value(self.delegated_type(&delegate_type)));
                 }
                 "getter"
@@ -1587,6 +1649,7 @@ impl<'db> Inferrer<'db> {
     /// A statement; when it never completes (`return`, `throw`, a call
     /// returning `Nothing`), no way goes on past it.
     pub(super) fn statement(&mut self, node: SyntaxNode<'_>) -> Ty {
+        self.at = node.start_byte() as u32;
         let ty = self.statement_of_kind(node);
         self.end_way(&ty);
         ty
@@ -1678,10 +1741,30 @@ impl<'db> Inferrer<'db> {
             let written = self
                 .type_child(variable)
                 .map(|written| self.written_type(written));
-            let ty = written.unwrap_or_else(|| {
-                self.operator_result(value, &format!("component{}", index + 1), Vec::new())
-                    .unwrap_or(Ty::Unknown)
-            });
+            let component = format!("component{}", index + 1);
+            let given = match &written {
+                Some(_) => None,
+                None => self.operator_result(value, &component, Vec::new()),
+            };
+            // semadex: `val (a, b) = 5`.
+            if written.is_none()
+                && given.is_none()
+                && kind != LocalKind::LambdaParameter
+                && let Ty::Class(class) = value
+                && value.nullability() == crate::ty::Nullability::NotNull
+                && self.types.hierarchy_complete(class.class)
+                && !self.is_expect(class.class)
+                && hir_def::def_map::classpath_complete(self.db, self.file)
+                && self.lookup_certainty(Name::new(&component), &NameSite::Member(value.clone()))
+                    == Certainty::Certain
+            {
+                self.record_missing_operator(super::MissingOperator {
+                    range: TextRange::of(variable),
+                    function: component,
+                    receiver: value.clone(),
+                });
+            }
+            let ty = written.or(given).unwrap_or(Ty::Unknown);
             if let Some(name) =
                 named_children(variable).find(|part| part.kind() == "simple_identifier")
                 && self.text(name) != "_"
@@ -1844,7 +1927,7 @@ fn function_result(node: SyntaxNode<'_>) -> FunctionResult<'_> {
 
 /// A property's initializer: the expression after its name (not a
 /// delegate, accessors or modifiers).
-pub(super) fn initializer_of(property: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+pub(crate) fn initializer_of(property: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     let mut after_variable = false;
     for child in named_children(property) {
         match child.kind() {

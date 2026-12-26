@@ -118,6 +118,12 @@ List every change to engine code here, so upstream fixes can still be merged.
   `kotlin/crates/project-model/src/{lib,project_json}.rs`, `kotlin/crates/kotlin-analyzer/src/server/mod.rs`,
   `kotlin/editors/gradle/kotlin-analyzer.init.gradle`: `semadex/note` names the libraries the build didn't find.
   Without the Android SDK the classpath of Android code counts as partly known.
+- `kotlin/crates/hir-ty/src/rules.rs`, `rules/`, `kotlin/crates/ide/src/diagnostics/{mod,facts}.rs`: errors of the compiler
+  that upstream doesn't report: visibility, declarations that conflict or can't be, overrides, supertypes,
+  type arguments, `suspend` calls, construction, labels. In `infer/`: numbers, conditions, lambdas,
+  `throw`, `catch` and `for` in `type_mismatches.rs`, operators a type doesn't have, an `if` or `when` that
+  lacks an `else` (`validation.rs`), and private members of other classes that no longer hide an
+  extension of their name (`call.rs`, `declarations.rs`). `base-db/src/fixture.rs`: more of the small standard library.
 
 ## Not a fork: `js/`
 

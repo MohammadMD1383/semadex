@@ -74,6 +74,8 @@ enum Meets {
     Inner,
     /// The value each of its branches ends with does.
     Branches,
+    /// semadex: a lambda, whose last value the requirement's function gives.
+    Lambda,
 }
 
 fn meets(node: SyntaxNode<'_>) -> Meets {
@@ -82,12 +84,13 @@ fn meets(node: SyntaxNode<'_>) -> Meets {
         "if_expression" | "when_expression" | "try_expression" | "elvis_expression" => {
             Meets::Branches
         }
+        "lambda_literal" => Meets::Lambda,
         _ => Meets::Itself,
     }
 }
 
 /// Statements that aren't a value to check: declarations, labels, comments.
-fn is_value_statement(node: SyntaxNode<'_>) -> bool {
+pub(super) fn is_value_statement(node: SyntaxNode<'_>) -> bool {
     !matches!(
         node.kind(),
         "property_declaration"
@@ -98,6 +101,10 @@ fn is_value_statement(node: SyntaxNode<'_>) -> bool {
             | "line_comment"
             | "multiline_comment"
             | "statements"
+            | "assignment"
+            | "for_statement"
+            | "while_statement"
+            | "do_while_statement"
     )
 }
 
@@ -138,6 +145,22 @@ impl Inferrer<'_> {
                 None => Typed::Value(Ty::Unknown),
             },
             Meets::Branches => Typed::Value(self.branching(node, expected, requirement)),
+            Meets::Lambda => {
+                let result = match &requirement.ty {
+                    Ty::Function(function)
+                        if matches!(function.result, Ty::Class(_))
+                            && !function.result.has_type_parameter()
+                            && !self.is_unit(&function.result) =>
+                    {
+                        Some(Requirement::new(MismatchSite::Return, &function.result))
+                    }
+                    _ => None,
+                };
+                self.lambda_requirement = result;
+                let typed = self.typed_inner(node, expected);
+                self.lambda_requirement = None;
+                typed
+            }
             Meets::Itself => {
                 let typed = self.typed_inner(node, expected);
                 let ty = self.value_of(typed.clone());
@@ -250,7 +273,156 @@ impl Inferrer<'_> {
             && !may_be_null_only
             && ((self.class_mismatch(actual, expected) && self.class_examinable(value))
                 || (self.argument_mismatch(actual, expected) && self.examinable(value)));
-        class_mismatch || self.null_mismatch(value, actual, expected)
+        class_mismatch
+            || self.is_null_misplaced(value, expected)
+            // semadex: no literal is a `T`, whatever `T` stands for.
+            || matches!(expected, Ty::TypeParameter { .. })
+                && matches!(
+                    value.kind(),
+                    "string_literal" | "integer_literal" | "boolean_literal" | "real_literal"
+                )
+                && !self.in_uncertain_scope()
+            || !from_java && self.number_mismatch(value, actual, expected)
+            || self.null_mismatch(value, actual, expected)
+    }
+
+    /// semadex: `null` where a value that can't be null goes.
+    fn is_null_misplaced(&self, value: SyntaxNode<'_>, expected: &Ty) -> bool {
+        value.kind() == "null_literal"
+            && matches!(expected, Ty::Class(_) | Ty::Function(_))
+            && expected.nullability() == Nullability::NotNull
+            && !self.in_uncertain_scope()
+    }
+
+    /// semadex: a number where one of another class goes. Only a literal
+    /// converts: an integer's to any signed one it fits in.
+    fn number_mismatch(&self, value: SyntaxNode<'_>, actual: &Ty, expected: &Ty) -> bool {
+        let (Ty::Class(actual_class), Ty::Class(expected_class)) = (actual, expected) else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (
+            self.number_name(actual_class.class),
+            self.number_name(expected_class.class),
+        ) else {
+            return false;
+        };
+        let literal = match value.kind() {
+            "prefix_expression" => super::type_operations::signed_literal(value),
+            _ => Some(value),
+        };
+        match literal.map(|literal| literal.kind()) {
+            Some("integer_literal" | "hex_literal" | "bin_literal") => {
+                let limit: Option<u128> = match to {
+                    "Byte" => Some(1 << 7),
+                    "Short" => Some(1 << 15),
+                    "Int" => Some(1 << 31),
+                    "Long" => Some(1 << 63),
+                    _ => None,
+                };
+                let Some(limit) = limit else {
+                    return true;
+                };
+                let negative = self.parse.text_of(value).starts_with('-');
+                let number = literal.and_then(|literal| integer(self.parse.text_of(literal)));
+                number.is_some_and(|number| number > limit || number == limit && !negative)
+            }
+            Some("unsigned_literal") => from != to && (from == "ULong" || !to.starts_with('U')),
+            Some("long_literal" | "real_literal") => from != to,
+            Some("simple_identifier" | "navigation_expression" | "call_expression") => {
+                from != to && self.examinable(value)
+            }
+            _ => false,
+        }
+    }
+
+    fn number_name(&self, class: hir_def::ItemLocation) -> Option<&'static str> {
+        NUMBERS.into_iter().find(
+            |name| matches!(self.types.builtin(name), Ty::Class(number) if number.class == class),
+        )
+    }
+
+    /// semadex: a condition's value, which must be a `Boolean`.
+    pub(super) fn check_condition(&mut self, condition: SyntaxNode<'_>, ty: &Ty) {
+        let boolean = self.types.builtin("Boolean");
+        self.check_value(MismatchSite::Condition, condition, ty, &boolean);
+    }
+
+    /// semadex: a type written where only some can be.
+    pub(super) fn check_written(
+        &mut self,
+        site: MismatchSite,
+        written: SyntaxNode<'_>,
+        actual: &Ty,
+        expected: &Ty,
+    ) {
+        let mismatch = self.class_mismatch(actual, expected);
+        let finding = mismatch.then(|| TypeMismatch {
+            site,
+            range: TextRange::of(written),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        });
+        self.record_type_mismatch(written.start_byte() as u32, finding);
+    }
+
+    /// semadex: an operator, `operation`, for which `operand`'s type surely
+    /// has no function `function`: neither a member nor an extension.
+    pub(super) fn check_operator(
+        &mut self,
+        operation: SyntaxNode<'_>,
+        operand: SyntaxNode<'_>,
+        ty: &Ty,
+        function: &str,
+    ) {
+        let receiver = match ty.nullability() {
+            Nullability::NotNull => ty.clone(),
+            // What a value that may be null has without its `?` isn't enough.
+            Nullability::Nullable if self.null_knowledge(operand) == NullKnowledge::Followed => {
+                ty.clone()
+            }
+            _ => return,
+        };
+        let may_be_null = receiver.nullability() == Nullability::Nullable;
+        if may_be_null && self.has_nullable_extension(&receiver, function) {
+            return;
+        }
+        let known = matches!(&receiver, Ty::Class(class) if !self.is_expect(class.class))
+            && hir_def::def_map::classpath_complete(self.db, self.file)
+            && self.lookup_certainty(
+                intern::Name::new(function),
+                &super::NameSite::Member(receiver.clone()),
+            ) == super::Certainty::Certain
+            && self.class_examinable(operand);
+        if known {
+            self.record_missing_operator(super::MissingOperator {
+                range: TextRange::of(operation),
+                function: function.to_owned(),
+                receiver,
+            });
+        }
+    }
+
+    /// semadex: what `for` goes through has to have an `iterator()`.
+    pub(super) fn check_iterated(&mut self, iterated: SyntaxNode<'_>, ty: &Ty) {
+        let known = matches!(ty, Ty::Class(class)
+            if ty.nullability() == Nullability::NotNull
+                && self.types.hierarchy_complete(class.class)
+                && !self.is_expect(class.class))
+            && !self.in_uncertain_scope()
+            && hir_def::def_map::classpath_complete(self.db, self.file)
+            && self.examinable(iterated);
+        let finding =
+            (known && self.operator_result(ty, "iterator", Vec::new()).is_none()).then(|| {
+                TypeMismatch {
+                    site: MismatchSite::Iterated,
+                    range: salient_range(iterated),
+                    expected: ty.clone(),
+                    actual: ty.clone(),
+                }
+            });
+        if finding.is_some() {
+            self.record_type_mismatch(iterated.start_byte() as u32, finding);
+        }
     }
 
     /// A value that may be null where one that can't goes: its class
@@ -376,7 +548,7 @@ impl Inferrer<'_> {
             .any(|supertype| qualified_name(self.db, supertype.class) == wanted)
     }
 
-    fn is_expect(&self, class: hir_def::ItemLocation) -> bool {
+    pub(super) fn is_expect(&self, class: hir_def::ItemLocation) -> bool {
         hir_def::item_tree(self.db, class.container)
             .item(class.item)
             .modifiers
@@ -384,9 +556,18 @@ impl Inferrer<'_> {
     }
 
     fn is_number(&self, class: hir_def::ItemLocation) -> bool {
-        NUMBERS.iter().any(
-            |name| matches!(self.types.builtin(name), Ty::Class(number) if number.class == class),
-        )
+        self.number_name(class).is_some()
+    }
+}
+
+/// The number an integer's literal writes (`1_000`, `0xFF`, `0b11`).
+pub(super) fn integer(literal: &str) -> Option<u128> {
+    let digits = literal.replace('_', "");
+    let digits = digits.trim_end_matches(['L', 'l', 'u', 'U']);
+    match digits.get(..2) {
+        Some("0x" | "0X") => u128::from_str_radix(&digits[2..], 16).ok(),
+        Some("0b" | "0B") => u128::from_str_radix(&digits[2..], 2).ok(),
+        _ => digits.parse().ok(),
     }
 }
 

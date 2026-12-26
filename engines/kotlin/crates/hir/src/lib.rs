@@ -40,9 +40,9 @@ pub use hir_ty::declaration_checks::{DeclarationFinding, declaration_findings};
 pub use hir_ty::deprecation::{DeprecatedUse, deprecated_uses};
 pub use hir_ty::infer::{
     ArgumentMismatch, Certainty, InferenceResult, Local, LocalId, LocalKind, MismatchSite,
-    NameSite, NonExhaustiveWhen, NullCheckKind, RedundantNullCheck, Reference, ResolvedName,
-    TypeMismatch, TypeOperationFinding, TypeOperationKind, UnresolvedName, UnsafeCall, WhenFinding,
-    declaration_type, infer_file,
+    MissingOperator, NameSite, NonExhaustiveWhen, NullCheckKind, RedundantNullCheck, Reference,
+    ResolvedName, TypeMismatch, TypeOperationFinding, TypeOperationKind, UnresolvedName,
+    UnsafeCall, WhenFinding, declaration_type, infer_file,
 };
 pub use hir_ty::infer::{
     CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type,
@@ -55,6 +55,7 @@ pub use hir_ty::overrides::{
 };
 // semadex: what the Java stubs are written from.
 pub use hir_ty::members::{class_substitution, is_java};
+pub use hir_ty::rules::{Rule, RuleFinding, rule_findings};
 pub use hir_ty::signature::{Callable, CallableSignature, ParameterSignature};
 pub use hir_ty::ty::{ClassType, FunctionType, Substitution, TypeParameterId};
 pub use hir_ty::type_references::{TypeReference, type_references};

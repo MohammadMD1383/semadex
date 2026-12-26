@@ -22,7 +22,8 @@ mod contracts;
 mod declarations;
 mod exhaustiveness;
 mod expressions;
-mod fit;
+pub(crate) use declarations::initializer_of;
+pub(crate) mod fit;
 mod flow;
 mod local_usage;
 mod member_scope;
@@ -250,6 +251,23 @@ pub enum MismatchSite {
     Assignment,
     /// `f(value)`, the only function the call can mean.
     Argument,
+    /// semadex: `if (value)`, `while (value)`, `a && value`.
+    Condition,
+    /// semadex: `throw value`.
+    Thrown,
+    /// semadex: `catch (e: Type)`.
+    Caught,
+    /// semadex: `for (x in value)`, whose type has no `iterator()`.
+    Iterated,
+}
+
+/// semadex: an operator, or what Kotlin calls a function for (`val (a, b) =
+/// x`, `by x`), on a type that has no such function.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MissingOperator {
+    pub range: TextRange,
+    pub function: String,
+    pub receiver: Ty,
 }
 
 /// What a `when` with a subject has twice or needlessly.
@@ -299,6 +317,10 @@ pub struct InferenceResult {
     when_findings: Vec<WhenFinding>,
     /// By the start of the value; `None` once examined and fine.
     type_mismatches: FxHashMap<u32, Option<TypeMismatch>>,
+    /// semadex: the `if`s without `else` whose value is used.
+    incomplete_expressions: Vec<TextRange>,
+    /// semadex: by where they start.
+    missing_operators: FxHashMap<(u32, u32), MissingOperator>,
 }
 
 impl InferenceResult {
@@ -364,6 +386,16 @@ impl InferenceResult {
         found
     }
 
+    pub fn incomplete_expressions(&self) -> &[TextRange] {
+        &self.incomplete_expressions
+    }
+
+    pub fn missing_operators(&self) -> Vec<&MissingOperator> {
+        let mut found: Vec<&MissingOperator> = self.missing_operators.values().collect();
+        found.sort_by_key(|missing| (missing.range.start, missing.range.end));
+        found
+    }
+
     /// What `when`s have twice or needlessly, in text order.
     pub fn when_findings(&self) -> Vec<&WhenFinding> {
         let mut found: Vec<&WhenFinding> = self.when_findings.iter().collect();
@@ -387,6 +419,8 @@ impl InferenceResult {
         self.when_findings.extend(findings.when_findings);
         self.val_reassignments.extend(findings.val_reassignments);
         self.unsafe_calls.extend(findings.unsafe_calls);
+        self.incomplete_expressions
+            .extend(findings.incomplete_expressions);
     }
 }
 
