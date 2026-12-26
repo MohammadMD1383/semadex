@@ -9,7 +9,7 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
@@ -19,6 +19,14 @@ const NESTED: [&str; 6] = [".eslintrc.js", ".eslintrc.cjs", ".eslintrc.yaml", ".
 const OXLINT: [&str; 3] = [".oxlintrc.json", ".oxlintrc.jsonc", "oxlint.config.ts"];
 /// The names that these tools have for typescript-eslint.
 const PLUGINS: [&str; 4] = ["@typescript-eslint/", "typescript-eslint/", "typescript/", "ts/"];
+
+/// What stands here in front of ESLint's own rules, which have no plugin.
+pub const OWN: &str = "eslint:";
+
+/// ESLint's own rules that a project turns off for a file.
+pub fn switched_off(file: &Path, root: &Path) -> HashSet<String> {
+    set_for(file, root).into_iter().filter(|(_, s)| *s == Setting::Off).filter_map(|(n, _)| Some(n.strip_prefix(OWN)?.to_owned())).collect()
+}
 
 /// Whether a rule is on, with its options.
 #[derive(Clone, Debug, PartialEq)]
@@ -189,7 +197,10 @@ fn yaml(text: &str) -> Config {
 }
 
 fn rule(name: &str, set: &Value) -> Option<(String, Setting)> {
-    let name = PLUGINS.iter().find_map(|p| name.strip_prefix(p))?;
+    let name = PLUGINS.iter().find_map(|p| name.strip_prefix(p)).map(str::to_owned).or_else(|| {
+        let own = name.strip_prefix("sonarjs/").or_else(|| name.strip_prefix("eslint/")).unwrap_or(name);
+        (!own.contains('/')).then(|| format!("{OWN}{own}"))
+    })?;
     let (level, options) = match set {
         Value::Array(a) => (a.first()?, a.get(1).cloned().unwrap_or_default()),
         s => (s, Value::Null),
@@ -199,7 +210,7 @@ fn rule(name: &str, set: &Value) -> Option<(String, Setting)> {
         (Some("warn" | "error" | "deny"), _) | (_, Some(1 | 2)) => Setting::On(options),
         _ => return None,
     };
-    Some((name.to_owned(), setting))
+    Some((name, setting))
 }
 
 struct Objects {

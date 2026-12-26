@@ -291,6 +291,11 @@ exports that aren't there, and members that a value surely lacks. It knows the g
 and `// eslint-disable`, and what other scripts of a page define is no error. Node's types are fetched once, into
 `~/.cache/semadex`, where `@types/node` isn't installed (`SEMADEX_NO_FETCH=1` turns that off).
 
+`check` warns about code that runs but can't do what it was written for, in JavaScript and TypeScript: a condition
+that was asked before, `=` where `===` was meant, a `map` callback without `return`, a text method whose result is
+dropped, both branches the same, the same operand twice, an async Promise executor, and the like. The rules have the names
+of ESLint, so `eslint-disable` comments and rules that are off in the project's settings count.
+
 `check` also reads each `package.json`: keys, versions and ranges, files in `exports`, `main` and `bin` that aren't
 there, scripts that call a missing script or file, and packages that aren't installed. `def`, `refs`, `doc` and `rename`
 work on its scripts and dependencies, such as `semadex refs package.json#test:unit`.

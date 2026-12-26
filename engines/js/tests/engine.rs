@@ -2464,3 +2464,46 @@ fn each_callee_is_named_once() {
     all.sort();
     assert_eq!(all, ["lookup", "parse", "reduce"]);
 }
+
+#[test]
+fn code_that_cannot_do_what_it_was_written_for_is_found() {
+    let code = "export function f(a, b, x) {
+  if (a) x(); else if (b) x(1); else if (a && x) x(2);
+  if (a = b) x();
+  if ((a = b)) x();
+  switch (b) { case 1: x(); break; case 1: x(); }
+  a = a;
+  a === b;
+  x(a.b || a.b, a && b && a, a.b || x() || a.b, a !== a, a.c - a.c);
+  x([1].map((n) => { x(n); }), [1].map((n) => { if (n) return 1; }), [1].filter((n) => { throw n; }));
+  [1].map((n) => { x(n); });
+  new Promise(async (done) => done());
+  try { x(); } finally { for (const n of b) break; return 1; }
+}
+export function g(a, x) {
+  for (let i = 0; i < 9; i--) x(i);
+  for (let i = 9; i > 0; i--) x(i);
+  'a'.trim();
+  a.trim();
+  x(a ? x : x, [1].length < 0, a.length < 0, !a in x, /a[]/, /[^]/);
+  if (a) { x(); } else { x(); }
+  // eslint-disable-next-line no-self-assign
+  a = a;
+  x(a === NaN, typeof a === 'strnig', a === [], { k: 1, get k() {}, k: 2 }, (a?.b).c, [...a?.b]);
+}
+class C { m() {} static m() {} m() {} }
+";
+    let mut e = Engine::on(&[("package.json", "{}"), (".eslintrc.json", r#"{"rules": {"for-direction": "off"}}"#), ("a.js", code), ("b.ts", "export const a = (x: any) => ({ k: x || x, l: x === NaN });\n")]);
+    let mut of = |file: &str| -> Vec<String> {
+        let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri(file)}}));
+        let mut all: Vec<(u64, String)> = r["items"].as_array().unwrap().iter().filter(|d| d["source"] == "lint").map(|d| (d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"].as_str().unwrap().to_owned())).collect();
+        all.sort();
+        all.into_iter().map(|(l, c)| format!("{l} {c}")).collect()
+    };
+    assert_eq!(of("a.js"), [
+        "2 no-dupe-else-if", "3 no-cond-assign", "5 no-duplicate-case", "6 no-self-assign", "7 no-unused-expressions", "8 no-identical-expressions", "8 no-identical-expressions", "9 array-callback-return",
+        "11 no-async-promise-executor", "12 no-unsafe-finally", "17 no-ignored-return", "19 no-all-duplicated-branches", "19 no-collection-size-mischeck", "19 no-empty-character-class", "19 no-unsafe-negation",
+        "20 no-all-duplicated-branches", "23 no-constant-binary-expression", "23 no-dupe-keys", "23 no-unsafe-optional-chaining", "23 no-unsafe-optional-chaining", "23 use-isnan", "23 valid-typeof", "25 no-dupe-class-members",
+    ]);
+    assert_eq!(of("b.ts"), ["1 no-identical-expressions"]);
+}

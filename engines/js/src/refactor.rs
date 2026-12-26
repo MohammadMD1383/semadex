@@ -28,6 +28,7 @@ mod rewrite;
 pub mod rules;
 mod scope;
 pub mod shape;
+mod suspect;
 mod types;
 pub mod typescript;
 
@@ -259,6 +260,7 @@ pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
     with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| {
         let mut out = plain::errors(e, f);
         out.extend(lint::warnings(f, e.root()));
+        out.extend(suspect::warnings(f, e.root()));
         out
     }).unwrap_or_default()
 }

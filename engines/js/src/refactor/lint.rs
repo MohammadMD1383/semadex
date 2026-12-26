@@ -34,7 +34,7 @@ const RULES: [&str; 9] = [
 /// The rules for a file: those that are always on, as the project changes them. With their options.
 fn wanted(f: &File, root: &Path) -> BTreeMap<String, Value> {
     let mut out: BTreeMap<String, Value> = RULES.iter().map(|r| ((*r).to_owned(), Value::Null)).collect();
-    for (name, setting) in rules::set_for(Path::new(f.file.file_name()), root) {
+    for (name, setting) in rules::set_for(Path::new(f.file.file_name()), root).into_iter().filter(|(n, _)| !n.starts_with(rules::OWN)) {
         match setting {
             Setting::Off => _ = out.remove(&name),
             Setting::On(options) => _ = out.insert(name, options),
