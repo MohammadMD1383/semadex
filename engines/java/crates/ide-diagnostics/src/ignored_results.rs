@@ -82,9 +82,117 @@ fn used_for_side_effect(class: &str, method: &str) -> bool {
     }
 }
 
+/// semadex: calls of other library classes of which only the result says what
+/// happened, or that do nothing but give one.
+fn only_result_counts(class: &str, method: &str) -> bool {
+    match class {
+        // Whether it worked is all that these tell.
+        "java/io/File" => {
+            matches!(
+                method,
+                "createNewFile" | "delete" | "mkdir" | "mkdirs" | "renameTo"
+            ) || method.starts_with("get")
+                || method.starts_with("is")
+                || method.starts_with("list")
+                || method.starts_with("to")
+                || method == "exists"
+        }
+        "java/io/InputStream"
+        | "java/io/Reader"
+        | "java/io/FileInputStream"
+        | "java/io/BufferedInputStream"
+        | "java/io/BufferedReader" => method == "skip",
+        "java/util/concurrent/locks/Lock" | "java/util/concurrent/locks/ReentrantLock" => {
+            method == "tryLock"
+        }
+        "java/util/concurrent/Semaphore" => method == "tryAcquire",
+        "java/util/Objects" => !method.starts_with("require") && !method.starts_with("check"),
+        "java/lang/Math" | "java/lang/StrictMath" => {
+            !method.ends_with("Exact") && method != "random"
+        }
+        "java/util/Arrays" => {
+            matches!(
+                method,
+                "asList"
+                    | "copyOf"
+                    | "copyOfRange"
+                    | "deepEquals"
+                    | "deepHashCode"
+                    | "deepToString"
+                    | "equals"
+                    | "hashCode"
+                    | "stream"
+                    | "toString"
+            )
+        }
+        "java/util/Collections" => {
+            ["empty", "singleton", "synchronized", "unmodifiable"]
+                .iter()
+                .any(|it| method.starts_with(it))
+                || matches!(method, "max" | "min" | "nCopies" | "frequency" | "disjoint")
+        }
+        "java/util/Collection" | "java/util/List" | "java/util/Set" | "java/util/Map" => {
+            matches!(
+                method,
+                "of" | "copyOf"
+                    | "isEmpty"
+                    | "contains"
+                    | "containsKey"
+                    | "containsValue"
+                    | "subList"
+                    | "stream"
+                    | "entrySet"
+                    | "keySet"
+                    | "values"
+            )
+        }
+        "java/nio/file/Path" => {
+            matches!(
+                method,
+                "getFileName"
+                    | "getParent"
+                    | "getRoot"
+                    | "normalize"
+                    | "relativize"
+                    | "resolve"
+                    | "resolveSibling"
+                    | "startsWith"
+                    | "endsWith"
+                    | "toAbsolutePath"
+            )
+        }
+        "java/nio/file/Files" => {
+            matches!(
+                method,
+                "exists"
+                    | "notExists"
+                    | "isDirectory"
+                    | "isRegularFile"
+                    | "isReadable"
+                    | "isWritable"
+                    | "isExecutable"
+                    | "isSymbolicLink"
+            )
+        }
+        _ => false,
+    }
+}
+
 /// `x.length();` / `x.hashCode();` / `x.toString();` 常被单独写出来做空值检查。
 fn null_check_idiom(method: &str) -> bool {
     matches!(method, "length" | "hashCode" | "toString" | "getClass")
+}
+
+/// semadex: code of which a test only wants to know what it throws.
+fn expects_an_exception(node: &syntax::SyntaxNode) -> bool {
+    node.ancestors().skip(1).any(|it| {
+        matches!(it.kind(), SyntaxKind::LAMBDA_EXPR)
+            || ast::TryStmt::cast(it).is_some_and(|it| {
+                it.body()
+                    .is_some_and(|it| it.syntax().text_range().contains_range(node.text_range()))
+                    && it.catch_clauses().next().is_some()
+            })
+    })
 }
 
 fn is_stream(db: &dyn Db, ty: &Ty) -> bool {
@@ -117,7 +225,7 @@ fn check(db: &dyn Db, result: &InferenceResult, call: &ast::MethodCall) -> Optio
         is_stream(db, &sig.ret)
             || (class == "java/util/stream/BaseStream" && matches!(sig.ret, Ty::TypeParam(_)))
     } else {
-        false
+        only_result_counts(class, &method_name) && !expects_an_exception(call.syntax())
     };
     if !flagged {
         return None;

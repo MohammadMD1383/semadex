@@ -4,6 +4,7 @@
 
 mod facts;
 pub(crate) mod imports;
+mod mistakes;
 pub(crate) mod package;
 mod suppression;
 
@@ -57,6 +58,43 @@ pub enum Check {
     MissingOperator,
     MissingElse,
     UninitializedVariable,
+    // semadex: `mistakes`.
+    UnusedExpression,
+    SelfAssignment,
+    SelfComparison,
+    DuplicateCondition,
+    UnusedPrivateMember,
+    UnusedParameter,
+    EqualsHashCode,
+    CovariantEquals,
+    InfiniteRecursion,
+    ArrayEquals,
+    ArrayToString,
+    ArrayInDataClass,
+    IgnoredResult,
+    ThrowableNotThrown,
+    DeferredResultUnused,
+    BlockingInSuspend,
+    RedundantAsync,
+    EmptyRange,
+    IndexOutOfBounds,
+    RemoveInLoop,
+    ModifiedWhileIterated,
+    DestructuringWrongName,
+    InvalidRegex,
+    SuspiciousDateFormat,
+    MalformedFormatString,
+    MismatchedCase,
+    InexactDecimal,
+    RandomCast,
+    DivisionByZero,
+    ShiftOutOfRange,
+    OverwrittenKey,
+    DuplicateElement,
+    AbruptFinally,
+    CatchRethrows,
+    SyncOnSharedValue,
+    ResourceNotClosed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +119,7 @@ pub enum Stability {
 }
 
 impl Check {
-    pub const ALL: [Check; 43] = [
+    pub const ALL: [Check; 79] = [
         Check::Syntax,
         Check::UnresolvedReference,
         Check::MissingImport,
@@ -125,6 +163,42 @@ impl Check {
         Check::MissingOperator,
         Check::MissingElse,
         Check::UninitializedVariable,
+        Check::UnusedExpression,
+        Check::SelfAssignment,
+        Check::SelfComparison,
+        Check::DuplicateCondition,
+        Check::UnusedPrivateMember,
+        Check::UnusedParameter,
+        Check::EqualsHashCode,
+        Check::CovariantEquals,
+        Check::InfiniteRecursion,
+        Check::ArrayEquals,
+        Check::ArrayToString,
+        Check::ArrayInDataClass,
+        Check::IgnoredResult,
+        Check::ThrowableNotThrown,
+        Check::DeferredResultUnused,
+        Check::BlockingInSuspend,
+        Check::RedundantAsync,
+        Check::EmptyRange,
+        Check::IndexOutOfBounds,
+        Check::RemoveInLoop,
+        Check::ModifiedWhileIterated,
+        Check::DestructuringWrongName,
+        Check::InvalidRegex,
+        Check::SuspiciousDateFormat,
+        Check::MalformedFormatString,
+        Check::MismatchedCase,
+        Check::InexactDecimal,
+        Check::RandomCast,
+        Check::DivisionByZero,
+        Check::ShiftOutOfRange,
+        Check::OverwrittenKey,
+        Check::DuplicateElement,
+        Check::AbruptFinally,
+        Check::CatchRethrows,
+        Check::SyncOnSharedValue,
+        Check::ResourceNotClosed,
     ];
 
     pub fn name(self) -> &'static str {
@@ -172,6 +246,42 @@ impl Check {
             Check::MissingOperator => "missing-operator",
             Check::MissingElse => "missing-else",
             Check::UninitializedVariable => "uninitialized-variable",
+            Check::UnusedExpression => "unused-expression",
+            Check::SelfAssignment => "self-assignment",
+            Check::SelfComparison => "self-comparison",
+            Check::DuplicateCondition => "duplicate-condition",
+            Check::UnusedPrivateMember => "unused-private-member",
+            Check::UnusedParameter => "unused-parameter",
+            Check::EqualsHashCode => "equals-hash-code",
+            Check::CovariantEquals => "covariant-equals",
+            Check::InfiniteRecursion => "infinite-recursion",
+            Check::ArrayEquals => "array-equals",
+            Check::ArrayToString => "array-to-string",
+            Check::ArrayInDataClass => "array-in-data-class",
+            Check::IgnoredResult => "ignored-result",
+            Check::ThrowableNotThrown => "throwable-not-thrown",
+            Check::DeferredResultUnused => "deferred-result-unused",
+            Check::BlockingInSuspend => "blocking-in-suspend",
+            Check::RedundantAsync => "redundant-async",
+            Check::EmptyRange => "empty-range",
+            Check::IndexOutOfBounds => "index-out-of-bounds",
+            Check::RemoveInLoop => "remove-in-loop",
+            Check::ModifiedWhileIterated => "modified-while-iterated",
+            Check::DestructuringWrongName => "destructuring-wrong-name",
+            Check::InvalidRegex => "invalid-regex",
+            Check::SuspiciousDateFormat => "suspicious-date-format",
+            Check::MalformedFormatString => "malformed-format-string",
+            Check::MismatchedCase => "mismatched-case",
+            Check::InexactDecimal => "inexact-decimal",
+            Check::RandomCast => "random-cast",
+            Check::DivisionByZero => "division-by-zero",
+            Check::ShiftOutOfRange => "shift-out-of-range",
+            Check::OverwrittenKey => "overwritten-key",
+            Check::DuplicateElement => "duplicate-element",
+            Check::AbruptFinally => "abrupt-finally",
+            Check::CatchRethrows => "catch-rethrows",
+            Check::SyncOnSharedValue => "sync-on-shared-value",
+            Check::ResourceNotClosed => "resource-not-closed",
         }
     }
 
@@ -221,8 +331,45 @@ impl Check {
             | Check::UncheckedCast
             | Check::UselessIsCheck
             | Check::RedundantElseInWhen
-            | Check::DuplicateBranchCondition => Severity::Lint,
-            Check::UnusedImport | Check::UnusedVariable => Severity::Unnecessary,
+            | Check::DuplicateBranchCondition
+            | Check::UnusedExpression
+            | Check::SelfAssignment
+            | Check::SelfComparison
+            | Check::DuplicateCondition
+            | Check::EqualsHashCode
+            | Check::CovariantEquals
+            | Check::InfiniteRecursion
+            | Check::ArrayEquals
+            | Check::ArrayToString
+            | Check::ArrayInDataClass
+            | Check::IgnoredResult
+            | Check::ThrowableNotThrown
+            | Check::DeferredResultUnused
+            | Check::BlockingInSuspend
+            | Check::RedundantAsync
+            | Check::EmptyRange
+            | Check::IndexOutOfBounds
+            | Check::RemoveInLoop
+            | Check::ModifiedWhileIterated
+            | Check::DestructuringWrongName
+            | Check::InvalidRegex
+            | Check::SuspiciousDateFormat
+            | Check::MalformedFormatString
+            | Check::MismatchedCase
+            | Check::InexactDecimal
+            | Check::RandomCast
+            | Check::DivisionByZero
+            | Check::ShiftOutOfRange
+            | Check::OverwrittenKey
+            | Check::DuplicateElement
+            | Check::AbruptFinally
+            | Check::CatchRethrows
+            | Check::SyncOnSharedValue
+            | Check::ResourceNotClosed => Severity::Lint,
+            Check::UnusedImport
+            | Check::UnusedVariable
+            | Check::UnusedPrivateMember
+            | Check::UnusedParameter => Severity::Unnecessary,
         }
     }
 
@@ -316,6 +463,62 @@ impl Check {
             ],
             Check::Syntax | Check::MissingOperator => &[],
             Check::UninitializedVariable => &["UNINITIALIZED_VARIABLE"],
+            Check::UnusedExpression => &[
+                "UNUSED_EXPRESSION",
+                "UnusedExpression",
+                "UNUSED_LAMBDA_EXPRESSION",
+                "UnusedLambdaExpression",
+                "UnusedUnaryOperator",
+            ],
+            Check::SelfAssignment => &["SELF_ASSIGNMENT", "SelfAssignment"],
+            Check::SelfComparison => &["KotlinConstantConditions"],
+            Check::DuplicateCondition => &["DUPLICATE_CONDITION", "KotlinConstantConditions"],
+            Check::UnusedPrivateMember => &["unused"],
+            Check::UnusedParameter => &["UNUSED_PARAMETER", "UnusedParameter", "unused"],
+            Check::EqualsHashCode => &["EqualsOrHashCode"],
+            Check::CovariantEquals => &["CovariantEquals"],
+            Check::InfiniteRecursion => &["RecursivePropertyAccessor", "InfiniteRecursion"],
+            Check::ArrayEquals => &["ReplaceArrayEqualityOpWithArraysEquals", "ArrayEquality"],
+            Check::ArrayToString => &["ImplicitArrayToString"],
+            Check::ArrayInDataClass => &["ArrayInDataClass"],
+            Check::IgnoredResult => &[
+                "UnusedReturnValue",
+                "UNUSED_RESULT",
+                "RETURN_VALUE_NOT_USED",
+                "UnusedFlow",
+                "UnusedDataClassCopyResult",
+            ],
+            Check::ThrowableNotThrown => &["ThrowableNotThrown"],
+            Check::DeferredResultUnused => &["DeferredResultUnused"],
+            Check::BlockingInSuspend => &[
+                "BlockingMethodInNonBlockingContext",
+                "RunBlockingInSuspendFunction",
+                "RunBlocking",
+            ],
+            Check::RedundantAsync => &["RedundantAsync"],
+            Check::EmptyRange => &["EmptyRange"],
+            Check::IndexOutOfBounds => &["ReplaceRangeToWithUntil"],
+            Check::RemoveInLoop => &["SuspiciousListRemoveInLoop"],
+            Check::ModifiedWhileIterated => &["ConcurrentModification"],
+            Check::DestructuringWrongName => &["DestructuringWrongName"],
+            Check::InvalidRegex => &["InvalidRegex", "RegExpUnexpectedAnchor"],
+            Check::SuspiciousDateFormat => &["SuspiciousDateFormat"],
+            Check::MalformedFormatString => &["MalformedFormatString", "MalformedFormat"],
+            Check::MismatchedCase => &["MismatchedStringCase"],
+            Check::InexactDecimal => &["UnpredictableBigDecimalConstructorCall"],
+            Check::RandomCast => &["MathRandomCastToInt"],
+            Check::DivisionByZero => &["DIVISION_BY_ZERO", "divzero"],
+            Check::ShiftOutOfRange => &["ShiftOutOfRange"],
+            Check::OverwrittenKey => &["OverwrittenKey"],
+            Check::DuplicateElement => &["RedundantCollectionOperation"],
+            Check::AbruptFinally => &[
+                "ReturnInsideFinallyBlock",
+                "ReturnFromFinally",
+                "ThrowingExceptionFromFinally",
+            ],
+            Check::CatchRethrows => &["RethrowCaughtException"],
+            Check::SyncOnSharedValue => &["SynchronizeOnNonFinalField", "SynchronizationOnShared"],
+            Check::ResourceNotClosed => &["resource", "ResourceNotClosed"],
         }
     }
 
@@ -451,6 +654,7 @@ pub(crate) fn diagnostics(
     if semantic {
         found.extend(imports::diagnostics(db, source, &parse, config));
         found.extend(facts::diagnostics(db, source, config));
+        found.extend(mistakes::diagnostics(db, source, &parse, config));
         if config.runs(Check::MissingPackage) {
             found.extend(package::missing_package(db, source, &parse));
         }

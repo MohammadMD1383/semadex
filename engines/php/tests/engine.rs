@@ -165,6 +165,7 @@ const REFUSED: &[&str] = &[
     "class P { public function f() {} } class C extends P { private function f() {} }",
     "class P { function f() {} } class C extends P { static function f() {} }",
     "class P { public $x; } class C extends P { private $x; }",
+    "abstract class P { abstract public function __construct(); } class C extends P { private function __construct() {} }",
     "interface I {} class C extends I {}",
     "class C implements Countable {}",
     "function f(): int { yield 1; }",
@@ -320,6 +321,10 @@ const REFUSED: &[&str] = &[
 
 /// What PHP takes although it is close to the above.
 const TAKEN: &[&str] = &[
+    "class P { public function __construct() {} } class C extends P { private function __construct(int $a) {} }",
+    r#"$p = 'é'; echo "{$p}\xFF", "\377$p\x80", "\u{ff}\xC3{$p}\xA9", `ls \xFF$p`, <<<A
+        a\xFE{$p}\x9f
+        A;"#,
     "isset(f()[1]);",
     "isset($a->b()->c);",
     "isset(($a));",
@@ -523,6 +528,162 @@ fn what_php_takes_is_no_compile_error() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// PHP 8.6 refuses to declare each of these.
+const DECLARED_WRONG: &[&str] = &[
+    "trait T { function f(int $a) {} } class P { use T; } class A extends P { function f(string $a) {} }",
+    "trait T { abstract function f(): self; } class A { use T; function f(): ?self {} }",
+    "trait U { abstract function f(int $a); } trait T { use U; } class A { use T; function f(string $a) {} }",
+    r"#[\Attribute] interface A {}",
+    r"#[\Attribute] trait A {}",
+    r"#[\Attribute] enum A {}",
+    r"#[\Attribute] abstract class A {}",
+    r"#[\Deprecated] class A {}",
+    r"#[\NoDiscard] function f(): void {}",
+    r"class A { public int $x { #[\NoDiscard] get => 1; } }",
+    r"class A { #[\Override] function f() {} }",
+    r"class A { #[\Override] public $f; }",
+    r"class A { #[\Override] function __construct() {} }",
+    r"class P { function __construct() {} } class A extends P { #[\Override] function __construct() {} }",
+    r"class P { private function f() {} } class A extends P { #[\Override] function f() {} }",
+    "class A { function f() { return parent::f(); } }",
+    "class A { function f() { return new parent; } }",
+    "class A { const CLASS = 1; }",
+    "class A { final private const X = 1; }",
+    r#"class A { const int X = "a"; }"#,
+    "class P { final const X = 1; } class A extends P { const X = 2; }",
+    "class P { public const X = 1; } class A extends P { protected const X = 2; }",
+    "class P { const int X = 1; } class A extends P { const X = 2; }",
+    r#"class P { const int X = 1; } class A extends P { const string X = "2"; }"#,
+    "class P { public int $x; } class A extends P { public $x; }",
+    "class P { public $x; } class A extends P { public int $x; }",
+    "class P { public int $x; } class A extends P { public ?int $x; }",
+    "class P { public $x; } class A extends P { public static $x; }",
+    "class P { public readonly int $x; } class A extends P { public int $x; }",
+    "class P { public int $x; } class A extends P { public readonly int $x; }",
+    "class P { } readonly class A extends P { }",
+    "readonly class P { } class A extends P { }",
+    r"class A { private \DateTime $x = null; }",
+    r"function f(\DateTime $x = 5) {}",
+    r#"function f(callable $x = "a") {}"#,
+    r"use X\Foo; class Foo {}",
+    r"class Foo {} use X\Foo;",
+    r"use function X\foo; function foo() {}",
+    r"function foo() {} use function X\foo;",
+    r"use const X\FOO; const FOO = 1;",
+    r"use X\{Foo}; class Foo {}",
+    r"use X\Foo; interface Foo {}",
+    r"use X\Foo; if (1) { class Foo {} }",
+    r"use X\Never;",
+    r"use X\Mixed;",
+    r"use X\Int; ",
+    r"use X\Foo as String;",
+    "$f = fn &() => $a?->b;",
+    "$f = fn &() => $a?->b->c;",
+    "function &f($a) { return $a?->b; }",
+    "class A { public int $x { &get => $this->y?->z; } }",
+    "class A { public int $x { set(string $v) => 1; } }",
+    "class A { public int $x { set($v) => 1; } }",
+    "class P { function f() {} } abstract class A extends P { abstract function f(); }",
+    "interface I { function f(int $a); } class A implements I { function f(string $a) {} }",
+    "interface I { function f(int $a); } class A implements I { function f() {} }",
+    "interface I { function f(): int; } class A implements I { function f() {} }",
+    "interface I { function f(): static; } class A implements I { function f(): self {} }",
+    "interface I { function f(): mixed; } class A implements I { function f() {} }",
+    "interface I { function f(): mixed; } class A implements I { function f(): void {} }",
+    "interface I { function f(): void; } class A implements I { function f(): mixed {} }",
+    "trait T { abstract function f(int $a); } class A { use T; function f(string $a) {} }",
+    "class P { function f(...$a) {} } class A extends P { function f($a) {} }",
+    "class P { function f(int $a) {} } class A extends P { function f(string ...$a) {} }",
+    "class P { function &f() {} } class A extends P { function f() {} }",
+    "class P { function f(int $a = null) {} } class A extends P { function f(int $a) {} }",
+    r"class P { function f(callable $a) {} } class A extends P { function f(\Closure $a) {} }",
+    "class P { function f(): float {} } class A extends P { function f(): int {} }",
+    r"class A implements \Countable { function count($a) {} }",
+    "class P { function f($a) {} } class A extends P { function f(int $a) {} }",
+    "class P { public $x; } class A extends P { function __construct(public int $x) {} }",
+    "interface I { function f(); } interface J extends I { function f($a); }",
+    "class A { public $a; public $a; }",
+    "class A { const A = 1; const A = 2; }",
+    "class A { function __construct(public $a) {} public $a; }",
+    "interface I { private function f(); }",
+    "class A { abstract function f(); }",
+    "abstract class A { abstract function f() {} }",
+    "class A { function f(); }",
+    "class A { static function __construct() {} }",
+    "class A { function __get($a, $b) {} }",
+    "class A { static function __call($a, $b) {} }",
+    "class A { function __callStatic($a, $b) {} }",
+    "class A { function __toString(): int {} }",
+    "class A { function __isset($a): int {} }",
+    "class A { function __construct(): void {} }",
+    "class A { function __clone($a) {} }",
+    "enum E { public $a; }",
+    "enum E { case A; case A; }",
+    "enum E { function __get($a) {} }",
+    "enum E { case A; const A = 1; }",
+];
+
+/// And takes these.
+const DECLARED_RIGHT: &[&str] = &[
+    r"trait T { #[\Override] function f() {} }",
+    "class A { function f() { return function() { return parent::f(); }; } }",
+    "trait A { function f() { return parent::f(); } }",
+    "class A { const float X = 1; }",
+    "interface P { const X = 1; } class A implements P { const X = 2; }",
+    "class P { public int|string $x; } class A extends P { public string|int $x; }",
+    r"class A { private ?\DateTime $x = null; }",
+    r"function f(\DateTime $x = null) {}",
+    "function f(iterable $x = []) {} function g(mixed $x = 5) {} function h(object $x = null){}",
+    r"use X\Resource; use X\Enum; use X\Numeric;",
+    r"use function X\int; ",
+    "class A { public int $x { set(int|string $v) => 1; } }",
+    "interface I { function f(): iterable; } class A implements I { function f(): array {} }",
+    "interface I { function f(): self; } class A implements I { function f(): static {} }",
+    "interface I { function f(): self; } class A implements I { function f(): A {} }",
+    "interface I { function f(): void; } class A implements I { function f(): never {} }",
+    "trait T { function f(int $a) {} } class A { use T; function f(string $a) {} }",
+    "class P { function f($a, $b) {} } class A extends P { function f(...$a) {} }",
+    "trait T { abstract function f(): self; } class A { use T; function f(): self {} }",
+    "trait T { abstract function f($a, self $b); } class A { use T; function f($a, A $b) {} }",
+    r"trait T { function f() {} } class P { use T; } class A extends P { #[\Override] function f() {} }",
+    r"trait T { function f(int $a) {} } class P { use T { f as g; } function f(string $a) {} } class A extends P { #[\Override] function g(int $a) {} }",
+    "class P { function f() {} } class A extends P { function &f() {} }",
+    r"class P { function f(): callable {} } class A extends P { function f(): \Closure {} }",
+    r"class P { function f(): \Traversable {} } class A extends P { function f(): \Generator {} }",
+    "class P { function f(): object {} } class A extends P { function f(): static {} }",
+    "class P { private function f(): int {} } class A extends P { function f(): string {} }",
+    r#"class P { function f(): \Stringable {} } class S { function __toString() {return "";} } class A extends P { function f(): S {} }"#,
+    r"class A implements \IteratorAggregate { function getIterator(): array {} }",
+    "class P { function f($a) {} } class A extends P { function f(mixed $a) {} }",
+    r#"enum E implements \Countable { function count(): string { return ""; } }"#,
+    "class A { private function __get($a) {} }",
+];
+
+#[test]
+fn classes_and_functions_are_declared_as_php_does_it() {
+    let composer = ("composer.json", r#"{"require": {"php": ">=8.5"}, "autoload": {"psr-4": {"App\\": "src/"}}}"#);
+    let all: Vec<(bool, &str)> = DECLARED_WRONG.iter().map(|c| (true, *c)).chain(DECLARED_RIGHT.iter().map(|c| (false, *c))).collect();
+    let mut texts: Vec<(String, String)> = all.iter().enumerate().map(|(i, (_, code))| (format!("src/d{i:03}.php"), format!("<?php\nnamespace N{i};\n{code}\n"))).collect();
+    // `strict_types` and namespaces of their own.
+    let alone = [
+        (true, "namespace A; declare(strict_types=1);"),
+        (true, "echo 1; declare(strict_types=1);"),
+        (true, "declare(strict_types=1) { }"),
+        (false, "declare(ticks=1); declare(strict_types=1);"),
+        (false, "declare(ticks=1, strict_types=1);"),
+        (false, "/** x */ declare(strict_types=1); namespace B; use B\\Foo; class Foo {}"),
+        (false, "namespace C; class Foo {} use C\\Foo;"),
+    ];
+    let all: Vec<(bool, &str)> = all.into_iter().chain(alone).collect();
+    texts.extend(alone.iter().enumerate().map(|(i, (_, code))| (format!("src/e{i:03}.php"), format!("<?php\n{code}\n"))));
+    let mut files: Vec<(&str, &str)> = texts.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    files.push(composer);
+    let told = Engine::new("declared", &files).check_all();
+    let errors = |path: &str| told.iter().filter(|(p, _)| p == path).flat_map(|(_, e)| e.clone()).filter(|m| !m.contains("can reach its end")).collect::<Vec<_>>();
+    let not_seen: Vec<_> = all.iter().zip(&texts).filter(|((wrong, _), (path, _))| *wrong == errors(path).is_empty()).map(|((_, code), (path, _))| (code, errors(path))).collect();
+    assert!(not_seen.is_empty(), "{not_seen:#?}");
+}
+
 /// Every call around it reads each argument, several times.
 #[test]
 fn deeply_nested_calls_take_no_time() {
@@ -665,6 +826,59 @@ class Registry {
     }
 }
 "#;
+
+/// Each of these was once told as a mistake in a well-known project.
+#[test]
+fn unusual_but_right_code_is_not_told() {
+    let text = r##"<?php
+namespace App;
+
+final class Holder {
+    public const A = 1;
+    /** @var array<string, mixed> */
+    public array $x = [];
+    public ?\stdClass $p = null;
+    public static function make(): static { return new static(); }
+    public function name(): string { return 'a'; }
+    /** @uses name() */
+    public function used(): string { return $this->name(); }
+}
+/** @param Holder::A|2 $kind */
+function kinds(int $kind): int { return $kind; }
+/** @return \Generator<int, Holder> */
+function inner(): \Generator { yield new Holder(); }
+/** @return \Generator<int, Holder> */
+function outer(): \Generator { yield from inner(); }
+class Closures {
+    public function run(): string {
+        $one = fn(self $other): string => $other->word();
+        $two = function (): static { return $this; };
+        return $one($this) . $two()->word();
+    }
+    private function word(): string { return 'w'; }
+}
+function xml(\SimpleXMLElement $a): void {
+    foreach ($a->{'x-y'}->children() as $child) {
+        echo $child->getName();
+    }
+}
+function big(\GMP $n): string { return (string) $n . "$n"; }
+function dates(\DateTimeImmutable $a, \DateTimeImmutable $b): \DatePeriod {
+    return new \DatePeriod($a, new \DateInterval('P1D'), $b);
+}
+function replaced(string $s): string { return trim(strtr($s, ['a' => 'b'])); }
+foreach (outer() as $h) {
+    echo $h->name(), kinds(Holder::A);
+}
+"##;
+    let mut e = Engine::new("unusual", &[COMPOSER, ("src/a.php", text)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let all = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].clone();
+    for severity in [1, 2] {
+        assert_eq!(lines(&all, severity), Vec::<String>::new(), "{all:#}");
+    }
+}
 
 #[test]
 fn what_only_docblocks_say_is_no_error() {
@@ -1642,6 +1856,126 @@ fn members_go_to_a_new_superclass() {
     assert!(two.contains("two.php:3: abstract class AbstractTwo\n{\n    public $a;\n}"), "{two}");
 }
 
+const TICKET: &str = "<?php
+declare(strict_types=1);
+namespace App;
+
+use Countable;
+use DateTimeImmutable as Time;
+use Throwable;
+
+/** @template T of object */
+class Ticket extends Base implements Countable
+{
+    public const OPEN = 'open';
+    protected const LEVEL = 1;
+    public $size = 3;
+
+    public function __construct(private ?Throwable $why = null)
+    {
+    }
+
+    /**
+     * When it was made.
+     *
+     * @param T $by
+     */
+    final public function made(Time $now, self $other, string $state = self::OPEN, ?Throwable ...$more): ?self
+    {
+        $late = $now->getTimestamp() > 5;
+        return $late ? $other : null;
+    }
+
+    public static function &all(): array { static $all = []; return $all; }
+
+    public function count(): int
+    {
+        return $this->kept();
+    }
+
+    protected function kept(): int { return self::LEVEL + $this->size; }
+    protected function closed(): int { return 2; }
+    private function secret(): int { return 1; }
+}
+";
+const TICKETS: &str = "<?php
+namespace App;
+class Late extends Ticket { protected function closed(): int { return 3; } }
+function first(Ticket $t): string { return Ticket::OPEN . $t->size . count(Ticket::all()); }
+function build(): Ticket { return new Ticket(); }
+";
+
+fn offers(e: &mut Engine, path: &str, start: (u32, u32), end: (u32, u32), title: &str) -> bool {
+    let position = |at: (u32, u32)| json!({"line": at.0, "character": at.1});
+    let range = json!({"start": position(start), "end": position(end)});
+    let uri = e.uri(path);
+    let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": range, "context": {"diagnostics": []}}));
+    offered.as_array().into_iter().flatten().any(|a| a["title"].as_str().unwrap().starts_with(title))
+}
+
+fn ticket(name: &str) -> Engine {
+    let base = "<?php\nnamespace App;\nabstract class Base { protected function late(): int { return 1; } }\n";
+    let kept = "<?php\nnamespace App;\ninterface Kept { public const A = 1; public function keep(): void; }\n";
+    let mut e = Engine::new(name, &[COMPOSER, ("src/Ticket.php", TICKET), ("src/tickets.php", TICKETS), ("src/Base.php", base), ("src/Kept.php", kept)]);
+    e.open("src/Ticket.php");
+    e.open("src/tickets.php");
+    e.open("src/Kept.php");
+    e.check_all();
+    e
+}
+
+#[test]
+fn an_extracted_interface_says_what_the_class_does() {
+    let mut e = ticket("interface");
+    let made = refactor(&mut e, "src/Ticket.php", (9, 8), "Extract interface", None).unwrap().join("\n");
+    for expected in [
+        "TicketInterface.php:1: <?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nuse DateTimeImmutable as Time;\nuse Throwable;\n\n/**\n * @template T of object\n */\ninterface TicketInterface\n{\n",
+        "     * @param T $by\n     */\n    public function made(Time $now, Ticket $other, string $state = Ticket::OPEN, ?Throwable ...$more): ?Ticket;\n",
+        "    public static function &all(): array;\n",
+        "    public function count(): int;\n}",
+        "Ticket.php:10: , TicketInterface",
+    ] {
+        assert!(made.contains(expected), "{expected} in {made}");
+    }
+    assert!(!made.contains("kept") && !made.contains("__construct"), "{made}");
+    let taken = refactor(&mut e, "src/Ticket.php", (9, 8), "Extract interface", Some("Late")).unwrap_err();
+    assert!(taken.contains("`Late` is taken"), "{taken}");
+}
+
+#[test]
+fn whole_lines_can_be_extracted_and_get_a_free_name() {
+    let mut e = ticket("whole_lines");
+    // With the brace that ends the method, and from the one that starts it.
+    let count = refactor_range(&mut e, "src/Ticket.php", (34, 0), (35, 5), "Extract method", None).unwrap().join("\n");
+    assert!(count.contains("35: ") && count.contains("return $this->kept();") && !count.contains("36: "), "{count}");
+    refactor_range(&mut e, "src/Ticket.php", (33, 0), (35, 5), "Extract method", None).unwrap();
+    // From one method into the next.
+    assert!(!offers(&mut e, "src/Ticket.php", (27, 0), (34, 29), "Extract method"));
+    let late = refactor_range(&mut e, "src/Ticket.php", (26, 0), (26, 60), "Extract method", Some("late")).unwrap_err();
+    assert!(late.contains("`late` is taken"), "{late}");
+}
+
+#[test]
+fn nothing_gets_less_visible_than_its_uses_need() {
+    let mut e = ticket("visibility");
+    let mut make = |file: &str, line: u32, at: u32, title: &str| refactor(&mut e, file, (line, at), title, None);
+    for (line, at, title, why) in [
+        (11, 18, "Make protected", "it is used, or may be, at src/tickets.php:4"),
+        (13, 13, "Make protected", "src/tickets.php:4"),
+        (15, 21, "Make private", "src/tickets.php:"),
+        (30, 28, "Make protected", "src/tickets.php:4"),
+        (38, 25, "Make private", "src/tickets.php:3"),
+        (38, 25, "Make public", "`Late` overrides it and is less visible"),
+    ] {
+        let told = make("src/Ticket.php", line, at, title).unwrap_err();
+        assert!(told.contains(why), "{line} {title}: {told}");
+    }
+    assert_eq!(make("src/Ticket.php", 12, 20, "Make private").unwrap(), ["Ticket.php:13: private"]);
+    assert_eq!(make("src/Ticket.php", 37, 25, "Make private").unwrap(), ["Ticket.php:38: private"]);
+    assert_eq!(make("src/Ticket.php", 39, 22, "Make public").unwrap(), ["Ticket.php:40: public"]);
+    assert!(!offers(&mut e, "src/Kept.php", (2, 50), (2, 50), "Make private"));
+}
+
 const MEMBERS: &str = "<?php
 namespace App;
 abstract class Base {
@@ -1930,6 +2264,11 @@ fn affected_tests_are_found() {
     // Only an interface connects them.
     assert_eq!(tests(&affected(&["src/Flat.php"]).unwrap()), ["testTotal"]);
     assert!(tests(&affected(&["src/Lost.php"]).unwrap()).is_empty());
+    // One method of it, and lines of two.
+    assert_eq!(tests(&affected(&["src/Cart.php"]).unwrap()), ["testCount", "testTotal"]);
+    assert_eq!(tests(&affected(&["src/Cart.php:11"]).unwrap()), ["testCount"]);
+    assert_eq!(tests(&affected(&["src/Cart.php:6-11"]).unwrap()), ["testCount", "testTotal"]);
+    assert!(affected(&["src/Cart.php:99"]).unwrap_err().contains("no such line"));
 
     let git = |args: &[&str]| {
         let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@example.com"]).args(args).current_dir(&root).output().unwrap();
@@ -2095,4 +2434,59 @@ fn dependencies_and_cycles_are_told() {
     }
     let told = e.try_ask("semadex/task", json!({"task": "dependencies", "args": ["App\\Nope"], "cwd": root})).unwrap_err();
     assert!(told.contains("no namespace, file or folder"), "{told}");
+}
+
+#[test]
+fn what_php_brings_can_be_asked_for_by_name() {
+    let text = "<?php\nclass Bag implements Countable, JsonSerializable {\n    public function count(): int { return 1; }\n    public function jsonSerialize(): mixed { return []; }\n}\necho count(array_map(null, [new Bag()]));\n$day = new DateTimeImmutable();\n$day = $day->modify('+1 day');\nfunction all(): array { return array_map(null, [1]); }\n";
+    let mut e = Engine::new("built_in", &[COMPOSER, ("src/a.php", text)]);
+    e.open("src/a.php");
+    e.check_all();
+    let find = |e: &mut Engine, query: &str| {
+        let all = e.ask("workspace/symbol", json!({"query": query}));
+        all.as_array().unwrap().iter().find(|x| x["name"] == query).unwrap_or_else(|| panic!("{query} in {all:#}"))["location"].clone()
+    };
+    let at = |place: &Value| json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"]});
+    for (name, said) in [("array_map", "callback"), ("Countable", "interface Countable"), ("PHP_EOL", "PHP_EOL"), ("DateTimeImmutable", "class DateTimeImmutable")] {
+        let place = find(&mut e, name);
+        e.send(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": place["uri"], "languageId": "php", "version": 1, "text": "<?php"}}}));
+        let hover = e.ask("textDocument/hover", at(&place));
+        assert!(hover["contents"]["value"].as_str().is_some_and(|t| t.contains(said)), "{name} at {place}: {hover:#}");
+    }
+    let place = find(&mut e, "DateTimeImmutable");
+    let outline = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": place["uri"]}}));
+    let class = outline.as_array().unwrap().iter().find(|c| c["name"] == "DateTimeImmutable").unwrap();
+    let modify = class["children"].as_array().unwrap().iter().find(|m| m["name"] == "modify").unwrap();
+    let place = json!({"uri": place["uri"], "range": modify["selectionRange"]});
+    let hover = e.ask("textDocument/hover", at(&place));
+    assert!(hover["contents"]["value"].as_str().is_some_and(|t| t.contains("modify(")), "{hover:#}");
+
+    let mut asked = at(&place);
+    asked["context"] = json!({"includeDeclaration": true});
+    let used = e.ask("textDocument/references", asked);
+    let places = |v: &Value| v.as_array().unwrap().iter().map(|l| (l["uri"].as_str().unwrap().rsplit('/').next().unwrap().to_owned(), l["range"]["start"]["line"].as_u64().unwrap())).collect::<Vec<_>>();
+    assert_eq!(places(&used), [("a.php".to_owned(), 7)], "{used:#}");
+    // From its uses in the project.
+    for (line, character, found) in [(5, 12, "array_map"), (6, 12, "DateTimeImmutable"), (7, 14, "modify"), (1, 22, "Countable")] {
+        let there = e.ask("textDocument/definition", json!({"textDocument": {"uri": e.uri("src/a.php")}, "position": {"line": line, "character": character}}))[0].clone();
+        let file = there["uri"].as_str().unwrap_or_else(|| panic!("{found}: {there:#}")).trim_start_matches("file://");
+        let text = std::fs::read_to_string(file).unwrap();
+        let start = &there["range"]["start"];
+        let rest = &text.lines().nth(start["line"].as_u64().unwrap() as usize).unwrap()[start["character"].as_u64().unwrap() as usize..];
+        assert!(rest.starts_with(found), "{found}: {rest}");
+    }
+    let of_function = find(&mut e, "array_map");
+    let item = e.ask("textDocument/prepareCallHierarchy", at(&of_function))[0].clone();
+    assert_eq!(item["name"], "array_map");
+    let callers = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+    assert!(callers.as_array().unwrap().iter().any(|c| c["from"]["name"] == "all"), "{callers:#}");
+    let place = find(&mut e, "JsonSerializable");
+    assert_eq!(places(&e.ask("textDocument/implementation", at(&place))), [("a.php".to_owned(), 1)]);
+    let item = e.ask("textDocument/prepareTypeHierarchy", at(&place))[0].clone();
+    assert_eq!(item["uri"], place["uri"]);
+    let below = e.ask("typeHierarchy/subtypes", json!({"item": item}));
+    assert!(names(&below).contains(&"Bag"), "{below:#}");
+    let told = e.try_ask("textDocument/rename", json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"], "newName": "Other"})).unwrap_err();
+    assert!(told.contains("a part of PHP"), "{told}");
+    assert!(e.errors("src/a.php").is_empty());
 }

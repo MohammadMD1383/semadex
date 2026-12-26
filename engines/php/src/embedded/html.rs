@@ -184,6 +184,19 @@ fn attribute(p: &Piece) -> Piece {
             from = at + name.len();
         }
     }
+    // `&#x28;` and `&#40;`.
+    let mut from = 0;
+    while let Some(i) = p.text[from..].windows(2).position(|w| w == b"&#") {
+        let at = from + i;
+        from = at + 2;
+        let Some(length) = p.text[at..].iter().take(10).position(|b| *b == b';') else { continue };
+        let number = String::from_utf8_lossy(&p.text[at + 2..at + length]).to_ascii_lowercase();
+        let code = number.strip_prefix('x').map_or_else(|| number.parse().ok(), |hex| u8::from_str_radix(hex, 16).ok());
+        let Some(is) = code.filter(|c| c.is_ascii() && !is_mark(*c)) else { continue };
+        p.text[at..=at + length].fill(b' ');
+        p.text[at + length] = is;
+        from = at + length;
+    }
     p
 }
 

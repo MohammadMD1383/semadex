@@ -88,7 +88,7 @@ fn is_collection(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> bool {
 }
 
 /// 初值是新建的空集合（`new ArrayList<>()`、`new HashMap<>(16)`）。
-fn fresh_empty(result: &InferenceResult, init: &ast::Expr) -> bool {
+fn fresh_empty(db: &dyn Db, result: &InferenceResult, init: &ast::Expr) -> bool {
     let ast::Expr::NewExpr(new) = init else {
         return false;
     };
@@ -97,6 +97,15 @@ fn fresh_empty(result: &InferenceResult, init: &ast::Expr) -> bool {
         .children()
         .any(|c| c.kind() == SyntaxKind::CLASS_BODY)
     {
+        return false;
+    }
+    // semadex: a number given to a class of the project may fill it: `new RangeSet(5, 0)`.
+    let of_the_library = result
+        .type_of(new.syntax().text_range())
+        .and_then(Ty::as_class)
+        .and_then(|it| hir::class_header(db, it))
+        .is_some_and(|it| it.binary_name.starts_with("java/util/"));
+    if !of_the_library {
         return false;
     }
     let Some(args) = new.arg_list() else {
@@ -224,7 +233,7 @@ fn check_body(
         {
             continue;
         }
-        let fresh = fresh_empty(result, &ast::Expr::NewExpr(new));
+        let fresh = fresh_empty(db, result, &ast::Expr::NewExpr(new));
         let mut uses = 0;
         for expr in node.descendants().filter_map(ast::NameExpr::cast) {
             let Some(name_ref) = expr.name_ref() else {
@@ -272,12 +281,147 @@ fn check_body(
     }
 }
 
+/// semadex: calls that change a `StringBuilder` and give it back.
+const BUILDER_UPDATES: &[&str] = &[
+    "append",
+    "appendCodePoint",
+    "delete",
+    "deleteCharAt",
+    "ensureCapacity",
+    "insert",
+    "repeat",
+    "replace",
+    "reverse",
+    "setCharAt",
+    "setLength",
+    "trimToSize",
+];
+
+/// semadex: whether the use of a new array or builder only fills it.
+fn only_fills(expr: &SyntaxNode, is_array: bool) -> bool {
+    let is_statement = |it: &SyntaxNode| {
+        it.parent()
+            .is_some_and(|it| it.kind() == SyntaxKind::EXPR_STMT)
+    };
+    if is_array {
+        // `values[i] = x;`
+        let Some(access) = expr.parent().and_then(ast::ArrayAccess::cast) else {
+            return false;
+        };
+        let Some(assign) = access.syntax().parent().and_then(ast::AssignExpr::cast) else {
+            return false;
+        };
+        return access.array().is_some_and(|it| it.syntax() == expr)
+            && assign
+                .lhs()
+                .is_some_and(|it| it.syntax() == access.syntax())
+            && is_statement(assign.syntax());
+    }
+    // `text.append(a).append(b);`
+    let mut at = expr.clone();
+    loop {
+        let Some(call) = at.parent().and_then(ast::MethodCall::cast) else {
+            return at != *expr && is_statement(&at);
+        };
+        let updates = call.receiver().is_some_and(|it| *it.syntax() == at)
+            && call
+                .name_ref()
+                .is_some_and(|it| BUILDER_UPDATES.contains(&it.text().as_str()));
+        if !updates {
+            return false;
+        }
+        at = call.syntax().clone();
+    }
+}
+
+/// semadex: a `StringBuilder` that gets text nobody reads, and an array that
+/// gets values nobody reads.
+fn check_filled(
+    result: &InferenceResult,
+    db: &dyn Db,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    for declarator in node.descendants().filter_map(ast::VariableDeclarator::cast) {
+        let Some(decl) = declarator
+            .syntax()
+            .parent()
+            .filter(|it| it.kind() == SyntaxKind::LOCAL_VAR_DECL)
+        else {
+            continue;
+        };
+        let (Some(made), Some(name), Some(scope)) =
+            (declarator.initializer(), declarator.name(), decl.parent())
+        else {
+            continue;
+        };
+        let is_array = match &made {
+            // With values in it the array may be a constant to look at.
+            ast::Expr::ArrayCreationExpr(it) => {
+                if it.initializer().is_some() {
+                    continue;
+                }
+                true
+            }
+            ast::Expr::NewExpr(it) => {
+                let is_builder = result
+                    .type_of(it.syntax().text_range())
+                    .and_then(Ty::as_class)
+                    .and_then(|it| hir::class_header(db, it))
+                    .is_some_and(|it| {
+                        matches!(
+                            &*it.binary_name,
+                            "java/lang/StringBuilder" | "java/lang/StringBuffer"
+                        )
+                    });
+                if !is_builder {
+                    continue;
+                }
+                false
+            }
+            _ => continue,
+        };
+        let text = name.text();
+        let mut uses = 0;
+        let fills = scope
+            .descendants_with_tokens()
+            .filter_map(|it| it.into_token())
+            .filter(|it| {
+                it.kind() == SyntaxKind::IDENT
+                    && it.text() == text
+                    && !name.syntax().text_range().contains_range(it.text_range())
+            })
+            .all(|it| {
+                uses += 1;
+                it.parent()
+                    .and_then(|it| it.parent())
+                    .filter(|it| it.kind() == SyntaxKind::NAME_EXPR)
+                    .is_some_and(|it| only_fills(&it, is_array))
+            });
+        if !fills || uses == 0 {
+            continue;
+        }
+        out.push(Diagnostic {
+            range: name.syntax().text_range(),
+            message: if is_array {
+                format!("Values are written to the array `{text}`, but never read")
+            } else {
+                format!("Text is added to `{text}`, but never read")
+            },
+            severity: Severity::Warning,
+            code: DiagnosticCode::MismatchedCollection,
+            unused: false,
+        });
+    }
+}
+
 pub(crate) fn mismatched_collections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     for body in &view.bodies {
         let result = body.result(view);
         if !result.locals().iter().any(|l| l.kind == LocalKind::Local) {
             continue;
         }
+        check_filled(&result, view.db, &body.node, out);
         check_body(view.db, view.platform, &result, &body.node, out);
     }
 }
@@ -334,7 +478,7 @@ pub(crate) fn mismatched_collection_fields(view: &View<'_>, out: &mut Vec<Diagno
             continue;
         };
         let result = view.infer(hir::BodyId::Field(field));
-        let fresh = fresh_empty(&result, &ast::Expr::NewExpr(new));
+        let fresh = fresh_empty(db, &result, &ast::Expr::NewExpr(new));
         candidates.push((field, name, fresh));
     }
     if candidates.is_empty() {

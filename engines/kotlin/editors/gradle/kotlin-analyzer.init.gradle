@@ -135,13 +135,14 @@ def resolveClasspathInto = { Map found, project, String configurationName, boole
         // doesn't: the plain view has it.
         def missing = failures.any { failure ->
             def text = failure.toString() + " " + (failure.cause?.toString() ?: "")
-            text.contains("Could not resolve") || text.contains("Could not download") || text.contains("Could not find")
+            // semadex: the last two without repositories, and offline.
+            ["Could not resolve", "Could not download", "Could not find", "Cannot resolve external dependency", "No cached version of"].any { text.contains(it) }
         }
         if (missing) found.complete = false
         // semadex: which ones, for the reader of what is checked without them.
         failures.each { failure ->
             for (def cause = failure; cause != null; cause = cause.cause == cause ? null : cause.cause) {
-                def named = cause.toString() =~ /Could not (?:resolve|download|find) (?:[^\s(]+ \()?([\w.\-]+:[\w.\-]+):[\w.\-+]+/
+                def named = cause.toString() =~ /(?:Could not (?:resolve|download|find)|Cannot resolve external dependency|No cached version of) (?:[^\s(]+ \()?([\w.\-]+:[\w.\-]+):[\w.\-+]+/
                 if (named.find()) {
                     if (!found.unresolved.contains(named.group(1))) found.unresolved << named.group(1)
                     break
