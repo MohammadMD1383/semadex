@@ -20,8 +20,9 @@ comments, configuration and plain words.
 4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
    line, without touching the file.
 5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
-   and `semadex fixes src/cart.ts:12-20` for refactorings and quick fixes. They show a diff; the same command with
-   `--apply` writes it, all files or none.
+   and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it changes the
+   signature, moves or deletes; on lines, `semadex fixes src/cart.ts:12-20`, it extracts. It lists what is possible,
+   and `--pick 2` shows that one as a diff. With `--apply` a command writes its change, all files or none.
 6. **Check after every edit:** `semadex check --changed`. It takes a moment where a build takes minutes. Fix what it
    finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
 7. **Before you are done:** `semadex verify` asks the real compiler, `semadex tasks` lists what else the project has,
