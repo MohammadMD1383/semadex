@@ -36,6 +36,8 @@ func New[T any]() (t T) { return }
 func Tested() {}
 
 func small(hidden) int { return 1 }
+
+func Named(name string, want int) string { return name }
 -- a_test.go --
 package m_test
 
@@ -52,6 +54,7 @@ func TestTested(t *testing.T) {}
 			{`func ()Keys`, "a_test.go", "m    map[string]int"},
 			{`func ()Keys`, "a_test.go", "got := m.Keys[map[string]int, string, int](tt.m)"},
 			{`func ()New`, "a_test.go", "got := m.New[string]()"},
+			{`func ()Named`, "a_test.go", "m.Named(tt.argName, tt.argWant)"},
 			{`func ()Tested`, "", "a_test.go has TestTested already"},
 			{`func ()small`, "a_internal_test.go", "package m\n"},
 		} {

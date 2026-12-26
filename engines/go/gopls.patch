@@ -623,7 +623,7 @@ index 4fe5565..9eed73e 100644
  type memKey struct {
  	kind string
 diff --git a/internal/golang/addtest.go b/internal/golang/addtest.go
-index 3da6eae..87b31f5 100644
+index 3da6eae..d731f22 100644
 --- a/internal/golang/addtest.go
 +++ b/internal/golang/addtest.go
 @@ -118,7 +118,7 @@ func {{.TestFuncName}}(t *{{.TestingPackageName}}.T) {
@@ -710,6 +710,15 @@ index 3da6eae..87b31f5 100644
  
  	// populateArgs fills fn.Args from sig's parameters, applying the conventions
  	// used by the test-generation template:
+@@ -527,7 +546,7 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
+ 				f.Value, _ = typesinternal.ZeroString(typ, qual)
+ 			default:
+ 				f.Type = types.TypeString(typ, qual)
+-				f.Name = name
++				f.Name = semadexField(name)
+ 			}
+ 			fn.Args = append(fn.Args, f)
+ 		}
 @@ -549,6 +568,14 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
  			Name: name,
  			Type: types.TypeString(typ, qual),

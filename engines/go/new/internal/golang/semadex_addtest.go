@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/types"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"golang.org/x/tools/gopls/internal/cache"
@@ -22,6 +23,17 @@ func testable(f *changeFile, fn *types.Func) bool {
 	sig, name := fn.Signature(), fn.Name()
 	_, _, ok := semadexInstance(fn)
 	return ok && !isTest(f.pgf.URI) && name != "_" && (name != "init" && name != "main" || sig.Recv() != nil)
+}
+
+// tableField matches what each row of the table has besides the arguments.
+var tableField = regexp.MustCompile(`^(name|want(\d+|Err)?)$`)
+
+// semadexField returns the name of the field of the table for a parameter.
+func semadexField(param string) string {
+	if tableField.MatchString(param) {
+		return "arg" + strings.ToUpper(param[:1]) + param[1:]
+	}
+	return param
 }
 
 // semadexInstance returns the signature with types in place of its type parameters, if it has any.

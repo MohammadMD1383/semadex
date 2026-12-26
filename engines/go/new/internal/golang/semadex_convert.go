@@ -648,7 +648,41 @@ func encapsulated(f *changeFile, cur inspector.Cursor, id *ast.Ident) (*types.Va
 		return nil, nil, false
 	}
 	spec := s.Parent().Node().(*ast.TypeSpec)
-	return v, spec, !spec.Assign.IsValid()
+	return v, spec, !spec.Assign.IsValid() && !holdsLock(v.Type(), nil)
+}
+
+// holdsLock reports whether a value may not be copied, since it is or contains something with a Lock
+// method for its pointer, such as sync.Mutex, sync.Once and the types of sync/atomic.
+func holdsLock(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	if seen == nil {
+		seen = make(map[types.Type]bool)
+	}
+	seen[t] = true
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return holdsLock(u.Elem(), seen)
+	case *types.Struct:
+		has := func(t types.Type, name string) bool {
+			for sel := range types.NewMethodSet(t).Methods() {
+				if sel.Obj().Name() == name && sel.Obj().(*types.Func).Signature().Params().Len() == 0 {
+					return true
+				}
+			}
+			return false
+		}
+		if p := types.NewPointer(t); has(p, "Lock") && has(p, "Unlock") && !has(t, "Lock") {
+			return true
+		}
+		for f := range u.Fields() {
+			if holdsLock(f.Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // encapsulate gives a field a method to read it and one to set it. An exported field is no longer
@@ -656,7 +690,7 @@ func encapsulated(f *changeFile, cur inspector.Cursor, id *ast.Ident) (*types.Va
 func (c *changeSet) encapsulate(f *changeFile, cur inspector.Cursor, id *ast.Ident, param string) ([]protocol.DocumentChange, error) {
 	v, spec, ok := encapsulated(f, cur, id)
 	if !ok {
-		return nil, fmt.Errorf("`%s` is not a field of a struct type with a name", id.Name)
+		return nil, fmt.Errorf("`%s` is not a field that methods could stand for", id.Name)
 	}
 	get, set, _ := strings.Cut(param, ",")
 	get, set = strings.TrimSpace(get), strings.TrimSpace(set)
