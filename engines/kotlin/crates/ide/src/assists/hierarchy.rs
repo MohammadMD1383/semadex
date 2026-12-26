@@ -179,6 +179,14 @@ fn head(
         if ty.has_unknown_part() || ty.is_error() {
             return Err(format!("the type of `{}` isn't known", item.name));
         }
+        let parts = hir::display_type_parts(context.db, ty);
+        let mut classes = parts.into_iter().filter_map(|part| part.class);
+        if let Some(class) = classes.find(|c| !hir::sees(context.db, there.source, *c)) {
+            return Err(format!(
+                "its type has `{}`, which is in a module that can't be used there",
+                name_of(context, class)
+            ));
+        }
         let (text, needed) = there.written(ty);
         imports.extend(needed);
         Ok(text)

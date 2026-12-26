@@ -638,6 +638,40 @@ fn an_import_with_another_name_goes_along() {
 }
 
 #[test]
+fn a_member_stays_below_a_class_that_can_not_see_its_type() {
+    let files = "\
+//- /app/a/Main.kt module=:app deps=:base
+package a
+import b.Base
+class Low : Base() {
+    fun me() = this
+}
+//- /base/b/Base.kt module=:base
+package b
+abstract class Base
+";
+    let why = after(files, "me", "pull.up", Some("abstract Base"));
+    assert!(why.contains("a module that can't be used there"), "{why}");
+}
+
+#[test]
+fn a_named_argument_keeps_its_name() {
+    let code = "\
+object Search {
+    val exact = true
+    fun has(text: String): Boolean = same(text, exact = exact) || same(text, exact = true)
+    fun same(text: String, exact: Boolean) = exact
+}
+fun use() = Search.has(\"\")
+";
+    let after = one(code, "has", "inline");
+    assert!(
+        after.contains("same(\"\", exact = Search.exact) || Search.same(\"\", exact = true)"),
+        "{after}"
+    );
+}
+
+#[test]
 fn an_argument_after_any_number_of_others_is_named() {
     let files = "\
 //- /app/a/Main.kt

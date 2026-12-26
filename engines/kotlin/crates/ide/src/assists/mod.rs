@@ -493,7 +493,12 @@ fn syntax_has(node: SyntaxNode<'_>, kind: &str) -> bool {
 
 /// The names in a piece of code, those of declarations and arguments included.
 fn names(node: SyntaxNode<'_>) -> impl Iterator<Item = SyntaxNode<'_>> {
-    syntax::descendants(node).filter(|n| is_name(*n))
+    // `name =` before an argument is no use of a value.
+    let is_label = |n: SyntaxNode<'_>| {
+        n.parent().is_some_and(|p| p.kind() == "value_argument")
+            && n.next_sibling().is_some_and(|next| next.kind() == "=")
+    };
+    syntax::descendants(node).filter(move |n| is_name(*n) && !is_label(*n))
 }
 
 /// Whether a name is the start of a chain and not what comes after a dot.
@@ -700,6 +705,11 @@ impl<'a, 'db> Changes<'a, 'db> {
             let name = hir::item_tree(owner.db, declaration.container)
                 .item(declaration.item)
                 .name;
+            if !hir::sees(owner.db, there.source, declaration) {
+                return Err(format!(
+                    "it uses `{name}`, which is in a module that can't be used there"
+                ));
+            }
             if carried.iter().any(|(word, _)| *word == name.to_string()) {
                 continue;
             }

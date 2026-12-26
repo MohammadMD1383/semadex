@@ -56,6 +56,23 @@ fun price(): Mo$0ney? = null
 }
 
 #[test]
+fn a_class_extends_one_named_with_its_package() {
+    check_definition(
+        r#"
+//- /app/a/b/Base.kt
+package a.b
+abstract class Base { fun more() = 1 }
+//- /app/c/Low.kt
+package c
+class Low : a.b.Base() {
+    fun all() = mo$0re()
+}
+"#,
+        expect!["/app/a/b/Base.kt:2:more"],
+    );
+}
+
+#[test]
 fn definition_in_annotation_arguments_on_every_declaration() {
     let fixture = r#"
 //- /app/a/Props.kt

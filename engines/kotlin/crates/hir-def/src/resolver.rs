@@ -589,11 +589,14 @@ impl<'db> HierarchyWalk<'db> {
         let path = supertype.path()?;
         let header_scope = file_item_tree(self.db, file).ancestors(class.item);
         let (&first, rest) = path.segments().split_first()?;
-        match self.resolve_simple_classifier(file, first, &header_scope)? {
-            Resolution::Declaration(location) => match self.walk_nested(file, location, rest) {
-                Resolution::Declaration(found) => Some(found),
-                _ => None,
-            },
+        // semadex: `: a.b.Base()` names the package.
+        let found = match self.resolve_simple_classifier(file, first, &header_scope) {
+            Some(Resolution::Declaration(location)) => self.walk_nested(file, location, rest),
+            None if !rest.is_empty() => self.resolve_classifier_by_package(file, &path),
+            _ => Resolution::Unresolved,
+        };
+        match found {
+            Resolution::Declaration(found) => Some(found),
             _ => None,
         }
     }

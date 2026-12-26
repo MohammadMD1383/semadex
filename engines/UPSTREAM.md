@@ -102,6 +102,10 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/classfile/src/{hidden,java,lib}.rs`, `hir-def/src/{library,library_tree_store}.rs`: a public class
   has the members of superclasses that aren't public (`StringBuilder.setLength`). `INDEX_REVISION` has to grow
   when the same archive gives other declarations.
+- `kotlin/crates/hir-def/src/resolver.rs`: a class can extend one named with its package (`: a.b.Base()`).
+- `kotlin/crates/hir-ty/src/infer/completion.rs`: `expression_type`, which doesn't lose the class around.
+- `kotlin/crates/hir-ty/src/overrides.rs`: a class that takes a member from two interfaces binds all that
+  implement either, for renames and signatures.
 - `java/crates/java-analyzer/src/{gaps,global_state}.rs`, `java/crates/project-model/src/lib.rs`,
   `kotlin/crates/project-model/src/{lib,project_json}.rs`, `kotlin/crates/kotlin-analyzer/src/server/mod.rs`,
   `kotlin/editors/gradle/kotlin-analyzer.init.gradle`: `semadex/note` names the libraries the build didn't find.
