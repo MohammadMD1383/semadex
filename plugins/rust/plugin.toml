@@ -17,6 +17,7 @@ notes = [
 id = "rust"
 command = ["{plugin}/bin/rust-engine"]
 languages = { rs = "rust", "Cargo.toml" = "toml" }
+background-progress = ["rust-engine/load"]
 roots = ["Cargo.toml"]
 watch = ["Cargo.lock", "config.toml", "rust-toolchain.toml", "rust-toolchain"]
 # Problems come from `cargo check`, so nothing the compiler finds is missing.

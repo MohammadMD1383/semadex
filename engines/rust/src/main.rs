@@ -16,6 +16,7 @@ mod graph;
 mod manifest;
 
 mod builds;
+mod early;
 mod moving;
 mod nested;
 mod profile;
@@ -29,6 +30,7 @@ use cargo::{Coverage, Problem, Report, Workspace};
 use child::{Answer, Server, failure, read, write};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -68,6 +70,9 @@ struct Engine {
     root: OnceLock<PathBuf>,
     /// Until the first index is there, ridx's progress is ours.
     loading: Arc<AtomicBool>,
+    loaded: early::Loaded,
+    /// Process groups that make an index.
+    making: Mutex<Vec<i32>>,
     /// Text of the documents the core has open.
     docs: Mutex<HashMap<PathBuf, String>>,
     /// Goes up when files change.
@@ -109,6 +114,8 @@ fn main() {
         ridx: OnceLock::new(),
         root: OnceLock::new(),
         loading: Arc::new(AtomicBool::new(false)),
+        loaded: Default::default(),
+        making: Default::default(),
         docs: Default::default(),
         generation: AtomicU64::new(0),
         workspaces: Default::default(),
@@ -161,8 +168,8 @@ impl Engine {
         let _ = write(&mut *self.core.lock().unwrap_or_else(|e| e.into_inner()), m);
     }
 
-    fn progress(&self, value: Value) {
-        self.say(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": LOADING, "value": value}}));
+    fn progress(&self, token: &str, value: Value) {
+        self.say(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": token, "value": value}}));
     }
 
     fn warn(&self, message: &str) {
@@ -194,6 +201,10 @@ impl Engine {
             r.stop();
         }
         self.builds.stop(false);
+        for group in self.making.lock().unwrap().iter() {
+            // SAFETY: plain system call; the group is one that was started here and has not ended.
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+        }
     }
 
     fn initialize(&self, mut params: Value) -> Answer {
@@ -253,17 +264,17 @@ impl Engine {
 
     /// Builds the first index, or brings the one on disk up to date, while the core waits.
     fn load(self: &Arc<Self>) {
-        self.progress(json!({"kind": "begin", "title": "Indexing"}));
+        self.progress(LOADING, json!({"kind": "begin", "title": "Indexing"}));
         self.loading.store(true, Ordering::SeqCst);
         let e = self.clone();
         std::thread::spawn(move || {
-            let Ok(ridx) = e.ridx() else { return };
+            let Ok(ridx) = e.ridx() else { return e.loaded.finish() };
             let main = e.root().join("Cargo.toml").is_file();
             if main {
                 // ridx keeps to the features its index was made with, so other ones are chosen here.
                 let settings = Workspace::new(e.root().to_owned()).settings();
                 if !settings.is_default() {
-                    let _ = e.index(e.root(), &settings.flags(), "ridx");
+                    let _ = e.index(e.root(), &settings.flags(), "ridx", LOADING);
                 }
             }
             ridx.notify("initialized", json!({}));
@@ -272,15 +283,27 @@ impl Engine {
                 *e.unindexed.lock().unwrap() = Some(m);
             }
             e.loading.store(false, Ordering::SeqCst);
-            e.progress(json!({"kind": "end"}));
+            e.progress(LOADING, json!({"kind": "end"}));
+            e.loaded.finish();
             e.wake_builds();
         });
     }
 
-    fn index(&self, root: &Path, flags: &[String], name: &str) -> std::io::Result<std::process::ExitStatus> {
+    fn index(&self, root: &Path, flags: &[String], name: &str, token: &str) -> std::io::Result<std::process::ExitStatus> {
         let mut c = self.ridx_command(root, name);
+        c.env("CARGO_TERM_PROGRESS_WHEN", "always").env("CARGO_TERM_PROGRESS_WIDTH", "100");
         // stdout belongs to the core.
-        c.arg("index").arg(root).args(flags).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
+        c.arg("index").arg(root).args(flags).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        c.process_group(0);
+        let mut child = c.spawn()?;
+        let group = child.id() as i32;
+        self.making.lock().unwrap().push(group);
+        if let Some(said) = child.stderr.take() {
+            self.follow(token, said);
+        }
+        let ended = child.wait();
+        self.making.lock().unwrap().retain(|g| *g != group);
+        ended
     }
 
     /// Waits until a workspace has an index.
@@ -384,6 +407,9 @@ impl Engine {
     }
 
     fn asked(self: &Arc<Self>, method: &str, p: Value) -> Answer {
+        if let Some(a) = self.ask_early(method, &p) {
+            return a;
+        }
         match method {
             "initialize" => return self.initialize(p),
             "shutdown" => return Ok(Value::Null),

@@ -369,6 +369,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   which needs 1 to 2.5 GB. Each is compiled before you see it, in a mirror of the project inside `target/semadex`:
   imports it lacks are added, and one that would break the code is refused with the compiler's reason. The first time
   this compiles your own crates once more (14 s for Tokio), later only what the change touches.
+- The first index takes as long as compiling the project. Meanwhile `check`, `outline` and searching for a name of the
+  project answer already, and what has to wait says how far the index is.
 - `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
   all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
   result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a

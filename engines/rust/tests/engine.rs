@@ -18,6 +18,22 @@ struct Engine {
 
 impl Engine {
     fn on(files: &[(&str, &str)]) -> Engine {
+        let mut e = Engine::loading(files);
+        let mut busy = HashSet::from([json!("rust-engine/load").to_string()]);
+        while !busy.is_empty() {
+            let m = e.read();
+            let token = m["params"]["token"].to_string();
+            match m["params"]["value"]["kind"].as_str() {
+                Some("begin") => drop(busy.insert(token)),
+                Some("end") => drop(busy.remove(&token)),
+                _ => {}
+            }
+        }
+        e
+    }
+
+    /// Without waiting for the index.
+    fn loading(files: &[(&str, &str)]) -> Engine {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let root = dirs[0].path().canonicalize().unwrap();
         for (name, text) in files {
@@ -48,17 +64,6 @@ impl Engine {
             json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}], "capabilities": capabilities}),
         );
         e.send(json!({"method": "initialized", "params": {}}));
-        let mut busy = HashSet::new();
-        loop {
-            let m = e.read();
-            let v = &m["params"]["value"]["kind"];
-            let token = m["params"]["token"].to_string();
-            if *v == json!("begin") {
-                busy.insert(token);
-            } else if *v == json!("end") && busy.remove(&token) && busy.is_empty() {
-                break;
-            }
-        }
         e
     }
 
@@ -887,4 +892,26 @@ fn every_build_of_a_project_is_covered() {
     e.write("src/win.rs", &win.replace("+ h.gone", "+ 1"));
     let all = e.problems("src/lib.rs");
     assert!(all.len() == 1 && all[0].contains("another build of the project does use it"), "{all:?}");
+}
+
+#[test]
+fn some_questions_do_not_wait_for_the_index() {
+    let mut e = Engine::loading(&[
+        ("Cargo.toml", "[package]\nname = \"early\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("src/lib.rs", "pub mod shape;\npub fn area() -> u32 {\n    shape::Square::new().0\n}\n"),
+        ("src/shape.rs", "pub struct Square(pub u32);\nimpl Square {\n    pub fn new() -> Square {\n        Square(1)\n    }\n}\n"),
+    ]);
+    // Whether the index is there by now or not, the answers are the same.
+    for _ in 0..2 {
+        let found = e.ask("workspace/symbol", json!({"query": "new"}));
+        let own = found.as_array().unwrap().iter().find(|s| s["containerPath"] == json!("early::shape::Square"));
+        let own = own.unwrap_or_else(|| panic!("{found}"));
+        assert_eq!((&own["name"], &own["kind"], &own["location"]["range"]["start"]["line"]), (&json!("new"), &json!(12), &json!(2)));
+        let place = e.place("src/shape.rs", "new(", 0);
+        let mut ask = place.clone();
+        ask["context"] = json!({"includeDeclaration": false});
+        // This one waits.
+        let uses = e.ask("textDocument/references", ask);
+        assert_eq!(e.lines(&uses), ["src/lib.rs:3"]);
+    }
 }

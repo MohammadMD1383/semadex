@@ -201,7 +201,11 @@ impl Engine {
             let target = b.settings.target.as_deref().unwrap_or("");
             return Err(format!("{why} for the index; `rustup target add {target} --toolchain {}` adds it", crate::TOOLCHAIN));
         }
-        let done = self.index(self.root(), &b.settings.flags(), &b.name).map_err(|e| e.to_string())?;
+        let token = format!("{}/{}", crate::LOADING, b.name);
+        self.progress(&token, json!({"kind": "begin", "title": format!("Indexing {}", b.settings.shown())}));
+        let done = self.index(self.root(), &b.settings.flags(), &b.name, &token);
+        self.progress(&token, json!({"kind": "end"}));
+        let done = done.map_err(|e| e.to_string())?;
         let log = || std::fs::read_to_string(self.root().join("target").join(&b.name).join("reindex.log")).unwrap_or_default();
         if !done.success() && !self.root().join("target").join(&b.name).join("ridx_manifest.json").is_file() {
             let reason = log().lines().find(|l| l.starts_with("error")).map(|l| format!(": {l}")).unwrap_or_default();
@@ -493,7 +497,7 @@ impl Way {
 }
 
 /// There is no item at the place, as far as this index knows.
-fn is_nothing(e: &Value) -> bool {
+pub fn is_nothing(e: &Value) -> bool {
     e["message"].as_str().is_some_and(|m| m.contains("No renameable symbol") || m.contains("no identifier found"))
 }
 
