@@ -57,6 +57,8 @@ struct Debugger {
     pending: Mutex<HashMap<i64, Sender<Value>>>,
     /// How many parts a reference has. GDB fails when asked for more.
     counts: Mutex<HashMap<u64, u64>>,
+    /// Programs that the debugged one starts are held too. LLDB can't, and has said so.
+    follows: AtomicBool,
 }
 
 /// How long after the end of the program its output is waited for.
@@ -185,15 +187,20 @@ impl Debugger {
         r["stackFrames"].as_array().cloned().unwrap_or_default()
     }
 
+    /// Runs Python inside of GDB and gives what it prints.
+    fn python(&self, code: &str) -> Result<String, String> {
+        let r = self.request("evaluate", json!({"expression": format!("python {code}"), "context": "repl"}))?;
+        Ok(r["result"].as_str().unwrap_or("").to_owned())
+    }
+
     /// Runs one of our helpers for steps: `arm`, `out` or `disarm`. Gives the numbers of the breakpoints it made, and
     /// nothing if it can't.
     fn steps(&self, what: &str, thread: &Value) -> Option<HashSet<u64>> {
         if !self.lldb {
             let arguments = if what == "disarm" { String::new() } else { thread.to_string() };
             // Its own breakpoints have numbers below zero.
-            let r =
-                self.request("evaluate", json!({"expression": format!("python semadex_{what}({arguments})"), "context": "repl"})).ok()?;
-            let done = what != "out" || r["result"].as_str().is_some_and(|t| t.contains("armed"));
+            let said = self.python(&format!("semadex_{what}({arguments})")).ok()?;
+            let done = what != "out" || said.contains("armed");
             return done.then(HashSet::new);
         }
         // The command wants a frame.
@@ -437,6 +444,9 @@ impl Session {
             if let Some((from, to)) = &mapped {
                 c.arg("-iex").arg(format!("set substitute-path {from} {to}"));
             }
+            if let Some(log) = std::env::var_os("SEMADEX_GDB_LOG") {
+                c.arg("-iex").arg(format!("set debug dap-log-file {}", log.display()));
+            }
             c.args(["-i", "dap"]).arg(&t.program);
             launch["env"] = env.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
             if let Some(pid) = pid {
@@ -455,6 +465,7 @@ impl Session {
             next: AtomicI64::new(1),
             pending: Default::default(),
             counts: Default::default(),
+            follows: AtomicBool::new(false),
         };
         let _ = self.debugger.set(d);
         let d = self.debugger()?;
@@ -561,7 +572,15 @@ impl Session {
                     return Ok(json!({}));
                 }
                 // Some versions of GDB run the program on `launch`, and later ones here. Both have the breakpoints by now.
-                let launched = d.begin("launch", LAUNCH.get().cloned().unwrap_or_default());
+                let mut launch = LAUNCH.get().cloned().unwrap_or_default();
+                if d.follows.load(Ordering::SeqCst) && launch["env"]["RUST_TEST_THREADS"].is_null() {
+                    // GDB gets stuck when two threads start a program at the same time.
+                    launch["env"]["RUST_TEST_THREADS"] = json!("1");
+                    self.note(
+                        "a breakpoint is in no file of this program, so programs that it starts are followed, and tests run one at a time",
+                    );
+                }
+                let launched = d.begin("launch", launch);
                 let _ = d.begin(command, json!({}));
                 d.finish(launched, LIMIT)?;
                 Ok(json!({}))
@@ -578,6 +597,10 @@ impl Session {
                 if command == "stepIn" {
                     *lock(&self.armed) = d.steps("arm", &p["threadId"]).unwrap_or_default();
                     self.is_armed.store(true, Ordering::SeqCst);
+                }
+                if !d.lldb && d.follows.load(Ordering::SeqCst) {
+                    let what = if command == "continue" { "forget()".to_owned() } else { format!("stepping({command:?})") };
+                    let _ = d.python(&format!("semadex_{what}"));
                 }
                 lock(&d.frames).clear();
                 d.request(command, p.clone())
@@ -673,6 +696,17 @@ impl Session {
             ours.push(Some(Special { condition, log, path: path.clone(), line: b["line"].clone() }));
         }
         let r = d.request("setBreakpoints", p)?;
+        let missing = r["breakpoints"].as_array().into_iter().flatten().any(|b| b["verified"] == json!(false));
+        if missing && d.lldb && !d.follows.swap(true, Ordering::SeqCst) {
+            self.note(&format!(
+                "{} is in no file of this program. LLDB doesn't follow programs that this one starts; start that program itself, or join it with `debug attach PID`",
+                path.as_str().unwrap_or("a breakpoint")
+            ));
+        } else if missing && !d.follows.load(Ordering::SeqCst) {
+            // It may be in a program that this one starts.
+            let on = d.python("semadex_follow(); print(semadex_kids['on'])").is_ok_and(|t| t.contains("True"));
+            d.follows.store(on, Ordering::SeqCst);
+        }
         let mut s = lock(&self.state);
         for old in s.of_file.remove(path.as_str().unwrap_or("")).unwrap_or_default() {
             s.special.remove(&old);
@@ -922,10 +956,17 @@ fn is_chatter(text: &str) -> bool {
         "Function \"",
         "Function(s) ",
         "Make breakpoint pending",
-        "[Detaching after ",
+        "[Detaching ",
+        "[Attaching after ",
+        "Catchpoint ",
+        "No source file named ",
+        "Reading symbols from ",
     ]
     .iter()
     .any(|c| t.starts_with(c))
+        || t.contains("in read in CU, but not in symtab")
+        || t.contains("in address map, but not in symtab")
+        || t.starts_with("process ") && t.contains(" is executing new program: ")
 }
 
 /// Replaces each `{code}` in the message of a breakpoint.

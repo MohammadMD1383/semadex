@@ -295,7 +295,7 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, to: &str) -> Result<Moved, 
         }
     }
     let edits = m.edits.into_iter().map(|(f, e)| (f, e.into_iter().collect())).collect();
-    Ok(Moved { edits, created: None })
+    Ok(Moved { edits, created: Vec::new() })
 }
 
 /// Where a trait is implemented, and one line with `dyn Trait`.

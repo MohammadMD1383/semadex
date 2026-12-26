@@ -457,7 +457,12 @@ impl Call<'_> {
                 }
                 let own = self.ws.is_own(&sym);
                 // Two engines may know one library class; the first that can place it will do.
-                let same = |f: &&mut Found| !own && !f.own && ["name", "containerName"].iter().all(|k| f.by[0].1[*k] == sym[*k]);
+                // One of the project is at one place, whatever they call what is around it.
+                let same = |f: &&mut Found| {
+                    let other = &f.by[0].1;
+                    let place = |s: &Value| (s["location"]["uri"].clone(), s["location"]["range"]["start"].clone());
+                    own == f.own && if own { place(other) == place(&sym) && last_part(workspace::name_of(other)) == last_part(workspace::name_of(&sym)) } else { ["name", "containerName"].iter().all(|k| other[*k] == sym[*k]) }
+                };
                 match found.iter_mut().find(same) {
                     Some(f) => f.by.push((s.clone(), sym)),
                     None => found.push(Found { own, by: vec![(s.clone(), sym)] }),
@@ -781,7 +786,8 @@ impl Call<'_> {
             place = Ok(Place { path: r.path, line: r.start.0, character: r.start.1 });
         }
         let mut place = place?;
-        // In a function given by its name, what counts is what its code can see.
+        // In a function given by its name, what counts is what its code can see. One of a single line is split for it.
+        let mut split = None;
         if self.str("expr").is_some()
             && !is_line
             && workspace::split_position(self.need("at")?).is_none()
@@ -789,7 +795,8 @@ impl Call<'_> {
             && let (Some(line), Some(code)) = (body["line"].as_u64(), body["code"].as_str())
             && let Some(inside) = crate::debug::first_statement(code, place.path.extension().and_then(|e| e.to_str()).unwrap_or(""))
         {
-            place = Place { line: line as usize - 1 + inside, character: 0, ..place };
+            place = Place { line: line as usize - 1 + inside.0, character: 0, ..place };
+            split = inside.1;
         }
         let s = self.ws.session_for(&place.path)?;
         self.require(&s, "completionProvider")?;
@@ -818,8 +825,13 @@ impl Call<'_> {
                 let at = text::offset(&content, &text::position(place.line, 0));
                 let indent = text::indent_at(&content, at);
                 let expr = &format!("{indent}{}", expr.replace('\n', &format!("\n{indent}")));
-                let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
-                let row = place.line + expr.matches('\n').count();
+                let (draft, before) = match split {
+                    None => (format!("{}{expr}\n{}", &content[..at], &content[at..]), 0),
+                    // Python wants what follows to be as far in.
+                    Some(byte) => (format!("{}\n    {expr}\n    {indent}{}", &content[..at + byte], content[at + byte..].trim_start_matches(' ')), 1),
+                };
+                let expr = &if split.is_some() { format!("    {expr}") } else { expr.clone() };
+                let row = place.line + before + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
                 (s.with_draft(&place.path, &draft, || ask(row, col, expr))?, trailing_word(expr))
             }
@@ -1662,6 +1674,11 @@ impl Call<'_> {
                 Ok(e) => plan.edit(f, e.as_array().map_or(&[], Vec::as_slice))?,
                 // Often a syntax error. The other files don't have to wait until it is gone.
                 Err(e) if matches!(e.kind, Kind::Usage) => {
+                    // A file known by its whole name, such as `Cargo.toml`, is no code, and nobody asked for it alone.
+                    let named = f.file_name().and_then(|n| n.to_str()).is_some_and(|n| s.spec.languages.contains_key(n));
+                    if named && (files.len() > 1 || self.flag("changed")) {
+                        continue;
+                    }
                     let message = format!("{}: {}", self.ws.shown(f), e.message);
                     if files.len() == 1 {
                         return Err(Error::usage(message));
@@ -1722,7 +1739,7 @@ impl Call<'_> {
         let shown = all.iter().filter(|t| self.ws.is_here(t));
         let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
         let mut v = json!({"total": items.len(), "items": items});
-        let folders = self.ws.folders_with_scripts();
+        let folders = self.ws.folders_with_tasks();
         if !folders.is_empty() {
             v["more_folders"] = json!(folders.len().saturating_sub(self.limit()));
             v["folders"] = folders.into_iter().take(self.limit()).map(|(dir, tasks)| json!({"dir": dir, "tasks": tasks})).collect();
@@ -1740,27 +1757,31 @@ impl Call<'_> {
     }
 
     fn run_task(&self) -> Result<Value> {
-        let t = self.ws.task(self.need("task")?)?;
+        let t = self.ws.task(self.need("task")?, self.cwd())?;
         let args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         if let Some(own) = t.core {
             let begin = Instant::now();
+            // The build can be in a folder.
+            let build = if own.builds() { Some(self.ws.build_root(self.cwd())?).filter(|d| *d != self.ws.root) } else { None };
+            let of_build = build.map(|d| Workspace::new(d, None));
+            let ws = of_build.as_ref().unwrap_or(self.ws);
             let mut v = match own {
                 CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
                 CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
-                CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
-                CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
-                CoreTask::Generate => generate::run(self.ws, &args)?,
-                CoreTask::Packages => libraries::run(self.ws, Question::Packages, &args)?,
-                CoreTask::Why => libraries::run(self.ws, Question::Why, &args)?,
-                CoreTask::Outdated => libraries::run(self.ws, Question::Outdated, &args)?,
-                CoreTask::Audit => libraries::run(self.ws, Question::Audit, &args)?,
+                CoreTask::Coverage => coverage::run(ws, self.cwd(), &args)?,
+                CoreTask::Profile => profile::run(ws, self.cwd(), &args)?,
+                CoreTask::Generate => generate::run(ws, &args)?,
+                CoreTask::Packages => libraries::run(ws, Question::Packages, &args)?,
+                CoreTask::Why => libraries::run(ws, Question::Why, &args)?,
+                CoreTask::Outdated => libraries::run(ws, Question::Outdated, &args)?,
+                CoreTask::Audit => libraries::run(ws, Question::Audit, &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Find => shape::run(self.ws, self.cwd(), false, &args)?.answer,
                 CoreTask::Replace => self.replace_shape(&args)?,
                 CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
             };
-            v["task"] = json!(t.name);
+            v["task"] = json!(of_build.as_ref().map_or(t.name.clone(), |b| format!("{}:{}", self.ws.shown(&b.root), t.name)));
             v["seconds"] = json!((begin.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             return Ok(v);
         }

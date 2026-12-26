@@ -8,6 +8,8 @@ pub struct Relocated {
     pub edits: BTreeMap<PathBuf, Vec<Edit>>,
     /// What moves besides: `net/` with `net.rs`, or the other way round.
     pub along: Vec<(PathBuf, PathBuf)>,
+    /// Modules that the new place needs.
+    pub created: Vec<(PathBuf, String)>,
 }
 
 /// Where the parts of a module go.
@@ -164,11 +166,29 @@ pub fn plan(p: &dyn Project, old: &Path, new: &Path, root: &Path, files: &[PathB
     if new.starts_with(&old) {
         return Err(format!("{} can't move into itself", p.shown(&old)));
     }
-    let mut m = Mover { p, sources: HashMap::new(), modules: HashMap::new(), edits: BTreeMap::new() };
-    manifests(&mut m, &old, &new, files)?;
     let is_package = old.join("Cargo.toml").is_file();
+    let way = way(&old, &new)?.filter(|_| !is_package);
+    let opened = match &way {
+        Some(w) => {
+            let mut m = Mover { p, sources: HashMap::new(), modules: HashMap::new(), edits: BTreeMap::new() };
+            let public =
+                m.module(&w.file.0).filter(|f| !f.path.is_empty()).map(|f| f.steps.last().is_some_and(|s| s.seen == Seen::Everywhere));
+            let to = usual(&w.file.1).display().to_string();
+            public.map(|public| opened::Opened::needed(p, &w.file.0, root, &to, public)).transpose()?.flatten()
+        }
+        None => None,
+    };
+    let Some(o) = opened else { return planned(p, &old, &new, root, files, way) };
+    let r = planned(&o, &old, &new, root, files, way)?;
+    let (edits, created) = o.back(r.edits);
+    Ok(Relocated { edits, created, along: r.along })
+}
+
+fn planned(p: &dyn Project, old: &Path, new: &Path, root: &Path, files: &[PathBuf], way: Option<Way>) -> Result<Relocated, String> {
+    let mut m = Mover { p, sources: HashMap::new(), modules: HashMap::new(), edits: BTreeMap::new() };
+    manifests(&mut m, old, new, files)?;
     let mut along = Vec::new();
-    if let Some(w) = way(&old, &new)?.filter(|_| !is_package) {
+    if let Some(w) = way {
         if let Some((_, to)) = w.along.iter().find(|a| a.1.exists()) {
             return Err(format!("{} is there already", p.shown(to)));
         }
@@ -177,14 +197,15 @@ pub fn plan(p: &dyn Project, old: &Path, new: &Path, root: &Path, files: &[PathB
             relocate(&mut m, &w, &from, root, files)?;
         }
         along = w.along;
-    } else if old.is_dir() && !is_package {
-        for f in files.iter().filter(|f| f.starts_with(&old) && f.extension().is_some_and(|e| e == "rs")) {
-            if m.load(f).is_ok() && m.module(f).is_some_and(|x| !x.krate.starts_with(&old)) {
+    } else if old.is_dir() && !old.join("Cargo.toml").is_file() {
+        for f in files.iter().filter(|f| f.starts_with(old) && f.extension().is_some_and(|e| e == "rs")) {
+            if m.load(f).is_ok() && m.module(f).is_some_and(|x| !x.krate.starts_with(old)) {
                 return Err(format!("{} belongs to a module outside of the folder; move the modules one by one", p.shown(f)));
             }
         }
     }
-    Ok(Relocated { edits: m.edits.into_iter().map(|(f, e)| (f, e.into_iter().collect())).collect(), along })
+    let edits = m.edits.into_iter().map(|(f, e)| (f, e.into_iter().collect())).collect();
+    Ok(Relocated { edits, along, created: Vec::new() })
 }
 
 /// Paths in `Cargo.toml` files that lead to what moves, or out of it.

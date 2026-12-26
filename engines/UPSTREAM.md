@@ -56,6 +56,16 @@ List every change to engine code here, so upstream fixes can still be merged.
   unchanged only gets its parse back, and whatever goes through all files (`Backend::indexed_uris`) sees sleeping
   ones too.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
+  Time and memory have limits where a file could use any amount: how many statements the types inside one expression may
+  read (`INFERENCE_STATEMENTS` in `type_engine/mod.rs`), how many array keys and written-out values a type keeps
+  (`php_type/normalize.rs`), and how long a constant expression may be (`rhs_resolution/scalar_fold.rs`). An answer that hit one
+  is unknown and not wrong. Long methods that many files call are inferred once for all of them (`inference_kept_for_all`),
+  and a file is parsed once where several threads want it (`parser/parse_cache.rs`).
+  `code_actions/new_interface.rs` writes an extracted interface with its imports and types; `code_actions/visibility.rs` finds
+  who needs a member before it gets less visible. What PHP brings can be searched and read by name (`BuiltIn` in `semadex.rs`).
+  A `self` in the types of a closure means the class around it (`written_in` in `php_type/transform.rs`). `yield from`
+  gives what the inner generator gives. The checks of overriding methods and of `#[Override]` are off, because
+  `php/src/overriding.rs` knows more.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.
@@ -353,7 +363,8 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
   Apache-2.0, Copyright Alexander Panasenko. It answers navigation, completion and rename from an
   index that rustc writes, so it is tied to one version of the compiler.
   `ridx.patch` adds: `workspace/symbol` for `name#` lists every kind of item, exact names first, where it
-  otherwise leaves functions out as soon as a type matches. A check that left a target without an index is
+  otherwise leaves functions out as soon as a type matches; `name#*` looks in libraries too. `derive(PartialEq)` leads to
+  that trait and not to the compiler's own markers, and tuples, `()` and closures are `Clone` and `Copy`. A check that left a target without an index is
   not repeated until something changed. `ridx/definitions` answers for many places of a file at once. `ridx/structuralReplace` can list its matches, looks into the arguments
   of macros such as `assert!`, ignores trailing commas, writes names of the standard library so that they
   resolve, and settles more names by the context file. It is also adapted to the version of Rust in `rust/toolchain`;

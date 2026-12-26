@@ -15,8 +15,7 @@ use mago_span::{HasPosition, HasSpan, Span};
 use mago_syntax::cst::*;
 use mago_syntax::parser::parse_file;
 use mago_syntax::walker::MutWalker;
-use phpantom_lsp::types::{ClassLikeKind, MethodInfo};
-use phpantom_lsp::{Backend, ClassInfo, Visibility};
+use phpantom_lsp::Backend;
 use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, DiagnosticSeverity, Message, Range};
 
 use crate::certainty::FileFacts;
@@ -28,7 +27,7 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
     let file = File::ephemeral(Cow::Borrowed(b"file.php"), Cow::Owned(text.as_bytes().to_vec()));
     let program = parse_file(&arena, &file);
     let names = NameResolver::new(&arena).resolve(program);
-    let mut own = Checker { b, names: &names, found: Vec::new(), facts: FileFacts::default(), functions: vec![Scope::default()] };
+    let mut own = Checker { names: &names, found: Vec::new(), facts: FileFacts::default(), functions: vec![Scope::default()] };
     own.walk_program(program, &mut ());
     own.facts.names = names.iter().map(|(start, _, name, _)| (start as usize, text_of(name).into_owned())).collect();
     // A broken file gets its syntax errors from PHPantom; more would only repeat them.
@@ -50,11 +49,16 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
             && let Some(span) = issue.primary_span()
             // PHP 7 reads them as comments, and they are written that way on purpose.
             && !issue.message.starts_with("Attributes are only available")
+            // Mago takes only the first operand of `(void) $a |> f(...)` for what is cast.
+            && !(issue.message.contains("'void' cast") || issue.message.contains("`void` cast")) | !starts_line(text, span)
         {
-            let severity = if always.contains(&(Some(span), issue.message.clone())) { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
+            // PHP only warns about those, and still calls them.
+            let is_refused = !(issue.message.starts_with("Magic method") && issue.message.contains("must be public"));
+            let severity = if is_refused && always.contains(&(Some(span), issue.message.clone())) { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
             found.push((span, issue.message.trim_end_matches('.').replace('`', "'"), severity));
         }
     }
+    found.extend(crate::overriding::check(b, program, &names));
     let told: HashSet<u32> = found.iter().filter(|(.., s)| *s == DiagnosticSeverity::Error).map(|(s, ..)| s.start.offset).collect();
     found.extend(crate::refused::check(program).into_iter().filter(|(s, _)| !told.contains(&s.start.offset)).map(|(s, m)| (s, m, DiagnosticSeverity::Error)));
     let lines = Lines::new(text);
@@ -75,6 +79,11 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
     (list, own.facts)
 }
 
+/// Whether nothing but spaces comes before it on its line.
+fn starts_line(text: &str, at: Span) -> bool {
+    text[..at.start.offset as usize].rsplit('\n').next().is_some_and(|l| l.trim().is_empty())
+}
+
 /// One function body, or the top level of the file.
 #[derive(Default)]
 struct Scope {
@@ -83,7 +92,6 @@ struct Scope {
 }
 
 struct Checker<'a, 'arena> {
-    b: &'a Backend,
     names: &'a ResolvedNames<'arena>,
     found: Vec<(Span, String)>,
     facts: FileFacts,
@@ -167,115 +175,6 @@ impl<'arena> Checker<'_, 'arena> {
         }
     }
 
-    /// A literal default that the type can't hold. `null` makes a parameter nullable.
-    fn default_value(&mut self, what: &str, hint: &Hint<'arena>, value: &Expression<'arena>, null_ok: bool) {
-        let mut allowed = HashSet::new();
-        if !scalar_kinds(hint, &mut allowed) {
-            return;
-        }
-        let kind = match value {
-            Expression::Literal(l) => match l {
-                Literal::String(_) => "string",
-                Literal::Integer(_) => "int",
-                Literal::Float(_) => "float",
-                Literal::True(_) => "true",
-                Literal::False(_) => "false",
-                Literal::Null(_) => "null",
-            },
-            Expression::Array(_) | Expression::LegacyArray(_) => "array",
-            _ => return,
-        };
-        let ok = allowed.contains(kind) || kind == "int" && allowed.contains("float") || kind == "null" && null_ok;
-        if !ok {
-            self.report(value, format!("Cannot use {kind} as default value for {what}"));
-        }
-    }
-
-    fn class_named(&self, name: &str) -> Option<std::sync::Arc<ClassInfo>> {
-        self.b.fqn_class_index().read().get(name.trim_start_matches('\\')).cloned()
-    }
-
-    /// Rules between a class and what it extends.
-    fn inheritance(&mut self, class: &Class<'arena>) {
-        let Some(parent_id) = class.extends.as_ref().and_then(|e| e.types.iter().next()) else { return };
-        let parent_name = self.names.resolve(&parent_id.position()).map_or_else(|| text_of(parent_id.value()).into_owned(), |n| text_of(n).into_owned());
-        let Some(parent) = self.class_named(&parent_name) else { return };
-        let shown = parent.fqn().to_string();
-        match parent.kind {
-            ClassLikeKind::Class if parent.is_final => self.report(parent_id, format!("Class {} cannot extend final class {shown}", text_of(class.name.value))),
-            ClassLikeKind::Class => {}
-            // PHPantom reports the other kinds.
-            _ => return,
-        }
-        let ancestors = self.ancestors(parent);
-        for member in &class.members {
-            match member {
-                ClassLikeMember::Method(m) => self.overriding_method(m, &ancestors),
-                ClassLikeMember::Property(p) => self.overriding_property(p, &ancestors),
-                _ => {}
-            }
-        }
-    }
-
-    fn ancestors(&self, first: std::sync::Arc<ClassInfo>) -> Vec<std::sync::Arc<ClassInfo>> {
-        let mut out = vec![first];
-        while out.len() < 50
-            && let Some(p) = out[out.len() - 1].parent_class.and_then(|p| self.class_named(&p))
-        {
-            out.push(p);
-        }
-        out
-    }
-
-    fn overriding_method(&mut self, m: &Method<'arena>, ancestors: &[std::sync::Arc<ClassInfo>]) {
-        let name = text_of(m.name.value);
-        let found = ancestors.iter().find_map(|c| {
-            let theirs = c.methods.iter().find(|t| t.name.eq_ignore_ascii_case(&name) && !t.is_virtual && t.visibility != Visibility::Private)?;
-            Some((c.clone(), theirs.clone()))
-        });
-        let Some((owner, theirs)) = found else { return };
-        let there = format!("{}::{}()", owner.fqn(), theirs.name);
-        if theirs.is_final {
-            return self.report(&m.name, format!("Cannot override final method {there}"));
-        }
-        let is_static = m.modifiers.iter().any(|x| matches!(x, Modifier::Static(_)));
-        if is_static != theirs.is_static {
-            let (from, to) = if is_static { ("non-static", "static") } else { ("static", "non-static") };
-            return self.report(&m.name, format!("Cannot make {from} method {there} {to}"));
-        }
-        if rank(&visibility(m.modifiers.iter())) > rank(&theirs.visibility) {
-            return self.report(&m.name, format!("Access level to {name}() must be {} or weaker, as in {there}", shown(&theirs.visibility)));
-        }
-        // PHP doesn't compare constructors, unless they are abstract. Stubs mix the signatures of
-        // several PHP versions, so only the project's own and its libraries' are compared.
-        if name.eq_ignore_ascii_case("__construct") && !theirs.is_abstract || !self.is_from_a_file(&owner) {
-            return;
-        }
-        if let Some(why) = incompatible(m, &theirs) {
-            self.report(&m.name, format!("Declaration of {name}() must be compatible with {there}: {why}"));
-        }
-    }
-
-    fn is_from_a_file(&self, class: &ClassInfo) -> bool {
-        self.b.fqn_uri_index().read().get(&class.fqn()).is_some_and(|u| u.starts_with("file:"))
-    }
-
-    fn overriding_property(&mut self, p: &Property<'arena>, ancestors: &[std::sync::Arc<ClassInfo>]) {
-        let mine = visibility(p.modifiers().iter());
-        for v in p.variables() {
-            let name = text_of(v.name).trim_start_matches('$').to_owned();
-            let found = ancestors.iter().find_map(|c| {
-                let theirs = c.properties.iter().find(|t| t.name.trim_start_matches('$') == name && t.name_offset != 0 && t.visibility != Visibility::Private)?;
-                Some((c.fqn(), theirs.visibility))
-            });
-            if let Some((owner, theirs)) = found
-                && rank(&mine) > rank(&theirs)
-            {
-                self.report(v, format!("Access level to ${name} must be {} or weaker, as in class {owner}", shown(&theirs)));
-            }
-        }
-    }
-
     /// `function_exists('x')` and its like, which say that `x` may be missing.
     fn existence_guard(&mut self, call: &FunctionCall<'arena>) {
         let Expression::Identifier(id) = call.function else { return };
@@ -303,110 +202,6 @@ impl<'arena> Checker<'_, 'arena> {
             _ => {}
         }
     }
-}
-
-fn visibility<'x, 'arena: 'x>(modifiers: impl Iterator<Item = &'x Modifier<'arena>>) -> Visibility {
-    let mut v = Visibility::Public;
-    for m in modifiers {
-        match m {
-            Modifier::Private(_) => v = Visibility::Private,
-            Modifier::Protected(_) => v = Visibility::Protected,
-            _ => {}
-        }
-    }
-    v
-}
-
-fn rank(v: &Visibility) -> u8 {
-    match v {
-        Visibility::Public => 0,
-        Visibility::Protected => 1,
-        Visibility::Private => 2,
-    }
-}
-
-fn shown(v: &Visibility) -> &'static str {
-    match v {
-        Visibility::Public => "public",
-        Visibility::Protected => "protected",
-        Visibility::Private => "private",
-    }
-}
-
-/// Why PHP refuses the method as an override, when that is certain.
-fn incompatible(mine: &Method<'_>, theirs: &MethodInfo) -> Option<String> {
-    let params: Vec<_> = mine.parameter_list.parameters.iter().collect();
-    let variadic = params.iter().any(|p| p.ellipsis.is_some());
-    let required = params.iter().rposition(|p| p.default_value.is_none() && p.ellipsis.is_none()).map_or(0, |i| i + 1);
-    let their_required = theirs.parameters.iter().rposition(|p| p.is_required && !p.is_variadic).map_or(0, |i| i + 1);
-    if required > their_required {
-        return Some(format!("it requires {required} parameters instead of {their_required}"));
-    }
-    if params.len() < theirs.parameters.len() && !variadic {
-        return Some(format!("it takes {} parameters instead of {}", params.len(), theirs.parameters.len()));
-    }
-    for (p, t) in params.iter().zip(theirs.parameters.iter()) {
-        if p.ellipsis.is_some() || t.is_variadic {
-            break;
-        }
-        if p.ampersand.is_some() != t.is_reference {
-            return Some(format!("only one of them takes {} by reference", text_of(p.variable.name)));
-        }
-        let Some(hint) = &p.hint else { continue };
-        let mut accepts = HashSet::new();
-        let Some(theirs) = t.native_type_hint.as_ref().map(ToString::to_string) else { continue };
-        if scalar_kinds(hint, &mut accepts)
-            && let Some(given) = scalar_names(&theirs)
-            && let Some(lost) = given.iter().find(|g| !accepts.contains(g.as_str()) && !(*g == "null" && p.default_value.is_some()))
-        {
-            return Some(format!("{} no longer accepts {lost}", text_of(p.variable.name)));
-        }
-    }
-    if let (Some(r), Some(theirs)) = (&mine.return_type_hint, &theirs.native_return_type) {
-        let mut returns = HashSet::new();
-        if scalar_kinds(&r.hint, &mut returns)
-            && let Some(allowed) = scalar_names(&theirs.to_string())
-            && let Some(new) = returns.iter().find(|k| !allowed.iter().any(|a| a == *k))
-        {
-            return Some(format!("it may return {new}"));
-        }
-    }
-    None
-}
-
-/// The types a hint consists of, if all of them are built-in values. `bool` counts as its two values.
-fn scalar_kinds(hint: &Hint<'_>, out: &mut HashSet<&'static str>) -> bool {
-    match hint {
-        Hint::Nullable(n) => {
-            out.insert("null");
-            scalar_kinds(n.hint, out)
-        }
-        Hint::Parenthesized(p) => scalar_kinds(p.hint, out),
-        Hint::Union(u) => scalar_kinds(u.left, out) && scalar_kinds(u.right, out),
-        Hint::Bool(_) => out.insert("true") | out.insert("false") | true,
-        Hint::Null(_) => out.insert("null") | true,
-        Hint::True(_) => out.insert("true") | true,
-        Hint::False(_) => out.insert("false") | true,
-        Hint::Integer(_) => out.insert("int") | true,
-        Hint::Float(_) => out.insert("float") | true,
-        Hint::String(_) => out.insert("string") | true,
-        Hint::Array(_) => out.insert("array") | true,
-        _ => false,
-    }
-}
-
-/// [`scalar_kinds`] for a type PHPantom has printed.
-fn scalar_names(t: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for part in t.split('|') {
-        let part = part.strip_prefix('?').inspect(|_| out.push("null".to_owned())).unwrap_or(part);
-        match part.to_lowercase().as_str() {
-            "bool" => out.extend(["true".to_owned(), "false".to_owned()]),
-            p @ ("null" | "true" | "false" | "int" | "float" | "string" | "array") => out.push(p.to_owned()),
-            _ => return None,
-        }
-    }
-    Some(out)
 }
 
 macro_rules! loops {
@@ -490,31 +285,10 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Checker<'_, 'arena> {
         self.assigned(a.lhs);
     }
 
-    fn walk_in_function_like_parameter(&mut self, p: &'ast FunctionLikeParameter<'arena>, _: &mut ()) {
-        if let (Some(hint), Some(default)) = (&p.hint, &p.default_value) {
-            // A promoted property may not become nullable this way.
-            let null_ok = p.modifiers.iter().next().is_none();
-            self.default_value(&format!("parameter {}", text_of(p.variable.name)), hint, default.value, null_ok);
-        }
-    }
-
-    fn walk_in_plain_property(&mut self, p: &'ast PlainProperty<'arena>, _: &mut ()) {
-        let Some(hint) = &p.hint else { return };
-        for item in p.items.iter() {
-            if let PropertyItem::Concrete(c) = item {
-                self.default_value(&format!("property {}", text_of(c.variable.name)), hint, c.value, false);
-            }
-        }
-    }
-
     fn walk_in_construct(&mut self, c: &'ast Construct<'arena>, _: &mut ()) {
         if matches!(c, Construct::Include(_) | Construct::IncludeOnce(_) | Construct::Require(_) | Construct::RequireOnce(_)) {
             self.facts.includes = true;
         }
-    }
-
-    fn walk_in_class(&mut self, c: &'ast Class<'arena>, _: &mut ()) {
-        self.inheritance(c);
     }
 
     fn walk_in_function_call(&mut self, c: &'ast FunctionCall<'arena>, _: &mut ()) {
