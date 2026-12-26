@@ -28,6 +28,7 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_template.go`, `server/semadex_template.go` | Templates. It follows `*template.Template` values through the program to learn which files make up a set and what type of data each gets. What it can't follow gives no error. |
 | `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. For those the compiler only looks for errors, and what it said is remembered until a file changes. |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
+| `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
 The patch hooks these in, handles changes on disk before the next request is answered, limits gopls's caches, and names methods `Type.Method` in outlines and
@@ -59,5 +60,8 @@ finds the sources of programs built with `-trimpath`. A program it attached to r
 
 `nil/` runs [NilAway](https://github.com/uber-go/nilaway) as a tool of `go vet`, so go remembers what
 it checked. It leaves out what only tests do and slices, which may be nil, and puts each finding in
-one line. `guard.go` drops findings that NilAway reports because it doesn't see the guard: variables a
-closure assigns, results that are only nil together with another, implementations that do nothing.
+one line. `guard.go` drops findings that NilAway reports because it doesn't see the guard, or that are
+guesses: variables that something assigns, results that are only nil together with another,
+implementations that do nothing, elements of maps, globals that a program sets when it starts. In ten
+known projects that leaves about 30 of 145. What is left is still possible and not certain, so only
+`analysis/failed` is part of `check`.

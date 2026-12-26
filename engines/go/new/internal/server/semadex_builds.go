@@ -391,9 +391,10 @@ func (r *buildReport) addTo(all diagMap) {
 }
 
 // onPurpose reports whether the error is likely there to stop a build that isn't supported: a file
-// with the name of another package, or none that can be built.
+// with the name of another package, or none that can be built. Programs of one file each often share a
+// folder and a build tag, for `go run`.
 func onPurpose(d *cache.Diagnostic) bool {
-	return d.Source == cache.ListError || d.Code == "MismatchedPkgName"
+	return d.Code == "DuplicateDecl" && strings.HasPrefix(d.Message, "main redeclared") || d.Source == cache.ListError || d.Code == "MismatchedPkgName"
 }
 
 // missing reports whether an error says that something isn't there. In a build that no file asks for by

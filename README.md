@@ -303,6 +303,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 
 - `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
   it found every one of 1,755 planted compile errors.
+- `check` also warns where a result is used although its call failed, so that it is nil, or before
+  anything looked at the error. It reports little, and that is nearly always right.
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,

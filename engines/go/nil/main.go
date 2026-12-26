@@ -183,13 +183,19 @@ func tidy(lines []string, files map[string]string) []string {
 		seen[at] = true
 		// One value used in several places is one finding.
 		key := g.variable(steps)
-		if v := assigned.FindAllStringSubmatch(text, -1); v != nil {
+		if from, _, ok := strings.Cut(steps, ": literal `nil` returned"); ok {
+			key = from
+		} else if v := assigned.FindAllStringSubmatch(text, -1); v != nil {
 			key = file + " " + v[len(v)-1][1]
 		}
 		if key != "" {
 			if i, ok := values[key]; ok {
-				if !slices.Contains(more[i], m[2]) {
-					more[i] = append(more[i], m[2])
+				place := m[2]
+				if !strings.HasPrefix(out[i], file+":") {
+					place = file + ":" + m[2]
+				}
+				if !slices.Contains(more[i], place) {
+					more[i] = append(more[i], place)
 				}
 				continue
 			}

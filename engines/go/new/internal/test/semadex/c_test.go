@@ -190,3 +190,43 @@ func Width() int { return int(C.width(C.point{x: 1})) }
 		check("")
 	})
 }
+
+// Build tags often ask for a C library that only some have installed. The files that belong to every
+// build are not wrong because of that.
+func TestTagNeedsLibrary(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	const files = withC + `
+-- installed.go --
+//go:build installed
+
+package m
+
+// #include <there_is_no_such_library.h>
+import "C"
+
+var _ = undefinedHere
+-- lone.c --
+int lone = nothing;
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		report, err := env.Editor.Server.DiagnosticWorkspace(env.Ctx, &protocol.WorkspaceDiagnosticParams{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, item := range report.Items {
+			if full, ok := item.Value.(protocol.WorkspaceFullDocumentDiagnosticReport); ok {
+				for _, d := range full.Items {
+					if d.Severity == protocol.SeverityError {
+						got = append(got, fmt.Sprintf("%s:%d %s", env.Sandbox.Workdir.URIToPath(full.URI), d.Range.Start.Line+1, d.MessageString()))
+					}
+				}
+			}
+		}
+		if len(got) != 2 || !strings.HasPrefix(got[0], "installed.go:8 undefined: undefinedHere") || !strings.HasPrefix(got[1], "lone.c:1 ") {
+			t.Errorf("got %q", got)
+		}
+	})
+}
