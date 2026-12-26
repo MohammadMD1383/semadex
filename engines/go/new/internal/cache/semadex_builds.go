@@ -224,6 +224,49 @@ func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snaps
 	return do(snapshot)
 }
 
+// SemadexOtherModules returns the modules in the folder of a view that belong to none of the views,
+// because no go.work file names them, each as a build of its own, or together if they have a go.work.
+func (s *Session) SemadexOtherModules(ctx context.Context, v *View, views []*View) ([]*SemadexBuild, error) {
+	var out []*SemadexBuild
+	var defs []*viewDefinition
+	for _, v := range views {
+		defs = append(defs, v.viewDefinition)
+	}
+	root := v.Root().Path()
+	err := filepath.WalkDir(root, func(path string, d iofs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (name == "vendor" || name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			return ctx.Err()
+		}
+		uri := protocol.URIFromPath(path)
+		if name != "go.mod" || slices.ContainsFunc(defs, func(d *viewDefinition) bool { return d.workspaceModFiles.Contains(uri) }) {
+			return nil
+		}
+		folder := *v.folder
+		folder.Dir = uri.Dir()
+		fh, err := s.ReadFile(ctx, uri)
+		if err != nil {
+			return err
+		}
+		def, err := defineView(ctx, s, &folder, fh) // for the file, or a go.work above it would be taken
+		if err != nil {
+			return err
+		}
+		if def.workspaceModFiles.Contains(uri) {
+			defs = append(defs, def)
+			out = append(out, &SemadexBuild{def: def})
+		}
+		return nil
+	})
+	return out, err
+}
+
 // SemadexAlone reports whether the file is a program of its own.
 func SemadexAlone(ctx context.Context, fs file.Source, v *View, uri protocol.DocumentURI) bool {
 	fh, err := fs.ReadFile(ctx, uri)

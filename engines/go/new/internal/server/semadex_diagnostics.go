@@ -304,15 +304,19 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 		if err != nil {
 			continue // shutting down
 		}
-		if err = s.diagnoseWorkspace(ctx, snapshot, all); err == nil {
-			err = diagnoseC(ctx, snapshot, all)
-		}
-		if err == nil {
-			err = s.diagnoseOtherBuilds(ctx, snapshot, all)
-		}
+		err = s.diagnoseAll(ctx, snapshot, all)
 		release()
 		if err != nil {
 			return nil, err
+		}
+		modules, err := s.session.SemadexOtherModules(ctx, v, views)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range modules {
+			if err := s.session.SemadexIn(ctx, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(ctx, snapshot, all) }); err != nil {
+				return nil, err
+			}
 		}
 	}
 	report := &protocol.WorkspaceDiagnosticReport{Items: []protocol.WorkspaceDocumentDiagnosticReport{}}
@@ -339,6 +343,16 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 		}
 	}
 	return report, nil
+}
+
+func (s *server) diagnoseAll(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
+	if err := s.diagnoseWorkspace(ctx, snapshot, all); err != nil {
+		return err
+	}
+	if err := diagnoseC(ctx, snapshot, all); err != nil {
+		return err
+	}
+	return s.diagnoseOtherBuilds(ctx, snapshot, all)
 }
 
 // diagnoseC reports on the C files that belong to packages.
@@ -449,6 +463,11 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		return err
 	}
 	add(module)
+	for _, uri := range snapshot.View().SemadexModFiles() {
+		if _, ok := all[uri]; !ok && filepath.Base(uri.Path()) != "go.sum" {
+			all[uri] = nil // done, nobody has to ask about it again
+		}
+	}
 
 	// The widest package per path is the one to analyze; see fileDiagnosticsOf.
 	widest := make(map[metadata.PackagePath]*metadata.Package)
