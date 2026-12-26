@@ -23,17 +23,20 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// What to compare with. Before the first commit, all is new.
+pub fn base_of(root: &Path, base: &str) -> Result<String> {
+    if base == "HEAD" && git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() && git(root, &["rev-parse", "--git-dir"]).is_ok() {
+        return Ok(git(root, &["hash-object", "-t", "tree", "/dev/null"])?.trim().to_owned());
+    }
+    Ok(base.to_owned())
+}
+
 /// The files that differ from a revision, new ones too.
 pub fn changed(root: &Path, base: &str) -> Result<Vec<PathBuf>> {
     if base.starts_with('-') {
         return Err(Error::usage(format!("`{base}` is not a git revision")));
     }
-    // Before the first commit, all is new.
-    let base = if base == "HEAD" && git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() && git(root, &["rev-parse", "--git-dir"]).is_ok() {
-        git(root, &["hash-object", "-t", "tree", "/dev/null"])?.trim().to_owned()
-    } else {
-        base.to_owned()
-    };
+    let base = base_of(root, base)?;
     let mut names = git(root, &["diff", "--name-only", "--relative", "-z", "--diff-filter=d", &base, "--"])?;
     names += &git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     Ok(names.split('\0').filter(|n| !n.is_empty()).map(|n| root.join(n)).collect())

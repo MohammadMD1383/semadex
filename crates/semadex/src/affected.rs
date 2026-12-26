@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::graph::{At, Decl, Graph, Kind};
-use crate::history::{changed, git};
+use crate::history::{base_of, changed, git};
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -21,7 +21,7 @@ const USAGE: &str = "usage: affected-tests [FILE[:LINE]..] [--since COMMIT]";
 /// The lines that are not as in `base`, from 0. A place where lines are gone counts as the lines around it.
 pub fn changed_lines(root: &Path, path: &Path, base: &str) -> Result<Vec<(u32, u32)>> {
     let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
-    let diff = git(root, &["diff", "-U0", "--no-ext-diff", "--no-color", base, "--", &shown])?;
+    let diff = git(root, &["diff", "-U0", "--no-ext-diff", "--no-color", &base_of(root, base)?, "--", &shown])?;
     if diff.is_empty() {
         // New, and git doesn't have it yet.
         return Ok(vec![(0, u32::MAX)]);

@@ -488,9 +488,10 @@ fn gradle(ws: &Workspace, question: Question, asked: &Asked) -> Result<Build> {
     std::fs::write(&script, text).map_err(|e| Error::io(script.display(), e))?;
     let mut c = Command::new(affected::gradle(ws));
     c.arg("--init-script").arg(&script).args(["--console=plain", "-q", "--continue", "--no-configuration-cache", "-Dorg.gradle.daemon.idletimeout=600000", "-Dorg.gradle.configureondemand=false", "semadexLibraries"]);
-    let (_, said) = output(&mut c, ws, asked)?;
+    let (ok, said) = output(&mut c, ws, asked)?;
     let text = std::fs::read_to_string(&lines).unwrap_or_default();
-    if text.is_empty() {
+    // A build without any library writes nothing.
+    if text.is_empty() && !ok {
         return Err(failed(&said));
     }
     Ok(of_gradle(&text))

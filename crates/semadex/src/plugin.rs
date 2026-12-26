@@ -148,6 +148,11 @@ impl CoreTask {
         use CoreTask::*;
         matches!(self, Coverage | Profile | Generate | Packages | Why | Outdated | Audit | Duplicates)
     }
+
+    /// Whether it starts the project's Gradle or Maven.
+    pub fn builds(self) -> bool {
+        self.is_of_caller() && !matches!(self, CoreTask::Duplicates | CoreTask::Profile)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

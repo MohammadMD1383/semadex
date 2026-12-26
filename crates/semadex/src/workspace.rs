@@ -53,6 +53,15 @@ pub fn find_root(from: &Path, plugins: &[Plugin]) -> PathBuf {
         .to_owned()
 }
 
+/// Whether a folder has a build that Gradle or Maven runs.
+fn has_build(dir: &Path) -> bool {
+    ["pom.xml", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"].iter().any(|f| dir.join(f).exists())
+}
+
+fn has_project(p: &Plugin, dir: &Path) -> bool {
+    p.engines.iter().any(|e| e.roots.iter().any(|r| dir.join(r).exists()))
+}
+
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
@@ -393,18 +402,29 @@ impl Workspace {
         out
     }
 
-    /// Folders below the root with scripts of their own, such as the packages of a monorepo, and
-    /// the names of those scripts.
-    pub fn folders_with_scripts(&self) -> Vec<(String, Vec<String>)> {
+    /// Folders below the root with scripts of their own, such as the packages of a monorepo, or with a project of
+    /// a language that has none in the root, and the names of their tasks.
+    pub fn folders_with_tasks(&self) -> Vec<(String, Vec<String>)> {
         let scripts: Vec<&TaskSpec> = self.plugins.iter().flat_map(|p| &p.tasks).filter(|t| t.scripts.is_some()).collect();
-        if scripts.is_empty() {
-            return Vec::new();
-        }
-        let mut found = session::walk(&self.root, |f| scripts.iter().any(|t| t.scripts.as_deref().and_then(|s| s.split('#').next()) == f.file_name().and_then(|n| n.to_str())));
-        found.sort();
+        let away: Vec<&Plugin> = self.plugins.iter().filter(|p| !p.engines.iter().any(|e| self.has_project_of(&e.id))).collect();
+        let named = |f: &Path, name: &str| f.file_name().is_some_and(|n| n == name);
+        let of_script = |f: &Path| scripts.iter().any(|t| t.scripts.as_deref().and_then(|s| s.split('#').next()).is_some_and(|s| named(f, s)));
+        let of_away = |f: &Path| away.iter().any(|p| p.engines.iter().any(|e| e.roots.iter().any(|r| named(f, r))));
+        let mut dirs: Vec<PathBuf> = session::walk(&self.root, |f| of_script(f) || of_away(f)).iter().filter_map(|f| f.parent()).map(Path::to_owned).collect();
+        dirs.sort();
+        dirs.dedup();
+        // The modules of a project have what it has.
+        let mut outer: Vec<(&str, PathBuf)> = Vec::new();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        for dir in found.iter().filter_map(|f| f.parent()).filter(|d| *d != self.root) {
+        for dir in dirs.iter().filter(|d| **d != self.root) {
             let mut names: Vec<String> = scripts.iter().flat_map(|t| t.in_project(&self.root, dir)).map(|t| t.name).collect();
+            for p in &away {
+                let inside = outer.iter().any(|(id, d)| *id == p.id && dir.starts_with(d));
+                if !inside && has_project(p, dir) {
+                    outer.push((&p.id, dir.clone()));
+                    names.extend(self.own_tasks(p, dir).into_iter().map(|t| t.name));
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             names.retain(|n| seen.insert(n.clone()));
             if !names.is_empty() {
@@ -414,13 +434,62 @@ impl Workspace {
         out
     }
 
+    /// The tasks of a plugin that run in a folder, and not in the whole project.
+    fn own_tasks(&self, p: &Plugin, dir: &Path) -> Vec<TaskSpec> {
+        self.tasks_in(dir).into_iter().filter(|t| t.plugin == p.id && t.engine.is_none() && t.core.is_none()).collect()
+    }
+
+    /// The folder of the Gradle or Maven build that is meant: the root, else the one around the asker, else the only one.
+    pub fn build_root(&self, cwd: &Path) -> Result<PathBuf> {
+        if has_build(&self.root) {
+            return Ok(self.root.clone());
+        }
+        // The outermost, since the modules of a build have files of their own.
+        let around = cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)).filter(|d| has_build(d)).last();
+        if let Some(d) = around {
+            return Ok(d.to_owned());
+        }
+        let mut all: Vec<PathBuf> = session::walk(&self.root, |f| f.parent().is_some_and(has_build)).iter().filter_map(|f| f.parent()).map(Path::to_owned).collect();
+        all.sort();
+        all.dedup();
+        let mut outer: Vec<PathBuf> = Vec::new();
+        for d in all {
+            if !outer.iter().any(|o| d.starts_with(o)) {
+                outer.push(d);
+            }
+        }
+        match &outer[..] {
+            [one] => Ok(one.clone()),
+            [] => Err(Error::usage("this needs a Gradle or Maven build, and there is none here")),
+            more => Err(Error::usage(format!("which build? Run it in one of these folders: {}", more.iter().take(10).map(|d| self.shown(d)).collect::<Vec<_>>().join(", ")))),
+        }
+    }
+
+    /// Where the asker is in a project of its own below the root, that one's task: `test` of the Go service in a
+    /// folder, though the root has none or is of another language.
+    fn task_around(&self, name: &str, cwd: &Path) -> Option<TaskSpec> {
+        cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)).find_map(|dir| {
+            let p = self.plugins.iter().find(|p| has_project(p, dir))?;
+            // A module of a project in the root belongs to that.
+            if p.engines.iter().any(|e| self.has_project_of(&e.id)) {
+                return None;
+            }
+            let t = self.own_tasks(p, dir).into_iter().find(|t| t.name == name)?;
+            Some(TaskSpec { name: format!("{}:{name}", self.shown(dir)), dir: Some(dir.to_owned()), ..t })
+        })
+    }
+
     /// Whether the root holds a project of an engine.
     pub fn has_project_of(&self, engine: &str) -> bool {
         self.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.root.join(r).exists()))
     }
 
     /// `test`, `rust:test` for the one of a plugin, or `packages/a:test` for the one of a folder.
-    pub fn task(&self, name: &str) -> Result<TaskSpec> {
+    /// Asked from a folder with a project of its own, it is that one's.
+    pub fn task(&self, name: &str, cwd: &Path) -> Result<TaskSpec> {
+        if let Some(t) = self.task_around(name, cwd) {
+            return Ok(t);
+        }
         let mut all = self.tasks();
         let mut same: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name).collect();
         if same.is_empty() {
@@ -451,15 +520,26 @@ impl Workspace {
             }
             _ => same.first().copied(),
         };
+        // The one of the language whose project the asker is in goes before both.
+        let around = cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)).find_map(|dir| {
+            same.iter().copied().find(|&i| self.specs().any(|e| all[i].engine.as_ref() == Some(&e.id) && e.roots.iter().any(|r| dir.join(r).exists())))
+        });
+        let at = around.or(at);
         if let Some(i) = at {
             return Ok(all.swap_remove(i));
         }
         let inside = name.split_once(':').map(|(d, n)| (self.root.join(d), n)).filter(|(d, _)| d.is_dir());
         if let Some((dir, own)) = inside {
-            all = self.tasks_in(&dir).into_iter().filter(|t| t.engine.is_none()).collect();
+            all = self.tasks_in(&dir).into_iter().filter(|t| t.engine.is_none() && t.core.is_none()).collect();
             if let Some(t) = all.iter().find(|t| t.name == own) {
                 return Ok(TaskSpec { name: name.to_owned(), dir: Some(dir), ..t.clone() });
             }
+        }
+        let below: Vec<String> = self.folders_with_tasks().into_iter().filter(|(_, tasks)| tasks.iter().any(|t| t == name)).map(|(dir, _)| format!("{dir}:{name}")).collect();
+        if !below.is_empty() {
+            const MOST: usize = 10;
+            let more = if below.len() > MOST { format!(" and {} more, see `semadex tasks`", below.len() - MOST) } else { String::new() };
+            return Err(Error::not_found(format!("the root has no task `{name}`; folders do: {}{more}", below[..below.len().min(MOST)].join(", "))));
         }
         // Those of languages that the project has, if it has any at its root.
         let mut names: Vec<&str> = all.iter().filter(|t| self.is_here(t)).map(|t| t.name.as_str()).collect();
@@ -1026,7 +1106,7 @@ struct Member {
     at: Value,
 }
 
-fn name_of(symbol: &Value) -> &str {
+pub fn name_of(symbol: &Value) -> &str {
     symbol["name"].as_str().unwrap_or("")
 }
 

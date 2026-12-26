@@ -1027,3 +1027,27 @@ fn what_changed_is_known_before_the_first_commit() {
     assert!(std::process::Command::new("git").args(["add", "a.toy"]).current_dir(&p.root).status().unwrap().success());
     assert_eq!(p.run(&["check", "--changed"]).1, all);
 }
+
+#[test]
+fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
+    let p = Project::new();
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let task = |name: &str| format!("[[task]]\nname = \"{name}\"\nwhen = \"other.toml\"\nshow = true\ncommand = [\"echo\", \"other {name}\"]\n");
+    let manifest = format!(
+        "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[engine]]\nid = \"other\"\ncommand = [\"false\"]\nlanguages = {{ other = \"other\" }}\nroots = [\"other.toml\"]\n{}{}",
+        task("build"),
+        task("test")
+    );
+    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    std::fs::create_dir_all(p.root.join("svc/deep")).unwrap();
+    p.write("svc/other.toml", "");
+    let (code, _, err) = p.run(&["run", "build"]);
+    assert!(code == 1 && err.contains("the root has no task `build`; folders do: svc:build"), "{err}");
+    assert!(p.ok(&["tasks"]).ends_with("run as `svc:build`:\nsvc  build, test\n"));
+    // The root has a `test` of its own, which is not what is meant here.
+    let inside = |task: &str| p.ok(&["--project", "svc/deep", "run", task]);
+    assert!(inside("build").starts_with("other build\nsvc:build ok in "));
+    assert!(inside("test").starts_with("other test\nsvc:test ok in "));
+    assert!(p.run(&["run", "test"]).1.contains("a.toy:1"));
+}
