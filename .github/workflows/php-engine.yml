@@ -21,8 +21,12 @@ jobs:
         run: php -v | grep -q Xdebug || (sudo apt-get update && sudo apt-get install -y php-cli php-xdebug)
       - if: runner.os == 'macOS'
         run: |
-          brew install php
-          php -v | grep -q Xdebug || pecl install xdebug
+          # Xdebug is not there for the newest PHP yet.
+          brew install php@8.5
+          bin=$(brew --prefix php@8.5)/bin
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/pecl" install xdebug
+          "$bin/php" -v | grep Xdebug
       - run: engines/php/fetch.sh
       - run: cargo test --locked
         working-directory: engines/php
