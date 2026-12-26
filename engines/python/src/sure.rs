@@ -71,7 +71,7 @@ pub fn fails(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnostic)
 
 /// Findings of Ruff about code that raises an exception each time it runs.
 pub const FAILS_FOR_RUFF: &[&str] = &[
-    "F501", "F502", "F503", "F505", "F506", "F507", "F508", "F509", "F521", "F524", "F525", "F633", "PLE0237", "PLE0643", "PLE1300", "PLE1307", "PLE1507", "RUF016",
+    "F501", "F502", "F503", "F505", "F506", "F507", "F508", "F509", "F521", "F524", "F525", "F633", "PLE0237", "PLE0643", "PLE1300", "PLE1307", "PLE1507", "PLW1501", "RUF016",
 ];
 
 /// Whether the function that gets the argument is certain too: `x.split("a")`, where `x` is `bytes`
@@ -255,7 +255,8 @@ impl<'a> Value<'a> {
             AnyNodeRef::StmtAugAssign(a) => std::slice::from_ref(&*a.target),
             _ => return false,
         };
-        let Some(target) = targets.iter().find(|t| t.range() == range) else { return false };
+        let is_it = |t: &&Expr| t.range() == range || t.is_subscript_expr() && t.start() == range.start();
+        let Some(target) = targets.iter().find(is_it) else { return false };
         match (target, n) {
             (Expr::Tuple(_) | Expr::List(_), AnyNodeRef::StmtAssign(a)) => {
                 let is_whole = |parts: &[Expr]| !parts.iter().any(Expr::is_starred_expr);
@@ -265,6 +266,8 @@ impl<'a> Value<'a> {
                     _ => false,
                 }
             }
+            // `os.environ["PORT"] = 8000`.
+            (Expr::Subscript(s), AnyNodeRef::StmtAssign(a)) if self.class(&s.value) == Some("_Environ") => self.is_exact(&a.value, STEPS) && self.class(&a.value).is_some_and(|c| c != "str"),
             (Expr::Subscript(s), _) => words.contains("Cannot assign to a subscript") && self.is_exact(&s.value, STEPS)
                 && self.class(&s.value).is_some_and(|c| is_plain(c) || matches!(c, "tuple" | "range" | "frozenset" | "GeneratorType" | "CoroutineType")),
             (Expr::Attribute(a), _) => (words.contains("read-only property") || words.contains("is read-only")) && self.is_exact(&a.value, STEPS),
@@ -274,7 +277,8 @@ impl<'a> Value<'a> {
 
     /// Whether a function of `builtins` gets something that it can't take, such as `len(1)`.
     fn is_wrong_argument(&self, c: &ast::ExprCall, range: TextRange, words: &str) -> bool {
-        let keyword = c.arguments.keywords.iter().find(|k| k.range() == range || k.value.range() == range);
+        // Of `**options`, ty joins the types of all values.
+        let keyword = c.arguments.keywords.iter().filter(|k| k.arg.is_some()).find(|k| k.range() == range || k.value.range() == range);
         let Some(value) = c.arguments.args.iter().find(|a| a.range() == range).or(keyword.map(|k| &k.value)) else { return false };
         // These look at it later or not at all.
         let is_lazy = matches!(&*c.func, Expr::Name(n) if matches!(n.id.as_str(), "property" | "staticmethod" | "classmethod" | "map" | "filter" | "slice" | "super" | "type" | "print" | "BaseException" | "Exception") && keyword.is_none());
@@ -284,7 +288,7 @@ impl<'a> Value<'a> {
         let wanted = words.split("Expected `").nth(1).and_then(|w| w.split('`').next()).unwrap_or("");
         // What a list takes depends on what ty thinks is in it.
         let is_method = words.split("bound method `").nth(1).and_then(|w| w.split('.').next());
-        if is_method.is_some_and(|class| !matches!(class, "str" | "bytes" | "Random")) || matches!(&*c.func, Expr::Name(n) if n.id.starts_with("isinst") || n.id.starts_with("issub")) && self.class(value).is_some_and(is_container) {
+        if is_method.is_some_and(|class| !matches!(class, "str" | "bytes" | "Random" | "date" | "datetime" | "timedelta")) || matches!(&*c.func, Expr::Name(n) if n.id.starts_with("isinst") || n.id.starts_with("issub")) && self.class(value).is_some_and(is_container) {
             return false;
         }
         // Python also goes through what has only `__getitem__`, and an annotation of `__iter__` that says

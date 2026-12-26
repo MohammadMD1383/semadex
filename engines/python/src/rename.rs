@@ -11,7 +11,7 @@ use crate::{members, scopes, text};
 use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_python_ast::find_node::covering_node;
-use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use ty_ide::HasNavigationTargets as _;
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::HasType as _;
+use ty_python_semantic::types::certainty;
 
 /// All places that change, and what they are.
 struct Rename<'a> {
@@ -31,8 +32,17 @@ struct Rename<'a> {
     classes: Vec<Place>,
     /// Classes that get it from those.
     heirs: Vec<Place>,
-    /// Members are also looked up by a string, as in `TypedDict` and `Enum`.
-    is_by_key: bool,
+    keys: Keys,
+}
+
+/// Which strings name a member as well.
+#[derive(Clone, Copy, PartialEq)]
+enum Keys {
+    No,
+    /// `Color["NAME"]`.
+    OfTheClass,
+    /// `t["name"]` of a `TypedDict`.
+    OfObjects,
 }
 
 /// Python writes the name of the class before it.
@@ -45,6 +55,7 @@ fn is_same(a: &Place, b: &Place) -> bool {
 }
 
 pub fn done(db: &ProjectDatabase, file: File, at: TextSize, new: &str) -> Result<(Change, Option<String>), String> {
+    let (file, at) = field_at(db, file, at).unwrap_or((file, at));
     if !is_identifier(new) {
         return Err(format!("`{new}` is not a name in Python"));
     }
@@ -56,7 +67,7 @@ pub fn done(db: &ProjectDatabase, file: File, at: TextSize, new: &str) -> Result
     if old.len() > 4 && old.starts_with("__") && old.ends_with("__") {
         return Err(format!("Python itself looks for `{old}`"));
     }
-    let mut r = Rename { db, old, new, found: FxHashSet::default(), classes: vec![], heirs: vec![], is_by_key: false };
+    let mut r = Rename { db, old, new, found: FxHashSet::default(), classes: vec![], heirs: vec![], keys: Keys::No };
     r.follow(file, at);
     r.siblings()?;
     r.exports();
@@ -302,31 +313,11 @@ impl Rename<'_> {
         }
     }
 
-    /// The class that a place gives the member to.
-    fn owner(&self, s: &Source, at: TextRange) -> Option<Place> {
-        let around = scopes_around(s, at);
-        let class = |c: &ast::StmtClassDef| Some(Place { file: s.file, name: c.name.range() });
-        match kind_at(s, at) {
-            Kind::Name => match around.first()?.node {
-                AnyNodeRef::StmtClassDef(c) if around[0].names.iter().any(|(n, r)| *n == self.old && *r == at) => class(c),
-                _ => None,
-            },
-            Kind::Attribute(a) if a.ctx.is_store() => {
-                let n = around.iter().position(|a| a.is_class)?;
-                let AnyNodeRef::StmtFunctionDef(f) = around.get(n.checked_sub(1)?)?.node else { return None };
-                let first = f.parameters.iter().next()?.name().as_str();
-                let AnyNodeRef::StmtClassDef(c) = around[n].node else { return None };
-                matches!(&*a.value, Expr::Name(v) if v.id == first).then(|| class(c)).flatten()
-            }
-            _ => None,
-        }
-    }
-
     /// The same member in the classes above and below.
     fn hierarchy(&mut self) -> Result<(), String> {
         let mut work: Vec<Place> = Vec::new();
         for (f, r) in self.places() {
-            work.extend(self.owner(&Source::new(self.db, f), r));
+            work.extend(owner(&Source::new(self.db, f), &self.old, r));
         }
         if is_private(&self.old) {
             work.dedup_by(|a, b| is_same(a, b));
@@ -344,11 +335,7 @@ impl Rename<'_> {
         self.found.extend(more);
         self.classes = line.classes;
         self.heirs = line.heirs;
-        let says_so = |c: &Place| {
-            let s = Source::new(self.db, c.file);
-            members::class_at(&s, c.name).is_some_and(|c| c.arguments.as_ref().is_some_and(|a| s.str(a.range()).contains("TypedDict")))
-        };
-        self.is_by_key = self.classes.iter().any(says_so) || line.bases.iter().any(|b| matches!(b.as_str(), "TypedDict" | "Enum" | "StrEnum" | "IntEnum" | "Flag" | "IntFlag"));
+        self.keys = keys(self.db, &self.classes, &line.bases);
         Ok(())
     }
 
@@ -357,21 +344,8 @@ impl Rename<'_> {
         if self.classes.is_empty() {
             return;
         }
-        let (old, is_by_key) = (self.old.as_str(), self.is_by_key);
         let all: Vec<&Place> = self.classes.iter().chain(&self.heirs).collect();
-        let files: Vec<File> = self.db.project_files().filter(|f| source_text(self.db, *f).as_str().contains(old)).collect();
-        let found = in_each(self.db, files, |db, file| {
-            let s = Source::new(db, file);
-            let mut l = Lookups { old, is_by_key, found: vec![] };
-            s.body().iter().for_each(|b| l.visit_stmt(b));
-            let is_one = |of: &Expr| {
-                let env = s.model.program_environment();
-                let targets = salsa::attach(db, || of.inferred_type(&s.model).map(|t| t.navigation_targets(db, &env)));
-                targets.into_iter().flatten().any(|t| all.iter().any(|c| c.file == t.file() && c.name == t.focus_range()))
-            };
-            l.found.into_iter().filter(|(of, _)| is_one(of)).map(|(_, r)| (file, r)).collect::<Vec<_>>()
-        });
-        self.found.extend(found.into_iter().flatten());
+        self.found.extend(looked_up(self.db, &self.old, self.keys, &all));
         for c in &self.classes {
             let s = Source::new(self.db, c.file);
             for a in members::class_at(&s, c.name).into_iter().flat_map(|c| &c.body).filter_map(|b| b.as_assign_stmt()) {
@@ -787,18 +761,144 @@ fn relatives(db: &ProjectDatabase, mut work: Vec<Place>, has: impl Fn(&Place) ->
     line
 }
 
+/// The class that a place gives the member to.
+fn owner(s: &Source, old: &str, at: TextRange) -> Option<Place> {
+    let around = scopes_around(s, at);
+    let class = |c: &ast::StmtClassDef| Some(Place { file: s.file, name: c.name.range() });
+    match kind_at(s, at) {
+        Kind::Name => match around.first()?.node {
+            AnyNodeRef::StmtClassDef(c) if around[0].names.iter().any(|(n, r)| *n == old && *r == at) => class(c),
+            _ => None,
+        },
+        Kind::Attribute(a) if a.ctx.is_store() => {
+            let n = around.iter().position(|a| a.is_class)?;
+            let AnyNodeRef::StmtFunctionDef(f) = around.get(n.checked_sub(1)?)?.node else { return None };
+            let first = f.parameters.iter().next()?.name().as_str();
+            let AnyNodeRef::StmtClassDef(c) = around[n].node else { return None };
+            matches!(&*a.value, Expr::Name(v) if v.id == first).then(|| class(c)).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The classes that a value is of, or that it is.
+fn classes_of(db: &ProjectDatabase, s: &Source, of: &Expr) -> Vec<Place> {
+    // `self`, and what may be `None`.
+    if let Some((file, name, _)) = salsa::attach(db, || certainty::owner(&s.model, of)) {
+        return vec![Place { file, name }];
+    }
+    let env = s.model.program_environment();
+    let targets = salsa::attach(db, || of.inferred_type(&s.model).map(|t| t.navigation_targets(db, &env)));
+    targets.into_iter().flatten().map(|t| Place { file: t.file(), name: t.focus_range() }).collect()
+}
+
+/// Where a member of one of these classes is named without a dot.
+fn looked_up(db: &ProjectDatabase, old: &str, keys: Keys, classes: &[&Place]) -> Vec<(File, TextRange)> {
+    let files: Vec<File> = db.project_files().filter(|f| source_text(db, *f).as_str().contains(old)).collect();
+    let found = in_each(db, files, |db, file| {
+        let s = Source::new(db, file);
+        let mut l = Lookups { old, keys, found: vec![] };
+        s.body().iter().for_each(|b| l.visit_stmt(b));
+        let is_one = |of: &Expr| {
+            classes_of(db, &s, of).iter().any(|p| classes.iter().any(|c| is_same(c, p)))
+        };
+        l.found.into_iter().filter(|(of, _)| is_one(of)).map(|(_, r)| (file, r)).collect::<Vec<_>>()
+    });
+    found.into_iter().flatten().collect()
+}
+
+fn keys(db: &ProjectDatabase, classes: &[Place], bases: &[String]) -> Keys {
+    let is_dict = |c: &Place| {
+        let s = Source::new(db, c.file);
+        members::class_at(&s, c.name).is_some_and(|c| c.arguments.as_ref().is_some_and(|a| s.str(a.range()).contains("TypedDict")))
+    };
+    if classes.iter().any(is_dict) || bases.iter().any(|b| b == "TypedDict") {
+        Keys::OfObjects
+    } else if bases.iter().any(|b| matches!(b.as_str(), "Enum" | "StrEnum" | "IntEnum" | "Flag" | "IntFlag")) {
+        Keys::OfTheClass
+    } else {
+        Keys::No
+    }
+}
+
+/// Where the field is declared that is named here without a dot.
+pub fn field_at(db: &ProjectDatabase, file: File, at: TextSize) -> Option<(File, TextSize)> {
+    let s = Source::new(db, file);
+    let text = s.text.as_str();
+    let is_part = |c: char| c == '_' || c.is_alphanumeric();
+    let start = text[..at.to_usize()].rfind(|c| !is_part(c)).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+    let old = &text[start..text[start..].find(|c| !is_part(c)).map_or(text.len(), |i| start + i)];
+    if old.is_empty() {
+        return None;
+    }
+    let mut l = Lookups { old, keys: Keys::OfObjects, found: vec![] };
+    s.body().iter().for_each(|b| l.visit_stmt(b));
+    let of = l.found.into_iter().find(|(_, r)| r.contains_inclusive(at))?.0;
+    let mut classes = classes_of(db, &s, of);
+    let mut seen = FxHashSet::default();
+    while let Some(class) = classes.pop() {
+        if let Some(r) = given_at(db, &class, old).first() {
+            return Some((class.file, r.start()));
+        }
+        if seen.insert((class.file, class.name)) {
+            classes.extend(members::above(db, &class).into_iter().map(|(_, c)| c));
+        }
+    }
+    None
+}
+
+/// Where the field that these places define is named without a dot, such as `replace(x, name=1)` and `t["name"]`.
+pub fn fields_looked_up(db: &ProjectDatabase, old: &str, places: &[(File, TextRange)]) -> Vec<(File, TextRange)> {
+    let work: Vec<Place> = places.iter().filter_map(|(f, r)| owner(&Source::new(db, *f), old, *r)).collect();
+    if work.is_empty() || is_private(old) {
+        return vec![];
+    }
+    let line = relatives(db, work, |c| !given_at(db, c, old).is_empty());
+    let all: Vec<&Place> = line.classes.iter().chain(&line.heirs).collect();
+    looked_up(db, old, keys(db, &line.classes, &line.bases), &all)
+}
+
 /// Places that name a member of the class or object at another place.
 struct Lookups<'a, 'n> {
     old: &'a str,
-    is_by_key: bool,
+    keys: Keys,
     found: Vec<(&'n Expr, TextRange)>,
 }
 
+/// The place of the name, where this is a string that has nothing else in it.
+fn spelled(e: &Expr, name: &str) -> Option<TextRange> {
+    let string = e.as_string_literal_expr()?.as_single_part_string()?;
+    (*string.value == *name).then(|| string.content_range())
+}
+
 impl<'n> SourceOrderVisitor<'n> for Lookups<'_, 'n> {
+    fn visit_expr(&mut self, e: &'n Expr) {
+        // `{"name": 1}` where a `TypedDict` is expected.
+        if let Expr::Dict(d) = e
+            && self.keys == Keys::OfObjects
+        {
+            self.found.extend(d.iter_keys().flatten().filter_map(|k| spelled(k, self.old)).map(|r| (e, r)));
+        }
+        source_order::walk_expr(self, e);
+    }
+
     fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
-        let is_old = |e: &Expr| e.as_string_literal_expr().and_then(|l| l.as_single_part_string()).filter(|l| *l.value == *self.old).map(|l| l.content_range());
+        let old = self.old;
+        let is_old = |e: &Expr| spelled(e, old);
         match node {
             AnyNodeRef::ExprCall(c) => {
+                let named = || c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref()).filter(|a| a.as_str() == old).map(|a| a.range());
+                if let Expr::Attribute(a) = &*c.func {
+                    match a.attr.as_str() {
+                        "_replace" | "__replace__" => self.found.extend(named().map(|r| (&*a.value, r))),
+                        "get" | "pop" | "setdefault" if self.keys == Keys::OfObjects => self.found.extend(c.arguments.args.first().and_then(is_old).map(|r| (&*a.value, r))),
+                        "update" if self.keys == Keys::OfObjects => {
+                            let given = c.arguments.args.first().and_then(Expr::as_dict_expr).into_iter().flat_map(|d| d.iter_keys()).flatten().filter_map(is_old);
+                            self.found.extend(named().chain(given).map(|r| (&*a.value, r)));
+                        }
+                        _ => {}
+                    }
+                }
                 let name = match &*c.func {
                     Expr::Name(n) => n.id.as_str(),
                     Expr::Attribute(a) => a.attr.as_str(),
@@ -807,8 +907,7 @@ impl<'n> SourceOrderVisitor<'n> for Lookups<'_, 'n> {
                 match (name, &*c.arguments.args) {
                     ("getattr" | "hasattr" | "setattr" | "delattr" | "object", [of, second, ..]) => self.found.extend(is_old(second).map(|r| (of, r))),
                     ("replace" | "evolve", [of, ..]) => {
-                        let named = c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref()).filter(|a| a.as_str() == self.old);
-                        self.found.extend(named.map(|a| (of, a.range())));
+                        self.found.extend(named().map(|r| (of, r)));
                     }
                     _ => {}
                 }
@@ -817,7 +916,15 @@ impl<'n> SourceOrderVisitor<'n> for Lookups<'_, 'n> {
                 let named = p.arguments.items.iter().filter_map(|i| if let ast::PatternOrKeyword::Keyword(k) = i { Some(k) } else { None }).filter(|k| k.attr.as_str() == self.old);
                 self.found.extend(named.map(|k| (&*p.cls, k.attr.range())));
             }
-            AnyNodeRef::ExprSubscript(x) if self.is_by_key => self.found.extend(is_old(&x.slice).map(|r| (&*x.value, r))),
+            AnyNodeRef::ExprSubscript(x) if self.keys != Keys::No => self.found.extend(is_old(&x.slice).map(|r| (&*x.value, r))),
+            // `"name" in t`.
+            AnyNodeRef::ExprCompare(x) if self.keys == Keys::OfObjects => {
+                for (op, pair) in x.ops.iter().zip(x.operands.windows(2)) {
+                    if matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn) {
+                        self.found.extend(is_old(&pair[0]).map(|r| (&pair[1], r)));
+                    }
+                }
+            }
             _ => {}
         }
         TraversalSignal::Traverse

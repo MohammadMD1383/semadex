@@ -228,7 +228,7 @@ fn is_expected(db: &ProjectDatabase, file: File, range: TextRange) -> bool {
         AnyNodeRef::ExprCall(c) => !c.func.range().contains_range(range) && fails(&c.func),
         AnyNodeRef::StmtFunctionDef(f) => is_decorated_with(parsed.syntax(), source.as_str(), &f.decorator_list, &["xfail", "raises", "expectedfailure", "expected_failure"]),
         AnyNodeRef::StmtTry(t) => {
-            let types = ["TypeError", "AttributeError", "NameError", "Exception", "IndexError", "LookupError", "ValueError"];
+            let types = ["TypeError", "AttributeError", "NameError", "Exception", "IndexError", "LookupError", "ValueError", "re.error", "PatternError"];
             let waits = |h: &ruff_python_ast::ExceptHandler| {
                 let h = h.as_except_handler().expect("there is one kind");
                 h.type_.as_ref().is_none_or(|t| types.iter().any(|w| source.as_str()[t.range()].contains(w)))

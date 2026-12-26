@@ -1163,10 +1163,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..1e56483
+index 0000000..fb5f5bf
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,887 @@
+@@ -0,0 +1,912 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -2041,7 +2041,18 @@ index 0000000..1e56483
 +    };
 +    is_standard(db, file) && matches!(
 +            module_name(db, file),
-+            Some("builtins" | "math" | "time" | "random" | "posixpath" | "genericpath")
++            Some(
++                "builtins"
++                    | "math"
++                    | "time"
++                    | "random"
++                    | "posixpath"
++                    | "genericpath"
++                    | "json"
++                    | "pathlib"
++                    | "datetime"
++                    | "asyncio.runners"
++            )
 +        )
 +}
 +
@@ -2053,6 +2064,20 @@ index 0000000..1e56483
 +            .place
 +            .is_undefined()
 +    })
++}
++
++/// The module and name of a function or class of the standard library.
++pub fn standard<'db>(
++    model: &SemanticModel<'db>,
++    expr: &ast::Expr,
++) -> Option<(&'db str, &'db ast::name::Name)> {
++    let db = model.db();
++    let (file, name) = match expr.inferred_type(model)? {
++        Type::FunctionLiteral(f) => (f.program_file(db), f.name(db)),
++        Type::ClassLiteral(class) => (class.program_file(db), class.name(db)),
++        _ => return None,
++    };
++    is_standard(db, file).then_some((module_name(db, file)?, name))
 +}
 diff --git a/crates/ty_python_semantic/src/types/class/static_literal.rs b/crates/ty_python_semantic/src/types/class/static_literal.rs
 index 3dc16d4..36c3f51 100644
@@ -3122,10 +3147,10 @@ index e082a66..dd75658 100644
  
 diff --git a/crates/ty_server/src/extension.rs b/crates/ty_server/src/extension.rs
 new file mode 100644
-index 0000000..8f01d8a
+index 0000000..8eedc85
 --- /dev/null
 +++ b/crates/ty_server/src/extension.rs
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,147 @@
 +//! Lets the program around the server answer requests itself, with the server's own databases.
 +
 +use std::sync::OnceLock;
@@ -3151,6 +3176,8 @@ index 0000000..8f01d8a
 +    pub capabilities: fn(&mut Value),
 +    /// The files that may call what is defined there, where not all are looked into, and what to say of it.
 +    pub may_call: fn(&ProjectDatabase, File, TextSize) -> (Option<FxHashSet<File>>, Option<String>),
++    /// Where the field is declared that is named there without a dot, such as `replace(x, name=1)`.
++    pub field_at: fn(&ProjectDatabase, File, TextSize) -> Option<(File, TextSize)>,
 +    /// Whether what ty found out takes too much memory. The projects then start anew before the next
 +    /// request, as it stays in memory as long as a database does.
 +    pub is_full: fn() -> bool,
@@ -3186,6 +3213,14 @@ index 0000000..8f01d8a
 +    EXTENSION
 +        .get()
 +        .map_or((None, None), |e| (e.may_call)(db, file, offset))
++}
++
++pub(crate) fn field_at(
++    db: &ProjectDatabase,
++    file: File,
++    offset: TextSize,
++) -> Option<(File, TextSize)> {
++    EXTENSION.get().and_then(|e| (e.field_at)(db, file, offset))
 +}
 +
 +pub(crate) fn tell(client: &Client, note: &str) {
@@ -3351,6 +3386,59 @@ index efdef9b..7c981a2 100644
          if calls.is_empty() {
              Ok(None)
          } else {
+diff --git a/crates/ty_server/src/server/api/requests/goto_definition.rs b/crates/ty_server/src/server/api/requests/goto_definition.rs
+index c2bb68a..1dbcbfe 100644
+--- a/crates/ty_server/src/server/api/requests/goto_definition.rs
++++ b/crates/ty_server/src/server/api/requests/goto_definition.rs
+@@ -49,7 +49,11 @@ impl BackgroundDocumentRequestHandler for GotoDefinitionRequestHandler {
+             return Ok(None);
+         };
+ 
+-        let Some(ranged) = goto_definition(db, db.program_file(file), offset) else {
++        let ranged = goto_definition(db, db.program_file(file), offset).or_else(|| {
++            let (file, offset) = crate::extension::field_at(db, file, offset)?;
++            goto_definition(db, db.program_file(file), offset)
++        });
++        let Some(ranged) = ranged else {
+             return Ok(None);
+         };
+ 
+diff --git a/crates/ty_server/src/server/api/requests/prepare_rename.rs b/crates/ty_server/src/server/api/requests/prepare_rename.rs
+index d3eeb6d..c01ec0e 100644
+--- a/crates/ty_server/src/server/api/requests/prepare_rename.rs
++++ b/crates/ty_server/src/server/api/requests/prepare_rename.rs
+@@ -1,6 +1,8 @@
+ use std::borrow::Cow;
+ 
+ use lsp_types::{PrepareRenameParams, PrepareRenameRequest, PrepareRenameResult, Uri};
++use ruff_db::source::source_text;
++use ruff_text_size::{TextRange, TextSize};
+ use ty_ide::can_rename;
+ use ty_project::{ProjectDatabase, SemanticDb as _};
+ 
+@@ -48,7 +50,21 @@ impl BackgroundDocumentRequestHandler for PrepareRenameRequestHandler {
+             return Ok(None);
+         };
+ 
+-        let Some(range) = can_rename(db, db.program_file(file), offset) else {
++        let range = can_rename(db, db.program_file(file), offset).or_else(|| {
++            crate::extension::field_at(db, file, offset).map(|_| {
++                let is_part = |c: &char| *c == '_' || c.is_alphanumeric();
++                let source = source_text(db, file);
++                let (before, after) = source.as_str().split_at(offset.to_usize());
++                let length = |chars: &mut dyn Iterator<Item = char>| {
++                    TextSize::try_from(chars.map(char::len_utf8).sum::<usize>()).unwrap_or_default()
++                };
++                TextRange::new(
++                    offset - length(&mut before.chars().rev().take_while(is_part)),
++                    offset + length(&mut after.chars().take_while(is_part)),
++                )
++            })
++        });
++        let Some(range) = range else {
+             return Ok(None);
+         };
+ 
 diff --git a/crates/ty_server/src/server/main_loop.rs b/crates/ty_server/src/server/main_loop.rs
 index 49330c6..ba6e915 100644
 --- a/crates/ty_server/src/server/main_loop.rs

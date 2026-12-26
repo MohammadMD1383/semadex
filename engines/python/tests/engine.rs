@@ -1,5 +1,6 @@
 //! Talks to the built engine the way the core does.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -556,6 +557,67 @@ fn a_rename_knows_how_fields_are_reached() {
     assert_eq!(renamed("n4", &[("a.py", a)], "B").unwrap()["a.py"], a.replace('|', "").replace('A', "B"));
     let a = "class A:\n    __slots__ = __match_args__ = (\"x\",)\n    def __init__(self): self.|x = 1\n";
     assert_eq!(renamed("n5", &[("a.py", a)], "y").unwrap()["a.py"], a.replace('|', "").replace("\"x\"", "\"y\"").replace(".x", ".y"));
+    // Objects that change themselves.
+    let a = "import copy\nfrom dataclasses import dataclass, replace\nfrom typing import Optional\n\n@dataclass\nclass P:\n    xx: int\n    def f(self, o: Optional['P']):\n        o and replace(o, xx=1)\n        return replace(self, |xx=2), copy.replace(self, xx=2)\n\nclass Q(P):\n    def g(self): return replace(self, xx=2)\n";
+    assert_eq!(renamed("n6", &[("a.py", a)], "left").unwrap()["a.py"], a.replace('|', "").replace("xx", "left"));
+    let a = "from typing import NamedTuple\n\nclass N(NamedTuple):\n    xx: int\n    def f(self): return self._replace(|xx=1)\n";
+    assert_eq!(renamed("n7", &[("a.py", a)], "left").unwrap()["a.py"], a.replace('|', "").replace("xx", "left"));
+    // The keys of a dict with known ones, from where one is used.
+    let a = "from typing import TypedDict\n\nclass T(TypedDict):\n    four: int\n\nclass Other(TypedDict):\n    T: T\n    five: int\n\ndef f(t: T) -> T:\n    if 'four' in t: t.get('four')\n    t.update({'four': 1})\n    return {'four': 2}\n\nf({'|four': 1})['four']\nf(T(four=1))\nall: list[T] = [{'four': 1}]\no: Other = {'T': {'four': 1}, 'five': 1}\n";
+    assert_eq!(renamed("n8", &[("a.py", &format!("{a}x = {{'four': 1}}\n"))], "to").unwrap()["a.py"], a.replace('|', "").replace("four", "to") + "x = {'four': 1}\n");
+    let mut e = Engine::new("n9", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", a).as_array().unwrap().len(), a.matches("four").count());
+    let defined = e.at("textDocument/definition", "a.py", a);
+    assert_eq!(defined.as_array().unwrap_or(&vec![defined.clone()])[0]["range"]["start"]["line"], 3, "{defined}");
+}
+
+#[test]
+fn what_can_be_read_as_nothing_is_an_error() {
+    let code = "\
+import asyncio, os, re
+from re import compile as made
+async def main(): ...
+
+re.compile('(')
+re.match('[a', 'b', re.I)
+re.sub('(a)', r'\\2', 'x')
+re.compile(b'\\\\q')
+made('a{2,1}')
+{[1]: 2}
+{(1, [2])}
+hash({})
+int('1.5')
+float('a')
+asyncio.run(main)
+os.environ['PORT'] = 8000
+";
+    let right = "\
+import re, sys
+import regex
+
+re.compile('( # )\\n)', re.X)
+re.compile('(?P<a>b)(?(a)c|d)(?=e)(?<!f)[]a][^]]{2}{a}')
+re.sub('(a)', r'\\1\\g<0>', 'x')
+re.compile('(?P<n>' + sys.argv[1])
+regex.compile('(?|a|b)')
+from datetime import datetime
+datetime(**{'year': 2020, 'month': 1, 'day': 1, 'tzinfo': None})
+int('1_0'), int(' 5 '), int('ff', 16), int('0x1f', 0), float('nan'), float('1e5'), int('٣')
+{(1, 2): 3}, {frozenset([1])}
+try:
+    re.compile('(')
+except re.error: pass
+try:
+    int('a')
+except ValueError: pass
+";
+    let mut e = Engine::new("read", &[("pyproject.toml", PROJECT), ("a.py", code), ("b.py", right)]);
+    let found = e.found(&["a.py"], 1);
+    let lines: BTreeSet<usize> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
+    let fine: Vec<&str> = code.lines().enumerate().filter(|(n, l)| *n > 3 && !lines.contains(&(n + 1)) && !l.is_empty()).map(|(_, l)| l).collect();
+    assert_eq!(fine, [""; 0], "{found:#?}");
+    let found: Vec<String> = e.found(&["b.py"], 1).into_iter().filter(|f| !f.contains("`regex`")).collect();
+    assert_eq!(found, [""; 0]);
 }
 
 #[test]

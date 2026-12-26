@@ -4,7 +4,7 @@
 use crate::imports::{ProjectFiles, Source, in_each};
 use crate::members::below;
 use crate::signature::{Place, function_at};
-use crate::{large, text};
+use crate::{large, rename, text};
 use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_expr};
@@ -18,7 +18,10 @@ use ty_python_semantic::types::certainty;
 pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declaration: bool) -> (Vec<(File, TextRange)>, Option<String>) {
     let program = db.program_file(file);
     let mut all: Vec<(File, TextRange)> = salsa::attach(db, || ty_ide::find_references(db, program, at, with_declaration)).into_iter().flatten().map(|r| (r.file(), r.range())).collect();
-    let Some(method) = method_at(db, file, at) else { return (all, None) };
+    let Some(method) = method_at(db, file, at) else {
+        fields(db, file, at, with_declaration, &mut all);
+        return (all, None);
+    };
     let near = named(db, &method);
     let is_large = near.is_some();
     let files: Vec<File> = db.project_files().filter(|f| near.as_ref().is_none_or(|n| n.contains(f))).collect();
@@ -48,6 +51,24 @@ pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declarati
         }
     };
     (all, note)
+}
+
+/// Adds where a field is named without a dot: `replace(x, name=1)`, `t["name"]`, `{"name": 1}`.
+fn fields(db: &ProjectDatabase, file: File, at: TextSize, with_declaration: bool, all: &mut Vec<(File, TextRange)>) {
+    let place = rename::field_at(db, file, at);
+    let (file, at) = place.unwrap_or((file, at));
+    let program = db.program_file(file);
+    if place.is_some() {
+        let found = salsa::attach(db, || ty_ide::find_references(db, program, at, with_declaration));
+        *all = found.into_iter().flatten().map(|r| (r.file(), r.range())).collect();
+    }
+    let declared = salsa::attach(db, || ty_ide::goto_declaration(db, program, at)).into_iter().flat_map(|t| t.value.into_iter());
+    let declared: Vec<_> = declared.map(|t| (t.file(), t.focus_range())).filter(|(_, r)| !r.is_empty()).collect();
+    let Some((file, own)) = declared.first() else { return };
+    let name = source_text(db, *file).as_str()[*own].to_string();
+    all.extend(rename::fields_looked_up(db, &name, &declared));
+    let mut seen = FxHashSet::default();
+    all.retain(|p| seen.insert(*p));
 }
 
 /// The files that name the class or one made from it, where the project is large. Types take more memory

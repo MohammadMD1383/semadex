@@ -3,7 +3,7 @@
 //! An error is what Python fails on when it gets to that line, whatever the values. A type that
 //! contradicts an annotation is a warning, because Python runs such code.
 
-use crate::{sure, certain, lint, meant, text};
+use crate::{always, certain, lint, meant, sure, text};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticTag, Severity, SubDiagnostic};
 use ruff_db::files::{File, FileRange};
 use ruff_db::source::source_text;
@@ -14,6 +14,8 @@ use ty_project::ProjectDatabase;
 
 pub const TY: &str = "ty";
 pub const RUFF: &str = "ruff";
+/// What neither of them looks at.
+const OWN: &str = "semadex";
 
 /// Everything found in one file, as LSP diagnostics.
 pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
@@ -33,6 +35,9 @@ pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     if !known.iter().any(Diagnostic::is_invalid_syntax) {
         for d in lint::check(db, file) {
             out.push(of_ruff(db, file, &d));
+        }
+        for (range, code, message) in salsa::attach(db, || always::fails(db, file)) {
+            out.push(json!({"range": text::range(db, file, range), "severity": 1, "code": code, "source": OWN, "message": message}));
         }
     }
     if source_text(db, file).is_notebook() {

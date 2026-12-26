@@ -705,6 +705,9 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   Questions give back what they took once it is too much, and renaming a method that 2,228 places use takes 13 seconds on two cores.
 - `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
   and the operators, and counts the places where the type is unknown.
+- Fields are followed where no dot leads to them: `replace(self, size=1)`, `case Cart(size=1)`, and the keys of a `TypedDict`
+  in `cart["size"]`, `cart.get("size")` and `{"size": 1}`. `refs`, `def` and `rename` know them all, and start from any.
+- Values that Python can't read are errors: `re.compile("(")`, `int("1.5")`, `{[1]: 2}`.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
   that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
