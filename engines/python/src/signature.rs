@@ -765,7 +765,7 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
         let before = plan.new.iter().skip(c.given).take(n).filter(|x| x.was.is_some_and(|w| old_positional[..n].contains(&w))).count();
         let same = before == n.min(old_positional.len()) && tail.iter().all(|i| plan.new.get(*i).is_some_and(|x| x.was == Some(*i) && x.now.is_positional()));
         let grows = plan.new.iter().filter(|x| x.now.is_positional()).count() != plan.old.iter().filter(|x| x.is_positional()).count();
-        if !same || grows && plan.new.iter().any(|x| x.was.is_none() && x.now.is_positional() && x.now.default.is_none()) {
+        if !same || grows && plan.new.iter().any(|x| x.was.is_none() && x.now.is_positional() && (x.now.default.is_none() || rest.is_some())) {
             return Err(format!("{}: `{}` gives several arguments at once", place(), &all[c.positional[n].range]));
         }
     } else if starred.is_none() && !more.is_empty() && rest.is_none() {
@@ -798,6 +798,11 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
                     return Err(format!("{}: `{}` has to be given there, and its old default `{p}` may mean something else", place(), n.now.name));
                 }
                 p.clone()
+            }
+            // What follows goes to `*args`, so this one can't be left out.
+            (None, p) if needs_places && n.was.is_none() && n.now.is_positional() && (starred.is_none() || is_rest_only) => {
+                let p = p.as_ref().or(n.now.default.as_ref()).filter(|p| is_constant(p));
+                p.cloned().ok_or_else(|| format!("{}: `{}` has to be given there, before the arguments for `*`, and its value may mean something else there", place(), n.now.name))?
             }
             (None, _) => {
                 if n.now.default.is_none() && n.was.is_none() && starred.is_none() && !has_keywords {

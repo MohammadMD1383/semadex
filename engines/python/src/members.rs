@@ -11,7 +11,7 @@ use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
-use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
+use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt, visitor};
 use ruff_python_stdlib::builtins::is_python_builtin;
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -201,7 +201,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
     }
     let m = members(&s, range).ok_or("no member of a class is selected")?;
     for b in &m.all {
-        refuse_bound(&s, b)?;
+        refuse_bound(&s, b, matches!(what, UP | DOWN))?;
     }
     match what {
         UP => pull_up(db, &s, &m, name),
@@ -212,9 +212,9 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
 }
 
 /// Code that only works in the class where it stands.
-fn refuse_bound(s: &Source, b: &Stmt) -> Result<(), String> {
+fn refuse_bound(s: &Source, b: &Stmt, changes_super: bool) -> Result<(), String> {
     let Stmt::FunctionDef(f) = b else { return Ok(()) };
-    if does(&Selected::Statements(&f.body)).needs_class || s.str(f.range()).contains("super(") {
+    if changes_super && (does(&Selected::Statements(&f.body)).needs_class || s.str(f.range()).contains("super(")) {
         return Err(format!("{}: it calls `super()`, which would mean another class", s.place(f.name.start())));
     }
     if let Some((n, at)) = read_from_self(&[b]).iter().find(|(n, _)| n.starts_with("__") && !n.ends_with("__")) {
@@ -508,6 +508,44 @@ fn push_down(db: &ProjectDatabase, s: &Source, m: &Members) -> Result<Change, St
     checked(db, s.file, change)
 }
 
+/// `super().name` in what stays, which would find the new class first.
+fn super_reads(members: &[&Stmt], names: &[&str]) -> Option<TextRange> {
+    struct Find<'a>(&'a [&'a str], Option<TextRange>);
+    impl<'a> visitor::Visitor<'a> for Find<'_> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Attribute(a) = e
+                && self.0.contains(&a.attr.as_str())
+                && a.value.as_call_expr().is_some_and(|c| c.func.as_name_expr().is_some_and(|n| n.id == "super"))
+            {
+                self.1 = self.1.or(Some(a.range()));
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+    let mut find = Find(names, None);
+    members.iter().for_each(|b| visitor::Visitor::visit_stmt(&mut find, b));
+    find.1
+}
+
+/// The calls of `super(Class, …)`.
+fn supers_of(members: &[&Stmt], class: &str) -> Vec<TextRange> {
+    struct Find<'a>(&'a str, Vec<TextRange>);
+    impl<'a> visitor::Visitor<'a> for Find<'_> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if let Expr::Call(c) = e
+                && c.func.as_name_expr().is_some_and(|n| n.id == "super")
+                && c.arguments.args.first().and_then(|a| a.as_name_expr()).is_some_and(|n| n.id == self.0)
+            {
+                self.1.push(c.range());
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+    let mut find = Find(class, Vec::new());
+    members.iter().for_each(|b| visitor::Visitor::visit_stmt(&mut find, b));
+    find.1
+}
+
 fn superclass(db: &ProjectDatabase, s: &Source, m: &Members, name: &str) -> Result<Change, String> {
     refuse_class_name(s, name)?;
     let class = m.class;
@@ -523,7 +561,20 @@ fn superclass(db: &ProjectDatabase, s: &Source, m: &Members, name: &str) -> Resu
         return Err(format!("{}: `self.{n}` would stay in `{}`; select it too", s.place(at.start()), class.name));
     }
     let home = indent_of(s, class.start()).ok_or("the class shares its line with other code")?;
-    let cut = cut(s, m)?;
+    let stays: Vec<&Stmt> = class.body.iter().filter(|b| !m.all.iter().any(|x| x.range() == b.range())).collect();
+    if let Some(at) = super_reads(&stays, &names) {
+        return Err(format!("{}: `{}` would find the new class", s.place(at.start()), s.str(at)));
+    }
+    let mut cut = cut(s, m)?;
+    // `super(Own, self)` goes on from the class where it stands.
+    let own = format!("super({},", class.name);
+    let calls = supers_of(&m.all, &class.name);
+    if let Some(odd) = calls.iter().find(|c| !s.str(**c).starts_with(&own)) {
+        return Err(format!("{}: it calls `super()` of `{}`, which would mean another class", s.place(odd.start()), class.name));
+    }
+    if !calls.is_empty() {
+        cut.code = cut.code.replace(&own, &format!("super({name},"));
+    }
     let depth = format!("{home}{}", extract::unit(s));
     let bases = class.arguments.as_ref().map(|a| s.str(a.range()).to_string()).filter(|a| a != "()").unwrap_or_default();
     let new = format!("{home}class {name}{bases}:\n{}\n\n", indented(&cut.code, &depth));

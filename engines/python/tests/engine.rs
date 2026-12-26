@@ -512,6 +512,10 @@ fn a_signature_changes_with_its_calls() {
     assert!(now.unwrap_err().contains("a.py:4: `*[1]` gives several"));
     let now = signed("s3", "def |f(a, b, *more, k, **kw): return b, more, kw\n\nf(1, 2, 3, k=1, z=2)\nf(1, 2, *[4], k=1, **{})\n", "n=0, b, *more, k, **kw -> int");
     assert!(now.unwrap().ends_with("\n\nf(0, 2, 3, k=1, z=2)\nf(0, 2, *[4], k=1, **{})\n"));
+    let now = signed("s6", "def |f(*a): return a\n\nf(), f(1, 2), f(*[1])\n", "new=None, *a");
+    assert!(now.unwrap().ends_with("\n\nf(), f(None, 1, 2), f(None, *[1])\n"));
+    let now = signed("s7", "def |f(a, *b): return b\n\nf(*[1, 2])\n", "a, new=None, *b");
+    assert!(now.unwrap_err().contains("gives several"));
     let now = signed("s5", "def |f(a, b=1): return b\n\nf(**{})\n", "b=1");
     assert!(now.unwrap_err().contains("`**` may give"));
     let now = signed("s4", "def |f(a, b, *more, k): return b, more\n\nf(1, 2, 3, k=1)\nf((x for x in []), 2, *[4], k=1)\n", "b, a: int, *more, k -> int");
@@ -655,6 +659,10 @@ fn members_move_between_classes() {
     assert_eq!(now, "class A:\n    pass\n\n\nclass B(A):\n    def f(self): return self.k\n    k = 1\n\n\nclass C(A): \n    k = 1\n".replace("self.k\n    k", "self.k\n\n    k"));
     let why = extracted("p4", "Push `k` down", "class A:\n    |k = 1\n\nclass B(A): ...\n\nA().k\n", "").unwrap_err();
     assert!(why.contains("a.py:6: `k` is used on `A` itself"), "{why}");
+    let now = extracted("p9", "Extract a superclass", "class A(dict):\n    def |get(self, k):\n        def inner(): return super(A, self).get(k)\n        return inner()\n", "Base").unwrap();
+    assert!(now.starts_with("class Base(dict):\n    def get(self, k):\n        def inner(): return super(Base, self).get(k)\n"), "{}", now);
+    let now = extracted("p10", "Extract a superclass", "class A(dict):\n    def |get(self, k): return 1\n    def two(self): return super().get(2)\n", "Base").unwrap_err();
+    assert!(now.contains("a.py:3: `super().get` would find"), "{now}");
     let now = extracted("p5", "Extract a superclass", "class A(dict):\n    x = 1\n\n    def |f(self) -> int: return 1\n", "Base").unwrap();
     assert_eq!(now, "class Base(dict):\n    def f(self) -> int: return 1\n\n\nclass A(Base):\n    x = 1\n");
     let now = extracted("p6", "Extract a protocol", "class A(dict):\n    async def |f(self, a: int) -> int: return 1\n", "Can").unwrap();
