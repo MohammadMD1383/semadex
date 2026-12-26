@@ -342,3 +342,43 @@ func semadexKnownTag(tag string) bool {
 	}
 	return slices.ContainsFunc(preferredPorts, func(p port) bool { return p.GOOS == tag || p.GOARCH == tag })
 }
+
+// SemadexTogether reports whether a build can have both files of a folder. Their names matter too.
+func SemadexTogether(ctx context.Context, s *Snapshot, a, b protocol.DocumentURI) bool {
+	var contents [2][]byte
+	var own []string // tags that the project made up
+	for i, uri := range []protocol.DocumentURI{a, b} {
+		fh, err := s.ReadFile(ctx, uri)
+		if err != nil {
+			return true
+		}
+		if contents[i], err = fh.Content(); err != nil {
+			return true
+		}
+		contents[i] = buildConstraintFile(s.FileKind(fh), contents[i])
+		for _, tag := range semadexTags(contents[i], true) {
+			if !semadexKnownTag(tag) && !slices.Contains(own, tag) {
+				own = append(own, tag)
+			}
+		}
+	}
+	if len(own) > 4 {
+		return true // too many to try
+	}
+	for set := range 1 << len(own) {
+		var tags []string
+		for i, tag := range own {
+			if set&(1<<i) != 0 {
+				tags = append(tags, tag)
+			}
+		}
+		for _, p := range preferredPorts {
+			for _, cgo := range []bool{true, false} {
+				if p.matchesWith(a.Path(), contents[0], tags, cgo) && p.matchesWith(b.Path(), contents[1], tags, cgo) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

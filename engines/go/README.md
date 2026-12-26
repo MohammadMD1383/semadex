@@ -20,6 +20,7 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_statements.go` | Handle an ignored error, surround with, unwrap |
 | `golang/semadex_edit.go` | Edits across files, with imports added and dropped |
 | `golang/semadex_move.go`, `server/semadex_move.go` | `workspace/willRenameFiles`: what else changes when a file or folder moves. Imports, package names, qualifiers and relative paths in `go.mod` and `go.work`, also in files for other systems. A move that would not compile is refused with the reason. |
+| `golang/semadex_asm.go` | Renames and moves in what names Go declarations from outside of Go code: assembly for every processor, and `//go:linkname` directives. Where each processor has its own declaration, only the assembly that is built with the renamed one changes |
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
 | `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
