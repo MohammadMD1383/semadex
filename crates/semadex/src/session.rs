@@ -8,7 +8,7 @@ use crate::lsp::Client;
 use crate::plugin::EngineSpec;
 use crate::text;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -201,6 +201,7 @@ impl Session {
         }
         changes.extend(f.seen.keys().filter(|p| !now.contains_key(*p)).map(|p| (p.clone(), 3)));
         changes.sort();
+        let folders = folders_changed(&f.seen, &now);
         f.seen = now;
         for (p, kind) in &changes {
             if *kind == 3 && f.open.remove(p).is_some() {
@@ -209,7 +210,7 @@ impl Session {
                 self.refresh(&mut f, p)?;
             }
         }
-        self.tell_changed(&changes)?;
+        self.tell_changed(&folders.into_iter().chain(changes.iter().cloned()).collect::<Vec<_>>())?;
         drop(f);
         if self.spec.open_changed {
             changes.retain(|(p, _)| self.spec.language_of(p).is_some());
@@ -398,9 +399,46 @@ impl Session {
     }
 }
 
+/// The outermost folders that came or went with their files, with the LSP number of the kind of change.
+/// Engines may remember what is in a folder, and the files in a new one don't tell that it is there.
+fn folders_changed(before: &HashMap<PathBuf, Stamp>, now: &HashMap<PathBuf, Stamp>) -> Vec<(PathBuf, u8)> {
+    fn all(files: &HashMap<PathBuf, Stamp>) -> HashSet<&Path> {
+        let mut folders = HashSet::new();
+        for f in files.keys() {
+            // What is above a known folder is known, too.
+            f.ancestors().skip(1).take_while(|d| folders.insert(*d)).for_each(drop);
+        }
+        folders
+    }
+    let (before, now) = (all(before), all(now));
+    let outermost = |some: &HashSet<&Path>, others: &HashSet<&Path>, kind: u8| -> Vec<(PathBuf, u8)> {
+        let new = |d: &Path| some.contains(d) && !others.contains(d);
+        some.iter().filter(|d| new(d) && !d.parent().is_some_and(new)).map(|d| (d.to_path_buf(), kind)).collect()
+    };
+    // The first files of a project don't make its own folder new.
+    if before.is_empty() || now.is_empty() {
+        return Vec::new();
+    }
+    let mut gone = outermost(&before, &now, 3);
+    gone.retain(|(d, _)| !d.exists());
+    gone.extend(outermost(&now, &before, 1));
+    gone.sort();
+    gone
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_that_come_and_go_are_told_once() {
+        let files = |l: &[&str]| l.iter().map(|p| (PathBuf::from(p), (0, 0, 0, 0))).collect::<HashMap<_, _>>();
+        let before = files(&["/no/app/a.py", "/no/app/parts/b.py", "/no/app/parts/deep/c.py"]);
+        let now = files(&["/no/app/a.py", "/no/app/pieces/b.py", "/no/app/pieces/deep/c.py", "/no/app/pieces/d.py"]);
+        assert_eq!(folders_changed(&before, &now), [("/no/app/parts".into(), 3), ("/no/app/pieces".into(), 1)]);
+        assert_eq!(folders_changed(&now, &now), []);
+        assert_eq!(folders_changed(&files(&[]), &now), []);
+    }
 
     #[test]
     fn what_a_build_writes_is_followed() {
