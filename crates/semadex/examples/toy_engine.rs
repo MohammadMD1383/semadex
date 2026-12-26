@@ -91,7 +91,6 @@ fn parents<'a>(files: &Files, words: &'a [Word], w: &Word) -> Vec<&'a Word> {
     words.iter().filter(|w| w.declares && w.name == parent).collect()
 }
 
-/// Names of one file that nothing declares.
 /// What is wrong with `toy.settings`, which must be empty.
 fn settings() -> Value {
     let path = std::env::current_dir().unwrap_or_default().join("toy.settings");
@@ -103,12 +102,14 @@ fn settings() -> Value {
     json!({format!("file://{}", path.display()): {"kind": "full", "items": [item]}})
 }
 
+/// Names of one file that nothing declares. In files called `soft…` it is only a warning.
 fn problems(words: &[Word], uri: &str) -> Vec<Value> {
+    let severity = if uri.contains("/soft") { 2 } else { 1 };
     let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
     words
         .iter()
         .filter(|w| w.uri == uri && !w.declares && !known(&w.name))
-        .map(|w| json!({"range": w.range(), "severity": 1, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
+        .map(|w| json!({"range": w.range(), "severity": severity, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
         .collect()
 }
 

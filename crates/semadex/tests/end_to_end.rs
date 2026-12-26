@@ -1161,6 +1161,20 @@ fn errors_are_told_in_files_that_still_say_the_old_name() {
 }
 
 #[test]
+fn a_change_tells_the_warnings_it_brings() {
+    let p = Project::new();
+    let plugin = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    std::fs::write(&plugin, text.replace("roots =", "env = { TOY_PLAIN = '1' }\nroots =")).unwrap();
+    p.write("shared.toy", "def lent\n");
+    p.write("soft.toy", "def shared\nuse gone\nuse lent\n");
+    let out = p.ok(&["rename", "shared.toy", "shared.txt", "--apply"]);
+    assert!(out.contains("\nno new errors\n1 new warning:\nsoft.toy:3:5: warning: `lent` is not declared"), "{out}");
+    // Those that were there are no news.
+    assert!(!p.ok(&["rename", "soft.toy:1:shared", "common", "--apply"]).contains("warning"));
+}
+
+#[test]
 fn a_library_is_changed_only_where_one_asks_for_it() {
     let p = Project::new();
     std::fs::create_dir_all(p.root.join("vendor")).unwrap();

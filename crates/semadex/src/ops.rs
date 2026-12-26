@@ -1599,8 +1599,8 @@ impl Call<'_> {
         let itself = |s: &Session| s.client.capabilities["experimental"]["newErrors"] == json!(true);
         let errors = |s: &Session, files: &[PathBuf]| {
             let there = files.iter().filter(|f| of(s, f) && f.exists());
-            let error = |d: &Value| matches!(d["severity"].as_u64(), None | Some(1));
-            there.map(|f| (f.clone(), s.diagnostics(f).unwrap_or_default().into_iter().filter(error).collect())).collect::<Vec<(PathBuf, Vec<Value>)>>()
+            let told = |d: &Value| d["severity"].as_u64().is_none_or(|n| n <= 2);
+            there.map(|f| (f.clone(), s.diagnostics(f).unwrap_or_default().into_iter().filter(told).collect())).collect::<Vec<(PathBuf, Vec<Value>)>>()
         };
         // More files take longer than the answer is worth.
         let compare = self.flag("apply") && files.len() <= 20;
@@ -1615,6 +1615,7 @@ impl Call<'_> {
             return Ok(v);
         }
         let mut new: Option<Vec<Value>> = None;
+        let mut warnings: Vec<Value> = Vec::new();
         // The first engine may read what another writes down of the changed files.
         for (s, before) in engines.iter().zip(before) {
             let found = if itself(s) {
@@ -1628,7 +1629,17 @@ impl Call<'_> {
                     }
                     None => true,
                 };
-                Some(errors(s, &later).into_iter().map(|(f, all)| (f, all.into_iter().filter(&mut is_new).collect())).collect())
+                let after = errors(s, &later);
+                let more = more_warnings(before.iter().flat_map(|(_, all)| all), after.iter().flat_map(|(_, all)| all));
+                let mut found: Vec<(PathBuf, Vec<Value>)> =
+                    after.into_iter().map(|(f, all)| (f, all.into_iter().filter(&mut is_new).collect())).collect();
+                for (f, all) in &mut found {
+                    let (w, e): (Vec<Value>, Vec<Value>) = std::mem::take(all).into_iter().partition(|d| d["severity"] == json!(2));
+                    *all = e;
+                    let w: Vec<Value> = w.into_iter().filter(|d| more.contains(&code_of(d))).collect();
+                    warnings.extend(self.problems(s, f, &w));
+                }
+                Some(found)
             } else {
                 None
             };
@@ -1640,6 +1651,9 @@ impl Call<'_> {
             Some(new) => v["new_errors"] = json!(new),
             None if !compare && !files.is_empty() => v["notices"] = json!(["so many files changed that they weren't looked at for new errors; `check --all` does it"]),
             None => {}
+        }
+        if !warnings.is_empty() {
+            v["new_warnings"] = json!(warnings);
         }
         Ok(v)
     }
@@ -2112,12 +2126,15 @@ impl Call<'_> {
         text += "\n";
         text += &match &done["new_errors"] {
             Value::Null => "not checked, because so many files changed; `semadex check` does it".to_owned(),
-            new => crate::render::text("rename", &json!({"moved": [], "applied": true, "new_errors": new})),
+            new => crate::render::text("rename", &json!({"moved": [], "applied": true, "new_errors": new, "new_warnings": done["new_warnings"]})),
         };
         v["text"] = json!(text.trim_end());
         if v["data"].is_object() {
             v["data"]["applied"] = json!(true);
             v["data"]["new_errors"] = done["new_errors"].clone();
+            if !done["new_warnings"].is_null() {
+                v["data"]["new_warnings"] = done["new_warnings"].clone();
+            }
         }
         Ok(())
     }
@@ -2217,6 +2234,15 @@ fn empty(v: &Value) -> bool {
 }
 
 /// The name of a check, which some engines give as a number.
+/// The kinds of warnings that there are more of than before. One that was there may only say another name now.
+fn more_warnings<'a>(before: impl Iterator<Item = &'a Value>, after: impl Iterator<Item = &'a Value>) -> HashSet<String> {
+    let mut n: HashMap<String, i64> = HashMap::new();
+    let of = |d: &&Value| d["severity"] == json!(2);
+    before.filter(of).for_each(|d| *n.entry(code_of(d)).or_default() -= 1);
+    after.filter(of).for_each(|d| *n.entry(code_of(d)).or_default() += 1);
+    n.into_iter().filter(|(_, n)| *n > 0).map(|(code, _)| code).collect()
+}
+
 fn code_of(d: &Value) -> String {
     match &d["code"] {
         Value::Number(n) => n.to_string(),

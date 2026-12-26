@@ -242,6 +242,10 @@ pub fn text(op: &str, v: &Value) -> String {
                     };
                     new.iter().for_each(|p| problem(p, &mut o));
                 }
+                if let Some(new) = v["new_warnings"].as_array() {
+                    let _ = writeln!(o, "{}:", several(new.len() as u64, "new warning"));
+                    new.iter().for_each(|p| problem(p, &mut o));
+                }
             } else {
                 let _ = writeln!(o, "{}{n} files would change; --apply writes them", s(v, "diff"));
             }
