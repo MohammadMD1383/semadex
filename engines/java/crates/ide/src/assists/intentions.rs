@@ -13,7 +13,7 @@ use syntax::{
 use super::{fixes::import_for, Assist, AssistCtx, AssistKind};
 
 fn cursor_token(ctx: &AssistCtx<'_>) -> Option<SyntaxToken> {
-    match ctx.root.token_at_offset(ctx.range.start()) {
+    match syntax::algo::token_at_offset(&ctx.root, ctx.range.start()) {
         syntax::TokenAtOffset::None => None,
         syntax::TokenAtOffset::Single(t) => Some(t),
         // 两个 token 的交界处：优先非空白的那个

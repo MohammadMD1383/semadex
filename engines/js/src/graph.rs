@@ -3,6 +3,7 @@
 
 pub mod parse;
 mod roots;
+pub use roots::sources;
 pub use roots::is_config;
 
 pub use parse::{Export, TESTS, Wanted, When, is_mixed, script_ranges};
@@ -22,6 +23,8 @@ pub struct Link {
     pub wanted: Vec<Wanted>,
     pub line: usize,
     pub when: When,
+    /// A text in the code names the file.
+    text: bool,
 }
 
 /// An export that stands for one of another file. Without a name: all of them.
@@ -45,6 +48,8 @@ pub struct File {
     pub code: bool,
     /// The first is what runs when the file is loaded.
     pub units: Vec<Unit>,
+    /// The packages it imports from elsewhere, with the line, and whether only types.
+    pub outside: Vec<(String, usize, bool)>,
 }
 
 pub struct Unit {
@@ -107,13 +112,26 @@ pub fn resolve(root: &Path, dir: &Path, from: &str) -> Option<PathBuf> {
     };
     // Node's own modules are declared in one package.
     let node = || folders().map(|d| d.join(format!("node_modules/@types/node/{from}.d.ts"))).find(|f| f.is_file());
-    find(from).or_else(node)
+    let is_declared = |f: &Path| f.to_str().is_some_and(|f| [".d.ts", ".d.mts", ".d.cts"].iter().any(|x| f.ends_with(x)));
+    match find(from) {
+        // `exports` that forget the declarations hide them from newer settings, but not from people.
+        Some(f) if !is_declared(&f) => {
+            let types = || {
+                let package = f.ancestors().find(|d| d.ends_with(Path::new("node_modules").join(from)))?;
+                let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+                let named = package.join(json["types"].as_str().or(json["typings"].as_str())?);
+                [named.clone(), named.with_extension("d.ts"), named.join("index.d.ts")].into_iter().find(|f| f.is_file())
+            };
+            Some(types().unwrap_or(f))
+        }
+        found => found.or_else(node),
+    }
 }
 
 pub const SOURCES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// Without `.` and `..`, as the disk would find it if nothing is a link.
-fn plain(p: &Path) -> PathBuf {
+pub fn plain(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -176,6 +194,14 @@ pub fn is_test_name(p: &Path) -> bool {
     name.to_str().is_some_and(|n| [".test", ".spec", "-test", "_test", "-spec"].iter().any(|t| n.ends_with(t)))
 }
 
+/// `@a/b` of `@a/b/c`, or `node:fs`.
+fn package_named(from: &str) -> Option<String> {
+    let parts = if from.starts_with('@') { 2 } else { 1 };
+    let name: Vec<&str> = from.split('/').take(parts).collect();
+    let fine = |c: char| c.is_ascii_alphanumeric() || "-_.:~@".contains(c);
+    (!from.starts_with(['.', '/', '#']) && name.len() == parts && name.iter().all(|n| !n.is_empty() && *n != "@" && n.chars().all(fine))).then(|| name.join("/"))
+}
+
 impl Unit {
     fn of(u: parse::Unit, links: Vec<(usize, Wanted, bool)>) -> Unit {
         Unit { name: u.name, exports: u.exports, lines: u.lines, hash: u.hash, here: u.here, links }
@@ -213,6 +239,7 @@ impl Graph {
             test: p.tests || is_test_name(path),
             code: true,
             units: Vec::new(),
+            outside: Vec::new(),
         };
         let files = paths.iter().zip(&parsed).map(|(f, p)| file(f, p)).collect();
         let mut g = Graph { files, root: root.to_owned(), index, packages };
@@ -256,22 +283,26 @@ impl Graph {
                     g.target(&dir, from, found)
                 })
             };
-            let (mut links, mut passes) = (Vec::new(), Vec::new());
+            let (mut links, mut passes, mut outside) = (Vec::new(), Vec::new(), Vec::new());
             for Import { from, wanted, line, when, require, .. } in parsed.imports {
                 if let Some(target) = target(self, &from, require) {
-                    links.push(Link { target, wanted, line, when });
+                    links.push(Link { target, wanted, line, when, text: false });
+                } else {
+                    outside.extend(package_named(&from).map(|p| (p, line, when == When::Never)));
                 }
             }
             for Passed { name, wanted, from, line, at_load } in parsed.passed {
                 if let Some(target) = target(self, &from, false) {
                     passes.push(Pass { name, wanted, target, line, at_load });
+                } else {
+                    outside.extend(package_named(&from).map(|p| (p, line, !at_load)));
                 }
             }
             let config = roots::is_config(&path);
             for (s, mocked) in parsed.strings {
                 let wanted = vec![if mocked { Wanted::Nothing } else { Wanted::All }];
                 let files = self.named(&dir, &s, config);
-                links.extend(files.into_iter().filter(|t| *t != i).map(|target| Link { target, wanted: wanted.clone(), line: 1, when: When::Later }));
+                links.extend(files.into_iter().filter(|t| *t != i).map(|target| Link { target, wanted: wanted.clone(), line: 1, when: When::Later, text: true }));
             }
             let mut units = Vec::new();
             for mut u in parsed.units {
@@ -286,7 +317,7 @@ impl Graph {
                 units.push(Unit::of(u, links));
             }
             let f = &mut self.files[i];
-            (f.links, f.passes, f.exports, f.common, f.units) = (links, passes, parsed.exports, parsed.common, units);
+            (f.links, f.passes, f.exports, f.common, f.units, f.outside) = (links, passes, parsed.exports, parsed.common, units, outside);
         }
     }
 
@@ -313,7 +344,7 @@ impl Graph {
             return Some(i);
         }
         let i = self.files.len();
-        self.files.push(File { path: p.clone(), links: Vec::new(), exports: Vec::new(), passes: Vec::new(), common: false, test: false, code: false, units: vec![Unit::of(parse::Unit::default(), Vec::new())] });
+        self.files.push(File { path: p.clone(), links: Vec::new(), exports: Vec::new(), passes: Vec::new(), common: false, test: false, code: false, units: vec![Unit::of(parse::Unit::default(), Vec::new())], outside: Vec::new() });
         self.index.insert(p, i);
         Some(i)
     }
@@ -343,6 +374,11 @@ impl Graph {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Whether a folder, named from the root, has a package.json.
+    pub fn is_package(&self, folder: &str) -> bool {
+        self.packages.dir_of(&self.root.join(folder)).is_some_and(|d| d == self.root.join(folder))
     }
 
     pub fn at(&self, path: &Path) -> Option<usize> {
@@ -452,6 +488,13 @@ impl Graph {
         let f = &self.files[i];
         let links = f.links.iter().filter(|l| l.when == When::First).map(|l| (l.target, l.line));
         links.chain(f.passes.iter().filter(|p| p.at_load).map(|p| (p.target, p.line)))
+    }
+
+    /// Every import of another file of the project, with its line.
+    pub fn uses(&self, i: usize) -> impl Iterator<Item = (usize, usize, When)> + '_ {
+        let f = &self.files[i];
+        let links = f.links.iter().filter(|l| !l.text).map(|l| (l.target, l.line, l.when));
+        links.chain(f.passes.iter().map(|p| (p.target, p.line, if p.at_load { When::First } else { When::Never })))
     }
 
     /// The files that pass an export on by its name, by where it is.

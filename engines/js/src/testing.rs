@@ -467,7 +467,7 @@ pub fn command(root: &Path, r: &Runner, files: &[PathBuf]) -> Result<Command, Va
 }
 
 /// Runs tests. With `counts` the runner puts there how often each line ran.
-pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, limit: Duration, counts: Option<&Path>) -> Result<Ran, Value> {
+pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, limit: Duration, counts: Option<(&Path, &[String])>) -> Result<Ran, Value> {
     let dir = std::env::temp_dir().join(format!("semadex-tests-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::create_dir_all(&dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
     let report = dir.join("report");
@@ -484,7 +484,7 @@ pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>
         Kind::Node => c.args(["--test", &format!("--test-reporter={}", reporter.display()), &format!("--test-reporter-destination={to}")]).args(&r.flags),
         Kind::Deno => c.args(["test", "--no-prompt", &format!("--junit-path={to}")]).args(&r.flags),
     };
-    if let Some(d) = counts {
+    if let Some((d, of)) = counts {
         let to = d.display();
         match r.kind {
             // Limits for the whole project say nothing about some of its tests.
@@ -493,6 +493,17 @@ pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>
             Kind::Deno => c.arg(format!("--coverage={to}")),
             Kind::Mocha | Kind::Node => c.env("NODE_V8_COVERAGE", d),
         };
+        // What the project leaves out would look as if no test ran it.
+        match r.kind {
+            _ if of.is_empty() => {}
+            Kind::Vitest => {
+                c.args(of.iter().map(|g| format!("--coverage.include={g}"))).arg("--coverage.exclude=**/node_modules/**");
+            }
+            Kind::Jest => {
+                c.args(of.iter().map(|g| format!("--collectCoverageFrom={g}"))).arg("--coveragePathIgnorePatterns=/node_modules/");
+            }
+            Kind::Deno | Kind::Mocha | Kind::Node => {}
+        }
     }
     if let Some(p) = pattern {
         match r.kind {

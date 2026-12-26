@@ -350,7 +350,7 @@ pub(crate) fn matching_brace(root: &SyntaxNode, offset: TextSize) -> Option<Text
         (SyntaxKind::L_PAREN, SyntaxKind::R_PAREN),
         (SyntaxKind::L_BRACK, SyntaxKind::R_BRACK),
     ];
-    let token = root.token_at_offset(offset).find(|t| {
+    let token = syntax::algo::token_at_offset(root, offset).find(|t| {
         PAIRS
             .iter()
             .any(|(open, close)| t.kind() == *open || t.kind() == *close)

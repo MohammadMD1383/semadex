@@ -25,7 +25,7 @@ impl Problems {
         // One that semadex made up is on no disk.
         let own = config.is_file();
         let Some(config) = own.then_some(config).or_else(|| above(file, e.root())) else { return };
-        if !config.starts_with(e.root()) || !self.seen.insert(config.clone()) {
+        if !config.starts_with(e.root()) || crate::uncovered::is_sample(e.root(), &config) || !self.seen.insert(config.clone()) {
             return;
         }
         let version = config.parent().and_then(compat::version);
@@ -50,8 +50,9 @@ impl Problems {
     }
 
     /// As `relatedDocuments` of an answer.
-    pub fn related(self) -> Value {
-        let reports = self.by_file.into_iter().map(|(path, items)| (text::uri(&path), json!({"kind": "full", "items": items})));
+    pub fn related(mut self, e: &Engine) -> Value {
+        self.by_file.iter_mut().for_each(|(path, items)| crate::absent::forgive(e, path, items));
+        let reports = self.by_file.into_iter().filter(|(_, items)| !items.is_empty()).map(|(path, items)| (text::uri(&path), json!({"kind": "full", "items": items})));
         reports.collect::<serde_json::Map<_, _>>().into()
     }
 }

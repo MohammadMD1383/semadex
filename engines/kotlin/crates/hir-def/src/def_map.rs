@@ -183,7 +183,14 @@ pub fn visible_top_level(
     // The first library on the classpath that declares the name has it —
     // found without ordering them all; when its declarations don't have
     // the name after all, the next ones, in order.
-    let declaring = |library_package: LibraryPackage| library_package.declares(db, name);
+    // semadex: the JDK read may be newer than the one this code is for.
+    let older_release = crate::jdk_release::older_release(db, from);
+    let declaring = |library_package: LibraryPackage| {
+        library_package.declares(db, name)
+            && older_release.is_none_or(|release| {
+                crate::jdk_release::declares_at(db, release, library_package, name)
+            })
+    };
     let mut count = 0;
     let first = first_classpath_package(db, from, package, |library_package| {
         let declares = declaring(library_package);

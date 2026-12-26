@@ -184,9 +184,7 @@ pub(crate) fn statement_templates(acc: &mut Completions, ctx: &CompletionContext
     }
 
     // 所在方法的形参（按声明顺序）
-    let method = ctx
-        .original_root
-        .token_at_offset(ctx.offset)
+    let method = syntax::algo::token_at_offset(&ctx.original_root, ctx.offset)
         .left_biased()
         .and_then(|t| t.parent_ancestors().find_map(ast::MethodDecl::cast));
     if let Some(method) = &method {

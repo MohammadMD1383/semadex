@@ -292,6 +292,19 @@ mod tests {
         node
     }
 
+    #[test]
+    fn the_quick_lookup_by_position_finds_what_rowan_finds() {
+        for text in ["", " ", "class A { int é = 1; /* x */ void f() {} }\n", "class { ("] {
+            let node = CompilationUnit::parse(text).syntax_node();
+            for offset in 0..=text.len() as u32 {
+                let offset = TextSize::from(offset);
+                let slow: Vec<_> = node.token_at_offset(offset).collect();
+                let quick: Vec<_> = algo::token_at_offset(&node, offset).collect();
+                assert_eq!(slow, quick, "{offset:?} in {text:?}");
+            }
+        }
+    }
+
     fn check_lossless(text: &str) {
         let parse = CompilationUnit::parse(text);
         assert_eq!(parse.syntax_node().text().to_string(), text);

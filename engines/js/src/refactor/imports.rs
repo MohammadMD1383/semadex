@@ -4,6 +4,7 @@
 
 use super::moving::{canonical, clause_of, has_package, module_of, package, specifier, specifiers, style};
 use super::{Edit, File, bytes, fixes};
+use crate::text;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tsrs_ast::{self as ast, Kind, Node};
@@ -104,7 +105,7 @@ pub fn usual(f: &File, name: &str) -> Option<Way> {
 }
 
 pub fn edit(f: &File, name: &str, way: &Way, types: bool) -> Edit {
-    let statements = f.file.statements().nodes();
+    let statements = f.statements();
     let imports: Vec<P<Node>> = statements.iter().copied().filter(|s| clause_of(*s).is_some()).collect();
     let same = |s: &&P<Node>| module_of(**s).is_some_and(|m| m.text() == way.module);
     let only_types = |s: P<Node>| clause_of(s).is_some_and(ast::is_type_only_import_declaration);
@@ -147,6 +148,134 @@ pub fn edit(f: &File, name: &str, way: &Way, types: bool) -> Edit {
     }
 }
 
+/// Takes out what can't be right for the place it is offered at, and brings in names through their
+/// module where a file may only `import x = require(..)`.
+pub fn right(f: &mut File, uri: &str, problems: &Value, offered: &mut Vec<Value>) {
+    let place = |f: &File, a: &Value| {
+        let d = a["diagnostics"].as_array().and_then(|l| l.first()).or_else(|| problems.as_array()?.first())?;
+        fixes::at(f, &bytes(f.text, &d["range"])).filter(|n| n.kind() == Kind::Identifier)
+    };
+    let whole = |a: &Value, name: &str| new_texts(a).any(|t| t.contains(&format!("import {name} = require(")));
+    let mut through = false;
+    let found = std::mem::take(offered);
+    for a in found {
+        let title = a["title"].as_str().unwrap_or("");
+        let importing = title.starts_with("Add import from ") || title.starts_with("Update import from ");
+        let Some(n) = place(f, &a) else {
+            offered.push(a);
+            continue;
+        };
+        let name = n.text();
+        if importing && ast::is_write_access(n) {
+            continue;
+        }
+        let module = title.split('"').nth(1).unwrap_or("");
+        if !importing || !whole(&a, name) || alias(module) == name {
+            offered.push(a);
+            continue;
+        }
+        through = true;
+        if n.parent().is_some_and(|p| p.kind() == Kind::ShorthandPropertyAssignment) {
+            continue;
+        }
+        let known = f.statements().into_iter().find(|s| {
+            let of = |s: &P<Node>| Some(s.as_import_equals_declaration().module_reference).filter(|r| r.kind() == Kind::ExternalModuleReference)?.expression();
+            s.kind() == Kind::ImportEqualsDeclaration && of(s).is_some_and(|m| m.text() == module)
+        });
+        let known = known.and_then(|s| s.name()).map(|n| n.text().to_owned());
+        let mut b = json!({"title": format!("Use `{}.{name}`", known.clone().unwrap_or_else(|| alias(module))), "kind": "quickfix", "diagnostics": a["diagnostics"]});
+        let mut edits = vec![Edit { at: f.start(n)..f.start(n), text: format!("{}.", known.clone().unwrap_or_else(|| alias(module))) }];
+        if known.is_none() {
+            if text::mentions(f.text, &alias(module)).any(|i| !f.text[..i].ends_with(['/', '\'', '"'])) {
+                continue;
+            }
+            b["title"] = json!(format!("Add import from \"{module}\" and use `{}.{name}`", alias(module)));
+            let line = new_texts(&a).next().unwrap_or("").replace(&format!("import {name} ="), &format!("import {} =", alias(module)));
+            let at = a["edit"]["changes"][uri][0]["range"].clone();
+            let at = bytes(f.text, &at);
+            edits.insert(0, Edit { at, text: line });
+        }
+        b["edit"] = super::changes(f, uri, edits);
+        let first = if known.is_some() { 0 } else { offered.len() };
+        offered.insert(first, b);
+    }
+    if through {
+        offered.retain(|a| a["title"] != "Add all missing imports");
+    }
+}
+
+/// tsrs writes imports with `;` and four spaces, whatever the file has. It also takes
+/// `import type {} from ".."` for unused, which brings in what a package declares for all.
+pub fn as_written_here(f: &File, uri: &str, actions: &mut [Value]) {
+    for a in actions {
+        let organizing = a["kind"].as_str().is_some_and(|k| k.starts_with("source.organizeImports"));
+        if !organizing && !a["title"].as_str().is_some_and(|t| t.contains(" import from ") || t.contains(" missing imports")) {
+            continue;
+        }
+        let Some(edits) = a["edit"]["changes"][uri].as_array_mut() else { continue };
+        for e in edits.iter_mut() {
+            let Some(text) = e["newText"].as_str() else { continue };
+            let line = |l: &str| {
+                let l = match l.strip_prefix("    ") {
+                    Some(rest) if !rest.starts_with(' ') => format!("{}{rest}", f.unit),
+                    _ => l.to_owned(),
+                };
+                let ends = l.trim_end().strip_suffix(';').filter(|b| f.semi.is_empty() && b.ends_with(['"', '\'', ')', '}']) && l.trim_start().starts_with(['i', 'e', '}']));
+                ends.map_or(l.clone(), |b| format!("{b}{}", &l[l.trim_end().len()..]))
+            };
+            let text: Vec<String> = text.split('\n').map(line).collect();
+            e["newText"] = json!(text.join("\n"));
+        }
+        if !organizing {
+            continue;
+        }
+        // Nobody asked for another order of what the file exports.
+        let exports: Vec<_> = f.statements().iter().filter(|s| s.kind() == Kind::ExportDeclaration).map(|s| f.start(*s)..f.end(*s)).collect();
+        edits.retain(|e| {
+            let at = bytes(f.text, &e["range"]);
+            !exports.iter().any(|x| at.contains(&x.start) || x.contains(&at.start))
+        });
+        let empty = |s: &P<Node>| {
+            let clause = clause_of(*s)?;
+            let bindings = clause.as_import_clause().named_bindings.filter(|b| b.kind() == Kind::NamedImports)?;
+            (clause.name().is_none() && bindings.as_named_imports().elements.nodes().is_empty()).then_some(*s)
+        };
+        for s in f.statements().iter().filter_map(empty) {
+            let Some(i) = edits.iter().position(|e| bytes(f.text, &e["range"]).contains(&f.start(s))) else { continue };
+            match edits[i]["newText"].as_str() {
+                None | Some("") => _ = edits.remove(i),
+                Some(text) => edits[i]["newText"] = json!(format!("{}\n{text}", f.slice(s))),
+            }
+        }
+    }
+}
+
+fn new_texts(a: &Value) -> impl Iterator<Item = &str> {
+    let files = a["edit"]["changes"].as_object().into_iter().flat_map(|c| c.values());
+    files.filter_map(Value::as_array).flatten().filter_map(|e| e["newText"].as_str())
+}
+
+/// What to call a module: `reactRedux` for `react-redux`.
+fn alias(module: &str) -> String {
+    match module {
+        "react" => return "React".into(),
+        "react-dom" => return "ReactDOM".into(),
+        _ => {}
+    }
+    let last = module.trim_end_matches("/index.js").rsplit('/').next().unwrap_or(module);
+    let last = [".js", ".cjs", ".ts", ".cts", ".json"].iter().find_map(|e| last.strip_suffix(e)).unwrap_or(last);
+    let last = last.rsplit(':').next().unwrap_or(last);
+    let mut out = String::new();
+    for word in last.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').filter(|w| !w.is_empty()) {
+        let mut letters = word.chars();
+        match letters.next() {
+            Some(first) if !out.is_empty() => out.extend(first.to_uppercase().chain(letters)),
+            _ => out.push_str(word),
+        }
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) { format!("_{out}") } else { out }
+}
+
 /// Puts the usual import of each unknown name in front of what tsrs offers.
 pub fn first(f: &mut File, uri: &str, problems: &Value, offered: &mut Vec<Value>) {
     let here = PathBuf::from(f.file.file_name());
@@ -170,7 +299,8 @@ pub fn first(f: &mut File, uri: &str, problems: &Value, offered: &mut Vec<Value>
             continue;
         }
         // Old modules use `require`.
-        if f.js && f.file.common_js_module_indicator().is_some() {
+        let whole = f.statements().iter().any(|s| s.kind() == Kind::ImportEqualsDeclaration && s.as_import_equals_declaration().module_reference.kind() == Kind::ExternalModuleReference);
+        if f.js && f.file.common_js_module_indicator().is_some() || whole {
             continue;
         }
         let in_type = ast::is_part_of_type_node(n) || n.parent().is_some_and(|p| matches!(p.kind(), Kind::TypeReference | Kind::QualifiedName | Kind::ExpressionWithTypeArguments));

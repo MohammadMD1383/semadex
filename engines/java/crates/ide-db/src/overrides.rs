@@ -115,11 +115,11 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
             continue;
         };
         let class_subst = Subst::for_class(db, platform, owner, args);
-        for (idx, candidate) in owner_data.methods.iter().enumerate() {
-            if candidate.is_constructor
-                || candidate.name != *src.name
-                || candidate.params.len() != src.params.len()
-            {
+        for idx in hir::methods_named(db, owner, src.name.as_str()) {
+            let Some(candidate) = owner_data.methods.get(idx as usize) else {
+                continue;
+            };
+            if candidate.params.len() != src.params.len() {
                 continue;
             }
             // 泛型方法只和类型参数个数相同的泛型方法比较（类型参数按位置对应）；非泛型方法
@@ -147,10 +147,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
             if super_rank == 0 || (super_rank == 1 && !same_package) {
                 continue;
             }
-            let candidate_id = MethodId {
-                class: owner,
-                idx: idx as u32,
-            };
+            let candidate_id = MethodId { class: owner, idx };
             let mut subst = class_subst.clone();
             if own_generic {
                 if let Some(method) = src.method {

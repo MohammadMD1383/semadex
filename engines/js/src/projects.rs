@@ -1,6 +1,7 @@
 //! Which files belong to which tsconfig.json, and which of those projects are loaded.
 
 use crate::compat::{Configs, WithAdded};
+use crate::sources::WithSources;
 use crate::uncovered::{self, Added};
 use crate::pnp::{self, WithPackages};
 use crate::{renamed, text};
@@ -17,7 +18,7 @@ const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 const CONFIGS: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 
 pub fn file_system() -> Arc<dyn FS> {
-    Arc::new(Configs(Arc::new(WithAdded(disk()))))
+    Arc::new(Configs(Arc::new(WithSources(Arc::new(WithAdded(disk()))))))
 }
 
 /// The disk, with TypeScript's own declarations and the packages that Yarn keeps in archives.
@@ -57,6 +58,8 @@ pub struct Projects {
     components: Vec<PathBuf>,
     /// The configs that the last look at the disk gave another content.
     changed: Vec<PathBuf>,
+    /// The names of the packages in the repository.
+    packages: Option<Vec<String>>,
     /// Names whose projects are all loaded.
     done: HashSet<(String, bool)>,
     /// What is wrong with a config.
@@ -92,7 +95,7 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
     parsed?.parsed_config.compiler_options
 }
 
-fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
+fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Vec<String>) {
     let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
     let (mut packages, mut denos) = (Vec::new(), Vec::new());
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
@@ -127,9 +130,11 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
         configs.extend(config.references.iter().cloned());
         read.insert(c, config);
     }
-    let mut added = uncovered::add(&mut files, &read, read_config);
+    let mut added = uncovered::add(root, &mut files, &read, read_config);
     added.texts.extend(made.into_iter().map(|(p, t)| (p.to_string_lossy().into_owned(), t)));
-    (files, added, components)
+    let name = |d: &PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(d.join("package.json")).ok()?).ok()?["name"].as_str().map(str::to_owned);
+    let names = packages.iter().filter_map(name).filter(|n| !n.is_empty()).collect();
+    (files, added, components, names)
 }
 
 fn mentions(text: &str, word: &str, whole: bool) -> bool {
@@ -140,11 +145,41 @@ fn mentions(text: &str, word: &str, whole: bool) -> bool {
     text::mentions(text, word).next().is_some()
 }
 
+/// The modules that a text imports, or may import.
+fn imported(text: &str) -> impl Iterator<Item = &str> {
+    let after = ["from", "import", "require"].into_iter().flat_map(move |w| text.match_indices(w).map(move |(i, _)| &text[i + w.len()..]));
+    after.filter_map(|rest| {
+        let rest = rest.trim_start().trim_start_matches('(').trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        rest[1..].split(quote).next().filter(|m| !m.contains('\n'))
+    })
+}
+
+fn is_there(at: &Path) -> bool {
+    let known = |e: &&str| EXTENSIONS.contains(e) || matches!(*e, "vue" | "svelte" | "astro" | "json");
+    let name = at.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let bare = name.rsplit_once('.').filter(|(_, e)| known(e)).map(|(n, _)| at.with_file_name(n));
+    let with = |p: &Path| EXTENSIONS.iter().any(|e| p.with_file_name(format!("{}.{e}", p.file_name().and_then(|n| n.to_str()).unwrap_or(""))).exists());
+    at.exists() || with(at) || bare.is_some_and(|b| with(&b))
+}
+
 impl Projects {
+    /// Whether a file has nothing to do with the rest of the repository: it is in no project and
+    /// imports nothing from here. The test data of formatters and compilers has thousands of these.
+    fn is_alone(&self, root: &Path, file: &Path, text: &str) -> bool {
+        if self.files.as_ref().and_then(|f| f.get(file)).is_none_or(|owners| !owners.is_empty()) || text.contains("<reference") {
+            return false;
+        }
+        let dir = file.parent().unwrap_or(root);
+        let ours = |m: &str| self.packages.iter().flatten().any(|p| m.strip_prefix(p.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')));
+        !imported(text).any(|m| if m.starts_with('.') { is_there(&dir.join(m)) } else { m.starts_with(['#', '/', '$']) || m.contains("${") || ours(m) })
+    }
+
     fn known(&mut self, root: &Path) -> &HashMap<PathBuf, Vec<PathBuf>> {
         self.files.get_or_insert_with(|| {
-            let (files, added, components) = scan(root);
+            let (files, added, components, packages) = scan(root);
             self.components = components;
+            self.packages = Some(packages);
             let before = crate::compat::replace(added.clone());
             self.changed.extend(before.changes(&added).into_iter().map(PathBuf::from));
             files
@@ -182,20 +217,50 @@ impl Projects {
         std::mem::take(&mut self.changed)
     }
 
-    /// Files that contain `word` and whose project is not loaded yet, in a stable order.
-    pub fn mentioning(&mut self, root: &Path, word: &str, whole: bool) -> Vec<PathBuf> {
-        if !self.done.insert((word.to_owned(), whole)) {
+    /// Files that contain `word` and whose project is not loaded yet, in a stable order. Those
+    /// that nothing connects to other files count only if `alone`.
+    pub fn mentioning(&mut self, root: &Path, word: &str, whole: bool, alone: bool) -> Vec<PathBuf> {
+        // The second is a key that no name can have.
+        if self.done.contains(&(format!("alone {word}"), whole)) || !self.done.insert((if alone { format!("alone {word}") } else { word.to_owned() }, whole)) {
             return Vec::new();
         }
         self.known(root);
         let files = self.files.as_ref().expect("just looked");
         let open = files.iter().filter(|(_, owners)| !owners.iter().any(|o| self.loaded.contains(o)));
         let mut out: Vec<PathBuf> = open
-            .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole)))
+            .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole) && (alone || !self.is_alone(root, f, &t))))
             .map(|(f, _)| f.clone())
             .collect();
         out.sort();
         out
+    }
+
+    /// A file of the largest project, if none is loaded. It knows the libraries.
+    pub fn largest(&mut self, root: &Path) -> Option<PathBuf> {
+        self.known(root);
+        if !self.loaded.is_empty() {
+            return None;
+        }
+        let mut sizes: HashMap<&PathBuf, (usize, &PathBuf)> = HashMap::new();
+        for (f, owners) in self.files.iter().flatten() {
+            for o in owners {
+                let (n, first) = sizes.entry(o).or_insert((0, f));
+                *n += 1;
+                *first = f.min(first);
+            }
+        }
+        sizes.into_iter().max_by_key(|(o, (n, _))| (*n, std::cmp::Reverse(*o))).map(|(_, (_, f))| f.clone())
+    }
+
+    /// Names in the source files that have these words in this order.
+    pub fn names_like(&mut self, root: &Path, words: &[String]) -> Vec<String> {
+        self.known(root);
+        let mut out = std::collections::BTreeSet::new();
+        for text in self.files.iter().flat_map(HashMap::keys).filter_map(|f| std::fs::read_to_string(f).ok()) {
+            let names = text.split(|c: char| !text::is_name_char(c)).filter(|n| !n.is_empty() && n.len() < 100);
+            out.extend(names.filter(|n| !out.contains(*n) && crate::search::has_words(n, words)).map(str::to_owned).collect::<Vec<_>>());
+        }
+        out.into_iter().take(50).collect()
     }
 
     /// Files of projects that are not loaded yet and that know the export `word` by another name.
@@ -219,8 +284,15 @@ impl Projects {
             return Vec::new();
         }
         let known = |t: &str| others.names.iter().any(|n| mentions(t, n, true)) || renamed::imports(t, &others.modules);
-        let mut out: Vec<PathBuf> = open.into_iter().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| known(&t))).cloned().collect();
+        let mut out: Vec<PathBuf> = open.into_iter().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| known(&t) && !self.is_alone(root, f, &t))).cloned().collect();
         out.sort();
+        out
+    }
+
+    /// Every source file that contains the name `word` and can have it from another file.
+    pub fn connected(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
+        let mut out = self.all_mentioning(root, word);
+        out.retain(|f| !std::fs::read_to_string(f).is_ok_and(|t| self.is_alone(root, f, &t)));
         out
     }
 
@@ -313,6 +385,29 @@ mod tests {
     }
 
     #[test]
+    fn test_data_is_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |p: &str, t: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, t).unwrap();
+            p
+        };
+        write("package.json", r#"{"name": "own"}"#);
+        write("a.js", "exports.name = 1");
+        write("tsconfig.json", r#"{"compilerOptions": {"allowJs": true}, "include": ["a.js"], "exclude": ["b", "c", "t"]}"#);
+        let near = write("b/near.js", "import { name } from '../a'");
+        let named = write("c/named.js", "const { name } = require( `own/a` )");
+        write("t/alone.js", "export const name = 1");
+        write("t/gone.js", "import { name } from './gone/away'; import name from \"react\"");
+        let mut p = Projects::default();
+        assert_eq!(p.connected(&root, "name"), [root.join("a.js"), near.clone(), named.clone()]);
+        assert_eq!(p.mentioning(&root, "name", true, false), [root.join("a.js"), near, named]);
+        assert_eq!(p.mentioning(&root, "name", true, true).len(), 5);
+    }
+
+    #[test]
     fn files_know_their_configs_and_references_are_followed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -327,11 +422,11 @@ mod tests {
         let inside = write("src/a.ts", "export const name = 1");
         let outside = write("test/a.ts", "name");
         let mut p = Projects::default();
-        assert_eq!(p.mentioning(&root, "name", true), [inside.clone(), outside.clone()]);
+        assert_eq!(p.mentioning(&root, "name", true, true), [inside.clone(), outside.clone()]);
         assert_eq!(p.owners(&inside), std::slice::from_ref(&app));
         assert_eq!(p.owners(&outside), [root.join("tsconfig.semadex.json")]);
         assert!(p.covered(&root)[&root.join("tsconfig.semadex.json")].contains(&outside) && has_config_above(&outside, &root) && config.exists());
-        assert!(p.mentioning(&root, "name", true).is_empty(), "asked before");
+        assert!(p.mentioning(&root, "name", true, true).is_empty(), "asked before");
         p.loaded(&app);
         assert!(p.is_loaded(&inside) && !p.is_loaded(&outside));
     }

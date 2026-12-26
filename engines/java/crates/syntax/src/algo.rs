@@ -1,8 +1,27 @@
 //! 语法树上的通用小算法。
 
-use rowan::{TextRange, TextSize};
+use rowan::{NodeOrToken, TextRange, TextSize, TokenAtOffset};
 
 use crate::{AstNode, SyntaxKind, SyntaxNode, SyntaxToken};
+
+/// semadex: rowan's `token_at_offset` without its walk over every child, which is slow where a class
+/// has thousands of members.
+pub fn token_at_offset(syntax: &SyntaxNode, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
+    let whole = syntax.text_range();
+    let one = TextSize::from(1);
+    let at = |start: TextSize| match syntax.covering_element(TextRange::at(start, one)) {
+        NodeOrToken::Token(token) => Some(token),
+        NodeOrToken::Node(_) => None,
+    };
+    let left = (offset > whole.start() && offset <= whole.end()).then(|| at(offset - one));
+    let right = (offset >= whole.start() && offset < whole.end()).then(|| at(offset));
+    match (left.flatten(), right.flatten()) {
+        (Some(left), Some(right)) if left == right => TokenAtOffset::Single(left),
+        (Some(left), Some(right)) => TokenAtOffset::Between(left, right),
+        (Some(token), None) | (None, Some(token)) => TokenAtOffset::Single(token),
+        (None, None) => TokenAtOffset::None,
+    }
+}
 
 /// 偏移处的 token；落在两个 token 之间时取 `priority` 较高的那个。
 pub fn pick_token(
@@ -10,8 +29,7 @@ pub fn pick_token(
     offset: TextSize,
     priority: impl Fn(SyntaxKind) -> u32,
 ) -> Option<SyntaxToken> {
-    syntax
-        .token_at_offset(offset)
+    token_at_offset(syntax, offset)
         .max_by_key(|t| priority(t.kind()))
 }
 
@@ -78,7 +96,7 @@ pub fn prev_non_trivia_token(token: &SyntaxToken) -> Option<SyntaxToken> {
 
 /// 偏移之前（含紧贴偏移）的最后一个非空白 token。
 pub fn non_trivia_token_before(syntax: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
-    let token = match syntax.token_at_offset(offset) {
+    let token = match token_at_offset(syntax, offset) {
         rowan::TokenAtOffset::None => return None,
         rowan::TokenAtOffset::Single(t) => t,
         rowan::TokenAtOffset::Between(left, _) => left,

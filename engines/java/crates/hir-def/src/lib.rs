@@ -63,8 +63,9 @@ pub use crate::{
         resolve_type_path, resolve_type_ref_to_class, TypeNs, TypeScope,
     },
     signatures::{
-        class_at_decl, class_decls, class_header, constructor_indices, field_named, file_scope,
-        method_type_param, methods_named, ClassHeader, FieldRef, FileScope, MethodRef,
+        class_at_decl, class_decls, class_header, constructor_indices, field_at_decl, field_named,
+        file_scope, method_at_decl, method_type_param, methods_named, ClassHeader, FieldRef,
+        FileScope, MethodRef,
     },
     visibility::{
         borrows_sources, class_in_replaced_jar, is_preferred_from, is_visible_from,

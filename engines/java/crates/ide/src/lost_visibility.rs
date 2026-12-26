@@ -204,8 +204,7 @@ pub(crate) fn names(db: &dyn Db, sema: &Semantics<'_>, user: &Reference, def: &D
         return false;
     };
     let root = base_db::parse(db, file).syntax_node();
-    let named = root
-        .token_at_offset(user.range.start())
+    let named = syntax::algo::token_at_offset(&root, user.range.start())
         .right_biased()
         .and_then(|token| ast::NameRef::cast(token.parent()?))
         .and_then(|name_ref| sema.classify_name_ref(file, &name_ref));
@@ -235,7 +234,7 @@ fn inherits_at(db: &dyn Db, sema: &Semantics<'_>, user: &Reference, owner: Class
         return false;
     };
     let root = base_db::parse(db, file).syntax_node();
-    let token = root.token_at_offset(user.range.start()).right_biased();
+    let token = syntax::algo::token_at_offset(&root, user.range.start()).right_biased();
     let node = token.and_then(|token| token.parent());
     node.is_some_and(|node| inherits_around(db, sema, file, &node, owner))
 }

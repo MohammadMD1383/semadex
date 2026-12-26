@@ -25,13 +25,13 @@ struct Entry {
 }
 
 /// `rxjs/operators` is in the package `rxjs`, `@a/b/c` in `@a/b`.
-fn package(name: &str) -> &str {
+pub fn package(name: &str) -> &str {
     let slashes = if name.starts_with('@') { 2 } else { 1 };
     name.match_indices('/').nth(slashes - 1).map_or(name, |(i, _)| &name[..i])
 }
 
 /// The packages below a folder that list this one. It can be installed for them alone.
-fn users(dir: &Path, name: &str) -> Vec<PathBuf> {
+pub fn users(dir: &Path, name: &str) -> Vec<PathBuf> {
     let walk = ignore::WalkBuilder::new(dir).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     let lists = |p: &Path| p.ends_with("package.json") && std::fs::read_to_string(p).is_ok_and(|t| t.contains(&format!("\"{name}\":")));
     let mut out: Vec<PathBuf> = walk.flatten().map(ignore::DirEntry::into_path).filter(|p| lists(p)).filter_map(|p| p.parent().map(Path::to_owned)).collect();
@@ -63,7 +63,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     if names.is_empty() { list(from, &info, &found, "") } else { details(e, from, &info, found, names) }
 }
 
-fn order(kind: &str) -> usize {
+pub fn order(kind: &str) -> usize {
     ["function", "class", "constant", "variable", "namespace", "enum", "interface", "type"].iter().position(|k| *k == kind).unwrap_or(2)
 }
 
@@ -80,7 +80,7 @@ fn manifest(file: &Path, name: &str) -> Value {
     of
 }
 
-fn module(f: &mut File, from: &str) -> Option<P<Symbol>> {
+pub fn module(f: &mut File, from: &str) -> Option<P<Symbol>> {
     if let Some(s) = f.file.as_node().symbol() {
         return Some(s);
     }
@@ -162,7 +162,7 @@ fn member(f: &mut File, of: P<Symbol>, name: &str) -> Option<P<Symbol>> {
     types.into_iter().find_map(|t| f.checker.get_property_of_type_exported(t, name))
 }
 
-fn kind(n: P<Node>) -> Option<&'static str> {
+pub fn kind(n: P<Node>) -> Option<&'static str> {
     Some(match n.kind() {
         // `module.exports = ..`, `exports.a = ..`
         Kind::BinaryExpression => assigned(n).and_then(kind).filter(|k| matches!(*k, "function" | "class")).unwrap_or("constant"),

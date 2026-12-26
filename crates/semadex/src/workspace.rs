@@ -675,7 +675,12 @@ impl Workspace {
         let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).is_ok_and(|p| p.is_file()));
         let as_member = in_file.filter(|_| split_position(given).is_none()).map(|(file, name)| format!("{file}#{name}"));
         let given = as_member.as_deref().unwrap_or(given);
-        if let Some((file, line, last)) = split_position(given) {
+        // `package.json:9:test:unit` has a name with a colon.
+        let position = split_position(given).or_else(|| match split_range(given) {
+            Some((file, line, Last::Text(name))) => Some((file, line, name)),
+            _ => None,
+        });
+        if let Some((file, line, last)) = position {
             let path = self.resolve_path(file, cwd)?;
             let content = session::read(&path)?;
             let l = text::line(&content, line.wrapping_sub(1))
@@ -753,9 +758,19 @@ impl Workspace {
     }
 
     fn find_in_file(&self, path: &Path, name: &str) -> Result<Vec<Hit>> {
-        let q = SymbolQuery::parse(name)?;
         let mut hits = Vec::new();
         let s = self.session_for(path)?;
+        // Names in data can hold anything: `test:unit` and `@types/node` in a package.json.
+        if !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) {
+            let uri = text::uri(path);
+            for m in self.symbols_of(&s, path)?.iter().filter(|m| m.name == name) {
+                self.add_hit(&mut hits, Some(&uri), &m.at, name);
+            }
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+        let q = SymbolQuery::parse(name)?;
         self.members(&s, path, &q, &mut hits)?;
         self.narrow(vec![(s, hits)], &q)
     }
@@ -814,16 +829,23 @@ impl Workspace {
         Ok(found.into_iter().filter(|f| f.0 == best).map(|f| f.1).take(MOST).collect())
     }
 
-    fn members(&self, s: &Session, path: &Path, q: &SymbolQuery, hits: &mut Vec<Hit>) -> Result<()> {
+    fn symbols_of(&self, s: &Session, path: &Path) -> Result<Vec<Member>> {
         s.open(path)?;
-        let uri = text::uri(path);
-        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}))?;
+        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
         let mut all = Vec::new();
         collect(&tree, "", &mut all);
+        Ok(all)
+    }
+
+    fn members(&self, s: &Session, path: &Path, q: &SymbolQuery, hits: &mut Vec<Hit>) -> Result<()> {
+        let uri = text::uri(path);
+        let all = self.symbols_of(s, path)?;
         // The file is found, and its modules' names stand nowhere in it.
         let q = &SymbolQuery { gaps: false, ..q.clone() };
+        // `test:unit` is no `test` if there is one.
+        let exact = all.iter().any(|m| m.name == q.name());
         for m in all {
-            if q.matches(&m.name, &m.container) {
+            if q.matches(&m.name, &m.container) && !(exact && m.name.contains(':')) {
                 self.add_hit(hits, Some(&uri), &m.at, q.name());
             }
         }

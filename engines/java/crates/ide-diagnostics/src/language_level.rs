@@ -13,10 +13,10 @@ use syntax::{
 use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 
 /// 文件所在模块的语言设置。
-struct Level {
-    level: u32,
+pub(crate) struct Level {
+    pub(crate) level: u32,
     preview: bool,
-    jdk: Option<u32>,
+    pub(crate) jdk: Option<u32>,
     module: Option<String>,
 }
 
@@ -43,7 +43,7 @@ thread_local! {
     pub(crate) static PREVIEW_OF: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
+pub(crate) fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
     #[cfg(test)]
     if let Some(level) = PREVIEW_OF.get() {
         return Some(Level {

@@ -71,6 +71,9 @@ fn is_synthetic_function_type(name: &str) -> bool {
     })
 }
 
+/// semadex: for so many unknown names of a file the ones that were meant are looked for.
+const MOST_MEANT: usize = 20;
+
 /// What kind of declaration a missing name needs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Wanted {
@@ -96,8 +99,17 @@ pub(super) fn diagnostics(
     if checks_names {
         let imports = ImportPlacement::of(parse);
         for (range, name, wanted) in missing_names(db, file, parse) {
+            // semadex: with many unknown names something else is wrong.
+            let tells_meant = found.len() < MOST_MEANT;
             found.extend(missing_name(
-                db, file, &imports, range, name, wanted, config,
+                db,
+                file,
+                &imports,
+                range,
+                name,
+                wanted,
+                config,
+                tells_meant,
             ));
         }
     }
@@ -393,6 +405,7 @@ fn local_type_names(parse: &Parse) -> FxHashSet<Name> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn missing_name(
     db: &RootDatabase,
     file: SourceFile,
@@ -401,6 +414,7 @@ fn missing_name(
     name: Name,
     wanted: Wanted,
     config: &DiagnosticsConfig,
+    tells_meant: bool,
 ) -> Option<Diagnostic> {
     let candidates = match wanted {
         Wanted::Inside => Vec::new(),
@@ -420,7 +434,16 @@ fn missing_name(
                 return None;
             }
         }
-        let message = format!("Unresolved reference `{name}`");
+        let mut message = format!("Unresolved reference `{name}`");
+        let meant = match tells_meant {
+            true => crate::near_names::meant(db, file, range, &wanted),
+            false => None,
+        };
+        let mut fixes = Vec::new();
+        if let Some((name, fix)) = meant {
+            message.push_str(&format!(", did you mean `{name}`?"));
+            fixes.push(fix);
+        }
         let (severity, message) = match hir::generated_sources_missing(db, file) {
             true => (Severity::Warning, message + UNBUILT),
             false => (Check::UnresolvedReference.severity(), message),
@@ -430,7 +453,7 @@ fn missing_name(
             severity,
             range,
             message,
-            fixes: Vec::new(),
+            fixes,
         });
     }
     if !config.runs(Check::MissingImport) {
