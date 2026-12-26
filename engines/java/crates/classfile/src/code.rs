@@ -451,6 +451,8 @@ fn read_annotations(pool: &ConstantPool, r: &mut Reader<'_>) -> Result<Vec<Annot
     for _ in 0..n {
         out.push(read_annotation(pool, r)?);
     }
+    // semadex: `jdk/Profile+Annotation` in `ct.sym` is for javac only, and nothing that Java can write.
+    out.retain(|annotation| !annotation.desc.contains('+'));
     Ok(out)
 }
 

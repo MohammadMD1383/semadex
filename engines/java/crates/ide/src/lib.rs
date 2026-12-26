@@ -99,7 +99,7 @@ pub use crate::{
     aop_markers::{AopAdviceKind, AopMarker, AopMarkerDirection, AopMarkerTarget},
     assists::{
         Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, InvertBooleanInfo,
-        InvertBooleanKind, RefactorProblem, RefactorSeverity, ADD_IMPORT_MORE,
+        InvertBooleanKind, RefactorProblem, RefactorSeverity, Refused, ADD_IMPORT_MORE,
     },
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
     change_signature::{
@@ -503,6 +503,8 @@ pub struct LibraryContainer {
     /// 几个根用不同的 JDK 而共用这个 jar 时，它所在平台的 JDK（第一个平台上的那份没有）：
     /// 库源码里的 JDK 类要在各自的平台上解析，所以每个平台各有一份文件
     pub jdk: Option<PathBuf>,
+    /// semadex: which Java version of `ct.sym` it is; empty for anything else
+    pub variant: String,
 }
 
 const MIN_PARALLEL_WARMUP_FILES: usize = 512;
@@ -1051,6 +1053,14 @@ impl Analysis {
     /// 光标 / 选区处可用的代码操作。
     pub fn assists(&self, range: FileRange) -> Cancellable<Vec<Assist>> {
         self.with_db(|db| assists::assists(db, range))
+    }
+
+    /// semadex: the same, and what can't be done with the selected code.
+    pub fn assists_and_refused(
+        &self,
+        range: FileRange,
+    ) -> Cancellable<(Vec<Assist>, Vec<Refused>)> {
+        self.with_db(|db| assists::assists_and_refused(db, range))
     }
 
     /// semadex: the change of an assist, with a chosen name for what it makes.

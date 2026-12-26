@@ -232,9 +232,21 @@ pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<
             range: Some(doc.range(range)),
         }));
     }
-    let Some(RangeInfo { range, info }) = snap.analysis.hover(position)? else {
+    // semadex: an agent asks for one documentation, which is worth a download.
+    let (found, missing) =
+        if snap.config.symbol_resolve && snap.config.user.download_sources.unwrap_or(true) {
+            classfile::fetching(|| snap.analysis.hover(position))
+        } else {
+            (snap.analysis.hover(position), None)
+        };
+    let Some(RangeInfo { range, mut info }) = found? else {
         return Ok(None);
     };
+    if let Some(reason) = missing.filter(|_| info.docs.is_none()) {
+        info.docs = Some(format!(
+            "(this JDK has no `src.zip` with its documentation, and it could not be downloaded: {reason})"
+        ));
+    }
     let contents = if snap.config.markdown_hover {
         lsp::HoverContents::Markup(lsp::MarkupContent {
             kind: lsp::MarkupKind::Markdown,
@@ -1313,7 +1325,9 @@ pub fn code_action(
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
     let range = doc.text_range(params.range);
-    let mut assists = snap.analysis.assists(ide::FileRange { file_id, range })?;
+    let (mut assists, refused) = snap
+        .analysis
+        .assists_and_refused(ide::FileRange { file_id, range })?;
 
     // 客户端可以只要某几类操作（例如保存时只要 `source.organizeImports`）
     let wanted = params.context.only.as_ref();
@@ -1437,6 +1451,27 @@ pub fn code_action(
             data,
             ..Default::default()
         }));
+    }
+    // semadex: an agent asks for one thing, and is told why it can't have it.
+    let refused = refused
+        .into_iter()
+        .filter(|_| snap.config.symbol_resolve && snap.config.code_action_disabled);
+    for ide::Refused {
+        label,
+        kind,
+        reason,
+    } in refused
+    {
+        let kind = proto::code_action_kind(kind);
+        let starts = |only: &lsp::CodeActionKind| kind.as_str().starts_with(only.as_str());
+        if wanted.is_none_or(|only| only.iter().any(starts)) {
+            actions.push(lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                title: label,
+                kind: Some(kind),
+                disabled: Some(lsp::CodeActionDisabled { reason }),
+                ..Default::default()
+            }));
+        }
     }
     Ok(Some(actions))
 }

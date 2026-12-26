@@ -363,6 +363,8 @@ impl<'db> Builder<'db> {
 
     fn expression(&mut self, scope: &CompletionScope) {
         match &scope.qualifier {
+            // semadex: an extension of any type would fit what isn't known.
+            Some(Qualifier::Value(receiver)) if receiver.is_error() || receiver.is_unknown() => {}
             Some(Qualifier::Value(receiver)) => self.members(receiver, true),
             Some(Qualifier::Class(class)) => self.statics(*class),
             Some(Qualifier::Package(package)) => self.package_members(package),
