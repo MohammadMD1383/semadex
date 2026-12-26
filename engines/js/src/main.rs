@@ -5,6 +5,7 @@
 //! are answered here, or held back until the projects they concern are loaded.
 
 mod api;
+mod api_diff;
 mod calls;
 mod commonjs;
 mod components;
@@ -13,6 +14,7 @@ mod configs;
 mod coverage;
 mod debug;
 mod deno;
+mod dependencies;
 mod docs;
 mod format;
 mod graph;

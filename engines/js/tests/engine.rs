@@ -1678,6 +1678,58 @@ fn files_that_need_each_other_are_a_cycle_unless_only_for_types() {
 }
 
 #[test]
+fn folders_that_use_each_other_are_told_with_their_imports() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", "{}"),
+        ("src/a/x.ts", "import { y } from \"../b/y\";\nimport type { Z } from \"../c\";\nimport fs from \"node:fs\";\nexport const x: Z = y;\n"),
+        ("src/b/y.ts", "export const y = 1;\nexport const later = () => import(\"../a/x\");\n"),
+        ("src/c.ts", "export { x } from \"./a/x\";\nexport type Z = number;\n"),
+        ("test/a.test.ts", "import { x } from \"../src/a/x\";\ntest(\"x\", () => x);\n"),
+    ]);
+    let v = task(&mut e, "dependencies", &[]);
+    // `a` needs `c` for a type only.
+    assert_eq!(v["circles"], json!([{"in": "src", "members": ["src/a", "src/b"], "places": ["src/a/x.ts:1", "src/b/y.ts:2"]}]));
+    assert_eq!(names(&v["packages"], "to"), ["node:fs"]);
+    let v = task(&mut e, "dependencies", &["src/b"]);
+    assert_eq!((names(&v["uses"], "to"), names(&v["used_by"], "to")), (vec!["src/a/x.ts".to_owned()], vec!["src/a/x.ts".to_owned()]));
+    let cwd = e.root.display().to_string();
+    assert_eq!(e.ask("semadex/task", json!({"task": "dependencies", "args": ["--cycles"], "cwd": cwd}))["ok"], false);
+}
+
+#[test]
+fn what_breaks_with_another_version_of_a_package_is_told_with_its_uses() {
+    let old = "export interface Options { deep?: boolean; name: string; /** a */ size: 'a' | 'b' }\n\
+        export declare function run<T>(a: T, o?: Options): Promise<T>;\nexport declare const gone: number;\n\
+        export declare class Base { close(): void; private x: 1; }\nexport declare class Box extends Base { put(a: string): this; }\n";
+    let new = "export interface Options { name: string; size: 'a' | 'b' | 'c'; must: number }\n\
+        export declare function run<U>(a: U, o: Options, more?: 1): Promise<U>;\n\
+        export declare class Base { close(now: boolean): void; private y: 1; }\nexport declare class Box extends Base { put(a: string | number): this; }\nexport declare const added: 1;\n";
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"module": "preserve", "strict": true}, "include": ["src"]}"#),
+        ("package.json", r#"{"dependencies": {"pkg": "1"}}"#),
+        ("node_modules/pkg/package.json", r#"{"name": "pkg", "version": "1.0.0", "types": "index.d.ts", "peerDependencies": {"react": "17"}}"#),
+        ("node_modules/pkg/index.d.ts", old),
+        (".cache/semadex/api/pkg@2.0.0/tsconfig.json", r#"{"files": []}"#),
+        (".cache/semadex/api/pkg@2.0.0/node_modules/pkg/package.json", r#"{"name": "pkg", "version": "2.0.0", "types": "index.d.ts", "peerDependencies": {"react": "19"}}"#),
+        (".cache/semadex/api/pkg@2.0.0/node_modules/pkg/index.d.ts", new),
+        ("src/a.ts", "import { run, gone as g, Box } from 'pkg';\nexport const a = run(g, {\n  deep: true, name: '', size: 'a' });\nnew Box().close();\n"),
+    ]);
+    let v = task(&mut e, "api-diff", &["pkg@2.0.0"]);
+    let all: Vec<(String, String, Value)> = v["breaks_users"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap().into(), c["change"].as_str().unwrap().into(), c["used_at"].clone())).collect();
+    let one = |n: &str, c: &str, at: &[&str]| (n.to_owned(), c.to_owned(), json!(at));
+    assert_eq!(all, [
+        // `Box` has it from there.
+        one("Base.close", "needs `now: boolean`", &["src/a.ts:4"]),
+        one("Options.deep", "is gone", &["src/a.ts:3"]),
+        one("Options.size", "is `'a' | 'b' | 'c'`, was `'a' | 'b'`", &["src/a.ts:3"]),
+        one("gone", "is gone", &["src/a.ts:1"]),
+        one("run", "`o` has to be given", &["src/a.ts:1", "src/a.ts:2"]),
+    ]);
+    assert_eq!((names(&v["breaks_implementers"], "name"), v["new"].clone()), (vec!["Options.must".to_owned()], json!(["added"])));
+    assert_eq!(v["package_json"], json!(["asks for react 19 beside it, was 17"]));
+}
+
+#[test]
 fn a_package_is_known_by_its_declarations() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"types": []}}"#),

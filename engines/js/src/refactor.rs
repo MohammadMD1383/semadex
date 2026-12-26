@@ -17,6 +17,7 @@ mod moving;
 pub use moving::package;
 mod pattern;
 mod project;
+pub use project::own_parameters;
 mod promises;
 pub mod prototype;
 mod repairs;
