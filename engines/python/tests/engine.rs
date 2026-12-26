@@ -511,9 +511,11 @@ fn a_signature_changes_with_its_calls() {
     let now = signed("s2", "def |f(a, b): return b\n\nf(1, 2)\nf(*[1], b=2)\n", "n=0, b");
     assert!(now.unwrap_err().contains("a.py:4: `*[1]` gives several"));
     let now = signed("s3", "def |f(a, b, *more, k, **kw): return b, more, kw\n\nf(1, 2, 3, k=1, z=2)\nf(1, 2, *[4], k=1, **{})\n", "n=0, b, *more, k, **kw -> int");
+    assert!(now.unwrap().ends_with("\n\nf(0, 2, 3, k=1, z=2)\nf(0, 2, *[4], k=1, **{})\n"));
+    let now = signed("s5", "def |f(a, b=1): return b\n\nf(**{})\n", "b=1");
     assert!(now.unwrap_err().contains("`**` may give"));
     let now = signed("s4", "def |f(a, b, *more, k): return b, more\n\nf(1, 2, 3, k=1)\nf((x for x in []), 2, *[4], k=1)\n", "b, a: int, *more, k -> int");
-    assert_eq!(now.unwrap_err().contains("used"), false);
+    assert!(now.unwrap().ends_with("\n\nf(2, 1, 3, k=1)\nf(2, (x for x in []), *[4], k=1)\n"));
 }
 
 #[test]

@@ -710,7 +710,9 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
         }
     }
     let has_keywords = others.iter().any(|a| a.is_starred);
-    if let Some(n) = starred {
+    // Behind all others, it only fills `*args`.
+    let is_rest_only = starred.is_some_and(|n| n >= old_positional.len()) && rest.is_some();
+    if let Some(n) = starred.filter(|_| !is_rest_only) {
         // From there on the places have to be the same.
         let tail = &old_positional[n.min(old_positional.len())..];
         let before = plan.new.iter().skip(c.given).take(n).filter(|x| x.was.is_some_and(|w| old_positional[..n].contains(&w))).count();
@@ -719,7 +721,7 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
         if !same || grows && plan.new.iter().any(|x| x.was.is_none() && x.now.is_positional() && x.now.default.is_none()) {
             return Err(format!("{}: `{}` gives several arguments at once", place(), &all[c.positional[n].range]));
         }
-    } else if !more.is_empty() && rest.is_none() {
+    } else if starred.is_none() && !more.is_empty() && rest.is_none() {
         return Err(format!("{}: the call has more arguments than `{}` takes", place(), plan.old.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
     }
     let away: Vec<TextRange> = by_old.iter().filter(|(i, _)| !plan.new.iter().any(|n| n.was == Some(**i))).map(|(_, a)| a.range).collect();
@@ -742,7 +744,7 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
             (Some(a), _) => of(a, edits),
             // The new default says something else, or there is none.
             (None, Some(p)) if n.now.default.is_none() => {
-                if starred.is_some() || has_keywords {
+                if starred.is_some() && !is_rest_only || has_keywords && n.was.is_some() {
                     return Err(format!("{}: `{}` may or may not be among the arguments", place(), n.now.name));
                 }
                 if n.was.is_some() && !is_constant(p) {
