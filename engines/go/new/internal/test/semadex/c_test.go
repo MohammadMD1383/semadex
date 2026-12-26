@@ -4,6 +4,7 @@ package semadex
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -102,7 +103,12 @@ func TestC(t *testing.T) {
 		check("num.go:5 expected ';' before '}' token")
 		env.RegexpReplace("num.go", `add\(n, n\)`, "add(n, n);")
 		check()
-		env.WriteWorkspaceFile("num.h", "typedef struct { int x; } point;\n#define LIMIT 10\nint add(int a, int b);\n")
+		// Sent from here, because the editor of these tests does it in its own time.
+		header := env.Sandbox.Workdir.URI("num.h")
+		if err := os.WriteFile(header.Path(), []byte("typedef struct { int x; } point;\n#define LIMIT 10\nint add(int a, int b);\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env.Editor.Server.DidChangeWatchedFiles(env.Ctx, &protocol.DidChangeWatchedFilesParams{Changes: []protocol.FileEvent{{URI: header, Type: protocol.Changed}}})
 		check("num.go:9 could not determine what C.sub refers to")
 	})
 }
