@@ -1161,6 +1161,18 @@ fn errors_are_told_in_files_that_still_say_the_old_name() {
 }
 
 #[test]
+fn a_library_is_changed_only_where_one_asks_for_it() {
+    let p = Project::new();
+    std::fs::create_dir_all(p.root.join("vendor")).unwrap();
+    p.write("vendor/modules.txt", "");
+    p.write("vendor/far.toy", "def far\n");
+    p.write("near.toy", "use far\n");
+    let (code, _, told) = p.run(&["rename", "near.toy:1:far", "away", "--apply"]);
+    assert_eq!((code, told.as_str()), (3, "vendor/far.toy belongs to a library and would have to change; nothing was changed\n"));
+    assert!(p.ok(&["rename", "vendor/far.toy:1:far", "away", "--apply"]).contains("changed vendor/far.toy"));
+}
+
+#[test]
 fn a_name_of_very_many_symbols_lists_the_first() {
     let p = Project::new();
     p.write("a.toy", &"def same\n".repeat(400));

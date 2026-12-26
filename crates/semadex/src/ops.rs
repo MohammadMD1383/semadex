@@ -1644,11 +1644,39 @@ impl Call<'_> {
         Ok(v)
     }
 
+    /// What a library declares can't get another name here: the next installation brings the old one back, and other
+    /// projects may share its files. Who asks at a place in a library means it.
+    fn refuse_libraries(&self, plan: &Plan) -> Result<()> {
+        let library = |p: &Path| match p.strip_prefix(&self.ws.root) {
+            Ok(inside) => {
+                let mut around = PathBuf::new();
+                inside.components().any(|c| {
+                    around.push(c);
+                    let dir = self.ws.root.join(&around);
+                    match c.as_os_str().to_str() {
+                        // The name is also used for source.
+                        Some("vendor") => dir.join("modules.txt").exists() || dir.join("composer").is_dir(),
+                        Some(c) => crate::trace::LIBRARIES.contains(&c) && c != "rustc",
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        };
+        let file = |at: &str| at.split([':', '#']).next().and_then(|f| [self.cwd().join(f), self.ws.root.join(f)].into_iter().find(|p| p.is_file()));
+        let asked = || self.str("at").and_then(file).is_some_and(|f| library(&f));
+        match plan.paths().find(|p| library(p)) {
+            Some(p) if !asked() => Err(Error::usage(format!("{} belongs to a library and would have to change; nothing was changed", self.ws.shown(p)))),
+            _ => Ok(()),
+        }
+    }
+
     /// Shows a plan as a diff, and writes it when the call says so.
     fn finish(&self, plan: Plan) -> Result<Value> {
         if plan.is_empty() {
             return Ok(json!({"files": [], "applied": false, "diff": ""}));
         }
+        self.refuse_libraries(&plan)?;
         let apply = self.flag("apply");
         if apply {
             plan.apply(&self.ws.root)?;
