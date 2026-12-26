@@ -502,7 +502,15 @@ impl Adapter {
         }
         let mut c = Command::new(python);
         c.arg("-I").arg(run::scripts()?.join("semadex_attach.py")).arg(pid.to_string()).arg(debugpy()?).arg(self.port.to_string());
-        c.env("SEMADEX_ATTACH", if has("gdb") && !cfg!(target_os = "macos") { "gdb" } else { "lldb" }).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let by = if has("gdb") && !cfg!(target_os = "macos") {
+            "gdb"
+        } else if has("lldb") {
+            "lldb"
+        } else {
+            ""
+        };
+        let by = std::env::var("SEMADEX_ATTACH").unwrap_or_else(|_| by.to_string());
+        c.env("SEMADEX_ATTACH", by).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let token = self.token.clone();
         let to = self.to.clone();
         std::thread::spawn(move || {

@@ -660,7 +660,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
   processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a
   breakpoint is in it. It is [debugpy](https://github.com/microsoft/debugpy), which comes with the plugin, for Python 3.10 and later.
-- `debug attach PID` needs GDB or LLDB before Python 3.14, and a system that lets one program look into another: on Linux
+- `debug attach PID` needs GDB or LLDB before Python 3.14, and later for a program whose main thread waits, and a system that lets one program look into another: on Linux
   `sysctl kernel.yama.ptrace_scope=0`.
 
 ## Licence
