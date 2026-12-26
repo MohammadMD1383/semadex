@@ -1,5 +1,7 @@
 //! Talks to the built engine the way the core does.
 
+mod runner;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -828,6 +830,212 @@ fn extracted_code_does_what_it_did() {
     }
 }
 
+/// Every `is(…)` is given something of another class, so that the report tells its type.
+const CLOSURES: &str = r#"<?php
+namespace App;
+final class Marker {}
+class Ev { public string $name = ''; }
+class Bus {
+    public static function on(\Closure $c): void { $c(new Ev); }
+    /** @template R
+     * @param callable(Ev): R $c
+     * @return list<R> */
+    public function map(callable $c): array { return []; }
+}
+/** @param Marker $z */
+function is($z): void {}
+function closures(Bus $b, array $list): void {
+    $o = null; Bus::on(function (Ev $e) use (&$o) { $o = $e; }); is($o); // null|App\Ev
+    $n = 0; Bus::on(function () use (&$n): void { $n++; }); is($n); // int<0, max>
+    $a = []; Bus::on(function (Ev $e) use (&$a): void { $a[] = $e; }); is($a[1]); // App\Ev
+    $k = []; Bus::on(function (Ev $e) use (&$k): void { $k[$e->name] = $e; }); is($k); // array<string, App\Ev>
+    $c = false; Bus::on(function () use (&$c): void { $c = true; }); is($c); // false|true
+    $d = 1; $g = function () use (&$d): void { $d = 'later'; }; $g(); is($d); // 'later'
+    $u = []; $push = fn ($v) => $u[] = $v; $push(1); is($u); // array{}
+    $arr = ['q' => 1]; array_walk($arr, function (&$v) { $v = 'str'; }); is($arr); // array{q: mixed}
+    $x = $b->map(fn ($e) => $e->name); is($x); // list<string>
+    $m = [$b, 'map']; $y = $m(fn ($e) => 1); is($y); // list<mixed>
+    $z = (fn (int ...$i) => $i)(1, 2); is($z); // list<int>
+    $q = array_map(null, [1], ['a']); is($q); // non-empty-list<list{1, 'a'}>
+    $r = array_reduce([new Ev], fn (?Ev $c, Ev $i) => $c ?? $i); is($r); // App\Ev
+    $w = array_values(array_filter($list, static fn ($v): bool => $v instanceof Ev)); is($w); // list<App\Ev>
+}
+class Mail {
+    /** @param mixed[] $a
+     * @return static */
+    public function __call(string $n, array $a) { return $this; }
+    public function show(): void { if (method_exists($this, 'content')) { echo $this->content()->text; } }
+}
+class Reg { public function group(): void {} }
+/** @method Reg prefix(string $p) */
+class Router {
+    protected function prefix(string $u): string { return $u; }
+    /** @param mixed[] $a */
+    public function __call(string $n, array $a): mixed { return new Reg; }
+}
+function route(Router $r): void { $r->prefix('x')->group(); }
+trait One { public function one(): int { return 1; } }
+trait Two { public function __call(string $n, array $a): mixed { return 1; } }
+class Both { use One, Two { __call as macroCall; one as uno; } }
+"#;
+
+const PHPUNIT: &str = r#"<?php
+namespace PHPUnit\Framework\MockObject;
+interface Stub { public function method(string $name): object; }
+interface MockObject extends Stub { public function expects(object $rule): object; }
+"#;
+
+const TEST_CASE: &str = r#"<?php
+namespace PHPUnit\Framework;
+abstract class TestCase {
+    /** @template T of object
+     * @param class-string<T> $c
+     * @return T&MockObject\MockObject */
+    protected function createMock(string $c): MockObject\MockObject {}
+    /** @template T of object
+     * @param class-string<T> $c
+     * @return T&MockObject\Stub */
+    protected static function createStub(string $c): MockObject\Stub {}
+    protected function once(): object { return new \stdClass; }
+    protected function setUp(): void {}
+}
+"#;
+
+const MOCKS: &str = r#"<?php
+namespace App;
+use PHPUnit\Framework\MockObject\{MockObject, Stub};
+use PHPUnit\Framework\TestCase;
+class Reg { public function where(): static { return $this; } }
+class Svc { public function __construct(private Reg $r) {} public function go(): Reg { return $this->r; } }
+class SvcTest extends TestCase {
+    private Reg $typed;
+    /** @var Reg|MockObject */
+    private $either;
+    private MockObject $bare;
+    private Reg&Stub $stub;
+    private $untyped;
+    /** @var Reg */
+    private $doc;
+    protected function setUp(): void {
+        $this->typed = $this->createMock(Reg::class);
+        $this->either = $this->createMock(Reg::class);
+        $this->bare = $this->createMock(Reg::class);
+        $this->stub = self::createStub(Reg::class);
+        $this->untyped = $this->createMock(Reg::class);
+        $this->doc = $this->createMock(Reg::class);
+    }
+    /** @return MockObject|Reg */
+    private function made(): MockObject { return $this->createMock(Reg::class); }
+    public function testIt(): void {
+        $local = $this->createMock(Reg::class);
+        foreach ([$this->typed, $this->either, $this->bare, $this->untyped, $this->doc, $local, $this->made()] as $_) {}
+        $this->typed->expects($this->once())->method('where'); new Svc($this->typed); $this->typed->where();
+        $this->either->expects($this->once())->method('where'); new Svc($this->either); $this->either->where();
+        $this->bare->expects($this->once())->method('where'); new Svc($this->bare); $this->bare->where();
+        $this->stub->method('where'); new Svc($this->stub); $this->stub->where();
+        $this->untyped->expects($this->once())->method('where'); new Svc($this->untyped); $this->untyped->where();
+        $this->doc->expects($this->once())->method('where'); new Svc($this->doc); $this->doc->where();
+        $local->expects($this->once())->method('where'); new Svc($local); $local->where();
+        $this->made()->expects($this->once())->method('where'); new Svc($this->made()); $this->made()->where();
+        $local->nope();
+        $this->either->nope();
+    }
+}
+"#;
+
+#[test]
+fn values_keep_their_type_through_closures_and_mocks() {
+    let library = "{\"packages\": [{\"name\": \"phpunit/phpunit\", \"version\": \"12.0.0\", \"install-path\": \"../phpunit/phpunit\", \"autoload\": {\"classmap\": [\"src/\"]}}]}";
+    let mut e = Engine::new(
+        "closures",
+        &[
+            COMPOSER,
+            ("src/closures.php", CLOSURES),
+            ("src/SvcTest.php", MOCKS),
+            ("vendor/composer/installed.json", library),
+            ("vendor/phpunit/phpunit/src/MockObject.php", PHPUNIT),
+            ("vendor/phpunit/phpunit/src/TestCase.php", TEST_CASE),
+        ],
+    );
+    let mut told = |path: &str| -> Vec<String> {
+        e.open(path);
+        let uri = e.uri(path);
+        let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+        let mut all = [lines(&r["items"], 1), lines(&r["items"], 2)].concat();
+        all.sort();
+        all
+    };
+    let types: Vec<String> = CLOSURES
+        .lines()
+        .enumerate()
+        .filter_map(|(n, l)| l.split_once("; // ").map(|(_, t)| format!("{}: Argument 1 ($z) expects App\\Marker, got {t}", n + 1)))
+        .collect();
+    assert_eq!(told("src/closures.php"), types);
+    let mocks = told("src/SvcTest.php");
+    let nope: Vec<_> = MOCKS.lines().enumerate().filter(|(_, l)| l.contains("nope()")).map(|(n, _)| format!("{}: Method nope() not found", n + 1)).collect();
+    assert!(mocks.len() == nope.len() && mocks.iter().zip(&nope).all(|(m, n)| m.starts_with(n.as_str())), "{mocks:#?}");
+}
+
+const ORDER: &str = r#"<?php
+namespace App;
+interface Queue { public function take(): int; }
+class Order {
+    public int $n = 0;
+    private array $list = [3, 1];
+    public function next(): int { return ++$this->n; }
+    public function twice(): int { return $this->next() * 2; }
+    public function count(): int { return count($this->list); }
+    public function name(): string { return strtoupper(trim('a')) . $this->count(); }
+    public function log(string $s): int { echo $s; return 1; }
+    private function tail(): int { return array_pop($this->list); }
+    /** @param int[] $a */
+    private static function sum(array $a): int { sort($a); $s = 0; foreach ($a as $i) { $s += $i; } return $s; }
+    public function go(Queue $q): string {
+        $a = $this->next() . '1' . $this->twice();
+        $a = $this->next() . '2' . $this->count();
+        $a = $this->count() . '3' . $this->next();
+        $a = $this->count() . '4' . $this->name();
+        $a = $this->next() . '5' . $this->n;
+        $a = $this->name() . '6' . $this->n;
+        $a = $q->take() . '7' . $this->n;
+        $a = $this->log('x') . '8' . self::sum([2, 1]);
+        $a = self::sum([2, 1]) . '9' . $this->count();
+        $a = $this->tail() . '10' . $this->count();
+        $a = [$this->next(), '11', array_map(fn ($i) => $this->log($i), [1])];
+        $a = [new Order, '12', $this->next()];
+        $a = [fn () => $this->next(), '13', $this->count()];
+        $a = strlen('b') . '14' . $this->next();
+        $a = [new \LogicException('e'), '15', $this->next()];
+        $a = [new Late, '16', $this->next()];
+        $a = [new Loud, '17', $this->next()];
+        return $a;
+    }
+}
+class Late extends \RuntimeException { private int $at = 3; }
+class Loud extends Louder {}
+class Louder { public function __construct() { echo 'made'; } }
+"#;
+
+#[test]
+fn an_extracted_call_runs_no_earlier_than_it_did() {
+    let mut e = Engine::new("order", &[COMPOSER, ("src/Order.php", ORDER)]);
+    e.open("src/Order.php");
+    let mut extract = |n: u32| {
+        let mark = format!("'{n}'");
+        let (line, text) = ORDER.lines().enumerate().find(|(_, l)| l.contains(&mark)).unwrap();
+        let from = text.find(&mark).unwrap() + mark.len() + if text.contains(&format!("{mark}, ")) { 2 } else { 3 };
+        let to = text.rfind(';').unwrap() - usize::from(text.contains("= ["));
+        refactor_range(&mut e, "src/Order.php", (line as u32, from as u32), (line as u32, to as u32), "Extract variable", Some("v")).map(|edits| edits.join("\n"))
+    };
+    for (n, first) in [(1, "$this->next()"), (2, "$this->next()"), (3, "$this->count()"), (5, "$this->next()"), (7, "$q->take()"), (10, "$this->tail()"), (11, "$this->next()"), (17, "new Loud")] {
+        let refused = extract(n).unwrap_err();
+        assert!(refused.contains(&format!("extract `{first}` first")), "{n}: {refused}");
+    }
+    for n in [4, 6, 8, 9, 12, 13, 14, 15, 16] {
+        assert!(extract(n).unwrap().contains("$v = "), "{n}");
+    }
+}
+
 const VALUES: &str = r#"<?php
 namespace App;
 class Values {
@@ -1295,4 +1503,19 @@ fn code_that_can_not_do_what_it_was_written_for_is_told() {
         let expected: Vec<_> = Some(*expected).into_iter().filter(|c| !c.is_empty()).collect();
         assert_eq!(found, expected, "{code}");
     }
+}
+
+/// The versions that CI tries are in its workflow.
+#[test]
+fn coverage_tells_what_no_test_runs() {
+    let mut e = Engine::new("coverage", &[COMPOSER]);
+    if runner::install(&e.root).is_none() {
+        return;
+    }
+    let root = e.root.display().to_string();
+    let told = e.ask("semadex/task", json!({"task": "coverage", "args": [], "cwd": root}));
+    let data = &told["data"];
+    assert_eq!(data["files"][0]["file"], "src/Cart.php", "{told:#}");
+    assert_eq!(data["files"][0]["never_ran"], json!([[9, 9]]), "{told:#}");
+    assert!(told["ok"] == true && data["tests_passed"] == true && data["files"].as_array().unwrap().len() == 1, "{told:#}");
 }
