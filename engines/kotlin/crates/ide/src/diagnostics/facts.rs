@@ -597,7 +597,10 @@ fn declaration_errors(
     if !wanted.iter().any(|check| config.runs(*check)) {
         return Vec::new();
     }
-    hir::declaration_findings(db, file)
+    // semadex: and those of the classes that have no items.
+    let mut findings = hir::declaration_findings(db, file);
+    findings.extend_from_slice(hir::infer_file(db, file).local_class_findings());
+    findings
         .into_iter()
         .map(|finding| match finding {
             DeclarationFinding::NothingToOverride { name, member } => (
@@ -622,9 +625,11 @@ fn declaration_errors(
             } => (
                 Check::AbstractMemberNotImplemented,
                 name,
-                format!(
+                if class.as_str() == hir::ANONYMOUS {
+                    format!("This `object` doesn't implement abstract member `{member}` of `{owner}`")
+                } else { format!(
                     "Class `{class}` isn't abstract and doesn't implement abstract member `{member}` of `{owner}`"
-                ),
+                ) },
             ),
         })
         .filter(|(check, _, _)| config.runs(*check))

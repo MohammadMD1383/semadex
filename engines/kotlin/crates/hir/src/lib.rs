@@ -37,7 +37,7 @@ pub use hir_def::{
     ItemContainer, ItemLocation, file_item_source_map, file_item_tree, item_source_map, item_tree,
     source_set_def_map,
 };
-pub use hir_ty::declaration_checks::{DeclarationFinding, declaration_findings};
+pub use hir_ty::declaration_checks::{ANONYMOUS, DeclarationFinding, declaration_findings};
 pub use hir_ty::deprecation::{DeprecatedUse, deprecated_uses};
 pub use hir_ty::infer::is_script;
 pub use hir_ty::infer::{

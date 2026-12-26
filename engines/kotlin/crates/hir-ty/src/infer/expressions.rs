@@ -1133,6 +1133,11 @@ impl Inferrer<'_> {
         let indices: Vec<Ty> = named_children(suffix)
             .map(|index| self.expression(index, None))
             .collect();
+        if let ([index_type], Some(index)) = (&indices[..], named_children(suffix).next()) {
+            let access = super::type_mismatches::IndexAccess::Read;
+            let given = (index, index_type);
+            self.check_index(access, receiver, &receiver_type, given);
+        }
         let element = self.operator_result(&receiver_type, "get", indices);
         if element.is_none() || receiver_type.nullability() == Nullability::Nullable {
             self.check_operator(node, receiver, &receiver_type, "get");
@@ -1334,8 +1339,14 @@ impl Inferrer<'_> {
                 for step in steps {
                     receiver_type = self.assignable_step(receiver_type, *step);
                 }
-                for index in named_children(suffix) {
-                    self.expression(index, None);
+                let indices: Vec<(SyntaxNode<'_>, Ty)> = named_children(suffix)
+                    .map(|index| (index, self.expression(index, None)))
+                    .collect();
+                if let ([], [(index, index_type)], Typed::Value(ty)) =
+                    (steps, &indices[..], &receiver_type)
+                {
+                    let access = super::type_mismatches::IndexAccess::Write;
+                    self.check_index(access, *first, ty, (*index, index_type));
                 }
                 Ty::Unknown
             }
@@ -2276,6 +2287,11 @@ impl Inferrer<'_> {
         if self.has_labelled_return(node) {
             return Ty::Unknown;
         }
+        if let Some(lambda) = node.parent()
+            && self.gives_its_type(last, &last_type)
+        {
+            self.certain_lambdas.insert(lambda.start_byte() as u32);
+        }
         last_type
     }
 
@@ -2457,6 +2473,10 @@ impl Inferrer<'_> {
                 self.declaration(declaration);
             }
             self.pop_receiver();
+        }
+        let is_whole = !supertypes.contains(&Ty::Unknown);
+        if is_whole {
+            self.check_local_class(node);
         }
         ty
     }

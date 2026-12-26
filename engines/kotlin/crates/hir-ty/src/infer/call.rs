@@ -1013,7 +1013,13 @@ impl<'db> Inferrer<'db> {
                     return Vec::new();
                 }
                 for view in views {
-                    let found = self.member_candidates(&view, name);
+                    let mut found = self.member_candidates(&view, name);
+                    // `java.util.Set.add` is what `MutableSet.add` says it is,
+                    // and a `List` has none.
+                    found.retain(|candidate| {
+                        let taken = candidate.signature.parameters.len();
+                        !self.types.is_declared_by_kotlin(&view, name, taken)
+                    });
                     if !found.is_empty() {
                         return found;
                     }
@@ -1394,13 +1400,20 @@ impl<'db> Inferrer<'db> {
         let mut progress = ResolutionProgress::default();
         // semadex: private ones of other classes only when nothing else fits, and
         // so those that say it of themselves.
+        // As `String.plus(Any?)` for `"a" plus field`: it isn't `infix`.
         let mut private = Vec::new();
+        let is_infix = call
+            .name_node
+            .and_then(|name| name.parent())
+            .is_some_and(|around| around.kind() == "infix_expression");
         for (index, level) in levels.iter().enumerate() {
             let shaped = self.shaped_candidates(level, call, arguments, &mut progress.seen);
             let (hidden, shaped): (Vec<Shaped>, Vec<Shaped>) =
                 shaped.into_iter().partition(|one| {
                     let location = one.candidate.callable.location();
-                    self.is_private_elsewhere(location) || self.gives_way(location)
+                    self.is_private_elsewhere(location)
+                        || self.gives_way(location)
+                        || is_infix && !self.may_be_infix(location)
                 });
             if !hidden.is_empty() {
                 private.push(hidden);
@@ -1461,6 +1474,13 @@ impl<'db> Inferrer<'db> {
                 call.type_arguments,
             );
         }
+    }
+
+    /// semadex: whether a function is `infix`, by itself or by what it overrides.
+    fn may_be_infix(&self, location: ItemLocation) -> bool {
+        let tree = hir_def::item_tree(self.db, location.container);
+        let modifiers = tree.item(location.item).modifiers;
+        modifiers.contains(Modifiers::INFIX) || modifiers.contains(Modifiers::OVERRIDE)
     }
 
     /// semadex: whether every other function is preferred to this one.
@@ -1540,6 +1560,8 @@ impl<'db> Inferrer<'db> {
                     self.check_elements(written, declared);
                 }
             }
+            self.check_input_types(call.name, &only, arguments);
+            self.check_named_functions(call.name_node, &only, arguments);
             self.record_chosen(call, &only, arguments, &result);
             progress.only = Some(only);
             return Some(result);
@@ -1618,6 +1640,9 @@ impl<'db> Inferrer<'db> {
                     Some(call.name),
                 )
                 .unwrap_or(Ty::Unknown);
+            if !several_applicable {
+                self.check_input_types(call.name, only, arguments);
+            }
             self.record_chosen(call, only, arguments, &result);
             return Some(result);
         }
@@ -1634,6 +1659,113 @@ impl<'db> Inferrer<'db> {
             .collect();
         self.record_callee(call.name_node, Reference::Candidates(locations), &result);
         Some(result)
+    }
+
+    /// semadex: `name.let(::parse)` where `parse` can't take what `let` gives
+    /// it: the value the call is on.
+    fn check_named_functions(
+        &mut self,
+        name_node: Option<SyntaxNode<'_>>,
+        chosen: &Shaped,
+        arguments: &[Argument<'_>],
+    ) {
+        let candidate = &chosen.candidate;
+        let called_on = name_node
+            .and_then(|name| name.parent())
+            .and_then(|suffix| suffix.parent())
+            .filter(|callee| callee.kind() == "navigation_expression")
+            .and_then(|callee| named_children(callee).next());
+        let (Some(called_on), Some(declared), Some(actual)) = (
+            called_on,
+            &candidate.signature.receiver,
+            &candidate.receiver,
+        ) else {
+            return;
+        };
+        let mut known = Substitution::default();
+        let parameters = &candidate.signature.type_parameters;
+        self.types.unify(declared, actual, parameters, &mut known);
+        for (argument, index) in arguments.iter().zip(&chosen.parameter_of) {
+            let (ArgumentValue::Typed { ty, .. }, Some(written)) =
+                (&argument.value, argument.written)
+            else {
+                continue;
+            };
+            let wanted = candidate.signature.parameters[*index].ty.substitute(&known);
+            let (Ty::Function(given), Ty::Function(wanted_function)) = (ty, &wanted) else {
+                continue;
+            };
+            let same_shape = given.receiver.is_none()
+                && wanted_function.receiver.is_none()
+                && given.parameters.len() == wanted_function.parameters.len();
+            let is_wrong = written.kind() == "callable_reference"
+                && same_shape
+                && wanted_function
+                    .parameters
+                    .iter()
+                    .zip(&given.parameters)
+                    .any(|(value, taken)| self.cannot_be_given(value, taken))
+                && self.null_knowledge(called_on) == super::narrowing::NullKnowledge::Followed;
+            if is_wrong {
+                self.record_wrong_function(written, ty, &wanted);
+            }
+        }
+    }
+
+    /// semadex: `names.contains(1)`: Kotlin's own extensions that look for a
+    /// value take one of any type, but not one that surely isn't among them
+    /// (their `T` is `@OnlyInputTypes`, which the metadata doesn't tell).
+    fn check_input_types(&mut self, name: Name, chosen: &Shaped, arguments: &[Argument<'_>]) {
+        let looks_for_one = [
+            "contains",
+            "containsKey",
+            "containsValue",
+            "get",
+            "remove",
+            "indexOf",
+            "lastIndexOf",
+        ]
+        .contains(&name.as_str());
+        let (true, [argument]) = (looks_for_one, arguments) else {
+            return;
+        };
+        let candidate = &chosen.candidate;
+        let tree = hir_def::item_tree(self.db, candidate.callable.location().container);
+        let is_own = tree.package.to_string() == "kotlin.collections";
+        let (ArgumentValue::Typed { ty, .. }, Some(written)) = (&argument.value, argument.written)
+        else {
+            return;
+        };
+        let (true, Some(declared), Some(actual)) =
+            (is_own, &candidate.signature.receiver, &candidate.receiver)
+        else {
+            return;
+        };
+        let Ty::TypeParameter { parameter, .. } = candidate.signature.parameters[0].ty else {
+            return;
+        };
+        let mut held = Substitution::default();
+        let parameters = &candidate.signature.type_parameters;
+        self.types.unify(declared, actual, parameters, &mut held);
+        if let Some(held) = held.get(parameter) {
+            self.check_is_among(written, ty, held);
+        }
+    }
+
+    /// semadex: whether every function `name` that a value of type `receiver` may be
+    /// called with is Kotlin's own.
+    pub(super) fn has_only_own_operator(&mut self, receiver: &Ty, name: &str) -> bool {
+        let name = Name::new(name);
+        self.receiver_levels(receiver).iter().all(|level| {
+            self.level_candidates(level, name).iter().all(|candidate| {
+                let location = candidate.callable.location();
+                let package = &hir_def::item_tree(self.db, location.container).package;
+                matches!(
+                    package.to_string().as_str(),
+                    "kotlin" | "kotlin.collections" | "java.util"
+                )
+            })
+        })
     }
 
     /// semadex: what a candidate is called on and given, by its declaration.
@@ -1994,11 +2126,14 @@ impl<'db> Inferrer<'db> {
         if self.arguments_fit_with(shaped, arguments, &substitution) == Fit::No {
             return None;
         }
+        // semadex: what the call gives by itself, and what is wanted of it.
+        let mut own = substitution.clone();
         if let Some(expected) = expected {
             let declared = candidate.signature.result.substitute(&substitution);
             self.types
                 .unify(&declared, expected, parameters, &mut substitution);
         }
+        let wanted = substitution.clone();
         for (argument, parameter_index) in arguments.iter_mut().zip(&shaped.parameter_of) {
             let ArgumentValue::Lambda(node) = argument.value else {
                 continue;
@@ -2036,10 +2171,23 @@ impl<'db> Inferrer<'db> {
             // bound: a lambda giving `X?` makes `T` nullable.
             self.types
                 .unify(&parameter.ty, &ty, parameters, &mut substitution);
+            self.types.unify(&parameter.ty, &ty, parameters, &mut own);
             argument.value = ArgumentValue::Typed {
                 ty,
                 integer_literal: false,
             };
+        }
+        // semadex: `val size: Int = with(name) { this }` is a text whatever is
+        // wanted, not what a text and a number have in common.
+        for parameter in parameters {
+            let (Some(given), Some(wanted)) = (own.get(*parameter), wanted.get(*parameter)) else {
+                continue;
+            };
+            let differs = matches!((given, wanted), (Ty::Class(_), Ty::Class(_)))
+                && self.types.fits(given, wanted) == Fit::No;
+            if differs {
+                substitution.insert(*parameter, given.clone());
+            }
         }
         // `<R, T : R> Result<T>.getOrElse(…): R`: `R` is at least `T` too,
         // which binding it from the arguments doesn't see — unknown.

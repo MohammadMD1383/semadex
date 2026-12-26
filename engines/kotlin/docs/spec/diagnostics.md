@@ -94,6 +94,11 @@ supertype `by` a delegate; an abstract member of a built-in collection
 implemented by a property of its name or its getter's, and an abstract
 property by a Java getter (`getSavedStateRegistry()`).
 
+An `object : Base { … }` and a class written in a function are judged by
+the same rules, from their syntax. Silent for a supertype that isn't known,
+a member with type parameters or a `vararg`, and what a class that delegates
+(`by`) leaves out.
+
 ### Compiler options
 
 A check the Kotlin compiler reports itself (`UNNECESSARY_NOT_NULL_ASSERTION`,
@@ -145,9 +150,11 @@ missing library's contract would have narrowed a local. Silent:
   cast checks require, below):
   - anything but a name, property, `this`, literal, sum or product, an
     element of one of Kotlin's own collections (`list[0]`), or a call — and
-    a call of a generic function only where its receiver decides the type
-    (`list.first()`, `list.filter { … }`), as any other may take its type
-    from where it goes; references; a call where several overloads fit and
+    a call of a generic function only where something it is given decides
+    the type: its receiver (`list.first()`), the value of its only lambda
+    (`name?.let { it.length }`, `list.map { … }`) or an argument that is a
+    `T` itself (`Pair(name, size)`, `name to size`), themselves such values
+    and no number written down, which becomes what is expected; references; a call where several overloads fit and
     none is the most specific for certain;
   - a local whose type is neither written nor that of such a value
     (`val charset = a ?: b`: a common supertype isn't followed);
@@ -183,6 +190,13 @@ a function type, nor a function a class, also where the function called has
 type parameters (`apply(Node())`). What `as?` gives may be null. When a
 function doesn't take the arguments but a property of function type of its
 name does, the property is called and nothing is reported.
+
+What `list[…]`, `map[…]` and `x in list` are given has to be of the type
+held, of Kotlin's own collections without an operator of the project's. So
+do the values that `contains`, `indexOf`, `remove` and `containsKey` look
+for: their `T` is `@OnlyInputTypes`. A function passed by its name
+(`name.let(::parse)`) has to take what the call gives it, where that is the
+value the call is on.
 
 A number written down is judged as what it can become: `1` is a `Long`
 or a `Byte` where one is expected, `300` no `Byte`, `1` no `Double`. A

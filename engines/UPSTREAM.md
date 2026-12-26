@@ -207,6 +207,16 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read
   as one source set, with the standard library of an installed `kotlinc` or the newest one Gradle or
   Maven downloaded; without any, `semadex/note` says so.
+- `kotlin/crates/hir-ty/src/infer/`: the types of `x?.let { … }`, `list.map { … }`, `Pair(a, b)`, `a to b` and sums are
+  known (`type_operations.rs`, `is_decided_by_arguments`; `judged.rs` keeps it quick), so wrong uses of them are errors.
+  So are keys and values that a collection can't hold, `null` for one, and functions passed by name that don't fit.
+  An infix call takes only `infix` functions.
+- `kotlin/crates/hir-ty/src/{members,infer}/local_classes.rs`: `object : Base { … }` and classes in functions are checked
+  for missing and wrong overrides.
+- `kotlin/crates/hir-ty/src/members.rs`: `MutableList.iterator()` is a `MutableIterator`, and the members of the Java class
+  behind a Kotlin collection are used only where Kotlin has none of the name.
+- `kotlin/crates/hir-def/src/resolver.rs`: a class nested in an interface isn't in scope in what implements it.
+- `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 
 ## Not a fork: `js/`
 

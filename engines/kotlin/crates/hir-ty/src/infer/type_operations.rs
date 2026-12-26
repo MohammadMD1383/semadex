@@ -27,6 +27,62 @@ impl Written {
     }
 }
 
+/// semadex: what a call gives a function, as written.
+struct Given<'tree> {
+    /// The arguments by position, up to the first with a name.
+    values: Vec<SyntaxNode<'tree>>,
+    /// The only lambda.
+    lambda: Option<SyntaxNode<'tree>>,
+}
+
+impl<'tree> Given<'tree> {
+    fn of_call(call: SyntaxNode<'tree>) -> Self {
+        let suffixes = || named_children(call).filter(|child| child.kind() == "call_suffix");
+        let written: Vec<SyntaxNode<'tree>> = suffixes()
+            .flat_map(|suffix| named_children(suffix))
+            .filter(|child| child.kind() == "value_arguments")
+            .flat_map(|arguments| named_children(arguments))
+            .filter(|child| child.kind() == "value_argument")
+            .collect();
+        let trailing = suffixes()
+            .flat_map(|suffix| named_children(suffix))
+            .filter(|child| child.kind() == "annotated_lambda")
+            .filter_map(|annotated| named_children(annotated).last());
+        let lambdas: Vec<SyntaxNode<'tree>> = written
+            .iter()
+            .filter_map(|argument| named_children(*argument).last())
+            .chain(trailing)
+            .filter(|value| value.kind() == "lambda_literal")
+            .collect();
+        let values = written
+            .iter()
+            .take_while(|argument| {
+                !syntax::has_token(**argument, "=") && !syntax::has_token(**argument, "*")
+            })
+            .filter_map(|argument| named_children(*argument).next())
+            .collect();
+        Self {
+            values,
+            lambda: match lambdas[..] {
+                [only] => Some(only),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// semadex: whether `value` has a number written in it that takes the type
+/// expected of it: `1`, `-1`, `1 + 1`, `size ?: 0`.
+pub(super) fn converts(value: SyntaxNode<'_>) -> bool {
+    match value.kind() {
+        "integer_literal" | "hex_literal" | "bin_literal" | "unsigned_literal" => true,
+        "prefix_expression" | "parenthesized_expression" => named_children(value).any(converts),
+        "additive_expression" | "multiplicative_expression" => named_children(value).all(converts),
+        "elvis_expression" => named_children(value).any(converts),
+        _ => false,
+    }
+}
+
 /// Whether a class can have subclasses, as the cast rules ask.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClassShape {
@@ -431,6 +487,12 @@ impl Inferrer<'_> {
     }
 
     fn examinable_as(&self, operand: SyntaxNode<'_>, class_only: bool) -> bool {
+        self.judged.examinable(operand, class_only, || {
+            self.judge_examinable(operand, class_only)
+        })
+    }
+
+    fn judge_examinable(&self, operand: SyntaxNode<'_>, class_only: bool) -> bool {
         if self.in_uncertain_scope() {
             return false;
         }
@@ -473,6 +535,8 @@ impl Inferrer<'_> {
                 .last()
                 .is_some_and(|last| self.parse.text_of(last).starts_with("::")),
             "call_expression" => self.is_plain_call(operand, class_only),
+            // semadex: `1 to "a"`.
+            "infix_expression" => self.is_plain_infix_call(operand),
             // semadex: `"a" + x` is text, and a sum has the type of its sides.
             "additive_expression" | "multiplicative_expression" => {
                 let mut sides = named_children(operand);
@@ -609,21 +673,190 @@ impl Inferrer<'_> {
         let item = item.item(location.item);
         let is_function = matches!(item.kind, ItemKind::Function);
         // A constructor's type parameters are its class's.
-        let of_generic_class = item.kind == ItemKind::Constructor
-            && item.parent.is_some_and(|class| {
+        let of_generic_class = match item.kind {
+            ItemKind::Constructor => item.parent.is_some_and(|class| {
                 let tree = hir_def::item_tree(self.db, location.container);
                 !tree.item(class).type_parameters.is_empty()
-            });
+            }),
+            // semadex: the constructor in a class's header.
+            ItemKind::Class(_) => !item.type_parameters.is_empty(),
+            _ => false,
+        };
+        let writes_types = named_children(call)
+            .filter(|child| child.kind() == "call_suffix")
+            .flat_map(|suffix| named_children(suffix))
+            .any(|child| child.kind() == "type_arguments");
         if of_generic_class {
-            return class_only && receiver_certain;
+            return receiver_certain
+                && (class_only
+                    || writes_types
+                    || self.is_decided_by_arguments(location, None, &Given::of_call(call)));
         }
+        let receiver = named_children(callee)
+            .next()
+            .filter(|_| callee.kind() == "navigation_expression");
         receiver_certain
             && (item.type_parameters.is_empty()
+                || is_function && writes_types
+                || is_function
+                    && !same_for_all
+                    && self.is_decided_by_arguments(location, receiver, &Given::of_call(call))
                 || class_only && is_function && gives_class()
                 || is_function
                     && callee.kind() == "navigation_expression"
                     && !same_for_all
                     && self.is_decided_by_receiver(location))
+    }
+
+    /// semadex: `a to b`: the infix call of a function each of whose type
+    /// parameters one side decides.
+    fn is_plain_infix_call(&self, call: SyntaxNode<'_>) -> bool {
+        let mut parts = named_children(call);
+        let (Some(left), Some(name), Some(right)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if self.uncertain_calls.contains(&(name.start_byte() as u32)) {
+            return false;
+        }
+        let Some(Reference::Declaration(location)) =
+            self.recorded_at(name).map(|resolved| resolved.reference)
+        else {
+            return false;
+        };
+        let given = Given {
+            values: vec![right],
+            lambda: None,
+        };
+        self.is_decided_by_arguments(location, Some(left), &given)
+    }
+
+    /// semadex: whether each type parameter in what a function gives is
+    /// decided by one thing the call gives it, whose type is certain: the
+    /// value of its lambda (`let { it.length }`), an argument that is a `T`
+    /// itself (`Pair(name, size)`), or what it is called on. Not one that an
+    /// expected type may widen: the `T` of a `MutableList<T>`.
+    fn is_decided_by_arguments(
+        &self,
+        function: ItemLocation,
+        receiver: Option<SyntaxNode<'_>>,
+        given: &Given<'_>,
+    ) -> bool {
+        let item = hir_def::item_tree(self.db, function.container);
+        let item = item.item(function.item);
+        let callable = match (item.kind, item.parent) {
+            (ItemKind::Class(_), _) => crate::signature::Callable::Constructor {
+                class: function,
+                declaration: None,
+            },
+            (ItemKind::Constructor, Some(class)) => crate::signature::Callable::Constructor {
+                class: ItemLocation {
+                    container: function.container,
+                    item: class,
+                },
+                declaration: Some(function),
+            },
+            _ => crate::signature::Callable::Function(function),
+        };
+        let Some(signature) = self.types.signature(callable) else {
+            return false;
+        };
+        let takes_lambda = |ty: &Ty| matches!(ty, Ty::Function(_));
+        // What a lambda is given says nothing of what the call gives it.
+        let takes = |ty: &Ty, own| match ty {
+            Ty::Function(function) => function.result.mentions(own),
+            other => other.mentions(own),
+        };
+        let lambdas = signature
+            .parameters
+            .iter()
+            .filter(|parameter| takes_lambda(&parameter.ty))
+            .count();
+        let decides = |ty: &Ty, own| {
+            matches!(ty, Ty::TypeParameter { parameter, nullability: Nullability::NotNull }
+                if *parameter == own)
+        };
+        signature
+            .type_parameters
+            .iter()
+            .filter(|own| signature.result.mentions(**own))
+            .all(|own| {
+                let mut taking = signature
+                    .parameters
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, parameter)| takes(&parameter.ty, *own));
+                let of_receiver = signature
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.mentions(*own));
+                let is_certain = match taking.next() {
+                    // `first()`, or the `A` of `infix fun <A, B> A.to(that: B)`.
+                    None => {
+                        of_receiver
+                            && receiver.is_some_and(|receiver| self.gives_its_own_type(receiver))
+                    }
+                    Some((index, parameter)) => {
+                        let by_lambda = matches!(&parameter.ty, Ty::Function(function)
+                            if self.is_kept(&function.result, *own)
+                                && !function.parameters.iter().any(|taken| taken.mentions(*own))
+                                && !function.receiver.as_ref()
+                                    .is_some_and(|receiver| receiver.mentions(*own)))
+                            && lambdas == 1
+                            && given.lambda.is_some_and(|lambda| {
+                                self.certain_lambdas.contains(&(lambda.start_byte() as u32))
+                            });
+                        let by_value = decides(&parameter.ty, *own)
+                            && !parameter.vararg
+                            && given
+                                .values
+                                .get(index)
+                                .is_some_and(|value| self.gives_its_own_type(*value));
+                        !of_receiver && (by_lambda || by_value)
+                    }
+                };
+                is_certain && taking.next().is_none() && self.is_kept(&signature.result, *own)
+            })
+    }
+
+    /// semadex: whether every `parameter` in `ty` is a whole type or goes
+    /// where a class only gives it (`out`): a type expected of it, `Any`,
+    /// doesn't change whether it fits.
+    fn is_kept(&self, ty: &Ty, parameter: TypeParameterId) -> bool {
+        let Ty::Class(class) = ty else {
+            return matches!(ty, Ty::TypeParameter { .. });
+        };
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        let declared = &tree.item(class.class.item).type_parameters;
+        class
+            .arguments
+            .iter()
+            .zip(declared.iter())
+            .filter(|(argument, _)| argument.mentions(parameter))
+            .all(|(argument, declared)| {
+                declared.variance != hir_def::item_tree::Variance::In
+                    && self.is_kept(argument, parameter)
+            })
+    }
+
+    /// semadex: as `gives_its_type`, for a value whose type isn't at hand.
+    fn gives_its_own_type(&self, value: SyntaxNode<'_>) -> bool {
+        match value.kind() {
+            "string_literal"
+            | "line_string_literal"
+            | "multiline_string_literal"
+            | "boolean_literal"
+            | "character_literal" => !self.in_uncertain_scope(),
+            _ => self.null_knowledge(value) == super::narrowing::NullKnowledge::Followed,
+        }
+    }
+
+    /// semadex: whether a type parameter bound by `value` alone, of type `ty`,
+    /// is that type: it is certain, and no number that converts to another.
+    pub(super) fn gives_its_type(&self, value: SyntaxNode<'_>, ty: &Ty) -> bool {
+        let null_known = ty.nullability() == Nullability::NotNull
+            || self.null_knowledge(value) == super::narrowing::NullKnowledge::Followed;
+        matches!(ty, Ty::Class(_)) && null_known && !converts(value) && self.examinable(value)
     }
 
     /// semadex: whether what a generic extension gives follows from what it
