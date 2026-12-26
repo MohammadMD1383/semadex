@@ -246,6 +246,10 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - Templates of `text/template` and `html/template` belong to the program: where Go code loads one and
   gives it data, `check` finds fields, methods and functions that don't exist, and definition, hover,
   references and rename go from template to Go code and back.
+- `rename OLD_PATH NEW_PATH` corrects imports, package names that follow their folder, and relative paths
+  in `go.mod` and `go.work`, for other systems too. A single file can go to another package: what it and
+  the others use of each other gets the right qualifier. That needs exported names and no import cycle,
+  otherwise it says which name is in the way. Moving between modules is refused.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
   place in the comment above `import "C"` or in the C file.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused

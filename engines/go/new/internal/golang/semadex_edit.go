@@ -307,9 +307,13 @@ func (f *changeFile) dropImports(src []byte) []byte {
 		}
 	}
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "", src, parser.ParseComments|parser.SkipObjectResolution)
+	file, err := parser.ParseFile(fset, "", src, parser.ParseComments) // with objects, for Unresolved
 	if err != nil {
 		return src // the caller reports it
+	}
+	unresolved := make(map[*ast.Ident]bool)
+	for _, id := range file.Unresolved {
+		unresolved[id] = true
 	}
 	names := make(map[string]bool)  // before a dot
 	idents := make(map[string]bool) // all
@@ -318,7 +322,7 @@ func (f *changeFile) dropImports(src []byte) []byte {
 			idents[id.Name] = true
 		}
 		if s, ok := n.(*ast.SelectorExpr); ok {
-			if id, ok := s.X.(*ast.Ident); ok {
+			if id, ok := s.X.(*ast.Ident); ok && unresolved[id] {
 				names[id.Name] = true
 			}
 		}
@@ -398,6 +402,11 @@ func (f *changeFile) qualify(path, name, member string, pos token.Pos) string {
 	if path == string(f.pkg.Metadata().PkgPath) {
 		return ""
 	}
+	return f.imported(path, name, member, pos)
+}
+
+// imported is qualify for a file that leaves its package.
+func (f *changeFile) imported(path, name, member string, pos token.Pos) string {
 	if p, ok := f.imports[path]; ok {
 		if s := f.pkg.Types().Scope().Innermost(pos); s == nil || !scopeHas(s, strings.TrimSuffix(p, "."), pos) {
 			return p
@@ -644,6 +653,10 @@ func changedFiles(ctx context.Context, snapshot *cache.Snapshot, changes []proto
 func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte) error {
 	preview, release := snapshot.SemadexPreview(ctx, contents)
 	defer release()
+	// Loads all that changed. For a single file gopls is content with one package that has it.
+	if _, err := preview.WorkspaceMetadata(ctx); err != nil {
+		return err
+	}
 	after, err := compileErrors(ctx, preview, contents)
 	if err != nil || len(after) == 0 {
 		return err
@@ -657,7 +670,7 @@ func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol
 		known[d.Message]++
 	}
 	for _, d := range after {
-		if known[d.Message]--; known[d.Message] >= 0 {
+		if known[d.Message]--; known[d.Message] >= 0 || snapshot.IgnoredFile(d.URI) {
 			continue
 		}
 		c := newChangeSet(ctx, snapshot)

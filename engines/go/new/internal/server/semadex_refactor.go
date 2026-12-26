@@ -98,6 +98,16 @@ func (s *server) semadexActions(ctx context.Context, snapshot *cache.Snapshot, f
 	return out, nil
 }
 
+// refusal shows a reason with the project's own paths.
+func refusal(s *server, err error) error {
+	msg := strings.ReplaceAll(err.Error(), "file://", "")
+	if folders := s.session.Views(); len(folders) > 0 {
+		msg = strings.ReplaceAll(msg, folders[0].Folder().Dir.Path()+"/", "")
+	}
+	msg, _, _ = strings.Cut(msg, " content:\n") // the inliner shows the whole file
+	return jsonrpc2.NewError(int64(protocol.RequestFailed), msg)
+}
+
 // semadexResolve computes the edit of an action from semadexActions.
 func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (bool, error) {
 	if ca.Data == nil {
@@ -111,12 +121,7 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 		if ctx.Err() != nil {
 			return true, ctx.Err()
 		}
-		msg := strings.ReplaceAll(err.Error(), "file://", "")
-		if folders := s.session.Views(); len(folders) > 0 {
-			msg = strings.ReplaceAll(msg, folders[0].Folder().Dir.Path()+"/", "")
-		}
-		msg, _, _ = strings.Cut(msg, " content:\n") // the inliner shows the whole file
-		return true, jsonrpc2.NewError(int64(protocol.RequestFailed), msg)
+		return true, refusal(s, err)
 	}
 	if data.Op != opCommand {
 		var r golang.SemadexRefactoring

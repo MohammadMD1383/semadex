@@ -19,6 +19,7 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_refactor.go` | Safe delete, inline everywhere, extract interface, type or expression, constructor, implement interface, struct tags, move |
 | `golang/semadex_statements.go` | Handle an ignored error, surround with, unwrap |
 | `golang/semadex_edit.go` | Edits across files, with imports added and dropped |
+| `golang/semadex_move.go`, `server/semadex_move.go` | `workspace/willRenameFiles`: what else changes when a file or folder moves. Imports, package names, qualifiers and relative paths in `go.mod` and `go.work`, also in files for other systems. A move that would not compile is refused with the reason. |
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
 | `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
@@ -27,7 +28,7 @@ at build time. No copy of gopls is kept here:
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
-The patch hooks these in, limits gopls's caches, and names methods `Type.Method` in outlines and
+The patch hooks these in, handles changes on disk before the next request is answered, limits gopls's caches, and names methods `Type.Method` in outlines and
 search results. It also mends a gap in gopls: references, implementations and renames missed the
 packages that had to be loaded again because an import had just changed. Quick fixes are found again
 for clients that ask for diagnostics instead of waiting for them.
