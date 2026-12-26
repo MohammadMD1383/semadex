@@ -96,11 +96,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
 
     let is_asked = |f: &Path| asked.paths.is_empty() || asked.paths.iter().any(|p| f.starts_with(p));
     let mut others = BTreeSet::new();
-    let mut files: Vec<PathBuf> = ignore::WalkBuilder::new(&root)
-        .require_git(false)
-        .build()
-        .flatten()
-        .map(ignore::DirEntry::into_path)
+    let mut files: Vec<PathBuf> = text::files_below(&root)
         .filter(|f| f.extension().is_some_and(|e| e == "rs"))
         .filter(|f| {
             let owner = e.workspace(f).map(|o| o.root.clone());

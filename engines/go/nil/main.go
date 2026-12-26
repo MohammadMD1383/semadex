@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -54,7 +55,16 @@ func vet(packages []string) error {
 	}
 	// Libraries are taken as they are.
 	ours := "-" + config.Analyzer.Name + "." + config.IncludePkgsFlag + "=" + strings.Join(strings.Fields(string(modules)), ",")
-	cmd := exec.Command("go", append([]string{"vet", "-vettool=" + self, ours}, packages...)...)
+	dir, err := os.MkdirTemp("", "semadex-nil-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	flags, err := withoutTests(dir, packages)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("go", append(append([]string{"vet", "-vettool=" + self, ours}, flags...), packages...)...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = os.Stdout, &out
 	failed := cmd.Run()
@@ -73,6 +83,31 @@ func vet(packages []string) error {
 		return nil
 	}
 	return failed
+}
+
+// withoutTests returns a flag that hides the tests from go vet. They would be left out in the end,
+// and to check them go compiles most packages once more: in a large project that takes most of the
+// time and many gigabytes in the temporary folder.
+func withoutTests(dir string, packages []string) ([]string, error) {
+	if strings.Contains(os.Getenv("GOFLAGS"), "-overlay") || slices.ContainsFunc(packages, func(a string) bool { return strings.HasPrefix(a, "-") }) {
+		return nil, nil
+	}
+	list := exec.Command("go", append([]string{"list", "-e", "-f", `{{$d := .Dir}}{{range .TestGoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}`}, packages...)...)
+	list.Stderr = os.Stderr
+	out, err := list.Output()
+	if err != nil {
+		return nil, err
+	}
+	hidden := make(map[string]string)
+	for line := range strings.Lines(string(out)) {
+		hidden[filepath.FromSlash(strings.TrimSpace(line))] = ""
+	}
+	overlay, err := json.Marshal(map[string]any{"Replace": hidden})
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "overlay.json")
+	return []string{"-overlay=" + path}, os.WriteFile(path, overlay, 0o600)
 }
 
 // sources maps the last two parts of the path of each source file to the path from here, or to ""
@@ -116,6 +151,7 @@ func tidy(lines []string, files map[string]string) []string {
 	seen := make(map[string]bool)
 	values := make(map[string]int) // where a value was assigned, to its line in out
 	more := make(map[int][]string)
+	g := newGuards()
 	for _, line := range lines {
 		m := head.FindStringSubmatch(line)
 		if m == nil {
@@ -140,13 +176,17 @@ func tidy(lines []string, files map[string]string) []string {
 			}
 		}
 		at := file + ":" + m[2] + m[3]
-		if seen[at] {
+		steps := strings.TrimPrefix(text, "warning: possible nil: ")
+		if seen[at] || g.ruledOut(steps) {
 			continue
 		}
 		seen[at] = true
 		// One value used in several places is one finding.
+		key := g.variable(steps)
 		if v := assigned.FindAllStringSubmatch(text, -1); v != nil {
-			key := file + " " + v[len(v)-1][1]
+			key = file + " " + v[len(v)-1][1]
+		}
+		if key != "" {
 			if i, ok := values[key]; ok {
 				if !slices.Contains(more[i], m[2]) {
 					more[i] = append(more[i], m[2])

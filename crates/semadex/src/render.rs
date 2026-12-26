@@ -146,10 +146,14 @@ pub fn text(op: &str, v: &Value) -> String {
         }
         "fixes" | "rename" | "format" | "imports" => {
             let n = v["files"].as_array().map_or(0, Vec::len);
-            if n == 0 {
+            let moved = v["moved"].as_array();
+            if n == 0 && moved.is_none() {
                 return "nothing to change\n".into();
             }
             if v["applied"] == Value::Bool(true) {
+                for m in moved.into_iter().flatten() {
+                    let _ = writeln!(o, "moved {} to {}", m["from"].as_str().unwrap_or(""), m["to"].as_str().unwrap_or(""));
+                }
                 for f in v["files"].as_array().into_iter().flatten() {
                     let _ = writeln!(o, "changed {}", f.as_str().unwrap_or(""));
                 }

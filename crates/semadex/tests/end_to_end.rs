@@ -289,6 +289,27 @@ fn an_engine_does_a_task_of_its_own() {
 }
 
 #[test]
+fn a_task_of_two_languages_goes_to_the_one_with_a_project() {
+    let p = Project::new();
+    // Before `toy` in the order of plugins, and without a project here.
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let engine = r#"command = ["false"]
+languages = { other = "other" }
+roots = ["other.toml"]"#;
+    let manifest = format!(
+        "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[engine]]\nid = \"other\"\n{engine}\n[[task]]\nname = \"ask\"\nengine = \"other\"\n"
+    );
+    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    p.write("other.toml", "");
+    let tasks = p.ok(&["tasks"]);
+    assert!(tasks.starts_with("ask") && tasks.contains("toy:ask  WORDS"), "{tasks}");
+    assert_eq!(p.ok(&["run", "toy:ask", "--", "a"]), "a\n");
+    assert_ne!(p.run(&["run", "ask", "--", "a"]).0, 0);
+}
+
+#[test]
 fn a_wait_can_be_limited() {
     let p = Project::new();
     let (code, _, err) = p.run(&["run", "ask", "--within", "1", "--", "slowly"]);
@@ -481,6 +502,17 @@ fn with_two_languages() -> Project {
     p.write("c.tic", "def three\ndef four\nuse three\n");
     p.write("d.toy", "use three\n");
     p
+}
+
+#[test]
+fn shared_extensions_need_a_root() {
+    let p = with_two_languages();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("languages = { tic", "shared = [\"tic\"]\nlanguages = { tic")).unwrap();
+    assert!(p.ok(&["outline", "c.tic"]).contains("three"));
+    std::fs::remove_file(p.root.join("toy.root")).unwrap();
+    assert!(p.run(&["outline", "c.tic"]).2.contains("no installed plugin handles c.tic"));
 }
 
 #[test]

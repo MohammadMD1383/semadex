@@ -539,6 +539,9 @@ func (c *changeSet) delete(f *changeFile, cur inspector.Cursor, id *ast.Ident) (
 	if err != nil {
 		return nil, err
 	}
+	if err := c.inTemplate(fmt.Sprintf("`%s` is still used in a template,", id.Name), loc); err != nil {
+		return nil, err
+	}
 	// What goes away: ranges per file. Uses inside them don't count.
 	type place struct {
 		f          *changeFile

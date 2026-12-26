@@ -49,3 +49,173 @@ func TestNil(t *testing.T) {
 		t.Errorf("%v\n%s", err, out)
 	}
 }
+
+// Every function named Bad is reported, and no other.
+func TestGuards(t *testing.T) {
+	program := filepath.Join(t.TempDir(), "semadex-go-nil")
+	if out, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.26\n"), 0o644)
+	source := `package m
+
+type T struct{ N int }
+
+type state int
+
+const (
+	missing state = iota
+	present
+	stale
+)
+
+func find(n int) (*T, int) {
+	if n > 3 {
+		return nil, -1
+	}
+	return &T{}, n
+}
+
+func ask(n int) (state, *T) {
+	if n > 3 {
+		return missing, nil
+	}
+	return present, &T{}
+}
+
+func has(n int) (*T, bool) {
+	if n > 3 {
+		return nil, false
+	}
+	return &T{}, true
+}
+
+func GoodNumber(n int) int {
+	t, at := find(n)
+	if at > -1 {
+		return t.N
+	}
+	return 0
+}
+
+func GoodLeft(n int) int {
+	t, at := find(n)
+	if at < 0 || n == 9 {
+		return 0
+	}
+	return t.N
+}
+
+func BadNumber(n int) int {
+	t, at := find(n)
+	if at < 5 {
+		return t.N
+	}
+	return 0
+}
+
+func BadAgain(n int) int {
+	t, at := find(n)
+	at = n
+	if at > -1 {
+		return t.N
+	}
+	return 0
+}
+
+func BadLeft(n int) int {
+	t, at := find(n)
+	if at < 0 && n == 9 {
+		return 0
+	}
+	return t.N
+}
+
+func GoodSwitch(n int) int {
+	s, t := ask(n)
+	switch s {
+	case missing:
+		return 0
+	case present, stale:
+		return t.N
+	}
+	return 0
+}
+
+func BadSwitch(n int) int {
+	s, t := ask(n)
+	switch s {
+	case missing, stale:
+		return t.N
+	}
+	return 0
+}
+
+func GoodFlag(n int) int {
+	if t, ok := has(n); ok && n > 1 {
+		return t.N
+	}
+	return 0
+}
+
+func BadFlag(n int) int {
+	if t, ok := has(n); ok || n > 1 {
+		return t.N
+	}
+	return 0
+}
+
+func each(f func(int)) { f(1) }
+
+func GoodClosure() int {
+	var t *T
+	each(func(n int) { t = &T{n} })
+	return t.N
+}
+
+func BadClosure() int {
+	var t *T
+	each(func(n int) { t := &T{n}; _ = t })
+	return t.N
+}
+
+type source interface{ Get() *T }
+
+type none struct{}
+
+func (none) Get() *T { return nil }
+
+type some struct{ n int }
+
+func (s some) Get() *T { return &T{s.n} }
+
+var _, _ source = none{}, some{}
+
+func GoodStub(s source) int { return s.Get().N }
+`
+	os.WriteFile(filepath.Join(dir, "m.go"), []byte(source), 0o644)
+	cmd := exec.Command(program, "./...")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Error(err)
+	}
+	found := make(map[string]bool)
+	for line := range strings.Lines(string(out)) {
+		if n, _, ok := strings.Cut(strings.TrimPrefix(line, "m.go:"), ":"); ok && strings.HasPrefix(line, "m.go:") {
+			before := strings.Join(strings.Split(source, "\n")[:number(n)], "\n")
+			name := before[strings.LastIndex(before, "\nfunc ")+6:]
+			found[name[:strings.Index(name, "(")]] = true
+		}
+	}
+	for part := range strings.SplitSeq(source, "\nfunc ") {
+		name, _, _ := strings.Cut(part, "(")
+		if want := strings.HasPrefix(name, "Bad"); (want || strings.HasPrefix(name, "Good")) && found[name] != want {
+			t.Errorf("%s: %v", name, found[name])
+		}
+	}
+	if t.Failed() {
+		t.Logf("%s", out)
+	}
+}

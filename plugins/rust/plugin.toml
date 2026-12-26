@@ -110,6 +110,16 @@ name = "coverage"
 engine = "rust"
 about = "[PATH..] [--since COMMIT] [-- CARGO-TEST-ARGS]: lines that no test runs, or only those changed since a commit"
 
+[[task]]
+name = "affected-tests"
+engine = "rust"
+about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
+
+[[task]]
+name = "unused"
+engine = "rust"
+about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what libraries offer too"
+
 # `$x` stands for any expression or type.
 [[task]]
 name = "find"

@@ -10,9 +10,25 @@ use std::path::{Path, PathBuf};
 #[derive(Default, Debug)]
 pub struct Plan {
     files: BTreeMap<PathBuf, (Option<String>, Option<String>)>,
+    /// Files and folders that move once the files are written, and where to. `files` has the paths
+    /// from before.
+    moved: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Plan {
+    /// Moves a file or folder after the other changes.
+    pub fn moving(mut self, from: &Path, to: &Path) -> Plan {
+        self.moved.insert(0, (from.to_owned(), to.to_owned()));
+        self
+    }
+
+    /// Where a file is once the plan is carried out.
+    pub fn after(&self, p: &Path) -> PathBuf {
+        let inside = self.moved.iter().find_map(|(from, to)| Some((p.strip_prefix(from).ok()?, to)));
+        // Joining nothing would add a slash.
+        inside.map_or_else(|| p.to_owned(), |(rest, to)| if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+    }
+
     fn load(&mut self, p: &Path) -> Result<&mut (Option<String>, Option<String>)> {
         if !self.files.contains_key(p) {
             let now = if p.exists() { Some(session::read(p)?) } else { None };
@@ -68,6 +84,10 @@ impl Plan {
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if from.is_dir() {
+            self.moved.push((from.to_owned(), to.to_owned()));
+            return Ok(());
+        }
         if self.load(to)?.1.is_some() {
             return Err(Error::usage(format!("{} already exists", to.display())));
         }
@@ -89,19 +109,27 @@ impl Plan {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.moved.is_empty()
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.keys().map(PathBuf::as_path)
     }
 
+    /// What moves, and where to.
+    pub fn moved(&self) -> &[(PathBuf, PathBuf)] {
+        &self.moved
+    }
+
     pub fn diff(&self, root: &Path) -> String {
         let mut out = String::new();
+        let shown = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+        for (from, to) in &self.moved {
+            out += &format!("rename from {}\nrename to {}\n", shown(from), shown(to));
+        }
         for (p, (old, new)) in &self.files {
-            let shown = p.strip_prefix(root).unwrap_or(p).display().to_string();
             let name = |side: &str, t: &Option<String>| match t {
-                Some(_) => format!("{side}/{shown}"),
+                Some(_) => format!("{side}/{}", if side == "b" { shown(&self.after(p)) } else { shown(p) }),
                 None => "/dev/null".to_owned(),
             };
             let (a, b) = (old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""));
@@ -116,25 +144,49 @@ impl Plan {
 
     /// Writes everything, or puts back what it had written and fails.
     pub fn apply(&self, root: &Path) -> Result<()> {
-        for (p, (old, _)) in &self.files {
+        let inside = |p: &Path| {
             let real = p.parent().and_then(|d| d.ancestors().find_map(|a| a.canonicalize().ok()));
-            if !real.is_some_and(|r| r.starts_with(root)) {
-                return Err(Error::usage(format!("{} is outside the project; nothing was changed", p.display())));
+            if real.is_some_and(|r| r.starts_with(root)) {
+                return Ok(());
             }
+            Err(Error::usage(format!("{} is outside the project; nothing was changed", p.display())))
+        };
+        for (from, to) in &self.moved {
+            inside(from)?;
+            inside(to)?;
+            if to.exists() {
+                return Err(Error::usage(format!("{} already exists; nothing was changed", to.display())));
+            }
+        }
+        for (p, (old, _)) in &self.files {
+            inside(p)?;
             let now = if p.exists() { Some(session::read(p)?) } else { None };
             if now != *old {
                 return Err(Error::usage(format!("{} changed meanwhile; nothing was changed, ask again", p.display())));
             }
         }
-        let mut done = Vec::new();
+        let mut done: Vec<(&PathBuf, &Option<String>)> = Vec::new();
+        let undo = |done: &[(&PathBuf, &Option<String>)]| {
+            for (q, before) in done.iter().rev() {
+                let _ = put(q, before.as_deref());
+            }
+        };
         for (p, (old, new)) in &self.files {
+            done.push((p, old));
             if let Err(e) = put(p, new.as_deref()) {
-                for (q, before) in done.iter().rev().copied().chain([(p, old)]) {
-                    let _ = put(q, Option::as_deref(before));
-                }
+                undo(&done);
                 return Err(Error::io(p.display(), format!("{e}; nothing was changed")));
             }
-            done.push((p, old));
+        }
+        for (i, (from, to)) in self.moved.iter().enumerate() {
+            let make = to.parent().map_or(Ok(()), std::fs::create_dir_all);
+            if let Err(e) = make.and_then(|()| std::fs::rename(from, to)) {
+                for (from, to) in self.moved[..i].iter().rev() {
+                    let _ = std::fs::rename(to, from);
+                }
+                undo(&done);
+                return Err(Error::io(to.display(), format!("{e}; nothing was changed")));
+            }
         }
         Ok(())
     }
@@ -219,6 +271,22 @@ mod tests {
     fn edit(p: &Path, new: &str) -> Value {
         json!({"textDocument": {"uri": text::uri(p)}, "edits": [
             {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": new}]})
+    }
+
+    #[test]
+    fn a_folder_moves_after_the_files_in_it_are_written() {
+        let (_d, root) = dir();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::write(root.join("a/x"), "one\n").unwrap();
+        std::fs::write(root.join("a/raw"), [0xff, 0]).unwrap();
+        let edit = json!({"changes": {text::uri(&root.join("a/x")): [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "two"}]}});
+        let plan = Plan::from_workspace_edit(&edit).unwrap().moving(&root.join("a"), &root.join("b/c"));
+        let diff = plan.diff(&root);
+        assert!(diff.starts_with("rename from a\nrename to b/c\n--- a/a/x\n+++ b/b/c/x\n"), "{diff}");
+        plan.apply(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("b/c/x")).unwrap(), "two\n");
+        assert_eq!(std::fs::read(root.join("b/c/raw")).unwrap(), [0xff, 0]);
+        assert!(!root.join("a").exists());
     }
 
     #[test]

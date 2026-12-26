@@ -979,7 +979,9 @@ impl Call<'_> {
     /// Like `finish`, and says what the change broke in the files it touched.
     fn finish_checked(&self, plan: Plan, s: &Session, near: &Path) -> Result<Value> {
         let itself = s.client.capabilities["experimental"]["newErrors"] == json!(true);
-        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).collect();
+        let known = |f: &PathBuf| s.spec.language_of(f).is_some();
+        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(known).collect();
+        let later: Vec<PathBuf> = files.iter().map(|f| plan.after(f)).collect();
         let errors = |f: &PathBuf| {
             let all = if f.exists() { s.diagnostics(f).unwrap_or_default() } else { Vec::new() };
             all.into_iter().filter(|d| matches!(d["severity"].as_u64(), None | Some(1))).collect::<Vec<Value>>()
@@ -1002,7 +1004,7 @@ impl Call<'_> {
                 }
                 None => true,
             };
-            Some(files.iter().map(|f| (f.clone(), errors(f).into_iter().filter(&mut is_new).collect())).collect())
+            Some(later.iter().map(|f| (f.clone(), errors(f).into_iter().filter(&mut is_new).collect())).collect())
         } else {
             None
         };
@@ -1021,12 +1023,77 @@ impl Call<'_> {
         if apply {
             plan.apply(&self.ws.root)?;
         }
-        let files: Vec<String> = plan.paths().map(|p| self.ws.shown(p)).collect();
-        Ok(json!({"files": files, "applied": apply, "diff": plan.diff(&self.ws.root)}))
+        let files: Vec<String> = plan.paths().map(|p| self.ws.shown(&if apply { plan.after(p) } else { p.to_owned() })).collect();
+        let moved: Vec<Value> = plan.moved().iter().map(|(from, to)| json!({"from": self.ws.shown(from), "to": self.ws.shown(to)})).collect();
+        let moved = if moved.is_empty() { Value::Null } else { json!(moved) };
+        Ok(tidy(json!({"moved": moved, "files": files, "applied": apply, "diff": plan.diff(&self.ws.root)})))
+    }
+
+    /// The file or folder that `at` names, when it is one. A bare word is a symbol.
+    fn file_or_folder(&self, at: &str, to: &str) -> Option<PathBuf> {
+        if !at.contains(['/', '.', '\\']) && !to.contains('/') {
+            return None;
+        }
+        // The name itself, even if it is a link.
+        let real = |p: PathBuf| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)).filter(|p| p.symlink_metadata().is_ok());
+        let p = real(self.cwd().join(at)).or_else(|| real(self.ws.root.join(at)))?;
+        (p.starts_with(&self.ws.root) && p != self.ws.root).then_some(p)
+    }
+
+    /// Moves or renames a file or folder, with everything that names it.
+    fn rename_file(&self, from: &Path, to: &str) -> Result<Value> {
+        let name = from.file_name().unwrap_or_default();
+        // Without a slash it is a new name, where the file is.
+        let mut target = if to.contains('/') { self.cwd().join(to) } else { from.with_file_name(to) };
+        if to.ends_with('/') || target.is_dir() {
+            target = target.join(name);
+        }
+        let mut plain = PathBuf::new();
+        for c in target.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => _ = plain.pop(),
+                c => plain.push(c),
+            }
+        }
+        let target = plain;
+        if target.exists() {
+            return Err(Error::usage(format!("{} already exists", self.ws.shown(&target))));
+        }
+        if !target.starts_with(&self.ws.root) {
+            return Err(Error::usage(format!("{} is outside the project", target.display())));
+        }
+        if target.starts_with(from) {
+            return Err(Error::usage("a folder can't move into itself"));
+        }
+        let source = |p: &Path| self.ws.specs().any(|e| e.language_of(p).is_some());
+        let files = if from.is_dir() { session::walk(from, source) } else { vec![from.to_owned()] };
+        let mut sessions: Vec<Arc<Session>> = Vec::new();
+        for f in files.iter().filter(|f| source(f)) {
+            self.ws.session_for_known(f, &mut sessions)?;
+        }
+        if sessions.is_empty() {
+            // Code can name other files too, such as styles.
+            sessions = self.ws.all_sessions()?;
+        }
+        let can = |s: &Session| !s.client.capabilities["workspace"]["fileOperations"]["willRename"].is_null();
+        if let Some(s) = sessions.iter().find(|s| !can(s) && files.iter().any(|f| s.spec.language_of(f).is_some())) {
+            return Err(Error::new(Kind::NoEngine, format!("the {} engine can't move files yet; `mv` moves it, and then `check` shows what no longer finds it", s.spec.id)));
+        }
+        let ask = json!({"files": [{"oldUri": text::uri(from), "newUri": text::uri(&target)}]});
+        let mut edit = Merged::default();
+        for s in sessions.iter().filter(|s| can(s)) {
+            edit.add(&s.query("workspace/willRenameFiles", ask.clone())?, |u| !self.ws.is_stub_uri(u))?;
+        }
+        let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?.moving(from, &target);
+        self.finish_checked(plan, &sessions[0], &target)
     }
 
     fn rename(&self) -> Result<Value> {
         let to = self.need("to")?.to_owned();
+        if let Some(from) = self.file_or_folder(self.need("at")?, &to) {
+            return self.rename_file(&from, &to);
+        }
         let mut views = self.views()?.into_iter();
         let View { session: s, params: p, .. } = views.next().expect("the place itself");
         self.require(&s, "renameProvider")?;
@@ -1158,9 +1225,8 @@ impl Call<'_> {
 
     fn tasks(&self) -> Value {
         // An engine's own tasks run anywhere, but are only listed where the engine has a project.
-        let here = |engine: &str| self.ws.has_project_of(engine);
         let all = self.ws.tasks();
-        let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
+        let shown = all.iter().filter(|t| self.ws.is_here(t));
         let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
         let mut v = json!({"total": items.len(), "items": items});
         let folders = self.ws.folders_with_scripts();
@@ -1178,9 +1244,11 @@ impl Call<'_> {
         let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
+        // `rust:unused` in a project with several languages.
+        let own = t.name.strip_prefix(&format!("{}:", t.plugin)).unwrap_or(&t.name);
         // Works in a folder without a project as well.
         let s = self.ws.session(spec, &self.ws.root)?;
-        let params = json!({"task": t.name, "args": args, "cwd": self.cwd()});
+        let params = json!({"task": own, "args": args, "cwd": self.cwd()});
         let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
         Ok(json!({
             "task": t.name, "ok": v["ok"], "text": v["text"].take(), "data": v["data"].take(),

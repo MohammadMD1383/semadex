@@ -33,6 +33,9 @@ pub struct EngineSpec {
     pub command: Vec<String>,
     /// LSP language id by file extension.
     pub languages: std::collections::BTreeMap<String, String>,
+    /// Extensions that others use too: such files belong to the engine only below one of `roots`.
+    #[serde(default)]
+    pub shared: Vec<String>,
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,
@@ -117,6 +120,9 @@ pub struct TaskSpec {
     /// The folder it runs in, when that is not the project root.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
+    /// The id of its plugin.
+    #[serde(skip)]
+    pub plugin: String,
 }
 
 /// A debug adapter.
@@ -265,6 +271,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
     let expand = |s: &mut String| *s = s.replace("{plugin}", &here);
     p.engines.iter_mut().flat_map(|e| e.command.iter_mut().chain(e.env.values_mut())).for_each(expand);
     p.tasks.iter_mut().flat_map(|t| t.command.iter_mut()).for_each(expand);
+    p.tasks.iter_mut().for_each(|t| t.plugin.clone_from(&p.id));
     p.debuggers.iter_mut().flat_map(|d| d.command.iter_mut()).for_each(expand);
     Ok(p)
 }

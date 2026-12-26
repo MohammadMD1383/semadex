@@ -43,6 +43,7 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 # Optional:
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
@@ -70,7 +71,8 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
-one plugin can serve several build tools. `semadex run some/folder:test` looks for `when` and
+one plugin can serve several build tools. When plugins share a task's name, a task whose engine has a project
+here goes first, and `semadex run rust:unused` names the plugin. `semadex run some/folder:test` looks for `when` and
 `scripts` in that folder, for `when` in the root as well, and runs the task there. Other tasks run
 in the project root. All have the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the
@@ -163,6 +165,7 @@ An operation works when the engine announces its capability, else semadex exits 
 | `check` | `textDocument/diagnostic`, else `publishDiagnostics` after `didOpen`; from 20 files on `workspace/diagnostic`, where announced |
 | `fixes` | `textDocument/codeAction`, `codeAction/resolve` |
 | `rename` | `textDocument/prepareRename`, `rename` |
+| `rename OLD_PATH NEW_PATH` | `workspace/willRenameFiles`, if the engine offers `workspace.fileOperations.willRename`. The core moves the path itself, after the edits. The answer can move more files and folders with `rename` operations |
 | `format` | `textDocument/formatting` |
 | `imports` | `codeAction` with `only: ["source.organizeImports"]` |
 | `expand` | `semadex/expandMacro`, where `experimental.expandMacro` is announced: takes a position, returns `{name, expansion}` or null |

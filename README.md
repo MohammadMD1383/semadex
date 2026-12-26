@@ -11,6 +11,7 @@ $ semadex doc parseAnnotationWhere
 $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ semadex rename 'User#key' keyName --apply
+$ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify
 $ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test.ts
 ```
@@ -147,6 +148,10 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
+- `rename OLD_PATH NEW_PATH` corrects imports, `require`, `vi.mock` and the like, `new URL(.., import.meta.url)`,
+  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. Other settings that name the old
+  path, such as `package.json`, stay as they are; a note says where they are. A file that leaves its SvelteKit
+  app keeps its `$lib` imports.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
   take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
@@ -233,7 +238,12 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   changes the Windows file too.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
-  project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+  project compiles all its packages: 32 seconds for Hugo, then only what an edit reaches.
+- Templates of `text/template` and `html/template` belong to the program: where Go code loads one and
+  gives it data, `check` finds fields, methods and functions that don't exist, and definition, hover,
+  references and rename go from template to Go code and back.
+- With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
+  place in the comment above `import "C"` or in the C file.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
@@ -256,7 +266,10 @@ Known gaps:
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   `eval` can call only functions that the program uses itself, and not on values that live on the
   stack. It has been tried on Linux only.
-- cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
+- Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
+  Assembly is read, but not refactored.
+- Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
+  frameworks, and not in tests.
 
 ## Rust
 
@@ -286,6 +299,12 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
+- `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
+  use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
+  and through programs that a test starts.
+- `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
+  Public items of a library that can be published count as used; `--public` lists those as well. It says how many
+  items it leaves out because a line with their name could not be followed.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
