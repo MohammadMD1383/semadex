@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
@@ -162,13 +163,16 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if err != nil {
 		return nil, err
 	}
+	if ownLibrary(snapshot.View().Root().Path(), uri.Path()) {
+		return onlySyntax(types[uri]), nil
+	}
 	if syntaxErrors(mps[0], types) {
 		types[uri] = onlySyntax(types[uri])
 	}
 	if cache.SemadexCFailed(mps[0]) {
 		types[uri] = withoutC(types[uri])
 	}
-	types[uri] = withoutGuesses(snapshot, mps[0], types[uri])
+	types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mps[0], types[uri]))
 	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
 	if err != nil {
 		return nil, err
@@ -456,6 +460,23 @@ func diagnoseC(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error
 	return nil
 }
 
+// ownLibrary reports whether a file is part of a standard library that comes with the project, such as
+// src/runtime of TinyGo. Only the project's own compiler builds that.
+func ownLibrary(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	dir := root
+	for _, part := range strings.Split(filepath.Dir(rel), string(filepath.Separator)) {
+		dir = filepath.Join(dir, part)
+		if part == "src" && exists(filepath.Join(dir, "runtime")) && exists(filepath.Join(dir, "reflect")) && !exists(filepath.Join(dir, "go.mod")) {
+			return true
+		}
+	}
+	return false
+}
+
 func ignoredByGo(rel string) bool {
 	return slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), func(part string) bool {
 		return part == "testdata" || part != "" && (part[0] == '_' || part[0] == '.')
@@ -484,7 +505,7 @@ func (s *server) ignoredFiles(ctx context.Context, views []*cache.View) []protoc
 			}
 			rel, err := filepath.Rel(root, path)
 			uri := protocol.URIFromPath(path)
-			if err == nil && ignoredByGo(rel) || cache.SemadexAlone(ctx, s.session, v, uri) {
+			if err == nil && ignoredByGo(rel) || ownLibrary(root, path) || cache.SemadexAlone(ctx, s.session, v, uri) {
 				out = append(out, uri)
 			}
 			return nil
@@ -529,7 +550,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		}
 		return !slices.ContainsFunc(files, func(u protocol.DocumentURI) bool {
 			rel, err := filepath.Rel(snapshot.View().Root().Path(), u.Path())
-			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) // open files bring theirs
+			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) && !ownLibrary(snapshot.View().Root().Path(), u.Path()) // open files bring theirs
 		})
 	})
 	for _, mp := range mps {
@@ -566,7 +587,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 			}
 			files := mp.CompiledGoFiles
 			for _, uri := range files {
-				types[uri] = withoutGuesses(snapshot, mp, types[uri])
+				types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mp, types[uri]))
 			}
 			if cache.SemadexCFailed(mp) {
 				files = slices.Clone(files)
@@ -621,8 +642,17 @@ func syntaxErrors(mp *metadata.Package, types diagMap) bool {
 // withoutGuesses leaves out what the type checker concludes from constants that it doesn't know, as
 // the C compiler failed on the package that has them: that all of them are the same.
 func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	var unknown []string // packages with types that the C compiler was to tell
 	guess := func(d *cache.Diagnostic) bool {
-		return d.Code == "UnusedImport" || (d.Code == "DuplicateLitKey" || d.Code == "DuplicateCase") && strings.Contains(d.Message, " unknown ")
+		switch d.Code {
+		case "UnusedImport":
+			return true
+		case "DuplicateLitKey", "DuplicateCase":
+			return strings.Contains(d.Message, " unknown ")
+		case "IncompatibleAssign", "InvalidConversion", "InvalidIndex":
+			return unknown == nil || slices.ContainsFunc(unknown, func(pkg string) bool { return strings.Contains(d.Message, pkg+".") })
+		}
+		return false
 	}
 	if !slices.ContainsFunc(ds, guess) {
 		return ds
@@ -630,13 +660,84 @@ func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.
 	failed := cache.SemadexCFailed(mp)
 	for _, id := range mp.DepsByPkgPath {
 		if dep := snapshot.Metadata(id); dep != nil {
-			failed = failed || cache.SemadexCFailed(dep)
+			if cache.SemadexCFailed(dep) {
+				failed = true
+				unknown = append(unknown, string(dep.Name))
+			}
 		}
 	}
 	if !failed {
 		return ds
 	}
-	return slices.DeleteFunc(slices.Clone(ds), guess)
+	if unknown == nil {
+		unknown = []string{}
+	}
+	out := slices.DeleteFunc(slices.Clone(ds), guess)
+	if len(unknown) > 0 {
+		// Say once what is not known.
+		first := *ds[slices.IndexFunc(ds, guess)]
+		first.Code, first.CodeHref, first.Severity, first.SuggestedFixes, first.BundledFixes, first.Related, first.Tags = "", "", protocol.SeverityWarning, nil, nil, nil, nil
+		first.Message = fmt.Sprintf("the C code of %s doesn't compile here, so what this file does with it was not checked", strings.Join(slices.Sorted(slices.Values(unknown)), ", "))
+		out = append(out, &first)
+	}
+	return out
+}
+
+// missingFolder explains an import that fails because go.mod replaces its module with a folder that
+// is not there, such as a submodule that was not fetched; `go get` would not help.
+func missingFolder(ctx context.Context, snapshot *cache.Snapshot, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	if !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "BrokenImport" }) {
+		return ds
+	}
+	missing := missingReplacements(ctx, snapshot)
+	if len(missing) == 0 {
+		return ds
+	}
+	ds = slices.Clone(ds)
+	for i, d := range ds {
+		if d.Code != "BrokenImport" {
+			continue
+		}
+		rest, _ := strings.CutPrefix(d.Message, "could not import ")
+		path, _, _ := strings.Cut(rest, " ")
+		for _, r := range missing {
+			if path == r.Old.Path || strings.HasPrefix(path, r.Old.Path+"/") {
+				other := *d
+				other.Message = fmt.Sprintf("could not import %s (go.mod replaces its module with %s, which does not exist)", path, r.New.Path)
+				other.SuggestedFixes, other.BundledFixes = nil, nil
+				ds[i] = &other
+				break
+			}
+		}
+	}
+	return ds
+}
+
+// missingReplacements returns what go.mod files replace with folders that have no module.
+func missingReplacements(ctx context.Context, snapshot *cache.Snapshot) (out []*modfile.Replace) {
+	for _, uri := range snapshot.View().ModFiles() {
+		fh, err := snapshot.ReadFile(ctx, uri)
+		if err != nil {
+			continue
+		}
+		pm, err := snapshot.ParseMod(ctx, fh)
+		if err != nil {
+			continue
+		}
+		for _, r := range pm.File.Replace {
+			dir := filepath.FromSlash(r.New.Path)
+			if r.New.Version != "" {
+				continue
+			}
+			if !filepath.IsAbs(dir) {
+				dir = filepath.Join(uri.DirPath(), dir)
+			}
+			if !exists(filepath.Join(dir, "go.mod")) {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
 }
 
 // withoutC leaves out that C names are unknown, because the C code doesn't compile.

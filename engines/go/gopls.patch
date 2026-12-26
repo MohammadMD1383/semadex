@@ -549,7 +549,7 @@ index 2394bd2..499cbd3 100644
  }
  
 diff --git a/internal/cache/view.go b/internal/cache/view.go
-index a696b08..e65b149 100644
+index a696b08..f7470c1 100644
 --- a/internal/cache/view.go
 +++ b/internal/cache/view.go
 @@ -67,6 +67,7 @@ type GoEnv struct {
@@ -592,6 +592,15 @@ index a696b08..e65b149 100644
  				}
  			}
  		}
+@@ -946,7 +939,7 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+ 
+ 	// Prefer a go.work file if it is available and contains the module relevant
+ 	// to forURI.
+-	if def.adjustedGO111MODULE() != "off" && folder.Env.ExplicitGOWORK != "off" && def.gowork != "" {
++	if def.adjustedGO111MODULE() != "off" && folder.Env.ExplicitGOWORK != "off" && def.gowork != "" && !def.withoutWork(ctx, fs) {
+ 		def.typ = GoWorkView
+ 		if goworkFromEnv {
+ 			// The go.work file could be anywhere, which can lead to confusing error
 @@ -1033,6 +1026,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
  		"GOPRIVATE":   &env.GOPRIVATE,
  		"GOMODCACHE":  &env.GOMODCACHE,
@@ -1301,12 +1310,23 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..fc8ab51 100644
+index e12e915..861251c 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -26,14 +26,40 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -8,6 +8,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 
++	"golang.org/x/tools/gopls/internal/cache"
+ 	"golang.org/x/tools/gopls/internal/file"
+ 	"golang.org/x/tools/gopls/internal/golang"
+ 	"golang.org/x/tools/gopls/internal/label"
+@@ -25,15 +26,43 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+ 		return nil, err
  	}
  	defer release()
++	ctx, forget := cache.SemadexKeep(ctx)
++	defer forget()
  
 +	if edit, ok, err := s.renameTemplate(ctx, snapshot, params); ok || err != nil {
 +		return edit, err
@@ -1345,7 +1365,7 @@ index e12e915..fc8ab51 100644
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +79,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +82,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
@@ -1549,6 +1569,19 @@ index c8257e3..f781a97 100644
  		if t != nil && !containsInvalid(t) {
  			return types.Default(t)
  		} else {
+diff --git a/internal/work/diagnostics.go b/internal/work/diagnostics.go
+index 06ca48e..859179b 100644
+--- a/internal/work/diagnostics.go
++++ b/internal/work/diagnostics.go
+@@ -73,7 +73,7 @@ func diagnoseOne(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle)
+ 				Range:    rng,
+ 				Severity: protocol.SeverityError,
+ 				Source:   cache.WorkFileError,
+-				Message:  fmt.Sprintf("directory %v does not contain a module", use.Path),
++				Message:  fmt.Sprintf("directory %v does not contain a module, so nothing builds with this file; the modules are read without it", use.Path),
+ 			})
+ 		}
+ 	}
 diff --git a/main.go b/main.go
 index 4343652..ed023cc 100644
 --- a/main.go

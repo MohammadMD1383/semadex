@@ -83,3 +83,88 @@ vm/user/u_ziren.go:7 undefined: vm.Nowhere
 `)
 	})
 }
+
+// After a clone without its submodules.
+func TestMissingFolders(t *testing.T) {
+	const files = `
+-- go.work --
+go 1.26
+
+use (
+	./a
+	./gone
+)
+-- a/go.mod --
+module example.com/a
+
+go 1.26
+
+require (
+	example.com/lib v1.0.0
+	example.com/ok v1.0.0
+)
+
+replace (
+	example.com/lib => ../lib
+	example.com/ok => ../ok
+)
+-- a/a.go --
+package a
+
+import "example.com/ok"
+
+var X string = ok.F()
+-- a/b/b.go --
+package b
+
+import "example.com/lib/sub"
+
+var X = sub.F()
+-- ok/go.mod --
+module example.com/ok
+
+go 1.26
+-- ok/ok.go --
+package ok
+
+func F() int { return 1 }
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `a/a.go:5 cannot use ok.F() (value of type int) as string value in variable declaration
+a/b/b.go:3 could not import example.com/lib/sub (go.mod replaces its module with ../lib, which does not exist)
+go.work:5 directory ./gone does not contain a module, so nothing builds with this file; the modules are read without it`)
+	})
+}
+
+// A compiler brings a standard library that only itself can build.
+func TestOwnLibrary(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/compiler
+
+go 1.26
+-- main.go --
+package main
+
+var x int = ""
+-- src/runtime/runtime.go --
+package runtime
+
+import "machine"
+
+var x = machine.Pin(1)
+-- src/runtime/runtime_rare.go --
+//go:build arm64 && rare
+
+package runtime
+
+var y = nothing
+-- src/reflect/type.go --
+package reflect
+
+func broken() int { return missing }
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `main.go:3 cannot use "" (untyped string constant) as int value in variable declaration`)
+	})
+}

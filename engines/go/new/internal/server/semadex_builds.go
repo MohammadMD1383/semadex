@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
@@ -46,18 +48,18 @@ func (s *server) elsewhere(ctx context.Context, snapshot *cache.Snapshot, wanted
 	if err != nil {
 		return nil, err
 	}
-	for _, m := range modules {
-		out = append(out, m)
-		if err := s.session.SemadexIn(ctx, m, func(other *cache.Snapshot) error {
-			builds, err := s.session.SemadexOtherBuilds(ctx, other, wanted)
-			for _, b := range builds {
-				b.Module = m.Module
-			}
-			out = append(out, builds...)
-			return err
-		}); err != nil {
-			return nil, err
+	builds := make([][]*cache.SemadexBuild, len(modules))
+	if err := s.inEach(ctx, modules, func(i int, other *cache.Snapshot) (err error) {
+		builds[i], err = s.session.SemadexOtherBuilds(ctx, other, wanted)
+		for _, b := range builds[i] {
+			b.Module = modules[i].Module
 		}
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	for i, m := range modules {
+		out = append(append(out, m), builds[i]...)
 	}
 	return out, nil
 }
@@ -107,15 +109,28 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 	return s.verifyIn(ctx, builds, changes)
 }
 
-func (s *server) verifyIn(ctx context.Context, builds []*cache.SemadexBuild, changes []protocol.DocumentChange) error {
-	for _, b := range builds {
-		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
-			return golang.SemadexVerify(ctx, other, changes)
-		}); err != nil {
-			return &buildError{describe(b), err}
-		}
+// inEach calls do in each build, some at the same time.
+func (s *server) inEach(ctx context.Context, builds []*cache.SemadexBuild, do func(i int, other *cache.Snapshot) error) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(1, min(runtime.GOMAXPROCS(0)-1, 4)))
+	for i, b := range builds {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error { return do(i, other) })
+		})
 	}
-	return nil
+	return g.Wait()
+}
+
+func (s *server) verifyIn(ctx context.Context, builds []*cache.SemadexBuild, changes []protocol.DocumentChange) error {
+	return s.inEach(ctx, builds, func(i int, other *cache.Snapshot) error {
+		if err := golang.SemadexVerify(ctx, other, changes); err != nil {
+			return &buildError{describe(builds[i]), err}
+		}
+		return nil
+	})
 }
 
 // places returns where the other build has the same thing: the place itself, or, if its file is not
@@ -160,39 +175,46 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 			renamed = append(renamed, protocol.Location{URI: uri, Range: e.Range})
 		}
 	}
-	for _, b := range builds {
-		err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
-			for i, at := range places(ctx, other, protocol.Location{URI: fh.URI(), Range: params.Range}, renamed) {
-				fh, err := other.ReadFile(ctx, at.URI)
-				if err != nil {
-					return err
-				}
-				if there, _ := golang.SemadexNamedAt(ctx, other, fh, at.Range); there != name {
-					continue // the edit of an import, or of a comment
-				}
-				more, err := golang.SemadexRenameElsewhere(ctx, other, fh, at.Range, params.NewName)
-				if err != nil {
-					if i > 0 && strings.Contains(err.Error(), "no identifier") || strings.Contains(err.Error(), "no object") {
-						continue
-					}
-					return fmt.Errorf("with %s: %w", describe(b), err)
-				}
-				changes = mergeChanges(changes, more)
-				return nil
+	more := make([][]protocol.DocumentChange, len(builds))
+	checked := make([]bool, len(builds))
+	if err := s.inEach(ctx, builds, func(n int, other *cache.Snapshot) error {
+		for i, at := range places(ctx, other, protocol.Location{URI: fh.URI(), Range: params.Range}, renamed) {
+			fh, err := other.ReadFile(ctx, at.URI)
+			if err != nil {
+				return err
 			}
+			if there, _ := golang.SemadexNamedAt(ctx, other, fh, at.Range); there != name {
+				continue // the edit of an import, or of a comment
+			}
+			more[n], err = golang.SemadexRenameElsewhere(ctx, other, fh, at.Range, params.NewName)
+			if err != nil {
+				if i > 0 && strings.Contains(err.Error(), "no identifier") || strings.Contains(err.Error(), "no object") {
+					continue
+				}
+				return fmt.Errorf("with %s: %w", describe(builds[n]), err)
+			}
+			checked[n] = true
 			return nil
-		})
-		if err != nil {
-			return nil, err
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
-	// A type may no longer implement an interface there.
+	for _, m := range more {
+		changes = mergeChanges(changes, m)
+	}
+	// Where nothing names it, a type may no longer implement an interface.
+	done := make(map[string]bool)
+	for i, b := range builds {
+		done[describe(b)] = checked[i]
+	}
 	if wanted, err = golang.SemadexImplementing(ctx, snapshot, changes); err != nil || wanted == nil {
 		return changes, err
 	}
 	if builds, err = s.elsewhere(ctx, snapshot, wanted); err != nil {
 		return nil, err
 	}
+	builds = slices.DeleteFunc(builds, func(b *cache.SemadexBuild) bool { return done[describe(b)] })
 	if err := s.verifyIn(ctx, builds, changes); err != nil {
 		return nil, refusal(s, err)
 	}
@@ -219,35 +241,37 @@ func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot
 			changed[uri] = true
 		}
 	}
-	for _, b := range builds {
-		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
-			if len(places(ctx, other, r.Loc, nil)) == 0 {
-				return nil // it declares something else there, or nothing: verify tells
-			}
-			fh, err := other.ReadFile(ctx, r.Loc.URI)
-			if err != nil {
-				return err
-			}
-			more, err := golang.SemadexRefactor(ctx, other, fh, r)
-			if err != nil {
-				obstacles[describe(b)] = err
-				return ctx.Err()
-			}
-			for _, ch := range more {
-				uris := changedURIs(ch)
-				if !slices.ContainsFunc(uris, func(uri protocol.DocumentURI) bool { return changed[uri] }) {
-					changes = append(changes, ch)
-				}
-			}
-			for _, ch := range changes {
-				for _, uri := range changedURIs(ch) {
-					changed[uri] = true
-				}
-			}
-			return nil
-		}); err != nil {
-			return nil, nil, err
+	more, inTheWay := make([][]protocol.DocumentChange, len(builds)), make([]error, len(builds))
+	if err := s.inEach(ctx, builds, func(i int, other *cache.Snapshot) error {
+		if len(places(ctx, other, r.Loc, nil)) == 0 {
+			return nil // it declares something else there, or nothing: verify tells
 		}
+		fh, err := other.ReadFile(ctx, r.Loc.URI)
+		if err != nil {
+			return err
+		}
+		more[i], inTheWay[i] = golang.SemadexRefactor(ctx, other, fh, r)
+		return ctx.Err()
+	}); err != nil {
+		return nil, nil, err
+	}
+	for i, b := range builds {
+		if inTheWay[i] != nil {
+			obstacles[describe(b)] = inTheWay[i]
+			continue
+		}
+		var added []protocol.DocumentChange
+		for _, ch := range more[i] {
+			if !slices.ContainsFunc(changedURIs(ch), func(uri protocol.DocumentURI) bool { return changed[uri] }) {
+				added = append(added, ch)
+			}
+		}
+		for _, ch := range added {
+			for _, uri := range changedURIs(ch) {
+				changed[uri] = true
+			}
+		}
+		changes = append(changes, added...)
 	}
 	return changes, obstacles, nil
 }
@@ -293,6 +317,8 @@ func mergeChanges(changes, more []protocol.DocumentChange) []protocol.DocumentCh
 
 // referencesInOtherBuilds adds the uses in files for other systems and build tags.
 func (s *server) referencesInOtherBuilds(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, params *protocol.ReferenceParams, refs []protocol.Location) ([]protocol.Location, error) {
+	ctx, forget := cache.SemadexKeep(ctx)
+	defer forget()
 	name, wanted := golang.SemadexNamedAt(ctx, snapshot, fh, params.Range)
 	if wanted == nil {
 		return refs, nil
@@ -302,31 +328,33 @@ func (s *server) referencesInOtherBuilds(ctx context.Context, snapshot *cache.Sn
 		return nil, err
 	}
 	first := protocol.Location{URI: fh.URI(), Range: params.Range}
-	found := slices.Clone(refs)
-	for _, b := range builds {
-		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
-			for _, at := range places(ctx, other, first, refs) {
-				fh, err := other.ReadFile(ctx, at.URI)
-				if err != nil {
-					return err
-				}
-				if there, _ := golang.SemadexNamedAt(ctx, other, fh, at.Range); there != name {
-					continue
-				}
-				more, err := golang.References(ctx, other, fh, at.Range, params.Context.IncludeDeclaration)
-				if err != nil {
-					continue
-				}
-				for _, loc := range more {
-					if !slices.Contains(found, loc) {
-						found = append(found, loc)
-					}
-				}
+	more := make([][]protocol.Location, len(builds))
+	if err := s.inEach(ctx, builds, func(i int, other *cache.Snapshot) error {
+		for _, at := range places(ctx, other, first, refs) {
+			fh, err := other.ReadFile(ctx, at.URI)
+			if err != nil {
+				return err
+			}
+			if there, _ := golang.SemadexNamedAt(ctx, other, fh, at.Range); there != name {
+				continue
+			}
+			if more[i], err = golang.References(ctx, other, fh, at.Range, params.Context.IncludeDeclaration); err == nil {
 				return nil
 			}
-			return nil
-		}); err != nil {
-			return nil, err
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	found := slices.Clone(refs)
+	known := make(map[protocol.Location]bool)
+	for _, loc := range refs {
+		known[loc] = true
+	}
+	for _, loc := range slices.Concat(more...) {
+		if !known[loc] {
+			known[loc] = true
+			found = append(found, loc)
 		}
 	}
 	return found, nil
@@ -339,6 +367,10 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 	if err != nil {
 		return err
 	}
+	for _, b := range builds {
+		b.Files = slices.DeleteFunc(b.Files, func(uri protocol.DocumentURI) bool { return ownLibrary(snapshot.View().Root().Path(), uri.Path()) })
+	}
+	builds = slices.DeleteFunc(builds, func(b *cache.SemadexBuild) bool { return len(b.Files) == 0 })
 	// Those with the most files first; what is left is mostly rare processors.
 	slices.SortStableFunc(builds, func(a, b *cache.SemadexBuild) int { return len(b.Files) - len(a.Files) })
 	for i, b := range builds {

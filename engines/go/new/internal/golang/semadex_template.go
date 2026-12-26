@@ -639,6 +639,10 @@ func (a *templates) expand() (out []execution) {
 					continue
 				}
 				if s, isMethod := ast.Unparen(c.call.Fun).(*ast.SelectorExpr); i < 0 && isMethod {
+					want, have := f.Signature().Recv().Type(), info.TypeOf(s.X)
+					if e == &y.data && is[*types.Pointer](types.Unalias(want)) && have != nil && !is[*types.Pointer](have.Underlying()) {
+						continue // the call takes the address
+					}
 					*e = expression{c.pkg, s.X, 0}
 				} else if i >= 0 && i < len(c.call.Args) && info.Types[c.call.Args[i]].Type != nil {
 					*e = expression{c.pkg, c.call.Args[i], 0}

@@ -5,6 +5,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"go/build/constraint"
 	iofs "io/fs"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
@@ -204,7 +206,64 @@ func (d *viewDefinition) SemadexModFiles() []protocol.DocumentURI {
 
 var importsC = regexp.MustCompile(`(?m)^(?:import[ \t]+|[ \t]+)"C"`)
 
-// SemadexIn loads the project in another build for the time of the call.
+// withoutWork leaves a go.work file aside that names a folder without a module, as after a clone
+// without the submodules: the go command loads nothing with it.
+func (def *viewDefinition) withoutWork(ctx context.Context, fs file.Source) bool {
+	mods, err := goWorkModules(ctx, def.gowork, fs)
+	if err != nil {
+		return false
+	}
+	for uri := range mods {
+		fh, err := fs.ReadFile(ctx, uri)
+		if err != nil {
+			return false
+		}
+		if _, err := fh.Content(); errors.Is(err, os.ErrNotExist) {
+			if def.envOverlay == nil {
+				def.envOverlay = make(map[string]string)
+			}
+			def.envOverlay["GOWORK"] = "off"
+			return true
+		}
+	}
+	return false
+}
+
+// kept holds the builds that one request loaded, as it asks for each several times.
+type kept struct {
+	mu     sync.Mutex
+	builds []*keptBuild
+}
+
+type keptBuild struct {
+	def      *viewDefinition
+	snapshot *Snapshot
+	release  func()
+}
+
+type keptKey struct{}
+
+// mostKept limits the memory that builds take while a request runs.
+const mostKept = 32
+
+// SemadexKeep returns a context with which SemadexIn loads each build once, until the function
+// returned is called. No file may change in the meantime.
+func SemadexKeep(ctx context.Context) (context.Context, func()) {
+	if ctx.Value(keptKey{}) != nil {
+		return ctx, func() {}
+	}
+	k := new(kept)
+	return context.WithValue(ctx, keptKey{}, k), func() {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		for _, b := range k.builds {
+			b.release()
+		}
+		k.builds = nil
+	}
+}
+
+// SemadexIn loads the project in another build for the time of the call; see SemadexKeep.
 func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snapshot) error) error {
 	s.viewMu.Lock()
 	for _, v := range s.views {
@@ -218,11 +277,37 @@ func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snaps
 			return do(snapshot)
 		}
 	}
+	s.viewMu.Unlock()
+	k, _ := ctx.Value(keptKey{}).(*kept)
+	if k != nil {
+		k.mu.Lock()
+		i := slices.IndexFunc(k.builds, func(other *keptBuild) bool { return viewDefinitionsEqual(other.def, b.def) })
+		var snapshot *Snapshot
+		if i >= 0 {
+			snapshot = k.builds[i].snapshot
+		}
+		k.mu.Unlock()
+		if snapshot != nil {
+			return do(snapshot)
+		}
+	}
+	s.viewMu.Lock()
 	v, snapshot, release := s.createView(ctx, b.def)
 	s.viewMu.Unlock()
-	defer v.shutdown()
-	defer release()
+	done := func() {
+		release()
+		v.shutdown()
+	}
 	snapshot.AwaitInitialized(ctx)
+	if k != nil && ctx.Err() == nil {
+		k.mu.Lock()
+		if len(k.builds) < mostKept {
+			k.builds = append(k.builds, &keptBuild{b.def, snapshot, done})
+			done = func() {}
+		}
+		k.mu.Unlock()
+	}
+	defer done()
 	return do(snapshot)
 }
 
