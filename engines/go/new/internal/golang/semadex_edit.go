@@ -674,6 +674,13 @@ func SemadexNewErrors(ctx context.Context, snapshot *cache.Snapshot, root string
 	return newErrors(ctx, snapshot, contents, 1000, root)
 }
 
+type unusedKey struct{}
+
+// SemadexMayBeUnused lets a fix pass that leaves a variable unused, which nobody can use before it is there.
+func SemadexMayBeUnused(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unusedKey{}, true)
+}
+
 func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte, most int, root string) (out []string, _ error) {
 	var files []protocol.DocumentURI // the preview no longer knows packages whose imports change
 	for _, uri := range slices.Sorted(maps.Keys(contents)) {
@@ -699,21 +706,54 @@ func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[proto
 	for _, d := range before {
 		known[d.Message]++
 	}
+	// A line that had an error may still have one of the same kind: once one method is there, the next is missing.
+	left := make(map[string]int)
+	key := func(s *cache.Snapshot, d *cache.Diagnostic) string {
+		return d.URI.Path() + "\x00" + d.Code + "\x00" + lineOf(ctx, s, d)
+	}
+	was := maps.Clone(known)
 	for _, d := range after {
+		was[d.Message]--
+	}
+	for _, d := range before {
+		if was[d.Message] > 0 {
+			was[d.Message]--
+			left[key(snapshot, d)]++
+		}
+	}
+	for _, d := range after {
+		if ctx.Value(unusedKey{}) != nil && strings.HasPrefix(d.Message, "declared and not used") {
+			continue
+		}
 		if known[d.Message]--; known[d.Message] >= 0 || snapshot.IgnoredFile(d.URI) {
 			continue
 		}
-		line := ""
-		if fh, err := preview.ReadFile(ctx, d.URI); err == nil {
-			if src, err := fh.Content(); err == nil {
-				if lines := strings.Split(string(src), "\n"); int(d.Range.Start.Line) < len(lines) {
-					line = ", where it would say `" + strings.TrimSpace(lines[d.Range.Start.Line]) + "`"
-				}
-			}
+		if k := key(preview, d); d.Code != "" && left[k] > 0 {
+			left[k]--
+			continue
+		}
+		line := lineOf(ctx, preview, d)
+		if line != "" {
+			line = ", where it would say `" + line + "`"
 		}
 		out = append(out, fmt.Sprintf("%s (%s%s)", d.Message, strings.TrimPrefix(d.URI.Path(), root+"/"), line))
 	}
 	return out, nil
+}
+
+func lineOf(ctx context.Context, snapshot *cache.Snapshot, d *cache.Diagnostic) string {
+	fh, err := snapshot.ReadFile(ctx, d.URI)
+	if err != nil {
+		return ""
+	}
+	src, err := fh.Content()
+	if err != nil {
+		return ""
+	}
+	if lines := strings.Split(string(src), "\n"); int(d.Range.Start.Line) < len(lines) {
+		return strings.TrimSpace(lines[d.Range.Start.Line])
+	}
+	return ""
 }
 
 // compileErrors returns the errors in the packages that hold the files or import such a package, of

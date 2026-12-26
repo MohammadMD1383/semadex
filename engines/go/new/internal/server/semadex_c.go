@@ -53,14 +53,21 @@ func cReferences(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, 
 	return refs, err == nil, err
 }
 
-func noCRename(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) error {
+// cRename renames a C name in C and in Go. It returns false if there is none at the place.
+func cRename(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range, to string) ([]protocol.DocumentChange, bool, error) {
 	c, err := golang.SemadexCAt(ctx, snapshot, fh, rng)
 	if c == nil || err != nil {
-		return err
+		return nil, false, err
 	}
-	where := "in C"
-	if len(c.Decls) > 0 {
-		where = fmt.Sprintf("in C, at %s:%d", c.Decls[0].URI.Path(), c.Decls[0].Range.Start.Line+1)
+	changes, err := c.Rename(ctx, to)
+	return changes, true, err
+}
+
+// cRenamable returns the C name at a place, if it can be renamed.
+func cRenamable(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) (string, error) {
+	c, err := golang.SemadexCAt(ctx, snapshot, fh, rng)
+	if c == nil || err != nil {
+		return "", err
 	}
-	return fmt.Errorf("%s is declared %s, and only Go names can be renamed; `refs` lists the places to change", c.Name, where)
+	return c.Name, c.Renamable(ctx)
 }

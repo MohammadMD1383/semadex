@@ -586,6 +586,8 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 func semadexKnownTag(tag string) bool {
 	switch tag {
 	case "cgo", "gc", "gccgo", "unix", "ignore",
+		// Other compilers, with a runtime of their own.
+		"tinygo", "tamago", "noos", "tailscale_go", "compiler_bootstrap",
 		// Systems and processors that Go knows by name only.
 		"hurd", "nacl", "zos", "amd64p32", "arm64be", "armbe", "mips64p32", "mips64p32le", "ppc", "riscv", "s390", "sparc", "sparc64":
 		return true

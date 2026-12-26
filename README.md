@@ -478,6 +478,9 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
   your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
   compares your own module with its last tag, or `--since COMMIT`, for the next version number.
+- It counts in SQL: a query for `database/sql`, sqlx or pgx that gets more or fewer values than it has placeholders, and a
+  `Scan` that reads another number of columns than the query gives, fail every time they run. Queries that are put
+  together at run time are left out.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
@@ -498,7 +501,13 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
   place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
-  have is no error.
+  have is no error. `rename` on such a name or a field of a C struct changes the project's C code as well; it refuses for
+  names of libraries, and where a macro makes the name out of parts.
+- A project that has no `go.mod` because Bazel builds it with rules_go is read through Bazel, with the code that its rules
+  generate. `run build`, `test` and `verify` call Bazel, with targets after `--`. That runs the rules of the project, and
+  the first time takes as long as they do. For another way to list packages set `GOPACKAGESDRIVER`, or `off` for none.
+- `go.mod` and `go.work` have an outline, `refs` on a module lists its imports, `def` opens its own `go.mod`, and `doc` tells
+  why it is needed.
 - `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
   `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
   that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
@@ -515,10 +524,22 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
   git shows as changed, since a commit (`--since`), or of files or `FILE:LINE` you name. It follows calls and
   not only packages, so it often names a few tests where go would run all.
-- `run profile -- ./store -bench Get` shows where time and memory go.
+- `run profile ./cmd/server ARGS` builds a program, runs it and tells which functions and lines take the time, make objects
+  and hold locks others wait for. `run profile test ./store -bench Get` does it for tests and benchmarks, and
+  `run profile http://localhost:6060` for a running program with `net/http/pprof`. `--seconds 10` in front ends a server.
+  Nothing changes in the project: what writes the profile is added only while building.
+- `debug start -- dlv core ./server core.1234` looks at a crash afterwards, on Linux: the place, the values and the calls of
+  every function in the file that a program with `GOTRACEBACK=crash` leaves behind where `ulimit -c` allows it. Delve
+  need not be installed.
+- `fixes` at an error offers, besides what gopls has: declare the missing field, method or parameter, take or ignore the
+  results of a call, add or leave out results of a `return`, convert to the wanted type, add or remove `*` and `&`, the
+  name that was probably meant, and more. `doc len` and `doc builtin.append` answer for what the language has built in.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. Inlining the only use of a variable removes the
+  error, surround with or take out of `if`, `for` and functions, make a function a method and back, put parameters
+  into a struct, make a value a parameter that callers pass, hide a field behind a getter and a setter, write a test with
+  a table for its cases, turn a yes/no function or variable around with its name and all uses, make a switch of an
+  if and back, join and split ifs. Inlining the only use of a variable removes the
   variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 
@@ -537,7 +558,10 @@ Known gaps:
   `sudo DevToolsSecurity -enable` has allowed debugging.
   `eval` can call only functions that the program uses itself, and not those that may keep a pointer
   to a value on the stack. It says so then.
-- Names of C code are not renamed.
+- C code doesn't say which struct a field is of: `refs` on one lists every field of that name in C files, and renaming is
+  refused if several structs have it.
+- In a Bazel project, moving a file or adding one doesn't change the BUILD files; Gazelle does that. `run tests`,
+  `coverage` and `api-diff` need the go command.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
