@@ -102,7 +102,8 @@ impl Inferrer<'_> {
         let implied = self.implied_not_null(narrowings);
         for (subject, ty) in narrowings.iter().chain(implied.iter()) {
             let fact = match ty {
-                Ty::Unknown => Fact::Unsure,
+                // semadex: how `join_narrowings` says that it is unsure.
+                Ty::Error => Fact::Unsure,
                 ty => Fact::Known(ty.clone()),
             };
             self.flow.set(*subject, fact);
@@ -269,7 +270,7 @@ impl Inferrer<'_> {
             // what it is can't be said, but not that it is what was declared.
             let ty = match self.join_facts(Fact::Known(one), Fact::Known(other)) {
                 Fact::Known(ty) => ty,
-                Fact::Unsure => Ty::Unknown,
+                Fact::Unsure => Ty::Error,
             };
             joined.push((*subject, ty));
         }
@@ -284,6 +285,9 @@ impl Inferrer<'_> {
         let (Fact::Known(one), Fact::Known(other)) = (first, second) else {
             return Fact::Unsure;
         };
+        if matches!(one, Ty::Error) || matches!(other, Ty::Error) {
+            return Fact::Unsure;
+        }
         if one == other {
             return Fact::Known(one);
         }

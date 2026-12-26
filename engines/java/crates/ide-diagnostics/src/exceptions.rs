@@ -754,7 +754,10 @@ impl Checker<'_> {
                 let Some(method) = info.chosen else {
                     return (out, false);
                 };
-                if !hierarchy_is_resolved(self.db, method.class) {
+                // semadex: an overload that was only guessed may not be the one that throws.
+                if !hierarchy_is_resolved(self.db, method.class)
+                    || (!info.choice_certain && info.candidates.len() > 1)
+                {
                     complete = false;
                 }
                 let range = match node.kind() {

@@ -666,7 +666,7 @@ fn single_abstract_method(db: &dyn Db, class: ClassId) -> Option<MethodId> {
     let mut implemented: Vec<(Name, Vec<Ty>)> = Vec::new();
 
     // 各接口在 `class` 处的类型实参，用来把继承来的签名代换到同一个视角下
-    let super_tys = all_super_tys(db, platform, &Ty::class(class));
+    let super_tys = all_super_tys(db, platform, &this_ty(db, class));
     let subst_of = |sup_class: ClassId| -> Subst {
         match super_tys.iter().find_map(|ty| match ty {
             Ty::Class(c, args) if *c == sup_class => Some(args.clone()),

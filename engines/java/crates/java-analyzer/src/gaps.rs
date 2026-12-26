@@ -126,9 +126,15 @@ impl Gaps {
         // A file the build doesn't compile may stand for one of the same name in it (GWT's
         // `super` sources), so nothing it refers to is known to be what it means.
         let is_compiled = module.is_some() || !self.has_build || self.guessed;
+        // One that is no Java from its first character on is a template.
+        let is_java = is_compiled
+            || !diagnostics.iter().any(|diagnostic| {
+                diagnostic.code.as_str() == "syntax-error"
+                    && u32::from(diagnostic.range.start()) == 0
+            });
         diagnostics.retain(|diagnostic| {
             if !is_compiled && diagnostic.severity == ide::Severity::Error {
-                return diagnostic.code.as_str() == "syntax-error";
+                return is_java && diagnostic.code.as_str() == "syntax-error";
             }
             let is_missing_class = match diagnostic.code.as_str() {
                 "unresolved-module" => return !is_open && !has_projects,
