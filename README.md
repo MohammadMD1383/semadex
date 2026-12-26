@@ -52,6 +52,19 @@ have it. By hand:
 {"mcpServers": {"semadex": {"command": "/path/to/semadex", "args": ["mcp"]}}}
 ```
 
+## Skill for agents
+
+`semadex setup AGENT` also gives the agent a [skill](https://agentskills.io): when to use semadex, how to work with
+it, every command, and a file for each language of the project. Nobody has to write or update it. It is made from the
+commands, MCP tools and plugins themselves, and semadex rewrites it when a new version or a plugin arrives, with the
+next question in the project. In a project it can be committed: everybody gets the same text, and a newer version is
+never replaced by an older one.
+
+- `semadex skill` prints it, and `semadex skill DIR` writes it for an agent that `setup` doesn't know.
+- `setup --no-skill` leaves it out, and `setup --remove` takes it away again.
+- To write your own, delete the line `<!-- Written by semadex …`. The file then stays as it is.
+- Where the variable `CI` is set, skills are not rewritten.
+
 ## Debugging
 
 `debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows
@@ -115,7 +128,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 
 | task | answers |
 |---|---|
-| `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`) |
+| `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
 | `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |
 | `samples` | code of the libraries that uses something, with the lines around it |

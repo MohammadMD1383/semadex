@@ -524,6 +524,7 @@ impl Inferrer<'_> {
                 // the member of its name is itself.
                 let is_property = self.local_kind(local) == super::LocalKind::PropertyParameter;
                 let shadowing_member = !is_property
+                    && !is_given_to_superclass(name)
                     && (0..self.receivers.len()).any(|index| {
                         !self
                             .types
@@ -779,4 +780,12 @@ fn mentions_parameter_of(ty: &Ty, owner: ItemLocation) -> bool {
 pub(super) fn last_name(navigation: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     let suffix = named_children(navigation).last()?;
     named_children(suffix).find(|child| child.kind() == "simple_identifier")
+}
+
+/// semadex: whether `name` is in what a class gives its superclass: there
+/// is no `this` yet, whose members could be meant.
+fn is_given_to_superclass(name: SyntaxNode<'_>) -> bool {
+    std::iter::successors(name.parent(), |node| node.parent())
+        .take_while(|node| !matches!(node.kind(), "class_body" | "lambda_literal"))
+        .any(|node| node.kind() == "delegation_specifier")
 }

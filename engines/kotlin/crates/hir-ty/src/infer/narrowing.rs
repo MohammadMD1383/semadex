@@ -3,13 +3,14 @@
 //! `!`).
 
 use hir_def::ItemLocation;
-use hir_def::item_tree::{Returns, Signature};
+use hir_def::item_tree::{ItemKind, Returns, Signature};
 use syntax::ast::kotlin::TypeTest;
 use syntax::{SyntaxNode, TextRange, has_token, named_children};
 
 use super::declarations::Inferrer;
 use super::property_paths::{PropertyRead, property_name};
 use super::{LocalId, NullCheckKind, UnsafeCall};
+use crate::signature::Callable;
 use crate::ty::{ClassType, Nullability, Ty, TypeParameterId};
 
 /// Members every value has, which Kotlin also offers on a nullable
@@ -603,8 +604,8 @@ pub(super) enum NullKnowledge {
 
 impl Inferrer<'_> {
     /// Records `receiver.member` (with a plain `.`) as unsafe when the
-    /// receiver's type is nullable, the member is the class's own (not an
-    /// extension, which may take a nullable receiver), and the receiver
+    /// receiver's type is nullable, the member is the class's own or an
+    /// extension that takes no null (semadex), and the receiver
     /// isn't smart-cast — by the data flow where it follows the receiver;
     /// else by nothing in the declaration around (see
     /// `validation::unguarded`), told once inference is done.
@@ -620,7 +621,11 @@ impl Inferrer<'_> {
         {
             return;
         }
-        if NULL_SAFE_MEMBERS.contains(&self.text(name)) || !self.is_own_member(member) {
+        if NULL_SAFE_MEMBERS.contains(&self.text(name)) {
+            return;
+        }
+        let is_own = self.is_own_member(member);
+        if !is_own && !self.is_only_for_values(member, receiver_type, self.text(name)) {
             return;
         }
         let call = UnsafeCall {
@@ -631,8 +636,28 @@ impl Inferrer<'_> {
             NullKnowledge::Followed => self.record_unsafe_call(call),
             // Whether anything around could have narrowed it is told once
             // every name in the body is resolved.
+            // A missing library may have an extension that takes null.
+            NullKnowledge::Unfollowed if !is_own => {}
             NullKnowledge::Unfollowed => self.record_unfollowed_receiver(receiver, call),
         }
+    }
+
+    /// semadex: whether `extension` takes no null, and no other of its name
+    /// does: `trim()`, not `orEmpty()`.
+    fn is_only_for_values(&mut self, extension: ItemLocation, receiver: &Ty, name: &str) -> bool {
+        let tree = hir_def::item_tree(self.db, extension.container);
+        let declared = match tree.item(extension.item).kind {
+            ItemKind::Function => self
+                .types
+                .signature(Callable::Function(extension))
+                .and_then(|signature| signature.receiver.clone()),
+            ItemKind::Property { .. } => self.types.property_receiver(extension),
+            _ => None,
+        };
+        declared.is_some_and(|declared| {
+            matches!(declared, Ty::Class(_) | Ty::Function(_))
+                && declared.nullability() == Nullability::NotNull
+        }) && !self.has_nullable_extension(receiver, name)
     }
 
     /// Whether no value of `ty` is null: a non-null class or function type,

@@ -2,6 +2,15 @@ schema = 1
 id = "php"
 name = "PHP"
 version = "0.1.0"
+# For the skill that agents read. Tests run the commands in it through the command line parser.
+notes = [
+  '''Without installed packages much stays unknown, so run `semadex run install` first if `vendor` is missing.''',
+  '''What depends on a type that only a docblock gives is a warning, not an error.''',
+  '''There is no framework support yet: calls through a Laravel facade or container are mostly not checked.''',
+  '''`semadex rename src/Cart.php src/Shop/Cart.php` changes the namespace, the class and every use. Names that a program puts together at run time are not found.''',
+  '''`fixes` on a name that nothing declares creates the class, method, property or function, with types taken from its use.''',
+  '''The debugger needs Xdebug 3 in the PHP that runs.''',
+]
 
 [[engine]]
 id = "php"

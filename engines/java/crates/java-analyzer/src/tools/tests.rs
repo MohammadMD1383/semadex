@@ -203,6 +203,90 @@ fn an_api_diff_names_what_breaks_callers() {
     );
 }
 
+/// Mixins name what they change as text: private members, and in a published mod by the names
+/// of its reference map.
+#[test]
+fn a_mixin_uses_what_it_names() {
+    let Some(mut l) = libraries() else { return };
+    let part = |package: &str, body: &str| {
+        format!("package org.spongepowered.asm.mixin{package};\n{body}\n")
+    };
+    let keep = "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.CLASS)";
+    let mixin = part("", &format!("{keep} public @interface Mixin {{ Class<?>[] value() default {{}}; String[] targets() default {{}}; }}"));
+    let shadow = part("", &format!("{keep} public @interface Shadow {{}}"));
+    let accessor = part(
+        ".gen",
+        &format!("{keep} public @interface Accessor {{ String value() default \"\"; }}"),
+    );
+    let at = part(
+        ".injection",
+        &format!("{keep} public @interface At {{ String value(); String target() default \"\"; }}"),
+    );
+    let inject = part(
+        ".injection",
+        &format!("{keep} public @interface Inject {{ String[] method(); At[] at(); }}"),
+    );
+    let first = "package mod;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+@Mixin(lib.Api.class)
+abstract class ApiMixin {
+    @Inject(method = \"hidden\", at = @At(\"HEAD\"))
+    void onHidden() {}
+    @Inject(method = \"work\", at = @At(value = \"INVOKE\", target = \"Llib/Api;gone()V\"))
+    void onWork() {}
+}
+";
+    let second = "package mod;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.gen.*;
+@Mixin(targets = \"lib.Api\")
+interface ApiAccess {
+    @Accessor(\"LIMIT\") static int limit() { return 0; }
+    @Accessor static void setName(String name) {}
+}
+";
+    let third = "package mod;
+@org.spongepowered.asm.mixin.Mixin(lib.Api.class)
+abstract class Quiet {
+    @org.spongepowered.asm.mixin.Shadow public abstract void quiet();
+}
+";
+    let names = r#"{ "mappings": { "mod/ApiMixin": { "work": "Llib/Api;size(I)J" } } }"#;
+    let sources = [
+        ("org/spongepowered/asm/mixin/Mixin.java", mixin.as_str()),
+        ("org/spongepowered/asm/mixin/Shadow.java", &shadow),
+        ("org/spongepowered/asm/mixin/gen/Accessor.java", &accessor),
+        ("org/spongepowered/asm/mixin/injection/At.java", &at),
+        ("org/spongepowered/asm/mixin/injection/Inject.java", &inject),
+        ("mod/ApiMixin.java", first),
+        ("mod/ApiAccess.java", second),
+        ("mod/Quiet.java", third),
+    ];
+    compile(&l.project, "mod", &sources, &[("mod.refmap.json", names)]);
+    let args = ["lib/base.jar", "lib/next.jar", "--used-by", "lib/mod.jar"];
+    let answer = l.ask("api-diff", &args);
+    let mut found: Vec<String> = (answer["data"]["items"].as_array().unwrap().iter())
+        .map(|i| {
+            let by = i["usedBy"].as_array().unwrap().iter();
+            let by: Vec<&str> = by.map(|u| u.as_str().unwrap()).collect();
+            format!("{} by {}", i["symbol"].as_str().unwrap(), by.join(", "))
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "lib.Api by mod.ApiAccess, mod.ApiMixin, mod.Quiet",
+            "lib.Api#LIMIT by mod.ApiAccess",
+            "lib.Api#gone() by mod.ApiMixin",
+            "lib.Api#hidden() by mod.ApiMixin",
+            "lib.Api#quiet() by mod.Quiet",
+            "lib.Api#size(int) by mod.ApiMixin",
+        ]
+    );
+}
+
 #[test]
 fn libraries_answer_what_is_in_them() {
     let Some(mut l) = libraries() else { return };

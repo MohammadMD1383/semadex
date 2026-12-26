@@ -2,6 +2,16 @@ schema = 1
 id = "rust"
 name = "Rust"
 version = "0.1.0"
+# For the skill that agents read. Tests run the commands in it through the command line parser.
+notes = [
+  '''The first question builds an index, which takes about as long as a clean `cargo check`. Refactorings start rust-analyzer, which needs 1 to 2.5 GB.''',
+  '''Arguments for a task that begin with `-` go after `--`: `semadex run test -- -p some-crate`.''',
+  '''`semadex run find '$a.unwrap()'` finds code by its shape, and `semadex run replace '$a.len() == 0' '$a.is_empty()'` rewrites it, by meaning and not as text.''',
+  '''To change a signature, use `fixes` on the function's name: `semadex fixes 'src/cart.rs:12:total' --pick 1 --name 'b, a, c: u8 = 1 -> String'` swaps two parameters, adds one, for which callers pass 1, and changes the result.''',
+  '''To move an item to another module, use `fixes` on its name with `--name src/shop.rs`. Moving the file of a module with `semadex rename src/net.rs src/io/net.rs` corrects `mod` lines and paths.''',
+  '''Only one set of features and one platform is indexed. Code that `cfg` leaves out is not checked.''',
+  '''`Cargo.toml` is understood too: `semadex doc 'Cargo.toml#serde'` tells a dependency's version and features.''',
+]
 
 [[engine]]
 id = "rust"

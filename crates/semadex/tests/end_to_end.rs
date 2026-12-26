@@ -86,6 +86,7 @@ attach = {{ process = "{{pid}}", folder = "{{cwd}}" }}
         c.args(args).current_dir(&self.root);
         c.env("SEMADEX_PLUGIN_PATH", base.join("plugins")).env("XDG_RUNTIME_DIR", base.join("run"));
         c.env("XDG_DATA_HOME", base.join("none")).env("XDG_CACHE_HOME", base.join("cache"));
+        c.env("HOME", base.join("home")).env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME").env_remove("COPILOT_HOME").env_remove("CI");
         c
     }
 
@@ -587,4 +588,58 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
     assert!(code == 3 && out.contains("was not installed by"), "{out}");
     let left: Vec<_> = std::fs::read_dir(to.parent().unwrap()).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn an_agent_gets_a_skill_that_stays_up_to_date() {
+    let p = Project::new();
+    std::fs::create_dir(p.dir.path().join("home")).unwrap();
+    let printed = p.ok(&["skill"]);
+    assert!(printed.starts_with("---\nname: semadex\n") && printed.contains("- `ask` WORDS: asks the engine"), "{printed}");
+    let out = p.ok(&["setup", "claude-code", "codex", "cursor"]);
+    assert!(out.contains(".claude/skills/semadex\n") && out.contains("restart the agent"), "{out}");
+    let (skill, toy) = (".agents/skills/semadex/SKILL.md", ".agents/skills/semadex/references/toy.md");
+    assert_eq!(p.read(skill) + "\n" + &p.read(toy), printed);
+    assert!(!p.ok(&["setup", "claude-code", "codex", "cursor"]).contains("now"));
+
+    // A change of a plugin gets into it with the next question.
+    let until = |done: &dyn Fn() -> bool| {
+        let begin = std::time::Instant::now();
+        while !done() {
+            assert!(begin.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let change = |from: &str, to: &str| std::fs::write(&manifest, std::fs::read_to_string(&manifest).unwrap().replace(from, to)).unwrap();
+    change("asks the engine", "asks the engine twice");
+    p.ok(&["def", "one"]);
+    until(&|| p.read(toy).contains("twice"));
+
+    // What a newer version wrote stays, and so does what somebody took over.
+    p.write(toy, &p.read(toy).replace("toy 1", "toy 9").replace("twice", "never"));
+    p.write(".claude/skills/semadex/SKILL.md", "my own\n");
+    let out = p.ok(&["setup", "claude-code", "codex"]);
+    assert!(out.contains("is not from semadex and stays"), "{out}");
+    assert!(p.read(toy).contains("never"));
+    assert_eq!(p.read(".claude/skills/semadex/SKILL.md"), "my own\n");
+
+    // Agents share a copy, so it goes with the last. Copilot reads the list of Claude Code.
+    p.ok(&["setup", "codex", "cursor", "--remove"]);
+    assert!(p.root.join(skill).exists());
+    p.ok(&["setup", "claude-code", "--remove"]);
+    assert_eq!(p.read(".claude/skills/semadex/SKILL.md"), "my own\n");
+    assert!(!p.root.join(".agents/skills/semadex").exists());
+    // None is written where there was none.
+    change("twice", "thrice");
+    p.ok(&["def", "one"]);
+    p.ok(&["setup", "codex", "--no-skill"]);
+    assert!(!p.root.join(".agents/skills/semadex").exists());
+
+    // For the user, and for an agent that semadex doesn't know.
+    p.ok(&["setup", "codex", "--user"]);
+    assert!(p.dir.path().join("home/.agents/skills/semadex/references/toy.md").exists());
+    assert!(p.ok(&["skill", "other"]).starts_with("wrote "));
+    assert!(p.ok(&["skill", "other"]).starts_with("up to date: "));
+    assert!(p.root.join("other/semadex/SKILL.md").exists());
 }

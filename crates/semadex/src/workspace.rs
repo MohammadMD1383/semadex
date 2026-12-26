@@ -119,7 +119,7 @@ impl Workspace {
             .last()
     }
 
-    fn handles(&self, spec: &EngineSpec, file: &Path) -> bool {
+    pub(crate) fn handles(&self, spec: &EngineSpec, file: &Path) -> bool {
         let shared = || file.extension().is_some_and(|e| spec.shared.iter().any(|s| e == s.as_str()));
         spec.language_of(file).is_some() && (!shared() || self.marked_root(spec, file).is_some())
     }
