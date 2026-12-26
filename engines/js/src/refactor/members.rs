@@ -402,7 +402,7 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
             return Err(format!("line {line} changes `{}`", f.slice(p)));
         }
         let symbol = f.checker.get_symbol_at_location_exported(name);
-        let called = p.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::TaggedTemplateExpression) && (c.expression() == Some(p) || c.kind() == Kind::TaggedTemplateExpression && c.as_tagged_template_expression().tag == p));
+        let called = p.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::TaggedTemplateExpression) && (if c.kind() == Kind::CallExpression { c.expression() == Some(p) } else { c.as_tagged_template_expression().tag == p }));
         if called && !needs_no_object(d, symbol) {
             return Err(format!("`{}` on line {line} is called on it and may need its object", name.text()));
         }

@@ -8,7 +8,9 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 use tsrs_core::context::{Context, with_request_id};
+use tsrs_ls::LanguageService;
 use tsrs_lsproto::{ClientCapabilities, DocumentUri, ResolvedClientCapabilities};
+use tsrs_project::checkerpool::with_checker_data_lease;
 
 /// The number of files after which what a checker knows takes more than it saves.
 const MANY: usize = 2000;
@@ -57,29 +59,39 @@ impl Checks {
         Checks { context, done: Cell::new(0) }
     }
 
-    /// The answer to `textDocument/diagnostic`, and what `more` finds with the same types.
-    pub fn check(&self, e: &Engine, uri: &str, more: impl FnOnce(&mut File) -> Vec<Value>) -> Answer {
+    /// The answer to `textDocument/diagnostic`, and what `more` finds with the same types. In
+    /// `project`, where that has the file.
+    pub fn check(&self, e: &Engine, uri: &str, project: Option<&Arc<LanguageService>>, more: impl FnOnce(&mut File) -> Vec<Value>) -> Answer {
+        let name = DocumentUri::from(uri);
+        let service = match project.filter(|p| p.get_program().get_source_file(&name.file_name()).is_some()) {
+            Some(p) => p.clone(),
+            None => service_of(e, uri)?,
+        };
         self.done.set(self.done.get() + 1);
         if self.done.get() > MANY {
             self.done.set(1);
             // A checker that was interrupted is thrown away, with all it has.
             let (over, end) = self.context.with_cancel();
             end.call();
-            refactor::with_checker(e, uri, &over, |f| _ = f.checker.get_diagnostics_exported(&over, f.file))?;
+            refactor::with_checker_of(&service, &name, &with_checker_data_lease(&over), |f| _ = f.checker.get_diagnostics_exported(&over, f.file))?;
         }
-        e.ask("custom/projectInfo", serde_json::json!({"textDocument": {"uri": uri}}))?;
-        let server = e.tsrs.get().ok_or_else(|| failure("not started"))?;
-        let context = tsrs_project::checkerpool::with_checker_data_lease(&self.context);
-        let name = DocumentUri::from(uri);
-        let service = server.session().get_language_service(&context, &name).map_err(|e| failure(format!("{e:?}")))?;
+        let context = with_checker_data_lease(&self.context);
         let found = service.provide_diagnostics(&context, &name).map_err(|e| failure(format!("{e:?}")))?;
         let text = tsrs_lsproto::json::marshal(&found).map_err(failure)?;
-        drop((found, service));
+        drop(found);
         let mut out: Value = serde_json::from_str(&text).map_err(|e| failure(e.to_string()))?;
-        let found = refactor::with_checker(e, uri, &context, more)?;
+        let found = refactor::with_checker_of(&service, &name, &context, more)?;
         if let Some(items) = out["items"].as_array_mut() {
             items.extend(found);
         }
         Ok(out)
     }
+}
+
+/// The project that tsrs takes for a file, as it is now.
+pub fn service_of(e: &Engine, uri: &str) -> Result<Arc<LanguageService>, Value> {
+    // Answered in order, so tsrs has seen every edit sent before, and has loaded the project.
+    e.ask("custom/projectInfo", serde_json::json!({"textDocument": {"uri": uri}}))?;
+    let server = e.tsrs.get().ok_or_else(|| failure("not started"))?;
+    server.session().get_language_service(&Context::background(), &DocumentUri::from(uri)).map_err(|e| failure(format!("{e:?}")))
 }

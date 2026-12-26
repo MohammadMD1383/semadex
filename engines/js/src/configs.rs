@@ -25,7 +25,7 @@ impl Problems {
         // One that semadex made up is on no disk.
         let own = config.is_file();
         let Some(config) = own.then_some(config).or_else(|| above(file, e.root())) else { return };
-        if !config.starts_with(e.root()) || !self.seen.insert(config.clone()) {
+        if !config.starts_with(e.root()) || crate::uncovered::is_sample(e.root(), &config) || !self.seen.insert(config.clone()) {
             return;
         }
         let version = config.parent().and_then(compat::version);

@@ -10,7 +10,7 @@ use tsrs_vfs::{Entries, FS, FileInfo};
 
 /// The endings of what is built, longest first, and those of what it is built from.
 const BUILT: [&str; 7] = [".d.ts", ".d.mts", ".d.cts", ".mjs", ".cjs", ".js", ".jsx"];
-const WRITTEN: [&str; 4] = [".ts", ".tsx", ".mts", ".cts"];
+const WRITTEN: [&str; 5] = [".ts", ".tsx", ".mts", ".cts", ".d.ts"];
 const PLACES: [&str; 5] = ["src/", "", "source/", "lib/", "src/lib/"];
 
 /// The sources of `./dist/a.js`, if that is missing. More than one only for `./dist/*.js`.
@@ -122,6 +122,7 @@ fn stand_in(path: &str) -> Option<String> {
     let text = std::fs::read_to_string(package.join(source)).ok()?;
     let up = "../".repeat(rest.matches('/').count());
     let (stem, ending) = source.rsplit_once('.')?;
+    let stem = stem.strip_suffix(".d").unwrap_or(stem);
     let ending = ending.replace("tsx", "js").replace("ts", "js");
     let default = if text.contains("export default") || text.contains("as default") { format!("export {{ default }} from \"{up}{stem}.{ending}\";\n") } else { String::new() };
     Some(format!("export * from \"{up}{stem}.{ending}\";\n{default}"))
@@ -137,7 +138,11 @@ fn without_exports(path: &str, text: &str) -> Option<String> {
     let types = json["types"].as_str().or(json["typings"].as_str())?;
     let types = std::fs::read_to_string(Path::new(path).parent()?.join(types)).ok()?;
     let own = json["name"].as_str()?;
-    let own = types.lines().filter_map(|l| l.strip_prefix("declare module ")).any(|l| l[1..].strip_prefix(own).is_some_and(|r| r.starts_with(['/', '"', '\''])));
+    let dir = Path::new(path).parent()?;
+    // One that newer projects of the repository can read stays as it is.
+    let lost = |sub: &str| json["exports"][format!(".{sub}")]["types"].as_str().is_some_and(|t| !dir.join(t).is_file());
+    let named = types.lines().filter_map(|l| l.strip_prefix("declare module ")?.get(1..)?.strip_prefix(own)?.split(['"', '\'']).next());
+    let own = named.into_iter().any(lost);
     own.then(|| text.replacen("\"exports\"", "\"_exports\"", 1))
 }
 

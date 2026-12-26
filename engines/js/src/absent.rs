@@ -24,6 +24,10 @@ pub struct Absent {
     listed: usize,
     /// Packages of this repository, with their folders.
     unbuilt: BTreeMap<String, PathBuf>,
+    /// Whether the config is made of one in a missing package.
+    options: bool,
+    /// Whether types are missing that only bring names along.
+    globals: bool,
     /// Whether some are seen as their sources.
     sources: bool,
     /// A config that the one here is made of and that a tool writes, `.nuxt/tsconfig.json`.
@@ -47,21 +51,21 @@ fn follows(code: i64) -> bool {
 
 /// Whether Node or a browser has a name, which the settings of a missing package may bring in.
 fn is_of_a_platform(name: &str) -> bool {
-    const NAMES: [&str; 59] = ["URL", "URLSearchParams", "URLPattern", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask", "structuredClone", "fetch", "Request", "Response", "RequestInit", "ResponseInit", "Headers", "FormData", "Blob", "File", "AbortSignal", "AbortController", "performance", "crypto", "global", "window", "document", "navigator", "location", "localStorage", "sessionStorage", "define", "WebSocket", "TextEncoder", "TextDecoder", "ReadableStream", "atob", "btoa", "describe", "it", "test", "NodeModule", "onTestFinished", "console", "expect", "expectTypeOf", "assertType", "assert", "chai", "vi", "vitest", "jest", "suite", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after"];
-    NAMES.contains(&name) || ["HTML", "SVG", "DOM", "XML", "Event", "Node", "Document", "Element", "Mutation", "Intersection", "Resize"].iter().any(|p| name.starts_with(p)) || name.ends_with("Event") || name == "BufferEncoding"
+    const NAMES: [&str; 79] = ["gc", "__DEV__", "chrome", "browser", "awslambda", "context", "specify", "xdescribe", "xcontext", "xit", "xtest", "fdescribe", "fit", "$state", "$derived", "$effect", "$props", "$bindable", "$inspect", "$host", "URL", "URLSearchParams", "URLPattern", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask", "structuredClone", "fetch", "Request", "Response", "RequestInit", "ResponseInit", "Headers", "FormData", "Blob", "File", "AbortSignal", "AbortController", "performance", "crypto", "global", "window", "document", "navigator", "location", "localStorage", "sessionStorage", "define", "WebSocket", "TextEncoder", "TextDecoder", "ReadableStream", "atob", "btoa", "describe", "it", "test", "NodeModule", "onTestFinished", "console", "expect", "expectTypeOf", "assertType", "assert", "chai", "vi", "vitest", "jest", "suite", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after"];
+    NAMES.contains(&name) || crate::refactor::plain::BROUGHT.contains(&name) || crate::libraries::is_of_a_page(name) || ["HTML", "SVG", "DOM", "XML", "Event", "Node", "Document", "Element", "Mutation", "Intersection", "Resize"].iter().any(|p| name.starts_with(p)) || name.ends_with("Event") || name == "BufferEncoding"
 }
 
 /// Whether an error stays, whatever is missing.
 fn is_sure(d: &Value) -> bool {
     match d["code"].as_i64() {
-        // `satisfies`, and what is void.
-        Some(1345 | 1360 | 5097) => false,
+        // Decorators, `satisfies`, and what is void.
+        Some(1238 | 1240 | 1241 | 1268 | 1270 | 1345 | 1361 | 1362 | 1360 | 5097) => false,
         Some(1000..2000 | 5000..6100) | None => true,
         // Types that are everywhere come from packages like `@cloudflare/workers-types`.
         Some(2304 | 2552) => crate::uncovered::is_certain(d) && !d["message"].as_str().and_then(|m| m.split('\'').nth(1)).is_some_and(|n| is_of_a_platform(n) || n.starts_with(|c: char| c.is_ascii_uppercase())),
         // `export * from` a package that is missing may have the name of these.
-        Some(2305 | 2724) => false,
-        Some(2307 | 2614) => crate::uncovered::is_certain(d),
+        Some(2305 | 2614 | 2724) => false,
+        Some(2307) => crate::uncovered::is_certain(d),
         _ => d["severity"] != 1,
     }
 }
@@ -117,9 +121,15 @@ fn look(root: &Path, dir: &Path) -> Absent {
             }
         }
     }
+    let alone = |t: &str| !matches!(t, "node" | "jest" | "mocha" | "jasmine" | "bun") && !["dependencies", "devDependencies", "peerDependencies"].iter().any(|s| json[*s].get(t).is_some());
+    out.globals = out.missing.iter().filter_map(|m| m.strip_prefix("@types/")).any(|t| alone(&t.replacen("__", "/", 1)));
+    out.sources |= dir.starts_with(root) && crate::sources::readable(dir, &json).is_some();
     out.missing.sort();
     // One that git ignores is not lost, only not made yet.
     let configs = std::fs::read_to_string(dir.join("tsconfig.json")).unwrap_or_default();
+    let extended = configs.split_once("\"extends\"").map_or("", |c| c.1.split(['}', '{']).next().unwrap_or(""));
+    let extended = &extended[..extended.find(']').filter(|_| extended.trim_start_matches([':', ' ']).starts_with('[')).or(extended.find(',')).unwrap_or(extended.len())];
+    out.options = extended.split('"').filter_map(package_of).any(|n| out.missing.contains(&n));
     let named = configs.split('"').filter(|t| t.starts_with("./.") && t.ends_with(".json"));
     out.config = named.map(|n| &n[2..]).find(|n| !dir.join(n).exists() && is_ignored(root, &dir.join(n))).map(str::to_owned);
     out
@@ -137,13 +147,27 @@ pub fn is_ignored(root: &Path, file: &Path) -> bool {
     file.ancestors().skip(1).take_while(|d| d.starts_with(root)).map(|d| d.join(".gitignore")).any(|f| f.is_file() && ignore::gitignore::Gitignore::new(f).0.matched_path_or_any_parents(file, false).is_ignore())
 }
 
+/// Whether git leaves out this very file, and not all of its kind, as `*.d.ts` beside sources.
+fn is_ignored_by_name(root: &Path, file: &Path) -> bool {
+    let dirs = file.ancestors().skip(1).take_while(|d| d.starts_with(root)).map(|d| d.join(".gitignore")).filter(|f| f.is_file());
+    dirs.into_iter().any(|f| match ignore::gitignore::Gitignore::new(f).0.matched_path_or_any_parents(file, false) {
+        ignore::Match::Ignore(g) => !g.original().rsplit('/').next().unwrap_or("").starts_with('*'),
+        _ => false,
+    })
+}
+
 /// What a tool writes for each file or folder: `./$types` and `./+types/root`, or a file that git ignores.
 fn is_generated(root: &Path, file: &Path, module: &str) -> bool {
     if !module.starts_with('.') {
         return false;
     }
     let at = file.parent().unwrap_or(file).join(module);
-    module.contains("/+types/") || module.ends_with("/$types") || ["", ".ts"].iter().any(|e| is_ignored(root, &crate::debug::source_map::normal(Path::new(&format!("{}{e}", at.display())))))
+    module.contains("/+types/") || module.ends_with("/$types") || {
+        let at = crate::debug::source_map::normal(&at);
+let bare = at.with_extension("");
+        let named = |base: &Path| [".ts", ".tsx", ".d.ts"].iter().any(|e| is_ignored_by_name(root, &PathBuf::from(format!("{}{e}", base.display()))));
+        is_ignored(root, &at) || named(&at) || at.extension().is_some_and(|e| matches!(e.to_str(), Some("js" | "mjs" | "jsx"))) && named(&bare)
+    }
 }
 
 /// The nearest `package.json` above a file that lacks something.
@@ -180,20 +204,26 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
     let mut generated: BTreeSet<String> = BTreeSet::new();
     // What a package builds has names for more than its sources give away.
     let unnamed = |c: i64| matches!(c, 2742 | 2883 | 4000..4130);
+    // `import "zx/globals"` brings names along, and so do types that belong to no package, `@types/chrome`.
+    let missing = |m: &str| package_of(m).is_some_and(|n| all.iter().any(|a| a.missing.contains(&n)));
+    let text = if problems.iter().any(|d| matches!(code(d), 2304 | 2552)) { e.text(&crate::text::uri(file)).unwrap_or_default() } else { String::new() };
+    let mut plain = text.lines().filter_map(|l| l.strip_prefix("import ")?.trim().trim_end_matches(';').strip_prefix(['"', '\''])?.strip_suffix(['"', '\'']));
+    let imported = plain.any(missing) || all.iter().any(|a| a.globals)
+        || problems.iter().any(|d| code(d) == 6053 && d["message"].as_str().and_then(|m| m.split('\'').nth(1)).is_some_and(|m| is_generated(e.root(), file, m)));
     let sources = all.iter().any(|a| a.sources);
     problems.retain(|d| {
         let c = code(d);
-        if sources && unnamed(c) {
+        if sources && (unnamed(c) || c == 6059) || imported && matches!(c, 2304 | 2552) {
             return false;
         }
         let message = d["message"].as_str().unwrap_or("");
-        let module = || message.split('\'').nth(1).filter(|_| matches!(c, 2307 | 2882));
+        let module = || message.split('\'').nth(1).filter(|_| matches!(c, 2307 | 2882 | 6053));
         let made = || module().filter(|m| is_generated(e.root(), file, m)).and_then(|m| {
             generated.insert(m.to_owned());
             all.first()
         });
         // The options, the names of all files and where `$lib` leads are in it.
-        let options = || all.iter().find(|a| a.config.is_some()).filter(|_| !is_sure(d) || matches!(c, 2304 | 2552 | 2307 | 2882 | 5083 | 6053) && !module().is_some_and(|m| m.starts_with('.')));
+        let options = || all.iter().find(|a| a.config.is_some() || a.options).filter(|_| !is_sure(d) || matches!(c, 1259 | 1323 | 1343 | 1378 | 2304 | 2552 | 2307 | 2882 | 5083 | 6053) && !module().is_some_and(|m| m.starts_with('.')));
         let named = || message.split('\'').nth(1).filter(|_| of_module(c) || matches!(c, 2305 | 2614 | 2724)).and_then(|m| package_of(m.trim_matches('"'))).and_then(|name| {
             let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
             all.iter().find(|a| a.unbuilt.contains_key(&name) || a.missing.contains(&name) || a.missing.contains(&types))
@@ -202,7 +232,7 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
         let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed || a.missing.len() == a.listed && a.missing.iter().any(|m| m != "typescript")).filter(|_| !is_sure(d));
         let platform = || matches!(c, 2304 | 2552) && message.split('\'').nth(1).is_some_and(is_of_a_platform);
         // `vite/client` and the like say what an import of these is.
-        let asset = || module().is_some_and(|m| [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".webp"].iter().any(|e| m.ends_with(e)));
+        let asset = || module().is_some_and(|m| m.contains('?') || [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".webp"].iter().any(|e| m.ends_with(e)));
         let some = || all.iter().find(|a| !a.missing.is_empty() || !a.unbuilt.is_empty()).filter(|_| follows(c) || platform() || asset());
         let cause = options().or_else(made).or_else(named).or_else(most).or_else(some);
         if let Some(a) = cause && !told.iter().any(|t| t.dir == a.dir) {

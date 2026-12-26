@@ -40,6 +40,7 @@ pub use fixes::at as node_at;
 pub use scope::walk;
 use scope::Selection;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ops::Range;
 use std::sync::Arc;
 use tsrs_ast::{Kind, Node, SourceFile, SymbolFlags};
@@ -220,9 +221,14 @@ pub fn with_checker<R>(e: &Engine, uri: &str, context: &Context, f: impl FnOnce(
     let context = with_checker_data_lease(context);
     let uri = tsrs_lsproto::DocumentUri::from(uri);
     let service = server.session().get_language_service(&context, &uri).map_err(|e| failure(format!("{e:?}")))?;
+    with_checker_of(&service, &uri, &context, f)
+}
+
+/// The same in a project that is known. The context has a lease.
+pub fn with_checker_of<R>(service: &tsrs_ls::LanguageService, uri: &tsrs_lsproto::DocumentUri, context: &Context, f: impl FnOnce(&mut File) -> R) -> Result<R, Value> {
     let program = service.get_program();
     let file = program.get_source_file(&uri.file_name()).ok_or_else(|| failure("the file is in no project"))?;
-    let mut checker = program.get_type_checker_for_file(&context, file);
+    let mut checker = program.get_type_checker_for_file(context, file);
     let source = file.text();
     let mut file = File { file, text: source, js: file.is_js(), checker: &mut checker, program, unit: indentation(source), semi: semicolon(file, source) };
     Ok(f(&mut file))
@@ -269,9 +275,10 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
 
 /// Warnings beyond the compiler's.
 pub fn warnings(e: &Engine, f: &mut File) -> Vec<Value> {
-    let mut out = plain::errors(e, f);
-    out.extend(lint::warnings(f, e.root()));
-    out.extend(suspect::warnings(f, e.root()));
+    // One that fails takes nothing from the others.
+    let mut out = catch_unwind(AssertUnwindSafe(|| plain::errors(e, f))).unwrap_or_default();
+    out.extend(catch_unwind(AssertUnwindSafe(|| lint::warnings(f, e.root()))).unwrap_or_default());
+    out.extend(catch_unwind(AssertUnwindSafe(|| suspect::warnings(f, e.root()))).unwrap_or_default());
     out
 }
 

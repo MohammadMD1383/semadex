@@ -38,10 +38,10 @@ pub fn is_guessed(config: &Path) -> bool {
 /// Whether a problem is one with any options: a name, a member or a file that isn't there. Not the
 /// names that test frameworks and runtimes bring along.
 pub fn is_certain(problem: &Value) -> bool {
-    const GLOBALS: [&str; 20] = ["__dirname", "__filename", "require", "module", "exports", "process", "Buffer", "Deno", "Bun", "expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
+    const GLOBALS: [&str; 21] = ["__DEV__", "__dirname", "__filename", "require", "module", "exports", "process", "Buffer", "Deno", "Bun", "expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
     let message = problem["message"].as_str().unwrap_or("");
     match problem["code"].as_i64() {
-        Some(2304 | 2552) => !GLOBALS.iter().any(|g| message.contains(&format!("'{g}'"))),
+        Some(2304 | 2552) => !message.split('\'').nth(1).is_some_and(|n| GLOBALS.contains(&n) || crate::libraries::is_of_a_page(n)),
         Some(2305 | 2551 | 2554 | 2555 | 2614 | 2724) => true,
         // A package can be missing on purpose.
         // A bundler knows what `./App.vue` is.
@@ -55,10 +55,15 @@ pub fn is_certain(problem: &Value) -> bool {
     }
 }
 
+/// Whether a test reads a file as an example.
+pub fn is_sample(root: &Path, file: &Path) -> bool {
+    file.strip_prefix(root).unwrap_or(file).iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "fixtures" | "fixture" | "testfixtures" | "testdata"))
+}
+
 /// Leaves only what the options have no say in, and makes the rest warnings.
-pub fn mark_guesses(file: &Path, problems: &mut Vec<Value>) {
+pub fn mark_guesses(root: &Path, file: &Path, problems: &mut Vec<Value>) {
     // What a test reads is wrong on purpose, or a part of something.
-    let is_sample = file.iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "fixtures" | "fixture" | "testfixtures" | "testdata"));
+    let is_sample = is_sample(root, file);
     let code = |d: &Value| d["code"].as_i64().unwrap_or(0);
     // Without a package's types much that is right looks wrong.
     let lacks_types = problems.iter().any(|d| matches!(code(d), 2307 | 2882 | 7016) && !is_certain(d));

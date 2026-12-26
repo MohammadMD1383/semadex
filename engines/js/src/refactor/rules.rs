@@ -80,8 +80,8 @@ impl LeftOut {
     }
 
     pub fn has(&self, file: &Path) -> bool {
-        let is_sample = || file.iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "test" | "tests" | "spec" | "fixtures" | "fixture" | "testdata" | "samples" | "examples" | "vendor" | "vendors" | "third_party" | "third-party"));
-        self.0.iter().any(|(g, weak)| file.starts_with(g.path()) && g.matched_path_or_any_parents(file, false).is_ignore() && (!weak || is_sample()))
+        let is_sample = |top: &Path| file.strip_prefix(top).unwrap_or(file).iter().filter_map(|c| c.to_str()).any(|c| matches!(c.trim_matches('_'), "test" | "tests" | "spec" | "fixtures" | "fixture" | "testdata" | "samples" | "examples" | "vendor" | "vendors" | "third_party" | "third-party"));
+        self.0.iter().any(|(g, weak)| file.starts_with(g.path()) && g.matched_path_or_any_parents(file, false).is_ignore() && (!weak || is_sample(g.path())))
     }
 }
 

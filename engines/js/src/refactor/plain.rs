@@ -16,7 +16,7 @@ use tsrs_core::context::Context;
 
 /// Names that something outside of the code brings: Node where its types are not installed, test
 /// runners, and scripts that a page loads.
-const BROUGHT: &[&str] = &[
+pub const BROUGHT: &[&str] = &[
     "__dirname", "__filename", "global", "process", "Buffer", "require", "module", "exports", "setImmediate", "clearImmediate", "gc", "Deno", "Bun", "EdgeRuntime", "WebSocketPair", "HTMLRewriter",
     "describe", "it", "test", "suite", "specify", "expect", "assert", "before", "after", "beforeEach", "afterEach", "beforeAll", "afterAll", "setup", "teardown", "suiteSetup", "suiteTeardown", "context", "xdescribe", "xit", "xtest", "xcontext", "xspecify", "fdescribe", "fit",
     "run", "bench", "jest", "vi", "vitest", "jasmine", "spyOn", "spyOnProperty", "createSpy", "createSpyObj", "fail", "pending", "cy", "Cypress", "browser", "element", "by", "protractor", "$$", "QUnit", "sinon", "chai", "should", "page", "waitUntil", "tap", "t", "Benchmark", "print", "load",
@@ -227,7 +227,7 @@ fn severity_of_member(f: &mut File, at: &std::ops::Range<usize>, typo: bool, wor
 }
 
 fn words_of(e: &crate::Engine) -> Arc<Words> {
-    e.words.lock().unwrap().get_or_insert_with(|| Arc::new(Words::read(e.root()))).clone()
+    e.words.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Arc::new(Words::read(e.root()))).clone()
 }
 
 /// `@private` keeps nobody from using a member in another file, and whether tsrs has seen that
@@ -252,9 +252,15 @@ pub fn leave_out_used(e: &crate::Engine, uri: &str, items: &mut Vec<Value>) {
     items.retain(|_| !used.next().unwrap_or(false));
 }
 
+/// Whether the project is made with Flow. Not each file of it says so.
+pub fn has_flow(root: &Path) -> bool {
+    root.join(".flowconfig").is_file() || std::fs::read_to_string(root.join("package.json")).is_ok_and(|t| t.contains("\"flow-bin\"") || t.contains("\"hermes-parser\""))
+}
+
 /// Flow is another language, whose types tsrs reads as mistakes. The mark stands in the first comment.
 pub fn is_flow(text: &str) -> bool {
-    let mark = |t: &str| t.split("@flow").skip(1).any(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+    // With `@noflow` it has them, too, only unchecked.
+    let mark = |t: &str| t.replace("@noflow", "@flow").split("@flow").skip(1).any(|r| r.is_empty() || r.starts_with(char::is_whitespace));
     let mut rest = text.trim_start();
     if rest.starts_with("#!") {
         rest = rest.split_once('\n').map_or("", |r| r.1).trim_start();
@@ -275,7 +281,7 @@ pub fn is_flow(text: &str) -> bool {
 }
 
 pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
-    if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || is_flow(f.text) {
+    if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || is_flow(f.text) || crate::uncovered::is_sample(e.root(), Path::new(f.file.file_name())) {
         return Vec::new();
     }
     let mut all = f.checker.get_diagnostics_exported(&Context::background(), f.file);
@@ -304,7 +310,7 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
             2307 | 2882 if word.trim_matches(['\'', '"', '`']).starts_with('.') && !word.contains(".node") && packages.is_missing(here.parent().unwrap_or(&here), word.trim_matches(['\'', '"', '`']).split(['?', '!']).next().unwrap_or("")) => "no-unresolved",
             2339 | 2551 | 2568 => "member",
             // `null.x`
-            18050 if super::node_at(f, &at).and_then(|n| n.parent()?.expression().filter(|e| *e == n)).is_some() => "no-unsafe-member-access",
+            18050 if super::node_at(f, &at).and_then(|n| n.parent().filter(|p| matches!(p.kind(), Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression) && p.expression() == Some(n))).is_some() => "no-unsafe-member-access",
             _ => continue,
         };
         let line = f.line(at.start);

@@ -47,6 +47,7 @@ mod verify;
 
 use docs::Docs;
 use projects::Projects;
+use tsrs_ls::LanguageService;
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{HashMap, HashSet};
@@ -489,12 +490,15 @@ impl Engine {
             projects.values_mut().for_each(|files| files.retain(|f| wanted.contains(f)));
             projects.retain(|_, files| !files.is_empty());
         }
+        // Some tests have packages of their own, which are in no project.
+        let foreign = |f: &PathBuf| f.strip_prefix(self.root()).unwrap_or(f).components().any(|c| c.as_os_str() == "node_modules");
+        let mut ignored: Vec<PathBuf> = p["files"].as_array().into_iter().flatten().filter_map(|u| text::path_of(u.as_str()?)).filter(foreign).collect();
+        projects.retain(|_, files| !files.is_empty());
         let loose = projects.remove(self.root()).unwrap_or_default();
         let mut loose = loose;
         // The core asks for a whole folder here. A file that is named is asked for on its own.
         let dirs = manifests::Repository::new(self.root()).files().into_iter().filter_map(|f| f.parent().map(Path::to_owned));
         let left_out = refactor::rules::LeftOut::new(dirs.chain([self.root().to_owned()]));
-        let mut ignored = Vec::new();
         for files in projects.iter_mut().filter(|(c, _)| uncovered::is_guessed(c) || !c.exists()).map(|(_, f)| f).chain([&mut loose]) {
             let (out, kept) = std::mem::take(files).into_iter().partition(|f| left_out.has(f));
             *files = kept;
@@ -512,7 +516,12 @@ impl Engine {
             // Once several projects that have a file are loaded, tsrs takes any of them, unless the
             // file is open. All are opened before any is checked: each change makes tsrs start anew.
             let is_own = |uri: &str| self.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}})).is_ok_and(|i| i["configFilePath"].as_str().is_some_and(|c| Path::new(c) == config));
-            let foreign: Vec<(String, &PathBuf)> = files.iter().map(|f| (text::uri(f), f)).filter(|(uri, _)| !is_own(uri)).collect();
+            // Asked of the right project, none needs to be open. One that this has under another name does.
+            // Another project can have the first file, too, because it imports that.
+            let some = files.iter().step_by(files.len() / 32 | 1).map(|f| text::uri(f)).find(|uri| is_own(uri));
+            let project = some.and_then(|uri| checks::service_of(self, &uri).ok());
+            let has = |f: &Path| project.as_ref().is_some_and(|p| p.get_program().get_source_file(&f.to_string_lossy()).is_some());
+            let foreign: Vec<(String, &PathBuf)> = files.iter().filter(|f| !has(f)).map(|f| (text::uri(f), f)).filter(|(uri, _)| !is_own(uri)).collect();
             let mut more = Vec::new();
             for (uri, f) in foreign {
                 if let Some(open) = self.docs.lock().unwrap().keep_open(&uri, f) {
@@ -520,7 +529,7 @@ impl Engine {
                     more.push(uri);
                 }
             }
-            items.extend(self.diagnostics_of(files));
+            items.extend(self.diagnostics_of(files, project.as_ref().filter(|_| more.is_empty())));
             configs.of(self, &files[0]);
             for uri in more {
                 if let Some(close) = self.docs.lock().unwrap().release(&uri) {
@@ -549,7 +558,14 @@ impl Engine {
             let work = || {
                 let mut found = Vec::new();
                 while let Some(f) = left_out.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let read = catch_unwind(AssertUnwindSafe(|| syntax::errors(f, &self.text(&text::uri(f)).unwrap_or_default())));
+                    let read = catch_unwind(AssertUnwindSafe(|| {
+                        let text = self.text(&text::uri(f)).unwrap_or_default();
+                        if commonjs::is_js(&f.to_string_lossy()) && refactor::plain::is_flow(&text) {
+                            absent::leave_out_flow();
+                            return Vec::new();
+                        }
+                        syntax::errors(f, &text)
+                    }));
                     found.extend(read.ok().map(|items| report(f, items.into())));
                 }
                 found
@@ -566,7 +582,7 @@ impl Engine {
                     opened.push(uri);
                 }
             }
-            out.extend(self.diagnostics_of(files));
+            out.extend(self.diagnostics_of(files, None));
             for uri in opened {
                 if let Some(close) = self.docs.lock().unwrap().release(&uri) {
                     self.to_server(&close);
@@ -585,7 +601,7 @@ impl Engine {
         files.iter().filter_map(|f| Some(report(f, r.problems(f, &self.text(&text::uri(f))?).into()))).collect()
     }
 
-    fn diagnostics_of(&self, files: &[PathBuf]) -> Vec<Value> {
+    fn diagnostics_of(&self, files: &[PathBuf], project: Option<&Arc<LanguageService>>) -> Vec<Value> {
         let (next, thread) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let work = || {
             let checks = checks::Checks::new(thread.fetch_add(1, Ordering::Relaxed));
@@ -593,7 +609,7 @@ impl Engine {
             while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let uri = text::uri(f);
                 // One that fails is missing from the answer, so it counts as not checked.
-                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}), Some(&checks))));
+                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}), Some((&checks, project)))));
                 if let Ok(Ok(mut r)) = r {
                     found.push(report(f, r["items"].take()));
                 }
@@ -604,10 +620,10 @@ impl Engine {
         in_parallel(checks::threads(), work)
     }
 
-    fn diagnostics(&self, p: &Value, checks: Option<&checks::Checks>) -> Answer {
+    fn diagnostics(&self, p: &Value, checks: Option<(&checks::Checks, Option<&Arc<LanguageService>>)>) -> Answer {
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
         let mut r = match checks {
-            Some(c) => c.check(self, uri, |f| refactor::warnings(self, f))?,
+            Some((c, project)) => c.check(self, uri, project, |f| refactor::warnings(self, f))?,
             None => self.ask("textDocument/diagnostic", p.clone())?,
         };
         if checks.is_none() && let Some(items) = r["items"].as_array_mut() {
@@ -619,7 +635,9 @@ impl Engine {
             refactor::plain::leave_out_used(self, uri, items);
         }
         // What Flow means by it, tsrs can't say. A slip in the syntax would be no different from a type.
-        if commonjs::is_js(uri) && self.text(uri).is_some_and(|t| refactor::plain::is_flow(&t)) {
+        let slips = |d: &Value| d["severity"] == 1 && d["code"].as_i64().is_some_and(|c| matches!(c, 1000..2000 | 8000..9000));
+        let marked = || self.text(uri).is_some_and(|t| refactor::plain::is_flow(&t));
+        if commonjs::is_js(uri) && (marked() || r["items"].as_array().is_some_and(|a| a.iter().any(slips)) && refactor::plain::has_flow(self.root())) {
             r["items"] = json!([]);
             absent::leave_out_flow();
         }
@@ -656,6 +674,10 @@ impl Engine {
             }
             // A package without types. Deno lets it be.
             Some(7016) => !deno::runs(&file),
+            // For Node these are modules, whatever the options say.
+            Some(1309 | 1343 | 1378 | 1432) => !uri.ends_with(".mjs"),
+            // `import a = require("a")` is for CommonJS, which nobody has said this file isn't.
+            Some(1202 | 1203) => projects::has_config_above(&file, self.root()),
             // A type that a declaration file could not name. With Yarn every package can be named.
             Some(2883) => !pnp::is_used(),
             // Not said before TypeScript 7: about declarations for CommonJS files, and
@@ -677,7 +699,7 @@ impl Engine {
             // Those of JavaScript with types in it start at 8000.
             let typed = |d: &Value| d["code"].as_i64().is_some_and(|c| (8000..9000).contains(&c));
             if guessed {
-                uncovered::mark_guesses(&file, items);
+                uncovered::mark_guesses(self.root(), &file, items);
             } else {
                 items.retain(|d| !serious(d) || typed(d));
             }

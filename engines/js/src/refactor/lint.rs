@@ -6,6 +6,7 @@ use super::rules::{self, Setting};
 use super::{Edit, File, bytes};
 use crate::text;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
@@ -66,7 +67,8 @@ fn run(f: &mut File, names: &BTreeMap<String, Value>, fix: bool) -> Vec<Diagnost
         for &i in active.iter() {
             let (name, rule) = &mut rules[i];
             let mut context = RuleContext { source_file: f.file, program: f.program, checker: f.checker, rule_name: name, options, diagnostics: &mut found };
-            rule.visit(listener, node, &mut context);
+            // Some rules are not ready for `{ [a]: b }` and the like.
+            let _ = catch_unwind(AssertUnwindSafe(|| rule.visit(listener, node, &mut context)));
         }
     });
     let off = disabled(f.text);

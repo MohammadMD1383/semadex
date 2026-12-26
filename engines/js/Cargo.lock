@@ -515,6 +515,7 @@ dependencies = [
  "tsrs_compiler",
  "tsrs_core",
  "tsrs_lint",
+ "tsrs_ls",
  "tsrs_lsp",
  "tsrs_lsproto",
  "tsrs_module",
