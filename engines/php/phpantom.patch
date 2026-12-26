@@ -1,5 +1,5 @@
 diff --git a/src/backend/construction.rs b/src/backend/construction.rs
-index fe54833..12a9e4f 100644
+index fe54833..8a2f9d7 100644
 --- a/src/backend/construction.rs
 +++ b/src/backend/construction.rs
 @@ -126,7 +126,7 @@ impl BackendState {
@@ -11,6 +11,14 @@ index fe54833..12a9e4f 100644
              parse_inflight: Arc::new(resolution::ParseInflight::new()),
              batch_reads: Default::default(),
              stub_index: Arc::new(RwLock::new(stubs.classes)),
+@@ -137,6 +137,7 @@ impl BackendState {
+             external_stubs: Arc::new(RwLock::new(Arc::default())),
+             has_external_stubs: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             class_overrides: Arc::default(),
++            phpstorm_meta: Arc::default(),
+             resolved_class_cache,
+             #[cfg(feature = "laravel")]
+             laravel: crate::laravel::LaravelState::new(laravel_aliases),
 diff --git a/src/backend/file_access.rs b/src/backend/file_access.rs
 index 95c01ae..588c6ce 100644
 --- a/src/backend/file_access.rs
@@ -7538,8 +7546,20 @@ index f3c34ec..04bda1a 100644
              note(&uri);
          }
          for uri in self.parsed_uris.read().iter() {
+diff --git a/src/indexing/stub_paths.rs b/src/indexing/stub_paths.rs
+index 327a10b..250500d 100644
+--- a/src/indexing/stub_paths.rs
++++ b/src/indexing/stub_paths.rs
+@@ -183,6 +183,7 @@ impl Backend {
+     /// the next time a lookup needs them. A no-op when there were no stub
+     /// paths and still are none, which is the default.
+     pub(crate) fn refresh_stub_paths(&self) {
++        self.refresh_phpstorm_meta();
+         let roots = self.stub_paths();
+         let previous = self.external_stubs();
+         if roots.is_empty() && previous.is_empty() {
 diff --git a/src/indexing/watch.rs b/src/indexing/watch.rs
-index ede1336..6d9897e 100644
+index ede1336..4390578 100644
 --- a/src/indexing/watch.rs
 +++ b/src/indexing/watch.rs
 @@ -111,6 +111,7 @@ impl Backend {
@@ -7593,11 +7613,51 @@ index ede1336..6d9897e 100644
      /// Sort a watched-file batch into the work each event calls for,
      /// dropping the events that need none (see
      /// [`apply_watched_file_changes`](Self::apply_watched_file_changes)).
+@@ -368,7 +398,7 @@ impl Backend {
+             // Any change under a stub path can add or remove a name the
+             // stub index holds, parsed or not, open or not.  Rebuilding the
+             // index drops what was parsed from the stub files as well.
+-            if stubs.contains_path(&file_path) {
++            if stubs.contains_path(&file_path) || Self::is_phpstorm_meta_path(&file_path) {
+                 batch.stubs_changed = true;
+                 continue;
+             }
+diff --git a/src/inheritance/enrichment.rs b/src/inheritance/enrichment.rs
+index db0778a..28c7259 100644
+--- a/src/inheritance/enrichment.rs
++++ b/src/inheritance/enrichment.rs
+@@ -449,6 +449,7 @@ fn parameter_enrichment_would_change(
+     existing_param.callable_invocation.is_none() && ancestor_param.callable_invocation.is_some()
+         || existing_param.param_out_type.is_none() && ancestor_param.param_out_type.is_some()
+         || existing_param.closure_this_type.is_none() && ancestor_param.closure_this_type.is_some()
++        || existing_param.expected_values.is_none() && ancestor_param.expected_values.is_some()
+         || existing_param.description.is_none() && ancestor_param.description.is_some()
+ }
+ 
+@@ -747,6 +748,10 @@ pub(crate) fn enrich_single_parameter(
+     if existing_param.closure_this_type.is_none() {
+         existing_param.closure_this_type = ancestor_param.closure_this_type.clone();
+     }
++    // And for the values it takes.
++    if existing_param.expected_values.is_none() {
++        existing_param.expected_values = ancestor_param.expected_values.clone();
++    }
+     // Description enrichment
+     if existing_param.description.is_none() && ancestor_param.description.is_some() {
+         existing_param.description = ancestor_param.description.clone();
 diff --git a/src/lib.rs b/src/lib.rs
-index 7202006..e64479f 100644
+index 7202006..3136073 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -373,6 +373,7 @@ pub(crate) mod scope_collector;
+@@ -352,6 +352,7 @@ mod parallel;
+ mod parser;
+ pub(crate) mod pest;
+ pub(crate) mod phar;
++mod phpstorm_meta;
+ pub mod php_type;
+ mod phpcs;
+ mod phpmd;
+@@ -373,6 +374,7 @@ pub(crate) mod scope_collector;
  mod selection_range;
  #[cfg(not(target_arch = "wasm32"))]
  pub mod self_update;
@@ -7605,7 +7665,7 @@ index 7202006..e64479f 100644
  // The `analyze --resolutions` dump is built on the export, so the module is
  // always compiled; the feature only makes its API public.
  #[cfg(feature = "semantic-export")]
-@@ -580,7 +581,10 @@ pub struct BackendState {
+@@ -580,7 +582,10 @@ pub struct BackendState {
      /// in the reference index, so searches still select it, and is parsed
      /// again when a search reads it (see
      /// [`Backend::wake_dormant_files`]) or the editor opens it.
@@ -7617,6 +7677,15 @@ index 7202006..e64479f 100644
      /// Set of file URIs currently being parsed by another thread.
      ///
      /// Used by [`parse_and_cache_file`](Self::parse_and_cache_file) to avoid
+@@ -756,6 +761,8 @@ pub struct BackendState {
+     /// The override stubs PHPantom ships, and the classes built by laying
+     /// an override over the class it corrects.
+     pub(crate) class_overrides: Arc<resolution::ClassOverrides>,
++    /// What the `.phpstorm.meta.php` files say.
++    pub(crate) phpstorm_meta: Arc<phpstorm_meta::PhpStormMeta>,
+     /// Diagnostic debouncing state and the pull-model diagnostic caches.
+     pub(crate) diag: crate::diagnostics::state::DiagnosticState,
+     /// PHPStan's dedicated background worker state (extremely slow and
 diff --git a/src/parser/ast_publish/globals.rs b/src/parser/ast_publish/globals.rs
 index 3f8c113..7689791 100644
 --- a/src/parser/ast_publish/globals.rs
@@ -7831,6 +7900,890 @@ index 8583cb7..73f751c 100644
      let digits = key.strip_prefix('-').unwrap_or(key);
      !digits.is_empty()
          && digits.bytes().all(|b| b.is_ascii_digit())
+diff --git a/src/phpstorm_meta.rs b/src/phpstorm_meta.rs
+new file mode 100644
+index 0000000..2aee44b
+--- /dev/null
++++ b/src/phpstorm_meta.rs
+@@ -0,0 +1,779 @@
++//! `.phpstorm.meta.php`: what a library or a project says about its
++//! functions in the form PhpStorm reads.
++//!
++//! The file is PHP that is never run.  It lies in the root of the project
++//! or of an installed package, or is a directory of such files, and holds
++//! calls in the namespace `PHPSTORM_META`:
++//!
++//! - `override(\A::make(0), map(['x' => \X::class, '' => '@']))`: what the
++//!   call returns for a value of the argument, `''` standing for every
++//!   other value and `@` for the class the argument names.
++//! - `override(\f(0), type(0))` and `elementType(0)`: the type of an
++//!   argument, or of its elements.
++//! - `expectedArguments(\A::m(), 1, 'x', \A::B)`: the values an argument
++//!   takes, `registerArgumentsSet('name', …)` naming a list of them.
++//! - `exitPoint(\A::stop())`: the call does not come back.
++//!
++//! Each becomes what a docblock says in its own words: a conditional
++//! return type, a template, `#[ExpectedValues]`, `never`.  They are laid
++//! over the declaration when it is loaded, and only fill in: a declaration
++//! that has templates or a conditional return type of its own is precise
++//! already.
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use mago_span::HasSpan;
++use mago_syntax::cst::*;
++use parking_lot::{Mutex, RwLock};
++
++use crate::Backend;
++use crate::atom::{Atom, atom, bytes_to_str};
++use crate::php_type::{PhpType, UndecidedReading};
++use crate::types::{
++    ClassInfo, ExpectedValues, ExpectedValuesSource, FunctionInfo, MethodInfo, ParameterInfo,
++};
++use crate::util::unescape_php_string_literal;
++
++const FILE_NAME: &str = ".phpstorm.meta.php";
++/// The template a declaration gets for the class or type of an argument.
++const TEMPLATE: &str = "TArgument";
++
++/// What the files of the project and its packages say.
++#[derive(Default)]
++pub(crate) struct PhpStormMeta {
++    /// Read before the lock: every class and function lookup asks.
++    any: AtomicBool,
++    told: RwLock<Arc<Told>>,
++    /// The classes built, each with the declaration it was built from, so
++    /// that a class keeps one identity for the caches keyed on it.
++    built: Mutex<HashMap<Atom, (Arc<ClassInfo>, Arc<ClassInfo>)>>,
++}
++
++#[derive(Default, PartialEq)]
++struct Told {
++    /// By class, then by method, both in lower case.
++    methods: HashMap<String, HashMap<String, Facts>>,
++    /// By full name in lower case.
++    functions: HashMap<String, Facts>,
++}
++
++/// What is said about one function.
++#[derive(Default, Clone, PartialEq)]
++struct Facts {
++    returns: Option<(usize, Returns)>,
++    expected: Vec<(usize, Arc<ExpectedValues>)>,
++    exits: bool,
++}
++
++#[derive(Clone, PartialEq)]
++enum Returns {
++    Map(Vec<Entry>),
++    TypeOf,
++    ElementOf,
++}
++
++#[derive(Clone, PartialEq)]
++struct Entry {
++    /// `None` for `''`, every value the others don't name.
++    key: Option<PhpType>,
++    /// `None` for `@`, the class the argument names.
++    value: Option<PhpType>,
++}
++
++impl Backend {
++    /// Whether `path` is one of these files, or lies in a directory of them.
++    pub(crate) fn is_phpstorm_meta_path(path: &Path) -> bool {
++        path.file_name().is_some_and(|name| name == FILE_NAME)
++            || path
++                .parent()
++                .and_then(Path::file_name)
++                .is_some_and(|name| name == FILE_NAME)
++    }
++
++    /// Read the files again.  The packages come first, so that what the
++    /// project says wins.
++    pub(crate) fn refresh_phpstorm_meta(&self) {
++        let mut roots: Vec<PathBuf> = Vec::new();
++        for project in self.workspace.composer_projects.read().iter() {
++            roots.extend(project.package_roots.iter().map(|(root, ..)| root.clone()));
++            roots.push(project.root.clone());
++        }
++        roots.extend(self.workspace.workspace_root.read().clone());
++
++        let mut told = Told::default();
++        let mut seen = std::collections::HashSet::new();
++        for root in roots.iter().rev().filter(|root| seen.insert(*root)) {
++            for file in files_in(root) {
++                if let Some(text) = crate::util::read_php_source(&file) {
++                    told.read(&text);
++                }
++            }
++        }
++        if *self.phpstorm_meta.told.read().as_ref() == told {
++            return;
++        }
++        let any = !told.methods.is_empty() || !told.functions.is_empty();
++        *self.phpstorm_meta.told.write() = Arc::new(told);
++        self.phpstorm_meta.any.store(any, Ordering::Release);
++        self.phpstorm_meta.built.lock().clear();
++        self.clear_resolved_class_cache();
++        self.member_completion_cache.lock().clear();
++    }
++
++    /// `class` with what is said about its methods.
++    pub(crate) fn with_phpstorm_meta(&self, class: Arc<ClassInfo>) -> Arc<ClassInfo> {
++        if !self.phpstorm_meta.any.load(Ordering::Acquire) {
++            return class;
++        }
++        let told = Arc::clone(&self.phpstorm_meta.told.read());
++        let name = class.fqn();
++        let Some(methods) = told.methods.get(&name.to_ascii_lowercase()) else {
++            return class;
++        };
++        if let Some((from, built)) = self.phpstorm_meta.built.lock().get(&name)
++            && Arc::ptr_eq(from, &class)
++        {
++            return Arc::clone(built);
++        }
++        let mut merged = ClassInfo::clone(&class);
++        for method in merged.methods.make_mut() {
++            if let Some(facts) = methods.get(&method.name.to_ascii_lowercase()) {
++                facts.apply_to_method(Arc::make_mut(method));
++            }
++        }
++        if class
++            .doc_methods()
++            .iter()
++            .any(|m| methods.contains_key(&m.name.to_ascii_lowercase()))
++            && let Some(doc) = merged.doc_members.as_mut()
++        {
++            for method in &mut Arc::make_mut(doc).methods {
++                if let Some(facts) = methods.get(&method.name.to_ascii_lowercase()) {
++                    facts.apply_to_method(Arc::make_mut(method));
++                }
++            }
++        }
++        let merged = Arc::new(merged);
++        self.phpstorm_meta
++            .built
++            .lock()
++            .insert(name, (class, Arc::clone(&merged)));
++        merged
++    }
++
++    /// Adds to `function` what is said about it.
++    pub(crate) fn apply_phpstorm_meta(&self, function: &mut FunctionInfo) {
++        if !self.phpstorm_meta.any.load(Ordering::Acquire) {
++            return;
++        }
++        let told = Arc::clone(&self.phpstorm_meta.told.read());
++        let mut name = function.name.to_ascii_lowercase();
++        if let Some(namespace) = &function.namespace
++            && !name.contains('\\')
++        {
++            name = format!("{}\\{name}", namespace.to_ascii_lowercase());
++        }
++        let Some(facts) = told.functions.get(&name) else {
++            return;
++        };
++        facts.expect_values(function.parameters.make_mut());
++        if facts.exits {
++            function.return_type = Some(PhpType::never());
++        } else if function.conditional_return.is_none() && function.template_params.is_empty() {
++            let Some(built) =
++                facts.build_return(&function.parameters, function.return_type.as_ref())
++            else {
++                return;
++            };
++            if let Some((position, hint)) = built.parameter {
++                function.parameters.make_mut()[position].type_hint = Some(hint);
++            }
++            if let Some(bound) = built.bound {
++                function.template_param_bounds.insert(atom(TEMPLATE), bound);
++            }
++            if let Some(binding) = built.binding {
++                function.template_params.push(atom(TEMPLATE));
++                function.template_bindings.push((atom(TEMPLATE), binding));
++            }
++            match built.returns {
++                Built::Type(ty) => function.return_type = Some(ty),
++                Built::Conditional(ty) => function.conditional_return = Some(ty),
++            }
++        }
++    }
++}
++
++/// The files under one root: `.phpstorm.meta.php` itself, or what is in the
++/// directory of that name.
++fn files_in(root: &Path) -> Vec<PathBuf> {
++    let path = root.join(FILE_NAME);
++    let Ok(kind) = std::fs::metadata(&path) else {
++        return Vec::new();
++    };
++    if kind.is_file() {
++        return vec![path];
++    }
++    let mut files: Vec<PathBuf> = std::fs::read_dir(&path)
++        .into_iter()
++        .flatten()
++        .filter_map(|entry| Some(entry.ok()?.path()))
++        .filter(|file| file.extension().is_some_and(|e| e == "php") && file.is_file())
++        .collect();
++    files.sort();
++    files
++}
++
++enum Built {
++    Type(PhpType),
++    Conditional(PhpType),
++}
++
++struct BuiltReturn {
++    returns: Built,
++    /// The parameter the template is bound by.
++    binding: Option<Atom>,
++    bound: Option<PhpType>,
++    /// The type that parameter takes instead of its own, by position.
++    parameter: Option<(usize, PhpType)>,
++}
++
++impl Facts {
++    fn apply_to_method(&self, method: &mut MethodInfo) {
++        self.expect_values(method.parameters.make_mut());
++        if self.exits {
++            method.return_type = Some(PhpType::never());
++            return;
++        }
++        if method.conditional_return().is_some() || !method.template_params().is_empty() {
++            return;
++        }
++        let Some(built) = self.build_return(&method.parameters, method.return_type.as_ref()) else {
++            return;
++        };
++        if let Some((position, hint)) = built.parameter {
++            method.parameters.make_mut()[position].type_hint = Some(hint);
++        }
++        let extras = method.extras_mut();
++        if let Some(bound) = built.bound {
++            extras.template_param_bounds.insert(atom(TEMPLATE), bound);
++        }
++        if let Some(binding) = built.binding {
++            extras.template_params.push(atom(TEMPLATE));
++            extras.template_bindings.push((atom(TEMPLATE), binding));
++        }
++        match built.returns {
++            Built::Type(ty) => {
++                method.return_type = Some(ty);
++                method.is_inferred_return = false;
++            }
++            Built::Conditional(ty) => method.extras_mut().conditional_return = Some(ty),
++        }
++    }
++
++    fn expect_values(&self, parameters: &mut [ParameterInfo]) {
++        for (position, values) in &self.expected {
++            if let Some(parameter) = parameters.get_mut(*position)
++                && parameter.expected_values.is_none()
++            {
++                parameter.expected_values = Some(Arc::clone(values));
++            }
++        }
++    }
++
++    fn build_return(
++        &self,
++        parameters: &[ParameterInfo],
++        declared: Option<&PhpType>,
++    ) -> Option<BuiltReturn> {
++        let (position, returns) = self.returns.as_ref()?;
++        let parameter = parameters.get(*position)?;
++        let own = parameter.type_hint.as_ref();
++        let template = PhpType::named(atom(TEMPLATE));
++        match returns {
++            Returns::TypeOf => Some(BuiltReturn {
++                returns: Built::Type(template.clone()),
++                binding: Some(parameter.name),
++                bound: own.filter(|own| !own.is_mixed()).cloned(),
++                parameter: Some((*position, template)),
++            }),
++            Returns::ElementOf => {
++                // Only where the declaration says that it takes a list of
++                // whatever: a class or a scalar has no elements to name.
++                let hint = match own.map(|own| own.to_string()).as_deref() {
++                    None | Some("mixed" | "iterable") => {
++                        PhpType::parse(&format!("iterable<{TEMPLATE}>"))
++                    }
++                    Some("array") => PhpType::parse(&format!("array<{TEMPLATE}>")),
++                    _ => return None,
++                };
++                Some(BuiltReturn {
++                    returns: Built::Type(template),
++                    binding: Some(parameter.name),
++                    bound: None,
++                    parameter: Some((*position, hint)),
++                })
++            }
++            Returns::Map(entries) => {
++                let mut otherwise = declared.cloned().unwrap_or_else(PhpType::mixed);
++                let mut binding = None;
++                match entries.iter().find(|entry| entry.key.is_none()) {
++                    Some(Entry { value: None, .. }) => {
++                        binding = Some(parameter.name);
++                        otherwise = PhpType::conditional_answering_undecided(
++                            parameter.name,
++                            false,
++                            PhpType::parse(&format!("class-string<{TEMPLATE}>")),
++                            template,
++                            otherwise,
++                            UndecidedReading::ElseBranch,
++                        );
++                    }
++                    Some(Entry {
++                        value: Some(value), ..
++                    }) => otherwise = value.clone(),
++                    None => {}
++                }
++                let named: Vec<(&PhpType, &PhpType)> = entries
++                    .iter()
++                    .filter_map(|entry| Some((entry.key.as_ref()?, entry.value.as_ref()?)))
++                    .collect();
++                let returns = if named.is_empty() {
++                    otherwise
++                } else {
++                    PhpType::conditional_answering_undecided(
++                        parameter.name,
++                        false,
++                        any_of(&named),
++                        chosen(parameter.name, &named),
++                        otherwise,
++                        UndecidedReading::ElseBranch,
++                    )
++                };
++                Some(BuiltReturn {
++                    returns: Built::Conditional(returns),
++                    binding,
++                    bound: None,
++                    parameter: None,
++                })
++            }
++        }
++    }
++}
++
++fn any_of(entries: &[(&PhpType, &PhpType)]) -> PhpType {
++    PhpType::union(entries.iter().map(|(key, _)| (*key).clone()).collect())
++}
++
++/// The value of the entry whose key `parameter` has, by halves: a map can
++/// have hundreds of entries, and a chain that long is read by recursion.
++fn chosen(parameter: Atom, entries: &[(&PhpType, &PhpType)]) -> PhpType {
++    if entries.windows(2).all(|pair| pair[0].1 == pair[1].1) {
++        return entries[0].1.clone();
++    }
++    let (left, right) = entries.split_at(entries.len() / 2);
++    PhpType::conditional(
++        parameter,
++        false,
++        any_of(left),
++        chosen(parameter, left),
++        chosen(parameter, right),
++    )
++}
++
++/// The function a call names, and the position its argument gives.
++enum Target {
++    Method(String, String),
++    Function(String),
++}
++
++struct Reader<'t> {
++    told: &'t mut Told,
++    text: &'t str,
++    uses: HashMap<String, String>,
++    sets: HashMap<String, Vec<String>>,
++}
++
++impl Told {
++    fn read(&mut self, text: &str) {
++        crate::parser::with_parsed_program(text, "phpstorm_meta", |program, text| {
++            let mut uses = HashMap::new();
++            Backend::extract_use_statements_from_statements(
++                program.statements.iter(),
++                &mut uses,
++                None,
++            );
++            let mut reader = Reader {
++                told: self,
++                text,
++                uses,
++                sets: HashMap::new(),
++            };
++            let mut calls = Vec::new();
++            for statement in program.statements.iter() {
++                if let Statement::Namespace(namespace) = statement
++                    && namespace
++                        .name
++                        .as_ref()
++                        .is_some_and(|n| bytes_to_str(n.value()).eq_ignore_ascii_case("PHPSTORM_META"))
++                {
++                    calls_in(namespace.statements().iter(), &mut calls);
++                }
++            }
++            // A list of values can be named after the call that uses it.
++            for call in &calls {
++                reader.register_set(call);
++            }
++            for call in &calls {
++                reader.read_call(call);
++            }
++        });
++    }
++
++    fn facts(&mut self, target: Target) -> &mut Facts {
++        match target {
++            Target::Method(class, method) => self
++                .methods
++                .entry(class)
++                .or_default()
++                .entry(method)
++                .or_default(),
++            Target::Function(name) => self.functions.entry(name).or_default(),
++        }
++    }
++}
++
++/// The function calls written as statements, also inside a function or an
++/// `if`, as some generators write them.
++fn calls_in<'a>(
++    statements: impl Iterator<Item = &'a Statement<'a>>,
++    found: &mut Vec<&'a FunctionCall<'a>>,
++) {
++    for statement in statements {
++        match statement {
++            Statement::Expression(ExpressionStatement {
++                expression: Expression::Call(Call::Function(call)),
++                ..
++            }) => found.push(call),
++            Statement::Function(function) => calls_in(function.body.statements.iter(), found),
++            Statement::Block(block) => calls_in(block.statements.iter(), found),
++            _ => {}
++        }
++    }
++}
++
++fn arguments<'a>(list: &'a ArgumentList<'a>) -> Vec<&'a Expression<'a>> {
++    list.arguments.iter().map(|a| a.value()).collect()
++}
++
++fn called<'a>(call: &'a FunctionCall<'a>) -> Option<&'a str> {
++    match call.function {
++        Expression::Identifier(name) => Some(crate::util::short_name(bytes_to_str(name.value()))),
++        _ => None,
++    }
++}
++
++impl Reader<'_> {
++    fn register_set(&mut self, call: &FunctionCall<'_>) {
++        if called(call) != Some("registerArgumentsSet") {
++            return;
++        }
++        let list = arguments(&call.argument_list);
++        let Some((name, values)) = list.split_first() else {
++            return;
++        };
++        if let Some(name) = self.string(name) {
++            let values = values.iter().filter_map(|v| self.value_text(v)).collect();
++            self.sets.insert(name, values);
++        }
++    }
++
++    fn read_call(&mut self, call: &FunctionCall<'_>) {
++        let list = arguments(&call.argument_list);
++        let Some(first) = list.first() else {
++            return;
++        };
++        match called(call) {
++            Some("override") => {
++                let (Some((target, position)), Some(what)) = (self.target(first), list.get(1))
++                else {
++                    return;
++                };
++                if let Some(returns) = self.returns(what) {
++                    let (position, returns) = match returns {
++                        (Some(other), returns) => (other, returns),
++                        (None, returns) => (position.unwrap_or(0), returns),
++                    };
++                    let facts = self.told.facts(target);
++                    // The first file read is the project's own.
++                    match (&mut facts.returns, returns) {
++                        (Some((at, Returns::Map(known))), Returns::Map(more))
++                            if *at == position =>
++                        {
++                            for entry in more {
++                                if known.iter().all(|k| k.key != entry.key) {
++                                    known.push(entry);
++                                }
++                            }
++                        }
++                        (Some(_), _) => {}
++                        (none, returns) => *none = Some((position, returns)),
++                    }
++                }
++            }
++            Some("expectedArguments") => {
++                let (Some((target, _)), Some(position)) =
++                    (self.target(first), list.get(1).and_then(|p| integer(p)))
++                else {
++                    return;
++                };
++                let mut is_flags = false;
++                let mut values: Vec<String> = Vec::new();
++                for value in &list[2..] {
++                    if let Expression::Call(Call::Function(set)) = value
++                        && called(set) == Some("argumentsSet")
++                    {
++                        let name = arguments(&set.argument_list)
++                            .first()
++                            .and_then(|name| self.string(name));
++                        if let Some(set) = name.and_then(|name| self.sets.get(&name)) {
++                            values.extend(set.iter().cloned());
++                        }
++                        continue;
++                    }
++                    is_flags |= self.flags(value, &mut values);
++                }
++                if !values.is_empty() {
++                    let expected = &mut self.told.facts(target).expected;
++                    if expected.iter().all(|(known, _)| *known != position) {
++                        expected.push((
++                            position,
++                            Arc::new(ExpectedValues {
++                                is_flags,
++                                source: ExpectedValuesSource::Listed(values),
++                            }),
++                        ));
++                    }
++                }
++            }
++            // `exitPoint(\f('x'))` is about that one value: it says nothing
++            // about the others, and there is no type for it.
++            Some("exitPoint") => {
++                if let Some((target, None)) = self.target(first)
++                    && !has_arguments(first)
++                {
++                    self.told.facts(target).exits = true;
++                }
++            }
++            _ => {}
++        }
++    }
++
++    /// Adds the values of `A | B`; whether it was such a combination.
++    fn flags(&self, value: &Expression<'_>, values: &mut Vec<String>) -> bool {
++        if let Expression::Binary(binary) = value
++            && matches!(binary.operator, BinaryOperator::BitwiseOr(_))
++        {
++            self.flags(binary.lhs, values);
++            self.flags(binary.rhs, values);
++            return true;
++        }
++        values.extend(self.value_text(value));
++        false
++    }
++
++    /// The function that `\A::m(0)`, `\f(0)` or `new \A` (its `[…]`) names.
++    fn target(&self, expression: &Expression<'_>) -> Option<(Target, Option<usize>)> {
++        let position = |list: &ArgumentList<'_>| arguments(list).first().and_then(|a| integer(a));
++        match expression {
++            Expression::Call(Call::StaticMethod(call)) => {
++                let Expression::Identifier(class) = call.class else {
++                    return None;
++                };
++                let ClassLikeMemberSelector::Identifier(method) = &call.method else {
++                    return None;
++                };
++                Some((
++                    Target::Method(
++                        self.full_name(bytes_to_str(class.value()))
++                            .to_ascii_lowercase(),
++                        bytes_to_str(method.value).to_ascii_lowercase(),
++                    ),
++                    position(&call.argument_list),
++                ))
++            }
++            Expression::Call(Call::Function(call)) => {
++                let Expression::Identifier(name) = call.function else {
++                    return None;
++                };
++                Some((
++                    Target::Function(
++                        bytes_to_str(name.value())
++                            .trim_start_matches('\\')
++                            .to_ascii_lowercase(),
++                    ),
++                    position(&call.argument_list),
++                ))
++            }
++            Expression::Instantiation(new) => {
++                let Expression::Identifier(class) = new.class else {
++                    return None;
++                };
++                Some((
++                    Target::Method(
++                        self.full_name(bytes_to_str(class.value()))
++                            .to_ascii_lowercase(),
++                        "offsetget".to_owned(),
++                    ),
++                    Some(0),
++                ))
++            }
++            _ => None,
++        }
++    }
++
++    /// What `map([…])`, `type(0)` or `elementType(0)` says, with the
++    /// position the last two name.
++    fn returns(&self, expression: &Expression<'_>) -> Option<(Option<usize>, Returns)> {
++        let Expression::Call(Call::Function(call)) = expression else {
++            return None;
++        };
++        let list = arguments(&call.argument_list);
++        let first = list.first()?;
++        match called(call)? {
++            "type" => Some((Some(integer(first)?), Returns::TypeOf)),
++            "elementType" => Some((Some(integer(first)?), Returns::ElementOf)),
++            "map" => {
++                let elements: Vec<&ArrayElement<'_>> = match first {
++                    Expression::Array(array) => array.elements.iter().collect(),
++                    Expression::LegacyArray(array) => array.elements.iter().collect(),
++                    _ => return None,
++                };
++                let entries: Vec<Entry> = elements
++                    .into_iter()
++                    .filter_map(|element| match element {
++                        ArrayElement::KeyValue(pair) => self.entry(pair.key, pair.value),
++                        _ => None,
++                    })
++                    .collect();
++                (!entries.is_empty()).then_some((None, Returns::Map(entries)))
++            }
++            _ => None,
++        }
++    }
++
++    fn entry(&self, key: &Expression<'_>, value: &Expression<'_>) -> Option<Entry> {
++        let key = match self.string(key).or_else(|| self.class_named_by(key)) {
++            Some(text) if text.is_empty() => None,
++            Some(text) => Some(PhpType::literal_string_value(&text)),
++            None => match key {
++                Expression::Literal(Literal::Integer(_)) => {
++                    Some(PhpType::literal_int(self.value_text(key)?))
++                }
++                _ => Some(PhpType::parse(self.value_text(key)?.trim_start_matches('\\'))),
++            },
++        };
++        let value = match self.class_named_by(value) {
++            Some(class) => Some(PhpType::parse(&class)),
++            None => {
++                let text = self.string(value)?;
++                if text == "@" {
++                    // For one value it would name that value's class.
++                    if key.is_some() {
++                        return None;
++                    }
++                    None
++                } else if text.is_empty() || text.contains('@') {
++                    return None;
++                } else {
++                    Some(PhpType::union(
++                        text.split('|')
++                            .map(|name| PhpType::parse(name.trim().trim_start_matches('\\')))
++                            .collect(),
++                    ))
++                }
++            }
++        };
++        Some(Entry { key, value })
++    }
++
++    /// The class of `\A::class`.
++    fn class_named_by(&self, expression: &Expression<'_>) -> Option<String> {
++        if let Expression::Access(Access::ClassConstant(access)) = expression
++            && let Expression::Identifier(class) = access.class
++            && let ClassLikeConstantSelector::Identifier(constant) = &access.constant
++            && bytes_to_str(constant.value).eq_ignore_ascii_case("class")
++        {
++            return Some(self.full_name(bytes_to_str(class.value())));
++        }
++        None
++    }
++
++    fn string(&self, expression: &Expression<'_>) -> Option<String> {
++        match expression {
++            Expression::Literal(Literal::String(_)) => {
++                unescape_php_string_literal(self.source(expression)?)
++            }
++            _ => None,
++        }
++    }
++
++    /// The value as source text that reads the same from any file.
++    fn value_text(&self, expression: &Expression<'_>) -> Option<String> {
++        if let Expression::Access(Access::ClassConstant(access)) = expression {
++            let Expression::Identifier(class) = access.class else {
++                return None;
++            };
++            let ClassLikeConstantSelector::Identifier(constant) = &access.constant else {
++                return None;
++            };
++            return Some(format!(
++                "\\{}::{}",
++                self.full_name(bytes_to_str(class.value())),
++                bytes_to_str(constant.value)
++            ));
++        }
++        let text = self.source(expression)?;
++        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
++    }
++
++    fn source(&self, expression: &Expression<'_>) -> Option<&str> {
++        let span = expression.span();
++        self.text
++            .get(span.start.offset as usize..span.end.offset as usize)
++    }
++
++    /// The class a name stands for.  Without a leading `\` and an import it
++    /// is read as a full name: nobody has classes in `PHPSTORM_META`.
++    fn full_name(&self, name: &str) -> String {
++        if let Some(name) = name.strip_prefix('\\') {
++            return name.to_owned();
++        }
++        let (first, rest) = name.split_once('\\').unwrap_or((name, ""));
++        match self.uses.get(first) {
++            Some(imported) if rest.is_empty() => imported.clone(),
++            Some(imported) => format!("{imported}\\{rest}"),
++            None => name.to_owned(),
++        }
++    }
++}
++
++fn has_arguments(expression: &Expression<'_>) -> bool {
++    match expression {
++        Expression::Call(call) => !call.get_argument_list().arguments.is_empty(),
++        _ => false,
++    }
++}
++
++fn integer(expression: &Expression<'_>) -> Option<usize> {
++    match expression {
++        Expression::Literal(Literal::Integer(number)) => number.value.map(|n| n as usize),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++#[path = "phpstorm_meta_tests.rs"]
++mod tests;
+diff --git a/src/phpstorm_meta_tests.rs b/src/phpstorm_meta_tests.rs
+new file mode 100644
+index 0000000..5849fd9
+--- /dev/null
++++ b/src/phpstorm_meta_tests.rs
+@@ -0,0 +1,93 @@
++use super::*;
++
++fn told(body: &str) -> Told {
++    let mut told = Told::default();
++    told.read(&format!("<?php\nnamespace PHPSTORM_META;\nuse Lib\\Imported;\n{body}"));
++    told
++}
++
++fn returns<'t>(told: &'t Told, class: &str, method: &str) -> Option<&'t (usize, Returns)> {
++    told.methods.get(class)?.get(method)?.returns.as_ref()
++}
++
++#[test]
++fn a_map_names_classes_in_each_way_it_can_be_written() {
++    let told = told(
++        r"override(\A::make(1), map(['x' => \X::class, 'y' => '\X|\Y', Imported::class => Imported::class, 'z' => 'a@b', '' => '@']));",
++    );
++    let Some((1, Returns::Map(entries))) = returns(&told, "a", "make") else {
++        panic!("no map");
++    };
++    let shown: Vec<_> = entries
++        .iter()
++        .map(|e| {
++            (
++                e.key.as_ref().map(ToString::to_string),
++                e.value.as_ref().map(ToString::to_string),
++            )
++        })
++        .collect();
++    let some = |text: &str| Some(text.to_owned());
++    assert_eq!(
++        shown,
++        [
++            (some("'x'"), some("X")),
++            (some("'y'"), some("X|Y")),
++            (some("'Lib\\\\Imported'"), some("Lib\\Imported")),
++            (None, None),
++        ]
++    );
++}
++
++#[test]
++fn what_is_read_first_wins_and_the_rest_adds() {
++    let mut told = told(r"override(\A::make(0), map(['x' => \X::class]));");
++    told.read(r"<?php namespace PHPSTORM_META { override(\A::make(0), map(['x' => \Y::class, 'y' => \Y::class])); }");
++    let Some((0, Returns::Map(entries))) = returns(&told, "a", "make") else {
++        panic!("no map");
++    };
++    assert_eq!(entries.len(), 2);
++    assert_eq!(entries[0].value.as_ref().unwrap().to_string(), "X");
++}
++
++#[test]
++fn values_sets_and_flags() {
++    let told = told(
++        r"expectedArguments(\f(), 0, argumentsSet('s'), -1);
++          expectedArguments(\f(), 1, \A::B | \A::C);
++          registerArgumentsSet('s', 'red', \A::B);",
++    );
++    let expected = &told.functions["f"].expected;
++    assert_eq!(
++        *expected[0].1,
++        ExpectedValues {
++            is_flags: false,
++            source: ExpectedValuesSource::Listed(vec![
++                "'red'".into(),
++                "\\A::B".into(),
++                "-1".into()
++            ]),
++        }
++    );
++    assert_eq!(
++        *expected[1].1,
++        ExpectedValues {
++            is_flags: true,
++            source: ExpectedValuesSource::Listed(vec!["\\A::B".into(), "\\A::C".into()]),
++        }
++    );
++}
++
++#[test]
++fn only_an_exit_point_without_a_value_never_returns() {
++    let told = told(r"exitPoint(\A::stop()); exitPoint(\A::maybe('x'));");
++    assert!(told.methods["a"]["stop"].exits);
++    assert!(!told.methods["a"].contains_key("maybe"));
++}
++
++#[test]
++fn a_file_of_another_namespace_says_nothing() {
++    let mut told = Told::default();
++    told.read(r"<?php namespace App; override(\A::make(0), type(0));");
++    assert!(told.methods.is_empty());
++}
 diff --git a/src/references/mod.rs b/src/references/mod.rs
 index 9550f46..80ceb57 100644
 --- a/src/references/mod.rs
@@ -9625,6 +10578,38 @@ index bf830ba..77834c5 100644
              is_name_token(text) || unescaped_name(text).is_some_and(|text| is_name_token(&text))
          }
          Expected::Key(key) => {
+diff --git a/src/resolution/classes.rs b/src/resolution/classes.rs
+index 5f449ca..f327071 100644
+--- a/src/resolution/classes.rs
++++ b/src/resolution/classes.rs
+@@ -279,13 +279,13 @@ impl Backend {
+ 
+         // ── Stub paths: a declaration there wins over every other ──
+         if let Some(cls) = self.load_external_stub_class(class_name) {
+-            return Some(cls);
++            return Some(self.with_phpstorm_meta(cls));
+         }
+ 
+         // ── Then the override stubs PHPantom ships, over the code ──
+         let found =
+             self.find_declared_class(class_name, last_segment, expected_ns, miss_generation)?;
+-        Some(self.with_bundled_override(found))
++        Some(self.with_phpstorm_meta(self.with_bundled_override(found)))
+     }
+ 
+     /// The declaration of `class_name` in the project, its dependencies, or
+diff --git a/src/resolution/functions.rs b/src/resolution/functions.rs
+index 3da8b16..3e07a7d 100644
+--- a/src/resolution/functions.rs
++++ b/src/resolution/functions.rs
+@@ -30,6 +30,7 @@ impl Backend {
+     pub fn find_or_load_function(&self, candidates: &[&str]) -> Option<FunctionInfo> {
+         let mut function = self.find_or_load_declared_function(candidates)?;
+         self.verify_function_doc_types(&mut function);
++        self.apply_phpstorm_meta(&mut function);
+         Some(function)
+     }
+ 
 diff --git a/src/resolution/global_variables.rs b/src/resolution/global_variables.rs
 index 6c97c3c..c648335 100644
 --- a/src/resolution/global_variables.rs
@@ -10126,6 +11111,25 @@ index f72f0db..53c66d9 100644
  /// Add the spans held back for callables named by strings to the file's
  /// `spans`, sorted by start, keeping each only where no other span reaches
  /// into the strings it was read from.
+diff --git a/src/symbol_map/extraction/subject_text.rs b/src/symbol_map/extraction/subject_text.rs
+index c7277f5..762fcff 100644
+--- a/src/symbol_map/extraction/subject_text.rs
++++ b/src/symbol_map/extraction/subject_text.rs
+@@ -694,6 +694,14 @@ fn lower_spine_base<'a>(expr: &'a Expression<'a>) -> Option<SubjectExpr> {
+                         .unwrap_or_else(|| bytes_to_str(i.raw).to_string());
+                     BracketSegment::IntKey(n)
+                 }
++                // Which class a container is asked for.
++                Expression::Access(Access::ClassConstant(ClassConstantAccess {
++                    class: Expression::Identifier(class),
++                    constant: ClassLikeConstantSelector::Identifier(constant),
++                    ..
++                })) if constant.value.eq_ignore_ascii_case(b"class") => {
++                    BracketSegment::ComputedIndex(format!("{}::class", bytes_to_str(class.value())))
++                }
+                 other => crate::type_engine::type_ops::condition_facts::array_index_key(other)
+                     .filter(|index| index.contains('$'))
+                     .map_or(BracketSegment::ElementAccess, BracketSegment::ComputedIndex),
 diff --git a/src/symbol_map/span.rs b/src/symbol_map/span.rs
 index 83043d3..406b7ca 100644
 --- a/src/symbol_map/span.rs
@@ -10410,6 +11414,126 @@ index 39441a2..0800666 100644
  pub(crate) fn note_inference_cut() {
      INFERENCE_CUTS.with(|c| c.set(c.get().wrapping_add(1)));
  }
+diff --git a/src/type_engine/resolver/array_access_subject.rs b/src/type_engine/resolver/array_access_subject.rs
+index f9e1448..989977d 100644
+--- a/src/type_engine/resolver/array_access_subject.rs
++++ b/src/type_engine/resolver/array_access_subject.rs
+@@ -71,6 +71,14 @@ pub(super) fn resolve_array_access_subject(
+         let hint = Backend::resolve_call_return_type_hint(callee, args_text, ctx);
+         let raw = resolve_call_raw_return_type(callee, args_text, ctx);
+         let candidates = hint.into_iter().chain(raw);
++        if let Some(resolved) = read_conditional_offsets(candidates.clone(), segments, ctx) {
++            return resolved_array_access_type_to_resolved(
++                resolved,
++                current_class,
++                all_classes,
++                class_loader,
++            );
++        }
+         if let Some(resolved) =
+             crate::completion::source::helpers::try_chained_array_access_with_candidates(
+                 candidates,
+@@ -186,6 +194,14 @@ pub(super) fn resolve_array_access_subject(
+     };
+ 
+     let candidates = property_raw_type.into_iter().chain(ast_type);
++    if let Some(resolved) = read_conditional_offsets(candidates.clone(), segments, ctx) {
++        return resolved_array_access_type_to_resolved(
++            resolved,
++            current_class,
++            all_classes,
++            class_loader,
++        );
++    }
+ 
+     if let Some(resolved) =
+         crate::completion::source::helpers::try_chained_array_access_with_candidates(
+@@ -210,6 +226,48 @@ pub(super) fn resolve_array_access_subject(
+     vec![]
+ }
+ 
++/// What the brackets give when the `offsetGet()` of the first of `candidates`
++/// that has one says so for the key read; see
++/// [`conditional_offset_get`](crate::type_engine::variable::rhs_resolution::conditional_offset_get).
++fn read_conditional_offsets(
++    candidates: impl Iterator<Item = PhpType>,
++    segments: &[BracketSegment],
++    ctx: &ResolutionCtx<'_>,
++) -> Option<PhpType> {
++    let (first, rest) = segments.split_first()?;
++    let (key, named) = match first {
++        BracketSegment::StringKey(key) => (PhpType::literal_string_value(key), Some(key.clone())),
++        BracketSegment::IntKey(key) => (PhpType::literal_int(key.as_str()), None),
++        BracketSegment::ComputedIndex(index) => {
++            let class = index.strip_suffix("::class")?;
++            let class = ctx.written_names().resolve_class(class);
++            (PhpType::literal_string_value(&class), Some(class))
++        }
++        BracketSegment::ElementAccess => return None,
++    };
++    candidates.into_iter().find_map(|base| {
++        let read = crate::type_engine::variable::rhs_resolution::conditional_offset_get(
++            &base,
++            &key,
++            named.as_deref(),
++            ctx.file.class_loader,
++            ctx.resolved_class_cache,
++        )?;
++        if rest.is_empty() {
++            return Some(read);
++        }
++        read_conditional_offsets(std::iter::once(read.clone()), rest, ctx).or_else(|| {
++            crate::completion::source::helpers::try_chained_array_access_with_candidates(
++                std::iter::once(read),
++                rest,
++                ctx.current_class,
++                ctx.file.all_classes,
++                ctx.file.class_loader,
++            )
++        })
++    })
++}
++
+ /// Package a segment-walked array access type as `ResolvedType`s.
+ ///
+ /// The walk in [`crate::completion::source::helpers::try_chained_array_access_with_candidates`]
+diff --git a/src/type_engine/subject_expr.rs b/src/type_engine/subject_expr.rs
+index 3c654ec..e0a6da6 100644
+--- a/src/type_engine/subject_expr.rs
++++ b/src/type_engine/subject_expr.rs
+@@ -163,7 +163,7 @@ pub enum BracketSegment {
+     /// (`array{Foo, Bar}`) as well as explicit numeric keys.
+     IntKey(String),
+     /// An index computed from at least one variable, e.g. `[$i]` or
+-    /// `[$count - 2]`.
++    /// `[$count - 2]`, or the name of a class, `[Mailer::class]`.
+     ///
+     /// Carries the index in its spaceless written form.  Which entry it
+     /// addresses is unknown, so it yields the same element type
+@@ -205,6 +205,14 @@ fn classify_bracket_inner(inner: &str) -> BracketSegment {
+ /// reads a nested literal key is left as a plain element access rather
+ /// than risk two different reads normalising to one string.
+ fn computed_index_text(inner: &str) -> Option<String> {
++    if let Some(class) = inner.trim().strip_suffix("::class")
++        && !class.is_empty()
++        && class
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\\') || b >= 0x80)
++    {
++        return Some(inner.trim().to_owned());
++    }
+     if !inner.contains('$') {
+         return None;
+     }
+@@ -851,6 +859,8 @@ fn subject_step<'a>(
+     if subject.starts_with('$')
+         && subject.contains("::")
+         && !subject.ends_with(')')
++        // `$container[Mailer::class]` reads an offset.
++        && !subject.ends_with("::class]")
+         && let Some((var_part, member)) = subject.split_once("::")
+         && !member.contains("->")
+     {
 diff --git a/src/type_engine/variable/forward_walk/assignment.rs b/src/type_engine/variable/forward_walk/assignment.rs
 index b816e8e..82f8e6a 100644
 --- a/src/type_engine/variable/forward_walk/assignment.rs
@@ -11185,6 +12309,125 @@ index 1fa3cfc..7537513 100644
          }
      }
  
+diff --git a/src/type_engine/variable/rhs_resolution/array_access.rs b/src/type_engine/variable/rhs_resolution/array_access.rs
+index 17fb2f0..0f4eac8 100644
+--- a/src/type_engine/variable/rhs_resolution/array_access.rs
++++ b/src/type_engine/variable/rhs_resolution/array_access.rs
+@@ -149,6 +149,10 @@ pub(super) fn resolve_rhs_array_access<'b>(
+             Some([only]) => only,
+             _ => seg,
+         };
++        if let Some(read) = conditional_offset_get_return(&current, seg, index, ctx) {
++            current = read;
++            continue;
++        }
+         // A string offset reads the characters the offset's range lands on,
+         // so a variable offset is typed only when there is a string to read.
+         let offset_type = (matches!(seg, ArrayBracketSegment::ElementAccess)
+@@ -775,6 +779,90 @@ pub(super) fn class_string_inner_from_type(ty: &PhpType) -> Option<PhpType> {
+     }
+ }
+ 
++/// What `$base[index]` gives where the `offsetGet()` of `base` says so for
++/// the key read.
++fn conditional_offset_get_return(
++    base: &PhpType,
++    seg: &ArrayBracketSegment,
++    index: &Expression<'_>,
++    ctx: &VarResolutionCtx<'_>,
++) -> Option<PhpType> {
++    if !may_have_offset_get(base) {
++        return None;
++    }
++    // The key's type, and the class it names.
++    let (key, named) = match seg {
++        ArrayBracketSegment::StringKey(key) => {
++            (PhpType::literal_string_value(key), Some(key.clone()))
++        }
++        ArrayBracketSegment::IntKey(key) => (PhpType::literal_int(key.as_str()), None),
++        ArrayBracketSegment::ElementAccess => {
++            let read = ResolvedType::types_joined(&resolve_rhs_expression(index, ctx));
++            match read.as_class_name_literal().map(str::to_owned) {
++                Some(name) => (PhpType::literal_string_value(&name), Some(name)),
++                None => (read, None),
++            }
++        }
++    };
++    conditional_offset_get(
++        base,
++        &key,
++        named.as_deref(),
++        ctx.file.class_loader,
++        ctx.resolved_class_cache,
++    )
++}
++
++fn may_have_offset_get(base: &PhpType) -> bool {
++    let object = base.non_null_type();
++    object.as_ref().unwrap_or(base).class_name().is_some()
++}
++
++/// The branch of the conditional return type of `base`'s `offsetGet()` that
++/// a read of `key` takes: a container's `.phpstorm.meta.php`, or a docblock
++/// such as `($key is 'mailer' ? Mailer : mixed)`.  `named` is the text of
++/// the key where it may name a class.  `None` when `offsetGet()` has no such
++/// type, or the branch says nothing.
++pub(crate) fn conditional_offset_get(
++    base: &PhpType,
++    key: &PhpType,
++    named: Option<&str>,
++    class_loader: &crate::class_lookup::ResolvedClassLoader<'_>,
++    cache: Option<&crate::virtual_members::ResolvedClassCache>,
++) -> Option<PhpType> {
++    let object = base.non_null_type();
++    let class = object.as_ref().unwrap_or(base).class_name()?;
++    let class = class_loader(Fqn::new(class.trim_start_matches('\\')))?;
++    let class =
++        crate::virtual_members::resolve_class_fully_maybe_cached(&class, class_loader, cache);
++    let method = class.get_method_ci("offsetGet")?;
++    let mut answer = method.conditional_return()?;
++    let parameter = method.parameters.first()?.name;
++    while let TypeKind::Conditional(cond) = answer.kind() {
++        if cond.param != parameter || cond.negated {
++            return None;
++        }
++        if let TypeKind::ClassString(Some(template)) = cond.condition.kind()
++            && let TypeKind::Named(template) = template.kind()
++            && method.template_params().contains(template)
++        {
++            let named = named
++                .map(|name| name.trim_start_matches('\\'))
++                .filter(|name| !name.is_empty())
++                .and_then(|name| class_loader(Fqn::new(name)));
++            if let Some(named) = named {
++                return Some(PhpType::named(named.fqn()));
++            }
++            answer = &cond.else_type;
++        } else if key.is_subtype_of(&cond.condition) {
++            answer = &cond.then_type;
++        } else {
++            answer = &cond.else_type;
++        }
++    }
++    (!answer.is_mixed()).then(|| answer.clone())
++}
++
+ /// The return type of `offsetGet()` on the generic class instance `base`,
+ /// with the instance's arguments substituted, when it is a concrete answer.
+ /// `None` when the class does not implement `ArrayAccess`, or its
+diff --git a/src/type_engine/variable/rhs_resolution/mod.rs b/src/type_engine/variable/rhs_resolution/mod.rs
+index 528eddf..037be14 100644
+--- a/src/type_engine/variable/rhs_resolution/mod.rs
++++ b/src/type_engine/variable/rhs_resolution/mod.rs
+@@ -126,7 +126,7 @@ pub(crate) use unary_prefix::{
+ };
+ 
+ pub(crate) use array_access::{
+-    class_string_inner_binding, insert_or_union, listed_entries_read, offset_read_type,
++    class_string_inner_binding, conditional_offset_get, insert_or_union, listed_entries_read, offset_read_type,
+ };
+ pub(crate) use assignment_value::{
+     assignment_value, coalesce_assign_value, compound_assignment_result,
 diff --git a/src/util.rs b/src/util.rs
 index 682cd76..bb528eb 100644
 --- a/src/util.rs
