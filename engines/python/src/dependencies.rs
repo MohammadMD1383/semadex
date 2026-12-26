@@ -8,7 +8,6 @@ use crate::imports::{ProjectFiles, in_each, parent};
 use crate::names::Names;
 use crate::{cycles, graph, moving, text};
 use ruff_db::files::File;
-use ruff_db::source::line_index;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_text_size::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -103,8 +102,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPath) -> Result<(boo
     let (mut inner, mut out, mut back, mut outside) = (BTreeMap::<&str, Uses>::new(), Uses::new(), Uses::new(), Uses::new());
     for (n, k) in known.iter().enumerate() {
         let is_test = graph::is_test_file(&files[n].1, ruff_db::source::source_text(db, files[n].0).as_str());
-        let index = line_index(db, files[n].0);
-        let line = |r: TextRange| index.line_index(r.start()).get();
+        let line = |r: TextRange| text::line(db, files[n].0, r.start());
         let stars = k.stars.iter().map(|(m, r)| (m.as_str(), None, *r, false));
         let imports = k.imports.iter().map(|i| (i.from.as_str(), i.item.as_deref(), i.range, i.is_for_types));
         for (from, item, range, only_types) in imports.chain(stars) {

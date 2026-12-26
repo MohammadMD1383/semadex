@@ -4,6 +4,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+
+# What makes the main thread look for code that `sys.remote_exec` left, unless it is in code that isn't Python and holds the lock.
+WAKE = "{ if (!(int)PyGILState_Check()) { int s = (int)PyGILState_Ensure(); (int)PyErr_CheckSignals(); (void)PyGILState_Release(s); } }"
+WAKE_GDB = "print (int)PyGILState_Check() ? 0 : ($s = (int)PyGILState_Ensure(), (int)PyErr_CheckSignals(), (void)PyGILState_Release($s), 1)"
 
 
 def with_lldb(pid, code):
@@ -15,13 +20,44 @@ def with_lldb(pid, code):
         " if ((int)PyGILState_Check()) (int)Py_AddPendingCall((void *)dlsym((void *)%d, \"PyRun_SimpleString\"), c);"
         " else { int s = (int)PyGILState_Ensure(); (int)PyRun_SimpleString(c); (void)PyGILState_Release(s); } }"
     ) % (text, default)
+    lldb_runs(pid, run)
+
+
+def lldb_runs(pid, run):
     lldb = ["lldb", "--batch", "--no-lldbinit", "-p", str(pid)]
     # It counts no failed command as a failure, so what it prints is all there is to go by.
-    done = subprocess.run(lldb + ["-o", "expression -l c++ -t 10000000 -- " + run, "-o", "detach"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    done = subprocess.run(lldb + ["-o", "thread select 1", "-o", "expression -l c++ -t 10000000 -- " + run, "-o", "detach"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     said = done.stdout.decode(errors="replace")
     if "attach failed" in said or "unable to attach" in said:
         sys.exit("Could not attach: " + said)
     print(said)
+
+
+def wake(pid, path):
+    """Python runs the file when the main thread goes on. In a server that may be at the next request, so that a debugger has to help."""
+
+    def is_taken(seconds):
+        end = time.monotonic() + seconds
+        while os.path.exists(path) and time.monotonic() < end:
+            time.sleep(0.02)
+        return not os.path.exists(path)
+
+    if is_taken(1):
+        return
+    by = os.environ.get("SEMADEX_ATTACH")
+    if by == "lldb":
+        lldb_runs(pid, WAKE)
+    elif by == "gdb":
+        gdb = ["gdb", "-nx", "-batch", "-iex", "set debuginfod enabled off", "-p", str(pid), "-ex", "thread 1", "-ex", WAKE_GDB]
+        subprocess.run(gdb, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if is_taken(30 if by else 4):
+        return
+    # It still comes to the file later, when nobody listens.
+    with open(path, "w") as f:
+        f.write("import os\nos.remove(%r)\n" % path)
+    if by:
+        sys.exit("the main thread of the program is busy in code that isn't Python, and doesn't come back from it")
+    sys.exit("the main thread of the program waits, such as for a request, and joining needs it to run; where GDB or LLDB is installed, semadex wakes it")
 
 
 def main():
@@ -36,11 +72,13 @@ def main():
     if hasattr(sys, "remote_exec"):
         try:
             sys.remote_exec(pid, path)
-            return
         except PermissionError:
             # macOS allows that only to root, but trusts its own debugger.
             if sys.platform != "darwin":
                 raise
+        else:
+            wake(pid, path)
+            return
     if os.environ.get("SEMADEX_ATTACH") == "lldb":
         with_lldb(pid, "exec(open(%r).read(), {})" % path)
         return
