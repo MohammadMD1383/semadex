@@ -60,7 +60,9 @@ impl Adapter {
         )
         .unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_rust-engine"));
-        if lldb && std::env::var_os("SEMADEX_LLDB").is_none() {
+        if cfg!(target_os = "macos") {
+            // There it finds LLDB by itself, and nothing else.
+        } else if lldb && std::env::var_os("SEMADEX_LLDB").is_none() {
             let found =
                 ["/usr/bin/lldb-dap", "/usr/bin/lldb-dap-18", "/usr/bin/lldb-dap-19", "/usr/bin/lldb-dap-20", "/usr/bin/lldb-dap-21"]
                     .into_iter()

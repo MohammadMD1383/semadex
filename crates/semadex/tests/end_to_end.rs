@@ -1,7 +1,7 @@
 //! The real program, daemon included, on the toy engine from `examples/`.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -446,7 +446,7 @@ fn an_upgrade_ends_the_old_daemon_and_running_mcp_servers_go_on() {
     // Engines are looked at every quarter of this.
     let mut c = c.env("SEMADEX_IDLE_SECS", "8").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut input = c.stdin.take().unwrap();
-    let mut output = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut output = std::io::BufRead::lines(std::io::BufReader::new(c.stdout.take().unwrap()));
     let mut ask = || {
         let arguments = json!({"at": "one", "what": "def"});
         let m = json!({"id": 1, "method": "tools/call", "params": {"name": "inspect", "arguments": arguments}});

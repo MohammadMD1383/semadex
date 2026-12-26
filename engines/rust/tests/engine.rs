@@ -592,7 +592,6 @@ fn a_build_script_keeps_its_main() {
 }
 
 /// The kernel has to allow it: `sysctl kernel.perf_event_paranoid=2`.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_profile_names_what_takes_the_time() {
     let mut e = Engine::on(&[

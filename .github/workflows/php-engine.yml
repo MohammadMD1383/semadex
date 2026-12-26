@@ -9,11 +9,20 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: php -v | grep -q Xdebug || (sudo apt-get update && sudo apt-get install -y php-cli php-xdebug)
+      - if: runner.os == 'Linux'
+        run: php -v | grep -q Xdebug || (sudo apt-get update && sudo apt-get install -y php-cli php-xdebug)
+      - if: runner.os == 'macOS'
+        run: |
+          brew install php
+          php -v | grep -q Xdebug || pecl install xdebug
       - run: engines/php/fetch.sh
       - run: cargo test --locked
         working-directory: engines/php

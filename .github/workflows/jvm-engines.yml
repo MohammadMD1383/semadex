@@ -9,7 +9,11 @@ permissions:
   contents: read
 jobs:
   java:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: engines/java
@@ -22,7 +26,11 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --locked -p java-analyzer -p ide -p classfile -p project-model -p decompiler -p dap
   kotlin:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: engines/kotlin
