@@ -84,7 +84,7 @@ func SemadexTemplatesOf(ctx context.Context, snapshot *cache.Snapshot) (*Semadex
 		contents: make(map[protocol.DocumentURI]*protocol.Mapper),
 		seen:     make(map[SemadexTemplateUse]bool),
 		found:    make(map[found]*outcome),
-		visited:  make(map[string]bool), open: make(map[metadata.PackagePath]bool), good: make(map[protocol.Location]bool),
+		visited:  make(map[string]bool), busy: make(map[ast.Expr]bool), open: make(map[metadata.PackagePath]bool), good: make(map[protocol.Location]bool),
 		out: &SemadexTemplates{Files: make(map[protocol.DocumentURI]bool), Problems: make(map[protocol.DocumentURI][]*cache.Diagnostic)},
 	}
 	var ids []metadata.PackageID
@@ -274,6 +274,7 @@ type (
 		found      map[found]*outcome
 		order      []found
 		visited    map[string]bool
+		busy       map[ast.Expr]bool
 		names      map[string][]string           // files of the workspace by name
 		open       map[metadata.PackagePath]bool // packages whose callers matter
 		bound      map[string]expression         // the parameters of the execution at hand
@@ -508,6 +509,11 @@ func parameter(x expression) (*types.Func, int, bool) {
 	if !ok || v.IsField() {
 		return nil, 0, false
 	}
+	if e := ast.Unparen(x.e); is[*ast.UnaryExpr](e) || is[*ast.StarExpr](e) {
+		if n, ok := types.Unalias(v.Type()).(*types.Named); !ok || n.Obj().Name() != "Template" {
+			return nil, 0, false // a pointer to it, or what it points to, is another value
+		}
+	}
 	pgf, err := x.pkg.FileEnclosing(x.e.Pos())
 	if err != nil {
 		return nil, 0, false
@@ -697,6 +703,8 @@ func (a *templates) set(x expression) *templateSet {
 			if !ok {
 				return unknown()
 			}
+			// What it makes of its parameters is up to this call.
+			defer a.bind(x.pkg, f, c)()
 			return a.union(a.at(x.pkg, f)+"#"+strconv.Itoa(x.i), s)
 		case "Must":
 			return a.set(arg(0))
@@ -802,6 +810,22 @@ func (a *templates) set(x expression) *templateSet {
 	s = a.union(a.at(x.pkg, o), s)
 	s.mixed = s.mixed || is[*ast.IndexExpr](e)
 	return s
+}
+
+// bind gives the parameters of a function the values of a call, until the returned function is called.
+func (a *templates) bind(pkg *cache.Package, f *types.Func, c *ast.CallExpr) func() {
+	old := a.bound
+	a.bound = maps.Clone(old)
+	if a.bound == nil {
+		a.bound = make(map[string]expression)
+	}
+	sig := f.Signature()
+	for i := range sig.Params().Len() {
+		if i < len(c.Args) && !(sig.Variadic() && i == sig.Params().Len()-1) {
+			a.bound[a.at(pkg, sig.Params().At(i))] = expression{pkg, c.Args[i], 0}
+		}
+	}
+	return func() { a.bound = old }
 }
 
 // union returns what all values and changes of a variable give together.
@@ -1002,9 +1026,11 @@ func (a *templates) text(x expression) (string, bool) {
 		return constant.StringVal(v), true
 	}
 	c, ok := x.e.(*ast.CallExpr)
-	if !ok || !isJoin(info, c) {
+	if !ok || !isJoin(info, c) || a.busy[c] {
 		return "", false
 	}
+	a.busy[c] = true // dir = filepath.Join(dir, "x") starts from itself
+	defer delete(a.busy, c)
 	var parts []string
 	for _, e := range c.Args {
 		p, ok := a.text(expression{x.pkg, e, 0})
@@ -1099,6 +1125,11 @@ func findIn(dirs []string, p string, pattern bool) []string {
 func (a *templates) filesystem(x expression, dirs []string) ([]string, bool) {
 	info := x.pkg.TypesInfo()
 	e := ast.Unparen(x.e)
+	if a.busy[e] {
+		return nil, false
+	}
+	a.busy[e] = true
+	defer delete(a.busy, e)
 	if c, ok := e.(*ast.CallExpr); ok {
 		f, _ := object(info, c.Fun).(*types.Func)
 		if f == nil || f.Pkg() == nil {

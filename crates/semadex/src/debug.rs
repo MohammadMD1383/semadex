@@ -126,6 +126,10 @@ impl Shared {
                 let id = p["breakpoint"]["id"].as_u64();
                 if let Some(b) = s.breakpoints.iter_mut().find(|b| b.id.is_some() && b.id == id) {
                     b.bound = p["breakpoint"]["verified"].as_bool().unwrap_or(false).then(|| p["breakpoint"]["line"].as_u64().unwrap_or(b.line));
+                    // Such as a condition that can't be evaluated there. For one that isn't loaded yet it says no more than that.
+                    if b.bound.is_some() {
+                        b.why = p["breakpoint"]["message"].as_str().filter(|m| !m.is_empty()).map(str::to_owned);
+                    }
                 }
             }
             "output" if p["category"] != "telemetry" => {
