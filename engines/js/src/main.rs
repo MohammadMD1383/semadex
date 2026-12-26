@@ -539,7 +539,7 @@ impl Engine {
                     more.push(uri);
                 }
             }
-            items.extend(self.diagnostics_of(files, project.as_ref().filter(|_| more.is_empty())));
+            items.extend(self.diagnostics_of(files, project.as_ref().filter(|_| more.is_empty()).map(|p| (p, config.as_path()))));
             configs.of(self, &files[0]);
             for uri in more {
                 if let Some(close) = self.docs.lock().unwrap().release(&uri) {
@@ -611,7 +611,7 @@ impl Engine {
         files.iter().filter_map(|f| Some(report(f, r.problems(f, &self.text(&text::uri(f))?).into()))).collect()
     }
 
-    fn diagnostics_of(&self, files: &[PathBuf], project: Option<&Arc<LanguageService>>) -> Vec<Value> {
+    fn diagnostics_of(&self, files: &[PathBuf], project: Option<Known>) -> Vec<Value> {
         let (next, thread) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let work = || {
             let checks = checks::Checks::new(thread.fetch_add(1, Ordering::Relaxed));
@@ -630,10 +630,10 @@ impl Engine {
         in_parallel(checks::threads(), work)
     }
 
-    fn diagnostics(&self, p: &Value, checks: Option<(&checks::Checks, Option<&Arc<LanguageService>>)>) -> Answer {
+    fn diagnostics(&self, p: &Value, checks: Option<(&checks::Checks, Option<Known>)>) -> Answer {
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
         let mut r = match checks {
-            Some((c, project)) => c.check(self, uri, project, |f| refactor::warnings(self, f))?,
+            Some((c, project)) => c.check(self, uri, project.map(|(p, _)| p), |f| refactor::warnings(self, f))?,
             None => self.ask("textDocument/diagnostic", p.clone())?,
         };
         if checks.is_none() && let Some(items) = r["items"].as_array_mut() {
@@ -704,10 +704,13 @@ impl Engine {
         }
         // A file that every config leaves out is checked with options that the project never asked
         // for, so only some errors are certain.
-        let info = self.ask("custom/projectInfo", json!({"textDocument": p["textDocument"]}))?;
-        let config = info["configFilePath"].as_str().unwrap_or("");
-        let guessed = uncovered::is_guessed(Path::new(config));
-        if config.is_empty() || guessed {
+        let known = checks.and_then(|(_, project)| project).filter(|(p, _)| p.get_program().get_source_file(&file.to_string_lossy()).is_some());
+        let config = match known {
+            Some((_, config)) => config.to_owned(),
+            None => PathBuf::from(self.ask("custom/projectInfo", json!({"textDocument": p["textDocument"]}))?["configFilePath"].as_str().unwrap_or("")),
+        };
+        let guessed = uncovered::is_guessed(&config);
+        if config.as_os_str().is_empty() || guessed {
             // Those of JavaScript with types in it start at 8000.
             let typed = |d: &Value| d["code"].as_i64().is_some_and(|c| (8000..9000).contains(&c));
             if guessed {
@@ -734,6 +737,9 @@ impl Engine {
         self.to_core(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
 }
+
+/// A project and its config.
+type Known<'a> = (&'a Arc<LanguageService>, &'a Path);
 
 fn in_parallel(threads: usize, work: impl Fn() -> Vec<Value> + Sync) -> Vec<Value> {
     std::thread::scope(|s| {

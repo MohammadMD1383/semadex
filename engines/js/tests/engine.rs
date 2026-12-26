@@ -2126,6 +2126,42 @@ fn a_check_does_not_depend_on_what_was_asked_before() {
     assert_eq!(errors, Vec::<&Value>::new());
 }
 
+#[test]
+fn an_open_file_keeps_its_place_in_the_project() {
+    // TypeScript loses what is added to `Map` after a module that adds to it through `index`.
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}, "include": ["src"]}"#),
+        ("src/context.ts", "export interface Map {}\n"),
+        ("src/index.ts", "export type { Map } from './context'\n"),
+        ("src/more/a/add.ts", "interface A { a: 1 }\ndeclare module '../../context' {\n  interface Map extends A {}\n}\nexport {}\n"),
+        ("src/more/a/use.ts", "import type { Map } from '../../context'\nimport './add'\nexport const a = (m: Map) => m.a\n"),
+        ("src/more/b/add.ts", "declare module '../..' {\n  interface Map { b: 1 }\n}\nexport {}\n"),
+    ]);
+    e.open("src/more/a/use.ts");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("src/more/a/use.ts")}}));
+    assert_eq!(r["items"], json!([]));
+}
+
+#[test]
+fn a_config_that_another_extends_learns_of_new_files() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"files": [], "references": [{"path": "./tsconfig.a.json"}, {"path": "./tsconfig.b.json"}]}"#),
+        ("tsconfig.a.json", r#"{"extends": "./tsconfig.b.json", "include": ["a"]}"#),
+        ("tsconfig.b.json", r#"{"compilerOptions": {"composite": true, "module": "esnext", "moduleResolution": "bundler", "types": []}, "include": ["b"]}"#),
+        ("a/x.ts", "export const x = 1\n"),
+        ("b/y.ts", "import { z } from './z'\nexport const y = z\n"),
+    ]);
+    let errors = |e: &mut Engine| {
+        let r = e.ask("workspace/diagnostic", json!({}));
+        r["items"].as_array().unwrap().iter().flat_map(|f| f["items"].as_array().unwrap().clone()).filter(|d| d["severity"] == 1).map(|d| d["code"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(errors(&mut e), [json!(2307)]);
+    std::fs::write(e.root.join("b/z.ts"), "export const z = 1\n").unwrap();
+    let uri = e.uri("b/z.ts");
+    e.send(json!({"method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 1}]}}));
+    assert_eq!(errors(&mut e), Vec::<Value>::new());
+}
+
 /// As Yarn keeps a package.
 fn archive(e: &Engine, package: &str, files: &[(&str, &str)]) {
     let path = e.root.join(format!(".yarn/cache/{package}.zip"));

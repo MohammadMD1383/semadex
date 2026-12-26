@@ -46,6 +46,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 tempfile = "3"
 
+# A copy with one change, see ../UPSTREAM.md.
+[patch.crates-io]
+tsrs_project = { path = "vendor/tsrs_project" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
