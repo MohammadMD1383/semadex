@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -140,7 +141,16 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 		if len(changes) == 0 {
 			return refuse(fmt.Errorf("this changes nothing"))
 		}
+		var obstacles map[string]error
+		if r.ChangesUses() {
+			if changes, obstacles, err = s.refactorElsewhere(ctx, snapshot, r, changes); err != nil {
+				return refuse(err)
+			}
+		}
 		if err := s.verify(ctx, snapshot, changes); err != nil {
+			if there, ok := errors.AsType[*buildError](err); ok && obstacles[there.build] != nil {
+				err = fmt.Errorf("%w; there, %w", err, obstacles[there.build])
+			}
 			return refuse(err)
 		}
 		ca.Data, ca.Edit = nil, protocol.NewWorkspaceEdit(changes...)

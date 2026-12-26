@@ -371,6 +371,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 
 - `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
   it found every one of 1,755 planted compile errors.
+- `check` also warns where a result is used although its call failed, so that it is nil, or before
+  anything looked at the error. It reports little, and that is nearly always right.
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
@@ -389,9 +391,23 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `rename OLD_PATH NEW_PATH` corrects imports, package names that follow their folder, and relative paths
   in `go.mod` and `go.work`, for other systems too. A single file can go to another package: what it and
   the others use of each other gets the right qualifier. That needs exported names and no import cycle,
-  otherwise it says which name is in the way. Moving between modules is refused.
+  otherwise it says which name is in the way.
+- A repository with several modules needs no `go.work`: where they use each other through `replace` with a
+  folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
-  place in the comment above `import "C"` or in the C file.
+  place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
+  have is no error.
+- `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
+  `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
+  that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
+  must be missing in the code.
+  `run replace '${e:error} == ${x:error}' 'errors.Is($e, $x)'` shows what it would change, with the errors that would
+  bring, and `--apply` writes it. Imports, parentheses and comments are taken care of; generated files, and places
+  where a comment would get lost, stay as they are and are listed. A file or folder limits both, and `--at FILE`
+  settles a name such as `rand` that means several packages. Files for other systems and build tags are included.
+- `run dependencies` shows which packages use which, how often and where first, and folders that need each other, which
+  Go allows although packages can't. `--depth 1` sums up folders, `--cycles` shows only the circles. For a package, file
+  or folder it lists what that uses, inside and outside of the project, and what uses it.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
@@ -407,16 +423,18 @@ Known gaps:
 
 - In files that need C for another system, what depends on C names is not checked. In those that merely
   say which systems they are not for, missing names are not reported, since that may be on purpose.
-- Changing a signature refuses where it can't be sure, for example when the result is used inside a
-  larger expression. The message names the place.
+- Changing a signature refuses where it can't be sure, for example when a call whose results change is
+  on the right of `&&` or in the condition of a loop. The message names the place.
+- Moving code to another module adds the libraries it needs to `go.mod`. With a `go.work` file, lines
+  for your own modules are not added, because they find each other without.
 - The debugger runs `go test` of one package, `go run`, and programs that are built already, and
   attaches to running ones. Those are usually optimized, so some variables are missing; build with
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   On macOS it needs Xcode's command line tools, and the system may ask for a password until
   `sudo DevToolsSecurity -enable` has allowed debugging.
-  `eval` can call only functions that the program uses itself, and not on values that live on the
-  stack.
-- Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
+  `eval` can call only functions that the program uses itself, and not those that may keep a pointer
+  to a value on the stack. It says so then.
+- Names of C code are not renamed.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web

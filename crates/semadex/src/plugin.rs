@@ -42,9 +42,16 @@ pub struct EngineSpec {
     /// Files name their package as in `package a.b` and lie in the folder `a/b` of a source root.
     #[serde(default)]
     pub packages: bool,
+    /// Extensions of files in another language, such as C in a Go project, of which the engine knows
+    /// no more than their errors. They belong to it only below one of `roots`.
+    #[serde(default)]
+    pub checks: Vec<String>,
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,
+    /// One engine for all roots of a project, which use each other: it starts in the folder with all of them.
+    #[serde(default)]
+    pub together: bool,
     /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
     #[serde(default)]
     pub watch: Vec<String>,
@@ -264,6 +271,10 @@ impl EngineSpec {
         // A whole name, such as `Cargo.toml`, goes before an extension.
         let part = |p: Option<&std::ffi::OsStr>| self.languages.get(p?.to_str()?).map(String::as_str);
         part(path.file_name()).or_else(|| part(path.extension()))
+    }
+
+    pub fn only_checks(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|e| self.checks.iter().any(|c| e == c.as_str()))
     }
 
     /// The manifest's options with `{stubs}` filled in.

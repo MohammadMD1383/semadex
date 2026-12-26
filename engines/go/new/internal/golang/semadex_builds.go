@@ -39,18 +39,18 @@ func SemadexAffected(ctx context.Context, snapshot *cache.Snapshot, changes []pr
 			before, _ = fh.Content()
 		}
 		was, is := declarations(before), declarations(after)
-		n := len(names)
+		differs := false
 		for name, text := range was {
 			if is[name] != text {
-				names[base(name)] = true
+				names[base(name)], differs = true, true
 			}
 		}
 		for name := range is {
 			if _, ok := was[name]; !ok {
-				names[base(name)] = true
+				names[base(name)], differs = true, true
 			}
 		}
-		if len(names) == n {
+		if !differs {
 			continue
 		}
 		dirs[path.Dir(string(uri))] = true
