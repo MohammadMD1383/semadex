@@ -804,6 +804,15 @@ fn some_files_are_only_checked() {
 }
 
 #[test]
+fn names_in_data_can_hold_anything() {
+    let p = Project::new();
+    p.write("n.toy", "def test\ndef test:unit\ndef @a/b\nuse test:unit\n");
+    for (name, line) in [("n.toy#test", 1), ("n.toy#test:unit", 2), ("n.toy#@a/b", 3), ("n.toy:4:test:unit", 2)] {
+        assert!(p.ok(&["def", name]).starts_with(&format!("n.toy:{line}:5")), "{name}: {:?}", p.run(&["def", name]));
+    }
+}
+
+#[test]
 fn one_engine_can_serve_all_roots() {
     let p = Project::new();
     std::fs::remove_file(p.root.join("toy.root")).unwrap();

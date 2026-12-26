@@ -6,6 +6,7 @@ use super::rules::{self, Setting};
 use super::{Edit, File, bytes};
 use crate::text;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::Path;
@@ -34,7 +35,7 @@ const RULES: [&str; 9] = [
 /// The rules for a file: those that are always on, as the project changes them. With their options.
 fn wanted(f: &File, root: &Path) -> BTreeMap<String, Value> {
     let mut out: BTreeMap<String, Value> = RULES.iter().map(|r| ((*r).to_owned(), Value::Null)).collect();
-    for (name, setting) in rules::set_for(Path::new(f.file.file_name()), root) {
+    for (name, setting) in rules::set_for(Path::new(f.file.file_name()), root).into_iter().filter(|(n, _)| !n.starts_with(rules::OWN)) {
         match setting {
             Setting::Off => _ = out.remove(&name),
             Setting::On(options) => _ = out.insert(name, options),
@@ -66,7 +67,8 @@ fn run(f: &mut File, names: &BTreeMap<String, Value>, fix: bool) -> Vec<Diagnost
         for &i in active.iter() {
             let (name, rule) = &mut rules[i];
             let mut context = RuleContext { source_file: f.file, program: f.program, checker: f.checker, rule_name: name, options, diagnostics: &mut found };
-            rule.visit(listener, node, &mut context);
+            // Some rules are not ready for `{ [a]: b }` and the like.
+            let _ = catch_unwind(AssertUnwindSafe(|| rule.visit(listener, node, &mut context)));
         }
     });
     let off = disabled(f.text);
@@ -190,7 +192,7 @@ pub fn fixes(f: &mut File, root: &Path, problem: &Value) -> Vec<Fix> {
 }
 
 /// Lines where comments for ESLint or Oxlint turn a rule off, or all rules.
-fn disabled(source: &str) -> Vec<(Range<usize>, Option<String>)> {
+pub fn disabled(source: &str) -> Vec<(Range<usize>, Option<String>)> {
     let mut out: Vec<(Range<usize>, Option<String>)> = Vec::new();
     for (i, l) in source.lines().enumerate().map(|(i, l)| (i + 1, l)) {
         let Some(at) = ["eslint-disable", "oxlint-disable", "eslint-enable", "oxlint-enable"].iter().find_map(|w| l.find(w)) else { continue };

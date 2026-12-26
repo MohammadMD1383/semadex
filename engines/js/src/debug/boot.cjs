@@ -13,8 +13,9 @@ if (dir && !tool.test(process.argv[1] || '')) {
   if (process.versions.bun) globalThis.__semadexLog = said => fs.appendFileSync(`${dir}/logs`, `${said}\n`, { mode: 0o600 });
   try {
     inspector.open(0, '127.0.0.1');
-  } catch (e) {
-    if (!process.versions.bun) throw e;
+  } catch {
+    // `node --test` has none itself: it starts a process for each file, and those are joined.
+    if (!process.versions.bun) return;
     console.error(`The debugger needs a newer Bun: ${process.versions.bun} has no inspector for it, 1.4.5 has.`);
     return;
   }
