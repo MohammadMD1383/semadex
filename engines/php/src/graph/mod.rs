@@ -628,8 +628,14 @@ pub async fn run(b: &Backend, unused: bool, args: Vec<String>, cwd: PathBuf) -> 
     }
     tokio::task::block_in_place(|| {
         let mut asked = Asked::read(&args, unused)?;
-        for p in &mut asked.paths {
-            let full = cwd.join(&*p);
+        for (p, lines) in asked.paths.iter_mut().zip(&mut asked.lines) {
+            let mut full = cwd.join(&*p);
+            if !unused
+                && !full.exists()
+                && let Some((file, at)) = with_line(p)
+            {
+                (full, *lines) = (cwd.join(file), Some(at));
+            }
             *p = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
         }
         let near = asked.paths.first().map_or(cwd.as_path(), PathBuf::as_path);
@@ -639,9 +645,21 @@ pub async fn run(b: &Backend, unused: bool, args: Vec<String>, cwd: PathBuf) -> 
     })
 }
 
+/// `src/Cart.php:12`, also with a column, a name or a last line behind it.
+fn with_line(given: &Path) -> Option<(String, (u32, u32))> {
+    let given = given.to_str()?;
+    let (at, _) = given.match_indices(".php:").next()?;
+    let (file, rest) = (&given[..at + 4], &given[at + 5..]);
+    let lines = rest.split(':').next()?;
+    let (from, to) = lines.split_once('-').unwrap_or((lines, lines));
+    Some((file.to_owned(), (from.parse().ok()?, to.parse().ok()?)))
+}
+
 #[derive(Default)]
 struct Asked {
     paths: Vec<PathBuf>,
+    /// The lines asked for in each of them, where it isn't the whole file.
+    lines: Vec<Option<(u32, u32)>>,
     since: Option<String>,
     public: bool,
 }
@@ -659,6 +677,7 @@ impl Asked {
                 a => asked.paths.push(a.into()),
             }
         }
+        asked.lines.resize(asked.paths.len(), None);
         Ok(asked)
     }
 

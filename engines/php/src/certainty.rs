@@ -72,6 +72,7 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         "unknown_member" if named_class(d).is_some_and(|n| b.class_named(n).is_some_and(|c| c.from_unbundled_extension)) => Severity::Warning,
         "unknown_member" => unknown_member(b, text, d),
         // What they are missing may be in a class that isn't there.
+        "invalid_class_kind" if depends_on_what_is_there(text, d) => Severity::Warning,
         "invalid_class_kind" | "missing_implementation" if !named_class_is_whole(b, d) => Severity::Warning,
         // The name often has its type from a docblock.
         "invalid_member_name" => Severity::Warning,
@@ -82,6 +83,8 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         }
         // A closure can be bound to the class it reaches into.
         "inaccessible_member" if rebinds_this(text) => Severity::Warning,
+        // To PHP the object just doesn't have it, and reading it gives null and a warning.
+        "inaccessible_member" if message(d).contains(" property ") && follows_this(text, d) => Severity::Warning,
         // The test library isn't installed, and what it mocks may be all right.
         "unknown_class" if message(d).starts_with("Cannot check ") && names_a_mock(message(d)) => Severity::Information,
         "unknown_class" | "unknown_function" => {
@@ -93,6 +96,8 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
                 _ if ["mcrypt_", "mdecrypt_"].iter().any(|p| covered(text, d).trim_start_matches('\\').starts_with(p)) => Severity::Warning,
                 // A `catch` or `instanceof` for an optional package.
                 (false, false) => Severity::Information,
+                // What is included may declare it.
+                (true, true) if facts.includes && code == "unknown_class" && !full_name(facts, text, d).contains('\\') => Severity::Warning,
                 (true, true) if !facts.guards_anything && !is_facade(b, covered(text, d)) => Severity::Error,
                 _ => Severity::Warning,
             }
@@ -104,8 +109,10 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         "argument_count_mismatch" if other_signature(b, text, d) || shadows_built_in(b, facts, text, d) => Severity::Warning,
         // It has another signature for static properties.
         "argument_count_mismatch" if called(text, d).ends_with("->setValue") => Severity::Warning,
-        // `null` is what is left when PHPantom can't follow the value.
-        "unhandled_match" if message(d).ends_with("handle null") => Severity::Warning,
+        // It has three signatures, and the stubs hold one.
+        "unknown_named_argument" if in_a_date_period(text, d) => Severity::Warning,
+        // Only for some of the values.
+        "unhandled_match" => Severity::Warning,
         // PHPantom believes the line is never reached.
         "scalar_member_access" if message(d).ends_with(" never") => Severity::Information,
         // Right about the type it has, but that type often comes from a docblock.
@@ -124,7 +131,9 @@ pub fn without_packages(b: &Backend, facts: &FileFacts, uri: &str, text: &str, f
         Some(Code::String(c)) if c == "unknown_class" || c == "unknown_function" => {
             let function = c == "unknown_function";
             // A name of the project's own namespaces is no package's.
-            let own = full_name(facts, text, d).contains('\\') && installed(b, facts, text, function, d);
+            let name = full_name(facts, text, d);
+            let is_mapped = b.psr4_mappings().read().iter().any(|m| name.len() > m.prefix.len() && name.is_char_boundary(m.prefix.len()) && name[..m.prefix.len()].eq_ignore_ascii_case(&m.prefix));
+            let own = is_mapped && installed(b, facts, text, function, d);
             !own && matches!(d.severity, Some(Severity::Error | Severity::Warning))
         }
         _ => false,
@@ -187,6 +196,9 @@ fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
     let receiver = text[..start].trim_end().trim_end_matches("->").trim_end_matches('?').trim_end();
     // `parent::name()` ends in the `__call` of the object.
     let of_this = ["parent::", "self::", "static::"].iter().any(|w| receiver.len() >= w.len() && receiver.is_char_boundary(receiver.len() - w.len()) && receiver[receiver.len() - w.len()..].eq_ignore_ascii_case(w));
+    if of_this && rebinds_this(text) {
+        return Severity::Warning;
+    }
     if of_this && kind == Some("Method") && takes_any_call(&b.fqn_class_index().read(), class) {
         return Severity::Information;
     }
@@ -260,12 +272,41 @@ fn rebinds_this(text: &str) -> bool {
     ["->call(", "bindTo(", "Closure::bind(", "macro(", "mixin(", "Artisan::command("].iter().any(|w| text.contains(w))
 }
 
+/// `$this->name`.
+fn follows_this(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let before = text[..start].trim_end();
+    before.strip_suffix("->").unwrap_or(before).trim_end().trim_end_matches('?').ends_with("$this") || covered(text, d).starts_with("$this->")
+}
+
+/// Whether the lines before ask what is installed: `if (class_exists(A::class)) { … } else { new B(); }`.
+fn depends_on_what_is_there(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let from = text[..start].rmatch_indices('\n').nth(12).map_or(0, |(i, _)| i);
+    ["class_exists(", "interface_exists(", "trait_exists(", "enum_exists(", "version_compare(", "VERSION"].iter().any(|w| text[from..start].contains(w))
+}
+
+fn in_a_date_period(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let from = text[..start].rfind(';').unwrap_or(0);
+    text[from..start].contains("DatePeriod(")
+}
+
 /// `$this->name` of a property this file declares without a type, so a docblock gives its class.
+/// A trait can also use what another trait or the class has.
 fn untyped_property(text: &str, receiver: &str) -> bool {
     let name = receiver[receiver.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1)..].trim();
     let on_this = receiver.trim_end().strip_suffix(name).is_some_and(|r| r.trim_end_matches('?').ends_with("$this->"));
     let word = |w: &&str| text.contains(&format!("{w} ${name};")) || text.contains(&format!("{w} ${name} ="));
-    on_this && ["public", "protected", "private", "var", "static"].iter().any(word)
+    let elsewhere = || {
+        let in_a_trait = text.lines().any(|l| l.trim_start().starts_with("trait "));
+        let declares = |l: &str| {
+            let visible = ["public ", "protected ", "private ", "var ", "static ", "readonly "].iter().any(|w| l.trim_start().starts_with(w));
+            visible && l.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).any(|w| w.strip_prefix('$') == Some(name))
+        };
+        in_a_trait && !text.lines().any(declares)
+    };
+    on_this && (["public", "protected", "private", "var", "static"].iter().any(word) || elsewhere())
 }
 
 /// Whether the receiver is a call of a method of this same class that returns something else:
@@ -449,6 +490,10 @@ fn doubtful_value(b: &Backend, text: &str, d: &Diagnostic) -> bool {
 fn installed(b: &Backend, facts: &FileFacts, text: &str, function: bool, d: &Diagnostic) -> bool {
     let name = full_name(facts, text, d);
     let Some((space, _)) = name.rsplit_once('\\') else { return true };
+    // PHPStan comes as one archive, which isn't read.
+    if name.starts_with("PHPStan\\") {
+        return false;
+    }
     // Its whole namespace counts: parts of a library are often packages of their own.
     let below = |n: &str| n.len() > space.len() && n.as_bytes()[space.len()] == b'\\' && n.is_char_boundary(space.len()) && n[..space.len()].eq_ignore_ascii_case(space) && !n[space.len() + 1..].contains('\\');
     // The file's own namespace. PHP also looks there for a function that isn't imported.

@@ -11,12 +11,27 @@ impl Graph {
         self.nodes.iter().enumerate().for_each(|(n, x)| by_file[x.file].push(n));
         let mut changed: BTreeSet<usize> = BTreeSet::new();
         let mut elsewhere: Vec<String> = Vec::new();
-        for p in &asked.paths {
+        // The innermost declaration, or all that stand on the line.
+        let on_line = |i: usize, l: u32| {
+            let on: Vec<usize> = by_file[i].iter().copied().filter(|&n| self.nodes[n].first_line <= l && l <= self.nodes[n].end_line).collect();
+            let inside = |n: usize| {
+                let d = &self.nodes[n].decl;
+                on.iter().any(|m| *m != n && d.from <= self.nodes[*m].decl.from && self.nodes[*m].decl.to <= d.to)
+            };
+            on.iter().copied().filter(|n| !inside(*n)).collect::<Vec<_>>()
+        };
+        for (p, lines) in asked.paths.iter().zip(&asked.lines) {
             let inside: Vec<usize> = (0..self.files.len()).filter(|i| self.files[*i].starts_with(p)).collect();
             if inside.is_empty() {
                 elsewhere.push(p.strip_prefix(&self.root).unwrap_or(p).display().to_string());
             }
-            changed.extend(inside.into_iter().flat_map(|i| &by_file[i]));
+            match *lines {
+                Some((from, to)) => inside.into_iter().for_each(|i| {
+                    let last = to.min(self.nodes[by_file[i][0]].end_line);
+                    (from..=last).for_each(|l| changed.extend(on_line(i, l)));
+                }),
+                None => changed.extend(inside.into_iter().flat_map(|i| &by_file[i])),
+            }
         }
         let since = asked.since.as_deref().unwrap_or("HEAD");
         if asked.paths.is_empty() {
@@ -29,16 +44,11 @@ impl Graph {
                     changed.extend(&by_file[i]);
                     continue;
                 };
-                for l in lines {
-                    // The innermost, or all that stand on the line.
-                    let on: Vec<usize> = by_file[i].iter().copied().filter(|&n| self.nodes[n].first_line <= l && l <= self.nodes[n].end_line).collect();
-                    let inside = |n: usize| {
-                        let d = &self.nodes[n].decl;
-                        on.iter().any(|m| *m != n && d.from <= self.nodes[*m].decl.from && self.nodes[*m].decl.to <= d.to)
-                    };
-                    changed.extend(on.iter().copied().filter(|n| !inside(*n)));
-                }
+                lines.into_iter().for_each(|l| changed.extend(on_line(i, l)));
             }
+        }
+        if changed.is_empty() && elsewhere.is_empty() && !asked.paths.is_empty() {
+            return Err("the file has no such line".into());
         }
         if changed.is_empty() && elsewhere.is_empty() {
             return Err(format!("no PHP file changed since {since}; name files, or a commit with --since"));

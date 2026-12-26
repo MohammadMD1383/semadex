@@ -1,3 +1,25 @@
+diff --git a/src/atom.rs b/src/atom.rs
+index f386515..4c663a7 100644
+--- a/src/atom.rs
++++ b/src/atom.rs
+@@ -46,11 +46,14 @@ pub type AtomSet = HashSet<Atom, BuildHasherDefault<IdentityHasher>>;
+ /// It does **not** cover the *decoded* value of a string literal
+ /// ([`mago_syntax::cst::LiteralString::value`]): mago resolves `"\x8b"` to
+ /// the single byte `0x8b`, which no UTF-8 string can hold. Use
+-/// [`literal_bytes_to_str`] for those.
++/// [`literal_bytes_to_str`] for those. Such a value gives only the text
++/// before the first byte that is not UTF-8.
+ #[inline]
+ pub fn bytes_to_str(bytes: &[u8]) -> &str {
+-    // SAFETY: the caller passes a slice of the source text, which is UTF-8
+-    unsafe { std::str::from_utf8_unchecked(bytes) }
++    match std::str::from_utf8(bytes) {
++        Ok(text) => text,
++        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
++    }
+ }
+ 
+ /// Convert the decoded value of a PHP string literal to a string slice,
 diff --git a/src/backend/construction.rs b/src/backend/construction.rs
 index fe54833..8a2f9d7 100644
 --- a/src/backend/construction.rs
@@ -20,10 +42,31 @@ index fe54833..8a2f9d7 100644
              #[cfg(feature = "laravel")]
              laravel: crate::laravel::LaravelState::new(laravel_aliases),
 diff --git a/src/backend/file_access.rs b/src/backend/file_access.rs
-index 95c01ae..588c6ce 100644
+index 95c01ae..f0050c5 100644
 --- a/src/backend/file_access.rs
 +++ b/src/backend/file_access.rs
-@@ -494,6 +494,7 @@ impl Backend {
+@@ -45,7 +45,7 @@ impl Backend {
+     ///
+     /// An owned copy of [`get_file_content_arc`](Self::get_file_content_arc)'s
+     /// answer, for callers that need a `String`.
+-    pub(crate) fn get_file_content(&self, uri: &str) -> Option<String> {
++    pub fn get_file_content(&self, uri: &str) -> Option<String> {
+         self.get_file_content_arc(uri).map(Arc::unwrap_or_clone)
+     }
+ 
+@@ -115,8 +115,9 @@ impl Backend {
+             return stub_fn_idx.get(func_name).map(|s| Arc::new(s.to_string()));
+         }
+ 
+-        let path = crate::util::uri_to_path(uri)?;
+-        crate::util::read_php_source(&path).map(Arc::new)
++        crate::parser::read_once(uri, || {
++            crate::util::read_php_source(&crate::util::uri_to_path(uri)?)
++        })
+     }
+ 
+     /// The editor's buffer for the file at `path`, when it is open.
+@@ -494,6 +495,7 @@ impl Backend {
      }
  
      /// The URIs of every file a parse has published a symbol map for.
@@ -31,7 +74,7 @@ index 95c01ae..588c6ce 100644
      pub(crate) fn uris_with_symbol_maps(&self) -> Vec<String> {
          self.files
              .read()
-@@ -503,6 +504,22 @@ impl Backend {
+@@ -503,6 +505,22 @@ impl Backend {
              .collect()
      }
  
@@ -86,10 +129,49 @@ index 3213dc0..1873110 100644
  
                  // Then resolve each user file's member-access receivers,
 diff --git a/src/call_hierarchy.rs b/src/call_hierarchy.rs
-index f188934..8df6332 100644
+index f188934..a1e90c4 100644
 --- a/src/call_hierarchy.rs
 +++ b/src/call_hierarchy.rs
-@@ -151,6 +151,13 @@ impl Backend {
+@@ -88,13 +88,23 @@ impl Backend {
+         let mut cache = FileCache::default();
+         let target = self.php_callable_from_item(&mut cache, item)?;
+         let (content, _) = self.cached_file(&mut cache, target.item.uri.as_str())?;
++        Some(self.callers_of(
++            target.item.uri.as_str(),
++            &content,
++            target.item.selection_range.start,
++        ))
++    }
++
++    /// Who calls what is at a position.
++    pub fn callers_of(
++        &self,
++        uri: &str,
++        content: &str,
++        position: Position,
++    ) -> Vec<CallHierarchyIncomingCall> {
++        let mut cache = FileCache::default();
+         let references = self
+-            .find_references(
+-                target.item.uri.as_str(),
+-                &content,
+-                target.item.selection_range.start,
+-                false,
+-            )
++            .find_references(uri, content, position, false)
+             .unwrap_or_default();
+ 
+         let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
+@@ -129,7 +139,7 @@ impl Backend {
+             })
+             .collect();
+         calls.sort_by_cached_key(|call| php_item_key(&call.from));
+-        Some(calls)
++        calls
+     }
+ 
+     pub(crate) fn outgoing_calls_impl(
+@@ -151,6 +161,13 @@ impl Backend {
              .cloned()
              .collect();
  
@@ -103,6 +185,46 @@ index f188934..8df6332 100644
          let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
          for span in call_sites {
              let position = offset_to_position(&content, span.start as usize);
+diff --git a/src/classmap_scanner/vendor.rs b/src/classmap_scanner/vendor.rs
+index 2fb97ff..1084d47 100644
+--- a/src/classmap_scanner/vendor.rs
++++ b/src/classmap_scanner/vendor.rs
+@@ -143,6 +143,16 @@ fn collect_package_sources(
+         return out;
+     };
+ 
++    // It describes what PHP itself has, for every version at once. That is
++    // read from the embedded copy, which knows the versions apart.
++    if pkg_name == Some("jetbrains/phpstorm-stubs") {
++        let map = pkg_path.join("PhpStormStubsMap.php");
++        if map.is_file() {
++            out.plain.push(PlainSource::File(map));
++        }
++        return out;
++    }
++
+     if let Some(psr4) = autoload.get("psr-4").and_then(|p| p.as_object()) {
+         for paths in psr4.values() {
+             for dir_str in value_to_strings(paths) {
+diff --git a/src/code_actions/change_visibility.rs b/src/code_actions/change_visibility.rs
+index 9d2bd61..e691f6a 100644
+--- a/src/code_actions/change_visibility.rs
++++ b/src/code_actions/change_visibility.rs
+@@ -114,6 +114,14 @@ impl Backend {
+             return;
+         };
+ 
++        // All of an interface is public.
++        if self
++            .class_at_offset(uri, cursor_offset)
++            .is_some_and(|c| c.kind == crate::types::ClassLikeKind::Interface)
++        {
++            return;
++        }
++
+         // ── Parent-aware filtering ──────────────────────────────────
+         // Find the minimum visibility required by the parent hierarchy.
+         let min_level = member_kind
 diff --git a/src/code_actions/create_from_use.rs b/src/code_actions/create_from_use.rs
 new file mode 100644
 index 0000000..1748a57
@@ -1870,7 +1992,7 @@ index 0000000..d6f231b
 +    }
 +}
 diff --git a/src/code_actions/extract_constant.rs b/src/code_actions/extract_constant.rs
-index af51621..930dac6 100644
+index af51621..f60e882 100644
 --- a/src/code_actions/extract_constant.rs
 +++ b/src/code_actions/extract_constant.rs
 @@ -196,6 +196,65 @@ fn split_concat_parts(text: &str) -> Vec<&str> {
@@ -1948,7 +2070,17 @@ index af51621..930dac6 100644
              }
              other => {
                  // Track the first non-constant member for blank-line logic.
-@@ -542,6 +603,12 @@ impl Backend {
+@@ -456,7 +517,8 @@ fn extract_class_body_info(
+     //    contain a blank line.
+     let needs_trailing_blank_line = if let Some(non_const_start) = first_non_const_start {
+         let gap_from = after_last_constant.unwrap_or(body_start);
+-        let gap = &content[gap_from..non_const_start];
++        // A file with syntax errors can have its members out of order.
++        let gap = content.get(gap_from..non_const_start).unwrap_or("");
+         // A "blank line" means two consecutive newlines (possibly with
+         // whitespace between them).
+         !has_blank_line(gap)
+@@ -542,6 +604,12 @@ impl Backend {
              return;
          }
  
@@ -1961,7 +2093,7 @@ index af51621..930dac6 100644
          // Verify the cursor is inside a class-like body.  A method body
          // (interfaces can't have concrete methods, but the parser still
          // produces them, so we allow it) or a property default value is a
-@@ -600,10 +667,21 @@ impl Backend {
+@@ -600,10 +668,21 @@ impl Backend {
              return None;
          }
  
@@ -1984,7 +2116,7 @@ index af51621..930dac6 100644
  
          let visibility = class_info.context_visibility;
          let indent = detect_member_indent(content, class_info.body_start);
-@@ -664,13 +742,14 @@ impl Backend {
+@@ -664,13 +743,14 @@ impl Backend {
  
          if all_occurrences {
              // ── All occurrences mode ────────────────────────────────
@@ -2195,7 +2327,7 @@ index 7c56ca5..ab71a18 100644
          ReturnStrategy::NullGuardWithValue(void_guards) => {
              // Guards return null (or were void), the function also
 diff --git a/src/code_actions/extract_function/context.rs b/src/code_actions/extract_function/context.rs
-index 04a8a4c..f7ceef2 100644
+index 04a8a4c..5d5f705 100644
 --- a/src/code_actions/extract_function/context.rs
 +++ b/src/code_actions/extract_function/context.rs
 @@ -87,6 +87,27 @@ impl<'ast, 'arena> Walker<'ast, 'arena, bool> for ScopeBound {
@@ -2226,6 +2358,76 @@ index 04a8a4c..f7ceef2 100644
      fn walk_in_assignment(&self, assignment: &'ast Assignment<'arena>, bound: &mut bool) {
          if assignment.rhs.is_reference() {
              *bound = true;
+@@ -230,32 +251,44 @@ pub(crate) fn find_enclosing_body_statements<'a>(
+     statements: &'a Sequence<'a, Statement<'a>>,
+     offset: u32,
+ ) -> Vec<&'a Statement<'a>> {
+-    for stmt in statements.iter() {
+-        match stmt {
+-            Statement::Function(func) => {
+-                let body_start = func.body.left_brace.start.offset;
+-                let body_end = func.body.right_brace.end.offset;
+-                if offset >= body_start && offset <= body_end {
+-                    return func.body.statements.iter().collect();
+-                }
+-            }
+-            _ if let Some(body) = crate::parser::class_like_body(stmt) => {
+-                if let Some(block) =
+-                    crate::util::find_enclosing_method_block_in_members(body.members.iter(), offset)
+-                {
+-                    return block.statements.iter().collect();
+-                }
+-            }
+-            Statement::Namespace(ns) => {
+-                let result = find_enclosing_body_statements(ns.statements(), offset);
+-                if !result.is_empty() {
+-                    return result;
+-                }
+-            }
+-            _ => {}
++    find_enclosing_body(statements, offset)
++        .map(|body| body.statements.iter().collect())
++        .unwrap_or_default()
++}
++
++/// The body of the function or method that contains `offset`, its braces
++/// included.
++fn find_enclosing_body<'a>(
++    statements: &'a Sequence<'a, Statement<'a>>,
++    offset: u32,
++) -> Option<&'a Block<'a>> {
++    statements.iter().find_map(|stmt| match stmt {
++        Statement::Function(func) => (func.body.left_brace.start.offset
++            ..=func.body.right_brace.end.offset)
++            .contains(&offset)
++            .then_some(&func.body),
++        Statement::Namespace(ns) => find_enclosing_body(ns.statements(), offset),
++        _ => {
++            let body = crate::parser::class_like_body(stmt)?;
++            crate::util::find_enclosing_method_block_in_members(body.members.iter(), offset)
+         }
+-    }
+-    Vec::new()
++    })
++}
++
++/// The selection without a brace of the enclosing body at either end, so
++/// that whole lines can be selected. `None` when it reaches further out.
++pub(crate) fn within_body(content: &str, start: usize, end: usize) -> Option<(usize, usize)> {
++    crate::parser::with_parsed_program(content, "extract_function", |program, _| {
++        let Some(body) = find_enclosing_body(&program.statements, start as u32) else {
++            return Some((start, end));
++        };
++        let open = body.left_brace.end.offset as usize;
++        let close = body.right_brace.start.offset as usize;
++        if start < open && start != open - 1 || end > close + 1 {
++            return None;
++        }
++        super::naming::trim_white_space(content, start.max(open), end.min(close))
++    })
+ }
+ 
+ // ─── Context detection ──────────────────────────────────────────────────────
 diff --git a/src/code_actions/extract_function/facts.rs b/src/code_actions/extract_function/facts.rs
 new file mode 100644
 index 0000000..3f49422
@@ -3252,7 +3454,7 @@ index 0000000..3f49422
 +    }
 +}
 diff --git a/src/code_actions/extract_function/mod.rs b/src/code_actions/extract_function/mod.rs
-index 8c24cd9..4b01b3c 100644
+index 8c24cd9..c86fcf9 100644
 --- a/src/code_actions/extract_function/mod.rs
 +++ b/src/code_actions/extract_function/mod.rs
 @@ -2,7 +2,7 @@
@@ -3264,7 +3466,7 @@ index 8c24cd9..4b01b3c 100644
  //!
  //! The implementation uses the `ScopeCollector` infrastructure to
  //! classify variables as parameters, return values, or locals relative
-@@ -11,6 +11,10 @@
+@@ -11,12 +11,17 @@
  
  // Re-exported (`pub(crate) use`) so the section submodules below can pull the
  // whole shared import surface in with a single `use super::*;`.
@@ -3275,7 +3477,23 @@ index 8c24cd9..4b01b3c 100644
  pub(crate) use mago_span::HasSpan;
  pub(crate) use mago_syntax::cst::*;
  pub(crate) use tower_lsp_server::gen_lsp_types::*;
-@@ -33,12 +37,14 @@ pub(crate) use crate::type_engine::resolver::Loaders;
+ 
+ pub(crate) use crate::Backend;
+ pub(crate) use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
+ pub(crate) use crate::class_lookup::find_class_at_offset;
+ pub(crate) use crate::code_actions::cursor_context::{
+     CursorContext, MemberContext, find_cursor_context,
+@@ -26,19 +31,23 @@ pub(crate) use crate::code_actions::{
+     CodeActionData, indent_of_line_at, indent_unit, make_code_action_data,
+ };
+ pub(crate) use crate::completion::phpdoc::generation::enrichment_plain;
++use crate::inheritance::{supertypes, used_traits_deep};
+ pub(crate) use crate::php_type::PhpType;
+ pub(crate) use crate::scope_collector::ScopeMap;
+ use crate::text_position::{find_line_end, find_line_start, offset_to_position};
+ pub(crate) use crate::type_engine::resolver::Loaders;
++use crate::types::ClassInfo;
  
  mod codegen;
  mod context;
@@ -3290,7 +3508,7 @@ index 8c24cd9..4b01b3c 100644
  pub(crate) use naming::*;
  pub(crate) use returns::*;
  pub(crate) use scope::*;
-@@ -73,16 +79,15 @@ impl Backend {
+@@ -73,16 +82,15 @@ impl Backend {
              return;
          }
  
@@ -3316,7 +3534,7 @@ index 8c24cd9..4b01b3c 100644
  
          let title = if looks_like_method {
              "Extract method".to_string()
-@@ -169,35 +174,62 @@ impl Backend {
+@@ -169,35 +177,76 @@ impl Backend {
          }
  
          // ── Scope map & classification ──────────────────────────────
@@ -3390,10 +3608,24 @@ index 8c24cd9..4b01b3c 100644
 -        let enclosing = find_enclosing_context(content, start as u32, uses_this)?;
 +        let mut enclosing = find_enclosing_context(content, start as u32, false)?;
 +        enclosing.is_static = facts.is_static;
++        if enclosing.target == ExtractionTarget::Method {
++            // A method of a parent or a trait would be overridden.
++            let ctx = self.file_context_at(uri, start as u32);
++            if let Some(class) = find_class_at_offset(&ctx.classes, start as u32) {
++                let loader = |name: Fqn<'_>| self.find_or_load_class(&name);
++                let traits = |class: &ClassInfo| used_traits_deep(&class.used_traits, &loader);
++                let mut above: Vec<_> = supertypes(class, &loader);
++                above.extend(traits(class));
++                let more: Vec<_> = above.iter().flat_map(|(_, c)| traits(c)).collect();
++                let named = above.iter().chain(&more).flat_map(|(_, c)| c.methods.iter());
++                let named: Vec<String> = named.map(|m| m.name.to_string()).collect();
++                enclosing.sibling_method_names.extend(named);
++            }
++        }
  
          // ── Return types ────────────────────────────────────────────
          let enclosing_returns = if matches!(
-@@ -210,7 +242,42 @@ impl Backend {
+@@ -210,7 +259,42 @@ impl Backend {
          } else {
              EnclosingReturnTypes::none()
          };
@@ -3437,18 +3669,32 @@ index 8c24cd9..4b01b3c 100644
  
          // ── Naming ──────────────────────────────────────────────────
          let body_line_start_for_naming = find_line_start(content, start);
-@@ -227,7 +294,9 @@ impl Backend {
+@@ -227,7 +311,23 @@ impl Backend {
                  &untyped
              },
          };
 -        let fn_name = generate_function_name(content, &enclosing, &naming_ctx);
 +        let fn_name = crate::code_actions::semadex::named(&derive_base_name(&naming_ctx), |name| {
-+            deduplicate_name(name, content, &enclosing)
++            let ctx = self.file_context_at(uri, start as u32);
++            // A function of PHP or of another file would be hidden by it.
++            let taken = |name: &str| {
++                let space = ctx.namespace.as_deref().unwrap_or_default();
++                let full = format!("{space}\\{name}");
++                enclosing.target == ExtractionTarget::Function
++                    && self
++                        .find_or_load_function(&[full.trim_start_matches('\\'), name])
++                        .is_some()
++            };
++            let numbered = (2..).map(|n| format!("{name}{n}"));
++            std::iter::once(name.to_owned())
++                .chain(numbered)
++                .find(|name| deduplicate_name(name, content, &enclosing) == *name && !taken(name))
++                .unwrap_or_default()
 +        })?;
  
          // ── Type resolution ─────────────────────────────────────────
          // Parameters take the type the selection starts with and return
-@@ -252,6 +321,20 @@ impl Backend {
+@@ -252,6 +352,20 @@ impl Backend {
              &classification.return_values,
          );
  
@@ -3469,7 +3715,7 @@ index 8c24cd9..4b01b3c 100644
          // ── Indentation ─────────────────────────────────────────────
          let call_indent = indent_of_line_at(content, start);
          let (member_indent, body_indent) = match enclosing.target {
-@@ -313,6 +396,22 @@ impl Backend {
+@@ -313,6 +427,22 @@ impl Backend {
              .map(|(name, cleaned, _)| (name.clone(), cleaned.clone()))
              .collect();
  
@@ -3492,7 +3738,7 @@ index 8c24cd9..4b01b3c 100644
          let info = ExtractionInfo {
              name: fn_name,
              params: params_for_info,
-@@ -325,6 +424,7 @@ impl Backend {
+@@ -325,6 +455,7 @@ impl Backend {
              return_strategy,
              trailing_return_type,
              docblock,
@@ -3500,7 +3746,7 @@ index 8c24cd9..4b01b3c 100644
          };
  
          // ── Build edits ─────────────────────────────────────────────
-@@ -362,6 +462,12 @@ impl Backend {
+@@ -362,6 +493,12 @@ impl Backend {
      }
  }
  
@@ -3513,7 +3759,7 @@ index 8c24cd9..4b01b3c 100644
  /// `offset` when it lies between two statements rather than at the edge of
  /// one, i.e. both it and the byte before it are whitespace.
  ///
-@@ -387,6 +493,7 @@ fn build_return_type_hint_for_docblock(
+@@ -387,6 +524,7 @@ fn build_return_type_hint_for_docblock(
      returns: &[(String, PhpType, PhpType)],
  ) -> PhpType {
      match strategy {
@@ -3521,7 +3767,7 @@ index 8c24cd9..4b01b3c 100644
          ReturnStrategy::TrailingReturn => trailing_return_type.clone(),
          ReturnStrategy::VoidGuards | ReturnStrategy::UniformGuards(_) => PhpType::bool(),
          ReturnStrategy::SentinelNull => {
-@@ -430,6 +537,7 @@ fn build_raw_return_type_for_docblock(
+@@ -430,6 +568,7 @@ fn build_raw_return_type_for_docblock(
      returns: &[(String, PhpType, PhpType)],
  ) -> PhpType {
      match strategy {
@@ -3530,7 +3776,7 @@ index 8c24cd9..4b01b3c 100644
              // Prefer the docblock @return type when it carries concrete
              // generics (e.g. `Collection<User>`) over the native hint
 diff --git a/src/code_actions/extract_function/naming.rs b/src/code_actions/extract_function/naming.rs
-index b076b2a..d4c7ad7 100644
+index b076b2a..a6ef45c 100644
 --- a/src/code_actions/extract_function/naming.rs
 +++ b/src/code_actions/extract_function/naming.rs
 @@ -41,6 +41,7 @@ pub(crate) struct NamingContext<'a> {
@@ -3550,6 +3796,30 @@ index b076b2a..d4c7ad7 100644
      }
  
      // 5. Pure output → render{Enclosing}
+@@ -403,7 +404,10 @@ pub(crate) fn detect_single_call(body: &str) -> Option<String> {
+ pub(crate) fn deduplicate_name(base: &str, content: &str, ctx: &EnclosingContext) -> String {
+     let collides = |candidate: &str| match ctx.target {
+         // Check against sibling method names in the class.
+-        ExtractionTarget::Method => ctx.sibling_method_names.iter().any(|n| n == candidate),
++        ExtractionTarget::Method => ctx
++            .sibling_method_names
++            .iter()
++            .any(|n| n.eq_ignore_ascii_case(candidate)),
+         // Check against function declarations in the file.
+         ExtractionTarget::Function => content.contains(&format!("function {candidate}")),
+     };
+@@ -428,6 +432,11 @@ pub(crate) fn deduplicate_name(base: &str, content: &str, ctx: &EnclosingContext
+ /// Returns `(trimmed_start, trimmed_end)` or `None` if the trimmed
+ /// selection is empty.
+ pub(crate) fn trim_selection(content: &str, start: usize, end: usize) -> Option<(usize, usize)> {
++    let (start, end) = trim_white_space(content, start, end)?;
++    within_body(content, start, end)
++}
++
++pub(super) fn trim_white_space(content: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+     if start >= end || end > content.len() {
+         return None;
+     }
 diff --git a/src/code_actions/extract_function/returns.rs b/src/code_actions/extract_function/returns.rs
 index 6e237df..1bed1d0 100644
 --- a/src/code_actions/extract_function/returns.rs
@@ -3888,10 +4158,10 @@ index 07f2aa4..9beb85a 100644
          let public_methods: Vec<&Arc<MethodInfo>> = current_class
 diff --git a/src/code_actions/extract_superclass.rs b/src/code_actions/extract_superclass.rs
 new file mode 100644
-index 0000000..4fe299d
+index 0000000..42136a4
 --- /dev/null
 +++ b/src/code_actions/extract_superclass.rs
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,711 @@
 +//! **Extract superclass** (`semadex.extractSuperclass`): the selected members of a class go to a new
 +//! abstract class that takes the place of its parent. With the cursor on the class's name the new
 +//! class is empty, for `Pull up` to fill.
@@ -3923,7 +4193,7 @@ index 0000000..4fe299d
 +pub(super) const EXTRACT_SUPERCLASS: &str = "semadex.extractSuperclass";
 +const STALE: &str = "the class changed since this was offered";
 +
-+type Span = (usize, usize);
++pub(super) type Span = (usize, usize);
 +
 +fn bounds(span: mago_span::Span) -> Span {
 +    (span.start.offset as usize, span.end.offset as usize)
@@ -3943,12 +4213,12 @@ index 0000000..4fe299d
 +}
 +
 +/// What the selection holds, and the class around it.
-+struct Site {
-+    class_name: String,
-+    name_start: usize,
++pub(super) struct Site {
++    pub(super) class_name: String,
++    pub(super) name_start: usize,
 +    /// The class with its docblock and attributes.
-+    class: Span,
-+    docblock: Option<Span>,
++    pub(super) class: Span,
++    pub(super) docblock: Option<Span>,
 +    /// The name of the parent class, or where `extends` goes.
 +    parent: Span,
 +    has_parent: bool,
@@ -3994,7 +4264,7 @@ index 0000000..4fe299d
 +    (start, end)
 +}
 +
-+fn site_at(program: &Program<'_>, content: &str, (start, end): Span) -> Option<Site> {
++pub(super) fn site_at(program: &Program<'_>, content: &str, (start, end): Span) -> Option<Site> {
 +    let path = path_to(program, (start as u32, end as u32));
 +    let index = path.iter().rposition(|n| matches!(n, Node::Class(_)))?;
 +    let Node::Class(class) = path[index] else { return None };
@@ -4137,7 +4407,7 @@ index 0000000..4fe299d
 +}
 +
 +/// Whether `word` stands in `text` as a whole name.
-+fn names(text: &str, word: &str) -> bool {
++pub(super) fn names(text: &str, word: &str) -> bool {
 +    let part = |c: char| c.is_alphanumeric() || c == '_';
 +    text.match_indices(word).any(|(i, _)| {
 +        !text[..i].chars().next_back().is_some_and(part) && !text[i + word.len()..].chars().next().is_some_and(part)
@@ -4145,7 +4415,7 @@ index 0000000..4fe299d
 +}
 +
 +/// The names a docblock declares: templates and aliases of types.
-+fn declared_in(docblock: &str) -> Vec<&str> {
++pub(super) fn declared_in(docblock: &str) -> Vec<&str> {
 +    let mut out = Vec::new();
 +    for line in docblock.lines() {
 +        let mut words = line.trim_start_matches([' ', '\t', '/', '*']).split_whitespace();
@@ -4315,6 +4585,20 @@ index 0000000..4fe299d
 +        }
 +        edits.extend(gone.into_iter().map(|s| (s, String::new())));
 +
++        self.put_beside(uri, content, &site, name, &declaration, edits)
++    }
++
++    /// The edit that puts a new class in its place and changes the old one.
++    pub(super) fn put_beside(
++        &self,
++        uri: &str,
++        content: &str,
++        site: &Site,
++        name: &str,
++        declaration: &str,
++        mut edits: Vec<(Span, String)>,
++    ) -> Result<WorkspaceEdit, String> {
++        let class_line = content[..site.class.0].rfind('\n').map_or(0, |i| i + 1);
 +        let url = crate::util::parse_url(uri).ok_or(STALE)?;
 +        let newline = |text: String| if content.contains("\r\n") { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text };
 +        let text_edits = |edits: Vec<(Span, String)>| {
@@ -4333,15 +4617,15 @@ index 0000000..4fe299d
 +            if let Some(namespace) = site.namespace.as_ref().filter(|n| !n.is_empty()) {
 +                head.push_str(&format!("namespace {namespace};\n\n"));
 +            }
-+            let used: Vec<&str> = site.uses.iter().map(|&(s, e)| &content[s..e]).filter(|u| imports_for(u, &declaration)).collect();
++            let used: Vec<&str> = site.uses.iter().map(|&(s, e)| &content[s..e]).filter(|u| imports_for(u, declaration)).collect();
 +            if !used.is_empty() {
 +                head.push_str(&format!("{}\n\n", used.join("\n")));
 +            }
 +            let file = url.join(&format!("{name}.php")).map_err(|_| STALE)?;
 +            if crate::util::uri_to_path(file.as_str()).is_some_and(|p| p.exists()) {
-+                return refuse(format!("there is a file `{name}.php`"));
++                return Err(format!("there is a file `{name}.php`"));
 +            }
-+            return Ok(super::create_file_edit(file, newline(head + &declaration), vec![(url, text_edits(edits))]));
++            return Ok(super::create_file_edit(file, newline(head + declaration), vec![(url, text_edits(edits))]));
 +        }
 +        edits.push(((class_line, class_line), newline(format!("{declaration}\n"))));
 +        Ok(super::multi_file_edit([(url, text_edits(edits))].into()))
@@ -5844,7 +6128,7 @@ index 0000000..aa213fb
 +    }
 +}
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..b5fe52f 100644
+index a8787d0..2c0aca5 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
 @@ -126,6 +126,9 @@ mod convert_to_closure;
@@ -5865,7 +6149,11 @@ index a8787d0..b5fe52f 100644
  mod extract_variable;
  mod fix_class_case;
  mod fix_class_name;
-@@ -151,9 +155,12 @@ pub(crate) mod naming;
+@@ -148,12 +152,16 @@ mod inline_method;
+ mod inline_variable;
+ mod mago;
+ pub(crate) mod naming;
++mod new_interface;
  mod parent_call_fixes;
  pub(crate) mod phpstan;
  mod promote_constructor_param;
@@ -5878,6 +6166,158 @@ index a8787d0..b5fe52f 100644
  mod remove_unused_import;
  mod remove_unused_member;
  mod replace_deprecated;
+@@ -162,6 +170,7 @@ mod simplify_null;
+ mod sort_use_statements;
+ mod update_docblock;
+ pub(crate) mod use_line_deletion;
++mod visibility;
+ pub(crate) use use_line_deletion::{build_line_deletion_edit, range_touches_use_import};
+ 
+ mod dispatch;
+diff --git a/src/code_actions/new_interface.rs b/src/code_actions/new_interface.rs
+new file mode 100644
+index 0000000..9daab52
+--- /dev/null
++++ b/src/code_actions/new_interface.rs
+@@ -0,0 +1,138 @@
++//! The interface that **Extract interface** writes: the signatures as they are in the class, with the
++//! imports they need, where Composer finds it.
++
++use mago_span::HasSpan;
++use mago_syntax::cst::modifier::Modifier;
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::CodeActionData;
++use super::extract_superclass::{Site, Span, declared_in, names, site_at};
++use super::extract_variable::path_to;
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::parser::{walk_nodes, with_parsed_program};
++use crate::symbol_map::docblock::get_docblock_text_with_offset;
++use crate::text_position::position_to_byte_offset;
++
++pub(super) const EXTRACT_INTERFACE: &str = "refactor.extractInterface";
++const STALE: &str = "the class changed since this was offered";
++
++/// The class, and what the interface says of it.
++struct Found {
++    site: Site,
++    body: String,
++    /// Where another interface goes in the declaration, and what goes there before its name.
++    implements: (usize, &'static str),
++}
++
++fn bounds(span: mago_span::Span) -> Span {
++    (span.start.offset as usize, span.end.offset as usize)
++}
++
++/// The text of a signature, with the class's name for `self` and its parent's for `parent`: in the
++/// interface both would mean something else.
++fn signature(content: &str, method: &Method<'_>, class: &str, parent: &str) -> String {
++    let end = method.return_type_hint.as_ref().map_or(method.parameter_list.span(), HasSpan::span);
++    let (start, end) = (bounds(method.function.span).0, bounds(end).1);
++    let mut changes: Vec<(Span, &str)> = Vec::new();
++    let mut see = |node: Node<'_, '_>| {
++        match node {
++            Node::Hint(Hint::Self_(k)) | Node::Expression(Expression::Self_(k)) => changes.push((bounds(k.span), class)),
++            Node::Hint(Hint::Parent(k)) | Node::Expression(Expression::Parent(k)) => changes.push((bounds(k.span), parent)),
++            _ => {}
++        }
++        true
++    };
++    walk_nodes(Node::FunctionLikeParameterList(&method.parameter_list), &mut see);
++    if let Some(hint) = &method.return_type_hint {
++        walk_nodes(Node::FunctionLikeReturnTypeHint(hint), &mut see);
++    }
++    changes.sort_unstable();
++    changes.dedup();
++    let mut text = String::new();
++    let mut at = start;
++    for ((s, e), new) in changes {
++        text.push_str(&content[at..s]);
++        text.push_str(new);
++        at = e;
++    }
++    text + &content[at..end]
++}
++
++fn found_at(program: &Program<'_>, content: &str, offset: usize) -> Option<Found> {
++    let path = path_to(program, (offset as u32, offset as u32));
++    let Node::Class(class) = path.iter().rfind(|n| matches!(n, Node::Class(_)))? else { return None };
++    let at = bounds(class.name.span).0;
++    let site = site_at(program, content, (at, at))?;
++    let parent = class.extends.as_ref().and_then(|e| e.types.iter().next()).map_or("parent", |t| bytes_to_str(t.value()));
++    let mut body = String::new();
++    for member in class.members.iter() {
++        let ClassLikeMember::Method(m) = member else { continue };
++        let hidden = m.modifiers.iter().any(|m| matches!(m, Modifier::Private(_) | Modifier::Protected(_)));
++        if hidden || [b"__construct".as_slice(), b"__destruct"].iter().any(|n| m.name.value.eq_ignore_ascii_case(n)) {
++            continue;
++        }
++        let docblock = get_docblock_text_with_offset(program.trivia.as_slice(), content, member);
++        let from = docblock.as_ref().map_or(bounds(m.span()).0, |d| d.1 as usize);
++        let margin = &content[content[..from].rfind('\n').map_or(0, |i| i + 1)..from];
++        let margin = if margin.trim().is_empty() { margin } else { "    " };
++        if !body.is_empty() {
++            body.push('\n');
++        }
++        if let Some((text, _)) = docblock {
++            body.push_str(&format!("{margin}{text}\n"));
++        }
++        let word = if m.modifiers.iter().any(|m| matches!(m, Modifier::Static(_))) { "static " } else { "" };
++        body.push_str(&format!("{margin}public {word}{};\n", signature(content, m, &site.class_name, parent)));
++    }
++    let implements = match &class.implements {
++        Some(i) => (bounds(i.span()).1, ", "),
++        None => (class.extends.as_ref().map_or(bounds(class.name.span).1, |e| bounds(e.span()).1), " implements "),
++    };
++    Some(Found { site, body, implements })
++}
++
++/// The lines of the class's docblock that declare a template the interface uses.
++fn templates(content: &str, docblock: Span, body: &str) -> Vec<String> {
++    let lines = content[docblock.0..docblock.1].lines().map(|l| l.trim_start_matches([' ', '\t', '/', '*']).trim_end().trim_end_matches("*/").trim_end());
++    lines.filter(|l| l.starts_with('@') && l.contains("template") && declared_in(l).iter().any(|w| names(body, w))).map(str::to_owned).collect()
++}
++
++impl Backend {
++    pub(super) fn extract_interface_edit(&self, data: &CodeActionData, content: &str, name: &str) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let offset = position_to_byte_offset(content, data.range.start);
++        let Found { site, body, implements } = with_parsed_program(content, "extract_interface", |p, text| found_at(p, text, offset)).ok_or(STALE)?;
++        let refuse = |why: String| Err(format!("no interface was extracted: {why}"));
++        let suggested = format!("{}Interface", site.class_name);
++        let name = if name.trim().is_empty() { &suggested } else { name.trim() };
++        let letter = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
++        if !name.starts_with(letter) || !name.chars().all(|c| letter(c) || c.is_ascii_digit()) {
++            return refuse(format!("`{name}` is no name for an interface"));
++        }
++        if body.is_empty() {
++            return refuse(format!("`{}` has no public method of its own", site.class_name));
++        }
++        self.declared_once(uri, site.name_start)?;
++        let ctx = self.file_context_at(uri, site.name_start as u32);
++        let space = ctx.namespace.as_deref().map(|n| format!("{n}\\")).unwrap_or_default();
++        let imported = ctx.use_map.keys().any(|alias| alias.eq_ignore_ascii_case(name));
++        if imported || self.find_or_load_class(&format!("{space}{name}")).is_some() {
++            return refuse(format!("`{name}` is taken"));
++        }
++        let line = content[..site.class.0].rfind('\n').map_or(0, |i| i + 1);
++        let indent = &content[line..site.class.0];
++        let indent = if indent.trim().is_empty() { indent } else { "" };
++        let told = site.docblock.map(|d| templates(content, d, &body)).unwrap_or_default();
++        let docblock = if told.is_empty() {
++            String::new()
++        } else {
++            let lines: String = told.iter().map(|l| format!("{indent} * {l}\n")).collect();
++            format!("{indent}/**\n{lines}{indent} */\n")
++        };
++        let declaration = format!("{docblock}{indent}interface {name}\n{indent}{{\n{body}{indent}}}\n");
++        let edits = vec![((implements.0, implements.0), format!("{}{name}", implements.1))];
++        self.put_beside(uri, content, &site, name, &declaration, edits)
++    }
++}
 diff --git a/src/code_actions/pull_up_method.rs b/src/code_actions/pull_up_method.rs
 index 2447f1f..0a257d0 100644
 --- a/src/code_actions/pull_up_method.rs
@@ -7804,10 +8244,10 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..d35e2e8
+index 0000000..17dc2ac
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,811 @@
+@@ -0,0 +1,808 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -7946,6 +8386,9 @@ index 0000000..d35e2e8
 +                data.extra["signature"] = raw["newName"].clone();
 +                Some(self.remove_parameter_edit(&data).map_err(|e| format!("the signature was not changed: {e}")))
 +            }
++            super::new_interface::EXTRACT_INTERFACE => {
++                Some(self.extract_interface_edit(&data, &content, raw["newName"].as_str().unwrap_or("")))
++            }
 +            kind if takes_a_name(kind) => {
 +                let name = raw["newName"].as_str().unwrap_or("").trim().trim_start_matches('$');
 +                Some(if name.is_empty() {
@@ -7958,6 +8401,7 @@ index 0000000..d35e2e8
 +            super::extract_superclass::EXTRACT_SUPERCLASS => {
 +                Some(self.extract_superclass_edit(&data, &content, raw["newName"].as_str().unwrap_or("")))
 +            }
++            super::visibility::CHANGE_VISIBILITY => Some(self.visibility_edit(&data, &content)),
 +            super::encapsulate::ENCAPSULATE => Some(self.encapsulate_edit(&data, &content)),
 +            super::make_static::MAKE_STATIC => Some(self.make_static_edit(&data, &content)),
 +            super::introduce_parameter::INTRODUCE_PARAMETER => {
@@ -7980,7 +8424,6 @@ index 0000000..d35e2e8
 +    fn extract(&self, data: &CodeActionData, content: &str) -> Option<WorkspaceEdit> {
 +        match data.action_kind.as_str() {
 +            "refactor.extractFunction" => self.resolve_extract_function(data, content),
-+            "refactor.extractInterface" => self.resolve_extract_interface(data, content),
 +            "refactor.extractConstant" | "refactor.extractConstantAll" => self.resolve_extract_constant(data, content),
 +            _ => self.resolve_extract_variable(data, content),
 +        }
@@ -8005,12 +8448,6 @@ index 0000000..d35e2e8
 +            };
 +            if has(class) || parents.iter().any(|c| has(c)) {
 +                return taken();
-+            }
-+            if kind == "refactor.extractInterface" {
-+                let space = ctx.namespace.as_deref().map(|n| format!("{n}\\")).unwrap_or_default();
-+                if loader(Fqn::new(&format!("{space}{name}"))).is_some() {
-+                    return taken();
-+                }
 +            }
 +        }
 +        if kind == "refactor.extractVariable" && name == "this" {
@@ -8619,6 +9056,249 @@ index 0000000..d35e2e8
 +    }
 +    count == 1
 +}
+diff --git a/src/code_actions/visibility.rs b/src/code_actions/visibility.rs
+new file mode 100644
+index 0000000..cf97aa5
+--- /dev/null
++++ b/src/code_actions/visibility.rs
+@@ -0,0 +1,237 @@
++//! **Make public / protected / private** when it is applied: refused where something that uses the
++//! member could not do so any more.
++
++use mago_span::HasSpan;
++use mago_syntax::cst::class_like::property::Property;
++use mago_syntax::cst::modifier::Modifier;
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::CodeActionData;
++use super::extract_variable::path_to;
++use super::semadex::is_whole_string;
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
++use crate::inheritance::{supertypes, used_traits_deep};
++use crate::parser::with_parsed_program;
++use crate::text_position::{offset_to_position, position_to_byte_offset};
++use crate::types::{ClassInfo, ClassLikeKind, Visibility};
++
++pub(super) const CHANGE_VISIBILITY: &str = "refactor.changeVisibility";
++const STALE: &str = "the class changed since this was offered";
++
++#[derive(Clone, Copy, PartialEq)]
++enum What {
++    Method,
++    Property,
++    Constant,
++}
++
++/// The declaration with the keyword.
++struct Changed {
++    what: What,
++    /// Each name it declares, and where.
++    names: Vec<(String, usize)>,
++    /// What it is besides, and `private` can't be together with.
++    fixed: Option<&'static str>,
++}
++
++fn changed_at(program: &Program<'_>, at: usize) -> Option<Changed> {
++    let path = path_to(program, (at as u32, at as u32 + 1));
++    let start = |s: mago_span::Span| s.start.offset as usize;
++    let fixed = |modifiers: &Sequence<'_, Modifier<'_>>| {
++        modifiers.iter().find_map(|m| match m {
++            Modifier::Abstract(_) => Some("abstract"),
++            Modifier::Final(_) => Some("final"),
++            Modifier::ProtectedSet(_) => Some("protected(set)"),
++            Modifier::PublicSet(_) => Some("public(set)"),
++            _ => None,
++        })
++    };
++    let property = |v: &DirectVariable<'_>| (bytes_to_str(v.name).trim_start_matches('$').to_owned(), start(v.span()));
++    path.iter().rev().find_map(|node| match node {
++        Node::FunctionLikeParameter(p) if p.is_promoted_property() => {
++            Some(Changed { what: What::Property, names: vec![property(&p.variable)], fixed: fixed(&p.modifiers) })
++        }
++        Node::Method(m) => Some(Changed {
++            what: What::Method,
++            names: vec![(bytes_to_str(m.name.value).to_owned(), start(m.name.span))],
++            fixed: fixed(&m.modifiers),
++        }),
++        Node::Property(Property::Plain(p)) => {
++            let names = p.items.iter().map(|i| property(i.variable())).collect();
++            Some(Changed { what: What::Property, names, fixed: fixed(&p.modifiers) })
++        }
++        Node::Property(Property::Hooked(p)) => {
++            Some(Changed { what: What::Property, names: vec![property(p.item.variable())], fixed: fixed(&p.modifiers) })
++        }
++        Node::ClassLikeConstant(c) => Some(Changed {
++            what: What::Constant,
++            names: c.items.iter().map(|i| (bytes_to_str(i.name.value).to_owned(), start(i.name.span))).collect(),
++            fixed: fixed(&c.modifiers),
++        }),
++        _ => None,
++    })
++}
++
++fn level(v: &str) -> u8 {
++    match v {
++        "public" => 2,
++        "protected" => 1,
++        _ => 0,
++    }
++}
++
++fn level_of(v: Visibility) -> u8 {
++    match v {
++        Visibility::Public => 2,
++        Visibility::Protected => 1,
++        Visibility::Private => 0,
++    }
++}
++
++impl Backend {
++    pub(super) fn visibility_edit(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
++        let edit = self.resolve_change_visibility(data, content).ok_or(STALE)?;
++        let wanted = data.extra["target_visibility"].as_str().ok_or(STALE)?;
++        let start = data.extra["vis_start"].as_u64().ok_or(STALE)? as usize;
++        let end = data.extra["vis_end"].as_u64().ok_or(STALE)? as usize;
++        let changed = with_parsed_program(content, "visibility", |p, _| changed_at(p, start)).ok_or(STALE)?;
++        let class = self.class_at_offset(&data.uri, start as u32).ok_or(STALE)?;
++        for (name, at) in &changed.names {
++            let shown = match changed.what {
++                What::Method => format!("{name}()"),
++                What::Property => format!("${name}"),
++                What::Constant => name.clone(),
++            };
++            let problem = if level(wanted) > level(&content[start..end]) {
++                self.lower_below(&class, changed.what, name, level(wanted))
++            } else {
++                self.cannot_hide(&data.uri, content, &class, &changed, name, *at, wanted)
++            };
++            if let Some(why) = problem {
++                return Err(format!("`{shown}` was not made {wanted}: {why}"));
++            }
++        }
++        Ok(edit)
++    }
++
++    fn below(&self, class: &ClassInfo, uri: &str) -> Vec<std::sync::Arc<ClassInfo>> {
++        let ctx = self.file_context(uri);
++        let own = class.fqn();
++        self.find_implementors(crate::util::short_name(&own), &own, &self.resolved_class_loader(&ctx), true, false, false)
++    }
++
++    /// A class below that has the member with less than `level`, which PHP refuses.
++    fn lower_below(&self, class: &ClassInfo, what: What, name: &str, level: u8) -> Option<String> {
++        let uri = self.class_declaration_uri(&class.fqn())?;
++        self.below(class, &uri).iter().find_map(|c| {
++            let has = match what {
++                What::Method => c.methods.iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.visibility),
++                What::Property => c.properties.iter().find(|p| p.name == name).map(|p| p.visibility),
++                What::Constant => c.constants.iter().find(|p| p.name == name).map(|p| p.visibility),
++            }?;
++            (level_of(has) < level).then(|| format!("`{}` overrides it and is less visible", c.name))
++        })
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn cannot_hide(&self, uri: &str, content: &str, class: &ClassInfo, changed: &Changed, name: &str, at: usize, wanted: &str) -> Option<String> {
++        let private = wanted == "private";
++        if class.kind == ClassLikeKind::Interface {
++            return Some("all of an interface is public".into());
++        }
++        if let Some(word) = changed.fixed.filter(|_| private) {
++            return Some(format!("what is `{word}` can't be private"));
++        }
++        let method = changed.what == What::Method;
++        let own_life = ["__construct", "__destruct", "__clone"].iter().any(|n| n.eq_ignore_ascii_case(name));
++        if method && name.starts_with("__") && !own_life {
++            return Some("PHP calls it by itself, and only a public one".into());
++        }
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        if method && (name.starts_with("test") || names_a_provider(content, name)) {
++            let test = supertypes(class, &loader).iter().any(|(_, c)| c.fqn().eq_ignore_ascii_case("PHPUnit\\Framework\\TestCase"));
++            if test || names_a_provider(content, name) {
++                return Some("PHPUnit calls it".into());
++            }
++        }
++        let own = class.fqn();
++        let same = |c: &ClassInfo| c.fqn().eq_ignore_ascii_case(&own);
++        // Whether code inside this class may use the member.
++        let may = |c: &ClassInfo| {
++            let users = |c: &ClassInfo| {
++                same(c) || class.kind == ClassLikeKind::Trait && used_traits_deep(&c.used_traits, &loader).iter().any(|(_, t)| same(t))
++            };
++            users(c)
++                || !private
++                    && (supertypes(c, &loader).iter().any(|(_, s)| users(s)) || supertypes(class, &loader).iter().any(|(_, s)| s.fqn().eq_ignore_ascii_case(&c.fqn())))
++        };
++        let blocks = |at_uri: &str, offset: usize| !self.class_at_offset(at_uri, offset as u32).is_some_and(|c| may(&c));
++        let mut used: Vec<(String, u32)> = Vec::new();
++        for l in self.find_references(uri, content, offset_to_position(content, at), true).unwrap_or_default() {
++            let at_uri = l.uri.as_str();
++            let Some(text) = self.get_file_content(at_uri) else { continue };
++            let offset = position_to_byte_offset(&text, l.range.start);
++            let line = text[..offset].rfind('\n').map_or(0, |i| i + 1);
++            let comment = text[line..offset].trim_start().starts_with(['*', '/', '#']) && !text[line..offset].contains("*/");
++            if !comment && blocks(at_uri, offset) {
++                used.push((at_uri.to_owned(), l.range.start.line + 1));
++            }
++        }
++        if method && own_life && name.eq_ignore_ascii_case("__construct") {
++            used.extend(self.made_below(class, uri, private));
++        }
++        for m in self.missed_usages(class, name, method) {
++            if blocks(&m.uri, m.offset) {
++                used.push((m.uri, m.line));
++            }
++        }
++        if method {
++            // `[$object, 'name']`, where the type of the object isn't known.
++            for at_uri in self.indexed_uris().into_iter().filter(|u| self.is_editable_uri(u)) {
++                let Some(text) = self.get_file_content(&at_uri) else { continue };
++                for (i, _) in text.match_indices(name) {
++                    let callable = || {
++                        let before = text[..i - 1].trim_end();
++                        before.ends_with(',') && text[i + name.len() + 1..].trim_start().starts_with([']', ')'])
++                    };
++                    if is_whole_string(&text, i, i + name.len()) && callable() && blocks(&at_uri, i) {
++                        used.push((at_uri.clone(), text[..i].matches('\n').count() as u32 + 1));
++                    }
++                }
++            }
++        }
++        used.sort();
++        used.dedup();
++        (!used.is_empty()).then(|| format!("it is used, or may be, at {}", self.listed(&used)))
++    }
++
++    /// The classes below without a constructor of their own, when this one becomes private: nobody
++    /// could make an object of them.
++    fn made_below(&self, class: &ClassInfo, uri: &str, private: bool) -> Vec<(String, u32)> {
++        if !private {
++            return Vec::new();
++        }
++        let has = |c: &ClassInfo| c.methods.iter().any(|m| m.name.eq_ignore_ascii_case("__construct"));
++        let below = self.below(class, uri);
++        let places = below.iter().filter(|c| !has(c)).filter_map(|c| {
++            let uri = self.class_declaration_uri(&c.fqn())?;
++            let text = self.get_file_content(&uri)?;
++            let line = text.get(..c.start_offset as usize)?.matches('\n').count() as u32 + 1;
++            Some((uri, line))
++        });
++        places.collect()
++    }
++}
++
++/// Whether a comment or an attribute names the method as one that gives a test its data.
++fn names_a_provider(content: &str, name: &str) -> bool {
++    content.contains("rovider")
++        && content.match_indices(name).any(|(i, _)| {
++            let before = content[..i].trim_end_matches(['\'', '"', '(', ' ']);
++            let whole = !content[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
++            whole && (before.ends_with("@dataProvider") || before.ends_with("DataProvider"))
++        })
++}
 diff --git a/src/completion/expected_values.rs b/src/completion/expected_values.rs
 index efb65d4..66e4de9 100644
 --- a/src/completion/expected_values.rs
@@ -8779,6 +9459,89 @@ index c8b9399..f182dbf 100644
          let line_idx = position.line as usize;
          let mut result = String::with_capacity(content.len() + 2);
  
+diff --git a/src/definition/global_symbols.rs b/src/definition/global_symbols.rs
+index b1b4770..f922da5 100644
+--- a/src/definition/global_symbols.rs
++++ b/src/definition/global_symbols.rs
+@@ -9,6 +9,7 @@ use tower_lsp_server::gen_lsp_types::Location;
+ use super::point_location;
+ use crate::Backend;
+ use crate::resolution::DefineSearch;
++use crate::semadex::{BuiltInKind, note_built_in};
+ 
+ impl Backend {
+     /// Resolve a standalone constant to its `define('NAME', …)` call or
+@@ -21,6 +22,13 @@ impl Backend {
+         let found = self.find_or_load_define(&candidates, DefineSearch::Exhaustive, |info| {
+             (info.file_uri.clone(), info.name_offset)
+         });
++        if found.as_ref().is_none_or(|(uri, _)| crate::stubs::is_embedded_stub_uri(uri))
++            && let Some(name) = candidates
++                .iter()
++                .find(|c| self.stub_constant_index.read().contains_key(**c))
++        {
++            note_built_in(BuiltInKind::Constant, name, None);
++        }
+         let (file_uri, name_offset) =
+             found.filter(|(file_uri, _)| !crate::stubs::is_embedded_stub_uri(file_uri))?;
+         self.stored_offset_location(&file_uri, name_offset)
+@@ -47,7 +55,7 @@ impl Backend {
+         };
+ 
+         // ── Step 1: Check global_functions (user code + cached stubs) ──
+-        let (_, file_uri, name_offset) = match find_function() {
++        let (name, file_uri, name_offset) = match find_function() {
+             Some(found) => found,
+             None => {
+                 // ── Step 2: Try embedded PHP stubs as fallback ──
+@@ -60,6 +68,7 @@ impl Backend {
+         };
+ 
+         if crate::stubs::is_embedded_stub_uri(&file_uri) {
++            note_built_in(BuiltInKind::Function, name, None);
+             return None;
+         }
+ 
+diff --git a/src/definition/member/mod.rs b/src/definition/member/mod.rs
+index e8e827b..771ce57 100644
+--- a/src/definition/member/mod.rs
++++ b/src/definition/member/mod.rs
+@@ -38,6 +38,7 @@ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use super::point_location;
+ use crate::Backend;
++use crate::semadex::{BuiltInKind, note_built_in};
+ use crate::class_lookup::{Fqn, ResolvedClassLoader};
+ use crate::laravel::{
+     extends_eloquent_model, is_accessor_or_mutator_method, where_property_method_to_column,
+@@ -617,6 +618,7 @@ impl Backend {
+         let (class_uri, class_content) =
+             self.find_class_file_content(declaring_fqn, uri, content)?;
+         if crate::stubs::is_embedded_stub_uri(&class_uri) {
++            note_built_in(BuiltInKind::Class, declaring_fqn, Some(search_name));
+             return None;
+         }
+         let member_position =
+diff --git a/src/definition/resolve.rs b/src/definition/resolve.rs
+index 3b6a483..e8ee46d 100644
+--- a/src/definition/resolve.rs
++++ b/src/definition/resolve.rs
+@@ -20,6 +20,7 @@ use tower_lsp_server::gen_lsp_types::*;
+ use super::member::{MemberAccessHint, MemberDefinitionCtx, MemberKind};
+ use super::{class_keyword_location, point_location};
+ use crate::Backend;
++use crate::semadex::{BuiltInKind, note_built_in};
+ use crate::class_lookup::find_class_by_fqn;
+ use crate::composer;
+ use crate::laravel;
+@@ -761,6 +762,7 @@ impl Backend {
+         target_uri: &str,
+     ) -> Option<Location> {
+         if crate::stubs::is_embedded_stub_uri(target_uri) {
++            note_built_in(BuiltInKind::Class, fqn, None);
+             return None;
+         }
+         // Look up classes from uri_classes_index first, then fall back
 diff --git a/src/definition/type_definition.rs b/src/definition/type_definition.rs
 index a4a155e..86e6e21 100644
 --- a/src/definition/type_definition.rs
@@ -8953,10 +9716,30 @@ index 4bbb319..5a0c15a 100644
          let Some(class) = loader(crate::class_lookup::Fqn::new(owner)) else {
              return false;
 diff --git a/src/diagnostics/collect.rs b/src/diagnostics/collect.rs
-index 369e276..be2fa6b 100644
+index 369e276..d322308 100644
 --- a/src/diagnostics/collect.rs
 +++ b/src/diagnostics/collect.rs
-@@ -657,6 +657,11 @@ impl Backend {
+@@ -185,18 +185,11 @@ static SLOW_COLLECTORS: &[SlowCollector] = &[
+         "enums",
+         Backend::collect_enum_error_diagnostics_with_context,
+     ),
+-    always(
+-        "incompatible_override",
+-        Backend::collect_incompatible_override_diagnostics_with_context,
+-    ),
++    // `overriding.rs` of the engine tells this.
+     always(
+         "incompatible_method_tag",
+         Backend::collect_incompatible_method_tag_diagnostics_with_context,
+     ),
+-    always(
+-        "invalid_override_attribute",
+-        Backend::collect_override_attribute_diagnostics_with_context,
+-    ),
+     always(
+         "invalid_phpunit_data_provider",
+         Backend::collect_data_provider_diagnostics_with_context,
+@@ -657,6 +650,11 @@ impl Backend {
                  Framework::Laravel => is_laravel,
                  Framework::StringKeys => has_string_keys,
              };
@@ -9115,6 +9898,20 @@ index 0ab32e6..bab25d9 100644
              pending_uris: Arc::new(Mutex::new(HashSet::new())),
              edits_awaiting_parse: Arc::new(Mutex::new(HashMap::new())),
              in_flight_uris: Arc::new(Mutex::new(HashSet::new())),
+diff --git a/src/diagnostics/string_conversions.rs b/src/diagnostics/string_conversions.rs
+index 5c045c0..53ad8ab 100644
+--- a/src/diagnostics/string_conversions.rs
++++ b/src/diagnostics/string_conversions.rs
+@@ -301,5 +301,9 @@ fn class_without_to_string(
+     }
+     let is_final = class.is_final || class.kind == ClassLikeKind::Enum;
+     let fqn = class.fqn();
++    // The extension converts its objects without such a method.
++    if fqn.trim_start_matches('\\').eq_ignore_ascii_case("GMP") {
++        return None;
++    }
+     Some((fqn.trim_start_matches('\\').to_string(), is_final))
+ }
 diff --git a/src/diagnostics/tests.rs b/src/diagnostics/tests.rs
 index 3f28181..da5255c 100644
 --- a/src/diagnostics/tests.rs
@@ -9210,7 +10007,7 @@ index 1356f04..4665e69 100644
          for (name, _) in nested {
              if name == ANY_VARIABLE {
 diff --git a/src/diagnostics/unknown_classes.rs b/src/diagnostics/unknown_classes.rs
-index 9805833..272ef27 100644
+index 9805833..efdcac5 100644
 --- a/src/diagnostics/unknown_classes.rs
 +++ b/src/diagnostics/unknown_classes.rs
 @@ -108,7 +108,7 @@ impl Backend {
@@ -9222,6 +10019,68 @@ index 9805833..272ef27 100644
              ) {
                  continue;
              }
+@@ -234,6 +234,20 @@ impl Backend {
+                 continue;
+             }
+ 
++            // ── Skip a constant in a docblock type ──────────────────────
++            // `@return T_ECHO|T_PRINT` lists values that have a name.
++            let in_a_comment = || {
++                let before = &content[..span.start as usize];
++                before.rfind("/*") > before.rfind("*/")
++            };
++            if in_a_comment()
++                && self
++                    .lookup_constant_written_in(ref_name, file_namespace.as_deref())
++                    .is_some()
++            {
++                continue;
++            }
++
+             // ── Name is unresolved — emit diagnostic ────────────────────
+             let range = match self.offset_range_to_lsp_range(
+                 uri,
+diff --git a/src/diagnostics/unknown_functions.rs b/src/diagnostics/unknown_functions.rs
+index 5c575b7..6166b17 100644
+--- a/src/diagnostics/unknown_functions.rs
++++ b/src/diagnostics/unknown_functions.rs
+@@ -143,6 +143,19 @@ impl Backend {
+                 continue;
+             }
+ 
++            // `@uses name()` in a class names a method of it.
++            let of_a_class = || {
++                let before = &content[..span.start as usize];
++                before.rfind("/*") > before.rfind("*/")
++                    && ctx.file.classes.iter().any(|class| {
++                        let methods = &class.methods;
++                        methods.iter().any(|m| m.name.eq_ignore_ascii_case(name))
++                    })
++            };
++            if of_a_class() {
++                continue;
++            }
++
+             // Skip spans on `use` statement lines.
+             if is_offset_in_ranges(span.start, &use_line_ranges) {
+                 continue;
+diff --git a/src/diagnostics/unknown_members/mod.rs b/src/diagnostics/unknown_members/mod.rs
+index e8091c3..9f25b1f 100644
+--- a/src/diagnostics/unknown_members/mod.rs
++++ b/src/diagnostics/unknown_members/mod.rs
+@@ -251,6 +251,12 @@ impl Backend {
+                 continue;
+             }
+ 
++            // `$a->{'some-name'}->b()`: no text stands for the object, and
++            // it is not the class around it.
++            if access.subject_text.trim().is_empty() {
++                continue;
++            }
++
+             // ── Look up or populate the subject cache ───────────────────
+             let cache_key = SubjectCacheKey::build(
+                 ctx,
 diff --git a/src/diagnostics/workspace.rs b/src/diagnostics/workspace.rs
 index 045bebe..52ac017 100644
 --- a/src/diagnostics/workspace.rs
@@ -9252,6 +10111,28 @@ index 045bebe..52ac017 100644
          let content = self.get_file_content(uri)?;
          // Blade files are diagnosed on their preprocessed virtual PHP
          // content (produced by `update_ast` during indexing).
+diff --git a/src/docblock/parser.rs b/src/docblock/parser.rs
+index b0793d2..bee4c6d 100644
+--- a/src/docblock/parser.rs
++++ b/src/docblock/parser.rs
+@@ -678,6 +678,17 @@ fn tag_value_info(value: &TagValue<'_>, docblock: &str, base_offset: u32) -> Tag
+                 .description
+                 .map(|d| source_text(docblock, base_offset, d.span));
+             match (type_text, value.variable) {
++                // The type of a property or an element, which says nothing
++                // about the variable: `@var string $row->name`.
++                (Some(_), Some(variable))
++                    if docblock
++                        .get((variable.span.end.offset.saturating_sub(base_offset)) as usize..)
++                        .is_some_and(|rest| {
++                            ["->", "?->", "[", "::"].iter().any(|s| rest.starts_with(s))
++                        }) =>
++                {
++                    typed!(None, None, description)
++                }
+                 // The grammar reads `@var $block Template` as the type
+                 // `$block` followed by prose. PhpStorm reads it as
+                 // `@var Template $block`, and Magento writes it that way
 diff --git a/src/file_state.rs b/src/file_state.rs
 index 6801bd7..a69dcfa 100644
 --- a/src/file_state.rs
@@ -9565,10 +10446,23 @@ index f3c34ec..04bda1a 100644
          }
          for uri in self.parsed_uris.read().iter() {
 diff --git a/src/indexing/stub_paths.rs b/src/indexing/stub_paths.rs
-index 327a10b..250500d 100644
+index 327a10b..b3a4a8e 100644
 --- a/src/indexing/stub_paths.rs
 +++ b/src/indexing/stub_paths.rs
-@@ -183,6 +183,7 @@ impl Backend {
+@@ -149,7 +149,11 @@ impl Backend {
+         let filters = self.index_filters();
+         for project in self.workspace.composer_projects.read().iter() {
+             for package in &project.stub_packages {
+-                if !paths.contains(package) && !filters.is_excluded_path(package, true) {
++                // The embedded copy holds the same and knows the versions apart.
++                if !paths.contains(package)
++                    && !filters.is_excluded_path(package, true)
++                    && !classmap_scanner::is_phpstorm_stubs_checkout(package)
++                {
+                     paths.push(package.clone());
+                 }
+             }
+@@ -183,6 +187,7 @@ impl Backend {
      /// the next time a lookup needs them. A no-op when there were no stub
      /// paths and still are none, which is the default.
      pub(crate) fn refresh_stub_paths(&self) {
@@ -9924,11 +10818,702 @@ index 6055ceb..19cef99 100644
      /// Whether `content`, the text of `uri`, may configure the database
      /// connection of a Doctrine project: a file of the project's own that
      /// calls `getConnection()`.  An installed package's connections are
+diff --git a/src/parser/parse_cache.rs b/src/parser/parse_cache.rs
+index ba0a2a4..40b1e08 100644
+--- a/src/parser/parse_cache.rs
++++ b/src/parser/parse_cache.rs
+@@ -122,6 +122,9 @@ struct CachedFile {
+     /// the guard that added it, whose lifetime keeps the borrowed text
+     /// alive and unchanged, so an address match here is a content match.
+     aliases: RefCell<Vec<(usize, usize)>>,
++    /// Other copies of the text that lookups came with, kept so that the
++    /// next lookup by one of them compares addresses.
++    copies: RefCell<Vec<Arc<String>>>,
+     /// How many live [`ParseCacheGuard`]s registered this file.  A pinned
+     /// file is not evicted: its guard's caller is still reading it, and
+     /// every lookup it makes would otherwise parse the file again.
+@@ -138,6 +141,7 @@ impl CachedFile {
+             docblock_type_names: std::cell::OnceCell::new(),
+             comments: std::cell::OnceCell::new(),
+             aliases: RefCell::new(Vec::new()),
++            copies: RefCell::new(Vec::new()),
+             pins: std::cell::Cell::new(0),
+         })
+     }
+@@ -148,6 +152,11 @@ impl CachedFile {
+         // for the whole of it.
+         std::ptr::eq(self.content.as_str(), content)
+             || self.aliases.borrow().contains(&text_address(content))
++            || self
++                .copies
++                .borrow()
++                .iter()
++                .any(|copy| std::ptr::eq(copy.as_str(), content))
+             || self.content.as_str() == content
+     }
+ 
+@@ -167,6 +176,39 @@ impl CachedFile {
+ /// it registered, least recently used first.
+ struct ParseCache {
+     files: Vec<Rc<CachedFile>>,
++    /// Files read from the disk during the pass, by URI, the latest last.
++    read: Vec<(String, Arc<String>)>,
++}
++
++/// How many files read from the disk a pass keeps.
++const MAX_READ_FILES: usize = 16;
++
++/// The text of the file at `uri`, which `read` gets from the disk when the
++/// active pass hasn't read it yet. A pass asks for the files around its own
++/// thousands of times.
++pub(crate) fn read_once(uri: &str, read: impl FnOnce() -> Option<String>) -> Option<Arc<String>> {
++    let known = PARSE_CACHE.with(|cell| {
++        let mut cache = cell.borrow_mut();
++        let files = &mut cache.as_mut()?.read;
++        let index = files.iter().rposition(|(known, _)| known == uri)?;
++        let file = files.remove(index);
++        let text = Arc::clone(&file.1);
++        files.push(file);
++        Some(text)
++    });
++    if known.is_some() {
++        return known;
++    }
++    let text = Arc::new(read()?);
++    PARSE_CACHE.with(|cell| {
++        if let Some(cache) = cell.borrow_mut().as_mut() {
++            if cache.read.len() == MAX_READ_FILES {
++                cache.read.remove(0);
++            }
++            cache.read.push((uri.to_string(), Arc::clone(&text)));
++        }
++    });
++    Some(text)
+ }
+ 
+ impl ParseCache {
+@@ -290,8 +332,20 @@ pub(crate) fn with_parse_cache(content: &str) -> ParseCacheGuard<'_> {
+ /// Every LSP request passes through here, so the copy would otherwise be
+ /// paid once per request whether or not anything goes on to parse.
+ pub(crate) fn with_parse_cache_arc(content: Arc<String>) -> ParseCacheGuard<'static> {
++    const MAX_COPIES: usize = 4;
+     let text = Arc::clone(&content);
+-    install_parse_cache(&text, move || content).0
++    let (guard, file) = install_parse_cache(&text, move || content);
++    let mut copies = file.copies.borrow_mut();
++    if !Arc::ptr_eq(&file.content, &text)
++        && !copies.iter().any(|copy| Arc::ptr_eq(copy, &text))
++    {
++        if copies.len() == MAX_COPIES {
++            copies.remove(0);
++        }
++        copies.push(text);
++    }
++    drop(copies);
++    guard
+ }
+ 
+ /// [`with_parse_cache_arc`] for `text` already parsed as `parsed`, which
+@@ -346,6 +400,7 @@ fn install_parse_cache<'a>(
+                 let file = CachedFile::new(to_arc());
+                 *cache = Some(ParseCache {
+                     files: vec![Rc::clone(&file)],
++                    read: Vec::new(),
+                 });
+                 (file, true)
+             }
+diff --git a/src/parser/stub_attributes.rs b/src/parser/stub_attributes.rs
+index 09612dc..394b2f2 100644
+--- a/src/parser/stub_attributes.rs
++++ b/src/parser/stub_attributes.rs
+@@ -146,7 +146,10 @@ pub(crate) fn is_param_available_for_version(
+     php_version: PhpVersion,
+ ) -> bool {
+     if let Some(avail) = extract_version_availability(&param.attribute_lists, ctx) {
+-        php_version.matches_range(avail.from, avail.to)
++        // What the stubs say of PHP 5 asks for arguments it didn't need.
++        php_version
++            .max(PhpVersion::new(7, 1))
++            .matches_range(avail.from, avail.to)
+     } else {
+         true
+     }
+diff --git a/src/php_type/components.rs b/src/php_type/components.rs
+index 0e00d1d..76d98f7 100644
+--- a/src/php_type/components.rs
++++ b/src/php_type/components.rs
+@@ -423,4 +423,14 @@ impl PhpType {
+             _ => None,
+         }
+     }
++
++    /// The TReturn type (4th generic parameter) of a `Generator`, which a
++    /// `yield from` over it evaluates to.
++    pub fn generator_return_type(&self) -> Option<&PhpType> {
++        match self.kind() {
++            TypeKind::Generic(g) if Self::short_name_of(&g.name) == "Generator" => g.args.get(3),
++            TypeKind::Nullable(inner) => inner.generator_return_type(),
++            _ => None,
++        }
++    }
+ }
+diff --git a/src/php_type/constructors.rs b/src/php_type/constructors.rs
+index 0fb609c..99c3f11 100644
+--- a/src/php_type/constructors.rs
++++ b/src/php_type/constructors.rs
+@@ -387,10 +387,22 @@ impl PhpType {
+         Self::union_with(members, ShapePass::Skip)
+     }
+ 
++    /// The shape a write leaves, or the general array it folds into once it
++    /// spells out too many values, as
++    /// [`union_of_written_shapes`](PhpType::union_of_written_shapes) does
++    /// for several.
++    pub(crate) fn folded_when_oversized(shape: PhpType) -> PhpType {
++        let mut members = vec![shape];
++        normalize::generalize_oversized_shapes(&mut members);
++        PhpType::union_of_joined_shapes(members)
++    }
++
+     fn union_with(mut members: Vec<PhpType>, shape_pass: ShapePass) -> PhpType {
+         if members.len() == 1 {
+             return members.pop().unwrap();
+         }
++        normalize::bound_spelled_literals(&mut members);
++        Self::bound_weight(&mut members);
+         normalize::share_list_keys(&mut members);
+         if normalize::absorb_non_empty_refinements(&mut members) && members.len() == 1 {
+             return members.into_iter().next().unwrap();
+diff --git a/src/php_type/intern.rs b/src/php_type/intern.rs
+index 2bd8be0..77b78a3 100644
+--- a/src/php_type/intern.rs
++++ b/src/php_type/intern.rs
+@@ -30,7 +30,159 @@ use std::sync::{Arc, Weak};
+ 
+ use parking_lot::RwLock;
+ 
+-use super::{PhpType, TypeKind};
++use super::{PhpType, TypeKind, is_array_like_name};
++
++/// An interned type, with what is asked of it so often that it is worked out
++/// once, from what its parts already know.
++pub(super) struct TypeNode {
++    pub(super) kind: TypeKind,
++    /// How many types it is written with, itself included, each counted as
++    /// often as it occurs.
++    pub(super) weight: u32,
++    /// The weight of the heaviest array that it is, or is one of.
++    pub(super) heaviest_array: u32,
++    /// Whether a [`TypeKind::Recursion`] occurs in it.
++    pub(super) holds_recursion: bool,
++}
++
++impl TypeNode {
++    fn new(kind: TypeKind) -> Self {
++        let mut holds_recursion = matches!(kind, TypeKind::Recursion(_));
++        let mut weight = 1u32;
++        kind.any_child(&mut |child| {
++            weight = weight.saturating_add(child.0.weight);
++            holds_recursion |= child.0.holds_recursion;
++            false
++        });
++        let heaviest_array = match &kind {
++            TypeKind::Union(members) => members
++                .iter()
++                .map(|member| member.0.heaviest_array)
++                .max()
++                .unwrap_or(0),
++            TypeKind::Nullable(inner) | TypeKind::Benevolent(inner) => inner.0.heaviest_array,
++            TypeKind::Named(_) => 0,
++            TypeKind::Generic(generic) if !is_array_like_name(&generic.name) => 0,
++            TypeKind::Generic(_)
++            | TypeKind::Array(_)
++            | TypeKind::ArrayShape(..)
++            | TypeKind::ListShape(_)
++            | TypeKind::NonEmptyShape(_)
++            | TypeKind::NextIndexShape(..)
++            | TypeKind::KeyedList(..)
++            | TypeKind::UnsealedShape(_) => weight,
++            _ => 0,
++        };
++        Self {
++            kind,
++            weight,
++            heaviest_array,
++            holds_recursion,
++        }
++    }
++}
++
++/// How heavy an array type may be before the arrays in it are only called
++/// arrays.
++///
++/// What a program keeps in one nested array over a few thousand lines, with
++/// a different part written on every path, is a type that grows by a factor
++/// with every join, and comparing two of those takes the product of their
++/// weights. Nobody reads such a type, and PHPStan gives up on it long before.
++const ARRAY_WEIGHT_LIMIT: u32 = 512;
++
++/// The heaviest array that stays spelled out in one past
++/// [`ARRAY_WEIGHT_LIMIT`].
++const NESTED_WEIGHT_LIMIT: u32 = 32;
++
++/// `kind`, or an array type that holds more general arrays when it is past
++/// [`ARRAY_WEIGHT_LIMIT`]. A long table of plain values stays as written.
++fn within_bounds(kind: TypeKind) -> TypeKind {
++    if !matches!(
++        kind,
++        TypeKind::ArrayShape(..) | TypeKind::Generic(_) | TypeKind::Array(_)
++    ) {
++        return kind;
++    }
++    let mut weight = 1u32;
++    kind.any_child(&mut |child| {
++        weight = weight.saturating_add(child.0.weight);
++        false
++    });
++    if weight <= ARRAY_WEIGHT_LIMIT {
++        return kind;
++    }
++    let bounded = |ty: &PhpType| ty.with_plain_arrays(NESTED_WEIGHT_LIMIT);
++    match kind {
++        TypeKind::ArrayShape(mut entries, order) => {
++            for entry in &mut entries {
++                entry.value_type = bounded(&entry.value_type);
++            }
++            TypeKind::ArrayShape(entries, order)
++        }
++        TypeKind::Generic(mut generic) => {
++            for arg in &mut generic.args {
++                *arg = bounded(arg);
++            }
++            TypeKind::Generic(generic)
++        }
++        TypeKind::Array(value) => TypeKind::Array(bounded(&value)),
++        other => other,
++    }
++}
++
++impl PhpType {
++    /// Whether a reference to a recursive type occurs in this one.
++    pub(super) fn holds_recursion(&self) -> bool {
++        self.0.holds_recursion
++    }
++
++    /// The alternatives of a union, the arrays among them called just
++    /// `array` when they are past [`ARRAY_WEIGHT_LIMIT`] together.
++    pub(super) fn bound_weight(members: &mut Vec<PhpType>) {
++        let weight = members
++            .iter()
++            .fold(0u32, |sum, member| sum.saturating_add(member.0.weight));
++        if members.len() < 2 || weight <= ARRAY_WEIGHT_LIMIT {
++            return;
++        }
++        let nested = |member: &PhpType| matches!(member.raw_kind(), TypeKind::Union(_));
++        while members.iter().any(nested) {
++            let inner = std::mem::take(members);
++            for member in inner {
++                match member.raw_kind() {
++                    TypeKind::Union(alternatives) => members.extend(alternatives.iter().cloned()),
++                    _ => members.push(member),
++                }
++            }
++        }
++        for member in members {
++            if member.0.heaviest_array > NESTED_WEIGHT_LIMIT {
++                *member = member.with_plain_arrays(NESTED_WEIGHT_LIMIT);
++            }
++        }
++    }
++
++    /// This type with each array it is one of called just `array` when it is
++    /// heavier than `limit`.
++    fn with_plain_arrays(&self, limit: u32) -> PhpType {
++        if self.0.heaviest_array <= limit {
++            return self.clone();
++        }
++        match self.raw_kind() {
++            TypeKind::Union(members) => PhpType::union(
++                members
++                    .iter()
++                    .map(|member| member.with_plain_arrays(limit))
++                    .collect(),
++            ),
++            TypeKind::Nullable(inner) => {
++                TypeKind::Nullable(inner.with_plain_arrays(limit)).into()
++            }
++            _ => PhpType::named(crate::atom::atom("array")),
++        }
++    }
++}
+ 
+ /// Number of independently locked shards. Interning happens on every
+ /// parse worker in parallel, so the table is sharded to keep the
+@@ -114,12 +266,12 @@ type Buckets = HashMap<u64, Bucket, BuildHasherDefault<PassThroughHasher>>;
+ /// The forms sharing one content hash.  Almost every hash has exactly one,
+ /// so that case is stored inline rather than as its own heap allocation.
+ enum Bucket {
+-    One(Weak<TypeKind>),
+-    Many(Vec<Weak<TypeKind>>),
++    One(Weak<TypeNode>),
++    Many(Vec<Weak<TypeNode>>),
+ }
+ 
+ impl Bucket {
+-    fn as_slice(&self) -> &[Weak<TypeKind>] {
++    fn as_slice(&self) -> &[Weak<TypeNode>] {
+         match self {
+             Bucket::One(weak) => std::slice::from_ref(weak),
+             Bucket::Many(weaks) => weaks,
+@@ -129,7 +281,7 @@ impl Bucket {
+     /// Store `weak`, reusing the slot of an entry whose handles are gone:
+     /// such entries hash to this same bucket forever, so the bucket would
+     /// otherwise keep growing.
+-    fn insert(&mut self, weak: Weak<TypeKind>) {
++    fn insert(&mut self, weak: Weak<TypeNode>) {
+         match self {
+             Bucket::One(slot) if slot.strong_count() == 0 => *slot = weak,
+             Bucket::One(slot) => {
+@@ -181,6 +333,7 @@ fn content_hash(kind: &TypeKind) -> u64 {
+ /// Return the canonical handle for `kind`, allocating only if this exact
+ /// form is not currently live anywhere.
+ pub(super) fn intern(kind: TypeKind) -> PhpType {
++    let kind = within_bounds(kind);
+     let hash = content_hash(&kind);
+     // Shard on middle bits. `hashbrown` picks a bucket from the low bits of
+     // the key and its control byte from the top seven, so taking the shard
+@@ -205,12 +358,12 @@ pub(super) fn intern(kind: TypeKind) -> PhpType {
+             if let Some(existing) = lookup(bucket.get().as_slice(), &kind) {
+                 return PhpType(existing);
+             }
+-            let interned = Arc::new(kind);
++            let interned = Arc::new(TypeNode::new(kind));
+             bucket.get_mut().insert(Arc::downgrade(&interned));
+             interned
+         }
+         Entry::Vacant(slot) => {
+-            let interned = Arc::new(kind);
++            let interned = Arc::new(TypeNode::new(kind));
+             slot.insert(Bucket::One(Arc::downgrade(&interned)));
+             interned
+         }
+@@ -225,11 +378,11 @@ pub(super) fn intern(kind: TypeKind) -> PhpType {
+ }
+ 
+ #[inline]
+-fn lookup(bucket: &[Weak<TypeKind>], kind: &TypeKind) -> Option<Arc<TypeKind>> {
++fn lookup(bucket: &[Weak<TypeNode>], kind: &TypeKind) -> Option<Arc<TypeNode>> {
+     bucket
+         .iter()
+         .filter_map(Weak::upgrade)
+-        .find(|candidate| **candidate == *kind)
++        .find(|candidate| candidate.kind == *kind)
+ }
+ 
+ /// Drop table entries whose last handle has been released, freeing both the
+diff --git a/src/php_type/mod.rs b/src/php_type/mod.rs
+index 39b61ab..d047df2 100644
+--- a/src/php_type/mod.rs
++++ b/src/php_type/mod.rs
+@@ -91,7 +91,7 @@ pub(crate) use subtype::*;
+ /// See `php_type/intern.rs` for why the table is refcounted rather than
+ /// leaked the way [`Atom`] is.
+ #[derive(Clone)]
+-pub struct PhpType(Arc<TypeKind>);
++pub struct PhpType(Arc<intern::TypeNode>);
+ 
+ impl PhpType {
+     /// The interned node this handle points at, with any
+@@ -120,22 +120,22 @@ impl PhpType {
+     /// holds is an instance of.  One without arguments stays itself.
+     #[inline]
+     pub fn kind(&self) -> &TypeKind {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::Benevolent(inner)
+             | TypeKind::ListShape(inner)
+             | TypeKind::NonEmptyShape(inner)
+             | TypeKind::NextIndexShape(inner, _)
+-            | TypeKind::KeyedList(inner, _) => &inner.0,
++            | TypeKind::KeyedList(inner, _) => &inner.0.kind,
+             TypeKind::TemplateParam(_, bound) => bound.kind(),
+-            TypeKind::UnsealedShape(unsealed) => &unsealed.widened.0,
++            TypeKind::UnsealedShape(unsealed) => &unsealed.widened.0.kind,
+             TypeKind::Recursive(recursive) => recursive.widened.kind(),
+-            TypeKind::ClassNameLiteral(class_string, _) => &class_string.0,
+-            TypeKind::EnumCase(enum_type, _) => &enum_type.0,
++            TypeKind::ClassNameLiteral(class_string, _) => &class_string.0.kind,
++            TypeKind::EnumCase(enum_type, _) => &enum_type.0.kind,
+             TypeKind::DqlBuilder(class, _)
+             | TypeKind::ExactClass(class)
+-            | TypeKind::OpenNever(class, _) => &class.0,
+-            TypeKind::Subtracted(base, _) => &base.0,
+-            TypeKind::StaticType(_, Some(class)) | TypeKind::ThisType(_, Some(class)) => &class.0,
++            | TypeKind::OpenNever(class, _) => &class.0.kind,
++            TypeKind::Subtracted(base, _) => &base.0.kind,
++            TypeKind::StaticType(_, Some(class)) | TypeKind::ThisType(_, Some(class)) => &class.0.kind,
+             kind => kind,
+         }
+     }
+@@ -144,7 +144,7 @@ impl PhpType {
+     /// [`ClassNameLiteral`](TypeKind::ClassNameLiteral).
+     #[inline]
+     pub fn as_class_name_literal(&self) -> Option<&str> {
+-        let TypeKind::ClassNameLiteral(class_string, _) = &*self.0 else {
++        let TypeKind::ClassNameLiteral(class_string, _) = &self.0.kind else {
+             return None;
+         };
+         match class_string.kind() {
+@@ -160,7 +160,7 @@ impl PhpType {
+     /// an [`EnumCase`](TypeKind::EnumCase).
+     #[inline]
+     pub fn as_enum_case(&self) -> Option<(&str, &str)> {
+-        let TypeKind::EnumCase(enum_type, case) = &*self.0 else {
++        let TypeKind::EnumCase(enum_type, case) = &self.0.kind else {
+             return None;
+         };
+         match enum_type.kind() {
+@@ -173,7 +173,7 @@ impl PhpType {
+     /// [`DqlBuilder`](TypeKind::DqlBuilder).
+     #[inline]
+     pub(crate) fn as_dql_builder(&self) -> Option<(&PhpType, &QueryBuilderState)> {
+-        let TypeKind::DqlBuilder(class, state) = &*self.0 else {
++        let TypeKind::DqlBuilder(class, state) = &self.0.kind else {
+             return None;
+         };
+         Some((class, state))
+@@ -184,11 +184,11 @@ impl PhpType {
+     /// Doctrine builder handling off every other call.
+     #[inline]
+     pub(crate) fn has_dql_builder(&self) -> bool {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::DqlBuilder(..) => true,
+             TypeKind::Union(members) => members
+                 .iter()
+-                .any(|member| matches!(&*member.0, TypeKind::DqlBuilder(..))),
++                .any(|member| matches!(&member.0.kind, TypeKind::DqlBuilder(..))),
+             _ => false,
+         }
+     }
+@@ -204,7 +204,7 @@ impl PhpType {
+     #[inline]
+     pub(crate) fn is_exact_value_marker(&self) -> bool {
+         matches!(
+-            &*self.0,
++            &self.0.kind,
+             TypeKind::ClassNameLiteral(..)
+                 | TypeKind::EnumCase(..)
+                 | TypeKind::DqlBuilder(..)
+@@ -219,7 +219,7 @@ impl PhpType {
+     #[inline]
+     pub(crate) fn is_late_bound_generic(&self) -> bool {
+         matches!(
+-            &*self.0,
++            &self.0.kind,
+             TypeKind::StaticType(_, Some(_)) | TypeKind::ThisType(_, Some(_))
+         )
+     }
+@@ -228,21 +228,21 @@ impl PhpType {
+     /// subclass: an [`ExactClass`](TypeKind::ExactClass).
+     #[inline]
+     pub fn is_exact_class(&self) -> bool {
+-        matches!(&*self.0, TypeKind::ExactClass(_))
++        matches!(&self.0.kind, TypeKind::ExactClass(_))
+     }
+ 
+     /// Whether this type is a `never` that only says nothing was there to
+     /// infer from: an [`OpenNever`](TypeKind::OpenNever).
+     #[inline]
+     pub(crate) fn is_open_never(&self) -> bool {
+-        matches!(&*self.0, TypeKind::OpenNever(..))
++        matches!(&self.0.kind, TypeKind::OpenNever(..))
+     }
+ 
+     /// The unsealed shape this type is, when it is a
+     /// [`UnsealedShape`](TypeKind::UnsealedShape).
+     #[inline]
+     pub fn as_unsealed_shape(&self) -> Option<&UnsealedShape> {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::UnsealedShape(unsealed) => Some(unsealed),
+             _ => None,
+         }
+@@ -252,7 +252,7 @@ impl PhpType {
+     /// [`Recursive`](TypeKind::Recursive).
+     #[inline]
+     pub fn as_recursive(&self) -> Option<&RecursiveType> {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::Recursive(recursive) => Some(recursive),
+             _ => None,
+         }
+@@ -262,7 +262,7 @@ impl PhpType {
+     /// when it is a [`TemplateParam`](TypeKind::TemplateParam).
+     #[inline]
+     pub fn as_template_param(&self) -> Option<(Atom, &PhpType)> {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::TemplateParam(name, bound) => Some((*name, bound)),
+             _ => None,
+         }
+@@ -275,14 +275,14 @@ impl PhpType {
+     /// across a rewrite.
+     #[inline]
+     pub(crate) fn raw_kind(&self) -> &TypeKind {
+-        &self.0
++        &self.0.kind
+     }
+ 
+     /// Whether this type carries PHPStan's `__benevolent<>` leniency
+     /// marker.
+     #[inline]
+     pub fn is_benevolent(&self) -> bool {
+-        matches!(&*self.0, TypeKind::Benevolent(_))
++        matches!(&self.0.kind, TypeKind::Benevolent(_))
+     }
+ 
+     /// `self`, tagged benevolent when `original` is: what a narrowing that
+@@ -315,7 +315,7 @@ impl PhpType {
+     /// This type without its leniency marker.
+     #[inline]
+     pub fn strip_benevolence(&self) -> PhpType {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::Benevolent(inner) => inner.clone(),
+             _ => self.clone(),
+         }
+@@ -365,7 +365,7 @@ impl Hash for PhpType {
+ /// `{:?}` logging.
+ impl fmt::Debug for PhpType {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        fmt::Debug::fmt(&*self.0, f)
++        fmt::Debug::fmt(&self.0.kind, f)
+     }
+ }
+ 
+diff --git a/src/php_type/normalize.rs b/src/php_type/normalize.rs
+index c7f3dd5..6b2fb50 100644
+--- a/src/php_type/normalize.rs
++++ b/src/php_type/normalize.rs
+@@ -1008,6 +1008,72 @@ pub(super) fn simplify_empty_string_union(types: &mut Vec<PhpType>) {
+     }
+ }
+ 
++/// How many ints, or strings, a union may spell out before only what they
++/// have in common is kept.
++///
++/// A generated parser reads its next state from a table of a thousand
++/// numbers, and every array that holds a state would hold all of them, to
++/// be compared one by one with those of each other array.
++const SPELLED_LITERALS_LIMIT: usize = 64;
++
++/// Replace the ints of a union that spells out more than
++/// [`SPELLED_LITERALS_LIMIT`] of them with the range they lie in, and the
++/// strings with the kind of string they are. Tells whether it did.
++pub(crate) fn bound_spelled_literals(members: &mut Vec<PhpType>) -> bool {
++    let spelled = |ty: &PhpType| match ty.kind() {
++        TypeKind::Union(inner) => inner.len(),
++        _ => 1,
++    };
++    if members.iter().map(spelled).sum::<usize>() <= SPELLED_LITERALS_LIMIT {
++        return false;
++    }
++    let mut ints: Vec<i64> = Vec::new();
++    let mut strings = 0;
++    let mut never_empty = true;
++    for member in members.iter().flat_map(|ty| ty.union_members()) {
++        match member.as_literal() {
++            Some(LiteralValue::Int(_)) => ints.extend(member.as_literal().and_then(LiteralValue::parse_i64)),
++            Some(text @ LiteralValue::String(_)) => {
++                strings += 1;
++                never_empty &= text.string_content().is_none_or(|text| !text.is_empty());
++            }
++            _ => {}
++        }
++    }
++    let ints_go = ints.len() > SPELLED_LITERALS_LIMIT;
++    let strings_go = strings > SPELLED_LITERALS_LIMIT;
++    if !ints_go && !strings_go {
++        return false;
++    }
++    let goes = |ty: &PhpType| match ty.as_literal() {
++        Some(literal @ LiteralValue::Int(_)) => ints_go && literal.parse_i64().is_some(),
++        Some(LiteralValue::String(_)) => strings_go,
++        _ => false,
++    };
++    let mut kept: Vec<PhpType> = Vec::new();
++    for member in std::mem::take(members) {
++        match member.kind() {
++            TypeKind::Union(inner) if inner.iter().any(goes) => {
++                kept.extend(inner.iter().filter(|ty| !goes(ty)).cloned());
++            }
++            _ if goes(&member) => {}
++            _ => kept.push(member),
++        }
++    }
++    if ints_go && let (Some(min), Some(max)) = (ints.iter().min(), ints.iter().max()) {
++        kept.push(PhpType::int_range(min.to_string(), max.to_string()));
++    }
++    if strings_go {
++        kept.push(if never_empty {
++            PhpType::non_empty_literal_string()
++        } else {
++            PhpType::literal_string()
++        });
++    }
++    *members = kept;
++    true
++}
++
+ /// How many entry values the array shapes of one join may spell out between
+ /// them, the shapes kept apart below them included (see
+ /// [`ShapeValueBudget`]), before they are folded into one general array
+@@ -1617,6 +1683,12 @@ pub(crate) fn absorb_subsumed_shapes(types: &mut Vec<PhpType>) {
+     crate::util::retain_by_mask(types, &keep);
+ }
+ 
++/// Whether a key is spelled `A::B`. Keys are short and asked about so often
++/// that a search made ready for long texts costs more than it saves.
++fn names_class_constant(key: &str) -> bool {
++    key.as_bytes().windows(2).any(|pair| pair == b"::")
++}
++
+ /// Whether the keys two sealed shapes spell out already show that every
+ /// array `narrower` describes is not one `wider` describes: `narrower` may
+ /// hold a key `wider` does not list, or lacks one `wider` requires.
+@@ -1635,7 +1707,7 @@ pub(crate) fn keys_rule_out_nesting(narrower: &[ShapeEntry], wider: &[ShapeEntry
+                 entry
+                     .key
+                     .as_deref()
+-                    .is_some_and(|key| !key.contains("::") && canonical_int_key(key).is_none())
++                    .is_some_and(|key| !names_class_constant(key) && canonical_int_key(key).is_none())
+             })
+     };
+     if !plain(narrower) || !plain(wider) {
 diff --git a/src/php_type/parse.rs b/src/php_type/parse.rs
-index 8583cb7..73f751c 100644
+index 8583cb7..c97d14f 100644
 --- a/src/php_type/parse.rs
 +++ b/src/php_type/parse.rs
-@@ -1420,6 +1420,10 @@ fn holds_no_array(ty: &PhpType) -> bool {
+@@ -222,6 +222,17 @@ pub(crate) fn literal_number_type(raw: String) -> PhpType {
+ }
+ 
+ pub(crate) fn parse_php_int_literal(raw: &str) -> Option<i64> {
++    // Nearly every one is a few decimal digits, and tables of them are
++    // compared entry by entry.
++    let digits = raw.strip_prefix('-').unwrap_or(raw).as_bytes();
++    if matches!(digits, [b'1'..=b'9', rest @ ..] if rest.len() < 18 && rest.iter().all(u8::is_ascii_digit))
++        || digits == b"0"
++    {
++        let value = digits
++            .iter()
++            .fold(0i64, |value, digit| value * 10 + i64::from(digit - b'0'));
++        return Some(if raw.starts_with('-') { -value } else { value });
++    }
+     let trimmed = raw.trim();
+     if trimmed.is_empty() {
+         return None;
+@@ -1420,6 +1431,10 @@ fn holds_no_array(ty: &PhpType) -> bool {
  /// a decimal integer with no sign on zero, no leading zeros, and no
  /// surrounding whitespace, within the platform integer range.
  pub(crate) fn is_canonical_int_key(key: &str) -> bool {
@@ -9939,11 +11524,81 @@ index 8583cb7..73f751c 100644
      let digits = key.strip_prefix('-').unwrap_or(key);
      !digits.is_empty()
          && digits.bytes().all(|b| b.is_ascii_digit())
+diff --git a/src/php_type/predicates.rs b/src/php_type/predicates.rs
+index 2e30312..0e2e171 100644
+--- a/src/php_type/predicates.rs
++++ b/src/php_type/predicates.rs
+@@ -419,7 +419,7 @@ impl PhpType {
+ 
+     /// The literal payload, if this is a [`TypeKind::Literal`].
+     pub fn as_literal(&self) -> Option<&LiteralValue> {
+-        if let TypeKind::ClassNameLiteral(_, literal) = &*self.0 {
++        if let TypeKind::ClassNameLiteral(_, literal) = &self.0.kind {
+             return literal.as_literal();
+         }
+         match self.kind() {
+diff --git a/src/php_type/recursive.rs b/src/php_type/recursive.rs
+index f6543a3..d217669 100644
+--- a/src/php_type/recursive.rs
++++ b/src/php_type/recursive.rs
+@@ -446,6 +446,9 @@ pub(super) fn substitute_recursion(ty: &PhpType, level: u32, replacement: &PhpTy
+ 
+ /// Whether `ty` refers to the recursive type `level` binders out.
+ fn refers_to(ty: &PhpType, level: u32) -> bool {
++    if !ty.holds_recursion() {
++        return false;
++    }
+     match ty.raw_kind() {
+         TypeKind::Recursion(n) => *n == level,
+         TypeKind::Recursive(recursive) => refers_to(&recursive.body, level + 1),
+diff --git a/src/php_type/subtracted.rs b/src/php_type/subtracted.rs
+index b47bbd0..caf71c3 100644
+--- a/src/php_type/subtracted.rs
++++ b/src/php_type/subtracted.rs
+@@ -29,7 +29,7 @@ impl PhpType {
+     /// [`Subtracted`](TypeKind::Subtracted) one.
+     #[inline]
+     pub fn subtracted_part(&self) -> Option<&PhpType> {
+-        match &*self.0 {
++        match &self.0.kind {
+             TypeKind::Subtracted(_, removed) => Some(removed),
+             _ => None,
+         }
 diff --git a/src/php_type/transform.rs b/src/php_type/transform.rs
-index e9d945e..e071fa3 100644
+index e9d945e..924aab1 100644
 --- a/src/php_type/transform.rs
 +++ b/src/php_type/transform.rs
-@@ -589,10 +589,63 @@ impl PhpType {
+@@ -336,11 +336,18 @@ impl PhpType {
+ 
+     /// Whether `test` holds for one of this type's immediate child types,
+     /// the ones [`map_children`](Self::map_children) maps.
++    pub(crate) fn any_child(&self, test: &mut dyn FnMut(&PhpType) -> bool) -> bool {
++        self.raw_kind().any_child(test)
++    }
++}
++
++impl TypeKind {
++    /// [`PhpType::any_child`].
+     pub(crate) fn any_child(&self, test: &mut dyn FnMut(&PhpType) -> bool) -> bool {
+         let entries = |entries: &[ShapeEntry], test: &mut dyn FnMut(&PhpType) -> bool| {
+             entries.iter().any(|entry| test(&entry.value_type))
+         };
+-        match self.raw_kind() {
++        match self {
+             TypeKind::Benevolent(inner)
+             | TypeKind::ClassNameLiteral(inner, _)
+             | TypeKind::EnumCase(inner, _)
+@@ -392,7 +399,9 @@ impl PhpType {
+             | TypeKind::Raw(_) => false,
+         }
+     }
++}
+ 
++impl PhpType {
+     /// This type with what each closure in it has for `$this` forgotten,
+     /// for text written where a type is declared or parsed again.
+     ///
+@@ -589,10 +598,63 @@ impl PhpType {
                      *order,
                  )
              }
@@ -10007,6 +11662,24 @@ index e9d945e..e071fa3 100644
      /// Return the short (unqualified) name from a potentially
      /// namespace-qualified type name. Returns only the part after the
      /// last `\`. Non-class types pass through unchanged.
+@@ -728,6 +790,17 @@ impl PhpType {
+         self.resolve_self_refs_bounded(class_name, parent_class)
+     }
+ 
++    /// What a hint means where it is written: `self` in a closure is the class
++    /// around the closure, whatever the function it is handed to belongs to.
++    pub(crate) fn written_in(self, class: Option<&crate::types::ClassInfo>) -> PhpType {
++        match class {
++            Some(class) if !class.name.is_empty() => {
++                self.resolve_self_refs(&class.fqn(), class.parent_class.as_deref())
++            }
++            _ => self,
++        }
++    }
++
+     /// Like [`resolve_self_refs`] but produces bounded static types:
+     /// `static` → [`StaticType(bound)`](TypeKind::StaticType),
+     /// `$this` → [`ThisType(bound)`](TypeKind::ThisType),
 diff --git a/src/phpstorm_meta.rs b/src/phpstorm_meta.rs
 new file mode 100644
 index 0000000..392a142
@@ -13045,16 +14718,16 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..b0d3c92
+index 0000000..d72f213
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,395 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
 +use std::sync::atomic::{AtomicUsize, Ordering};
 +
-+use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, Uri};
++use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, Position, Uri};
 +
 +use crate::Backend;
 +use crate::type_engine::resolver::LendsLoaders;
@@ -13077,7 +14750,64 @@ index 0000000..b0d3c92
 +    pub native: Vec<Diagnostic>,
 +}
 +
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BuiltInKind {
++    Class,
++    Function,
++    Constant,
++}
++
++/// Something PHP or an extension declares, and the embedded file that describes it.
++#[derive(Clone, Debug)]
++pub struct BuiltIn {
++    pub kind: BuiltInKind,
++    pub name: String,
++    /// The number of the file.
++    pub file: usize,
++    pub extension: &'static str,
++    pub source: &'static str,
++}
++
++thread_local! {
++    /// The first thing without a file that a search for a declaration came upon.
++    static CAME_UPON: std::cell::RefCell<Option<(BuiltInKind, String, Option<String>)>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// Takes note that something is declared by PHP or an extension, where no file can be named.
++pub(crate) fn note_built_in(kind: BuiltInKind, name: &str, member: Option<&str>) {
++    CAME_UPON.with_borrow_mut(|seen| {
++        seen.get_or_insert_with(|| (kind, name.to_owned(), member.map(str::to_owned)));
++    });
++}
++
 +impl Backend {
++    /// What PHP or an extension declares under the name at a position, or its type, with the
++    /// member that is meant.
++    pub fn built_in_at(
++        &self,
++        uri: &str,
++        position: Position,
++        its_type: bool,
++    ) -> Option<(BuiltIn, Option<String>)> {
++        CAME_UPON.take();
++        let found = self
++            .handle_with_position("built_in_at", uri, position, |content, at| {
++                if its_type {
++                    self.resolve_type_definition(uri, content, at)
++                } else {
++                    Some(self.resolve_definition(uri, content, at))
++                }
++            })
++            .ok()
++            .flatten();
++        let (kind, name, member) = CAME_UPON.take()?;
++        if found.is_some_and(|f: Vec<_>| !f.is_empty()) {
++            return None;
++        }
++        Some((self.built_in(kind, name.trim_start_matches('\\'))?, member))
++    }
++
 +    /// Waits until the project's settings are read and its files are indexed. `false` when the
 +    /// server shuts down first.
 +    pub async fn project_ready(&self) -> bool {
@@ -13159,6 +14889,67 @@ index 0000000..b0d3c92
 +        found.sort_by_key(|n| n.to_ascii_lowercase());
 +        found.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 +        found
++    }
++
++    /// What PHP and its extensions bring that has `query` in its last name, unless the project
++    /// declares the same.
++    pub fn built_ins_like(&self, query: &str) -> Vec<BuiltIn> {
++        let query = query.to_ascii_lowercase();
++        let query = query.rsplit('\\').next().unwrap_or("");
++        let fits = |name: &str| {
++            let short = name.rsplit('\\').next().unwrap_or(name);
++            short.len() >= query.len()
++                && short
++                    .as_bytes()
++                    .windows(query.len().max(1))
++                    .any(|w| w.eq_ignore_ascii_case(query.as_bytes()))
++        };
++        let mut found = Vec::new();
++        let mut add = |kind, name: &str, source: &'static str| {
++            if let Some((file, extension)) = crate::stubs::embedded_file(source) {
++                found.push(BuiltIn {
++                    kind,
++                    name: name.to_owned(),
++                    file,
++                    extension,
++                    source,
++                });
++            }
++        };
++        for (name, &source) in self.stub_index.read().iter() {
++            let own = self.symbols.fqn_uri_index.read().get(name).cloned();
++            if fits(name) && own.is_none_or(|uri| crate::stubs::is_stub_uri(&uri)) {
++                add(BuiltInKind::Class, name, source);
++            }
++        }
++        for (name, &source) in self.stub_function_index.read().iter() {
++            if fits(name) && self.is_built_in_function(name) {
++                add(BuiltInKind::Function, name, source);
++            }
++        }
++        for (name, &source) in self.stub_constant_index.read().iter() {
++            if fits(name) {
++                add(BuiltInKind::Constant, name, source);
++            }
++        }
++        found
++    }
++
++    /// The class, function or constant of PHP or an extension with this full name.
++    pub fn built_in(&self, kind: BuiltInKind, name: &str) -> Option<BuiltIn> {
++        let source = match kind {
++            BuiltInKind::Class => self.stub_index.read().get(name).copied(),
++            BuiltInKind::Function => self.stub_function_index.read().get(name).copied(),
++            BuiltInKind::Constant => self.stub_constant_index.read().get(name).copied(),
++        }?;
++        let (file, extension) = crate::stubs::embedded_file(source)?;
++        Some(BuiltIn {
++            kind,
++            name: name.to_owned(),
++            file,
++            extension,
++            source,
++        })
 +    }
 +
 +    /// Whether PHP or one of its extensions has a function of this name, whoever else declares it.
@@ -13378,11 +15169,42 @@ index 6340b2a..dcb9a5e 100644
          }
          Ok(outcome.edit)
      }
+diff --git a/src/stub_patches/functions.rs b/src/stub_patches/functions.rs
+index e44b5db..3b97321 100644
+--- a/src/stub_patches/functions.rs
++++ b/src/stub_patches/functions.rs
+@@ -37,6 +37,14 @@ pub fn apply_function_stub_patches(func: &mut FunctionInfo) {
+         }
+         "key" => patch_array_key_value_generics(func, "$array", "TKey|null"),
+         "pathinfo" => patch_pathinfo(func),
++        // Its other form takes an array of pairs and nothing after it.
++        "strtr" => {
++            if let Some(from) = func.parameters.make_mut().get_mut(1) {
++                let either = PhpType::parse("string|array");
++                from.type_hint = Some(either.clone());
++                from.native_type_hint = Some(either);
++            }
++        }
+         "print_r" => patch_print_r(func),
+         "highlight_string" => patch_highlight(func, "true"),
+         "highlight_file" | "show_source" => patch_highlight(func, "bool"),
 diff --git a/src/stubs.rs b/src/stubs.rs
-index 6314042..fba133e 100644
+index 6314042..c888b17 100644
 --- a/src/stubs.rs
 +++ b/src/stubs.rs
-@@ -255,6 +255,12 @@ pub(crate) fn is_bundled_extension_stub_file(content: &str) -> bool {
+@@ -68,6 +68,11 @@ fn embedded_file_index(content: &str) -> Option<usize> {
+     })
+ }
+ 
++/// The number of an embedded file and the directory it is from.
++pub(crate) fn embedded_file(content: &str) -> Option<(usize, &'static str)> {
++    embedded_file_index(content).map(|i| (i, STUB_FILE_EXTENSIONS[i]))
++}
++
+ /// The class headers of `content`, read at build time, when it is an
+ /// embedded stub file.
+ pub(crate) fn embedded_stub_headers(content: &str) -> Option<&'static StubFileHeaders> {
+@@ -255,6 +260,12 @@ pub(crate) fn is_bundled_extension_stub_file(content: &str) -> bool {
      embedded_file_index(content).is_some_and(|i| is_bundled_extension(STUB_FILE_EXTENSIONS[i]))
  }
  
@@ -13689,6 +15511,22 @@ index 181425f..20580b6 100644
          .flat_map(|(_, classes)| classes.iter())
          .map(|class| (class.fqn().to_string(), class.as_ref()));
      toposort_classes(iter)
+diff --git a/src/type_engine/call_resolution/arg_type_resolution.rs b/src/type_engine/call_resolution/arg_type_resolution.rs
+index 7f7c300..5286e4a 100644
+--- a/src/type_engine/call_resolution/arg_type_resolution.rs
++++ b/src/type_engine/call_resolution/arg_type_resolution.rs
+@@ -133,7 +133,10 @@ impl ArrayFuncArgs for TextArrayFuncArgs<'_, '_> {
+             // carries the file's own spelling of the class (`Support\Pen`
+             // behind a `use App\Support;`).  It is compared against types
+             // that arrived fully qualified, so canonicalise it here.
+-            .map(|ty| self.ctx.written_names().resolve_hint(&ty))
++            .map(|ty| {
++                let named = self.ctx.written_names().resolve_hint(&ty);
++                named.written_in(self.ctx.current_class)
++            })
+             .or_else(|| {
+                 // See the AST counterpart: a callable string names a
+                 // function whose declared return the call hands back.
 diff --git a/src/type_engine/call_resolution/array_callable.rs b/src/type_engine/call_resolution/array_callable.rs
 index 2be1827..7f33510 100644
 --- a/src/type_engine/call_resolution/array_callable.rs
@@ -13814,6 +15652,22 @@ index 10bd865..69abb04 100644
                      reads_func_args: func.reads_func_args,
                      binds_named_args: !func.from_unbundled_extension,
                      no_discard: func.is_no_discard,
+diff --git a/src/type_engine/call_resolution/closure_returns.rs b/src/type_engine/call_resolution/closure_returns.rs
+index 37bfe0c..c06497b 100644
+--- a/src/type_engine/call_resolution/closure_returns.rs
++++ b/src/type_engine/call_resolution/closure_returns.rs
+@@ -164,7 +164,10 @@ impl Backend {
+         // behind a `use App\Support;`).  A template bound from it is
+         // compared against types that arrived fully qualified, so the
+         // spelling has to be canonicalised before it is bound.
+-        let declared = ctx.written_names().resolve_hint(&declared);
++        let declared = ctx
++            .written_names()
++            .resolve_hint(&declared)
++            .written_in(ctx.current_class);
+         // The declared type is what the closure promises; the body only
+         // narrows it to a refinement, not to the one literal it happens to
+         // return (`function (): string { return ''; }` is still a string).
 diff --git a/src/type_engine/call_resolution/magic_call.rs b/src/type_engine/call_resolution/magic_call.rs
 new file mode 100644
 index 0000000..83f9d03
@@ -13916,7 +15770,7 @@ index 0000000..83f9d03
 +    })
 +}
 diff --git a/src/type_engine/call_resolution/mod.rs b/src/type_engine/call_resolution/mod.rs
-index 01adbed..e82f47a 100644
+index 01adbed..49c5eb3 100644
 --- a/src/type_engine/call_resolution/mod.rs
 +++ b/src/type_engine/call_resolution/mod.rs
 @@ -85,6 +85,7 @@ mod closure_returns;
@@ -13927,10 +15781,12 @@ index 01adbed..e82f47a 100644
  pub(crate) mod mockery;
  mod named_arguments;
  mod out_param;
-@@ -93,6 +94,7 @@ mod return_types;
+@@ -92,7 +93,8 @@ mod reflection;
+ mod return_types;
  pub(crate) mod static_write_store;
  pub(crate) mod static_writes;
- mod target_cache;
+-mod target_cache;
++pub(super) mod target_cache;
 +pub(crate) use target_cache::infer_afresh;
  #[cfg(feature = "magento")]
  pub(crate) use return_types::first_literal_text_arg;
@@ -13943,6 +15799,30 @@ index 01adbed..e82f47a 100644
  pub(crate) use named_arguments::NamedArgumentDeclaration;
  pub(crate) use out_param::{
      OutParamCall, OutParamCallee, effective_out_type, resolve_out_type_for_call,
+diff --git a/src/type_engine/call_resolution/out_param.rs b/src/type_engine/call_resolution/out_param.rs
+index 04bac22..f3f30fd 100644
+--- a/src/type_engine/call_resolution/out_param.rs
++++ b/src/type_engine/call_resolution/out_param.rs
+@@ -240,7 +240,7 @@ impl OutParamCallee {
+ // ─── Request-scoped memo ────────────────────────────────────────────────────
+ 
+ /// `(declaring class FQN or empty, function/method name, parameter index)`.
+-type OutTypeKey = (Atom, Atom, u16);
++pub(super) type OutTypeKey = (Atom, Atom, u16);
+ 
+ /// Memoized out-parameter readings.
+ type OutTypeMemo = crate::type_engine::BoundedMemo<OutTypeKey, Option<PhpType>>;
+@@ -391,7 +391,9 @@ fn infer_out_type(
+ ) -> Option<PhpType> {
+     let key = callee.key(param_index);
+ 
+-    crate::type_engine::memoized_bounded_inference(
++    crate::type_engine::inference_kept_for_all(
++        backend,
++        |kept| &kept.out_types,
+         &OUT_TYPE_MEMO,
+         &OUT_TYPE_VISITED,
+         crate::type_engine::BoundedInference::OutParam,
 diff --git a/src/type_engine/call_resolution/return_types.rs b/src/type_engine/call_resolution/return_types.rs
 index 4c1e051..529f681 100644
 --- a/src/type_engine/call_resolution/return_types.rs
@@ -14009,16 +15889,20 @@ index 4c1e051..529f681 100644
              if !result.is_empty() {
                  return result;
 diff --git a/src/type_engine/call_resolution/static_write_store.rs b/src/type_engine/call_resolution/static_write_store.rs
-index 7549172..0b399b4 100644
+index 7549172..db06d3d 100644
 --- a/src/type_engine/call_resolution/static_write_store.rs
 +++ b/src/type_engine/call_resolution/static_write_store.rs
-@@ -12,10 +12,15 @@
+@@ -12,10 +12,19 @@
  //! - the classes and functions looked up for it ([`resolution_deps`]), when
  //!   the signature of one changes.
  //!
 +//! What an included file's top level leaves in the scope that includes it
 +//! ([`includes`]) is kept the same way: the entry scripts of an application
 +//! all begin with the same few includes, whose walks reach most of it.
++//!
++//! So are the inferences that took some reading: what a method returns,
++//! what it leaves in a by-reference parameter, and what a class assigns its
++//! properties.
 +//!
  //! An edit whose effect cannot be named empties the store.
  //!
@@ -14028,10 +15912,13 @@ index 7549172..0b399b4 100644
  
  use std::collections::{HashMap, HashSet};
  use std::hash::Hash;
-@@ -26,9 +31,15 @@ use parking_lot::{Mutex, RwLock};
+@@ -25,10 +34,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use parking_lot::{Mutex, RwLock};
  
  use crate::atom::{Atom, AtomSet, atom};
++use crate::php_type::PhpType;
  use crate::type_engine::body_reads;
++use crate::types::ResolvedType;
 +use crate::type_engine::variable::forward_walk::{IncludeKey, IncludeNames, IncludedLocals};
  
  use super::static_writes::{DeclarationSite, ReadBody, ReadFile, StaticCallee};
@@ -14044,7 +15931,7 @@ index 7549172..0b399b4 100644
  /// An answer and what it was read from.
  struct Entry<V> {
      value: V,
-@@ -40,7 +51,7 @@ struct Entry<V> {
+@@ -40,7 +57,7 @@ struct Entry<V> {
  }
  
  /// Answers by what they describe.
@@ -14053,7 +15940,7 @@ index 7549172..0b399b4 100644
  
  impl<K, V> Default for Answers<K, V> {
      fn default() -> Self {
-@@ -51,7 +62,7 @@ impl<K, V> Default for Answers<K, V> {
+@@ -51,7 +68,7 @@ impl<K, V> Default for Answers<K, V> {
  impl<K: Eq + Hash, V: Clone> Answers<K, V> {
      /// The answer for `key`, reported to whoever is recording what
      /// inference reads as if it had just been computed.
@@ -14062,7 +15949,7 @@ index 7549172..0b399b4 100644
          let entries = self.0.read();
          let entry = entries.get(key)?;
          body_reads::record_all(&entry.bodies);
-@@ -86,6 +97,10 @@ pub(crate) struct StaticWriteStore {
+@@ -86,6 +103,16 @@ pub(crate) struct StaticWriteStore {
      pub(super) bodies: Answers<StaticCallee, Option<Arc<ReadBody>>>,
      /// The methods each body calls on objects other than `$this`.
      pub(super) object_calls: Answers<DeclarationSite, Arc<[StaticCallee]>>,
@@ -14070,10 +15957,16 @@ index 7549172..0b399b4 100644
 +    pub(crate) includes: Answers<IncludeKey, IncludedLocals>,
 +    /// What the top level of each included file names.
 +    pub(crate) include_names: Answers<std::path::PathBuf, Arc<IncludeNames>>,
++    /// What a body returns, by class, method and the types passed to it.
++    pub(crate) returns: Answers<super::target_cache::BodyInferKey, Option<PhpType>>,
++    /// What a body leaves in a by-reference parameter.
++    pub(crate) out_types: Answers<super::out_param::OutTypeKey, Option<PhpType>>,
++    /// The classes the methods of a class assign one of its properties.
++    pub(crate) assigned: Answers<(Atom, Atom), Vec<ResolvedType>>,
      /// The bodies each file declares, collected from one parse of it.  A
      /// method inherited by many classes is a callee for each of them, and
      /// reading it again for each would parse its file again.
-@@ -102,7 +117,7 @@ impl StaticWriteStore {
+@@ -102,11 +129,22 @@ impl StaticWriteStore {
      ///
      /// No lock is held while `compute` runs, which loads classes.  Threads
      /// that ask at the same time each compute the same answer.
@@ -14082,7 +15975,34 @@ index 7549172..0b399b4 100644
          &self,
          answers: &Answers<K, V>,
          key: K,
-@@ -125,6 +140,9 @@ impl StaticWriteStore {
+         compute: impl FnOnce() -> V,
++    ) -> V {
++        self.get_or_compute_if(answers, key, || (compute(), true))
++    }
++
++    /// [`get_or_compute`](Self::get_or_compute), where `compute` also says
++    /// whether the answer is worth keeping.
++    pub(crate) fn get_or_compute_if<K: Eq + Hash, V: Clone>(
++        &self,
++        answers: &Answers<K, V>,
++        key: K,
++        compute: impl FnOnce() -> (V, bool),
+     ) -> V {
+         if let Some(value) = answers.get(&key) {
+             return value;
+@@ -114,7 +152,10 @@ impl StaticWriteStore {
+         let generation = self.generation.load(Ordering::Acquire);
+         let names = crate::resolution_deps::record_consulted_names();
+         let bodies = body_reads::record_body_reads();
+-        let value = compute();
++        let (value, keep) = compute();
++        if !keep {
++            return value;
++        }
+         let entry = Entry {
+             value: value.clone(),
+             bodies: bodies
+@@ -125,6 +166,9 @@ impl StaticWriteStore {
              consulted: names.consulted().into(),
          };
          let mut entries = answers.0.write();
@@ -14092,7 +16012,7 @@ index 7549172..0b399b4 100644
          if self.generation.load(Ordering::Acquire) == generation {
              entries.insert(key, entry);
          }
-@@ -187,6 +205,10 @@ impl StaticWriteStore {
+@@ -187,6 +231,16 @@ impl StaticWriteStore {
          self.bodies.retain(|entry| untouched(entry, uris, changed));
          self.object_calls
              .retain(|entry| untouched(entry, uris, changed));
@@ -14100,15 +16020,24 @@ index 7549172..0b399b4 100644
 +            .retain(|entry| untouched(entry, uris, changed));
 +        self.include_names
 +            .retain(|entry| untouched(entry, uris, changed));
++        self.returns
++            .retain(|entry| untouched(entry, uris, changed));
++        self.out_types
++            .retain(|entry| untouched(entry, uris, changed));
++        self.assigned
++            .retain(|entry| untouched(entry, uris, changed));
          if !uris.is_empty() {
              self.files.write().retain(|uri, _| !uris.contains(uri));
          }
-@@ -197,6 +219,8 @@ impl StaticWriteStore {
+@@ -197,6 +251,11 @@ impl StaticWriteStore {
          self.generation.fetch_add(1, Ordering::AcqRel);
          self.bodies.retain(|_| false);
          self.object_calls.retain(|_| false);
 +        self.includes.retain(|_| false);
 +        self.include_names.retain(|_| false);
++        self.returns.retain(|_| false);
++        self.out_types.retain(|_| false);
++        self.assigned.retain(|_| false);
          self.files.write().clear();
      }
  }
@@ -14141,10 +16070,54 @@ index c7fea03..03897c2 100644
  
  fn body(backend: &Backend, callee: StaticCallee) -> Option<Arc<ReadBody>> {
 diff --git a/src/type_engine/call_resolution/target_cache.rs b/src/type_engine/call_resolution/target_cache.rs
-index 96e0a90..15fb038 100644
+index 96e0a90..9cbb653 100644
 --- a/src/type_engine/call_resolution/target_cache.rs
 +++ b/src/type_engine/call_resolution/target_cache.rs
-@@ -577,7 +577,7 @@ pub(crate) fn isolated_type_engine_caches() -> TypeEngineCaches {
+@@ -32,7 +32,7 @@ use crate::types::*;
+ /// The arguments are part of the key because they change the answer — a
+ /// method whose return type is decided by what it was handed gives a
+ /// different type to every call site that hands it something different.
+-type BodyInferKey = (Atom, Atom, Box<[PhpType]>);
++pub(super) type BodyInferKey = (Atom, Atom, Box<[PhpType]>);
+ 
+ /// Memoized body-return-inference results.
+ type BodyInferMemo = crate::type_engine::BoundedMemo<BodyInferKey, Option<PhpType>>;
+@@ -316,7 +316,9 @@ pub(crate) fn try_infer_body_return_type(
+         Box::<[PhpType]>::from(call_args),
+     );
+ 
+-    crate::type_engine::memoized_bounded_inference(
++    crate::type_engine::inference_kept_for_all(
++        backend,
++        |kept| &kept.returns,
+         &BODY_INFER_MEMO,
+         &BODY_INFER_VISITED,
+         crate::type_engine::BoundedInference::BodyReturn,
+@@ -476,7 +478,9 @@ pub(crate) fn try_infer_function_body_return_type(
+     let visited_key = (atom(""), fqn);
+     let memo_key = (visited_key.0, visited_key.1, Box::<[PhpType]>::default());
+ 
+-    crate::type_engine::memoized_bounded_inference(
++    crate::type_engine::inference_kept_for_all(
++        backend,
++        |kept| &kept.returns,
+         &BODY_INFER_MEMO,
+         &BODY_INFER_VISITED,
+         crate::type_engine::BoundedInference::BodyReturn,
+@@ -564,41 +568,52 @@ pub(crate) fn activate_type_engine_caches() -> TypeEngineCaches {
+     type_engine_caches(MemoScope::Shared)
+ }
+ 
+-/// [`activate_type_engine_caches`] with memos of their own, which set any
+-/// an outer pass installed aside until the guard drops: for a pass whose
+-/// answers may differ from the outer one's, as confirming configurator
+-/// calls against a container index still being built does.
+-pub(crate) fn isolated_type_engine_caches() -> TypeEngineCaches {
+-    type_engine_caches(MemoScope::Isolated)
+-}
+-
+ /// Run `infer` as if nothing were being inferred around it: with memos,
+ /// depth budgets and re-entry guards of its own.
  ///
  /// An inference of `kind` must not start another one inside itself, or
  /// nothing bounds how deep they nest.
@@ -14153,11 +16126,140 @@ index 96e0a90..15fb038 100644
      kind: crate::type_engine::BoundedInference,
      infer: impl FnOnce() -> T,
  ) -> T {
+-    let _caches = isolated_type_engine_caches();
++    let _state = inference_state_of_its_own(MemoScope::Isolated);
+     let _depths = crate::type_engine::FreshInference::start(kind);
+-    let _in_progress = (
++    infer()
++}
++
++/// Sets the memos of this thread aside for empty ones, and what is being
++/// inferred on it, until the result is dropped.
++///
++/// The memos of the bounded inferences know what each answer was read from,
++/// so they can stay, which `bounded` says.
++pub(crate) fn inference_state_of_its_own(bounded: MemoScope) -> impl Drop {
++    struct Alone<T>(#[allow(dead_code)] T);
++    impl<T> Drop for Alone<T> {
++        fn drop(&mut self) {}
++    }
++    Alone((
++        type_engine_caches_scoped(MemoScope::Isolated, bounded),
++        crate::type_engine::variable::forward_walk::suspend_diagnostic_scope(),
++        crate::type_engine::resolver::with_isolated_chain_cache(),
+         crate::type_engine::SetAside::new(&BODY_INFER_VISITED),
+         crate::type_engine::SetAside::new(&BODY_INFER_ARGS),
+         crate::type_engine::SetAside::new(&DECLARATION_ARGS),
+         super::out_param::set_out_types_aside(),
+         crate::type_engine::variable::forward_walk::set_includes_aside(),
+         crate::type_engine::variable::forward_walk::set_property_assignments_aside(),
+-    );
+-    infer()
++    ))
+ }
+ 
+ fn type_engine_caches(scope: MemoScope) -> TypeEngineCaches {
++    type_engine_caches_scoped(scope, scope)
++}
++
++fn type_engine_caches_scoped(scope: MemoScope, bounded: MemoScope) -> TypeEngineCaches {
+     TypeEngineCaches {
+         _callable_target: with_callable_target_cache(scope),
+-        _body_infer: with_body_infer_memo(scope),
+-        _out_type: super::out_param::with_out_type_memo(scope),
++        _body_infer: with_body_infer_memo(bounded),
++        _out_type: super::out_param::with_out_type_memo(bounded),
+         _static_write: super::static_writes::with_static_write_memo(scope),
+         _walk: crate::type_engine::variable::forward_walk::with_walk_memo(scope),
+         _closure_return: crate::type_engine::variable::rhs_resolution::with_closure_return_memo(
+@@ -607,7 +622,7 @@ fn type_engine_caches(scope: MemoScope) -> TypeEngineCaches {
+         _closure_text: super::closure_returns::with_closure_text_memo(scope),
+         _include: crate::type_engine::variable::forward_walk::with_include_memo(scope),
+         _property_assignments:
+-            crate::type_engine::variable::forward_walk::with_property_assignment_memo(scope),
++            crate::type_engine::variable::forward_walk::with_property_assignment_memo(bounded),
+         _form_request_rules: crate::laravel::with_rules_memo(scope),
+     }
+ }
 diff --git a/src/type_engine/mod.rs b/src/type_engine/mod.rs
-index 39441a2..0800666 100644
+index 39441a2..8de5d75 100644
 --- a/src/type_engine/mod.rs
 +++ b/src/type_engine/mod.rs
-@@ -161,6 +161,11 @@ pub(crate) fn inference_depth(kind: BoundedInference) -> u8 {
+@@ -140,6 +140,73 @@ pub(crate) enum BoundedInference {
+     PropertyAssignments = 4,
+ }
+ 
++/// How many statements one inference may walk, those of the inferences it
++/// starts included, each counted as often as it is walked.
++///
++/// The depth caps bound how far a chain of inferences goes, not how much it
++/// reads: in a class of 25,000 lines whose methods all call each other,
++/// every property and return type leads to every other one, at every depth.
++const INFERENCE_STATEMENTS: u32 = 20_000;
++
++thread_local! {
++    /// The statements walked for the outermost inference running on this
++    /// thread, and how many of them the innermost one may reach.
++    static STATEMENTS_READ: std::cell::Cell<(u32, u32)> =
++        const { std::cell::Cell::new((0, u32::MAX)) };
++}
++
++/// Count a statement towards what the running inference may read. `false`
++/// when it has read enough, and its walk should stop where it is: the
++/// answer is then unknown.
++pub(crate) fn may_walk_on() -> bool {
++    STATEMENTS_READ.with(|cell| {
++        let (read, limit) = cell.get();
++        cell.set((read.saturating_add(1), limit));
++        read < limit
++    })
++}
++
++/// Whether the running inference was stopped by [`may_walk_on`].
++fn has_read_enough() -> bool {
++    STATEMENTS_READ.with(|cell| {
++        let (read, limit) = cell.get();
++        read > limit
++    })
++}
++
++/// What an inference may read, until dropped: half of what the one around
++/// it has left, so that a long body does not use up the reading of the
++/// others.
++struct Allowance {
++    outer: u32,
++}
++
++impl Allowance {
++    fn start(outermost: bool) -> Self {
++        STATEMENTS_READ.with(|cell| {
++            let (read, limit) = cell.get();
++            if outermost {
++                cell.set((0, INFERENCE_STATEMENTS));
++                Self { outer: u32::MAX }
++            } else {
++                let left = limit.saturating_sub(read).min(INFERENCE_STATEMENTS);
++                cell.set((read, read + left / 2));
++                Self { outer: limit }
++            }
++        })
++    }
++}
++
++impl Drop for Allowance {
++    fn drop(&mut self) {
++        STATEMENTS_READ.with(|cell| {
++            let (read, limit) = cell.get();
++            // The statement it stopped at was not walked.
++            cell.set((read.min(limit), self.outer));
++        });
++    }
++}
++
+ /// How deep each [`BoundedInference`] kind is nested on this thread,
+ /// indexed by kind.
+ type InferenceDepths = [u8; 5];
+@@ -161,6 +228,11 @@ pub(crate) fn inference_depth(kind: BoundedInference) -> u8 {
      INFERENCE_DEPTHS.with(|d| d.get()[kind as usize])
  }
  
@@ -14169,6 +16271,208 @@ index 39441a2..0800666 100644
  pub(crate) fn note_inference_cut() {
      INFERENCE_CUTS.with(|c| c.set(c.get().wrapping_add(1)));
  }
+@@ -224,6 +296,29 @@ pub(crate) struct Memoized<V> {
+     /// computed at: a cut-off reading only holds for a caller with no more
+     /// budget than it had, i.e. one nested at least as deep in every kind.
+     cut_at: Option<InferenceDepths>,
++    /// What the answer was read from, to report it again to a recording
++    /// that is on when the answer is used. `None` when there was no
++    /// recording while it was computed.
++    read_from: Option<std::rc::Rc<ReadFrom>>,
++}
++
++/// The bodies an inference read and the names it looked up.
++struct ReadFrom {
++    bodies: Vec<(crate::atom::Atom, u32)>,
++    names: Vec<crate::atom::Atom>,
++}
++
++impl ReadFrom {
++    fn of(names: &crate::resolution_deps::Recording, bodies: &body_reads::BodyReads) -> Self {
++        Self {
++            bodies: bodies
++                .all()
++                .into_iter()
++                .map(|(uri, offset)| (crate::atom::atom(&uri), offset))
++                .collect(),
++            names: names.consulted(),
++        }
++    }
+ }
+ 
+ /// A bounded-inference memo: its answers by key.
+@@ -260,13 +355,28 @@ where
+     V: Clone,
+ {
+     let depths = INFERENCE_DEPTHS.with(std::cell::Cell::get);
+-    let (value, was_cut) = memo.with(|c| {
++    let recording = body_reads::is_recording();
++    let (value, was_cut, read_from) = memo.with(|c| {
+         c.borrow()
+             .as_ref()
+             .and_then(|m| m.get(key))
+-            .and_then(|answers| answers.iter().find(|entry| entry.serves(depths)))
+-            .map(|entry| (entry.value.clone(), entry.cut_at.is_some()))
++            .and_then(|answers| {
++                answers
++                    .iter()
++                    .find(|entry| entry.serves(depths) && (!recording || entry.read_from.is_some()))
++            })
++            .map(|entry| {
++                (
++                    entry.value.clone(),
++                    entry.cut_at.is_some(),
++                    entry.read_from.clone(),
++                )
++            })
+     })?;
++    if recording && let Some(read_from) = read_from {
++        body_reads::record_all(&read_from.bodies);
++        crate::resolution_deps::record_keys(&read_from.names);
++    }
+     if was_cut {
+         note_inference_cut();
+     }
+@@ -318,7 +428,7 @@ where
+     let depths = INFERENCE_DEPTHS.with(std::cell::Cell::get);
+ 
+     let d = depths[kind as usize];
+-    if d >= max_depth {
++    if d >= max_depth || has_read_enough() {
+         note_inference_cut();
+         return V::default();
+     }
+@@ -360,7 +470,22 @@ where
+     };
+ 
+     let cuts_before = INFERENCE_CUTS.with(std::cell::Cell::get);
+-    let result = compute();
++    let allowance = Allowance::start(depths == InferenceDepths::default());
++    let recording = body_reads::is_recording().then(|| {
++        (
++            crate::resolution_deps::record_consulted_names(),
++            body_reads::record_body_reads(),
++        )
++    });
++    let mut result = compute();
++    if has_read_enough() {
++        // The walk stopped somewhere, so the answer is not one.
++        note_inference_cut();
++        result = V::default();
++    }
++    drop(allowance);
++    let read_from =
++        recording.map(|(names, bodies)| std::rc::Rc::new(ReadFrom::of(&names, &bodies)));
+     let was_cut = INFERENCE_CUTS.with(std::cell::Cell::get) != cuts_before;
+ 
+     drop(restore);
+@@ -369,6 +494,7 @@ where
+             Memoized {
+                 value: result.clone(),
+                 cut_at: was_cut.then_some(depths),
++                read_from,
+             }
+             .add_to(m.entry(memo_key).or_default());
+         }
+@@ -376,6 +502,82 @@ where
+     result
+ }
+ 
++/// How many statements an inference reads before its answer is worth keeping
++/// for the other files of the project.
++const WORTH_KEEPING: u32 = 100;
++
++/// [`memoized_bounded_inference`] whose answer other files are given too,
++/// from `answers`, when nothing else is being inferred around it and it
++/// took some reading.
++///
++/// A project calls the same long method from many files, and each of them
++/// would read it again, with everything it leads to.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn inference_kept_for_all<MemoKey, VisitedKey, V>(
++    backend: &crate::Backend,
++    answers: impl Fn(
++        &call_resolution::static_write_store::StaticWriteStore,
++    ) -> &call_resolution::static_write_store::Answers<MemoKey, V>,
++    memo: &'static std::thread::LocalKey<std::cell::RefCell<Option<BoundedMemo<MemoKey, V>>>>,
++    visited: &'static std::thread::LocalKey<
++        std::cell::RefCell<std::collections::HashSet<VisitedKey>>,
++    >,
++    kind: BoundedInference,
++    max_depth: u8,
++    memo_key: MemoKey,
++    visited_key: VisitedKey,
++    compute: impl FnOnce() -> V,
++) -> V
++where
++    MemoKey: Eq + std::hash::Hash + Clone,
++    VisitedKey: Eq + std::hash::Hash + Clone,
++    V: Clone + Default,
++{
++    // Without the docblocks fewer things have a type, which is not what the
++    // other files want to know.
++    if !nothing_inferred() || crate::semadex::native_types_only() {
++        return memoized_bounded_inference(
++            memo, visited, kind, max_depth, memo_key, visited_key, compute,
++        );
++    }
++    if let Some(known) = memoized_answer(memo, &memo_key) {
++        return known;
++    }
++    let store = &backend.static_writes;
++    let recording = (
++        crate::resolution_deps::record_consulted_names(),
++        body_reads::record_body_reads(),
++    );
++    let value = store.get_or_compute_if(answers(store), memo_key.clone(), || {
++        // The other memos of this file would hide what the answer was read
++        // from.
++        let _alone = call_resolution::target_cache::inference_state_of_its_own(MemoScope::Shared);
++        let value = memoized_bounded_inference(
++            memo,
++            visited,
++            kind,
++            max_depth,
++            memo_key.clone(),
++            visited_key,
++            compute,
++        );
++        (value, STATEMENTS_READ.with(|cell| cell.get().0) >= WORTH_KEEPING)
++    });
++    let read_from = Some(std::rc::Rc::new(ReadFrom::of(&recording.0, &recording.1)));
++    drop(recording);
++    memo.with(|c| {
++        if let Some(m) = c.borrow_mut().as_mut() {
++            Memoized {
++                value: value.clone(),
++                cut_at: None,
++                read_from,
++            }
++            .add_to(m.entry(memo_key).or_default());
++        }
++    });
++    value
++}
++
+ // ─── Re-exports ─────────────────────────────────────────────────────────────
+ //
+ // These preserve the `conditional_resolution` / `type_resolution` aliases used
+@@ -392,6 +594,7 @@ mod memo_tests {
+         Memoized {
+             value,
+             cut_at: Some(at),
++            read_from: None,
+         }
+     }
+ 
+@@ -424,6 +627,7 @@ mod memo_tests {
+         let uncut = Memoized {
+             value: 4,
+             cut_at: None,
++            read_from: None,
+         };
+         uncut.add_to(&mut answers);
+         assert_eq!(answers.len(), 1);
 diff --git a/src/type_engine/resolver/array_access_subject.rs b/src/type_engine/resolver/array_access_subject.rs
 index f9e1448..989977d 100644
 --- a/src/type_engine/resolver/array_access_subject.rs
@@ -14393,6 +16697,26 @@ index 3c654ec..e0a6da6 100644
          && let Some((var_part, member)) = subject.split_once("::")
          && !member.contains("->")
      {
+diff --git a/src/type_engine/variable/array_shape_writes.rs b/src/type_engine/variable/array_shape_writes.rs
+index 0890c51..a72b737 100644
+--- a/src/type_engine/variable/array_shape_writes.rs
++++ b/src/type_engine/variable/array_shape_writes.rs
+@@ -1258,11 +1258,13 @@ fn write_dynamic_key_into_shape(
+         }
+         None => (written_key, written_into(&PhpType::array_shape(Vec::new()))),
+     };
+-    Some(PhpType::unsealed_shape(
++    // Each entry now holds up to two shapes where it held one, and the next
++    // write doubles them again.
++    Some(PhpType::folded_when_oversized(PhpType::unsealed_shape(
+         PhpType::array_shape(entries),
+         tail_key,
+         tail_value,
+-    ))
++    )))
+ }
+ 
+ /// The shape holding `entries` after `value_type` is written under `key`,
 diff --git a/src/type_engine/variable/forward_walk/assignment.rs b/src/type_engine/variable/forward_walk/assignment.rs
 index b816e8e..82f8e6a 100644
 --- a/src/type_engine/variable/forward_walk/assignment.rs
@@ -15175,7 +17499,7 @@ index 17d58d0..c0952fc 100644
      with_property_assignment_memo,
  };
 diff --git a/src/type_engine/variable/forward_walk/property_assignments.rs b/src/type_engine/variable/forward_walk/property_assignments.rs
-index d7211fd..0c0da53 100644
+index d7211fd..080e4a1 100644
 --- a/src/type_engine/variable/forward_walk/property_assignments.rs
 +++ b/src/type_engine/variable/forward_walk/property_assignments.rs
 @@ -91,6 +91,51 @@ pub(crate) fn declares_no_class(declared: Option<&PhpType>) -> bool {
@@ -15230,8 +17554,165 @@ index d7211fd..0c0da53 100644
  /// The classes the methods of `owner` and its ancestors assign to its
  /// property `prop_name`, when `declared`, the type a read of it has by its
  /// declaration, can hold an object but names no class (see
+@@ -201,7 +246,9 @@ fn push_traits(
+ /// The classes the methods `class` itself declares assign to `$this->prop_name`.
+ fn assigned_in_class(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Vec<ResolvedType> {
+     let key = (atom(&class.fqn()), atom(prop_name));
+-    crate::type_engine::memoized_bounded_inference(
++    crate::type_engine::inference_kept_for_all(
++        backend,
++        |kept| &kept.assigned,
+         &ASSIGNED_MEMO,
+         &ASSIGNED_VISITED,
+         crate::type_engine::BoundedInference::PropertyAssignments,
+@@ -231,12 +278,17 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+         return Vec::new();
+     };
+     let target = format!("$this->{prop_name}");
+-    if !body.match_indices(&target).any(|(at, _)| {
+-        body[at + target.len()..]
+-            .trim_start()
+-            .strip_prefix('=')
+-            .is_some_and(|rest| !rest.starts_with(['=', '>']))
+-    }) {
++    let written: Vec<u32> = body
++        .match_indices(&target)
++        .filter(|(at, _)| {
++            body[at + target.len()..]
++                .trim_start()
++                .strip_prefix('=')
++                .is_some_and(|rest| !rest.starts_with(['=', '>']))
++        })
++        .map(|(at, _)| class.start_offset + at as u32)
++        .collect();
++    if written.is_empty() {
+         return Vec::new();
+     }
+ 
+@@ -252,11 +304,13 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+ 
+     crate::parser::with_parsed_program(&content, "property_assignments", |program, content| {
+         let mut sites = Sites {
+-            range: (class.start_offset, class.end_offset),
+             method: None,
+             found: Vec::new(),
+         };
+-        let finder = Finder { prop_name };
++        let finder = Finder {
++            prop_name,
++            written: &written,
++        };
+         for statement in program.statements.iter() {
+             finder.walk_statement(statement, &mut sites);
+         }
+@@ -295,8 +349,6 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+ /// Where the methods of one class assign the property [`Finder`] looks
+ /// for.
+ struct Sites<'a> {
+-    /// The span of the class's body.
+-    range: (u32, u32),
+     /// The method being walked, when it belongs to the class.
+     method: Option<&'a Method<'a>>,
+     /// Each method that assigns the property, with the assigned values.
+@@ -308,25 +360,29 @@ struct Sites<'a> {
+ /// out: what `$this` is there is not up to the class.
+ struct Finder<'n> {
+     prop_name: &'n str,
++    /// Where the text of an assignment to it begins, in order.
++    written: &'n [u32],
+ }
+ 
+ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
+     crate::ast_walk::iterative_binary_walk!(Sites<'ast>);
+ 
+-    fn walk_in_method(&self, method: &'ast Method<'arena>, sites: &mut Sites<'ast>) {
+-        let start = method.span().start.offset;
+-        if sites.method.is_none() && start >= sites.range.0 && start < sites.range.1 {
+-            sites.method = Some(method);
++    /// Only the methods of the class that have the text are read.
++    fn walk_method(&self, method: &'ast Method<'arena>, sites: &mut Sites<'ast>) {
++        let (start, end) = (method.span().start.offset, method.span().end.offset);
++        let MethodBody::Concrete(block) = &method.body else {
++            return;
++        };
++        let next = self.written.partition_point(|&at| at < start);
++        let has_one = self.written.get(next).is_some_and(|&at| at < end);
++        if sites.method.is_some() || !has_one {
++            return;
+         }
+-    }
+-
+-    fn walk_out_method(&self, method: &'ast Method<'arena>, sites: &mut Sites<'ast>) {
+-        if sites
+-            .method
+-            .is_some_and(|current| std::ptr::eq(current, method))
+-        {
+-            sites.method = None;
++        sites.method = Some(method);
++        for statement in block.statements.iter() {
++            self.walk_statement(statement, sites);
+         }
++        sites.method = None;
+     }
+ 
+     fn walk_function(&self, _: &'ast Function<'arena>, _: &mut Sites<'ast>) {}
+@@ -359,6 +415,11 @@ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
+         if bytes_to_str(name.value) != self.prop_name {
+             return;
+         }
++        // Only the classes among the values matter, and typing a value
++        // walks the method to it.
++        if is_never_an_object(assignment.rhs) {
++            return;
++        }
+         match sites.found.last_mut() {
+             Some((current, values)) if std::ptr::eq(*current, method) => {
+                 values.push(assignment.rhs);
+@@ -367,3 +428,42 @@ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
+         }
+     }
+ }
++
++/// Whether the way `value` is written rules an object out.
++///
++/// Arithmetic can give one (`GMP` overloads it), but only from another one.
++fn is_never_an_object(value: &Expression<'_>) -> bool {
++    match value {
++        Expression::Literal(_)
++        | Expression::CompositeString(_)
++        | Expression::MagicConstant(_)
++        | Expression::Array(_)
++        | Expression::LegacyArray(_) => true,
++        Expression::Parenthesized(inner) => is_never_an_object(inner.expression),
++        Expression::Assignment(inner) => match inner.operator {
++            AssignmentOperator::Assign(_) => is_never_an_object(inner.rhs),
++            AssignmentOperator::Coalesce(_) => false,
++            _ => true,
++        },
++        Expression::Binary(binary) => {
++            !matches!(binary.operator, BinaryOperator::NullCoalesce(_))
++                || (is_never_an_object(binary.lhs) && is_never_an_object(binary.rhs))
++        }
++        Expression::UnaryPrefix(unary) => match unary.operator {
++            UnaryPrefixOperator::ObjectCast(..) => false,
++            UnaryPrefixOperator::ErrorControl(_) | UnaryPrefixOperator::Reference(_) => {
++                is_never_an_object(unary.operand)
++            }
++            _ => true,
++        },
++        Expression::UnaryPostfix(_) => true,
++        Expression::Conditional(conditional) => {
++            is_never_an_object(conditional.then.unwrap_or(conditional.condition))
++                && is_never_an_object(conditional.r#else)
++        }
++        Expression::Construct(construct) => {
++            matches!(construct, Construct::Isset(_) | Construct::Empty(_))
++        }
++        _ => false,
++    }
++}
 diff --git a/src/type_engine/variable/forward_walk/scope_state/merge.rs b/src/type_engine/variable/forward_walk/scope_state/merge.rs
-index 7206ceb..2579a49 100644
+index 7206ceb..36e8c4d 100644
 --- a/src/type_engine/variable/forward_walk/scope_state/merge.rs
 +++ b/src/type_engine/variable/forward_walk/scope_state/merge.rs
 @@ -7,7 +7,7 @@ use super::proofs::{
@@ -15267,6 +17748,14 @@ index 7206ceb..2579a49 100644
          self.join_native_bounds(other);
          // Two paths that agree on everything join to what they already
          // say.  This is the common shape for a loop or `switch` exit
+@@ -486,6 +489,7 @@ impl ScopeState {
+         // Preserve class-backed alternatives (and their completion
+         // metadata) while collapsing only redundant non-class values.
+         ResolvedType::widen_truthy_mixed_entries(entry);
++        ResolvedType::bound_spelled_literals(entry);
+         *entry = ResolvedType::collapse_redundant_runtime_literals(std::mem::take(entry));
+         ResolvedType::join_complete_enum_entries(entry);
+         ResolvedType::join_emptied_arrays(entry);
 diff --git a/src/type_engine/variable/forward_walk/scope_state/mod.rs b/src/type_engine/variable/forward_walk/scope_state/mod.rs
 index 1fa3cfc..7537513 100644
 --- a/src/type_engine/variable/forward_walk/scope_state/mod.rs
@@ -15299,6 +17788,47 @@ index 1fa3cfc..7537513 100644
          }
      }
  
+diff --git a/src/type_engine/variable/forward_walk/scope_state/proofs.rs b/src/type_engine/variable/forward_walk/scope_state/proofs.rs
+index 3ec7bdc..1b8ade4 100644
+--- a/src/type_engine/variable/forward_walk/scope_state/proofs.rs
++++ b/src/type_engine/variable/forward_walk/scope_state/proofs.rs
+@@ -722,7 +722,7 @@ pub(super) fn join_implied_narrowings(
+     }
+ 
+     for (holder, list) in lists {
+-        if list.items.is_empty() {
++        if list.items.is_empty() || list.items.len() > PROOFS_PER_HOLDER {
+             joined.remove(&holder);
+         } else {
+             joined.insert(holder, list.items);
+@@ -891,6 +891,13 @@ impl ProofIndex {
+     }
+ }
+ 
++/// How many proofs one value may hold about others. A method that fills an
++/// array over a `switch` of a hundred cases leaves a proof for each key it
++/// writes in each case, all of them tested again wherever the holder is, and
++/// none of them of use to a later check. Past this the holder proves
++/// nothing.
++const PROOFS_PER_HOLDER: usize = 64;
++
+ /// A holder's proof list as a join builds it.
+ struct ProofList {
+     items: Vec<ImpliedNarrowing>,
+diff --git a/src/type_engine/variable/forward_walk/statements.rs b/src/type_engine/variable/forward_walk/statements.rs
+index e4d2501..3383763 100644
+--- a/src/type_engine/variable/forward_walk/statements.rs
++++ b/src/type_engine/variable/forward_walk/statements.rs
+@@ -18,6 +18,9 @@ pub(crate) fn process_statement<'b>(
+     scope: &mut ScopeState,
+     ctx: &ForwardWalkCtx<'_>,
+ ) {
++    if !crate::type_engine::may_walk_on() {
++        return;
++    }
+     // An expression statement runs its own `@var` handling, which has
+     // extra rules (the LHS is left alone while the cursor sits in the
+     // RHS, a scalar RHS blocks a class override).  Every other statement
 diff --git a/src/type_engine/variable/resolution_tests.rs b/src/type_engine/variable/resolution_tests.rs
 index 1f053d3..e1a2664 100644
 --- a/src/type_engine/variable/resolution_tests.rs
@@ -15418,7 +17948,7 @@ index 17fb2f0..0f4eac8 100644
  /// with the instance's arguments substituted, when it is a concrete answer.
  /// `None` when the class does not implement `ArrayAccess`, or its
 diff --git a/src/type_engine/variable/rhs_resolution/calls.rs b/src/type_engine/variable/rhs_resolution/calls.rs
-index fe37339..d6750d7 100644
+index fe37339..4816942 100644
 --- a/src/type_engine/variable/rhs_resolution/calls.rs
 +++ b/src/type_engine/variable/rhs_resolution/calls.rs
 @@ -890,6 +890,12 @@ pub(crate) fn infer_closure_literal_type_seeded(
@@ -15434,11 +17964,41 @@ index fe37339..d6750d7 100644
                  let name = bytes_to_str(param.variable.name).to_string();
                  Some((name, resolve_return_type(ty, ctx)))
              })
+@@ -1429,7 +1435,8 @@ fn closure_param_hint(
+ ) -> Option<PhpType> {
+     let ty = ctx
+         .written_names()
+-        .resolve_hint(&crate::parser::extract_hint_type(param.hint.as_ref()?));
++        .resolve_hint(&crate::parser::extract_hint_type(param.hint.as_ref()?))
++        .written_in(Some(ctx.current_class));
+     Some(if crate::parser::param_default_is_null(param) {
+         ty.or_null()
+     } else {
+@@ -1487,7 +1494,8 @@ pub(super) fn extract_closure_or_arrow_return_type(
+     };
+     Some(
+         ctx.written_names()
+-            .resolve_hint(&crate::parser::extract_hint_type(&hint.hint)),
++            .resolve_hint(&crate::parser::extract_hint_type(&hint.hint))
++            .written_in(Some(ctx.current_class)),
+     )
+ }
+ 
 diff --git a/src/type_engine/variable/rhs_resolution/mod.rs b/src/type_engine/variable/rhs_resolution/mod.rs
-index 528eddf..b6907e5 100644
+index 528eddf..cac3032 100644
 --- a/src/type_engine/variable/rhs_resolution/mod.rs
 +++ b/src/type_engine/variable/rhs_resolution/mod.rs
-@@ -126,7 +126,7 @@ pub(crate) use unary_prefix::{
+@@ -93,7 +93,8 @@ mod unary_prefix;
+ pub(crate) use magic_constants::file_magic_constant_type;
+ pub(in crate::type_engine) use owner_method_call::self_out_for_call;
+ pub(crate) use scalar_fold::{
+-    concat_result, fold_scalar_comparison, is_literal_string_type, php_strings_of_type,
++    concat_result, fold_scalar_comparison, folded_text_fits, is_literal_string_type,
++    php_strings_of_type,
+     widen_grown_strings,
+ };
+ 
+@@ -126,7 +127,7 @@ pub(crate) use unary_prefix::{
  };
  
  pub(crate) use array_access::{
@@ -15447,7 +18007,7 @@ index 528eddf..b6907e5 100644
  };
  pub(crate) use assignment_value::{
      assignment_value, coalesce_assign_value, compound_assignment_result,
-@@ -275,7 +275,10 @@ pub(crate) fn resolve_rhs_expression<'b>(
+@@ -275,7 +276,10 @@ pub(crate) fn resolve_rhs_expression<'b>(
          }
          Expression::Conditional(conditional) => resolve_conditional_chain(conditional, ctx),
          Expression::Call(Call::Method(_) | Call::NullSafeMethod(_)) => {
@@ -15459,6 +18019,26 @@ index 528eddf..b6907e5 100644
          }
          Expression::Assignment(assignment) => resolve_assignment_as_value(assignment, ctx),
          _ => resolve_rhs_expression_inner(expr, ctx),
+@@ -551,6 +555,19 @@ fn resolve_rhs_expression_inner<'b>(
+         // ── Generator yield-assignment: `$var = yield $expr` ──
+         // The value of a yield expression is the TSend type from
+         // the enclosing function's `@return Generator<K, V, TSend, R>`.
++        // `yield from` gives what the inner generator returns.
++        Expression::Yield(Yield::From(from)) => {
++            let inner = ResolvedType::types_joined(&resolve_rhs_expression(from.iterator, ctx));
++            match inner.generator_return_type() {
++                Some(returned) => crate::type_engine::type_resolution::resolved_types_for_hint(
++                    returned.clone(),
++                    &ctx.current_class.fqn(),
++                    ctx.file.all_classes,
++                    ctx.file.class_loader,
++                ),
++                None => vec![],
++            }
++        }
+         Expression::Yield(_) => {
+             if let Some(ref ret_type) = ctx.enclosing_return_type
+                 && let Some(send_php_type) = ret_type.generator_send_type()
 diff --git a/src/type_engine/variable/rhs_resolution/owner_method_call.rs b/src/type_engine/variable/rhs_resolution/owner_method_call.rs
 index ff6004c..45f6c71 100644
 --- a/src/type_engine/variable/rhs_resolution/owner_method_call.rs
@@ -15539,6 +18119,99 @@ index e54497e..62b80d0 100644
      let vague = match declared.as_slice() {
          [] => None,
          types
+diff --git a/src/type_engine/variable/rhs_resolution/scalar_fold.rs b/src/type_engine/variable/rhs_resolution/scalar_fold.rs
+index 303d704..cc34a19 100644
+--- a/src/type_engine/variable/rhs_resolution/scalar_fold.rs
++++ b/src/type_engine/variable/rhs_resolution/scalar_fold.rs
+@@ -255,6 +255,24 @@ pub(super) fn is_cheap_scalar_operand(expr: &Expression<'_>) -> bool {
+ /// PHPStan's `CALCULATE_SCALARS_LIMIT`.
+ const CONCAT_COMBINATION_LIMIT: usize = 128;
+ 
++/// How many bytes the strings of one folded set may hold together. Code
++/// that appends to a string over and over (`$s = "$s$s"`, a method that
++/// builds a page piece by piece) would otherwise carry every version of
++/// the whole text through each scope, growing without end; past this size
++/// only the kind of string is kept.
++const FOLDED_TEXT_LIMIT: usize = 8 * 1024;
++
++/// Whether `strings` are small enough to be carried as written-out types.
++pub(crate) fn folded_text_fits<'s>(strings: impl IntoIterator<Item = &'s String>) -> bool {
++    strings
++        .into_iter()
++        .try_fold(0usize, |total, text| {
++            let total = total + text.len();
++            (total <= FOLDED_TEXT_LIMIT).then_some(total)
++        })
++        .is_some()
++}
++
+ /// Every string converting a value of the resolved operand gives, when the
+ /// operand is a union of known scalars (`'a'|'b'`, `?'a'`, `bool`), or
+ /// `None` when it admits a value that is not one known scalar.
+@@ -343,6 +361,10 @@ pub(super) fn concat_string_sets(lhs: &[String], rhs: &[String]) -> Option<Vec<S
+     if lhs.len() * rhs.len() > CONCAT_COMBINATION_LIMIT {
+         return None;
+     }
++    let size = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
++    if size(lhs) * rhs.len() + size(rhs) * lhs.len() > FOLDED_TEXT_LIMIT {
++        return None;
++    }
+     let mut joined: Vec<String> = lhs
+         .iter()
+         .flat_map(|left| rhs.iter().map(move |right| format!("{left}{right}")))
+@@ -835,8 +857,22 @@ pub(super) fn interpolated_type<'b>(
+                 let Some(value) = literal.value else {
+                     return PhpType::string();
+                 };
+-                let literal = bytes_to_str(value);
+-                if let Joined::Strings(texts) = &mut joined {
++                // `"\xFF"` is a byte that no `str` can hold: only its kind is known.
++                let Some(literal) = crate::atom::literal_bytes_to_str(value) else {
++                    let lhs = match joined {
++                        Joined::Strings(texts) => literal_strings_type(texts),
++                        Joined::General(lhs) => lhs,
++                    };
++                    joined = Joined::General(unfolded_concat_result(
++                        &[ResolvedType::from_type_string(lhs)],
++                        &[ResolvedType::from_type_string(PhpType::non_empty_literal_string())],
++                    ));
++                    continue;
++                };
++                if let Joined::Strings(texts) = &mut joined
++                    && (literal.len() * texts.len() <= FOLDED_TEXT_LIMIT
++                        && folded_text_fits(texts.iter()))
++                {
+                     for text in texts {
+                         text.push_str(literal);
+                     }
+diff --git a/src/type_engine/variable/string_func_rules.rs b/src/type_engine/variable/string_func_rules.rs
+index c571df3..f172386 100644
+--- a/src/type_engine/variable/string_func_rules.rs
++++ b/src/type_engine/variable/string_func_rules.rs
+@@ -145,7 +145,12 @@ fn literal_type(name: &str, args: &dyn ArrayFuncArgs) -> Option<PhpType> {
+             if !(0..=1024).contains(&times) {
+                 return None;
+             }
+-            map_subject(args, |s| s.repeat(times as usize))?
++            let subjects = literal_alternatives(args, 0)?;
++            let times = times as usize;
++            if subjects.iter().map(String::len).sum::<usize>() * times > 8 * 1024 {
++                return None;
++            }
++            subjects.iter().map(|s| s.repeat(times)).collect()
+         }
+         // `str_replace` also accepts arrays for the search and the
+         // replacement, which pair up element-wise; only the plain
+@@ -167,7 +172,8 @@ fn literal_type(name: &str, args: &dyn ArrayFuncArgs) -> Option<PhpType> {
+         _ => return None,
+     };
+ 
+-    Some(union_of_literals(folded))
++    crate::type_engine::variable::rhs_resolution::folded_text_fits(&folded)
++        .then(|| union_of_literals(folded))
+ }
+ 
+ /// The refinement of `string` a call is known to return when its
 diff --git a/src/types/function.rs b/src/types/function.rs
 index 6e9d745..da96d98 100644
 --- a/src/types/function.rs
@@ -15594,6 +18267,37 @@ index faed847..0e1aba1 100644
      /// The `@return` tag's description text.
      pub fn return_description(&self) -> Option<&str> {
          self.extras.as_ref()?.return_description.as_deref()
+diff --git a/src/types/resolved_type.rs b/src/types/resolved_type.rs
+index 3eb4458..f6a1800 100644
+--- a/src/types/resolved_type.rs
++++ b/src/types/resolved_type.rs
+@@ -763,6 +763,26 @@ impl ResolvedType {
+         }
+     }
+ 
++    /// Bound how many ints and strings the entries spell out between them;
++    /// see [`crate::php_type::bound_spelled_literals`].
++    pub(crate) fn bound_spelled_literals(entries: &mut Vec<ResolvedType>) {
++        let is_literal =
++            |ty: &PhpType| ty.union_members().iter().any(|ty| ty.as_literal().is_some());
++        if entries.len() < 2 {
++            return;
++        }
++        let mut spelled: Vec<PhpType> = entries
++            .iter()
++            .filter(|entry| entry.class_info.is_none() && is_literal(&entry.type_string))
++            .map(|entry| entry.type_string.clone())
++            .collect();
++        if !crate::php_type::bound_spelled_literals(&mut spelled) {
++            return;
++        }
++        entries.retain(|entry| entry.class_info.is_some() || !is_literal(&entry.type_string));
++        entries.extend(spelled.into_iter().map(ResolvedType::from_type_string));
++    }
++
+     /// Collapse scalar literals made redundant by broader runtime-value
+     /// alternatives while preserving class-backed entries and their metadata.
+     ///
 diff --git a/src/util.rs b/src/util.rs
 index 682cd76..bb528eb 100644
 --- a/src/util.rs

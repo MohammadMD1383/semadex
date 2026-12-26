@@ -1,7 +1,7 @@
 //! Code that PHP refuses to compile and that neither the parser nor Mago's semantics checker reports:
 //! values that can't be written to, comparisons in a row, what a constant may not hold.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mago_php_version::PHPVersion;
 use mago_span::{HasSpan, Span};
@@ -14,8 +14,9 @@ const NOT_CONSTANT: &str = "Constant expression contains invalid operations";
 const SUPERGLOBALS: [&[u8]; 9] = [b"$GLOBALS", b"$_SERVER", b"$_GET", b"$_POST", b"$_FILES", b"$_COOKIE", b"$_SESSION", b"$_REQUEST", b"$_ENV"];
 
 pub fn check<'arena>(program: &Program<'arena>) -> Vec<(Span, String)> {
-    let mut r = Refused { found: Vec::new(), written: HashSet::new(), taken_apart: HashSet::new(), functions: vec![Body::default()] };
+    let mut r = Refused { found: Vec::new(), written: HashSet::new(), taken_apart: HashSet::new(), functions: vec![Body::default()], namespace: Vec::new(), imported: HashMap::new(), named: HashSet::new() };
     r.declared(program.statements.iter());
+    r.strict_types(program.statements.iter(), true);
     r.walk_program(program, &mut ());
     r.found
 }
@@ -34,6 +35,40 @@ struct Refused {
     /// Arrays that are the target of an assignment.
     taken_apart: HashSet<Span>,
     functions: Vec<Body>,
+    /// Those of the current namespace.
+    namespace: Vec<u8>,
+    imported: HashMap<(Symbol, Vec<u8>), Vec<u8>>,
+    named: HashSet<(Symbol, Vec<u8>)>,
+}
+
+/// What a `use` brings in. Each kind has names of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Symbol {
+    Class,
+    Function,
+    Constant,
+}
+
+impl Symbol {
+    fn of(t: Option<&UseType<'_>>) -> Self {
+        match t {
+            None => Symbol::Class,
+            Some(UseType::Function(_)) => Symbol::Function,
+            Some(UseType::Const(_)) => Symbol::Constant,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Symbol::Class => "class",
+            Symbol::Function => "function",
+            Symbol::Constant => "constant",
+        }
+    }
+
+    fn key(self, name: &[u8]) -> (Self, Vec<u8>) {
+        (self, if self == Symbol::Constant { name.to_vec() } else { name.to_ascii_lowercase() })
+    }
 }
 
 /// Whether anything in a chain of accesses and calls is `?->`.
@@ -212,6 +247,73 @@ impl Refused {
         }
     }
 
+    /// `strict_types` counts for a whole file, so nothing may come before it.
+    fn strict_types<'x, 'arena: 'x>(&mut self, all: impl Iterator<Item = &'x Statement<'arena>>, mut first: bool) {
+        for s in all {
+            match s {
+                Statement::OpeningTag(_) => {}
+                Statement::Declare(d) => {
+                    let strict = d.items.iter().find(|i| i.name.value.eq_ignore_ascii_case(b"strict_types"));
+                    if let Some(i) = strict {
+                        if !first {
+                            self.report(i, "strict_types declaration must be the very first statement in the script");
+                        } else if !matches!(d.body, DeclareBody::Statement(Statement::Noop(_))) {
+                            self.report(i, "strict_types declaration must not use block mode");
+                        }
+                    }
+                }
+                Statement::Namespace(n) => {
+                    first = false;
+                    self.strict_types(n.statements().iter(), false);
+                }
+                // A line such as `#!/usr/bin/env php`.
+                Statement::Inline(i) if first && i.value.starts_with(b"#!") => {}
+                Statement::Noop(_) => {}
+                _ => first = false,
+            }
+        }
+    }
+
+    fn import(&mut self, kind: Symbol, prefix: Option<&Identifier<'_>>, item: &UseItem<'_>) {
+        let mut full = prefix.map(|p| [p.value().trim_ascii_start(), b"\\"].concat()).unwrap_or_default();
+        full.extend_from_slice(item.name.value());
+        let full = full.strip_prefix(b"\\").unwrap_or(&full).to_vec();
+        let last = full.rsplit(|b| *b == b'\\').next().unwrap_or(&full).to_vec();
+        let name = item.alias.as_ref().map_or(last, |a| a.identifier.value.to_vec());
+        let shown = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let reserved: [&[u8]; 16] = [b"self", b"static", b"parent", b"bool", b"false", b"float", b"int", b"null", b"string", b"true", b"void", b"never", b"iterable", b"object", b"mixed", b"array"];
+        if kind == Symbol::Class && reserved.contains(&name.to_ascii_lowercase().as_slice()) {
+            return self.report(item, format!("Cannot use {} as {} because '{1}' is a special class name", shown(&full), shown(&name)));
+        }
+        let key = kind.key(&name);
+        if self.named.contains(&key) && !self.is_own(&full, &name) {
+            return self.report(item, format!("Cannot use {} as {} because the name is already in use", shown(&full), shown(&name)));
+        }
+        self.imported.insert(key, full);
+    }
+
+    /// Whether the full name is what `name` stands for in this namespace anyway.
+    fn is_own(&self, full: &[u8], name: &[u8]) -> bool {
+        let own = if self.namespace.is_empty() { name.to_vec() } else { [&self.namespace, b"\\".as_slice(), name].concat() };
+        full.eq_ignore_ascii_case(&own)
+    }
+
+    fn name(&mut self, kind: Symbol, name: &LocalIdentifier<'_>) {
+        let key = kind.key(name.value);
+        if self.imported.get(&key).is_some_and(|full| !self.is_own(full, name.value)) {
+            self.report(name, format!("Cannot declare {} {} because the name is already in use, by an import", kind.word(), String::from_utf8_lossy(name.value)));
+        }
+        self.named.insert(key);
+    }
+
+    /// What a function that returns a reference gives.
+    fn returned(&mut self, e: &Expression<'_>) {
+        if is_nullsafe(e) {
+            self.report(e, "Cannot take reference of a nullsafe chain");
+        }
+        self.appended(e);
+    }
+
     fn enter(&mut self, returns_reference: bool) {
         self.functions.push(Body { returns_reference, ..Body::default() });
     }
@@ -222,7 +324,34 @@ impl Refused {
 }
 
 impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
+    fn walk_in_namespace(&mut self, n: &'ast Namespace<'arena>, _: &mut ()) {
+        self.namespace = n.name.as_ref().map(|n| n.value().to_vec()).unwrap_or_default();
+        self.imported.clear();
+        self.named.clear();
+    }
+    fn walk_in_use(&mut self, u: &'ast Use<'arena>, _: &mut ()) {
+        match &u.items {
+            UseItems::Sequence(l) => l.items.iter().for_each(|i| self.import(Symbol::Class, None, i)),
+            UseItems::TypedSequence(l) => l.items.iter().for_each(|i| self.import(Symbol::of(Some(&l.r#type)), None, i)),
+            UseItems::TypedList(l) => l.items.iter().for_each(|i| self.import(Symbol::of(Some(&l.r#type)), Some(&l.namespace), i)),
+            UseItems::MixedList(l) => l.items.iter().for_each(|i| self.import(Symbol::of(i.r#type.as_ref()), Some(&l.namespace), &i.item)),
+        }
+    }
+    fn walk_in_interface(&mut self, c: &'ast Interface<'arena>, _: &mut ()) {
+        self.name(Symbol::Class, &c.name);
+    }
+    fn walk_in_trait(&mut self, c: &'ast Trait<'arena>, _: &mut ()) {
+        self.name(Symbol::Class, &c.name);
+    }
+    fn walk_in_enum(&mut self, c: &'ast Enum<'arena>, _: &mut ()) {
+        self.name(Symbol::Class, &c.name);
+    }
+    fn walk_in_constant(&mut self, c: &'ast Constant<'arena>, _: &mut ()) {
+        c.items.iter().for_each(|i| self.name(Symbol::Constant, &i.name));
+    }
+
     fn walk_in_function(&mut self, f: &'ast Function<'arena>, _: &mut ()) {
+        self.name(Symbol::Function, &f.name);
         self.enter(f.ampersand.is_some());
     }
     fn walk_out_function(&mut self, _: &'ast Function<'arena>, _: &mut ()) {
@@ -235,6 +364,11 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         self.leave();
     }
     fn walk_in_property_hook(&mut self, h: &'ast PropertyHook<'arena>, _: &mut ()) {
+        if h.ampersand.is_some()
+            && let PropertyHookBody::Concrete(PropertyHookConcreteBody::Expression(e)) = &h.body
+        {
+            self.returned(e.expression);
+        }
         self.enter(h.ampersand.is_some());
     }
     fn walk_out_property_hook(&mut self, _: &'ast PropertyHook<'arena>, _: &mut ()) {
@@ -243,7 +377,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
     fn walk_in_arrow_function(&mut self, f: &'ast ArrowFunction<'arena>, _: &mut ()) {
         self.enter(f.ampersand.is_some());
         if f.ampersand.is_some() {
-            self.appended(f.expression);
+            self.returned(f.expression);
         }
     }
     fn walk_out_arrow_function(&mut self, _: &'ast ArrowFunction<'arena>, _: &mut ()) {
@@ -285,7 +419,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         if let Some(v) = r.value
             && self.functions.last().is_some_and(|f| f.returns_reference)
         {
-            self.appended(v);
+            self.returned(v);
         }
     }
 
@@ -413,6 +547,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
     }
 
     fn walk_in_class(&mut self, c: &'ast Class<'arena>, _: &mut ()) {
+        self.name(Symbol::Class, &c.name);
         let all = c.modifiers.iter().any(|m| matches!(m, Modifier::Readonly(_)));
         for m in c.members.iter() {
             let ClassLikeMember::Property(Property::Plain(p)) = m else { continue };

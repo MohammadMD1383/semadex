@@ -2010,6 +2010,7 @@ dependencies = [
  "oxc_span",
  "phpantom_lsp",
  "roxmltree",
+ "serde",
  "serde_json",
  "sqlparser",
  "tokio",

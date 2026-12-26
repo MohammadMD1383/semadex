@@ -226,7 +226,7 @@ about = "[PATH..] [--public]: code that nothing uses, or only tests; --public co
 [[task]]
 name = "affected-tests"
 engine = "php"
-about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
+about = "[FILE[:LINE]..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
 
 [[task]]
 name = "dependencies"
