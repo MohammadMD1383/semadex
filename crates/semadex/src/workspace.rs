@@ -703,7 +703,10 @@ impl Workspace {
             1 => Ok(found.remove(0).place),
             n => {
                 let mut e = Error::new(Kind::Ambiguous, format!("`{given}` matches {n} symbols; use one of these"));
-                e.candidates = found.into_iter().map(|h| h.label).collect();
+                e.candidates = found.into_iter().take(CANDIDATES).map(|h| h.label).collect();
+                if n > CANDIDATES {
+                    e.candidates.push(format!("and {} more; name its type or file too, as above", n - CANDIDATES));
+                }
                 Err(e)
             }
         }
@@ -1185,6 +1188,9 @@ fn bare(name: &str) -> &str {
     let end = name.find(['(', '<', ':', ' ']).unwrap_or(name.len());
     &name[..end]
 }
+
+/// How many of the symbols that share a name are listed when one of them has to be chosen.
+const CANDIDATES: usize = 50;
 
 /// Number of the LSP symbol kind.
 const CONSTRUCTOR: u64 = 9;

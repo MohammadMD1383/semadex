@@ -1145,6 +1145,15 @@ fn an_outline_of_very_many_declarations_stops() {
 }
 
 #[test]
+fn a_name_of_very_many_symbols_lists_the_first() {
+    let p = Project::new();
+    p.write("a.toy", &"def same\n".repeat(400));
+    let (code, _, told) = p.run(&["doc", "a.toy#same"]);
+    assert_eq!((code, told.lines().count()), (2, 52), "{told}");
+    assert!(told.starts_with("`a.toy#same` matches 400 symbols") && told.ends_with("and 350 more; name its type or file too, as above\n"), "{told}");
+}
+
+#[test]
 fn an_engine_at_work_ends_with_the_background_process() {
     let p = Project::new();
     p.ok(&["refs", "one"]);

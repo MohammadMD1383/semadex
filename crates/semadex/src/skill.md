@@ -47,7 +47,7 @@ comments, configuration and plain words.
 - The first question in a project loads it, which can take from seconds to minutes. `--within 60` limits the wait;
   the loading goes on, so ask again. Later answers take milliseconds.
   With `run` it stops what takes longer and shows what it printed: `semadex run test --within 300` for a test that may hang.
-- Lists stop at 50 and say so. `--limit 0` shows all.
+- Lists stop at 50, and very long outlines and bodies are cut; both say so. `--limit 0` shows all.
 - `semadex.toml` in the root turns a check off, changes its severity or limits it to folders, for every language:
   `[checks]` with `unused-import = "off"`, under the code that `check` prints in brackets.
 - With several projects in one repository, `run` takes the one of the folder you are in: `cd api && semadex run test`. From
