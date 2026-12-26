@@ -482,6 +482,7 @@ fn ctx_at(db: &dyn Db, position: FilePosition) -> Option<AssistCtx<'_>> {
         return None;
     }
     Some(AssistCtx {
+        refused: Default::default(),
         name: None,
         db,
         sema: hir::Semantics::new(db),

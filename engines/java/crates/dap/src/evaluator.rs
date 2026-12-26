@@ -29,7 +29,7 @@ use syntax::{
 };
 
 use crate::{
-    agent::{java_from_kotlin, kotlin_name},
+    agent::kotlin_name,
     compiled::needs_compiler,
     eval::{self, Lit},
     fragment::{fragment_timeout, Fragment},
@@ -207,18 +207,12 @@ impl Session {
     pub(crate) fn eval_text(&mut self, cx: &mut Cx, text: &str) -> anyhow::Result<Val> {
         if cx.kotlin && !cx.converted {
             cx.converted = true;
-            let result = self.eval_text(cx, &java_from_kotlin(text));
+            let result = self.eval_kotlin(cx, text);
             cx.converted = false;
-            return match result {
-                // `a?.b` of no `a`
-                Err(err) if text.contains("?.") && err.to_string().contains("NullPointer") => {
-                    Ok(Val::Jdwp(null(), None))
-                }
-                result => result,
-            };
+            return result;
         }
         // semadex: lambdas and the like
-        if cx.allow_invoke && cx.fragment.is_none() && needs_compiler(text) {
+        if cx.allow_invoke && !cx.kotlin && cx.fragment.is_none() && needs_compiler(text) {
             return self.eval_compiled(cx, text);
         }
         let expr = eval::parse(text).map_err(anyhow::Error::msg)?;
@@ -2098,7 +2092,12 @@ impl Session {
     }
 
     /// 实参转换成形参类型的值：拓宽、拆箱、装箱，字符串放进 JVM。
-    fn convert_arg(&mut self, cx: &mut Cx, arg: Val, param: &str) -> anyhow::Result<Value> {
+    pub(crate) fn convert_arg(
+        &mut self,
+        cx: &mut Cx,
+        arg: Val,
+        param: &str,
+    ) -> anyhow::Result<Value> {
         if is_primitive_signature(param) {
             let value = self.primitive(cx, &arg)?.with_context(|| {
                 tr!(
@@ -2203,6 +2202,7 @@ impl Session {
             trs!("悬停时不调用方法", "Methods are not called while hovering")
         );
         self.ensure_abort_exception(cx);
+        self.invocations += 1;
         let (value, exception) = self.raw_invoke(cx, &invoke)?;
         if exception != 0 {
             if Some(exception) == self.abort_exception {

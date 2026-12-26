@@ -169,6 +169,14 @@ impl ClassPaths {
         })
     }
 
+    /// semadex: the JDK that has the container, if it came without sources.
+    pub fn jdk_without_sources(&self, graph: &ProjectGraph, container: &Path) -> Option<PathBuf> {
+        self.jdks(graph)
+            .find(|jdk| container.starts_with(&jdk.home))
+            .filter(|jdk| jdk.src_zip.is_none())
+            .map(|jdk| jdk.home.clone())
+    }
+
     /// 各平台类路径上类的个数之和。
     pub fn class_count(&self) -> usize {
         self.platforms.iter().map(|p| p.class_path.len()).sum()
@@ -253,6 +261,11 @@ impl ClassPaths {
     pub fn container_path_at(&self, container: u32) -> Option<&Path> {
         let (platform, local) = self.locate(container)?;
         self.view(platform).container_path_at(local as usize)
+    }
+
+    pub fn container_variant_at(&self, container: u32) -> Option<String> {
+        let (platform, local) = self.locate(container)?;
+        self.view(platform).container_variant_at(local as usize)
     }
 
     /// 见 [`ClassPath::is_importable`]。

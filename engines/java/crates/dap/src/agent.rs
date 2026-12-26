@@ -258,6 +258,8 @@ impl Session {
             let found = found.iter().find(|(_, m)| m.signature.starts_with("()"));
             if let Some(signature) = found.map(|(_, m)| m.signature.clone()) {
                 let value = self.call_no_arg(cx, id, &method, &signature)?;
+                // Reading a property is nothing that must not happen twice.
+                self.invocations -= 1;
                 let returned = signature.trim_start_matches("()").to_owned();
                 return Ok(Some(Val::Jdwp(value, Some(returned))));
             }

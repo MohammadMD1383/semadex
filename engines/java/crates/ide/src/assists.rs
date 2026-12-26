@@ -133,7 +133,7 @@ pub(crate) fn with_name(
         all.position(|a| a.label == wanted.label)
     };
     let index = same(&assists(db, range), assist);
-    let named = assists_named(db, range, Some(name));
+    let named = assists_named(db, range, Some(name)).0;
     let mut named = named.into_iter().filter(|a| a.id == assist.id);
     let found = index.and_then(|index| named.nth(index));
     found
@@ -151,9 +151,27 @@ struct AssistCtx<'a> {
     range: TextRange,
     /// semadex: the name that was chosen for what an assist makes.
     name: Option<&'a str>,
+    /// semadex: what isn't offered although it was asked for, and why.
+    refused: std::cell::RefCell<Vec<Refused>>,
+}
+
+/// semadex: a refactoring that can't be done with the selected code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub label: String,
+    pub kind: AssistKind,
+    pub reason: String,
 }
 
 impl AssistCtx<'_> {
+    fn refuse(&self, label: impl Into<String>, kind: AssistKind, reason: impl Into<String>) {
+        self.refused.borrow_mut().push(Refused {
+            label: label.into(),
+            kind,
+            reason: reason.into(),
+        });
+    }
+
     /// 所在文件的平台
     fn platform(&self) -> hir::Platform {
         hir::Platform::of_file(self.db, self.file)
@@ -1269,6 +1287,13 @@ fn fill_unbound_class_params(
 }
 
 fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
+    // semadex: an agent that selected an expression is told why it can't be a variable.
+    let refuse = |reason: &str| {
+        if !ctx.range.is_empty() {
+            let label = base_db::trs!("提取为局部变量", "Extract local variable");
+            ctx.refuse(label, AssistKind::RefactorExtract, reason);
+        }
+    };
     let from_caret = ctx.range.is_empty();
     let (expr, range) = if from_caret {
         let Some(expr) = statement_expr_at_caret(ctx) else {
@@ -1315,26 +1340,31 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if parent.kind() == SyntaxKind::ASSIGN_EXPR
         && parent.first_child().as_ref() == Some(expr.syntax())
     {
+        refuse("it is what gets the value");
         return;
     }
     // 所在的语句必须直接位于块里，才有地方放新的声明
     let Some(stmt) = expr.syntax().ancestors().find(|n| {
         n.parent().is_some_and(|p| p.kind() == SyntaxKind::BLOCK) && ast::Stmt::can_cast(n.kind())
     }) else {
+        refuse("no statement around it has a place for the variable before it");
         return;
     };
     // 提到语句之前必须仍然恰好求值一次：不能跨过条件求值、循环和 lambda
     if !hoistable(expr.syntax(), &stmt) {
+        refuse("it runs only sometimes, or more than once, in its statement");
         return;
     }
     // 提到语句之前就跑到了同一条语句里排在它前面的部分之前：两边会互相影响时不提供
     if !whole_statement && reorders_evaluation(ctx, &expr, &stmt) {
+        refuse("it would run before a part of the statement that can affect it");
         return;
     }
     // 用到的局部符号必须在语句之前就已声明（排除 `for` 的循环变量、同一条声明里靠前的变量、
     // 模式变量、lambda 形参）。整条语句变成声明（后缀 `.var`）不移动任何代码，语句内声明的
     // 局部符号照旧先于使用处，不受此约束。
     if !whole_statement && uses_inner_local(ctx, &expr, &stmt) {
+        refuse("it uses a variable that its own statement declares");
         return;
     }
 
@@ -1342,7 +1372,10 @@ fn extract_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 声明里写的类型按简单名写出：需要时补上 import，简单名被占用时不提供
     let (ty_text, imports, filled) = match &ty {
         // semadex: `null` alone says nothing.
-        Some(Ty::Void | Ty::Null) => return,
+        Some(Ty::Void | Ty::Null) => {
+            refuse("it has no value of a known type");
+            return;
+        }
         Some(ty) if !ty.contains_unknown() => {
             let scope = enclosing_classes(ctx, expr.syntax());
             let filled = fill_unbound_class_params(ctx.db, ctx.platform(), ty, &scope);
@@ -1842,17 +1875,32 @@ fn add_override(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 }
 
 pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
+    assists_named(db, range, None).0
+}
+
+/// semadex: also what can't be done with the selected code.
+pub(crate) fn assists_and_refused(db: &dyn Db, range: FileRange) -> (Vec<Assist>, Vec<Refused>) {
     assists_named(db, range, None)
 }
 
-fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> Vec<Assist> {
+/// Whether the place is in the code of a method or an initializer.
+fn is_in_method(ctx: &AssistCtx<'_>) -> bool {
+    let token = ctx.root.token_at_offset(ctx.range.start()).right_biased();
+    let parent = token.and_then(|t| t.parent());
+    let mut around = parent.iter().flat_map(|n| n.ancestors());
+    around
+        .find(|n| matches!(n.kind(), SyntaxKind::BLOCK | SyntaxKind::CLASS_BODY))
+        .is_some_and(|n| n.kind() == SyntaxKind::BLOCK)
+}
+
+fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> (Vec<Assist>, Vec<Refused>) {
     let Some(file) = base_db::source_file(db, range.file_id) else {
-        return Vec::new();
+        return Default::default();
     };
     let text: &str = file.text(db);
     let root = base_db::parse(db, file).syntax_node();
     if !root.text_range().contains_range(range.range) {
-        return Vec::new();
+        return Default::default();
     }
     let ctx = AssistCtx {
         db,
@@ -1863,6 +1911,7 @@ fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> Vec<Assis
         root,
         range: range.range,
         name,
+        refused: Default::default(),
     };
     let mut out = Vec::new();
     // 每个代码操作单独计时（`JA_DIAG_TIMING`），找慢的操作用
@@ -1960,12 +2009,17 @@ fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> Vec<Assis
         intentions::demorgan,
         intentions::remove_redundant_else,
         intentions::replace_type_with_var,
-        generate_constructor,
-        builder::generate_builder,
-        generate_accessors,
-        generate_object_methods,
         organize_imports,
     );
+    // semadex: what is made for the class is no answer to code of a method.
+    if !is_in_method(&ctx) {
+        run!(
+            generate_constructor,
+            builder::generate_builder,
+            generate_accessors,
+            generate_object_methods,
+        );
+    }
     // semadex: only a constant can stand there.
     let before = root_position(&ctx);
     if !before.constant {
@@ -1978,7 +2032,7 @@ fn assists_named(db: &dyn Db, range: FileRange, name: Option<&str>) -> Vec<Assis
         }
         run!(introduce::introduce_parameter);
     }
-    out
+    (out, ctx.refused.into_inner())
 }
 
 /// 整个文件里不改变行为的修复一次应用（保存时的 `source.fixAll`）：多余的写法、可以简化的

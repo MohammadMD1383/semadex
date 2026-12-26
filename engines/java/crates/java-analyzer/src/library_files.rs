@@ -37,6 +37,9 @@ struct DirOrigin {
     /// 写下记录时 `binary` 的指纹（见 [`fingerprint`]）：jar 在原路径被换掉后对不上
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binary_fingerprint: Option<String>,
+    /// semadex: see [`ide::LibraryContainer::variant`]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    variant: String,
 }
 
 impl DirOrigin {
@@ -46,6 +49,7 @@ impl DirOrigin {
             sources,
             jdk: jdk.map(Path::to_path_buf),
             binary_fingerprint: Some(fingerprint(binary)),
+            variant: String::new(),
         }
     }
 }
@@ -68,6 +72,7 @@ struct MaterializeKey {
     outermost: String,
     container: PathBuf,
     jdk: Option<PathBuf>,
+    variant: String,
     decompile: bool,
 }
 
@@ -94,7 +99,7 @@ pub struct LibraryFiles {
 }
 
 /// 桩代码的格式版本：生成规则（`ide::class_stub`）有变化时加一，让旧的缓存文件失效。
-const STUB_FORMAT: u32 = 7;
+const STUB_FORMAT: u32 = 8;
 
 fn fingerprint(path: &Path) -> String {
     fingerprint_salted(path, "")
@@ -110,7 +115,12 @@ fn jdk_salt(jdk: Option<&Path>) -> String {
 }
 
 /// 桩代码的目录：除了容器本身，还取决于生成器的版本和是否反编译方法体。
-fn stub_fingerprint(container: &Path, jdk: Option<&Path>, decompile: bool) -> String {
+fn stub_fingerprint(
+    container: &Path,
+    jdk: Option<&Path>,
+    variant: &str,
+    decompile: bool,
+) -> String {
     let mode = if decompile {
         "decompiled"
     } else {
@@ -119,7 +129,7 @@ fn stub_fingerprint(container: &Path, jdk: Option<&Path>, decompile: bool) -> St
     fingerprint_salted(
         container,
         &format!(
-            "{}-{STUB_FORMAT}-{mode}{}",
+            "{}-{STUB_FORMAT}-{mode}{variant}{}",
             env!("CARGO_PKG_VERSION"),
             jdk_salt(jdk)
         ),
@@ -238,7 +248,7 @@ impl LibraryFiles {
                 let dir = self
                     .cache_dir
                     .join("stubs")
-                    .join(stub_fingerprint(jar, jdk, decompile));
+                    .join(stub_fingerprint(jar, jdk, "", decompile));
                 let before = replaced.len();
                 replace_stubs_in(&dir, sources, &mut replaced);
                 if replaced.len() > before {
@@ -251,7 +261,12 @@ impl LibraryFiles {
 
     /// 路径是否是物化出来的库源码文件。
     pub fn is_library_path(&self, path: &Path) -> bool {
-        path.starts_with(&self.cache_dir)
+        // semadex: the Kotlin engine writes library classes into a folder of its own.
+        let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+        let is_other = parts
+            .windows(2)
+            .any(|w| w[0] == "kotlin-analyzer" && w[1] == "library-sources");
+        is_other || path.starts_with(&self.cache_dir)
     }
 
     /// 物化后的库源码文件对应的来源容器路径（jar），以及 [`ide::LibraryContainer::jdk`]。
@@ -290,12 +305,12 @@ impl LibraryFiles {
     ) -> Option<((PathBuf, Option<PathBuf>), String)> {
         let (dir, kind, entry) = self.cache_entry(path)?;
         let origin = read_origin(&dir)?;
-        let (jar, jdk) = (origin.binary?, origin.jdk);
+        let (jar, jdk) = (origin.binary.clone()?, origin.jdk.clone());
         let hash = dir.file_name()?;
         let current = if kind == "stubs" {
-            [true, false]
-                .into_iter()
-                .any(|decompile| hash == stub_fingerprint(&jar, jdk.as_deref(), decompile).as_str())
+            [true, false].into_iter().any(|decompile| {
+                hash == stub_fingerprint(&jar, jdk.as_deref(), &origin.variant, decompile).as_str()
+            })
         } else {
             origin.binary_fingerprint.as_deref() == Some(fingerprint(&jar).as_str())
                 && sources_of(&jar).is_some_and(|sources| {
@@ -410,6 +425,7 @@ impl LibraryFiles {
             outermost: info.outermost.clone(),
             container: info.container.path.clone(),
             jdk: info.container.jdk.clone(),
+            variant: info.container.variant.clone(),
             decompile,
         };
         let (jar, jdk) = (&info.container.path, info.container.jdk.as_deref());
@@ -449,10 +465,12 @@ impl LibraryFiles {
             }
         }
         if result.is_none() {
-            let dir = self
-                .cache_dir
-                .join("stubs")
-                .join(stub_fingerprint(jar, jdk, decompile));
+            let dir = self.cache_dir.join("stubs").join(stub_fingerprint(
+                jar,
+                jdk,
+                &info.container.variant,
+                decompile,
+            ));
             let target = join_entry(dir.clone());
             if target.is_file() {
                 result = Some(target);
@@ -464,7 +482,13 @@ impl LibraryFiles {
             if result.is_some() {
                 // 桩被换成源码之后目录里记着源码包，不要覆盖掉
                 let origin = read_origin(&dir).unwrap_or_default();
-                write_origin(&dir, &DirOrigin::new(jar, jdk, origin.sources));
+                write_origin(
+                    &dir,
+                    &DirOrigin {
+                        variant: info.container.variant.clone(),
+                        ..DirOrigin::new(jar, jdk, origin.sources)
+                    },
+                );
             }
         }
 
@@ -495,7 +519,7 @@ impl LibraryFiles {
         bytes.hash(&mut hasher);
         let mut target = self.cache_dir.join("stubs").join(format!(
             "{}{:016x}",
-            stub_fingerprint(file, None, decompile),
+            stub_fingerprint(file, None, "", decompile),
             hasher.finish()
         ));
         for part in format!("{binary_name}.java").split('/') {
@@ -626,7 +650,7 @@ impl LibraryFiles {
         let dir = self
             .cache_dir
             .join("stubs")
-            .join(stub_fingerprint(archive, None, decompile));
+            .join(stub_fingerprint(archive, None, "", decompile));
         let mut target = dir.clone();
         for part in java_entry.split('/') {
             target.push(part);
@@ -789,7 +813,7 @@ mod tests {
     #[test]
     fn stub_directory_depends_on_generator_version() {
         let jar = Path::new("/nonexistent/lib.jar");
-        let stub = |decompile| stub_fingerprint(jar, None, decompile);
+        let stub = |decompile| stub_fingerprint(jar, None, "", decompile);
         assert_ne!(fingerprint(jar), stub(true));
         assert_eq!(stub(true), stub(true));
         assert_ne!(stub(true), stub(false));

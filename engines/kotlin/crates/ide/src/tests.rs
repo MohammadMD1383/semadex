@@ -3711,6 +3711,22 @@ fun use(account: Long) {
 }
 
 #[test]
+fn nothing_completes_what_is_not_known() {
+    check_completions(
+        r#"
+//- /app/a/Use.kt
+package a
+fun <T> T.anything(): T = this
+fun use() {
+    item.$0
+}
+"#,
+        6,
+        expect![[""]],
+    );
+}
+
+#[test]
 fn completion_after_a_dot_offers_members_getters_and_extensions() {
     check_completions(
         r#"

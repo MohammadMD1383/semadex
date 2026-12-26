@@ -267,11 +267,18 @@ impl ClassFile {
             self.text(m.name) == Some(name) && self.text(m.descriptor) == Some(descriptor)
         })?;
         let code = self.code(method)?;
+        let this = self.class_name(u16_at(&self.head, 2))?;
         let mut found = None;
         let mut at = 0;
         while at < code.len() {
             let op = code[at];
+            // A private method. Of another class, it is a call of `super`.
+            let is_own = || {
+                let member = self.member(u16_at(code, at + 1));
+                member.is_some_and(|m| m.owner == this && m.name != "<init>")
+            };
             let using = match op {
+                0xB7 if is_own() => Some(Use::Call),
                 0xB2 => Some(Use::GetStatic),
                 0xB3 => Some(Use::PutStatic),
                 0xB4 => Some(Use::Get),

@@ -7176,3 +7176,111 @@ fn what_is_extracted_gets_the_chosen_name() {
     );
     assert_eq!(named("class").unwrap_err(), "`class` is no name for it");
 }
+
+/// The reasons why code can't be extracted.
+fn refused_on(source: &str, selected: &str) -> Vec<String> {
+    let fx = fixture(source);
+    let file_id = fx.files[0].file_id;
+    let start = syntax::TextSize::from(source.find(selected).unwrap() as u32);
+    let range = TextRange::at(start, syntax::TextSize::of(selected));
+    let range = crate::FileRange { file_id, range };
+    let (_, refused) = crate::assists::assists_and_refused(&fx.db, range);
+    refused.into_iter().map(|r| r.reason).collect()
+}
+
+#[test]
+fn a_method_takes_the_return_along() {
+    let source = "class A {\n    int f(int a) {\n        // twice\n        int b = a * 2;\n        if (b > 9) {\n            return 9;\n        }\n        return b;\n    }\n}\n";
+    let selected = "// twice\n        int b = a * 2;\n        if (b > 9) {\n            return 9;\n        }\n        return b;";
+    assert_eq!(
+        offered_on(source, selected, "extract_method"),
+        [format!(
+            "class A {{\n    int f(int a) {{\n        return extracted(a);\n    }}\n\n    private int extracted(int a) {{\n        {selected}\n    }}\n}}\n"
+        )]
+    );
+    // Without the last one it goes on in some cases.
+    let selected = "if (b > 9) {\n            return 9;\n        }";
+    assert!(refused_on(source, selected)[0].contains("goes on in others"));
+
+    // A method without a value may simply end.
+    let source = "class A {\n    void f(int a) {\n        if (a > 9) return;\n        g();\n    }\n    void g() {}\n}\n";
+    let text = offered_on(source, "if (a > 9) return;\n        g();", "extract_method").remove(0);
+    assert!(text.contains("{\n        extracted(a);\n    }"), "{text}");
+    let text = offered_on(source, "return;", "extract_method").remove(0);
+    assert!(
+        text.contains("if (a > 9) { extracted(); return; }"),
+        "{text}"
+    );
+
+    let source = "class A {\n    int f(int a) {\n        int r = 0;\n        try {\n            r = a;\n            return r;\n        } finally {\n            System.out.println(r);\n        }\n    }\n}\n";
+    let refused = refused_on(source, "r = a;\n            return r;");
+    assert!(refused[0].contains("`finally`"), "{refused:?}");
+}
+
+#[test]
+fn a_loop_gets_back_what_its_next_round_uses() {
+    let source = "class A {\n    void f(int n) {\n        int i = 0;\n        while (i < n) {\n            i++;\n        }\n        for (int k = 0; k < n; k++) {\n            k += 2;\n        }\n        for (int each : new int[] {1}) {\n            each += 1;\n        }\n    }\n}\n";
+    for (selected, call) in [
+        ("i++;", "i = extracted(i);"),
+        ("k += 2;", "k = extracted(k);"),
+        ("each += 1;", "            extracted(each);"),
+    ] {
+        let text = offered_on(source, selected, "extract_method").remove(0);
+        assert!(text.contains(call), "{text}");
+    }
+}
+
+#[test]
+fn a_method_is_made_of_a_case_and_of_a_lambda() {
+    let source = "class A {\n    int f(int a) {\n        switch (a) {\n            case 1:\n                int b = a;\n                return b;\n            default:\n                return 0;\n        }\n    }\n    Runnable g(String s) {\n        return () -> {\n            System.out.println(s);\n        };\n    }\n}\n";
+    let text = offered_on(
+        source,
+        "int b = a;\n                return b;",
+        "extract_method",
+    )
+    .remove(0);
+    assert!(
+        text.contains("case 1:\n                return extracted(a);"),
+        "{text}"
+    );
+    let text = offered_on(source, "System.out.println(s);", "extract_method").remove(0);
+    assert!(
+        text.contains("() -> {\n            extracted(s);\n        }"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_first_value_that_nothing_else_needs_is_declared_in_the_method() {
+    let source = "class A {\n    int f(int a) {\n        int x;\n        int y;\n        x = a + 1;\n        y = x * 2;\n        return y;\n    }\n}\n";
+    let text = offered_on(source, "x = a + 1;\n        y = x * 2;", "extract_method").remove(0);
+    assert!(
+        text.contains("extracted(int a) {\n        int x;\n        int y;\n        x = a + 1;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_extraction_that_is_not_possible_says_why() {
+    let source = "class A {\n    int f(boolean a, int b) {\n        boolean c = a && b > 1;\n        while (a) {\n            if (c) break;\n        }\n        int x = 1;\n        int y = 2;\n        return x + y;\n    }\n}\n";
+    let refused = refused_on(source, "b > 1");
+    assert!(refused[0].contains("only sometimes"), "{refused:?}");
+    let refused = refused_on(source, "if (c) break;");
+    assert!(refused[0].contains("`break`"), "{refused:?}");
+    let refused = refused_on(source, "int x = 1;\n        int y = 2;");
+    assert!(refused[0].contains("`x` and `y`"), "{refused:?}");
+    let refused = refused_on(source, "int x = 1;\n        int y");
+    assert!(
+        refused[0].contains("neither whole statements"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn members_are_generated_from_the_class_and_not_from_its_methods() {
+    let source = "class A {\n    private int a;\n    int f() {\n        return a;\n    }\n}\n";
+    for id in ["generate_getters", "generate_to_string"] {
+        assert!(offered_on(source, "return a", id).is_empty(), "{id}");
+    }
+    assert_eq!(offered_on(source, "a;", "generate_getters").len(), 1);
+}

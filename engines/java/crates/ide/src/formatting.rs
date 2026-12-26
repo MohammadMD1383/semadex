@@ -139,6 +139,19 @@ editorconfig_options! {
     }
 }
 
+editorconfig_options! {
+    /// semadex: what stays as it is although it could be on lines of its own.
+    KeepOptions: bool {
+        keep_simple_methods_in_one_line = false,
+        keep_simple_blocks_in_one_line = false,
+        keep_simple_lambdas_in_one_line = false,
+        keep_simple_classes_in_one_line = false,
+        keep_multiple_expressions_in_one_line = false,
+        keep_first_column_comment = false,
+        keep_annotations_in_one_line = false,
+    }
+}
+
 /// `{` 放在哪里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BraceStyle {
@@ -177,6 +190,7 @@ pub struct FormatOptions {
     pub do_not_indent_top_level_class_members: bool,
     pub blank_lines: BlankLineOptions,
     pub spacing: SpacingOptions,
+    pub keep: KeepOptions,
     /// 类、接口、枚举、记录的 `{`；`None` 时保持原样
     pub class_brace_style: Option<BraceStyle>,
     /// 方法、构造器的 `{`；`None` 时保持原样
@@ -204,6 +218,7 @@ impl Default for FormatOptions {
             do_not_indent_top_level_class_members: false,
             blank_lines: BlankLineOptions::default(),
             spacing: SpacingOptions::default(),
+            keep: KeepOptions::default(),
             class_brace_style: None,
             method_brace_style: None,
             brace_style: None,
@@ -271,6 +286,10 @@ impl FormatOptions {
         }
         options.blank_lines.apply(config);
         options.spacing.apply(config);
+        options.keep.apply(config);
+        if config.get("ij_java_method_annotation_wrap") == Some("off") {
+            options.keep.keep_annotations_in_one_line = true;
+        }
         let brace = |key: &str| config.get(key).and_then(BraceStyle::parse);
         if let Some(style) = brace("ij_java_brace_style") {
             options.brace_style = Some(style);
@@ -390,6 +409,19 @@ fn closing_of(kind: SyntaxKind) -> SyntaxKind {
         SyntaxKind::L_PAREN => SyntaxKind::R_PAREN,
         _ => SyntaxKind::R_BRACK,
     }
+}
+
+fn within_annotation(token: &SyntaxToken) -> bool {
+    let mut previous = Some(token.clone());
+    while let Some(t) = previous.take_if(|t| t.kind().is_trivia()) {
+        previous = t.prev_token();
+    }
+    previous.is_some_and(|t| {
+        let mut owners = t
+            .parent_ancestors()
+            .take_while(|n| n.text_range().end() == t.text_range().end());
+        owners.any(|n| n.kind() == SyntaxKind::ANNOTATION)
+    })
 }
 
 /// `token` 是否是一个独占一行的注解的结尾（`@Override` 之后换行不算续行）。
@@ -531,10 +563,12 @@ pub(crate) fn format(
         }
     };
     let breaks = match may_split {
-        true => split::joined_line_breaks(parse, text, range),
+        true => split::joined_line_breaks(parse, text, range, &options.keep),
         false => Vec::new(),
     };
-    debug_assert!(may_split || split::joined_line_breaks(parse, text, None).is_empty());
+    debug_assert!(
+        may_split || split::joined_line_breaks(parse, text, None, &options.keep).is_empty()
+    );
     if breaks.is_empty() {
         // 和原来一样：折行断开的地方都在语句中间，断出来的是续行，不会多出能拆的行
         return unsplit(edits);
@@ -567,6 +601,7 @@ pub(crate) fn format(
                 &ast::CompilationUnit::parse(&current),
                 &current,
                 selected.flatten(),
+                &options.keep,
             ),
         };
         if breaks.is_empty() && !split_any && round > 0 {
@@ -800,7 +835,14 @@ fn format_impl(
                 }
                 None => 0,
             };
-            new_indent = Some(options.render(indent));
+            let is_kept = options.keep.keep_first_column_comment
+                && leading == 0
+                && first
+                    .as_ref()
+                    .is_some_and(|t| t.kind() == SyntaxKind::LINE_COMMENT);
+            if !is_kept {
+                new_indent = Some(options.render(indent));
+            }
             let info = LineInfo {
                 indent,
                 old_cols: Some(old_cols),
@@ -1418,6 +1460,13 @@ fn spacing(prev: &SyntaxToken, next: &SyntaxToken, s: &SpacingOptions) -> Option
             }
             return (p == R_PAREN && pp == Some(CAST_EXPR)).then_some(s.space_after_type_cast);
         }
+        // semadex: `byte @Nullable [] bytes`
+        L_BRACK
+            if np == Some(ARRAY_TYPE)
+                && next.prev_token().is_some_and(|t| within_annotation(&t)) =>
+        {
+            return None;
+        }
         L_BRACK => {
             return matches!(
                 np,
@@ -1685,6 +1734,25 @@ mod tests {
         let parse = CompilationUnit::parse(good);
         let edits = format(&parse, good, None, &FormatOptions::default());
         assert_eq!(apply(good, edits), good);
+    }
+
+    #[test]
+    fn what_is_on_one_line_stays_there_where_that_is_the_style() {
+        let text = "class A {\n    @Nullable private byte @Nullable [] a;\n\n    int get() { return 1; }\n\n    void f(int b) {\n        if (b == 1) { return; }\n        b++; b--;\n//        old();\n        Runnable r = () -> { get(); };\n    }\n}\n";
+        let parse = CompilationUnit::parse(text);
+        let kept = editorconfig(
+            "[*.java]\nij_java_keep_simple_methods_in_one_line = true\nij_java_keep_simple_blocks_in_one_line = true\nij_java_keep_simple_lambdas_in_one_line = true\nij_java_keep_multiple_expressions_in_one_line = true\nij_java_keep_first_column_comment = true\nij_java_keep_annotations_in_one_line = true\n",
+        );
+        assert_eq!(apply(text, format(&parse, text, None, &kept)), text);
+        let usual = apply(text, format(&parse, text, None, &FormatOptions::default()));
+        for line in [
+            "    @Nullable\n    private byte @Nullable [] a;",
+            "    int get() {\n        return 1;",
+            "        b++;\n        b--;",
+            "        //        old();",
+        ] {
+            assert!(usual.contains(line), "{line}:\n{usual}");
+        }
     }
 
     #[test]
