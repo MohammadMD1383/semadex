@@ -84,7 +84,7 @@ func SemadexTemplatesOf(ctx context.Context, snapshot *cache.Snapshot) (*Semadex
 		contents: make(map[protocol.DocumentURI]*protocol.Mapper),
 		seen:     make(map[SemadexTemplateUse]bool),
 		found:    make(map[found]*outcome),
-		visited:  make(map[string]bool), open: make(map[metadata.PackagePath]bool), good: make(map[protocol.Location]bool),
+		visited:  make(map[string]bool), busy: make(map[ast.Expr]bool), open: make(map[metadata.PackagePath]bool), good: make(map[protocol.Location]bool),
 		out: &SemadexTemplates{Files: make(map[protocol.DocumentURI]bool), Problems: make(map[protocol.DocumentURI][]*cache.Diagnostic)},
 	}
 	var ids []metadata.PackageID
@@ -274,6 +274,7 @@ type (
 		found      map[found]*outcome
 		order      []found
 		visited    map[string]bool
+		busy       map[ast.Expr]bool
 		names      map[string][]string           // files of the workspace by name
 		open       map[metadata.PackagePath]bool // packages whose callers matter
 		bound      map[string]expression         // the parameters of the execution at hand
@@ -1002,9 +1003,11 @@ func (a *templates) text(x expression) (string, bool) {
 		return constant.StringVal(v), true
 	}
 	c, ok := x.e.(*ast.CallExpr)
-	if !ok || !isJoin(info, c) {
+	if !ok || !isJoin(info, c) || a.busy[c] {
 		return "", false
 	}
+	a.busy[c] = true // dir = filepath.Join(dir, "x") starts from itself
+	defer delete(a.busy, c)
 	var parts []string
 	for _, e := range c.Args {
 		p, ok := a.text(expression{x.pkg, e, 0})
@@ -1099,6 +1102,11 @@ func findIn(dirs []string, p string, pattern bool) []string {
 func (a *templates) filesystem(x expression, dirs []string) ([]string, bool) {
 	info := x.pkg.TypesInfo()
 	e := ast.Unparen(x.e)
+	if a.busy[e] {
+		return nil, false
+	}
+	a.busy[e] = true
+	defer delete(a.busy, e)
 	if c, ok := e.(*ast.CallExpr); ok {
 		f, _ := object(info, c.Fun).(*types.Func)
 		if f == nil || f.Pkg() == nil {

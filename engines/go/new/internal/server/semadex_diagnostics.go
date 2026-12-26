@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -38,8 +39,27 @@ const (
 	memoryLimit = 1600 << 20
 )
 
+// roomy reports whether the machine has so much memory that a check may use some more of it, which
+// saves an eighth of the time.
+func roomy() bool {
+	if runtime.GOOS == "darwin" {
+		return true // none has less than 8 GB any more
+	}
+	info, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return false
+	}
+	var kb int64
+	_, err = fmt.Sscanf(string(info), "MemTotal: %d kB", &kb)
+	return err == nil && kb > 7<<20
+}
+
 func init() {
-	debug.SetGCPercent(gcPercent)
+	if roomy() {
+		debug.SetGCPercent(2 * gcPercent)
+	} else {
+		debug.SetGCPercent(gcPercent)
+	}
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(memoryLimit)
 	}
@@ -134,7 +154,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 		return outsideBuild(ctx, snapshot, fh, ds, alone)
 	}
 	if len(snapshot.View().EnvOverlay()) > 0 {
-		ds = slices.DeleteFunc(slices.Clone(ds), onPurpose)
+		ds = withoutClashes(ctx, snapshot, mps[0], slices.DeleteFunc(slices.Clone(ds), onPurpose))
 	}
 	if !snapshot.SemadexNamed(ctx, uri) {
 		ds = slices.DeleteFunc(slices.Clone(ds), missing)

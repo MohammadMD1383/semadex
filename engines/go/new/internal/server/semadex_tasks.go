@@ -47,6 +47,9 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 			"unused":         s.unusedTask,
 			"affected-tests": s.affectedTask,
 			"dependencies":   s.dependenciesTask,
+			"tests":          s.testsTask,
+			"coverage":       s.coverageTask,
+			"api-diff":       s.apiTask,
 			"find":           s.findTask,
 			"replace":        s.replaceTask,
 		}
@@ -55,6 +58,9 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 			return reply(ctx, nil, fmt.Errorf("unknown task %q", p.Task))
 		}
 		answer, err := task(ctx, p.Cwd, p.Args)
+		if err != nil && ctx.Err() == nil {
+			err = refusal(s, err)
+		}
 		return reply(ctx, answer, err)
 	}
 }
@@ -181,6 +187,21 @@ type affectedItem struct {
 	Tests   []string `json:"tests"`
 	All     bool     `json:"all"`
 	Command string   `json:"command"`
+	dir     string
+}
+
+// placeOf splits FILE:LINE. The line is 0 if there is none.
+func placeOf(cwd, arg string) (path string, line int) {
+	path = arg
+	if i := strings.LastIndexByte(arg, ':'); i > 0 {
+		if n, err := strconv.Atoi(arg[i+1:]); err == nil && n > 0 {
+			path, line = arg[:i], n
+		}
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	return filepath.Clean(path), line
 }
 
 func (s *server) affectedTask(ctx context.Context, cwd string, args []string) (*taskAnswer, error) {
@@ -195,15 +216,29 @@ func (s *server) affectedTask(ctx context.Context, cwd string, args []string) (*
 			i++
 			since = args[i]
 		case strings.HasPrefix(a, "-"):
-			return nil, fmt.Errorf("unknown option %s; use [FILE..] [--since COMMIT]", a)
+			return nil, fmt.Errorf("unknown option %s; use [FILE[:LINE]..] [--since COMMIT]", a)
 		default:
-			if !filepath.IsAbs(a) {
-				a = filepath.Join(cwd, a)
+			path, line := placeOf(cwd, a)
+			info, err := os.Stat(path)
+			if err != nil {
+				return nil, fmt.Errorf("there is no %s", a)
 			}
-			if _, err := os.Stat(a); err != nil {
-				return nil, err
+			if old, ok := changes[path]; line > 0 && (!ok || old != nil) {
+				at := uint32(line - 1)
+				changes[path] = append(old, protocol.Range{Start: protocol.Position{Line: at}, End: protocol.Position{Line: at + 1}})
+			} else {
+				changes[path] = nil
 			}
-			changes[filepath.Clean(a)] = nil
+			if info.IsDir() {
+				delete(changes, path)
+				files, err := filepath.Glob(filepath.Join(path, "*.go"))
+				if err != nil || len(files) == 0 {
+					return nil, fmt.Errorf("%s has no Go files", a)
+				}
+				for _, f := range files {
+					changes[f] = nil
+				}
+			}
 		}
 	}
 	what := plural(len(changes), "file", "files")
@@ -251,7 +286,7 @@ func (s *server) affectedTask(ctx context.Context, cwd string, args []string) (*
 			if n < 0 {
 				n = len(tests)
 			}
-			item := affectedItem{Package: "./" + relative(root, dir), All: n == all[dir]}
+			item := affectedItem{Package: "./" + relative(root, dir), All: n == all[dir], dir: dir}
 			if item.Package == "./." {
 				item.Package = "."
 			}

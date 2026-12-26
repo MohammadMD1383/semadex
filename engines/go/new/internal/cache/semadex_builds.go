@@ -772,3 +772,36 @@ func (s *Snapshot) SemadexForeign(ctx context.Context, uri protocol.DocumentURI)
 	mod, err := findRootPattern(ctx, uri.Dir(), "go.mod", s)
 	return err == nil && mod != "" && !s.view.workspaceModFiles.Contains(mod)
 }
+
+// SemadexChosenTags returns the build tags that the build has beyond those of the user.
+func (v *View) SemadexChosenTags() []string {
+	flags, ok := v.envOverlay["GOFLAGS"]
+	if !ok {
+		return nil
+	}
+	tags, _ := flagTags(flags)
+	given, _ := flagTags(v.folder.Env.GOFLAGS)
+	return slices.DeleteFunc(tags, func(tag string) bool { return slices.Contains(given, tag) })
+}
+
+// SemadexMakesRoom reports whether the package has a file that is left out with one of the tags.
+func (s *Snapshot) SemadexMakesRoom(ctx context.Context, mp *metadata.Package, tags []string) bool {
+	for _, uri := range mp.IgnoredFiles {
+		fh, err := s.ReadFile(ctx, uri)
+		if err != nil {
+			continue
+		}
+		src, err := fh.Content()
+		if err != nil {
+			continue
+		}
+		content := buildConstraintFile(file.Go, src)
+		with := semadexTags(content, false)
+		for _, tag := range semadexTags(content, true) {
+			if slices.Contains(tags, tag) && !slices.Contains(with, tag) {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -1,3 +1,28 @@
+diff --git a/go.mod b/go.mod
+index fb7aed2..9f79f26 100644
+--- a/go.mod
++++ b/go.mod
+@@ -8,6 +8,7 @@ require (
+ 	github.com/google/go-cmp v0.7.0
+ 	github.com/jba/templatecheck v0.7.1
+ 	github.com/modelcontextprotocol/go-sdk v1.8.0
++	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4
+ 	golang.org/x/mod v0.43.0
+ 	golang.org/x/net v0.63.0
+ 	golang.org/x/sync v0.25.0
+diff --git a/go.sum b/go.sum
+index edf74c0..4cfb0f5 100644
+--- a/go.sum
++++ b/go.sum
+@@ -42,6 +42,8 @@ golang.org/x/crypto v0.13.0/go.mod h1:y6Z2r+Rw4iayiXXAIxJIDAJ1zMW4yaTpebo8fPOliY
+ golang.org/x/crypto v0.19.0/go.mod h1:Iy9bg/ha4yyC70EfRS8jz+B6ybOBKMaSxLj6P6oBDfU=
+ golang.org/x/crypto v0.23.0/go.mod h1:CKFgDieR+mRhux2Lsu27y0fO304Db0wZe70UKqHu0v8=
+ golang.org/x/crypto v0.25.0/go.mod h1:T+wALwcMOSE0kXgUAnPAHqTLW+XHgcELELW8VaDgm/M=
++golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 h1:lfvjMWyv5q5oJgIhGfBDf7Szvu8POtgSpMy2XbXlEFs=
++golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4/go.mod h1:J3U+E8RzytcGvwz+uJuAP4zULJ2TkAQBnmPZMexpdXs=
+ golang.org/x/exp/typeparams v0.0.0-20261113113407-e3970619a1a4 h1:R/Bi4Cu3qhe1hBBrVB5q08XcADEYn+UEHtBj4lFx/SI=
+ golang.org/x/exp/typeparams v0.0.0-20261113113407-e3970619a1a4/go.mod h1:qkMnvgP8C7+xkci04txL2SJFc/0PGqnkf6gs5JUC43E=
+ golang.org/x/mod v0.6.0-dev.0.20220419223038-86c51ed26bb4/go.mod h1:jJ57K6gSWd91VN4djpZkiMVwK6gcyfeH4XE8wZrZaV4=
 diff --git a/internal/cache/analysis.go b/internal/cache/analysis.go
 index fa4820d..7ebec18 100644
 --- a/internal/cache/analysis.go
@@ -441,6 +466,20 @@ index 29217d2..131b1b0 100644
  		req.addApplyFixAction("Extract method", fixExtractMethod, req.loc)
  	}
  	return nil
+diff --git a/internal/golang/extract.go b/internal/golang/extract.go
+index d359a1d..a677592 100644
+--- a/internal/golang/extract.go
++++ b/internal/golang/extract.go
+@@ -950,6 +950,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 		if err != nil {
+ 			return nil, nil, err
+ 		}
++		if isErrHandlingReturnsCase && !hasNonNestedReturn {
++			retVars = semadexKeepErrorOnly(extractedBlock, len(returnTypes), retVars, ifReturn)
++		}
+ 	}
+ 
+ 	// If the extracted block contains free branch statements, we add another
 diff --git a/internal/golang/implementation.go b/internal/golang/implementation.go
 index c6487cd..88267f6 100644
 --- a/internal/golang/implementation.go
@@ -527,7 +566,7 @@ index b4bc7e2..0c0f39c 100644
  				symbols = append(symbols, fs)
  			}
 diff --git a/internal/golang/workspace_symbol.go b/internal/golang/workspace_symbol.go
-index 53216fd..8e1d0fc 100644
+index 53216fd..883406a 100644
 --- a/internal/golang/workspace_symbol.go
 +++ b/internal/golang/workspace_symbol.go
 @@ -26,7 +26,7 @@ import (
@@ -548,7 +587,12 @@ index 53216fd..8e1d0fc 100644
  			// Assign files to workers in round-robin fashion.
  			for j := i; j < len(work); j += nmatchers {
  				matchFile(store, symbolizer, matcher, opts.Filter, work[j])
-@@ -458,7 +458,10 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+@@ -454,11 +454,14 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+ 	space := make([]string, 0, 3)
+ 	for _, sym := range f.syms {
+ 		// Check if the symbol should be filtered out.
+-		if filter != nil && !filter(sym) {
++		if filter != nil && !filter(sym) || strings.HasSuffix(sym.Name, "_") && sym.Name[strings.LastIndexByte(sym.Name, '.')+1:] == "_" {
  			continue
  		}
  
@@ -666,7 +710,7 @@ index fe318ab..5cfa1b8 100644
  		Edit: *protocol.NewWorkspaceEdit(changes...),
  	})
 diff --git a/internal/server/definition.go b/internal/server/definition.go
-index bc02325..dff3f1b 100644
+index bc02325..b8371ec 100644
 --- a/internal/server/definition.go
 +++ b/internal/server/definition.go
 @@ -35,8 +35,17 @@ func (s *server) Definition(ctx context.Context, params *protocol.DefinitionPara
@@ -687,6 +731,19 @@ index bc02325..dff3f1b 100644
  		return golang.Definition(ctx, snapshot, fh, params.Range)
  	case file.Asm:
  		return goasm.Definition(ctx, snapshot, fh, params.Range)
+@@ -58,7 +67,11 @@ func (s *server) TypeDefinition(ctx context.Context, params *protocol.TypeDefini
+ 	defer release()
+ 	switch kind := snapshot.FileKind(fh); kind {
+ 	case file.Go:
+-		return golang.TypeDefinition(ctx, snapshot, fh, params.Range)
++		locs, err := golang.TypeDefinition(ctx, snapshot, fh, params.Range)
++		if err != nil && ctx.Err() == nil {
++			err = refusal(s, err)
++		}
++		return locs, err
+ 	default:
+ 		return nil, fmt.Errorf("can't find type definitions for file type %s", kind)
+ 	}
 diff --git a/internal/server/diagnostics.go b/internal/server/diagnostics.go
 index 43217a9..d86b439 100644
 --- a/internal/server/diagnostics.go

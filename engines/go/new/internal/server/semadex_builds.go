@@ -365,6 +365,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				}
 				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, analysis[uri]))
 				ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return onPurpose(d) || !b.Named && missing(d) })
+				ds = withoutClashes(ctx, other, mp, ds)
 				report.own[uri] = withoutUnknownC(ctx, other, mp, ds)
 				if report.own[uri], err = noC(ctx, other, uri, report.own[uri]); err != nil {
 					return err
@@ -381,7 +382,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				if mps, err := other.MetadataForFile(ctx, uri, false); err == nil && len(mps) > 0 {
 					mp = mps[0]
 				}
-				ds = withoutUnknownC(ctx, other, mp, ds)
+				ds = withoutUnknownC(ctx, other, mp, withoutClashes(ctx, other, mp, ds))
 				for _, d := range ds {
 					if d.Severity != protocol.SeverityError || onPurpose(d) {
 						continue
@@ -503,6 +504,38 @@ func (r *buildReport) addTo(all diagMap) {
 // folder and a build tag, for `go run`.
 func onPurpose(d *cache.Diagnostic) bool {
 	return d.Code == "DuplicateDecl" && strings.HasPrefix(d.Message, "main redeclared") || d.Source == cache.ListError || d.Code == "MismatchedPkgName"
+}
+
+// withoutClashes leaves out errors of files that only meet because we chose a build tag for them: a
+// program that is built from one of its files alone, and a tag for which other files make room, which
+// belongs to a system that we don't know.
+func withoutClashes(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	if mp == nil || len(ds) == 0 {
+		return ds
+	}
+	tags := snapshot.View().SemadexChosenTags()
+	if len(tags) == 0 {
+		return ds
+	}
+	found, err := snapshot.PackageDiagnostics(ctx, mp.ID)
+	if err != nil {
+		return ds
+	}
+	clash, programs := false, false
+	for _, uri := range mp.CompiledGoFiles {
+		for _, d := range found[uri] {
+			if d.Code == "DuplicateDecl" {
+				clash = true
+				programs = programs || strings.HasPrefix(d.Message, "main redeclared")
+			}
+		}
+	}
+	if !clash || !programs && !snapshot.SemadexMakesRoom(ctx, mp, tags) {
+		return ds
+	}
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		return d.Code == "DuplicateDecl" || programs && d.Severity == protocol.SeverityError && d.Source == cache.TypeError
+	})
 }
 
 // missing reports whether an error says that something isn't there. In a build that no file asks for by

@@ -428,7 +428,18 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
-  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+  `vendor`, `add`, `remove`, `packages`, `outdated`, `why`, `run` and `package-api` call the project's own Go.
+  `lint` is golangci-lint where the project configures it.
+- `run tests` runs a file, a folder, a test by name or by its line (`store/get_test.go:31`, also a subtest), or with
+  `--affected` or `--since main` only what a change can break, and tells just what failed: the place, what the test said
+  and for a panic the calls in your code. `--times 20` finds tests that fail now and then, and says how often.
+- `run coverage` runs the tests and lists for each file the lines that none of them ran; `--since main` looks only at the
+  lines that changed. With a path or a commit it runs only the tests that can get there.
+- `run audit` tells which known vulnerabilities the code can reach, by which calls, and the version that mends them.
+  govulncheck is built in. It asks vuln.go.dev for the list, and sends no code there.
+- `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
+  your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
+  compares your own module with its last tag, or `--since COMMIT`, for the next version number.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
@@ -463,7 +474,7 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
-  git shows as changed, since a commit (`--since`), or of files you name. It follows calls and
+  git shows as changed, since a commit (`--since`), or of files or `FILE:LINE` you name. It follows calls and
   not only packages, so it often names a few tests where go would run all.
 - `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
