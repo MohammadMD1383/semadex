@@ -10,8 +10,9 @@ pub use base_db::{
 pub use hir_def::decompiled::MissingSources;
 pub use hir_def::def_map::{
     LibraryName, classpath_complete, generated_sources_missing, hidden_top_level, importable_names,
-    library_classes_in, library_names_matching, package_exists, package_names,
-    package_prefix_exists, packages_declaring, sees, sees_jdk_from, visible_top_level,
+    is_top_level, library_classes_in, library_names_matching, package_exists,
+    package_may_be_a_librarys, package_names, package_prefix_exists, packages_declaring, sees,
+    sees_jdk_from, visible_top_level,
 };
 pub use hir_def::expect_actual::{
     Side as MultiplatformSide, expect_actual_family, side_of as multiplatform_side,

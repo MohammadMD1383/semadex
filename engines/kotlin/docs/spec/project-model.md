@@ -186,7 +186,11 @@ reported in it (diagnostics.md).
    the root, named by their build-tree path (`:shared:lib`); no module dependencies are
    known, so every module sees every other module's main code; libraries are
    unknown (navigation into libraries is limited, diagnostics that need
-   library completeness stay silent). A source set is a test one when its
+   library completeness stay silent). Where a module's build file, or a plugin
+   script of the build that it applies (`src/main/kotlin/a/b.gradle.kts` is
+   `a.b`), names a source generator (KSP, kapt, protobuf, SQLDelight, Apollo,
+   ANTLR, jOOQ, OpenAPI), `build/generated` is a source directory of its main
+   code: missing, it makes unresolved names warnings. A source set is a test one when its
    name says so — `test…` (`testDebug`), `androidTest…`, `…Test`
    (`integrationTest`, `commonTest`, `androidUnitTest`) — and main code
    otherwise (`main`, Kotlin Multiplatform's `commonMain`/`jvmMain`/`iosMain`,

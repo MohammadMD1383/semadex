@@ -342,6 +342,16 @@ fn missing_name(
         if !config.runs(Check::UnresolvedReference) {
             return None;
         }
+        // semadex: a library that isn't there may have it.
+        if !hir::classpath_complete(db, file) && !matches!(wanted, Wanted::Inside) {
+            let parse = hir::parse(db, file);
+            let starts_package = name.as_str().starts_with(char::is_lowercase)
+                && matches!(wanted, Wanted::Classifier)
+                && parse.text()[range.end as usize..].starts_with('.');
+            if starts_package || hir::package_may_be_a_librarys(db, file) {
+                return None;
+            }
+        }
         let message = format!("Unresolved reference `{name}`");
         let (severity, message) = match hir::generated_sources_missing(db, file) {
             true => (Severity::Warning, message + UNBUILT),

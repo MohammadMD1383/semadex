@@ -677,6 +677,12 @@ impl<'db> Inferrer<'db> {
         if kind != ScopeKind::ConstructorParameters {
             return Some(local);
         }
+        // semadex: those of a class around one that isn't `inner`.
+        let of_unreachable_class = (0..self.receivers.len())
+            .any(|index| self.receivers[index].scope_depth == depth && self.is_out_of_reach(index));
+        if of_unreachable_class {
+            return None;
+        }
         let hidden = self
             .receivers
             .iter()
@@ -989,6 +995,28 @@ impl<'db> Inferrer<'db> {
         if !vouched.is_empty() {
             self.not_null_implies.insert(local, vouched);
         }
+    }
+
+    /// semadex: whether the implicit receiver at `index` is the instance of a
+    /// class around one that has no such instance: a nested class that isn't
+    /// `inner`, a companion.
+    pub(super) fn is_out_of_reach(&self, index: usize) -> bool {
+        if !matches!(self.receivers[index].super_of, SuperOf::Class(_)) {
+            return false;
+        }
+        let nested =
+            self.receivers[index + 1..]
+                .iter()
+                .find_map(|receiver| match receiver.super_of {
+                    SuperOf::Class(class) => Some(class),
+                    _ => None,
+                });
+        nested.is_some_and(|class| {
+            let tree = hir_def::item_tree(self.db, class.container);
+            let item = tree.item(class.item);
+            matches!(item.kind, hir_def::item_tree::ItemKind::Class(_))
+                && !item.modifiers.contains(Modifiers::INNER)
+        })
     }
 
     pub(super) fn push_receiver(&mut self, ty: Ty, label: Option<Name>) {
@@ -1658,12 +1686,15 @@ impl<'db> Inferrer<'db> {
         // the property stores.
         let field_in_accessors = field.clone().or(stored.clone());
         let mut from_getter = None;
+        self.push_isolated_scope();
+        self.context_parameters(node);
         for accessor in accessors(node) {
             match accessor.kind() {
                 "getter" => from_getter = self.getter(accessor, field_in_accessors.as_ref()),
                 _ => self.setter(accessor, field_in_accessors.as_ref()),
             }
         }
+        self.pop_scope();
         if pushed_receiver {
             self.pop_receiver();
         }

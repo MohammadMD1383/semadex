@@ -2625,6 +2625,16 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 }
+                // semadex: its own field comes before the superclass's, and before a
+                // parameter of the name.
+                if self.in_local_class_with_this(&ty) {
+                    if let Some(local) = self.own_field_of_local_class(&name) {
+                        self.result
+                            .resolutions
+                            .insert(range, Resolution::Local(local));
+                        return Value::Ty(self.result.locals[local as usize].ty.clone());
+                    }
+                }
                 if let Some(field) = lookup_field(db, self.platform, &ty, &name) {
                     self.result
                         .resolutions
@@ -2769,6 +2779,13 @@ impl InferCtx<'_> {
                 .frames
                 .last()
                 .is_some_and(|frame| frame.anonymous && frame.this_ty == *ty)
+    }
+
+    /// semadex: the field `name` that the innermost anonymous class declares.
+    fn own_field_of_local_class(&self, name: &str) -> Option<crate::LocalId> {
+        let base = *self.frame_scope_base.last()?;
+        let local = *self.scopes.get(base)?.get(name)?;
+        (self.result.locals[local as usize].kind == LocalKind::LocalClassField).then_some(local)
     }
 
     fn can_report_missing_member(&self, receiver: &Ty) -> bool {
@@ -4913,6 +4930,9 @@ impl InferCtx<'_> {
                     .insert(arg.syntax().text_range(), arg_ty);
             }
         }
+        if functional_args && explicit_type_args.is_empty() {
+            self.widen_to_target(&mut call, &functional, expected);
+        }
         // 目标类型、lambda 的结果都没定下来的类型参数，按 `? super T` 的上界取
         call.inference.resolve_upper_bounds(db, self.platform);
         // lambda 的返回值等可能在选定方法之后才确定类型参数，抛出类型按最终的代换更新
@@ -5689,6 +5709,14 @@ impl InferCtx<'_> {
         let method = *method;
         let sig = method_sig(db, method);
         let owner = GenericOwner::Method(method);
+        if let Ty::TypeParam(param) = &sig.ret {
+            let arguments: Vec<ast::Expr> = args.args().collect();
+            if param.owner == owner && self.collects_wider(&arguments, ty, target) {
+                let mut subst = Subst::empty();
+                subst.set(*param, target.clone());
+                return Some(subst);
+            }
+        }
         let Ty::Class(target_class, target_args) = target else {
             return None;
         };
@@ -5773,6 +5801,57 @@ impl InferCtx<'_> {
             }
         }
         Some(subst)
+    }
+
+    /// semadex: what a lambda gives is only a lower bound of the type parameter:
+    /// `List<Future<List<String>>> all = every(() -> new ArrayList<>(names))` makes
+    /// the `T` of `<T> List<Future<T>> every(Supplier<T>)` a `List<String>`.
+    fn widen_to_target(&self, call: &mut Call, functional: &[bool], expected: Option<&Ty>) {
+        let db = self.db;
+        let Some(expected) = expected.filter(|expected| !expected.contains_unknown()) else {
+            return;
+        };
+        let ret = call.sig.ret.subst(&call.receiver_subst);
+        if matches!(ret, Ty::TypeParam(_)) {
+            return;
+        }
+        let mut target = Inference::new(call.inference.owners.clone());
+        target.unify_with_expected(db, self.platform, &ret, expected);
+        for (idx, _) in functional.iter().enumerate().filter(|(_, is)| **is) {
+            let Some(param) = call.lower_bounded_return(db, self.platform, idx, functional, false)
+            else {
+                continue;
+            };
+            let (Some(given), Some(wanted)) = (
+                call.inference.bindings.get(param),
+                target.bindings.get(param),
+            ) else {
+                continue;
+            };
+            if !given.contains_unknown() && is_subtype(db, self.platform, given, wanted) {
+                call.inference.bindings.set(param, wanted.clone());
+            }
+        }
+    }
+
+    /// semadex: whether `collect(toList())`, a `List<String>`, can also be the
+    /// `Collection<Object>` wanted: what is collected only gets wider.
+    fn collects_wider(&self, arguments: &[ast::Expr], ty: &Ty, wanted: &Ty) -> bool {
+        let db = self.db;
+        let Ty::Class(wanted_class, wanted_args) = wanted else {
+            return false;
+        };
+        let Some(Ty::Class(_, given)) =
+            crate::subtype::find_super(db, self.platform, ty, *wanted_class)
+        else {
+            return false;
+        };
+        matches!(arguments, [ast::Expr::MethodCall(inner)] if inner.type_arg_list().is_none())
+            && given.len() == wanted_args.len()
+            && given
+                .iter()
+                .zip(wanted_args.iter())
+                .all(|(given, wanted)| is_subtype(db, self.platform, given, wanted))
     }
 
     /// Whether the generic method invocation `expr` (typed `ty`) can adapt its type

@@ -387,11 +387,81 @@ impl Uses<'_, '_> {
             else {
                 continue;
             };
-            if is_label(name) {
+            if is_label(name) || self.is_inherited(name, location) {
                 continue;
             }
             self.add(name, location);
         }
+    }
+
+    /// semadex: whether `name` is of a private property of this file that is an
+    /// object made in place, so of a class of its own:
+    /// `private val databases = object : Databases() {}`.
+    fn is_private_object(&self, name: SyntaxNode<'_>) -> bool {
+        let written = self.parse.text_of(name);
+        syntax::descendants(self.parse.root())
+            .filter(|node| node.kind() == "property_declaration")
+            .filter(|property| {
+                named_children(*property).any(|child| child.kind() == "object_literal")
+            })
+            .any(|property| {
+                let declared = named_children(property)
+                    .find(|child| child.kind() == "variable_declaration")
+                    .into_iter()
+                    .flat_map(named_children)
+                    .collect::<Vec<_>>();
+                let is_private = named_children(property)
+                    .find(|child| child.kind() == "modifiers")
+                    .is_some_and(|modifiers| {
+                        self.parse
+                            .text_of(modifiers)
+                            .split_whitespace()
+                            .any(|word| word == "private")
+                    });
+                is_private && matches!(declared[..], [only] if self.parse.text_of(only) == written)
+            })
+    }
+
+    /// semadex: whether `name` is called on what isn't known to be of the very
+    /// class `location` is declared in, while only that class is marked: a
+    /// subclass that opted in has its members without the marker.
+    fn is_inherited(&self, name: SyntaxNode<'_>, location: ItemLocation) -> bool {
+        let tree = item_tree(self.db, location.container);
+        let item = tree.item(location.item);
+        let is_member = matches!(item.kind, ItemKind::Function | ItemKind::Property { .. });
+        let Some(class) = item.parent.filter(|_| is_member) else {
+            return false;
+        };
+        if !own_markers(self.db, self.file, location).is_empty() {
+            return false;
+        }
+        let Some(receiver) = name
+            .parent()
+            .filter(|suffix| suffix.kind() == "navigation_suffix")
+            .and_then(|suffix| suffix.parent())
+            .and_then(|navigation| named_children(navigation).next())
+        else {
+            return false;
+        };
+        let last = syntax::descendants(receiver)
+            .filter(|node| {
+                node.kind() == "simple_identifier" && node.end_byte() == receiver.end_byte()
+            })
+            .last();
+        let inference = infer_file(self.db, self.file);
+        if last.is_some_and(|last| self.is_private_object(last)) {
+            return true;
+        }
+        let of = last
+            .and_then(|last| inference.name_at(last.start_byte() as u32))
+            .and_then(|resolved| resolved.ty.class());
+        of.is_none_or(|of| {
+            of.class
+                != ItemLocation {
+                    container: location.container,
+                    item: class,
+                }
+        })
     }
 
     /// Each segment of every written type that names a class — not an

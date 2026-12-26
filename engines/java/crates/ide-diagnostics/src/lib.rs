@@ -22419,6 +22419,64 @@ class Main {
 }
 "#,
             ),
+            (
+                "a field of an anonymous class with the name of a private one above",
+                r#"
+class Node<K> { private K context; void init(K given) { context = given; } K get() { return context; } }
+class Main {
+    void run(String text) {
+        Node<String> node = new Node<>() {
+            String context;
+            @Override void init(String context) { this.context = context; }
+            @Override public String toString() { return context; }
+        };
+        node.init(text);
+    }
+}
+"#,
+            ),
+            (
+                "what a lambda gives inside the type that is wanted",
+                r#"
+import java.util.*;
+import java.util.function.*;
+class Main {
+    static <T> List<Optional<T>> every(Supplier<T> from) { return null; }
+    void run(List<String> names) {
+        List<Optional<List<String>>> all = every(() -> new ArrayList<>(names));
+        System.out.println(all);
+    }
+}
+"#,
+            ),
+            (
+                "what is collected as an argument of an argument",
+                r#"
+import java.util.*;
+interface Into<T, R> { }
+interface Source<T> { <R> R collect(Into<? super T, R> into); }
+class Main {
+    static <T> Optional<T> of(T given) { return null; }
+    static <T> Into<T, List<T>> list() { return null; }
+    static void take(Optional<Collection<Object>> all) { }
+    void run(Source<String> names) { take(of(names.collect(list()))); }
+}
+"#,
+            ),
+            (
+                "overloads that take classes of a missing library",
+                r#"
+import com.missing.First;
+import com.missing.Second;
+class Topics {
+    void replay(First first) { }
+    String replay(Second second) { return ""; }
+}
+class Main {
+    void run(Topics topics, Second second) { String name = topics.replay(second); System.out.println(name); }
+}
+"#,
+            ),
         ];
         let mut wrong = Vec::new();
         for (what, text) in cases {

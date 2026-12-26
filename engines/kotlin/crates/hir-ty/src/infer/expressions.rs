@@ -313,7 +313,7 @@ impl Inferrer<'_> {
             let receiver = self.receiver_type(index);
             if let Some((location, ty)) = self.property_of(&receiver, name) {
                 // semadex: a private one of another class is passed over.
-                if self.is_private_elsewhere(location) {
+                if self.is_private_elsewhere(location) || self.is_out_of_reach(index) {
                     hidden = hidden.or(Some((location, ty)));
                     continue;
                 }
@@ -544,6 +544,10 @@ impl Inferrer<'_> {
     }
 
     fn extension_property(&mut self, receiver: &Ty, name: Name) -> Option<(ItemLocation, Ty)> {
+        // semadex: `indices` of what isn't known may be a member of it.
+        if receiver.is_unknown() {
+            return None;
+        }
         // semadex: declared in a class around: `private val Char.isMark`.
         for index in (0..self.receivers.len()).rev() {
             let dispatch = self.receiver_type(index);
@@ -1575,6 +1579,8 @@ impl Inferrer<'_> {
         let mut guard = None;
         for child in named_children(node) {
             match child.kind() {
+                // semadex: `else if ready() ->`.
+                "when_condition" if self.parse.text_of(child).trim() == "else" => {}
                 "when_condition" => {
                     conditions.push(self.when_condition(child, subject));
                 }
@@ -1583,7 +1589,7 @@ impl Inferrer<'_> {
                 _ => {}
             }
         }
-        let is_else = conditions.is_empty();
+        let is_else = conditions.is_empty() && guard.is_none();
         // The branch runs when any condition holds: what they all say. The
         // branches after it see every condition false.
         let mut when_true = conditions
@@ -2081,8 +2087,13 @@ impl Inferrer<'_> {
         }
         // semadex: Gradle's `Action` lambdas have a receiver in build logic
         // written with its Kotlin DSL, elsewhere an `it`.
+        // One that names its parameter has no receiver.
+        let names_parameters =
+            named_children(node).any(|child| child.kind() == "lambda_parameters");
         let action = match (&receiver, expected, expected_function.as_ref()) {
-            (None, Some(Ty::Class(class)), Some(function)) if self.is_gradle_action(class) => {
+            (None, Some(Ty::Class(class)), Some(function))
+                if !names_parameters && self.is_gradle_action(class) =>
+            {
                 function.parameters.first().cloned()
             }
             _ => None,
@@ -2398,7 +2409,38 @@ impl Inferrer<'_> {
                 }
             }
         }
-        let body = named_children(node).find(|child| child.kind() == "class_body");
+        let mut body = named_children(node).find(|child| child.kind() == "class_body");
+        // semadex: what the grammar took for further arguments of the call.
+        let continued = node
+            .parent()
+            .filter(|parent| parent.kind() == "value_argument")
+            .map(syntax::ast::kotlin::object_continued)
+            .unwrap_or_default();
+        for more in continued {
+            let Some(value) = named_children(more).last() else {
+                continue;
+            };
+            let name = match value.kind() {
+                "call_expression" => named_children(value).next(),
+                _ => Some(value),
+            };
+            if let Some(name) = name.filter(|name| name.kind() == "simple_identifier") {
+                let path = Path::new([self.name(name)]);
+                if let Resolution::Declaration(class) =
+                    self.resolve_type_path_at(&path, name.start_byte())
+                {
+                    self.record(name, Reference::Declaration(class), Ty::Unknown);
+                }
+            }
+            supertypes.push(Ty::Unknown);
+            body = syntax::descendants(value)
+                .find(|part| part.kind() == "lambda_literal")
+                .map(|lambda| {
+                    named_children(lambda)
+                        .find(|part| part.kind() == "statements")
+                        .unwrap_or(lambda)
+                });
+        }
         // The object's type is its supertype's only when it adds nothing to
         // it; its own members, or two supertypes at once, make a type that
         // isn't modelled: unknown rather than a type that lacks them.

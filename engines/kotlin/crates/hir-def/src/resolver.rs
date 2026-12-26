@@ -7,6 +7,7 @@
 use base_db::{SourceDatabase, SourceFile};
 use intern::{Name, Path};
 use rustc_hash::FxHashMap;
+use syntax::{SyntaxNode, named_children};
 
 use crate::def_map::{classpath_complete, package_exists, visible_top_level};
 use crate::item_tree::{
@@ -150,9 +151,128 @@ pub fn resolve_type_path(
     path: &Path,
     offset: usize,
 ) -> Resolution {
+    if let Some(found) = inherited_in_body(db, file, path, offset) {
+        return found;
+    }
     let tree = file_item_tree(db, file);
     let enclosing = file_item_source_map(db, file).items_enclosing(&tree, offset);
+    // semadex: `class Web : Browser { class Browser }` extends the one outside.
+    if let (Some((class, around)), Some(first)) = (enclosing.split_last(), path.segments().first())
+        && !tree.named(Some(*class), *first).is_empty()
+        && is_in_supertypes(db, file, offset)
+    {
+        return resolve_type_path_within(db, file, path, around);
+    }
     resolve_type_path_within(db, file, path, &enclosing)
+}
+
+/// semadex: the body of an object or class made inside a body, with what it
+/// extends as written and where.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BodyClass {
+    start: usize,
+    end: usize,
+    supertypes: Vec<(Path, usize)>,
+}
+
+/// semadex: the objects and classes made inside bodies, outermost first: no
+/// item tree has them.
+#[salsa::tracked(returns(clone), lru = 256)]
+fn body_classes(db: &dyn SourceDatabase, file: SourceFile) -> std::sync::Arc<[BodyClass]> {
+    let parse = base_db::parse(db, file);
+    if !file.text(db).contains("object") && !file.text(db).contains("class") {
+        return std::sync::Arc::new([]);
+    }
+    fn of_kind<'tree>(node: SyntaxNode<'tree>, kind: &str) -> Vec<SyntaxNode<'tree>> {
+        named_children(node)
+            .filter(|child| child.kind() == kind)
+            .collect()
+    }
+    let classes = syntax::descendants(parse.root()).filter(|node| match node.kind() {
+        "object_literal" => true,
+        "class_declaration" => node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "statements"),
+        _ => false,
+    });
+    classes
+        .filter_map(|class| {
+            let body = *of_kind(class, "class_body").first()?;
+            let supertypes = of_kind(class, "delegation_specifier")
+                .into_iter()
+                .filter_map(|specifier| {
+                    let written =
+                        syntax::descendants(specifier).find(|node| node.kind() == "user_type")?;
+                    let names = of_kind(written, "type_identifier");
+                    let path = Path::new(
+                        names
+                            .iter()
+                            .map(|name| Name::new(parse.text_of(*name).trim_matches('`'))),
+                    );
+                    Some((path, written.start_byte()))
+                })
+                .collect();
+            Some(BodyClass {
+                start: body.start_byte(),
+                end: body.end_byte(),
+                supertypes,
+            })
+        })
+        .collect()
+}
+
+/// semadex: a class that an object or class made in a body has from what it
+/// extends: `object : IdTable() { val key: PrimaryKey }`.
+fn inherited_in_body(
+    db: &dyn SourceDatabase,
+    file: SourceFile,
+    path: &Path,
+    offset: usize,
+) -> Option<Resolution> {
+    let (&first, rest) = path.segments().split_first()?;
+    let classes = body_classes(db, file);
+    let around = classes
+        .iter()
+        .rev()
+        .filter(|class| class.start < offset && offset < class.end);
+    for class in around {
+        for (supertype, written_at) in &class.supertypes {
+            let Resolution::Declaration(supertype) =
+                resolve_type_path(db, file, supertype, *written_at)
+            else {
+                continue;
+            };
+            let mut walk = HierarchyWalk::new(db);
+            let found = walk.nested_classifiers(file, supertype, first);
+            if let Some(Resolution::Declaration(found)) = Resolution::of_candidates(found) {
+                return Some(walk.walk_nested(file, found, rest));
+            }
+        }
+    }
+    None
+}
+
+/// semadex: whether the type at `offset` is what a class extends.
+fn is_in_supertypes(db: &dyn SourceDatabase, file: SourceFile, offset: usize) -> bool {
+    let parse = base_db::parse(db, file);
+    let mut node = parse.root().descendant_for_byte_range(offset, offset);
+    while let Some(current) = node {
+        match current.kind() {
+            "delegation_specifier" => {
+                return current.parent().is_some_and(|parent| {
+                    matches!(parent.kind(), "class_declaration" | "object_declaration")
+                });
+            }
+            "value_arguments"
+            | "class_body"
+            | "class_declaration"
+            | "function_value_parameters" => {
+                return false;
+            }
+            _ => node = current.parent(),
+        }
+    }
+    false
 }
 
 /// What the type name `path` written in the signature of `declaration`
@@ -198,6 +318,20 @@ fn resolve_type_path_within(
     };
     let mut walk = HierarchyWalk::new(db);
     let head = walk.resolve_simple_classifier(file, first, enclosing);
+    // semadex: `Content.Meta` in a class `Content` without a `Meta` means that
+    // of a `Content` further out.
+    if let (Some(Resolution::Declaration(_)), Some((_, around))) =
+        (&head, enclosing.split_last().filter(|_| !rest.is_empty()))
+    {
+        let found = match &head {
+            Some(Resolution::Declaration(location)) => walk.walk_nested(file, *location, rest),
+            _ => Resolution::Unresolved,
+        };
+        return match found {
+            Resolution::Unresolved => resolve_type_path_within(db, file, path, around),
+            found => found,
+        };
+    }
     match head {
         Some(Resolution::Declaration(location)) => walk.walk_nested(file, location, rest),
         Some(Resolution::TypeParameter { .. }) if rest.is_empty() => {
@@ -252,7 +386,7 @@ pub fn top_level_levels(
     name: Name,
 ) -> std::sync::Arc<[Vec<ItemLocation>]> {
     let tree = file_item_tree(db, file);
-    let mut levels = Vec::with_capacity(5);
+    let mut levels: Vec<Vec<ItemLocation>> = Vec::with_capacity(5);
     levels.push(
         tree.imports
             .iter()
@@ -260,6 +394,11 @@ pub fn top_level_levels(
             .flat_map(|import| resolve_import_path(db, file, &import.path).declarations())
             .collect(),
     );
+    // semadex: what a missing library or an unbuilt source has comes before
+    // what is found further out.
+    if levels[0].is_empty() && import_of_name_unresolved(db, file, name) {
+        return levels.into();
+    }
     levels.push(visible_top_level(db, file, &tree.package, name));
     let mut from_star_imports = Vec::new();
     for import in tree.imports.iter() {
@@ -694,7 +833,17 @@ impl<'db> HierarchyWalk<'db> {
                 continue;
             }
             let class = ItemLocation::in_file(file, *index);
-            let found = self.nested_classifiers(file, class, name);
+            let mut found = self.nested_classifiers(file, class, name);
+            // semadex: and what its companion object declares.
+            if found.is_empty() {
+                let companion = tree.item(*index).children.iter().find(|child| {
+                    tree.item(**child).kind == ItemKind::Class(ClassKind::CompanionObject)
+                });
+                found.extend(companion.into_iter().flat_map(|companion| {
+                    let companion = ItemLocation::in_file(file, *companion);
+                    self.nested_classifiers(file, companion, name)
+                }));
+            }
             if let Some(resolution) = Resolution::of_candidates(found) {
                 return Some(resolution);
             }
@@ -709,6 +858,11 @@ impl<'db> HierarchyWalk<'db> {
             .collect();
         if let Some(resolution) = Resolution::of_candidates(imported) {
             return Some(resolution);
+        }
+        // semadex: what a missing library has isn't the class of that name in
+        // the package or in Kotlin's own (`import result4k.Result`).
+        if import_of_name_unresolved(db, file, name) {
+            return Some(Resolution::Unresolved);
         }
 
         let same_package = classifiers_in_package(db, file, &tree.package, name);

@@ -490,7 +490,11 @@ fn type_parameter_named(
 
 /// The Kotlin class a Java class is seen as (`java.lang.String` →
 /// `kotlin.String`), or the class itself.
-fn kotlin_view(db: &dyn SourceDatabase, from: SourceFile, class: ItemLocation) -> ItemLocation {
+pub(crate) fn kotlin_view(
+    db: &dyn SourceDatabase,
+    from: SourceFile,
+    class: ItemLocation,
+) -> ItemLocation {
     let tree = item_tree(db, class.container);
     let is_java_package = tree
         .package

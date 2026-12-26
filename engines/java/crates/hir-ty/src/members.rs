@@ -240,6 +240,11 @@ fn same_signature(
     (other, other_params): (MethodId, &[Ty]),
     (id, params): (MethodId, &[Ty]),
 ) -> bool {
+    // semadex: `replay(First)` and `replay(Second)` of classes that are missing are
+    // two overloads, though neither type is known.
+    if other.class == id.class && other != id && params.iter().any(Ty::contains_unknown) {
+        return false;
+    }
     if other_params == params {
         return true;
     }

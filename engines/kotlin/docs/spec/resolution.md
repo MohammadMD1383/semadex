@@ -37,7 +37,15 @@ Among libraries, workspace sources come first, then the JDK, then the
 source set's classpath in order: the first that declares a name has it.
 
 A qualified name (`a.b.C.D`) resolves its first segment as a package prefix or
-a classifier, then each following segment as a nested classifier.
+a classifier, then each following segment as a nested classifier. When the
+innermost classifier of the first name has no such nested one, the next one
+further out is asked.
+
+What a class extends is read outside it: in `class Web : Browser { class
+Browser }` the supertype is the outer `Browser`. Inside an object or class
+made in a body, the nested classifiers of what it extends are in scope. An
+explicit import that resolves to nothing keeps its name: neither the package
+nor the default imports are asked for it (`import com.missing.Pair`).
 
 ## Calls
 
@@ -45,7 +53,13 @@ For `f(args)` without a receiver, the candidate levels are, innermost first:
 local functions and local variables of function type; members and extensions
 available through each implicit receiver (enclosing lambdas with receivers,
 extension function receivers, enclosing classes and their companion objects);
-then the import levels as for classifiers. For `r.f(args)`: members of `r`'s
+then the import levels as for classifiers. The instance of a class around one
+that isn't `inner` (or around a companion) is asked last: its members can't be
+used there. A class and functions imported under one name are one level. A
+function marked `@LowPriorityInOverloadResolution` is a candidate only when no
+other one is applicable. A class that extends a function type (`interface Check
+: () -> Result`) is called like a function, and so is a type parameter bounded
+by one. For `r.f(args)`: members of `r`'s
 type (including inherited), then extensions applicable to it at every level.
 
 Overload resolution picks, at the innermost level with an *applicable*

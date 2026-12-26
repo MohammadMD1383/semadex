@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use base_db::{SourceDatabase, SourceFile, SourceSet};
-use hir_def::item_tree::{ClassKind, ItemKind, Modifiers, Signature};
+use hir_def::item_tree::{ClassKind, ItemKind, Modifiers, Signature, TypeRef};
 use hir_def::{ItemContainer, ItemLocation, item_tree};
 use intern::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -267,6 +267,26 @@ impl<'db> Types<'db> {
             direct.push(any);
         }
         direct
+    }
+
+    /// semadex: the function type that `class_type` or a supertype extends:
+    /// `interface Check : () -> Result`.
+    pub(crate) fn function_supertype(&self, class_type: &ClassType) -> Option<FunctionType> {
+        self.all_supertypes(class_type).iter().find_map(|current| {
+            let tree = item_tree(self.db, current.class.container);
+            let Signature::Class { supertypes, .. } = &tree.item(current.class.item).signature
+            else {
+                return None;
+            };
+            let written = supertypes
+                .iter()
+                .find(|supertype| matches!(***supertype, TypeRef::Function { .. }))?;
+            let scope = TypeScope::of_declaration(self.db, self.from, current.class);
+            match lower_type(self.db, scope, written).substitute(&class_substitution(current)) {
+                Ty::Function(function) => Some(*function),
+                _ => None,
+            }
+        })
     }
 
     /// `class_type` and all its supertypes, nearest first.

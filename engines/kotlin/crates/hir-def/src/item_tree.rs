@@ -309,6 +309,9 @@ impl Modifiers {
     /// whose type, where the property is private, may be more than the
     /// property's. Not a modifier Kotlin writes.
     pub const BACKING_FIELD: Modifiers = Modifiers(1 << 25);
+    /// semadex: `@LowPriorityInOverloadResolution`: called only when no other
+    /// function of the name can be. Not a modifier Kotlin writes.
+    pub const LOW_PRIORITY: Modifiers = Modifiers(1 << 26);
 
     const NAMES: [(Modifiers, &'static str); 20] = [
         (Modifiers::DATA, "data"),

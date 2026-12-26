@@ -76,9 +76,10 @@ pub fn parse(text: Arc<str>, language: Language) -> Parse {
         .expect("the bundled grammar matches the tree-sitter version");
     let parsed_text = match language {
         Language::Kotlin => {
-            let text = without_leading_parentheses(soft_keywords_as_names(&text));
+            let text =
+                without_leading_parentheses(with_infix_accessors(soft_keywords_as_names(&text)));
             with_separated_declarations(with_joined_constructors(with_joined_loops(
-                with_joined_arrows(text),
+                with_joined_arrows(with_guarded_else(text)),
             )))
         }
         Language::Java => std::borrow::Cow::Borrowed(&*text),
@@ -189,6 +190,54 @@ fn with_separated_declarations(text: std::borrow::Cow<'_, str>) -> std::borrow::
     std::borrow::Cow::Owned(replaced)
 }
 
+/// semadex: `text` with another name for the `get` and `set` of an infix call
+/// (`} get (Table.id)`), which the grammar takes for an accessor.
+fn with_infix_accessors(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let mut found = Vec::new();
+    for (start, word) in text
+        .match_indices(" get (")
+        .chain(text.match_indices(" set ("))
+    {
+        let before = text[..start]
+            .trim_end_matches([' ', '\t'])
+            .chars()
+            .next_back();
+        let follows_value = before.is_some_and(|char| {
+            matches!(char, ')' | ']' | '}' | '"' | '`') || char.is_alphanumeric() || char == '_'
+        });
+        let open = start + word.len() - 1;
+        let mut depth = 0;
+        let close = text[open..].char_indices().find_map(|(at, char)| {
+            match char {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(open + at)
+        });
+        let Some(close) =
+            close.filter(|close| follows_value && !text[open + 1..*close].trim().is_empty())
+        else {
+            continue;
+        };
+        // An accessor has a body.
+        let after = text[close + 1..].trim_start();
+        let is_accessor =
+            after.starts_with(['{', ':']) || after.starts_with('=') && !after.starts_with("==");
+        if !is_accessor {
+            found.push(start + 2);
+        }
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, "E");
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
 /// semadex: `text` with a space for the line break before a `->`, which the
 /// grammar takes for the end of a statement (`{ kmFunction` `->`).
 fn with_joined_arrows(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
@@ -213,6 +262,40 @@ fn with_joined_arrows(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, s
     std::borrow::Cow::Owned(replaced)
 }
 
+/// Whether a string that starts in `line` is still open at its end.
+fn is_inside_string(line: &str) -> bool {
+    let mut open = false;
+    let mut escaped = false;
+    for char in line.chars() {
+        open ^= char == '"' && !escaped;
+        escaped = char == '\\' && !escaped;
+    }
+    open
+}
+
+/// semadex: `text` with `null` for the `else` of a `when` branch with a guard
+/// (`else if ready() ->`), which the grammar has only after a condition.
+fn with_guarded_else(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let found: Vec<usize> = text
+        .match_indices("else if ")
+        .filter(|(start, word)| {
+            let before = text[..*start].trim_end_matches([' ', '\t']);
+            let after = &text[start + word.len()..];
+            let guard = &after[..after.find(['\n', '{', '}']).unwrap_or(after.len())];
+            before.ends_with(['\n', '{', ';']) && guard.contains("->")
+        })
+        .map(|(start, _)| start)
+        .collect();
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + "else".len(), "null");
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
 /// semadex: `text` with spaces for the line breaks between `for (…)` and its
 /// body, which the grammar takes for the end of a loop inside another one:
 /// `for (y in 0..h)` `for (x in 0..w)` `set(x, y)`, each on its own line.
@@ -233,7 +316,7 @@ fn with_joined_loops(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, st
             continue;
         }
         let line = text[..start].rfind('\n').map_or(0, |at| at + 1);
-        if text[line..start].contains("//") {
+        if text[line..start].contains("//") || is_inside_string(&text[line..start]) {
             continue;
         }
         let after = &text[start + keyword.len()..];
@@ -713,6 +796,40 @@ mod tests {
             depth_of("call_expression") > depth_of("for_statement") + 4,
             "{tree}"
         );
+    }
+
+    #[test]
+    fn a_text_that_reads_like_a_loop_is_a_text() {
+        let text = "fun f() {\n    it.a should contain(\"1) for (n, \\\"s\\\") b\")\n    \
+                    it.b should contain(\"c\")\n}\n";
+        let parse = parse(Arc::from(text), Language::Kotlin);
+        assert_eq!(parse.errors(), []);
+        let tree = parse.debug_tree();
+        assert_eq!(tree.matches("infix_expression").count(), 2, "{tree}");
+    }
+
+    #[test]
+    fn an_else_has_a_guard() {
+        let text = "fun f(a: Any) = when (a) {\n    1 -> 1\n    else if g() -> 2\n    else -> 3\n}\n\
+                    fun h(a: Int) {\n    if (a == 1) {\n    }\n    else if (a == 2) {\n        k { b -> b }\n    }\n}\n";
+        let parse = parse(Arc::from(text), Language::Kotlin);
+        assert_eq!(parse.errors(), []);
+        assert_eq!(parse.text(), text);
+        let tree = parse.debug_tree();
+        assert_eq!(tree.matches("guard_condition").count(), 1, "{tree}");
+        assert_eq!(tree.matches("null_literal").count(), 1, "{tree}");
+    }
+
+    #[test]
+    fn get_and_set_are_called_like_operators() {
+        let text = "fun f() {\n    val a = t.insert { 1 } get (t.id)\n    a set (1)\n}\n\
+                    val b: Int get () = 1\nvar c: Int = 1\n    private set (value) { field = value }\n";
+        let parse = parse(Arc::from(text), Language::Kotlin);
+        assert_eq!(parse.errors(), []);
+        assert_eq!(parse.text(), text);
+        let tree = parse.debug_tree();
+        assert_eq!(tree.matches("infix_expression").count(), 2, "{tree}");
+        assert_eq!(tree.matches("etter").count(), 2, "{tree}");
     }
 
     #[test]
