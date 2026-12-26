@@ -119,7 +119,23 @@ pub fn extends(
     };
     let scope = hir_ty::TypeScope::of_declaration(db, from, declaration);
     let declared = hir_ty::lower_type(db, scope, written);
-    types.fits(&receiver.clone().non_null(), &declared) != hir_ty::infer::Fit::No
+    let receiver = receiver.clone().non_null();
+    types.fits(&receiver, &declared) != hir_ty::infer::Fit::No
+        && !is_of_others(&types, &receiver, &declared)
+}
+
+/// semadex: whether `value` holds what `expected` doesn't: a `List<Int>` and
+/// an `Iterable<Byte>`.
+fn is_of_others(types: &Types<'_>, value: &Ty, expected: &Ty) -> bool {
+    let Some(expected) = expected.class() else {
+        return false;
+    };
+    let Some(seen) = types.as_supertype(value, expected.class) else {
+        return false;
+    };
+    let no = |one: &Ty, other: &Ty| types.fits(one, other) == hir_ty::infer::Fit::No;
+    let mut pairs = seen.arguments.iter().zip(expected.arguments.iter());
+    pairs.any(|(own, wanted)| no(own, wanted) && no(wanted, own))
 }
 
 /// semadex: whether all that `class` is made of is found.

@@ -163,14 +163,19 @@ impl Types<'_> {
     /// without parameters counts as implemented by a property of its name
     /// or its getter's (`size()`, `getName()`: Kotlin's `size`, `name`).
     pub fn unimplemented_members(&self, class: ItemLocation) -> Vec<ItemLocation> {
-        self.unimplemented_in(self.all_supertypes(&self.self_type(class)))
+        self.unimplemented_in(self.all_supertypes(&self.self_type(class)), Some(class))
             .into_iter()
             .map(|missing| missing.location)
             .collect()
     }
 
-    /// semadex: as `unimplemented_members`, for a class with this `hierarchy`.
-    pub(super) fn unimplemented_in(&self, hierarchy: Vec<ClassType>) -> Vec<Member> {
+    /// semadex: as `unimplemented_members`, for a class with this `hierarchy`,
+    /// which `own` is in when the class has an item.
+    pub(super) fn unimplemented_in(
+        &self,
+        hierarchy: Vec<ClassType>,
+        own: Option<ItemLocation>,
+    ) -> Vec<Member> {
         // Most classes inherit nothing abstract: only the names of what
         // they do are looked at further (and the Java getters that may
         // implement a property).
@@ -178,18 +183,43 @@ impl Types<'_> {
         if abstract_names.is_empty() {
             return Vec::new();
         }
+        // What a superclass with `: Connection by connection` inherits is
+        // implemented by the compiler.
+        let delegated: Vec<ItemLocation> = hierarchy
+            .iter()
+            .filter(|one| {
+                let item_tree = item_tree(self.db, one.class.container);
+                let modifiers = item_tree.item(one.class.item).modifiers;
+                modifiers.contains(Modifiers::DELEGATES) && Some(one.class) != own
+            })
+            .flat_map(|one| self.all_supertypes(one).into_iter().skip(1))
+            .map(|one| one.class)
+            .collect();
         let declared = self.members_concerning(hierarchy, &abstract_names);
         let concrete: Vec<&Declared> = declared.iter().filter(|found| !found.is_abstract).collect();
         declared
             .iter()
             .filter(|found| found.is_abstract)
             .filter(|abstract_member| {
-                let implemented = self.implemented_by_member(abstract_member, &concrete)
+                let implemented = self.is_member_of(abstract_member, &delegated)
+                    || self.implemented_by_member(abstract_member, &concrete)
                     || self.implemented_in_other_terms(abstract_member, &concrete);
                 !implemented
             })
             .map(|found| found.member.clone())
             .collect()
+    }
+
+    fn is_member_of(&self, member: &Declared, classes: &[ItemLocation]) -> bool {
+        let location = member.member.location;
+        let tree = item_tree(self.db, location.container);
+        let class = tree.item(location.item).parent;
+        class.is_some_and(|item| {
+            classes.contains(&ItemLocation {
+                container: location.container,
+                item,
+            })
+        })
     }
 
     /// The non-static members of `hierarchy` named as one of
