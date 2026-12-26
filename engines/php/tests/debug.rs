@@ -1,5 +1,7 @@
 //! Debugs real programs the way the core does. Needs PHP with Xdebug 3; without it, only CI fails.
 
+mod runner;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -13,6 +15,12 @@ fn has_xdebug() -> bool {
     let has = out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with('3'));
     assert!(has || std::env::var_os("CI").is_none(), "PHP with Xdebug 3 is missing");
     has
+}
+
+/// What a call of `nope()` gives: only Xdebug 3.3 and later tell why code fails.
+fn no_nope() -> &'static str {
+    let out = Command::new("php").env("XDEBUG_MODE", "off").args(["-r", "echo version_compare(phpversion('xdebug'), '3.3.0', '<') ? 'old' : '';"]).output().unwrap();
+    if out.stdout == b"old" { "the code failed; Xdebug tells why from version 3.3 on" } else { "Call to undefined function nope()" }
 }
 
 struct Debugger {
@@ -35,6 +43,10 @@ impl Debugger {
         for (path, text) in files {
             std::fs::write(root.join(path), text).unwrap();
         }
+        Self::start(root, command, breakpoints)
+    }
+
+    fn start(root: PathBuf, command: &[&str], breakpoints: &[(&str, u64, Value)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_semadex-php")).arg("debug").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (to, mut r) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let (sender, from) = channel();
@@ -143,6 +155,16 @@ impl Drop for Debugger {
     }
 }
 
+/// PHP 7.4 has no enums, and no `static` as a type.
+fn cart() -> (String, &'static str) {
+    let out = Command::new("php").env("XDEBUG_MODE", "off").args(["-r", "echo PHP_VERSION_ID;"]).output().unwrap();
+    if String::from_utf8_lossy(&out.stdout).parse::<u32>().unwrap() >= 80100 {
+        return (CART.into(), "$this = Cart { prices: [], kind: Kind::Food }");
+    }
+    let old = CART.replace("enum Kind: string { case Food = 'food'; }", "").replace("Kind $kind = Kind::Food", "string $kind = 'food'").replace(": static", ": self");
+    (old, "$this = Cart { prices: [], kind: 'food' }")
+}
+
 const CART: &str = r#"<?php
 enum Kind: string { case Food = 'food'; }
 class Cart {
@@ -171,13 +193,14 @@ fn stops_steps_and_shows_values() {
     if !has_xdebug() {
         return;
     }
-    let mut d = Debugger::new("steps", &[("cart.php", CART)], &["php", "cart.php"], &[("cart.php", 7, json!({}))]);
+    let (code, this) = cart();
+    let mut d = Debugger::new("steps", &[("cart.php", &code)], &["php", "cart.php"], &[("cart.php", 7, json!({}))]);
     let (t, at) = d.stop();
     assert_eq!(at, "breakpoint Cart->add:8");
-    assert_eq!(d.locals(t), ["$price = 3", "$this = Cart { prices: [], kind: Kind::Food }"]);
+    assert_eq!(d.locals(t), ["$price = 3", this]);
     assert_eq!(d.eval(t, 0, "$price * 2"), Ok("6".into()));
     assert_eq!(d.eval(t, 0, "$nope"), Err("there is no $nope here".into()));
-    assert_eq!(d.eval(t, 0, "nope()"), Err("Call to undefined function nope()".into()));
+    assert_eq!(d.eval(t, 0, "nope()"), Err(no_nope().into()));
     assert_eq!(d.go("continue", t), "breakpoint Cart->add:8");
     assert_eq!(d.go("stepOut", t), "step {main}:20");
     assert_eq!(d.go("next", t), "step {main}:21", "two statements on a line are one step");
@@ -193,9 +216,9 @@ fn conditions_and_logs() {
         return;
     }
     let log = json!({"condition": "$n > 0", "logMessage": "p = {$p}, {nope()}"});
-    let mut d = Debugger::new("logs", &[("cart.php", CART)], &["php", "cart.php"], &[("cart.php", 14, log)]);
+    let mut d = Debugger::new("logs", &[("cart.php", &cart().0)], &["php", "cart.php"], &[("cart.php", 14, log)]);
     assert_eq!(d.stop().1, "ended");
-    assert_eq!(d.logs, ["p = 4, (Call to undefined function nope())"]);
+    assert_eq!(d.logs, [format!("p = 4, ({})", no_nope())]);
 }
 
 #[test]
@@ -259,4 +282,20 @@ fn ends_the_program_with_the_debugger() {
         !running() || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
     });
     assert!(gone, "PHP goes on without its debugger");
+}
+
+#[test]
+fn stops_in_what_a_test_calls() {
+    if !has_xdebug() {
+        return;
+    }
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("runner");
+    let _ = std::fs::remove_dir_all(&root);
+    let Some(tool) = runner::install(&root) else { return };
+    let line = runner::CART.lines().position(|l| l.contains("[] = $price")).unwrap() as u64 + 1;
+    let mut d = Debugger::start(root, &["php", tool], &[("src/Cart.php", line, json!({}))]);
+    let (t, at) = d.stop();
+    assert_eq!(at, format!("breakpoint App\\Cart->add:{line}"));
+    assert_eq!(d.eval(t, 0, "$price"), Ok("3".into()));
+    assert_eq!(d.go("continue", t), "ended");
 }

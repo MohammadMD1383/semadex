@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::lower::{TypeScope, builtin, lower_supertype, lower_type};
 use crate::ty::{ClassType, FunctionType, Nullability, Substitution, Ty, TypeParameterId};
 
+pub mod local_classes;
 mod overrides;
 
 use overrides::{MemberShape, QualifiedName};
@@ -468,6 +469,23 @@ impl<'db> Types<'db> {
         found
     }
 
+    /// semadex: whether the Kotlin class a Java one is seen as has a function
+    /// `name` that takes as many values.
+    pub fn is_declared_by_kotlin(&self, java: &Ty, name: Name, taken: usize) -> bool {
+        let Ty::Class(java) = java else {
+            return false;
+        };
+        let kotlin = crate::lower::kotlin_view(self.db, self.from, java.class);
+        let kotlin = Ty::Class(ClassType {
+            class: kotlin,
+            ..java.clone()
+        });
+        self.members_named(&kotlin, name).iter().any(|member| {
+            self.signature(crate::signature::Callable::Function(member.location))
+                .is_some_and(|signature| signature.parameters.len() == taken)
+        })
+    }
+
     /// semadex: the class a type alias stands for, or the class itself.
     pub fn unaliased(&self, class: ItemLocation) -> ItemLocation {
         let tree = item_tree(self.db, class.container);
@@ -564,6 +582,23 @@ impl<'db> Types<'db> {
                                 || self
                                     .declares_subclass_of(known.member.location, class_type.class))
                     });
+                    // semadex: `MutableList` has the `iterator()` of `List` and
+                    // that of `MutableCollection`, which gives more.
+                    let nearer = found[..from_nearer_classes].iter_mut().find(|known| {
+                        overridden
+                            && !is_property
+                            && known.name == item.name
+                            && known.shape == shape
+                            && self.gives_more(&generic, &known.generic)
+                    });
+                    if let Some(nearer) = nearer {
+                        nearer.member = Member {
+                            location,
+                            substitution,
+                        };
+                        nearer.generic = generic;
+                        continue;
+                    }
                     if !overridden {
                         found.push(Found {
                             member: Member {
@@ -579,6 +614,37 @@ impl<'db> Types<'db> {
             }
         }
         found.into_iter().map(|found| found.member).collect()
+    }
+
+    /// semadex: whether `farther`, of the signature of `nearer` and of a class
+    /// that the other's doesn't extend, gives a subclass of what `nearer` gives.
+    fn gives_more(&self, farther: &Member, nearer: &Member) -> bool {
+        let class_of = |member: &Member| {
+            item_tree(self.db, member.location.container)
+                .item(member.location.item)
+                .parent
+                .map(|item| ItemLocation {
+                    container: member.location.container,
+                    item,
+                })
+        };
+        let result = |member: &Member| {
+            self.signature(crate::signature::Callable::Function(member.location))
+                .and_then(|signature| signature.result.class().map(|class| class.class))
+        };
+        let (Some(further_class), Some(given), Some(given_nearer)) =
+            (class_of(farther), result(farther), result(nearer))
+        else {
+            return false;
+        };
+        given != given_nearer
+            && self.same_signature(nearer, farther)
+            && !self.declares_subclass_of(nearer.location, further_class)
+            && self
+                .all_supertypes(&self.self_type(given))
+                .iter()
+                .skip(1)
+                .any(|supertype| supertype.class == given_nearer)
     }
 
     /// Whether `member`'s class is `class` or a subclass of it.

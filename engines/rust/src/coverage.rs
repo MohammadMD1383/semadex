@@ -71,8 +71,9 @@ impl Asked {
     }
 }
 
-/// Runs a program to its end, or until `end`. Gives whether it succeeded, its output and its errors.
-fn finish(mut c: Command, end: Instant) -> Result<(bool, String, String), Value> {
+/// Runs a program to its end, or until `end`, when it is stopped with all it started. Gives whether it succeeded,
+/// its output and its errors.
+pub fn finish(mut c: Command, end: Instant) -> Result<(bool, String, String), Value> {
     let name = Path::new(c.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
     // With what it starts it is one group, which can be stopped together.
     let mut child = c

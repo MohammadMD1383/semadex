@@ -43,11 +43,13 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 
 # Optional:
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
+packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
 shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
+background-progress = ["other-token"]     # still loading, but questions are answered or wait inside of the engine
 initialization-options = { staticcheck = true }
 env = { GOFLAGS = "-mod=readonly" }
 stubs = { from = "other-engine", request = "x/stubs", files = ["ext"] }   # see Stubs
@@ -70,11 +72,13 @@ name = "api-diff"
 engine = "go"                             # the id of an engine of this plugin, in place of `command`
 about = "OLD NEW: what changed between two versions of a library"   # shown in the list of tasks
 early = true                              # optional: the engine can do it while it still loads the project
+anywhere = true                           # optional: it needs no project, such as a question about a library
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
 one plugin can serve several build tools. When plugins share a task's name, a task whose engine has a project
-here goes first, and `semadex run rust:unused` names the plugin. `semadex run some/folder:test` looks for `when` and
+here goes first, and `semadex run rust:unused` names the plugin. Without `anywhere` a task of an engine is refused where
+the project has no file of its language. `semadex run some/folder:test` looks for `when` and
 `scripts` in that folder, for `when` in the root as well, and runs the task there. Other tasks run
 in the project root. All have the caller's
 environment, so they find the project's own tools. `problems` are regular expressions with the

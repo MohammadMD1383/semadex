@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub enum Kind {
     Vitest,
     Jest,
     Mocha,
@@ -27,7 +27,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Vitest => "vitest",
             Kind::Jest => "jest",
@@ -40,18 +40,18 @@ impl Kind {
 
 /// How a package runs its tests.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Runner {
-    kind: Kind,
-    dir: PathBuf,
+pub struct Runner {
+    pub kind: Kind,
+    pub dir: PathBuf,
     env: Vec<(String, String)>,
     /// Options of the package's own script.
-    flags: Vec<String>,
+    pub flags: Vec<String>,
     /// What that script tests.
     paths: Vec<String>,
 }
 
 /// Options that take the next word as their value.
-const VALUED: [&str; 15] = ["--require", "-r", "--config", "-c", "--ui", "-u", "--import", "--loader", "--project", "--timeout", "--environment", "--root", "--dir", "--extension", "--testTimeout"];
+pub const VALUED: [&str; 15] = ["--require", "-r", "--config", "-c", "--ui", "-u", "--import", "--loader", "--project", "--timeout", "--environment", "--root", "--dir", "--extension", "--testTimeout"];
 /// Options that change what is printed, or that never end.
 const DROPPED: [&str; 14] = ["--junit-path", "--clean", "--watch", "--watchAll", "-w", "--coverage", "--ui", "--reporter", "--reporters", "-R", "--verbose", "--run", "--silent", "--outputFile"];
 
@@ -96,7 +96,7 @@ fn from_script(script: &str) -> Option<Runner> {
 }
 
 /// How tests are run for a file or folder: by the nearest package that says so.
-fn runner(root: &Path, at: &Path) -> Option<Runner> {
+pub fn runner(root: &Path, at: &Path) -> Option<Runner> {
     let mut deno = None;
     for dir in at.ancestors().take_while(|d| d.starts_with(root)) {
         if let Some(config) = crate::deno::config_in(dir) {
@@ -226,21 +226,21 @@ fn escaped(title: &str) -> String {
 // Results
 
 #[derive(Debug, Default)]
-struct Failure {
-    name: String,
+pub struct Failure {
+    pub name: String,
     /// Its own, without those of the groups around it.
     title: String,
-    file: PathBuf,
+    pub file: PathBuf,
     message: String,
     stack: String,
 }
 
 #[derive(Debug, Default)]
-struct Results {
-    passed: usize,
+pub struct Results {
+    pub passed: usize,
     skipped: usize,
     files: usize,
-    failed: Vec<Failure>,
+    pub failed: Vec<Failure>,
 }
 
 fn plain(text: &str) -> String {
@@ -436,14 +436,38 @@ fn declared(file: &Path, title: &str) -> Option<usize> {
 
 // Running
 
-struct Ran {
-    results: Option<Results>,
-    output: String,
+pub struct Ran {
+    pub results: Option<Results>,
+    pub output: String,
     ok: bool,
-    late: bool,
+    pub late: bool,
 }
 
-fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, limit: Duration) -> Result<Ran, Value> {
+fn runs(root: &Path, r: &Runner) -> Result<Command, Value> {
+    Ok(match r.kind {
+        Kind::Node => Command::new("node"),
+        Kind::Deno => Command::new("deno"),
+        k => pnp::program(root, &r.dir, k.name()).ok_or_else(|| failure(format!("{} is not installed; `semadex run install` does it", k.name())))?,
+    })
+}
+
+/// What runs these tests, or all of the package.
+pub fn command(root: &Path, r: &Runner, files: &[PathBuf]) -> Result<Command, Value> {
+    let mut c = runs(root, r)?;
+    match r.kind {
+        Kind::Vitest => c.arg("run").args(&r.flags),
+        Kind::Node => c.arg("--test").args(&r.flags),
+        Kind::Deno => c.arg("test").args(&r.flags),
+        Kind::Jest if !files.is_empty() => c.args(&r.flags).arg("--runTestsByPath"),
+        Kind::Jest | Kind::Mocha => c.args(&r.flags),
+    };
+    if files.is_empty() { c.args(&r.paths) } else { c.args(files) };
+    c.envs(r.env.iter().map(|(k, v)| (k, v))).env("CI", "true").current_dir(&r.dir);
+    Ok(c)
+}
+
+/// Runs tests. With `counts` the runner puts there how often each line ran.
+pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, limit: Duration, counts: Option<&Path>) -> Result<Ran, Value> {
     let dir = std::env::temp_dir().join(format!("semadex-tests-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::create_dir_all(&dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
     let report = dir.join("report");
@@ -452,11 +476,7 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
     if r.kind == Kind::Node {
         std::fs::write(&reporter, NODE_REPORTER).map_err(|e| failure(format!("{}: {e}", reporter.display())))?;
     }
-    let mut c = match r.kind {
-        Kind::Node => Command::new("node"),
-        Kind::Deno => Command::new("deno"),
-        k => pnp::program(root, &r.dir, k.name()).ok_or_else(|| failure(format!("{} is not installed; `semadex run install` does it", k.name())))?,
-    };
+    let mut c = runs(root, r)?;
     match r.kind {
         Kind::Vitest => c.args(["run", "--reporter=json", &format!("--outputFile={to}")]).args(&r.flags),
         Kind::Jest => c.args(["--json", &format!("--outputFile={to}")]).args(&r.flags),
@@ -464,6 +484,16 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
         Kind::Node => c.args(["--test", &format!("--test-reporter={}", reporter.display()), &format!("--test-reporter-destination={to}")]).args(&r.flags),
         Kind::Deno => c.args(["test", "--no-prompt", &format!("--junit-path={to}")]).args(&r.flags),
     };
+    if let Some(d) = counts {
+        let to = d.display();
+        match r.kind {
+            // Limits for the whole project say nothing about some of its tests.
+            Kind::Vitest => c.args(["--coverage.enabled=true", "--coverage.reporter=lcovonly", "--coverage.reportOnFailure=true", "--coverage.thresholds.autoUpdate=false", &format!("--coverage.reportsDirectory={to}")]),
+            Kind::Jest => c.args(["--coverage", "--coverageReporters=lcovonly", "--coverageThreshold={}", &format!("--coverageDirectory={to}")]),
+            Kind::Deno => c.arg(format!("--coverage={to}")),
+            Kind::Mocha | Kind::Node => c.env("NODE_V8_COVERAGE", d),
+        };
+    }
     if let Some(p) = pattern {
         match r.kind {
             Kind::Vitest | Kind::Jest => c.args(["-t", p]),
@@ -476,7 +506,7 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
         c.arg("--runTestsByPath");
     }
     if files.is_empty() { c.args(&r.paths) } else { c.args(files) };
-    c.envs(r.env.iter().map(|(k, v)| (k, v))).env("CI", "true").env("NO_COLOR", "1").env("FORCE_COLOR", "0");
+    c.envs(r.env.iter().map(|(k, v)| (k, v))).env("CI", "true");
     if r.kind == Kind::Node && let Some(o) = pnp::node_options(&r.dir) {
         let before = std::env::var("NODE_OPTIONS").unwrap_or_default();
         c.env("NODE_OPTIONS", format!("{o} {before}").trim());
@@ -528,7 +558,7 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
 }
 
 /// The last lines, where runners say why they stopped.
-fn tail(text: &str, n: usize) -> String {
+pub fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
@@ -585,7 +615,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
             broken.push(format!("Not started any more: the tests of {}", dirs.join(", ")));
             break;
         }
-        let ran = execute(e.root(), r, files, pattern.as_deref(), left)?;
+        let ran = execute(e.root(), r, files, pattern.as_deref(), left, None)?;
         if !names.contains(&r.kind.name()) {
             names.push(r.kind.name());
         }

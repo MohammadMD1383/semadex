@@ -80,7 +80,7 @@ impl Workspace {
                 .iter()
                 .map(|s| {
                     // More than one owner means a query is running on it.
-                    let busy = Arc::strong_count(s) > 1;
+                    let busy = Arc::strong_count(s) > 1 || s.client.loading().is_some();
                     let mb = crate::memory::of_tree(s.client.pid());
                     if !busy {
                         let _ = s.loaded_mb.compare_exchange(0, mb, Relaxed, Relaxed);
@@ -267,6 +267,13 @@ impl Workspace {
         self.has_project_of(engine)
     }
 
+    /// Whether there is anything here that a task's engine could look at.
+    fn can_do(&self, t: &TaskSpec) -> bool {
+        let Some(engine) = &t.engine else { return true };
+        let handled = |f: &Path| self.specs().any(|e| e.id == *engine && (self.handles(e, f) || e.roots.iter().any(|r| f.ends_with(r))));
+        t.anywhere || self.is_here(t) || !session::walk(&self.root, handled).is_empty()
+    }
+
     fn tasks_in(&self, dir: &Path) -> Vec<TaskSpec> {
         let mut out: Vec<TaskSpec> = Vec::new();
         for p in &self.plugins {
@@ -309,7 +316,17 @@ impl Workspace {
     /// `test`, `rust:test` for the one of a plugin, or `packages/a:test` for the one of a folder.
     pub fn task(&self, name: &str) -> Result<TaskSpec> {
         let mut all = self.tasks();
-        let same: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name).collect();
+        let mut same: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name).collect();
+        if same.is_empty() {
+            let of_plugin = |(p, n): (&str, &str)| all.iter().position(|t| t.plugin == p && t.name == n);
+            same.extend(name.split_once(':').and_then(of_plugin));
+        }
+        let named = same.clone();
+        same.retain(|&i| self.can_do(&all[i]));
+        if same.is_empty() && !named.is_empty() {
+            let of: Vec<&str> = self.plugins.iter().filter(|p| named.iter().any(|&i| all[i].plugin == p.id)).map(|p| p.name.as_str()).collect();
+            return Err(Error::not_found(format!("`{name}` is for {}, and there is none of it here", of.join("; "))));
+        }
         let at = match same[..] {
             // None has a project in the root itself, but one may have it below.
             [first, _, ..] if !self.is_here(&all[first]) => {
@@ -321,8 +338,7 @@ impl Workspace {
             }
             _ => same.first().copied(),
         };
-        let of_plugin = || name.split_once(':').and_then(|(p, n)| all.iter().position(|t| t.plugin == p && t.name == n));
-        if let Some(i) = at.or_else(of_plugin) {
+        if let Some(i) = at {
             return Ok(all.swap_remove(i));
         }
         let inside = name.split_once(':').map(|(d, n)| (self.root.join(d), n)).filter(|(d, _)| d.is_dir());

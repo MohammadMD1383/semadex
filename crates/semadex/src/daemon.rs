@@ -89,6 +89,8 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     let begin = Instant::now();
     let sock = socket(root)?;
     let request = json!({"v": 1, "op": op, "params": params}).to_string() + "\n";
+    // An agent that calls through MCP sets a limit and hears it then.
+    let _waiting = within.is_none().then(|| tell_waiting(sock.clone()));
     // A second try covers a daemon that was just leaving.
     for _ in 0..2 {
         let stream = match UnixStream::connect(&sock) {
@@ -105,7 +107,11 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 let waited = begin.elapsed().as_secs();
                 let changes = if params["apply"] == json!(true) { ", and its changes will be written" } else { "" };
-                return Err(Error::new(Kind::Late, format!("no answer in {waited}s; the work goes on{changes}, so ask again later")));
+                let loading = loading(&sock).map(|l| format!(" ({l})")).unwrap_or_default();
+                return Err(Error::new(
+                    Kind::Late,
+                    format!("no answer in {waited}s; the work goes on{loading}{changes}, so ask again later"),
+                ));
             }
             Ok(_) if !answer.is_empty() => {}
             _ => continue,
@@ -114,6 +120,33 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
         return if v["ok"] == json!(true) { Ok(v["result"].clone()) } else { Err(Error::from_json(&v["error"])) };
     }
     Err(Error::internal(format!("the background process keeps stopping; see {}", sock.with_extension("log").display())))
+}
+
+/// What the engines of a running daemon are loading, and how far they are.
+fn loading(sock: &Path) -> Option<String> {
+    let stream = UnixStream::connect(sock).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    (&stream).write_all(b"{\"v\": 1, \"op\": \"loading\"}\n").ok()?;
+    let mut answer = String::new();
+    (&stream).read_to_string(&mut answer).ok()?;
+    serde_json::from_str::<Value>(&answer).ok()?["result"].as_str().map(str::to_owned)
+}
+
+/// Says on stderr from time to time what a long wait is for, until the sender is dropped.
+fn tell_waiting(sock: PathBuf) -> std::sync::mpsc::Sender<()> {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut told = String::new();
+        let mut pause = Duration::from_secs(5);
+        while wait.recv_timeout(pause) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if let Some(l) = loading(&sock).filter(|l| *l != told) {
+                eprintln!("waiting: {l}");
+                told = l;
+            }
+            pause = (pause * 2).min(Duration::from_secs(60));
+        }
+    });
+    done
 }
 
 /// This program. After an upgrade its file is gone while an MCP server still runs it, and Linux

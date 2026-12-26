@@ -1,0 +1,205 @@
+// Part of semadex, not of gopls. See engines/go/README.md.
+
+package semadex
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/tools/gopls/internal/protocol"
+	. "golang.org/x/tools/gopls/internal/test/integration"
+)
+
+// checkAll returns the errors in all files, each as "path:line message".
+func checkAll(t *testing.T, env *Env) (out []string) {
+	t.Helper()
+	report, err := env.Editor.Server.DiagnosticWorkspace(env.Ctx, &protocol.WorkspaceDiagnosticParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range report.Items {
+		if f, ok := i.Value.(protocol.WorkspaceFullDocumentDiagnosticReport); ok {
+			for _, d := range f.Items {
+				if d.Severity == protocol.SeverityError {
+					out = append(out, fmt.Sprintf("%s:%d %s", env.Sandbox.Workdir.URIToPath(f.URI), d.Range.Start.Line+1, d.MessageString()))
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func compare(t *testing.T, got []string, want string) {
+	t.Helper()
+	if got, want := strings.Join(got, "\n"), strings.TrimSpace(want); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// Files that need a C compiler for another system, and files that only say what they are not for.
+func TestOtherSystems(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- c/w_windows.go --
+package c
+
+// int twice(int n);
+import "C"
+
+import "net"
+
+var s string = 3
+
+func Twice(n int) int { x := C.twice(C.int(n)); return int(x) }
+
+func Dial() (net.Conn, error) { return net.Dial("tcp", 5) }
+-- c/twice_windows.c --
+int twice(int n) { return 2*n; }
+-- c/o_windows.go --
+package c
+
+func other() int { return Twice(1) + nothing }
+-- c/nocgo.go --
+//go:build windows && !cgo
+
+package c
+
+func Twice(n int) int { return "a" }
+-- c/rest.go --
+//go:build !windows
+
+package c
+
+func Twice(n int) int { return n }
+-- user/u_windows.go --
+package user
+
+import "example.com/m/c"
+
+func F() string { return c.Twice(2) }
+-- pure/linux.go --
+//go:build linux
+
+package pure
+
+var x = "a"
+-- pure/rest.go --
+//go:build !linux && !windows
+
+package pure
+
+var x string = 4
+var y = this_system_is_not_supported
+`
+	WithOptions(options(), EnvVars{"GOOS": "linux", "GOARCH": "amd64"}).Run(t, files, func(t *testing.T, env *Env) {
+		const want = `
+c/nocgo.go:5 cannot use "a" (untyped string constant) as int value in return statement
+c/o_windows.go:3 undefined: nothing
+c/w_windows.go:8 cannot use 3 (untyped int constant) as string value in variable declaration
+c/w_windows.go:12 cannot use 5 (untyped int constant) as string value in argument to net.Dial
+pure/rest.go:5 cannot use 4 (untyped int constant) as string value in variable declaration
+user/u_windows.go:5 cannot use c.Twice(2) (value of type int) as string value in return statement
+`
+		lines := strings.Split(strings.TrimSpace(want), "\n")
+		slices.Sort(lines)
+		compare(t, checkAll(t, env), strings.Join(lines, "\n"))
+	})
+}
+
+func TestTemplatesInTests(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- m.go --
+package m
+
+type User struct{ Name string }
+-- m_test.go --
+package m
+
+import (
+	"errors"
+	"io"
+	"testing"
+	"text/template"
+)
+
+func TestChecked(t *testing.T) {
+	if err := template.Must(template.New("a").Parse("{{.Name}} {{.Nope1}}")).Execute(io.Discard, User{}); err != nil {
+		t.Fatal(err)
+	}
+	tmpl := template.Must(template.New("b").Parse("{{.Nope2}}"))
+	err := tmpl.Execute(io.Discard, User{})
+	if err != nil {
+		t.Errorf("no: %v", err)
+	}
+	render(t, "{{.Nope3}}")
+	if err := try("{{.Nope4}}"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func render(t *testing.T, text string) {
+	err := template.Must(template.New("c").Parse(text)).Execute(io.Discard, User{})
+	noError(t, err)
+}
+
+func noError(t *testing.T, err error) {}
+
+func NoError(t *testing.T, err error) {}
+
+func render2(t *testing.T, text string) {
+	err := template.Must(template.New("c").Parse(text)).Execute(io.Discard, User{})
+	NoError(t, err)
+}
+
+func try(text string) error {
+	return template.Must(template.New("d").Parse(text)).Execute(io.Discard, User{})
+}
+
+func TestWanted(t *testing.T) {
+	render2(t, "{{.Nope5}}")
+	if err := template.Must(template.New("a").Parse("{{.Wanted}}")).Execute(io.Discard, User{}); err == nil {
+		t.Fatal("no error")
+	}
+	if err := try("{{.Wanted}}"); !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		text string
+		bad  bool
+	}{{"{{.Wanted}}", true}} {
+		err := template.Must(template.New("a").Parse(test.text)).Execute(io.Discard, User{})
+		if (err != nil) != test.bad {
+			t.Fatal(err)
+		}
+	}
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		var got []string
+		for _, e := range checkAll(t, env) {
+			at, message, _ := strings.Cut(e, " ")
+			_, name, _ := strings.Cut(message, "Nope")
+			if name == "" {
+				t.Errorf("%s", e)
+			}
+			got = append(got, at+" "+name[:1])
+		}
+		compare(t, got, `
+m_test.go:11 1
+m_test.go:14 2
+m_test.go:19 3
+m_test.go:20 4
+m_test.go:44 5
+`)
+	})
+}

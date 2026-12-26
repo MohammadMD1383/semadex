@@ -15,18 +15,22 @@ mod debug;
 mod graph;
 mod manifest;
 
+mod builds;
+mod early;
 mod moving;
 mod nested;
 mod profile;
 mod shape;
 mod signature;
 mod text;
+mod trial;
 
 use analyzer::Analyzer;
 use cargo::{Coverage, Problem, Report, Workspace};
 use child::{Answer, Server, failure, read, write};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,7 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The Rust release that ridx is built with and runs inside. Projects keep their own.
-pub const TOOLCHAIN: &str = "1.100.0";
+pub const TOOLCHAIN: &str = include_str!("../toolchain").trim_ascii();
 /// The token of the only progress the core hears about.
 const LOADING: &str = "rust-engine/load";
 /// How many re-exports of a name are looked into.
@@ -66,6 +70,9 @@ struct Engine {
     root: OnceLock<PathBuf>,
     /// Until the first index is there, ridx's progress is ours.
     loading: Arc<AtomicBool>,
+    loaded: early::Loaded,
+    /// Process groups that make an index.
+    making: Mutex<Vec<i32>>,
     /// Text of the documents the core has open.
     docs: Mutex<HashMap<PathBuf, String>>,
     /// Goes up when files change.
@@ -75,6 +82,17 @@ struct Engine {
     owners: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     analyzer: Mutex<Analyzer>,
     nested: nested::Nested,
+    builds: builds::Builds,
+    /// Taken by the build whose index is made.
+    turn: Mutex<()>,
+    /// Itself, for work that goes on after an answer.
+    me: OnceLock<std::sync::Weak<Engine>>,
+    /// What `rustc` says about each platform.
+    platforms: Mutex<HashMap<String, Arc<HashSet<String>>>>,
+    /// How the core introduced itself.
+    params: OnceLock<Value>,
+    /// The last change that was compiled before it was made, with what it leads to.
+    tried: Mutex<Option<(trial::Texts, Report)>>,
     /// The warning that the main workspace could not be indexed.
     unindexed: Mutex<Option<String>>,
 }
@@ -98,13 +116,22 @@ fn main() {
         ridx: OnceLock::new(),
         root: OnceLock::new(),
         loading: Arc::new(AtomicBool::new(false)),
+        loaded: Default::default(),
+        making: Default::default(),
         docs: Default::default(),
         generation: AtomicU64::new(0),
         workspaces: Default::default(),
         owners: Default::default(),
         nested: Default::default(),
+        builds: Default::default(),
+        turn: Default::default(),
+        me: Default::default(),
+        platforms: Default::default(),
+        params: OnceLock::new(),
+        tried: Default::default(),
         unindexed: Default::default(),
     });
+    let _ = e.me.set(Arc::downgrade(&e));
     let idle = e.clone();
     std::thread::spawn(move || {
         loop {
@@ -113,6 +140,7 @@ fn main() {
             if let Ok(mut a) = idle.analyzer.try_lock() {
                 a.stop_idle();
             }
+            idle.builds.stop(true);
         }
     });
     let mut input = std::io::stdin().lock();
@@ -144,8 +172,8 @@ impl Engine {
         let _ = write(&mut *self.core.lock().unwrap_or_else(|e| e.into_inner()), m);
     }
 
-    fn progress(&self, value: Value) {
-        self.say(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": LOADING, "value": value}}));
+    fn progress(&self, token: &str, value: Value) {
+        self.say(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": token, "value": value}}));
     }
 
     fn warn(&self, message: &str) {
@@ -176,6 +204,11 @@ impl Engine {
         if let Some(r) = self.ridx.get() {
             r.stop();
         }
+        self.builds.stop(false);
+        for group in self.making.lock().unwrap().iter() {
+            // SAFETY: plain system call; the group is one that was started here and has not ended.
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+        }
     }
 
     fn initialize(&self, mut params: Value) -> Answer {
@@ -185,12 +218,6 @@ impl Engine {
                 "the Rust plugin reads compiler data of Rust {TOOLCHAIN}, which is not installed. Your project keeps its own \
                  toolchain; this one is only added: rustup toolchain install {TOOLCHAIN} --profile minimal --component rust-src"
             )));
-        }
-        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
-        // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
-        c.arg("lsp").current_dir(&root).env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
-        if cargo::is_nightly(&root) {
-            c.env("RUSTC_BOOTSTRAP", "1");
         }
         let (core, loading) = (self.core.clone(), self.loading.clone());
         let hear = move |method: &str, p: &Value| {
@@ -205,9 +232,9 @@ impl Engine {
             let m = json!({"jsonrpc": "2.0", "method": method, "params": params});
             let _ = write(&mut *core.lock().unwrap_or_else(|e| e.into_inner()), &m);
         };
-        let server =
-            Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))?;
+        let server = self.start_ridx(&root, "ridx", hear)?;
         params["initializationOptions"] = json!({"checkOnSave": false, "lowMemory": cargo::available_memory() < 2500});
+        let _ = self.params.set(params.clone());
         let mut answer = server.request("initialize", params, LIMIT)?;
         let caps = &mut answer["capabilities"];
         caps["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
@@ -222,19 +249,36 @@ impl Engine {
         Ok(answer)
     }
 
+    /// A server that answers from the index in the folder `index` of `target`.
+    fn start_ridx(&self, root: &Path, index: &str, hear: impl Fn(&str, &Value) + Send + 'static) -> Result<Server, Value> {
+        let mut c = self.ridx_command(root, index);
+        // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
+        c.arg("lsp").env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
+        Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))
+    }
+
+    fn ridx_command(&self, root: &Path, index: &str) -> Command {
+        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        c.current_dir(root).env("RIDX_INDEX_NAME", index);
+        if cargo::is_nightly(root) {
+            c.env("RUSTC_BOOTSTRAP", "1");
+        }
+        c
+    }
+
     /// Builds the first index, or brings the one on disk up to date, while the core waits.
     fn load(self: &Arc<Self>) {
-        self.progress(json!({"kind": "begin", "title": "Indexing"}));
+        self.progress(LOADING, json!({"kind": "begin", "title": "Indexing"}));
         self.loading.store(true, Ordering::SeqCst);
         let e = self.clone();
         std::thread::spawn(move || {
-            let Ok(ridx) = e.ridx() else { return };
+            let Ok(ridx) = e.ridx() else { return e.loaded.finish() };
             let main = e.root().join("Cargo.toml").is_file();
             if main {
                 // ridx keeps to the features its index was made with, so other ones are chosen here.
                 let settings = Workspace::new(e.root().to_owned()).settings();
                 if !settings.is_default() {
-                    let _ = e.index(e.root(), &settings.flags());
+                    let _ = e.index(e.root(), &settings.flags(), "ridx", LOADING);
                 }
             }
             ridx.notify("initialized", json!({}));
@@ -243,23 +287,27 @@ impl Engine {
                 *e.unindexed.lock().unwrap() = Some(m);
             }
             e.loading.store(false, Ordering::SeqCst);
-            e.progress(json!({"kind": "end"}));
+            e.progress(LOADING, json!({"kind": "end"}));
+            e.loaded.finish();
+            e.wake_builds();
         });
     }
 
-    fn index(&self, root: &Path, flags: &[String]) -> std::io::Result<std::process::ExitStatus> {
-        let mut c: Command = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
-        if cargo::is_nightly(root) {
-            c.env("RUSTC_BOOTSTRAP", "1");
-        }
+    fn index(&self, root: &Path, flags: &[String], name: &str, token: &str) -> std::io::Result<std::process::ExitStatus> {
+        let mut c = self.ridx_command(root, name);
+        c.env("CARGO_TERM_PROGRESS_WHEN", "always").env("CARGO_TERM_PROGRESS_WIDTH", "100");
         // stdout belongs to the core.
-        c.arg("index")
-            .arg(root)
-            .args(flags)
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+        c.arg("index").arg(root).args(flags).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        c.process_group(0);
+        let mut child = c.spawn()?;
+        let group = child.id() as i32;
+        self.making.lock().unwrap().push(group);
+        if let Some(said) = child.stderr.take() {
+            self.follow(token, said);
+        }
+        let ended = child.wait();
+        self.making.lock().unwrap().retain(|g| *g != group);
+        ended
     }
 
     /// Waits until a workspace has an index.
@@ -316,6 +364,7 @@ impl Engine {
         }
         if !only_ours {
             ridx.notify(method, p.clone());
+            self.builds.notify(method, p);
         }
     }
 
@@ -345,7 +394,7 @@ impl Engine {
         if let Some(w) = ws.as_deref().filter(|w| *w != main)
             && self.needs_loading(ridx, w)?
         {
-            return self.load_workspace(ridx, w).map_err(failure);
+            return self.load_patiently(ridx, w).map_err(failure);
         }
         if EXHAUSTIVE.contains(&method) {
             let w = ws.as_deref().unwrap_or(main);
@@ -361,7 +410,10 @@ impl Engine {
         Ok(())
     }
 
-    fn asked(&self, method: &str, p: Value) -> Answer {
+    fn asked(self: &Arc<Self>, method: &str, p: Value) -> Answer {
+        if let Some(a) = self.ask_early(method, &p) {
+            return a;
+        }
         match method {
             "initialize" => return self.initialize(p),
             "shutdown" => return Ok(Value::Null),
@@ -373,7 +425,9 @@ impl Engine {
             "semadex/expandMacro" => return self.expand(&p),
             "semadex/newErrors" => return self.new_errors(&p),
             "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
-            "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests")) => return graph::run(self, &p),
+            "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests" | "dependencies")) => {
+                return graph::run(self, &p);
+            }
             "semadex/task" if p["task"] == "audit" => return audit::run(self, &p),
             "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
@@ -404,12 +458,13 @@ impl Engine {
         if method == "workspace/symbol" && !name.is_empty() {
             self.load_declaring(ridx, |n| n.to_lowercase() == name);
         }
-        let mut a = ridx.request(method, p.clone(), LIMIT)?;
+        let mut a = self.ask_builds(ridx, method, &p)?;
         if method == "workspace/symbol" && !name.is_empty() && a.as_array().is_none_or(Vec::is_empty) {
             self.load_declaring(ridx, |n| n.to_lowercase().contains(&name));
-            a = ridx.request(method, p.clone(), LIMIT)?;
+            a = self.ask_builds(ridx, method, &p)?;
         }
         self.complete(ridx, method, &p, &mut a)?;
+        self.note_uncompiled(method, &p, &a);
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
@@ -494,7 +549,9 @@ impl Engine {
 
     fn report(&self, w: &Workspace) -> Result<Arc<Report>, Value> {
         self.look_at_index();
-        w.check(self.generation())
+        let r = w.check(self.generation())?;
+        r.gaps.iter().for_each(|g| self.left_out(g));
+        Ok(r)
     }
 
     fn file_of(p: &Value) -> Result<PathBuf, Value> {
@@ -536,6 +593,14 @@ impl Engine {
         let Some(w) = self.workspace(&Self::file_of(p)?) else {
             return Ok(Value::Null);
         };
+        // The change that was just compiled, if nothing else happened since.
+        if let Some((texts, report)) = self.tried.lock().unwrap().take()
+            && w.known(self.generation().wrapping_sub(1)).is_some()
+            && texts.iter().all(|(f, t)| std::fs::read_to_string(f).is_ok_and(|now| now == *t))
+        {
+            w.learn(self.generation(), report);
+            return Ok(json!({"items": []}));
+        }
         let Some(new) = w.new_errors(self.generation())? else {
             return Ok(Value::Null);
         };
@@ -550,6 +615,7 @@ impl Engine {
         let changed: Vec<PathBuf> = changed.collect();
         if changed.iter().any(|f| f.file_name().is_some_and(|n| n == "Cargo.toml")) {
             self.owners.lock().unwrap().clear();
+            self.builds.forget();
         }
         self.note_changes(&changed);
         if let Ok(a) = self.analyzer.lock() {
@@ -562,6 +628,7 @@ impl Engine {
         let changes: Vec<Value> = files.iter().map(|f| json!({"uri": text::uri(f), "type": 2})).collect();
         let changes = json!({"changes": changes});
         self.files_changed(&changes);
+        self.builds.notify("workspace/didChangeWatchedFiles", &changes);
         self.ridx()?.notify("workspace/didChangeWatchedFiles", changes);
         let Some(new) = w.new_errors(self.generation())? else { return Ok(None) };
         let line = |f: &Path, d: &Value| {
@@ -608,7 +675,7 @@ impl Engine {
         std::fs::read_to_string(f).map_err(|e| failure(format!("{}: {e}", f.display())))
     }
 
-    fn actions(&self, p: &Value) -> Answer {
+    fn actions(self: &Arc<Self>, p: &Value) -> Answer {
         let ridx = self.ridx()?;
         let only: Vec<&str> = p["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let file = Self::file_of(p)?;
@@ -732,7 +799,7 @@ impl Engine {
     }
 
     /// The edits that give a function, all its other declarations and all its calls the parameters in `newName`.
-    fn change_signature(&self, mut action: Value) -> Answer {
+    fn change_signature(self: &Arc<Self>, mut action: Value) -> Answer {
         let data = action["data"]["signature"].clone();
         let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let content = self.content(&file)?;
@@ -774,7 +841,7 @@ impl Engine {
     }
 
     /// "Pull up" where a method is declared, for the traits of its type that are part of the project.
-    fn pull_up(&self, file: &Path, p: &Value) -> Option<Value> {
+    fn pull_up(self: &Arc<Self>, file: &Path, p: &Value) -> Option<Value> {
         let content = self.content(file).ok()?;
         let start = name_start(&content, &p["range"]["start"]);
         let o = moving::up::offer(&content, start)?;
@@ -801,7 +868,7 @@ impl Engine {
     }
 
     /// The edits that move an item to the module in `newName`.
-    fn move_item(&self, mut action: Value) -> Answer {
+    fn move_item(self: &Arc<Self>, mut action: Value) -> Answer {
         let data = action["data"]["move"].clone();
         let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let at = text::offset(&self.content(&file)?, &data["position"]);
@@ -828,7 +895,7 @@ impl Engine {
     }
 
     /// What changes in the code when files or folders get another name or place.
-    fn files_move(&self, p: &Value) -> Answer {
+    fn files_move(self: &Arc<Self>, p: &Value) -> Answer {
         let mut changes = Vec::new();
         let mut along = Vec::new();
         for f in p["files"].as_array().into_iter().flatten() {
@@ -854,7 +921,38 @@ impl Engine {
         Ok(json!({"documentChanges": changes}))
     }
 
-    fn resolve(&self, action: Value) -> Answer {
+    /// The change behind an action. It is compiled first, and refused if that finds new errors.
+    fn resolve(self: &Arc<Self>, action: Value) -> Answer {
+        let ours = action["data"]["signature"]["textDocument"]["uri"].as_str().or(action["data"]["move"]["textDocument"]["uri"].as_str());
+        let near = ours.or(action["data"]["file"].as_str()).and_then(text::path_of);
+        let mut a = self.resolve_only(action)?;
+        let Some(w) = near.and_then(|f| self.workspace(&f)) else { return Ok(a) };
+        let content = |f: &Path| self.content(f).ok();
+        let Some(texts) = trial::texts(&a["edit"], content) else { return Ok(a) };
+        // Files of other workspaces are not compiled with this one.
+        let of_w = |f: &PathBuf| self.workspace(f).is_none_or(|o| o.root == w.root);
+        if texts.is_empty() || !texts.keys().all(of_w) {
+            return Ok(a);
+        }
+        let before = self.report(&w)?;
+        match trial::compile(&w, &before, self.root(), texts.clone()) {
+            trial::Outcome::Good(more, report) => {
+                if more != texts {
+                    a["edit"] = trial::leading_to(&a["edit"], &more, content);
+                }
+                *self.tried.lock().unwrap() = Some((more, *report));
+            }
+            trial::Outcome::Bad(new) => {
+                let shown = new.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
+                let more = if new.len() > 5 { format!("\n… and {} more", new.len() - 5) } else { String::new() };
+                return Err(failure(format!("nothing was changed, because the result does not compile:\n{shown}{more}")));
+            }
+            trial::Outcome::Unknown(why) => self.left_out(&format!("this change was not compiled before it was shown: {why}")),
+        }
+        Ok(a)
+    }
+
+    fn resolve_only(self: &Arc<Self>, action: Value) -> Answer {
         if action["data"]["signature"].is_object() {
             return self.change_signature(action);
         }
@@ -888,7 +986,7 @@ impl Engine {
 
 /// The project as moving code asks about it.
 struct View<'a> {
-    engine: &'a Engine,
+    engine: &'a Arc<Engine>,
     targets: Mutex<HashMap<PathBuf, Vec<cargo::Target>>>,
 }
 

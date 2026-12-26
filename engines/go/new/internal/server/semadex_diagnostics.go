@@ -94,7 +94,11 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 		return nil, err
 	}
 	widest := mps[len(mps)-1]
-	analysis, err := golang.Analyze(ctx, snapshot, map[metadata.PackageID]*metadata.Package{widest.ID: widest}, nil)
+	analyze := map[metadata.PackageID]*metadata.Package{widest.ID: widest}
+	if snapshot.SemadexAssumesC(ctx, widest.ID) {
+		analyze = nil
+	}
+	analysis, err := golang.Analyze(ctx, snapshot, analyze, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +123,31 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 		alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
 		return outsideBuild(ctx, snapshot, fh, ds, alone)
 	}
-	return ds, nil
+	if !snapshot.SemadexNamed(ctx, uri) {
+		ds = slices.DeleteFunc(slices.Clone(ds), missing)
+	}
+	return noC(ctx, snapshot, uri, withoutUnknownC(ctx, snapshot, mps[0], ds))
+}
+
+// noC says it when nothing is known of the C names in a file.
+func noC(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI, ds []*cache.Diagnostic) ([]*cache.Diagnostic, error) {
+	if !snapshot.SemadexNoC(ctx, uri) {
+		return ds, nil
+	}
+	fh, err := snapshot.ReadFile(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Full)
+	if err != nil {
+		return nil, err
+	}
+	rng, err := pgf.NodeRange(pgf.File.Name)
+	if err != nil {
+		return nil, err
+	}
+	return append(slices.Clone(ds), &cache.Diagnostic{URI: uri, Range: rng, Severity: protocol.SeverityInformation, Source: cache.ListError,
+		Message: "its C names need a C compiler for that system, so what depends on them was not checked"}), nil
 }
 
 // pulledDiagnostics finds what the client was told when it asked. The server only remembers what it
@@ -241,17 +269,23 @@ func (s *server) reportLoadError(ctx context.Context, snapshot *cache.Snapshot) 
 	s.loadError = msg
 }
 
+// usualViews returns the views without those for other systems and build tags, which a question
+// about a file can have brought.
+func (s *server) usualViews() []*cache.View {
+	views := s.session.Views()
+	if usual := slices.DeleteFunc(slices.Clone(views), func(v *cache.View) bool { return len(v.EnvOverlay()) > 0 }); len(usual) > 0 {
+		return usual
+	}
+	return views
+}
+
 // DiagnosticWorkspace implements workspace/diagnostic: every file of every package of the
 // workspace, those without problems included.
 func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.WorkspaceDiagnosticParams) (*protocol.WorkspaceDiagnosticReport, error) {
 	jsonrpc2.Async(ctx)
 
 	all := make(diagMap)
-	views := s.session.Views()
-	// A file that is open may have brought a build of its own. Those come after.
-	if usual := slices.DeleteFunc(slices.Clone(views), func(v *cache.View) bool { return len(v.EnvOverlay()) > 0 }); len(usual) > 0 {
-		views = usual
-	}
+	views := s.usualViews()
 	for _, v := range views {
 		snapshot, release, err := v.Snapshot()
 		if err != nil {

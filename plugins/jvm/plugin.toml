@@ -17,6 +17,7 @@ notes = [
 id = "java"
 command = ["{plugin}/bin/java-analyzer"]
 languages = { java = "java" }
+packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
 exclude = ['/src/[^/]+/resources/']
@@ -29,6 +30,7 @@ stubs = { from = "kotlin", request = "semadex/javaStubs", files = ["kt"] }
 id = "kotlin"
 command = ["{plugin}/bin/kotlin-analyzer"]
 languages = { kt = "kotlin", kts = "kotlin" }
+packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
 watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties"]
 exclude = ['/src/[^/]+/resources/']
@@ -45,7 +47,7 @@ launch = { command = "{command}", cwd = "{cwd}", env = "{env}", stepFilters = ["
 
 # javac:  /path/File.java:12: error: message
 # kotlinc: e: file:///path/File.kt:12:5 message
-# Maven:  [ERROR] /path/File.java:[12,5] message
+# Maven:  [ERROR] /path/File.java:[12,5] message, and for Kotlin [ERROR] file:///path/File.kt:12:5 message
 
 [[task]]
 name = "build"
@@ -76,19 +78,19 @@ problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\
 name = "build"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "package", "-DskipTests"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "test"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
 
 [[task]]
 name = "verify"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "test-compile"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 # Questions about libraries. All take --jar JAR to ask about jars outside of the project,
 # and --limit N.
@@ -96,64 +98,77 @@ problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(
 [[task]]
 name = "api-diff"
 engine = "java"
+anywhere = true
 about = "What changed for callers between two versions of a library: OLD NEW (jar, folder or group:artifact:version) [--fail-on breaking] [--severity breaking] [--package P] [--used-by JAR]"
 
 [[task]]
 name = "since"
 engine = "java"
+anywhere = true
 about = "The JDK release an API came with: java.lang.String#isBlank; with --history JAR... the version of a library"
 
 [[task]]
 name = "library-uses"
 engine = "java"
+anywhere = true
 about = "Code inside the libraries that uses a type or member: TYPE[#member] [--in LIBRARY]"
 
 [[task]]
 name = "samples"
 engine = "java"
+anywhere = true
 about = "Code inside the libraries that shows how to use a type or member: TYPE[#member] [--in LIBRARY]"
 
 [[task]]
 name = "mappings"
 engine = "java"
+anywhere = true
 about = "A name in every namespace of a mapping file (Tiny, ProGuard, SRG, TSRG): NAME --file FILE [--to NAMESPACE]; or a whole log: --text LOG --file FILE --to NAMESPACE"
 
 [[task]]
 name = "check-mods"
 engine = "java"
+anywhere = true
 about = "Errors in the metadata of Minecraft mods (Fabric, Quilt, Forge, NeoForge, mixins): of this project, or --jar JAR, or --libraries"
 
 [[task]]
 name = "flow"
 engine = "java"
+anywhere = true
 about = "How a compiled method ends: each throw and return with where the value comes from, and what it catches: TYPE#method; --throws"
 
 [[task]]
 name = "annotated"
 engine = "java"
+anywhere = true
 about = "What carries an annotation in the libraries: ANNOTATION [--where key=value]"
 
 [[task]]
 name = "literals"
 engine = "java"
+anywhere = true
 about = "Text constants in the libraries and their .properties files: TEXT [--ignore-case]"
 
 [[task]]
 name = "resources"
 engine = "java"
+anywhere = true
 about = "Files in the libraries that aren't classes: [PATTERN] [--cat]"
 
 [[task]]
 name = "services"
 engine = "java"
+anywhere = true
 about = "Service providers the libraries register: [PATTERN]"
 
 [[task]]
 name = "modules"
 engine = "java"
+anywhere = true
 about = "Java modules of the libraries, with what they export: [PATTERN]"
 
 [[task]]
 name = "manifest"
 engine = "java"
+anywhere = true
 about = "Manifest attributes of the libraries: [PATTERN]"

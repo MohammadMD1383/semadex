@@ -109,6 +109,8 @@ pub(crate) struct Inferrer<'db> {
     /// Locals whose type is the compiler's for certain: written, or the
     /// type of an initializer that is (see `examinable`).
     pub(super) certain_locals: FxHashSet<LocalId>,
+    /// semadex: what was said of the parts of the expression being judged.
+    pub(super) judged: super::judged::Judged,
     /// semadex: those of whose type at least the class is certain.
     pub(super) one_class_locals: FxHashSet<LocalId>,
     /// semadex: where the expression being inferred starts.
@@ -128,6 +130,9 @@ pub(crate) struct Inferrer<'db> {
     pub(super) uncertain_calls: FxHashSet<u32>,
     /// semadex: those of them that give one class whichever overload is meant.
     pub(super) one_class_calls: FxHashSet<u32>,
+    /// semadex: the lambdas, by their start, whose value has the type inferred
+    /// here for certain: that of a call with a type for it, `let { it.length }`.
+    pub(super) certain_lambdas: FxHashSet<u32>,
     /// What the data flow knows here (see `flow`).
     pub(super) flow: Flow,
     /// The loops around, innermost last, collecting the ways that leave
@@ -199,6 +204,7 @@ impl<'db> Inferrer<'db> {
             probe: None,
             return_targets: Vec::new(),
             certain_locals: FxHashSet::default(),
+            judged: super::judged::Judged::default(),
             one_class_locals: FxHashSet::default(),
             at: u32::MAX,
             lambda_requirement: None,
@@ -207,6 +213,7 @@ impl<'db> Inferrer<'db> {
             certain_lambda_parameters: Vec::new(),
             uncertain_calls: FxHashSet::default(),
             one_class_calls: FxHashSet::default(),
+            certain_lambdas: FxHashSet::default(),
             flow: Flow::default(),
             loops: Vec::new(),
             not_null_implies: FxHashMap::default(),
@@ -426,6 +433,16 @@ impl<'db> Inferrer<'db> {
         receiver
             .and_then(|receiver| self.narrowable(receiver))
             .is_some_and(|narrowed| self.is_unsure(narrowed))
+    }
+
+    pub(super) fn record_local_class_finding(
+        &mut self,
+        finding: crate::declaration_checks::DeclarationFinding,
+    ) {
+        // A lambda's body may be inferred more than once.
+        if !self.result.local_class_findings.contains(&finding) {
+            self.result.local_class_findings.push(finding);
+        }
     }
 
     pub(super) fn record_missing_operator(&mut self, missing: super::MissingOperator) {
@@ -1204,6 +1221,7 @@ impl<'db> Inferrer<'db> {
             self.record_argument_mismatch(ArgumentMismatch {
                 range,
                 candidates: Box::new([class]),
+                reason: super::MismatchReason::NoneFits,
             });
         }
     }
@@ -1365,6 +1383,7 @@ impl<'db> Inferrer<'db> {
         }
         self.pop_scope();
         if is_local {
+            self.check_local_class(node);
             self.leave_uncertain_scope();
         }
         for _ in 0..pushed {
