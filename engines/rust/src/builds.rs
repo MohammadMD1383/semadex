@@ -154,6 +154,10 @@ enum Way {
     Other(Arc<Build>, Arc<Server>),
 }
 
+/// How code that `cfg` leaves out gets into the answers.
+pub const COVER: &str = " To cover another platform or other features, add them to `builds` in Cargo.toml: \
+    `[workspace.metadata.semadex]`, `builds = [{ target = \"…\" }, { features = \"all\" }]`";
+
 impl Engine {
     pub fn builds(&self) -> Vec<Arc<Build>> {
         let mut all = lock(&self.builds.all);
@@ -392,6 +396,21 @@ impl Engine {
         content.is_some_and(|t| t.get(text::offset(&t, at)..).is_some_and(|rest| rest.trim_start_matches("r#").starts_with(name)))
     }
 
+    /// Whether no build compiles what stands at a place of a file, or the whole file.
+    pub fn is_switched_off(&self, file: &Path, p: &Value) -> bool {
+        let Ok(t) = self.content(file) else { return false };
+        if self.workspace(file).is_none_or(|w| w.root != self.root()) {
+            return false;
+        }
+        let at = text::offset(&t, &p["position"]);
+        let compiles = |name: &str, target: Option<&str>| {
+            let k = self.builds.known(self.root(), name);
+            let here = |(from, to): (usize, usize)| (from..to).contains(&at);
+            !k.left_out.contains(file) && !switched_off(&t, &self.platform(target), &k.features).into_iter().any(here)
+        };
+        !compiles("ridx", None) && !self.builds().iter().any(|b| compiles(&b.name, b.settings.target.as_deref()))
+    }
+
     /// Says where the name of an item also stands in code that no build compiles, so that nobody relies on an answer
     /// that can't know about it.
     pub fn note_uncompiled(&self, method: &str, p: &Value, answer: &Value) {
@@ -443,11 +462,7 @@ impl Engine {
         }
         let more = if all.len() > SHOWN { format!(" and {} more", all.len() - SHOWN) } else { String::new() };
         let (what, hint) = match builds.is_empty() {
-            true => (
-                "this build leaves",
-                " To cover another platform or other features, add them to `builds` in Cargo.toml: `[workspace.metadata.semadex]`, \
-                 `builds = [{ target = \"…\" }, { features = \"all\" }]`",
-            ),
+            true => ("this build leaves", COVER),
             false => ("all builds leave", ""),
         };
         let places = all[..all.len().min(SHOWN)].join(", ");

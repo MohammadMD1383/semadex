@@ -508,6 +508,19 @@ impl Engine {
             a = self.holders(ridx, self.root(), &self.asked("textDocument/references", ask)?, true);
         }
         self.note_uncompiled(method, &p, &a);
+        if matches!(method, "textDocument/definition" | "textDocument/hover")
+            && (a.is_null() || a.as_array().is_some_and(Vec::is_empty))
+            && let Ok(f) = Self::file_of(&p)
+        {
+            if self.is_stray(&f) {
+                return Err(failure(
+                    "nothing is known of this file, because Cargo does not compile it: it is no target, and no `mod` includes it",
+                ));
+            }
+            if self.is_switched_off(&f, &p) {
+                return Err(failure(format!("nothing is known of this place, because `cfg` switches it off.{}", builds::COVER)));
+            }
+        }
         if let (true, Some(l)) = (matches!(method, "textDocument/implementation" | "typeHierarchy/subtypes"), a.as_array_mut()) {
             let own = |l: &Value| nested::uri_of(l).as_str().and_then(text::path_of).is_some_and(|f| f.starts_with(self.root()));
             l.sort_by_key(|l| !own(l));
@@ -629,6 +642,24 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// Whether nothing makes a file part of a crate. The cases of a crate such as `trybuild` are built by its own means.
+    fn is_stray(&self, file: &Path) -> bool {
+        let Some(w) = self.workspace(file).filter(|_| file.starts_with(self.root())) else { return false };
+        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let module = if stem(file) == "mod" { file.parent().map(stem).unwrap_or_default() } else { stem(file) };
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let includes = |t: &str| {
+            t.contains(&*name)
+                || t.contains(&module)
+                    && builds::names(t, &module).iter().any(|at| t[..*at].trim_end_matches("r#").trim_end().ends_with("mod"))
+        };
+        file.extension().is_some_and(|e| e == "rs")
+            && !text::files_below(self.root())
+                .filter(|f| f != file && f.extension().is_some_and(|e| e == "rs"))
+                .any(|f| self.content(&f).is_ok_and(|t| includes(&t)))
+            && !cargo::targets(&w.root).iter().any(|t| t.root == file)
     }
 
     /// The usages of what a place uses, where ridx knows none of that place: in code that `cfg` leaves out, or inside
