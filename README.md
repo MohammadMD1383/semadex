@@ -210,6 +210,11 @@ imports and parentheses as needed, and reports new errors.
 - In Kotlin `f($a, $b)` also finds `f(1) { }`; arguments with a name are found by `f(name = $a)` or `f($$$a)`. In a string
   `$a` stays Kotlin's; `"${$a}"` has a placeholder.
 
+`fixes` on the name of a class or function offers a test for it. A new class goes where the build looks for tests, with one
+failing test for each function that a test can call. It has the framework (JUnit 4 or 5, TestNG, `kotlin.test` or Kotest) and
+the kind of name that the module's other tests have, or else what the build file names. Where `CartTest` exists, a function of
+`Cart` gets a test in there.
+
 ## How much `check` finds in Java and Kotlin
 
 `scripts/compare-check.py` plants random mistakes in a real project (a wrong argument, a missing import, another

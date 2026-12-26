@@ -9,6 +9,7 @@ notes = [
   '''Before an upgrade, `semadex run api-diff com.example:lib:1.0 com.example:lib:2.0` tells what breaks callers.''',
   '''A failing test stops where it fails, without any breakpoint: `semadex debug start -- ./gradlew test --tests CartTest`.''',
   '''After a change, `semadex run affected-tests` names the tests that can notice it, nearest first, and the command that runs them. `semadex run coverage --since HEAD` runs them and lists changed lines that none of them ran. `semadex run unused` lists code that nothing uses.''',
+  '''`fixes` on the name of a class or function offers "Create a test": the file, framework and names follow the tests that are there.''',
   '''`semadex run find '$a.equals(null)'` finds code by its shape, and `semadex run replace '$a.equals(null)' '$a == null'` rewrites it by meaning, with its imports; add `--apply` to write it.''',
   '''Code that a build step writes (KSP, annotation processors, protobuf) is unknown until it ran: `semadex run generate` runs only those steps.''',
   '''`semadex run why guava` tells what brings a library in, `semadex run outdated` which have a newer version and the line to change, and `semadex run audit` which are known to be vulnerable.''',

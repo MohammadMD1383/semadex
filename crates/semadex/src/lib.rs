@@ -17,6 +17,7 @@ pub mod libraries;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;
+pub mod new_test;
 pub mod ops;
 pub mod plugin;
 pub mod profile;

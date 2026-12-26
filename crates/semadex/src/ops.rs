@@ -12,6 +12,7 @@ use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
 use crate::libraries::{self, Question};
+use crate::new_test;
 use crate::plugin::{CoreTask, Coverage};
 use crate::profile;
 use crate::session::{self, Reports, Session};
@@ -1095,6 +1096,15 @@ impl Call<'_> {
             }
         }
         actions.sort_by_key(|a| !is_quick(a));
+        let at = (start.0 as u64, start.1 as u64);
+        let test = match path.extension().and_then(|e| e.to_str()) {
+            Some("java" | "kt") if start.0 == end.0 => {
+                let (_, content, tree) = self.read(&path)?;
+                new_test::wanted(&self.ws.root, &path, &content, &tree, at).map(|w| (w, content))
+            }
+            _ => None,
+        };
+        actions.extend(test.as_ref().map(|(w, _)| new_test::action(w)));
         let actions = some(actions, || {
             let reasons = refused.iter().map(|a| format!("\n{}: {}", a["title"].as_str().unwrap_or(""), a["disabled"]["reason"].as_str().unwrap_or("")));
             format!("no fixes offered here{}", reasons.collect::<String>())
@@ -1123,6 +1133,9 @@ impl Call<'_> {
                 return Err(Error::usage(format!("{} makes nothing that could be named", a["title"])));
             }
             a["data"]["newName"] = json!(name);
+        }
+        if let (Some((w, content)), true) = (&test, a["data"]["newTest"] == json!(true)) {
+            a["edit"] = new_test::change(w, content, a["data"]["newName"].as_str().unwrap_or(""))?;
         }
         let declaration = a["data"]["declaration"].clone();
         if a.get("edit").is_none() {
