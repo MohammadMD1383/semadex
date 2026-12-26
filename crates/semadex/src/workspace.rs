@@ -119,6 +119,19 @@ impl Workspace {
             .last()
     }
 
+    /// The folder of the innermost project that a file of this workspace belongs to, such as a package of a
+    /// monorepo or a module of Gradle; `.` for the root.
+    pub fn project_of(&self, file: &Path) -> Option<String> {
+        let marks: Vec<&String> = match self.spec_for(file) {
+            Some(spec) => spec.roots.iter().collect(),
+            None => self.specs().flat_map(|e| &e.roots).collect(),
+        };
+        let mut above = file.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).peekable();
+        above.peek()?;
+        let dir = above.find(|d| marks.iter().any(|m| d.join(m).exists())).filter(|d| *d != self.root);
+        Some(dir.map_or_else(|| ".".to_owned(), |d| self.shown(d)))
+    }
+
     pub(crate) fn handles(&self, spec: &EngineSpec, file: &Path) -> bool {
         let shared = || file.extension().is_some_and(|e| spec.shared.iter().any(|s| e == s.as_str()));
         spec.language_of(file).is_some() && (!shared() || self.marked_root(spec, file).is_some())

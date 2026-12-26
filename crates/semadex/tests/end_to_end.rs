@@ -290,6 +290,20 @@ fn a_declaration_has_a_history() {
 }
 
 #[test]
+fn results_name_their_project() {
+    let p = Project::new();
+    let projects = |args: &[&str]| -> Vec<Value> {
+        let v: Value = serde_json::from_str(&p.ok(args)).unwrap();
+        v["items"].as_array().unwrap().iter().map(|i| i["project"].clone()).collect()
+    };
+    assert_eq!(projects(&["refs", "one", "--json"]), [Value::Null]);
+    std::fs::create_dir_all(p.root.join("packages/x/src")).unwrap();
+    p.write("packages/x/toy.root", "");
+    p.write("packages/x/src/c.toy", "use one\n");
+    assert_eq!(projects(&["refs", "one", "--json"]), [json!("."), json!("packages/x")]);
+}
+
+#[test]
 fn the_project_chooses_its_checks() {
     let p = Project::new();
     p.write("a.toy", "use nothing\n");

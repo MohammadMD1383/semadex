@@ -103,6 +103,11 @@ Works for:
   the test and in the code of the page it drives. The same for `next dev` and other servers, for the code
   that runs in them.
 
+## Several projects in one folder
+
+In a monorepo, or in a build with modules, each result has a `project` in `--json` and `--yaml`: the folder of the
+package or module that its file is in, or `.` for the root. Without the word, all of them are in the root's project.
+
 ## Choosing checks
 
 `semadex.toml` in the root of a project says what `check` tells, in the same way for every language. A check

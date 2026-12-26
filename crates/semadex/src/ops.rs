@@ -14,6 +14,7 @@ use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +50,9 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
     let mut answer = c.answer(op);
+    if let Ok(v) = &mut answer {
+        name_projects(ws, v);
+    }
     let mut notes: Vec<String> = Vec::new();
     for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
         if !notes.contains(&note) {
@@ -67,6 +71,33 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         _ => {}
     }
     answer
+}
+
+/// Says of every result which project it is in, if not all are in the root's.
+fn name_projects(ws: &Workspace, answer: &mut Value) {
+    let mut known: HashMap<(PathBuf, Option<OsString>), Option<String>> = HashMap::new();
+    let mut found = Vec::new();
+    let mut each = |v: &Value| {
+        let path = ws.root.join(v["path"].as_str().unwrap_or(""));
+        // Files side by side may still be of different languages.
+        let place = (path.with_file_name(""), path.extension().map(ToOwned::to_owned));
+        found.push(v["path"].is_string().then(|| known.entry(place).or_insert_with(|| ws.project_of(&path)).clone()).flatten());
+    };
+    let single = !answer["items"].is_array();
+    if single {
+        each(answer);
+    } else {
+        answer["items"].as_array().into_iter().flatten().for_each(each);
+    }
+    if found.iter().flatten().all(|p| p == ".") {
+        return;
+    }
+    let results = if single { std::slice::from_mut(answer) } else { answer["items"].as_array_mut().map_or(&mut [][..], Vec::as_mut_slice) };
+    for (v, project) in results.iter_mut().zip(found) {
+        if let (Some(p), Value::Object(o)) = (project, v) {
+            o.insert("project".into(), json!(p));
+        }
+    }
 }
 
 impl Call<'_> {
