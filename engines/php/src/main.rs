@@ -11,6 +11,7 @@ mod compare;
 mod compile;
 mod coverage;
 mod debug;
+mod graph;
 mod guess;
 mod hover;
 mod moves;
@@ -180,6 +181,8 @@ async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
     let told = match p["task"].as_str() {
         Some("coverage") => tokio::task::spawn_blocking(move || coverage::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
         Some("profile") => tokio::task::spawn_blocking(move || profile::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
+        Some("unused") => graph::run(b, true, args, cwd).await,
+        Some("affected-tests") => graph::run(b, false, args, cwd).await,
         Some("api-diff") => api_diff::run(b, args, cwd).await,
         other => Err(format!("no task `{}`", other.unwrap_or(""))),
     };

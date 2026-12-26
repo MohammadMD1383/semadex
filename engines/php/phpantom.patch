@@ -9664,7 +9664,7 @@ index db0778a..28c7259 100644
      if existing_param.description.is_none() && ancestor_param.description.is_some() {
          existing_param.description = ancestor_param.description.clone();
 diff --git a/src/lib.rs b/src/lib.rs
-index 7202006..3136073 100644
+index 7202006..01b148a 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -352,6 +352,7 @@ mod parallel;
@@ -9675,15 +9675,16 @@ index 7202006..3136073 100644
  pub mod php_type;
  mod phpcs;
  mod phpmd;
-@@ -373,6 +374,7 @@ pub(crate) mod scope_collector;
+@@ -373,6 +374,8 @@ pub(crate) mod scope_collector;
  mod selection_range;
  #[cfg(not(target_arch = "wasm32"))]
  pub mod self_update;
 +pub mod semadex;
++pub use references::uses;
  // The `analyze --resolutions` dump is built on the export, so the module is
  // always compiled; the feature only makes its API public.
  #[cfg(feature = "semantic-export")]
-@@ -580,7 +582,10 @@ pub struct BackendState {
+@@ -580,7 +583,10 @@ pub struct BackendState {
      /// in the reference index, so searches still select it, and is parsed
      /// again when a search reads it (see
      /// [`Backend::wake_dormant_files`]) or the editor opens it.
@@ -9695,7 +9696,7 @@ index 7202006..3136073 100644
      /// Set of file URIs currently being parsed by another thread.
      ///
      /// Used by [`parse_and_cache_file`](Self::parse_and_cache_file) to avoid
-@@ -756,6 +761,8 @@ pub struct BackendState {
+@@ -756,6 +762,8 @@ pub struct BackendState {
      /// The override stubs PHPantom ships, and the classes built by laying
      /// an override over the class it corrects.
      pub(crate) class_overrides: Arc<resolution::ClassOverrides>,
@@ -10938,10 +10939,18 @@ index 0000000..04a452b
 +    assert!(told.functions["f"].expected_returns.as_ref().unwrap().is_flags);
 +}
 diff --git a/src/references/mod.rs b/src/references/mod.rs
-index 9550f46..80ceb57 100644
+index 9550f46..bd219c5 100644
 --- a/src/references/mod.rs
 +++ b/src/references/mod.rs
-@@ -60,6 +60,9 @@ use crate::reference_index::ReferenceIndexKey;
+@@ -40,6 +40,7 @@ pub(crate) mod members;
+ pub(crate) mod packages;
+ mod receivers;
+ mod string_keys;
++pub mod uses;
+ mod variables;
+ 
+ pub(crate) use member_scope::{AccessReceiver, enclosing_class_for_member};
+@@ -60,6 +61,9 @@ use crate::reference_index::ReferenceIndexKey;
  use crate::symbol_map::SymbolMap;
  use crate::util::strip_fqn_prefix;
  
@@ -10951,7 +10960,7 @@ index 9550f46..80ceb57 100644
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
  pub(crate) enum ReferenceSearchMode {
      References,
-@@ -154,7 +157,7 @@ impl Backend {
+@@ -154,7 +158,7 @@ impl Backend {
          self.user_file_symbol_maps_matching(candidate_uris.as_ref())
      }
  
@@ -10960,7 +10969,7 @@ index 9550f46..80ceb57 100644
          &self,
          candidate_uris: Option<&HashSet<Arc<str>>>,
      ) -> Vec<(String, Arc<SymbolMap>)> {
-@@ -177,11 +180,27 @@ impl Backend {
+@@ -177,11 +181,27 @@ impl Backend {
      ) -> Vec<(String, Arc<SymbolMap>)> {
          // A file the index let go of is read the way the editor would
          // have it, which takes its parse.
@@ -10992,6 +11001,152 @@ index 9550f46..80ceb57 100644
          let snapshot_entry = |(uri, state): (&String, &Arc<crate::file_state::FileState>)| {
              let map = state.symbol_map.as_ref()?;
              (!crate::stubs::is_stub_uri(uri) && !self.is_library_uri_under(uri, &vendor_prefixes))
+diff --git a/src/references/uses.rs b/src/references/uses.rs
+new file mode 100644
+index 0000000..39eddb1
+--- /dev/null
++++ b/src/references/uses.rs
+@@ -0,0 +1,140 @@
++//! Everything the files of a project name, for questions about all of it: what nothing uses, and
++//! what a change can reach.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use super::members::MemberRefKind;
++use super::receivers::ReceiverWalk;
++use super::{SpanFqnResolver, normalize_fqn};
++use crate::Backend;
++use crate::symbol_map::{SelfStaticParentKind, SymbolKind};
++use crate::text_position::{line_starts, position_in};
++
++/// What a name in the code means.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Used {
++    /// A class, by its full name.
++    Class(String),
++    /// `self`, `static` or `$this`.
++    OwnClass,
++    ParentClass,
++    /// A function or a constant, by the full name; in a namespace it can also be the global one.
++    Function(String),
++    Constant(String),
++    Member {
++        /// The classes that the object can be of; empty where that is not known.
++        owners: Vec<String>,
++        name: String,
++        kind: MemberUse,
++        /// Only a comment names it.
++        in_comment: bool,
++    },
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum MemberUse {
++    Method,
++    Property,
++    Constant,
++    /// The code doesn't tell which.
++    Any,
++}
++
++/// One file of the project and what it names, with the offset of each name.
++pub struct FileUses<'a> {
++    pub uri: &'a str,
++    pub text: &'a str,
++    pub uses: Vec<(u32, Used)>,
++}
++
++impl Backend {
++    /// Hands what each file of the project names to `each`, on all cores.
++    ///
++    /// Call it after [`Self::project_ready`], where blocking is allowed.
++    pub fn uses_of_whole_project(&self, each: &(dyn Fn(FileUses<'_>) + Sync)) {
++        let mut uris = self.indexed_uris();
++        self.retain_workspace_diagnostic_uris(&mut uris);
++        uris.retain(|uri| !self.is_resource_uri(uri));
++        uris.sort();
++        let next = AtomicUsize::new(0);
++        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
++        std::thread::scope(|scope| {
++            for _ in 0..threads.min(uris.len()) {
++                let work = || {
++                    let _purge = crate::PurgeThreadHeapOnDrop::All;
++                    while let Some(uri) = uris.get(next.fetch_add(1, Ordering::Relaxed)) {
++                        let _awake = self.awake_for_now(uri);
++                        let Some(text) = self.reference_file_content_arc(uri) else {
++                            continue;
++                        };
++                        let uses = crate::util::catch_panic_unwind_safe("uses", uri, None, || {
++                            self.uses_of_file(uri, &text)
++                        });
++                        each(FileUses { uri, text: &text, uses: uses.unwrap_or_default() });
++                    }
++                };
++                std::thread::Builder::new()
++                    .stack_size(crate::PARSE_WORKER_STACK_SIZE)
++                    .spawn_scoped(scope, work)
++                    .expect("a worker thread starts");
++            }
++        });
++        self.resolved_class_cache.write().clear();
++        self.clear_resolved_member_files();
++        drop(crate::PurgeThreadHeapOnDrop::All);
++    }
++
++    fn uses_of_file(&self, uri: &str, text: &Arc<String>) -> Vec<(u32, Used)> {
++        let Some(symbol_map) = self.symbol_map_for(uri) else {
++            return Vec::new();
++        };
++        let Some(source) = symbol_map.source(text) else {
++            return Vec::new();
++        };
++        let starts = line_starts(text);
++        let position = |offset: u32| position_in(text, &starts, offset as usize);
++        let receivers = self.resolve_member_receivers(
++            uri,
++            &symbol_map,
++            text,
++            source,
++            &position,
++            ReceiverWalk::WholeFile,
++        );
++        let names = SpanFqnResolver::new(self, uri);
++        let mut uses = Vec::new();
++        for (index, span) in symbol_map.spans.iter().enumerate() {
++            let used = match &span.kind {
++                SymbolKind::ClassReference { name, is_fqn, context } => {
++                    Used::Class(normalize_fqn(&names.class_fqn(name, *is_fqn, *context, span.start)))
++                }
++                SymbolKind::SelfStaticParent(SelfStaticParentKind::Parent) => Used::ParentClass,
++                SymbolKind::SelfStaticParent(_) => Used::OwnClass,
++                SymbolKind::FunctionCall { name, is_definition: false, .. } => {
++                    Used::Function(normalize_fqn(&names.fqn(name, name.starts_with('\\'), span.start)))
++                }
++                SymbolKind::ConstantReference { name, is_definition: false } => {
++                    Used::Constant(normalize_fqn(&names.fqn(name, name.starts_with('\\'), span.start)))
++                }
++                SymbolKind::MemberAccess { member_name, docblock_ref, .. } => Used::Member {
++                    owners: receivers
++                        .resolved_access(index)
++                        .map(|(_, owners)| owners.iter().map(|o| normalize_fqn(o)).collect())
++                        .unwrap_or_default(),
++                    name: member_name.to_string(),
++                    kind: match MemberRefKind::of_access(span) {
++                        Some(MemberRefKind::Method) => MemberUse::Method,
++                        Some(MemberRefKind::Property) => MemberUse::Property,
++                        Some(MemberRefKind::Constant) => MemberUse::Constant,
++                        _ => MemberUse::Any,
++                    },
++                    in_comment: docblock_ref.is_reference(),
++                },
++                _ => continue,
++            };
++            uses.push((span.start, used));
++        }
++        uses
++    }
++}
 diff --git a/src/rename/class/imports.rs b/src/rename/class/imports.rs
 index 76a2570..c14ee1a 100644
 --- a/src/rename/class/imports.rs
@@ -12857,10 +13012,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..bb7863c
+index 0000000..1f2cf12
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,231 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -12943,6 +13098,11 @@ index 0000000..bb7863c
 +                .read()
 +                .get(name)
 +                .is_some_and(|(uri, _)| !crate::stubs::is_stub_uri(uri))
++    }
++
++    /// [`Self::is_built_in_class`], for a name in any case.
++    pub fn brings_class(&self, name: &str) -> bool {
++        self.class_named(name).is_some_and(|c| self.is_built_in_class(&c.fqn()))
 +    }
 +
 +    /// Whether PHP or one of its extensions brings the class.

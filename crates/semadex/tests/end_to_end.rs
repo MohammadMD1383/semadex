@@ -310,6 +310,12 @@ roots = ["other.toml"]"#;
     );
     std::fs::write(other.join("plugin.toml"), manifest).unwrap();
     assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    // Both only have one further down.
+    std::fs::create_dir(p.root.join("a")).unwrap();
+    p.write("a/other.toml", "");
+    std::fs::rename(p.root.join("toy.root"), p.root.join("a/toy.root")).unwrap();
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    std::fs::rename(p.root.join("a/toy.root"), p.root.join("toy.root")).unwrap();
     p.write("other.toml", "");
     let tasks = p.ok(&["tasks"]);
     assert!(tasks.starts_with("ask") && tasks.contains("toy:ask  WORDS"), "{tasks}");

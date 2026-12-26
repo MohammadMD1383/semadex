@@ -257,6 +257,12 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   Composer; each script in `composer.json` is a task too.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
   changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
+- `run affected-tests` names the tests that can notice what changed since the last commit, or
+  `--since main`, or that use the files you give, with the command for each test file. Calls are followed
+  through interfaces, traits, callbacks and data providers, but not through data files that a test reads.
+- `run unused` lists classes, functions, methods, properties and constants that nothing uses, and those
+  only tests use. What a library offers counts as used; `--public` lists that as well. What a string, a
+  computed name, a template or a call on an object of unknown type may mean is only counted; `--json` names it.
 - `run profile bin/import.php` or `run profile vendor/bin/phpunit` runs it and tells which functions and
   lines take the time. It needs Xdebug 3.
 - `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells

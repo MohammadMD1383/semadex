@@ -328,13 +328,17 @@ impl Workspace {
             return Err(Error::not_found(format!("`{name}` is for {}, and there is none of it here", of.join("; "))));
         }
         let at = match same[..] {
-            // None has a project in the root itself, but one may have it below.
+            // None has a project in the root itself, but one may have it below. Of several, such as the
+            // PHP and the themes of WordPress, the one with the most files.
             [first, _, ..] if !self.is_here(&all[first]) => {
-                let has = |i: &&usize| {
-                    let roots: Vec<&String> = self.specs().filter(|e| all[**i].engine.as_ref() == Some(&e.id)).flat_map(|e| &e.roots).collect();
-                    !session::walk(&self.root, |f| f.file_name().is_some_and(|n| roots.iter().any(|r| n == r.as_str()))).is_empty()
+                let counted = |i: usize| {
+                    let specs: Vec<&EngineSpec> = self.specs().filter(|e| all[i].engine.as_ref() == Some(&e.id)).collect();
+                    let root = |f: &Path| specs.iter().flat_map(|e| &e.roots).any(|r| f.file_name().is_some_and(|n| n == r.as_str()));
+                    let found = session::walk(&self.root, |f| root(f) || specs.iter().any(|e| self.handles(e, f)));
+                    (found.iter().any(|f| root(f)), found.len())
                 };
-                Some(*same.iter().find(has).unwrap_or(&first))
+                // `max_by_key` takes the last of equals.
+                same.iter().rev().copied().max_by_key(|i| counted(*i))
             }
             _ => same.first().copied(),
         };

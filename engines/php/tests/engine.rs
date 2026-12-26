@@ -1519,3 +1519,101 @@ fn coverage_tells_what_no_test_runs() {
     assert_eq!(data["files"][0]["never_ran"], json!([[9, 9]]), "{told:#}");
     assert!(told["ok"] == true && data["tests_passed"] == true && data["files"].as_array().unwrap().len() == 1, "{told:#}");
 }
+
+const SHOP: &[(&str, &str)] = &[
+    ("composer.json", r#"{"name": "a/b", "type": "project", "autoload": {"psr-4": {"App\\": "src/"}}, "autoload-dev": {"psr-4": {"Tests\\": "tests/"}}}"#),
+    ("index.php", "<?php\nrequire 'vendor/autoload.php';\necho (new App\\Cart(new App\\Flat()))->total(3);\necho call_user_func([new App\\Hooks(), 'on' . $argv[1]]);\n"),
+    (
+        "src/Cart.php",
+        "<?php\nnamespace App;\nclass Cart {\n    private int $left = 0;\n    public function __construct(private Rate $rate) {}\n    public function total(int $n): int { return $this->rate->of($n) + self::BASE; }\n    const BASE = 1;\n    const OLD = 2;\n    public function forgotten(): int { return $this->alone(); }\n    private function alone(): int { return 1; }\n    public function count(): int { return 1; }\n}\n",
+    ),
+    ("src/Rate.php", "<?php\nnamespace App;\ninterface Rate { public function of(int $n): int; }\n"),
+    ("src/Flat.php", "<?php\nnamespace App;\nclass Flat implements Rate {\n    public function of(int $n): int { return $n * 2; }\n}\n"),
+    ("src/Hooks.php", "<?php\nnamespace App;\nclass Hooks {\n    public function onStart(): string { return 'a'; }\n    public function never(): string { return 'b'; }\n}\n"),
+    ("src/Lost.php", "<?php\nnamespace App;\nclass Lost {\n    public function lose(): void {}\n}\n"),
+    (
+        "tests/CartTest.php",
+        "<?php\nnamespace Tests;\nuse App\\{Cart, Flat, Rate};\nclass CartTest extends \\PHPUnit\\Framework\\TestCase {\n    public function testTotal(): void { $this->assertSame(7, (new Cart(new Flat()))->total(3)); }\n    /** @dataProvider numbers */\n    public function testCount(int $n): void { $this->assertSame($n, (new Cart($this->createMock(Rate::class)))->count()); }\n    public static function numbers(): array { return [[1]]; }\n}\n",
+    ),
+];
+
+fn names(list: &Value) -> Vec<&str> {
+    let mut all: Vec<&str> = list.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn unused_code_is_found() {
+    let mut e = Engine::new("unused", SHOP);
+    let root = e.root.display().to_string();
+    let told = e.ask("semadex/task", json!({"task": "unused", "args": [], "cwd": root}));
+    let data = &told["data"];
+    assert_eq!(names(&data["unused"]), ["App\\Cart::$left", "App\\Cart::OLD", "App\\Cart::alone", "App\\Cart::forgotten", "App\\Hooks::never", "App\\Lost"], "{told:#}");
+    assert_eq!(names(&data["only_tests"]), ["App\\Cart::count"], "{told:#}");
+    assert_eq!(names(&data["unsure"]), ["App\\Hooks::onStart"], "{told:#}");
+    let told = e.ask("semadex/task", json!({"task": "unused", "args": ["src/Lost.php"], "cwd": root}));
+    assert_eq!(names(&told["data"]["unused"]), ["App\\Lost"], "{told:#}");
+
+    // What a library offers is for others.
+    std::fs::write(e.root.join("composer.json"), SHOP[0].1.replace("\"project\"", "\"library\"")).unwrap();
+    let told = e.ask("semadex/task", json!({"task": "unused", "args": [], "cwd": root}));
+    assert_eq!(names(&told["data"]["unused"]), ["App\\Cart::$left"], "{told:#}");
+    assert!(told["text"].as_str().unwrap().contains("--public"), "{told:#}");
+    let told = e.ask("semadex/task", json!({"task": "unused", "args": ["--public"], "cwd": root}));
+    assert!(names(&told["data"]["unused"]).contains(&"App\\Lost"), "{told:#}");
+}
+
+#[test]
+fn affected_tests_are_found() {
+    let mut e = Engine::new("affected", SHOP);
+    let root = e.root.clone();
+    let mut affected = |args: &[&str]| e.try_ask("semadex/task", json!({"task": "affected-tests", "args": args, "cwd": root}));
+    let tests = |told: &Value| -> Vec<String> {
+        let files = told["data"]["files"].as_array().unwrap();
+        files.iter().flat_map(|f| names(&f["tests"])).map(|n| n.rsplit("::").next().unwrap().to_owned()).collect()
+    };
+    // Only an interface connects them.
+    assert_eq!(tests(&affected(&["src/Flat.php"]).unwrap()), ["testTotal"]);
+    assert!(tests(&affected(&["src/Lost.php"]).unwrap()).is_empty());
+
+    let git = |args: &[&str]| {
+        let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@example.com"]).args(args).current_dir(&root).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "a"]);
+    let told = affected(&[]).unwrap_err();
+    assert!(told.contains("no PHP file changed since HEAD"), "{told}");
+    let change = |file: &str, from: &str, to: &str| {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(text.contains(from));
+        std::fs::write(root.join(file), text.replace(from, to)).unwrap();
+    };
+    change("src/Cart.php", "count(): int { return 1; }", "count(): int { return 2; }");
+    let told = affected(&[]).unwrap();
+    assert_eq!(tests(&told), ["testCount"], "{told:#}");
+    assert_eq!(told["data"]["changed"], json!(["App\\Cart::count"]), "{told:#}");
+    git(&["commit", "-qam", "b"]);
+    change("tests/CartTest.php", "[[1]]", "[[2]]");
+    let told = affected(&[]).unwrap();
+    assert_eq!(told["data"]["changed"], json!(["Tests\\CartTest::numbers"]), "{told:#}");
+    assert!(tests(&told).contains(&"testCount".to_owned()), "{told:#}");
+    change("src/Flat.php", "$n * 2", "$n * 3");
+    assert_eq!(tests(&affected(&["--since", "HEAD~1"]).unwrap()), ["testCount", "testTotal"]);
+}
+
+#[test]
+fn tests_of_pest_can_be_affected() {
+    let pest = "<?php\nuse App\\{Cart, Flat};\nbeforeEach(fn () => $this->cart = new Cart(new Flat()));\nit('totals', function () { expect(total(3))->toBe(7); });\ntest('nothing', function () { expect(1)->toBe(1); });\nfunction total(int $n): int { return (new Cart(new Flat()))->total($n); }\n";
+    let own = |f: &&(&'static str, &'static str)| f.0 != "tests/CartTest.php" && f.0 != "index.php";
+    let mut files: Vec<(&str, &str)> = SHOP.iter().filter(own).copied().collect();
+    files.push(("tests/CartPest.php", pest));
+    files.push(("tests/OtherTest.php", "<?php\ntest('alone', function () { expect(1)->toBe(1); });\n"));
+    let mut e = Engine::new("affected_pest", &files);
+    let root = e.root.display().to_string();
+    let told = e.ask("semadex/task", json!({"task": "affected-tests", "args": ["src/Flat.php"], "cwd": root}));
+    let text = told["text"].as_str().unwrap();
+    assert!(text.contains("totals") && !text.contains("alone"), "{told:#}");
+}
