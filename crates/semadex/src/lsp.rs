@@ -271,8 +271,9 @@ impl Client {
                 }
                 Err(e) => {
                     let m = e["message"].as_str().unwrap_or("no message");
-                    // The engine understood and refused, such as a rename to a taken name.
-                    let refused = matches!(e["code"].as_i64(), Some(-32602 | -32803));
+                    // The engine understood and refused, such as a rename to a taken name. Not all have a code for it.
+                    let renames = ["textDocument/rename", "textDocument/prepareRename", "workspace/willRenameFiles"].contains(&method);
+                    let refused = renames || matches!(e["code"].as_i64(), Some(-32602 | -32803));
                     return Err(if refused { Error::usage(m) } else { Error::internal(format!("{method}: {m}")) });
                 }
             }
