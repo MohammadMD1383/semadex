@@ -853,9 +853,11 @@ impl Workspace {
             let list = list.as_array_mut().map(std::mem::take).unwrap_or_default();
             found.extend(list.into_iter().filter(|x| containers_of(x).any(|c| q.matches(name_of(x), c))).map(|x| (s.clone(), x)));
         }
-        // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`.
-        if q.path.len() > 1 && found.iter().any(|(_, x)| is_called(x, &q.path)) {
-            found.retain(|(_, x)| is_called(x, &q.path));
+        // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`. A `Cart.total` in
+        // another language may still be meant, though, where that is the end of `shop.Cart.total`.
+        if q.path.len() > 1 {
+            let full: Vec<Arc<Session>> = found.iter().filter(|(_, x)| is_called(x, &q.path)).map(|(s, _)| s.clone()).collect();
+            found.retain(|(s, x)| is_called(x, &q.path) || !full.iter().any(|f| Arc::ptr_eq(f, s)));
         }
         // A name such as `Builder` can be in every library, and placing them all takes long.
         let far = |x: &Value| x["location"]["range"].is_null();
