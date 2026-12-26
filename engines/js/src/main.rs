@@ -308,10 +308,7 @@ impl Engine {
             "workspace/symbol" => {
                 Some(search::answer(self, p))
             }
-            "textDocument/definition" => {
-                let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
-                js.then(|| untyped::definition(self, p))
-            }
+            "textDocument/definition" => Some(untyped::definition(self, p)),
             "textDocument/hover" => {
                 let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
                 js.then(|| untyped::hover(self, p))

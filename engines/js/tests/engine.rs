@@ -694,6 +694,20 @@ fn an_inlined_variable_keeps_the_order_of_what_is_done() {
 }
 
 #[test]
+fn a_method_takes_a_mapped_type_along_without_its_key() {
+    let code = "class C {\n  f<A extends string, N extends { a: 1 } & { [K in A]: number[] }>(n: N, a: A) {\n    return «n[a].map((x) => x + n.a)»;\n  }\n}\n";
+    let out = refactor("a.ts", code, "Extract to method").unwrap();
+    assert!(out.contains("<N extends { a: 1 } & { [K in A]: number[] }, A extends string>("), "{out}");
+}
+
+#[test]
+fn a_name_out_of_an_unknown_object_is_declared_where_it_stands() {
+    let mut e = Engine::on(&[("a.ts", "declare const v: any;\nexport const { payload } = v;\n")]);
+    let found = e.at("textDocument/definition", "a.ts", "payload", json!({}));
+    assert_eq!(found[0]["range"]["start"], json!({"line": 1, "character": 15}), "{found}");
+}
+
+#[test]
 fn a_type_is_extracted_with_the_type_parameters_it_needs() {
     let alias = "Extract to type alias";
     let out = refactor("a.ts", "/** Docs. */\nexport function f<T extends string, U>(a: «{ k: T }», b: U) {\n  return [a, b];\n}\n", alias).unwrap();

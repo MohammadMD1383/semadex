@@ -1167,7 +1167,9 @@ impl Function {
                 return Err(format!("type parameter `{}` can't be written outside the function", symbol.name()));
             };
             for u in &Facts::of(f, &[d]).uses {
-                if !same(u.symbol, symbol) && !visible(f, u.symbol, u.node.text(), self.place.node()) {
+                // `K` of `{ [K in A]: B }` stays inside.
+                let own = scope::declarations(f, u.symbol).any(|o| d.contains(Some(o)));
+                if !own && !visible(f, u.symbol, u.node.text(), self.place.node()) {
                     if !u.symbol.flags().intersects(SymbolFlags::TypeParameter) {
                         return Err(format!("`{}` is declared inside the function and can't be used outside", u.node.text()));
                     }

@@ -180,6 +180,10 @@ pub fn deletion(f: &mut File, n: P<Node>) -> Option<Result<Vec<Edit>, Refusal>> 
     {
         return Some(Err("the place where its object is given to asks for it by name".into()));
     }
+    // `namespace a.b {}`
+    if d.kind() == Kind::ModuleDeclaration && (d.parent().is_some_and(|p| p.kind() == Kind::ModuleDeclaration) || d.body().is_some_and(|b| b.kind() == Kind::ModuleDeclaration)) {
+        return Some(Err("it is one of several namespaces that are declared at once".into()));
+    }
     let impure = |v: Option<P<Node>>| v.is_some_and(|v| !scope::is_pure(v));
     let all = |f: &File, n: P<Node>| {
         let own = n.symbol().map_or_else(Vec::new, |s| scope::declarations(f, s).collect());
