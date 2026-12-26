@@ -382,6 +382,120 @@ fn a_missing_package_is_a_warning() {
 }
 
 #[test]
+fn before_composer_install_a_file_tells_once() {
+    let text = "<?php\nnamespace App;\nnew \\Zend_Db();\nnew \\Zend_Log();\n\\zend_go();\nnew Typo();\n";
+    let asks = r#"{"require": {"php": ">=8.3", "zend/all": "1.*"}, "autoload": {"psr-4": {"App\\": "src/"}}}"#;
+    let mut e = Engine::new("uninstalled", &[("composer.json", asks), ("src/A.php", text)]);
+    assert_eq!(e.errors("src/A.php"), ["6: Class App\\Typo not found"]);
+    let uri = e.uri("src/A.php");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    assert_eq!(lines(&r["items"], 2), ["3: Class Zend_Db not found; the packages of composer.json aren't installed, so run `composer install`"]);
+}
+
+/// Each of these was an error once, and each is right, or right with the class that isn't there.
+#[test]
+fn what_a_missing_class_or_a_guess_explains_is_no_error() {
+    let text = r#"<?php
+namespace App;
+abstract class Half extends \Gone\Base implements \Countable {}
+class Whole extends Half {}
+class Magic { function __call($n, $a) { return 1; } }
+class Below extends Magic { function name() { return parent::name() . self::other(); } }
+interface Told {}
+class Tells extends Magic implements Told {}
+class Uses {
+    /** @var \stdClass[] */
+    private $all;
+    /** @return \stdClass[] */
+    function listed() { return $this->all; }
+    /** @param string[]|null $parts @param array $file @param \stdClass|null $one */
+    function run(Whole $w, Told $t, \Throwable $e, $parts, $file, $one, \ArrayObject|\SplStack $either) {
+        $w->anything();
+        $t->anything();
+        $e->getProcess();
+        if (empty($parts)) { return; }
+        explode(',', $parts);
+        strlen(current($this->all));
+        strlen(str_replace('a', 'b', $file));
+        foreach ($this->listed() as $l) { strlen($l); }
+        if ($one) { $one = $this->text(new \ArrayObject); } else { strlen($one); }
+        $either->push(1);
+        try { return 1; } catch (Whole $x) {}
+    }
+    private function text(\ArrayObject $o): \ArrayObject { return $o; }
+    /** @covers ::nothing @covers \App\Uses::nothing */
+    function ends(): int { return 1; }
+}
+class Failing extends \Gone\TestCase { function f(): int { $this->fail(); } }
+"#;
+    let mut e = Engine::new("explained", &[COMPOSER, ("src/Uses.php", text)]);
+    let errors: Vec<_> = e.errors("src/Uses.php").into_iter().filter(|m| !m.contains("Gone")).collect();
+    assert_eq!(errors, [""; 0]);
+}
+
+/// Compared with what `ReflectionFunction` says about everything built in.
+#[test]
+fn built_in_functions_take_what_php_says() {
+    let text = r#"<?php
+namespace App;
+class Own { function f() {} }
+class Mine extends \Exception {}
+function calls($a, \IntlCalendar $i, \Generator $g, \ReflectionProperty $p, \Redis $r, \ArrayObject $o) {
+    strlen($a, $a);
+    new Mine($a, $a, $a, $a);
+    $o->count($a);
+    (new Own)->f($a);
+    $i->isSet($a);
+    $g->throw($a);
+    \IntlCalendar::fromDateTime($a);
+    $p->setValue($a);
+    session_set_cookie_params($a, $a, $a);
+    $r->lSize($a);
+    $r->get();
+}
+"#;
+    let mut e = Engine::new("builtin", &[COMPOSER, ("src/a.php", text)]);
+    let told = ["6: Expected 1 argument, got 2", "7: Expected at most 3 arguments, got 4", "8: Expected 0 arguments, got 1"];
+    assert_eq!(e.errors("src/a.php"), told);
+}
+
+#[test]
+fn constants_that_nothing_defines_are_told() {
+    let text = r#"<?php
+namespace App;
+use const App\Other\DEEP;
+const HERE = 1;
+define('App\LATER', 2);
+echo HERE, LATER, DEEP, ELSEWHERE, \PHP_EOL, E_ALL, namespace\HERE;
+echo HER, \App\NOPE;
+if (defined('MAYBE')) { echo MAYBE; }
+"#;
+    let other = "<?php\nnamespace App\\Other;\nconst DEEP = 1;\ndefine('ELSEWHERE', 1);\n";
+    let dynamic = "<?php\nforeach (['A_B'] as $n) { define($n, 1); }\necho A_B;\n";
+    let mut e = Engine::new("constants", &[COMPOSER, ("src/a.php", text), ("src/b.php", other), ("src/c.php", dynamic)]);
+    for (file, told) in [("src/a.php", &["7: Constant HER not found", "7: Constant App\\NOPE not found"][..]), ("src/c.php", &[])] {
+        e.open(file);
+        let uri = e.uri(file);
+        let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+        assert_eq!(lines(&r["items"], 2), told);
+    }
+}
+
+#[test]
+fn a_member_leads_to_its_type() {
+    let text = "<?php\nnamespace App;\nclass Place {}\nclass Own {\n    /** @var Place|null */\n    private $loose;\n    private ?Place $typed;\n    /** @return Place */\n    function told() {}\n    function got(): Place {}\n    private int $number;\n}\n";
+    let mut e = Engine::new("typedef", &[COMPOSER, ("src/a.php", text)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    for (name, leads) in [("$loose", true), ("$typed", true), ("told", true), ("got", true), ("$number", false)] {
+        let (line, at) = text.lines().enumerate().find_map(|(i, l)| Some((i, l.find(name)?))).unwrap();
+        let r = e.ask("textDocument/typeDefinition", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": at + 1}}));
+        let first = if r.is_array() { &r[0] } else { &r };
+        assert_eq!(first["range"]["start"]["line"] == 2, leads, "{name}: {r}");
+    }
+}
+
+#[test]
 fn hover_works_on_declarations_too() {
     let mut e = Engine::new("hover", &[COMPOSER, ("src/Fine.php", FINE)]);
     e.open("src/Fine.php");

@@ -6825,6 +6825,179 @@ index 0000000..3a157b5
 +    }
 +    count == 1
 +}
+diff --git a/src/definition/type_definition.rs b/src/definition/type_definition.rs
+index a4a155e..86e6e21 100644
+--- a/src/definition/type_definition.rs
++++ b/src/definition/type_definition.rs
+@@ -52,6 +52,21 @@ impl Backend {
+         let function_loader = loaders.function_loader_at(offset);
+ 
+         let resolved_types: Vec<PhpType> = match &symbol.kind {
++            SymbolKind::Variable { name }
++                if matches!(
++                    self.lookup_var_def_kind_at(uri, name, offset),
++                    Some(crate::symbol_map::VarDefKind::Property)
++                ) =>
++            {
++                current_class
++                    .and_then(|class| self.class_named(&class.fqn()))
++                    .and_then(|class| {
++                        self.resolve_member_type(&[class], name, false, &resolved_class_loader)
++                    })
++                    .into_iter()
++                    .collect()
++            }
++
+             SymbolKind::Variable { name } | SymbolKind::CompactVariable { name } => {
+                 if name == "this" {
+                     self.this_type_names(uri, content, offset, current_class)
+@@ -194,8 +209,17 @@ impl Backend {
+                     .unwrap_or_default()
+             }
+ 
++            SymbolKind::MemberDeclaration {
++                name, is_method, ..
++            } => current_class
++                .and_then(|class| self.class_named(&class.fqn()))
++                .and_then(|class| {
++                    self.resolve_member_type(&[class], name, *is_method, &resolved_class_loader)
++                })
++                .into_iter()
++                .collect(),
++
+             SymbolKind::ClassDeclaration { .. }
+-            | SymbolKind::MemberDeclaration { .. }
+             | SymbolKind::ConstantReference { .. }
+             | SymbolKind::NamespaceDeclaration { .. }
+             | SymbolKind::StringKey { .. }
+diff --git a/src/diagnostics/argument_count.rs b/src/diagnostics/argument_count.rs
+index 4bbb319..5a0c15a 100644
+--- a/src/diagnostics/argument_count.rs
++++ b/src/diagnostics/argument_count.rs
+@@ -216,10 +216,44 @@ fn overload_min_args(name: &str) -> Option<u32> {
+         "xdiff_string_patch" => Some(2),
+         "zend_send_buffer" => Some(1),
+         "zend_send_file" => Some(1),
++        // What PHP's own reflection says, compared with the stubs.
++        "intlgregcal_create_instance" | "pg_clientencoding" | "pg_errormessage" => Some(0),
++        "pg_lo_create" | "pg_locreate" => Some(0),
++        "pg_exec" | "pg_loexport" | "pg_loimport" | "pg_loopen" | "pg_lo_open" => Some(1),
++        "pg_lo_unlink" | "pg_lounlink" | "pg_query" | "pg_set_error_verbosity" => Some(1),
++        "pg_setclientencoding" => Some(1),
++        "pg_execute" | "pg_fetch_result" | "pg_field_is_null" | "pg_field_prtlen" => Some(2),
++        "pg_fieldisnull" | "pg_fieldprtlen" | "pg_lowrite" | "pg_prepare" => Some(2),
++        "pg_query_params" | "pg_result" => Some(2),
+         _ => None,
+     }
+ }
+ 
++/// The same for methods, as `class::method` in lower case.
++fn method_min_args(class: &str, method: &str) -> Option<u32> {
++    let name = format!("{class}::{method}").to_ascii_lowercase();
++    match name.as_str() {
++        "intlgregoriancalendar::__construct" => Some(0),
++        "dateperiod::__construct" => Some(1),
++        "intlcalendar::fromdatetime" => Some(1),
++        "mysqli_stmt::__construct" => Some(1),
++        "reflectionproperty::setvalue" => Some(1),
++        _ => None,
++    }
++}
++
++/// The name of the method that a call expression calls.
++fn called_method(expr: &str) -> &str {
++    if expr.starts_with("new ") {
++        return "__construct";
++    }
++    if expr.starts_with('(') {
++        return "__invoke";
++    }
++    let after_arrow = expr.rsplit("->").next().unwrap_or(expr);
++    after_arrow.rsplit("::").next().unwrap_or(after_arrow)
++}
++
+ impl Backend {
+     /// Collect argument-count diagnostics for a single file.
+     ///
+@@ -347,9 +381,23 @@ impl Backend {
+             // Consult the overload map: if this function has an
+             // alternative minimum that is lower than the stub's
+             // required count, use that instead.
++            let declaring = std::cell::OnceCell::new();
++            let declaring = || {
++                declaring
++                    .get_or_init(|| {
++                        self.declaring_class(&resolved.owner_class?, called_method(expr))
++                    })
++                    .as_ref()
++            };
+             let overload_min = resolved
+                 .global_function
+                 .and_then(|name| overload_min_args(&name))
++                .or_else(|| {
++                    if actual_args >= required_count {
++                        return None;
++                    }
++                    method_min_args(&declaring()?.fqn(), called_method(expr))
++                })
+                 .filter(|min| *min < required_count);
+             let overload_applied = overload_min.is_some();
+             if let Some(overload_min) = overload_min {
+@@ -437,9 +485,14 @@ impl Backend {
+                     )
+                 };
+ 
++                // The installed release decides, not the stub.
++                let unbundled = match resolved.global_function {
++                    Some(_) => !resolved.binds_named_args,
++                    None => declaring().is_some_and(|c| c.from_unbundled_extension),
++                };
+                 out.push(make_diagnostic(
+                     range,
+-                    DiagnosticSeverity::Error,
++                    if unbundled { DiagnosticSeverity::Warning } else { DiagnosticSeverity::Error },
+                     ARGUMENT_COUNT_MISMATCH_CODE,
+                     message,
+                 ));
+@@ -447,12 +500,18 @@ impl Backend {
+             }
+ 
+             // ── Too many arguments ──────────────────────────────────
+-            if !self.config().diagnostics.extra_arguments_enabled() {
+-                continue;
+-            }
+-
++            // PHP takes them for its own functions as an error, and for others silently.
+             if let Some(max) = max_count
+                 && actual_args > max
++                && (self.config().diagnostics.extra_arguments_enabled()
++                    || self.serves_semadex() && match resolved.global_function {
++                        Some(name) => resolved.binds_named_args && self.is_built_in_function(&name),
++                        None => declaring().is_some_and(|c| {
++                            !c.from_unbundled_extension
++                                && c.kind != crate::types::ClassLikeKind::Interface
++                                && self.is_built_in_class(&c.fqn())
++                        }),
++                    })
+             {
+                 let range = match self.offset_range_to_lsp_range(
+                     uri,
+@@ -502,14 +561,7 @@ impl Backend {
+         expr: &str,
+         file_ctx: &crate::types::FileContext,
+     ) -> bool {
+-        let method = if expr.starts_with("new ") {
+-            "__construct"
+-        } else if expr.starts_with('(') {
+-            "__invoke"
+-        } else {
+-            let after_arrow = expr.rsplit("->").next().unwrap_or(expr);
+-            after_arrow.rsplit("::").next().unwrap_or(after_arrow)
+-        };
++        let method = called_method(expr);
+         let loader = self.resolved_class_loader(file_ctx);
+         let Some(class) = loader(crate::class_lookup::Fqn::new(owner)) else {
+             return false;
 diff --git a/src/diagnostics/delivery.rs b/src/diagnostics/delivery.rs
 index e02382a..a2f26e5 100644
 --- a/src/diagnostics/delivery.rs
@@ -7568,6 +7741,20 @@ index 32159fa..94991b8 100644
      /// Swap refreshed symbol maps into the states of files that were not
      /// re-parsed, leaving the rest of each state as it was.
      pub(crate) fn publish_symbol_maps(
+diff --git a/src/parser/classes/methods.rs b/src/parser/classes/methods.rs
+index 8bf7bde..119ff98 100644
+--- a/src/parser/classes/methods.rs
++++ b/src/parser/classes/methods.rs
+@@ -154,7 +154,8 @@ pub(super) fn extract_method<'a>(
+         ));
+     }
+     Some(MethodInfo {
+-        name: atom_bytes(method.name.value),
++        // How the stubs write `throw` and `isSet`, which older PHP can't parse as names.
++        name: atom_bytes(method.name.value.strip_prefix(b"PS_UNRESERVE_PREFIX_").unwrap_or(method.name.value)),
+         name_offset: method.name.span.start.offset,
+         parameters: parameters.into(),
+         native_return_type,
 diff --git a/src/parser/index_update.rs b/src/parser/index_update.rs
 index 6055ceb..19cef99 100644
 --- a/src/parser/index_update.rs
@@ -9503,10 +9690,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..c7d328b
+index 0000000..f4058ca
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,207 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -9551,6 +9738,55 @@ index 0000000..c7d328b
 +        self.find_or_load_class(name.trim_start_matches('\\'))
 +    }
 +
++    /// Whether a constant of one of these full names is declared anywhere, in the order PHP tries them.
++    pub fn constant_exists(&self, names: &[&str]) -> bool {
++        self.lookup_global_constant_candidates(names).is_some()
++    }
++
++    /// The class, trait or interface that declares the method which an object of `owner` has.
++    pub(crate) fn declaring_class(
++        &self,
++        owner: &str,
++        method: &str,
++    ) -> Option<std::sync::Arc<crate::ClassInfo>> {
++        let mut todo = std::collections::VecDeque::from([owner.to_owned()]);
++        let mut seen = std::collections::HashSet::new();
++        while let Some(name) = todo.pop_front() {
++            if !seen.insert(name.to_ascii_lowercase()) {
++                continue;
++            }
++            let class = self.class_named(&name)?;
++            if class.get_method_ci(method).is_some() {
++                return Some(class);
++            }
++            let above = class.used_traits.iter().chain(&class.parent_class);
++            todo.extend(above.chain(&class.interfaces).map(|n| n.to_string()));
++        }
++        None
++    }
++
++    /// Whether PHP or one of its extensions brings the function, with one signature.
++    pub(crate) fn is_built_in_function(&self, name: &str) -> bool {
++        // It has two, and the stubs only tell the one with an array.
++        !name.eq_ignore_ascii_case("session_set_cookie_params")
++            && self.stub_function_index.read().contains_key(name)
++            && !self
++                .symbols
++                .global_functions
++                .read()
++                .get(name)
++                .is_some_and(|(uri, _)| !crate::stubs::is_stub_uri(uri))
++    }
++
++    /// Whether PHP or one of its extensions brings the class.
++    pub(crate) fn is_built_in_class(&self, name: &str) -> bool {
++        self.symbols
++            .fqn_uri_index
++            .read()
++            .get(name)
++            .is_some_and(|uri| crate::stubs::is_stub_uri(uri))
++    }
++
 +    /// Whether the client is semadex, which asks on behalf of an agent and
 +    /// not of someone who types and looks at a screen.
 +    pub(crate) fn serves_semadex(&self) -> bool {
@@ -9568,6 +9804,8 @@ index 0000000..c7d328b
 +    ) {
 +        let mut uris = self.indexed_uris();
 +        self.retain_workspace_diagnostic_uris(&mut uris);
++        // Configuration of frameworks is indexed for the classes it names, but its rules aren't PHP's.
++        uris.retain(|uri| ![".xml", ".yaml", ".yml", ".neon"].iter().any(|e| uri.ends_with(e)));
 +        uris.sort();
 +        let rules =
 +            crate::diagnostics::ignore_rules::compile_ignore_rules(&self.config().diagnostics.ignore);

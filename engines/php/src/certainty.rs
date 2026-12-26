@@ -12,7 +12,7 @@ use phpantom_lsp::ci_map::CiMap;
 use phpantom_lsp::types::ClassLikeKind;
 use crate::guess::{is_guess, may_take_fewer, opening};
 use crate::text::message;
-use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, DiagnosticSeverity as Severity};
+use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, DiagnosticSeverity as Severity, Uri};
 
 /// What the rules need to know about the file.
 #[derive(Default)]
@@ -22,6 +22,8 @@ pub struct FileFacts {
     pub guarded: HashSet<String>,
     /// `extension_loaded`, or a guard whose name is not a literal: any name may be missing.
     pub guards_anything: bool,
+    /// A constant is made or asked about whose name is not a literal.
+    pub defines_anything: bool,
     /// Another file is included, which can set any variable.
     pub includes: bool,
     /// How often each variable is reported as undefined.
@@ -62,7 +64,17 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
             };
             if worst == Severity::Error && (doubtful_value(b, text, d) || value_is_guess(b, text, d)) { Severity::Warning } else { worst }
         }
+        "unknown_member" if in_a_comment(text, d) => Severity::Information,
+        "unknown_member" if !named_class_is_whole(b, d) => Severity::Warning,
+        // `$this->fail()` of a class that isn't there may be what ends it.
+        "missing_return" if !named_class_is_whole(b, d) => Severity::Warning,
+        // Its installed release decides what it has.
+        "unknown_member" if named_class(d).is_some_and(|n| b.class_named(n).is_some_and(|c| c.from_unbundled_extension)) => Severity::Warning,
         "unknown_member" => unknown_member(b, text, d),
+        // What they are missing may be in a class that isn't there.
+        "invalid_class_kind" | "missing_implementation" if !named_class_is_whole(b, d) => Severity::Warning,
+        // The name often has its type from a docblock.
+        "invalid_member_name" => Severity::Warning,
         // Any other mention may set it: later in a loop, or as a by-reference argument.
         "unknown_variable" => {
             let name = covered(text, d);
@@ -74,7 +86,9 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
             let needed = code == "unknown_function" || needs_the_class(text, d);
             let known_package = installed(b, facts, text, code == "unknown_function", d);
             match (needed, known_package) {
-                _ if guarded(facts, text, d) => Severity::Information,
+                _ if guarded(facts, text, d) || in_a_comment(text, d) => Severity::Information,
+                // Of an extension that PHP doesn't come with any more.
+                _ if ["mcrypt_", "mdecrypt_"].iter().any(|p| covered(text, d).trim_start_matches('\\').starts_with(p)) => Severity::Warning,
                 // A `catch` or `instanceof` for an optional package.
                 (false, false) => Severity::Information,
                 (true, true) if !facts.guards_anything && !is_facade(b, covered(text, d)) => Severity::Error,
@@ -85,7 +99,9 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         "argument_count_mismatch" if mocks(text) || calls_a_variable(text, d) || on_a_result(text, d) || called(text, d).rsplit_once("->").is_some_and(|(r, _)| untyped_property(text, r.trim_end()) || r.trim_end().ends_with("$this") && rebinds_this(text)) => Severity::Warning,
         // A library made for several versions of another one asks which it has first.
         "argument_count_mismatch" if text.contains("version_compare(") => Severity::Warning,
-        "argument_count_mismatch" if other_signature(b, text, d) => Severity::Warning,
+        "argument_count_mismatch" if other_signature(b, text, d) || shadows_built_in(b, facts, text, d) => Severity::Warning,
+        // It has another signature for static properties.
+        "argument_count_mismatch" if called(text, d).ends_with("->setValue") => Severity::Warning,
         // `null` is what is left when PHPantom can't follow the value.
         "unhandled_match" if message(d).ends_with("handle null") => Severity::Warning,
         // PHPantom believes the line is never reached.
@@ -97,6 +113,51 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         _ => return,
     };
     d.severity = Some(new);
+}
+
+/// Before `composer install`, most of what isn't found is in a package. That is told once per file.
+pub fn without_packages(b: &Backend, facts: &FileFacts, uri: &str, text: &str, found: &mut [Diagnostic]) {
+    let missing = |d: &Diagnostic| match &d.code {
+        Some(Code::String(c)) if c == "unknown_constant" => matches!(d.severity, Some(Severity::Warning)),
+        Some(Code::String(c)) if c == "unknown_class" || c == "unknown_function" => {
+            let function = c == "unknown_function";
+            // A name of the project's own namespaces is no package's.
+            let own = full_name(facts, text, d).contains('\\') && installed(b, facts, text, function, d);
+            !own && matches!(d.severity, Some(Severity::Error | Severity::Warning))
+        }
+        _ => false,
+    };
+    let mut rest = found.iter_mut().filter(|d| missing(d)).peekable();
+    if rest.peek().is_none() || !lacks_packages(b, uri) {
+        return;
+    }
+    if let Some(first) = rest.next() {
+        first.severity = Some(Severity::Warning);
+        let told = format!("{}; the packages of composer.json aren't installed, so run `composer install`", message(first));
+        first.message = told.into();
+    }
+    rest.for_each(|d| d.severity = Some(Severity::Information));
+}
+
+fn path_of(uri: &str) -> Option<std::path::PathBuf> {
+    uri.parse::<Uri>().ok()?.to_file_path().ok()
+}
+
+/// Whether a `composer.json` above the file asks for packages and none is installed.
+fn lacks_packages(b: &Backend, uri: &str) -> bool {
+    let Some(root) = b.workspace_root().read().clone() else { return false };
+    let Some(file) = path_of(uri) else { return false };
+    let mut asks = false;
+    for dir in file.ancestors().skip(1).take_while(|d| d.starts_with(&root)) {
+        let Ok(json) = std::fs::read(dir.join("composer.json")) else { continue };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&json) else { continue };
+        let vendor = json["config"]["vendor-dir"].as_str().unwrap_or("vendor");
+        if dir.join(vendor).join("composer/installed.json").exists() {
+            return false;
+        }
+        asks |= ["require", "require-dev"].iter().filter_map(|k| json[k].as_object()).any(|r| r.keys().any(|name| name.contains('/')));
+    }
+    asks
 }
 
 /// Whether a type mismatch can be an error if native types say the same.
@@ -122,6 +183,12 @@ fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
     }
     let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
     let receiver = text[..start].trim_end().trim_end_matches("->").trim_end_matches('?').trim_end();
+    // `parent::name()` ends in the `__call` of the object.
+    let of_this = ["parent::", "self::", "static::"].iter().any(|w| receiver.len() >= w.len() && receiver.is_char_boundary(receiver.len() - w.len()) && receiver[receiver.len() - w.len()..].eq_ignore_ascii_case(w));
+    if of_this && kind == Some("Method") && takes_any_call(&b.fqn_class_index().read(), class) {
+        return Severity::Information;
+    }
+    let receiver = receiver.strip_suffix("::").filter(|r| r.ends_with(')')).unwrap_or(receiver);
     // The class of an array's element is only in docblocks, and closures get another `$this`.
     if class.eq_ignore_ascii_case("Closure") || receiver.ends_with(']') || receiver.ends_with("$this") && rebinds_this(text) || untyped_property(text, receiver) {
         return Severity::Warning;
@@ -158,15 +225,32 @@ fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
         return if own && !set && !extended() { Severity::Error } else { Severity::Warning };
     }
     if c.kind != ClassLikeKind::Interface && !c.is_abstract {
-        return Severity::Error;
+        // The name can also stand for another class there.
+        let aliased = path_of(&from).and_then(|p| std::fs::read(p).ok()).is_some_and(|t| t.windows(12).any(|w| w == b"class_alias("));
+        return if aliased { Severity::Warning } else { Severity::Error };
     }
     // Not every subclass in a library has been read.
-    if from.contains("/vendor/") {
+    if from.contains("/vendor/") || !from.starts_with("file:") {
         return Severity::Warning;
     }
     // The object is of some subclass, and one with a magic method takes any name.
-    let magic = |c: &phpantom_lsp::ClassInfo| c.methods.iter().any(|m| m.name.eq_ignore_ascii_case("__call"));
-    if index.values().any(|s| magic(s) && descends(&index, &s.fqn(), class, false)) { Severity::Warning } else { Severity::Error }
+    if index.values().any(|s| descends(&index, &s.fqn(), class, false) && takes_any_call(&index, &s.fqn())) { Severity::Warning } else { Severity::Error }
+}
+
+/// Whether the class, or one it gets methods from, has `__call`, or isn't known.
+fn takes_any_call(index: &Classes, class: &str) -> bool {
+    let (mut todo, mut seen) = (vec![class.to_owned()], HashSet::new());
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.to_lowercase()) {
+            continue;
+        }
+        let Some(c) = index.get(&n) else { return true };
+        if c.methods.iter().any(|m| m.name.eq_ignore_ascii_case("__call")) {
+            return true;
+        }
+        todo.extend(c.parent_class.iter().chain(&c.used_traits).map(|a| a.to_string()));
+    }
+    false
 }
 
 /// The file has closures that run with another `$this` than the one around them.
@@ -194,6 +278,46 @@ fn contradicts(c: &phpantom_lsp::ClassInfo, receiver: &str) -> bool {
     !returns.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).any(|w| ["static", "self", "$this", own.as_str()].contains(&w))
 }
 
+/// The class that a finding is about.
+fn named_class(d: &Diagnostic) -> Option<&str> {
+    // `Method A\\B::c() not found`, `Class A\\B must implement …`, `Cannot catch class A\\B, because …`
+    let mut words = message(d).split([' ', ',']);
+    let name = words.find(|w| w.contains('\\') || w.contains("::")).or_else(|| message(d).split([' ', ',']).skip_while(|w| !w.eq_ignore_ascii_case("class")).nth(1))?;
+    name.split("::").next()
+}
+
+/// Whether everything above the class that a finding names is known. What isn't may have the member
+/// or the interface that seems to be missing.
+fn named_class_is_whole(b: &Backend, d: &Diagnostic) -> bool {
+    let Some(name) = named_class(d) else { return true };
+    let (mut todo, mut seen) = (vec![name.to_owned()], HashSet::new());
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.to_lowercase()) {
+            continue;
+        }
+        let Some(c) = b.class_named(&n) else { return false };
+        todo.extend(c.parent_class.iter().chain(&c.interfaces).chain(&c.used_traits).map(|a| a.to_string()));
+    }
+    true
+}
+
+/// `@covers ::name` and the like.
+fn in_a_comment(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let line = text[..start].rsplit('\n').next().unwrap_or_default().trim_start();
+    (line.starts_with('*') || line.starts_with("/*")) && text[..start].rfind("/*") > text[..start].rfind("*/")
+}
+
+/// A function of a namespace with the name of a built-in one is there for tests: PHP takes it only
+/// if its file is loaded.
+fn shadows_built_in(b: &Backend, facts: &FileFacts, text: &str, d: &Diagnostic) -> bool {
+    let called = called(text, d);
+    let before = called.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let name = &called[before.len()..];
+    let Some(full) = facts.names.get(&before.len()).filter(|n| n.contains('\\') && !before.ends_with(['>', ':', '\\', '$'])) else { return false };
+    (b.global_functions().read().contains_key(full.as_str()) || b.autoload_function_index().read().contains_key(full.as_str())) && b.stub_function_index_mut().contains_key(name)
+}
+
 /// How often `$name` stands in the text.
 fn mentions(text: &str, name: &str) -> usize {
     text.match_indices(name).filter(|(i, _)| !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).count()
@@ -209,7 +333,21 @@ fn object_is_guess(b: &Backend, text: &str, end: usize) -> bool {
     let object = text[..end].trim_end();
     let called = if object.ends_with(')') { opening(object).unwrap_or(object.len()) } else { object.len() };
     let from = start_of(object[..called].trim_end());
-    is_guess(b, text, from, &object[from..])
+    is_guess(b, text, from, &object[from..]) || is_union(b, text, &object[from..])
+}
+
+/// Whether the object is declared to be one of several classes: the finding is about the first one.
+fn is_union(b: &Backend, text: &str, object: &str) -> bool {
+    let several = |t: &str| t.split('|').filter(|p| !p.trim().eq_ignore_ascii_case("null")).count() > 1;
+    let name = &object[object.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()..];
+    if name.is_empty() {
+        return false;
+    }
+    if object.ends_with(&format!("->{name}")) || object.ends_with(&format!("::${name}")) {
+        let index = b.fqn_class_index().read();
+        return index.values().flat_map(|c| c.properties.iter()).any(|p| p.name.trim_start_matches('$') == name && p.native_type_hint.as_ref().is_some_and(|t| several(&t.to_string())));
+    }
+    text.match_indices(&format!("${name}")).any(|(i, _)| several(text[..i].trim_end_matches([' ', '&']).rsplit(['(', ',', ' ', '\n']).next().unwrap_or_default()))
 }
 
 /// The same for the object whose method the text ends with.
@@ -302,8 +440,7 @@ fn doubtful_value(b: &Backend, text: &str, d: &Diagnostic) -> bool {
 /// Whether the package a missing name would come from is there at all. If not, `composer install`
 /// or an optional dependency is what is missing.
 fn installed(b: &Backend, facts: &FileFacts, text: &str, function: bool, d: &Diagnostic) -> bool {
-    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
-    let name = facts.names.get(&start).map_or_else(|| covered(text, d), String::as_str).trim_start_matches('\\');
+    let name = full_name(facts, text, d);
     let Some((space, _)) = name.rsplit_once('\\') else { return true };
     // Its whole namespace counts: parts of a library are often packages of their own.
     let below = |n: &str| n.len() > space.len() && n.as_bytes()[space.len()] == b'\\' && n.is_char_boundary(space.len()) && n[..space.len()].eq_ignore_ascii_case(space) && !n[space.len() + 1..].contains('\\');
@@ -316,6 +453,11 @@ fn installed(b: &Backend, facts: &FileFacts, text: &str, function: bool, d: &Dia
     }
     let mapped = |m: &phpantom_lsp::composer::Psr4Mapping| m.prefix.trim_end_matches('\\').eq_ignore_ascii_case(space);
     b.psr4_mappings().read().iter().any(mapped) || b.fqn_class_index().read().keys().any(below) || b.fqn_uri_index().read().keys().any(below)
+}
+
+fn full_name<'a>(facts: &'a FileFacts, text: &'a str, d: &Diagnostic) -> &'a str {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    facts.names.get(&start).map_or_else(|| covered(text, d), String::as_str).trim_start_matches('\\')
 }
 
 fn guarded(facts: &FileFacts, text: &str, d: &Diagnostic) -> bool {
