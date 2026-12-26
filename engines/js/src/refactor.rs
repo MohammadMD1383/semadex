@@ -10,7 +10,9 @@ mod hierarchy;
 mod imports;
 mod inline;
 mod inline_function;
+mod invert;
 mod lint;
+mod lower;
 mod members;
 mod modules;
 mod moving;
@@ -232,12 +234,13 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     }
     let mut out = inline::offered(f, &range);
     out.extend(moving::offered(f, &range));
-    out.extend(project::offered(f, &range));
+    out.extend(project::offered(f, &range, name));
     out.extend(convert::offered(f, &range, name));
     out.extend(exports::offered(f, &range, name));
     out.extend(rewrite::offered(f, &range));
     out.extend(members::of_name(f, &range, name));
     out.extend(hierarchy::offered(f, &range, name));
+    out.extend(lower::offered(f, &range));
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => {
             out.extend(extract::offered(f, &s, name));
@@ -333,10 +336,13 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
     if id == hierarchy::UP {
         return Some(hierarchy::resolve(e, action));
     }
+    if id == lower::ID {
+        return Some(lower::resolve(e, action));
+    }
     if id == exports::ID {
         return Some(exports::resolve(e, action));
     }
-    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS) {
+    if matches!(id, project::DELETE | project::SIGNATURE | project::INLINE | project::OBJECT | project::CLASS | invert::ID) {
         return Some(project::resolve(e, action));
     }
     Some(with_file(e, uri, |f| {

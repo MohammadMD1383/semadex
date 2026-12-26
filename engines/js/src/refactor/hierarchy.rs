@@ -16,19 +16,19 @@ use tsrs_core::P;
 
 pub const UP: &str = "pull-up";
 
-struct Chosen {
-    class: P<Node>,
-    members: Vec<P<Node>>,
+pub struct Chosen {
+    pub class: P<Node>,
+    pub members: Vec<P<Node>>,
 }
 
 impl Chosen {
-    fn names(&self, f: &File) -> Vec<&'static str> {
+    pub fn names(&self, f: &File) -> Vec<&'static str> {
         let mut out: Vec<&str> = self.members.iter().filter_map(|m| m.name()).map(|n| f.slice(n)).collect();
         out.dedup();
         out
     }
 
-    fn rest(&self) -> Vec<P<Node>> {
+    pub fn rest(&self) -> Vec<P<Node>> {
         self.class.iter_children().into_iter().filter(|c| !self.members.contains(c)).collect()
     }
 }
@@ -67,7 +67,7 @@ pub fn offered(f: &mut File, range: &Range<usize>, name: Option<&str>) -> Vec<Re
 }
 
 /// The members in the range, or the one whose name is there, with all overloads and accessors.
-fn chosen(f: &mut File, range: &Range<usize>) -> Option<Chosen> {
+pub fn chosen(f: &mut File, range: &Range<usize>) -> Option<Chosen> {
     let is_member = |n: P<Node>| n.parent().is_some_and(|p| p.kind() == Kind::ClassDeclaration) && n.parent().is_some_and(|p| p.members().contains(&n));
     let picked: Vec<P<Node>> = match name_at(f, range).filter(|n| n.kind() != Kind::Constructor).and_then(|n| n.parent()).filter(|m| is_member(*m)) {
         Some(m) => vec![m],
@@ -280,7 +280,7 @@ fn reaches(f: &mut File, c: &Chosen, base: Option<P<Node>>, names: &[&str], clas
 }
 
 /// Uses of the members in what stays of the class.
-fn remaining(c: &Chosen, names: &[&str]) -> Vec<P<Node>> {
+pub fn remaining(c: &Chosen, names: &[&str]) -> Vec<P<Node>> {
     let mut out = Vec::new();
     for n in c.rest() {
         scope::walk(n, &mut |n| {
@@ -310,14 +310,14 @@ fn groups(c: &Chosen) -> Vec<(P<Node>, P<Node>)> {
     out
 }
 
-struct Code {
+pub struct Code {
     fields: Vec<String>,
     methods: Vec<String>,
-    removed: Vec<Edit>,
+    pub removed: Vec<Edit>,
 }
 
 /// The members as they stand in a class whose members have this indentation.
-fn code(f: &mut File, c: &Chosen, indent: &str) -> Result<Code, Refusal> {
+pub fn code(f: &mut File, c: &Chosen, indent: &str) -> Result<Code, Refusal> {
     let names = c.names(f);
     let used: Vec<&str> = remaining(c, &names).iter().map(|n| n.text()).collect();
     let mut out = Code { fields: Vec::new(), methods: Vec::new(), removed: Vec::new() };
@@ -372,8 +372,8 @@ fn tidy_gap(f: &File, gone: &mut Range<usize>) {
 }
 
 /// Where members can go in a class.
-struct Slots {
-    indent: String,
+pub struct Slots {
+    pub indent: String,
     /// After the last field, and after the last member.
     fields: Option<usize>,
     methods: usize,
@@ -383,7 +383,7 @@ struct Slots {
     empty: Option<(Range<usize>, String)>,
 }
 
-fn slots(f: &mut File, class: P<Node>) -> Result<Slots, Refusal> {
+pub fn slots(f: &mut File, class: P<Node>) -> Result<Slots, Refusal> {
     let outer = f.indent(f.start(class)).to_owned();
     let members: Vec<P<Node>> = class.members().iter().copied().filter(|m| m.kind() != Kind::SemicolonClassElement).collect();
     let after = |m: P<Node>| {
@@ -412,7 +412,7 @@ fn slots(f: &mut File, class: P<Node>) -> Result<Slots, Refusal> {
     })
 }
 
-fn insert(s: &Slots, code: &Code) -> Vec<Edit> {
+pub fn insert(s: &Slots, code: &Code) -> Vec<Edit> {
     let (fields, methods) = (code.fields.join("\n"), code.methods.join("\n\n"));
     let both = if fields.is_empty() || methods.is_empty() { format!("{fields}{methods}") } else { format!("{fields}\n\n{methods}") };
     if let Some((at, outer)) = &s.empty {

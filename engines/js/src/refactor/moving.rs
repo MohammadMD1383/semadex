@@ -761,7 +761,22 @@ pub fn add_imports(f: &mut File, imports: &[String], edits: &mut Vec<Edit>) -> R
                 left.push(s);
                 continue;
             }
-            let same = own.iter().filter(|s| s.kind() == Kind::ImportDeclaration).flat_map(|s| specifiers(*s)).any(|e| e.name().is_some_and(|n| n.text() == local) && imported_name(*e) == s.trim_start_matches("type ").split(' ').next().unwrap_or(""));
+            let named = s.trim_start_matches("type ").split(' ').next().unwrap_or("");
+            let same = own.iter().filter(|s| s.kind() == Kind::ImportDeclaration).flat_map(|s| specifiers(*s).iter().map(move |e| (*s, *e))).find(|(_, e)| e.name().is_some_and(|n| n.text() == local) && imported_name(*e) == named);
+            // As a type only, while the code needs it when it runs.
+            if let Some((statement, e)) = same.filter(|(_, e)| ast::is_type_only_import_declaration(*e))
+                && !s.starts_with("type ")
+                && !l[..open].contains("type")
+                && !edits.iter().any(|x| x.at.start < f.end(statement) && f.start(statement) < x.at.end)
+            {
+                match without(f, statement, &[e]) {
+                    Some(text) => edits.push(Edit { at: f.start(statement)..f.end(statement), text }),
+                    None => edits.push(removal(f, statement, statement)),
+                }
+                left.push(s);
+                continue;
+            }
+            let same = same.is_some();
             let own_name = own.iter().any(|s| declared_names(*s).iter().any(|d| d.text() == local));
             if !same && !own_name {
                 return Err(format!("`{local}` means something else in that file"));

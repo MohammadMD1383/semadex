@@ -1339,6 +1339,39 @@ fn a_member_goes_to_the_class_above() {
 }
 
 #[test]
+fn members_go_to_the_classes_below() {
+    let files = [
+        ("base.ts", "import { twice } from \"./util\";\n\ninterface Way { up: boolean }\n\nexport class Base {\n  private a = 1;\n\n  /** Why. */\n  d(w: Way) {\n    return w.up ? twice(this.a) : 0;\n  }\n\n  e() {\n    return this.a;\n  }\n}\n"),
+        ("util.ts", "export const twice = (n: number) => n * 2;\n"),
+        ("sub/c.ts", "import { Base } from \"../base\";\n\nexport class C extends Base {\n  c = 2;\n}\n"),
+        ("d.ts", "import { Base } from \"./base\";\n\nexport class D extends Base {\n  d() {\n    return 1;\n  }\n}\nnew D().d();\n"),
+    ];
+    let down = |files: &[(&str, &str)], name: &str| across(files, "base.ts", name, "Push '", "");
+    let now = down(&files, "d(w").unwrap();
+    assert_eq!(now["base.ts"], "export interface Way { up: boolean }\n\nexport class Base {\n  protected a = 1;\n\n  e() {\n    return this.a;\n  }\n}\n");
+    assert_eq!(now["sub/c.ts"], "import { Base } from \"../base\";\nimport { twice } from \"../util\";\nimport type { Way } from \"../base\";\n\nexport class C extends Base {\n  c = 2;\n\n  /** Why. */\n  d(w: Way) {\n    return w.up ? twice(this.a) : 0;\n  }\n}\n");
+    assert_eq!(now["d.ts"], files[3].1, "it has its own");
+    assert!(down(&files, "a = 1").unwrap_err().contains("line 10 of `Base` uses `a`"));
+    let mut asked = files.to_vec();
+    asked.push(("x.ts", "import { Base } from \"./base\";\nexport const x = (b: Base) => b.d({ up: true });\n"));
+    assert!(down(&asked, "d(w").unwrap_err().ends_with("at x.ts:2"));
+    asked.pop();
+    asked.push(("x.ts", "import { C } from \"./sub/c\";\nexport const x = (b: C) => b.d({ up: true });\n"));
+    assert!(down(&asked, "d(w").is_ok());
+}
+
+#[test]
+fn a_boolean_means_the_opposite() {
+    let files = [
+        ("a.ts", "export function «»isOpen(n: number): boolean {\n  if (n > 3) return true;\n  return n === 1;\n}\n"),
+        ("b.ts", "import { isOpen } from \"./a\";\nexport const x = isOpen(1) ? 1 : 2;\nexport const y = !isOpen(2);\n"),
+    ];
+    let now = across(&[("a.ts", &files[0].1.replace("«»", "")), files[1]], "a.ts", "isOpen", "Invert boolean", "isClosed").unwrap();
+    assert_eq!(now["a.ts"], "export function isClosed(n: number): boolean {\n  if (n > 3) return false;\n  return n !== 1;\n}\n");
+    assert_eq!(now["b.ts"], "import { isClosed } from \"./a\";\nexport const x = !isClosed(1) ? 1 : 2;\nexport const y = isClosed(2);\n");
+}
+
+#[test]
 fn members_go_to_a_new_class_above() {
     let title = "Extract superclass";
     let out = refactor("a.ts", "export class A<T> {\n  «private b?: T;\n\n  c() {\n    return this.b;\n  }»\n\n  constructor(readonly d: number) {\n    this.b = undefined;\n  }\n}\n", title).unwrap();
