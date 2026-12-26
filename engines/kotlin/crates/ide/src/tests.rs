@@ -6061,3 +6061,22 @@ fun use(o: Owner) {
         expect![[""]],
     );
 }
+
+#[test]
+fn what_a_generic_call_gives_is_known_as_far_as_its_class() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+fun use(names: List<String>) {
+    val numbers = listOf(1)
+    val size: String = numbers.size
+    val first: String = numbers.first()
+    for (name in names) { val wrong: Int = name }
+}
+"#,
+        expect![[r#"
+            [type-mismatch] 4: Initializer type mismatch: expected `String`, actual `Int`
+            [type-mismatch] 6: Initializer type mismatch: expected `Int`, actual `String`"#]],
+    );
+}

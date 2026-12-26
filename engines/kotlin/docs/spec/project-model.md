@@ -193,6 +193,11 @@ reported in it (diagnostics.md).
    Android's build types and flavours). Kotlin Multiplatform's common source
    sets (`common…`) see only common code, never the platform source sets
    built on them.
+   A folder without any build is one source set of all its files, unless it has
+   `src/<name>/kotlin`. Its classpath stays partial, but it gets a standard
+   library: that of an installed `kotlinc` (`KOTLIN_HOME`, `PATH`), else the
+   newest release in Gradle's or Maven's cache.
+
 3. **Maven** (a build with a `pom.xml` and no Gradle settings or build
    file): read from the POMs; Maven is never run. Its **modules** are the
    root project and the ones its `<modules>` list — in a `<profile>` too —

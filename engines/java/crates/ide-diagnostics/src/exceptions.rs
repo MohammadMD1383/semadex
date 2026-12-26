@@ -26,7 +26,7 @@ use std::{cell::RefCell, sync::Arc};
 use base_db::{Db, SourceFile};
 use hir::{
     is_subclass_of, is_subtype, lookup_class, lookup_methods, method_sig, BodyId, ClassId,
-    ClassKind, InferenceResult, LocalId, LocalKind, MethodId, Resolution, Ty,
+    InferenceResult, LocalId, LocalKind, MethodId, Resolution, Ty,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -104,91 +104,10 @@ impl<'a> Checker<'a> {
         if hir::method_data(self.db, method).is_some_and(|m| !m.throws.is_empty()) {
             types.extend(method_sig(self.db, method).throws.iter().cloned());
         }
-        types.extend(self.inherited_constructor_throws(method));
         let cached = (!types.is_empty()).then(|| Arc::from(types.into_boxed_slice()));
         let result = cached.as_deref().map(<[Ty]>::to_vec).unwrap_or_default();
         self.throws.borrow_mut().insert(method, cached);
         result
-    }
-
-    /// 隐式默认构造器（合成的无参构造器）调用父类的无参构造器，父类构造器声明的受检异常
-    /// 也是它抛出的异常：`new D()` 处必须处理（javac 报 `unreported exception ... in
-    /// default constructor`）。
-    fn inherited_constructor_throws(&self, method: MethodId) -> Vec<Ty> {
-        let Some(data) = hir::method_data(self.db, method) else {
-            return Vec::new();
-        };
-        if !data.is_constructor
-            || !data.params.is_empty()
-            || !data.flags.contains(hir::Modifiers::SYNTHETIC)
-        {
-            return Vec::new();
-        }
-        let mut visiting = Vec::new();
-        self.super_constructor_throws(method.class, &mut visiting)
-    }
-
-    /// 从 `class` 往上，隐式 `super()` 链抛出的异常。继承关系或构造器拿不准时停下来。
-    fn super_constructor_throws(&self, class: ClassId, visiting: &mut Vec<ClassId>) -> Vec<Ty> {
-        if visiting.contains(&class) {
-            return Vec::new();
-        }
-        visiting.push(class);
-        let mut out = Vec::new();
-        if hierarchy_is_resolved(self.db, class) && !crate::typeck::lombok_involved(self.db, class)
-        {
-            if let Some(Ty::Class(sup, _)) = hir::class_supertypes(self.db, class).first().cloned()
-            {
-                if let Some(ctor) = self.no_arg_constructor(class, sup) {
-                    out.extend(method_sig(self.db, ctor).throws.iter().cloned());
-                    if hir::method_data(self.db, ctor)
-                        .is_some_and(|m| m.flags.contains(hir::Modifiers::SYNTHETIC))
-                    {
-                        out.extend(self.super_constructor_throws(sup, visiting));
-                    }
-                }
-            }
-        }
-        visiting.pop();
-        out
-    }
-
-    /// 隐式 `super()` 选中的构造器：唯一的无参构造器，没有时是唯一的可变参数构造器；
-    /// 有歧义、不可见或者继承链不可信时不给结论。
-    fn no_arg_constructor(&self, from: ClassId, sup: ClassId) -> Option<MethodId> {
-        if crate::typeck::lombok_involved(self.db, sup) {
-            return None;
-        }
-        let data = hir::class_data(self.db, sup)?;
-        if data.kind != ClassKind::Class {
-            return None;
-        }
-        let mut exact = Vec::new();
-        let mut varargs = Vec::new();
-        for (idx, ctor) in data.constructors() {
-            if ctor.params.is_empty() {
-                exact.push(MethodId { class: sup, idx });
-            } else if ctor.is_varargs() && ctor.params.len() == 1 {
-                varargs.push(MethodId { class: sup, idx });
-            }
-        }
-        let chosen = match exact.as_slice() {
-            [one] => *one,
-            [] => match varargs.as_slice() {
-                [one] => *one,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let flags = data.methods.get(chosen.idx as usize)?.flags;
-        let accessible = match flags.visibility() {
-            hir::Visibility::Private => false,
-            hir::Visibility::Package => {
-                hir::class_data(self.db, from).is_some_and(|from| from.package() == data.package())
-            }
-            _ => true,
-        };
-        accessible.then_some(chosen)
     }
 
     fn resolve_type(&self, ty: &ast::Type) -> Ty {
@@ -624,7 +543,20 @@ impl Checker<'_> {
             matches!(&stmt, ast::Stmt::ExprStmt(it)
                 if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
         });
-        if explicit || crate::typeck::lombok_involved(self.db, class) {
+        if explicit {
+            return thrown;
+        }
+        self.no_argument_super_throws(class)
+    }
+
+    /// semadex: what the superclass's constructor without parameters throws,
+    /// which a class without a constructor of its own calls too.
+    fn no_argument_super_throws(&self, class: ClassId) -> Thrown {
+        let mut thrown = Thrown {
+            types: Vec::new(),
+            complete: true,
+        };
+        if crate::typeck::lombok_involved(self.db, class) {
             return thrown;
         }
         if !hierarchy_is_resolved(self.db, class) {
@@ -877,10 +809,6 @@ impl Checker<'_> {
                         }
                     }
                     None => complete = false,
-                }
-                // 隐式默认构造器继承来的父类构造器异常
-                for ty in self.inherited_constructor_throws(method) {
-                    add(&mut out, &mut complete, range, ty);
                 }
             }
             SyntaxKind::RESOURCE => {
@@ -1330,6 +1258,49 @@ pub struct UnhandledException {
     /// 抛出异常的那个表达式 / 语句节点的范围
     pub site: TextRange,
     pub ty: Ty,
+}
+
+/// semadex: a class without a constructor of its own whose superclass's
+/// constructor throws something: nothing can declare or catch it.
+pub(crate) fn default_constructor(
+    view: &View<'_>,
+    class: ClassId,
+    decl: &ast::TypeDecl,
+    out: &mut Vec<Diagnostic>,
+) {
+    let ast::TypeDecl::ClassDecl(_) = decl else {
+        return;
+    };
+    let (Some(name), Some(body)) = (decl.name(), decl.body()) else {
+        return;
+    };
+    let has_constructor = body
+        .members()
+        .any(|member| matches!(member, ast::Member::ConstructorDecl(_)));
+    let db = view.db;
+    let has_superclass = hir::class_supertypes(db, class)
+        .first()
+        .and_then(Ty::as_class)
+        .is_some_and(|sup| sup.binary_name(db) != "java/lang/Object");
+    if has_constructor || !has_superclass {
+        return;
+    }
+    let Some(checker) = Checker::new(view) else {
+        return;
+    };
+    for ty in checker.no_argument_super_throws(class).types {
+        out.push(Diagnostic {
+            range: name.syntax().text_range(),
+            message: base_db::tr!(
+                "默认构造器里有未处理的异常 `{}`：声明一个构造器，在 throws 里写上它",
+                "Unhandled exception `{}` in the default constructor: write a constructor that declares it",
+                ty.display(db)
+            ),
+            severity: Severity::Error,
+            code: DiagnosticCode::UnhandledException,
+            unused: false,
+        });
+    }
 }
 
 pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {

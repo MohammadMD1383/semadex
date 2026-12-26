@@ -13,6 +13,7 @@ pub mod jdk;
 pub mod launcher;
 pub mod maven;
 mod project_json;
+mod standard_library;
 pub mod user_directories;
 
 use std::path::{Path, PathBuf};
@@ -348,6 +349,33 @@ impl ProjectModel {
         ))
     }
 
+    /// semadex: gives files that no build says anything about the standard
+    /// library this user has, or has [`ProjectModel::missing_libraries_note`]
+    /// say that there is none.
+    pub fn find_standard_library(&mut self) {
+        self.set_standard_library(|| standard_library::find(&standard_library::Places::of_user()));
+    }
+
+    fn set_standard_library(&mut self, find: impl FnOnce() -> Option<Library>) {
+        let has_build = gradle::is_build(&self.root) || maven::is_build(&self.root);
+        let is_known = self
+            .source_sets
+            .iter()
+            .any(|source_set| !source_set.libraries.is_empty());
+        if self.origin != ModelOrigin::DirectoryConvention || has_build || is_known {
+            return;
+        }
+        let found = find();
+        for source_set in &mut self.source_sets {
+            match &found {
+                Some(library) => source_set.libraries.push(library.clone()),
+                None => source_set
+                    .unresolved
+                    .push("Kotlin's standard library".to_owned()),
+            }
+        }
+    }
+
     /// The Gradle export when there is one (or `project_json` overrides
     /// where it is read from), else the POMs of a Maven build, else
     /// directory conventions.
@@ -491,6 +519,11 @@ impl ProjectModel {
             .ancestors()
             .skip(1)
             .find(|ancestor| self.directory_index.contains_key(*ancestor))?;
+        // semadex: files that lie anywhere in a folder without a build keep
+        // to no layout.
+        if self.origin == ModelOrigin::DirectoryConvention && root == self.root {
+            return None;
+        }
         let directory = path.parent()?.strip_prefix(root).ok()?;
         let segments: Option<Vec<intern::Name>> = directory
             .components()

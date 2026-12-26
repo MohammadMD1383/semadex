@@ -1949,10 +1949,13 @@ impl InferCtx<'_> {
                     .scrutinee()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
                 self.yield_tys.push(Vec::new());
+                self.yield_expected
+                    .push((expected.cloned(), declared_target));
                 if let Some(block) = it.block() {
                     self.infer_switch_block(&block, &scrutinee, true);
                 }
                 let results = self.yield_tys.pop().unwrap_or_default();
+                self.yield_expected.pop();
                 if let Some(boxed) = self.boxed_switch_result(&results) {
                     return Value::Ty(boxed);
                 }

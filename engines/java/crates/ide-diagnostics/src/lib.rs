@@ -8561,6 +8561,7 @@ class Use { void u() { new D(); } }
             .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
             .map(|(_, text)| text.as_str())
             .collect();
+        // semadex: javac reports the class, not where it is made.
         assert_eq!(unhandled, ["D"], "{diags:?}");
     }
 
@@ -8609,7 +8610,8 @@ class Use {
             .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
             .map(|(_, text)| text.as_str())
             .collect();
-        assert_eq!(unhandled, ["C", "D"], "{diags:?}");
+        // semadex: as javac: the first class only.
+        assert_eq!(unhandled, ["C"], "{diags:?}");
     }
 
     #[test]
@@ -13180,6 +13182,131 @@ class Main extends Base {
             ["f", "g", "f", "initialized", "initialized"],
             "{diags:?}"
         );
+    }
+
+    /// semadex: what `this(…)` and `super(…)` are given is judged at every level.
+    #[test]
+    fn constructor_call_arguments_cannot_use_the_instance() {
+        let diags = check(
+            r#"
+class Base { int up; Base(int x) {} int given() { return 1; } }
+
+class Main extends Base {
+    int f;
+    static int sg() { return 1; }
+    int g() { return 1; }
+
+    Main(int x) { super(g()); }
+    Main(long x) { this(f); }
+    Main(byte x) { super(given()); }
+    Main(char x) { super(up); }
+    Main(short x) { super(sg()); }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["g", "f", "given", "up"], "{diags:?}");
+    }
+
+    #[test]
+    fn a_default_constructor_cannot_handle_what_its_superclass_throws() {
+        let diags = check(
+            r#"
+class Base { Base() throws Exception {} }
+class Bad extends Base { }
+class Good extends Base { Good() throws Exception {} }
+class Calm { Calm() throws RuntimeException {} }
+class Fine extends Calm { }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Bad"], "{diags:?}");
+    }
+
+    #[test]
+    fn every_value_of_a_switch_expression_has_to_fit() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+
+class Main {
+    int returned(int n) { return switch (n) { case 1: yield "a"; default: yield 2; }; }
+    void test(int n) {
+        int a = switch (n) { case 1 -> "b"; case 2 -> { yield "c"; } default -> 1; };
+        String s = switch (n) { case 1 -> 1; default -> "d"; };
+        byte b = switch (n) { case 1 -> 1; default -> 2; };
+        long l = switch (n) { case 1 -> 1; default -> 2L; };
+        Object o = switch (n) { case 1 -> 1; default -> "e"; };
+        List<String> none = switch (n) { case 1 -> List.of(); default -> List.of("f"); };
+        Function<String, Integer> f = switch (n) { case 1 -> x -> x.length(); default -> String::length; };
+        int nested = switch (n) { case 1 -> { Object q = switch (n) { default -> { yield "g"; } }; yield 1; } default -> 2; };
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["\"a\"", "\"b\"", "\"c\"", "1"], "{diags:?}");
+    }
+
+    #[test]
+    fn a_lambda_reads_a_local_only_after_it_has_a_value() {
+        let diags = check(
+            r#"
+class Main {
+    void test() {
+        int never;
+        int given;
+        given = 1;
+        Runnable a = () -> System.out.println(never);
+        Runnable b = () -> System.out.println(given);
+        Runnable c = () -> { int own; own = 1; System.out.println(own); };
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["never"], "{diags:?}");
+    }
+
+    #[test]
+    fn a_class_made_with_a_diamond_sees_its_protected_members() {
+        let diags = check_path(
+            r#"
+//- /b/Base.java
+package b;
+public abstract class Base<T> { protected final T value; protected Base(T v) { value = v; } protected void hook() {} }
+//- /a/Main.java
+package a;
+import b.Base;
+class Main {
+    Base<String> make() { return new Base<>("x") { void go() { value.length(); hook(); this.hook(); } }; }
+    void other(Base<String> b) { b.hook(); }
+}
+"#,
+            "/a/Main.java",
+        );
+        let found = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .count();
+        assert_eq!(found, 1, "{diags:?}");
     }
 
     /// #457 的 repro：字段读取、实例方法、`this`、有初值字段赋值、`super`、lambda 捕获。

@@ -38,7 +38,8 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
             (directory, path)
         })
         .collect();
-    if module_directories.is_empty() {
+    let without_build = module_directories.is_empty();
+    if without_build {
         module_directories.push((root.to_path_buf(), ":".to_owned()));
     }
     for build in crate::gradle::included_builds(root) {
@@ -55,7 +56,12 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
     for (directory, name) in module_directories {
         let module_id = ModuleId(modules.len() as u32);
         let mut ids = Vec::new();
-        for (name, directories) in source_sets_by_convention(&directory) {
+        let mut by_convention = source_sets_by_convention(&directory);
+        // semadex: files that lie anywhere.
+        if by_convention.is_empty() && without_build {
+            by_convention.push(("main".to_owned(), vec![directory.clone()]));
+        }
+        for (name, directories) in by_convention {
             let id = SourceSetId(source_sets.len() as u32);
             ids.push(id);
             source_sets.push(SourceSet {
@@ -203,6 +209,39 @@ mod tests {
             model.source_set_of(&root.join("api/build/generated/B.kt")),
             None
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn files_without_a_build_get_a_standard_library_or_a_note() {
+        let root = std::env::temp_dir().join(format!("ka-convention-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        touch(&root.join("scratch/A.kt"));
+        let library = crate::Library {
+            coordinates: None,
+            jar: PathBuf::from("/lib/kotlin-stdlib.jar"),
+            sources_jar: None,
+        };
+
+        let mut model = discover(&root);
+        let own = model.source_set_of(&root.join("scratch/A.kt")).unwrap();
+        model.set_standard_library(|| Some(library.clone()));
+        assert_eq!(
+            model.source_set(own).libraries,
+            std::slice::from_ref(&library)
+        );
+
+        let mut model = discover(&root);
+        model.set_standard_library(|| None);
+        let note = model.missing_libraries_note().unwrap();
+        assert!(note.contains("Kotlin's standard library"), "{note}");
+
+        // A build says itself which one, once it is exported.
+        touch(&root.join("build.gradle.kts"));
+        touch(&root.join("src/main/kotlin/B.kt"));
+        let mut model = discover(&root);
+        model.set_standard_library(|| Some(library));
+        assert_eq!(model.source_sets[0].libraries, []);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

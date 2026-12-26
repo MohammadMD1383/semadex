@@ -85,10 +85,16 @@ pub fn read_workspaces_reporting(
 ) -> Result<LoadedFiles, project_model::LoadError> {
     report(LoadStep::ReadingModel);
     let started = Instant::now();
-    let models = folders
+    let mut models = folders
         .iter()
         .map(|(root, project_json)| ProjectModel::load(root, project_json.as_deref()))
         .collect::<Result<Vec<_>, _>>()?;
+    // Tests don't depend on what this machine has.
+    if !cfg!(test) {
+        models
+            .iter_mut()
+            .for_each(ProjectModel::find_standard_library);
+    }
     let model = ProjectModel::combined(models);
     let model_time = started.elapsed();
 
