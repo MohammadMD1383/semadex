@@ -5,7 +5,11 @@ use crate::error::{Error, Result};
 use crate::plugin::TaskSpec;
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Lines of output kept when a task fails and none of its problems could be read.
 const TAIL: usize = 40;
@@ -13,40 +17,115 @@ const TAIL: usize = 40;
 /// The same for a task that is run for its output.
 const SHOWN: usize = 400;
 
-pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
+/// How often the one who waits hears what a program printed last.
+const NEWS: Duration = Duration::from_secs(30);
+
+/// For a program that was asked to stop.
+const GRACE: Duration = Duration::from_secs(5);
+
+pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>, within: Option<Duration>) -> Result<Value> {
     let begin = std::time::Instant::now();
     let program = &t.command[0];
     let dir = t.dir.as_ref().unwrap_or(&ws.root);
-    let out = Command::new(program)
-        .args(&t.command[1..])
-        .args(extra)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb")
-        .output()
-        .map_err(|e| Error::io(program, e))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let mut c = Command::new(program);
+    c.args(&t.command[1..]).args(extra).current_dir(dir).env("NO_COLOR", "1").env("TERM", "dumb");
+    let ran = execute(c, within, GRACE)?;
+    let (ok, text) = (ran.code == Some(0) && !ran.stopped, ran.output);
     let (problems, rest) = parse(ws, t, &text);
     let mut v = json!({
-        "task": t.name, "ok": out.status.success(), "code": out.status.code(),
+        "task": t.name, "ok": ok, "code": ran.code.filter(|_| !ran.stopped),
         "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "problems": problems,
     });
+    if ran.stopped {
+        v["stopped"] = json!(true);
+    }
     if let Some(mut n) = count(&t.counts, &text) {
         n["of"] = json!(t.counted.as_deref().unwrap_or("tests"));
         v["counts"] = n;
     }
     // A failure that names no place, such as a panic in Go, is explained by what stands around it.
     let explained = problems.iter().any(|p| p["severity"] == "error" && p["path"].is_string());
-    if t.show || !out.status.success() && !explained {
+    if t.show || (ran.stopped || !ok && !explained) {
         // Problems are listed on their own.
         let all = t.show && problems.iter().all(|p| p["severity"] != "error");
         let (lines, kept) = (if all { text.lines().collect() } else { rest }, if t.show { SHOWN } else { TAIL });
         v["output"] = json!(lines[lines.len().saturating_sub(kept)..].join("\n"));
     }
     Ok(v)
+}
+
+/// How a program ended.
+pub struct Ran {
+    /// None if a signal ended it.
+    pub code: Option<i32>,
+    /// Whether its time was over.
+    pub stopped: bool,
+    pub output: String,
+}
+
+/// Runs a program to its end, or for so long, when it is asked to stop with all it started. Who waits for long is
+/// told what it printed last, so that a test that hangs has a name.
+pub fn execute(mut c: Command, limit: Option<Duration>, grace: Duration) -> Result<Ran> {
+    let name = c.get_program().to_string_lossy().into_owned();
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if limit.is_some() {
+        c.process_group(0);
+    }
+    let mut child = c.spawn().map_err(|e| Error::io(name, e))?;
+    let last: Arc<Mutex<String>> = Default::default();
+    let read = |mut from: Box<dyn Read + Send>| {
+        let last = last.clone();
+        std::thread::spawn(move || {
+            let (mut all, mut part) = (Vec::new(), [0; 8192]);
+            while let Ok(n @ 1..) = from.read(&mut part) {
+                all.extend_from_slice(&part[..n]);
+                let end = &all[all.len().saturating_sub(400)..];
+                if let Some(l) = String::from_utf8_lossy(end).lines().rev().find(|l| !l.trim().is_empty()) {
+                    *last.lock().unwrap() = l.trim().to_owned();
+                }
+            }
+            String::from_utf8_lossy(&all).into_owned()
+        })
+    };
+    let (out, err) = (read(Box::new(child.stdout.take().expect("piped"))), read(Box::new(child.stderr.take().expect("piped"))));
+    let group = -(child.id() as i32);
+    let signal = |s: i32| {
+        // SAFETY: only sends a signal, to the group that was made for this program.
+        unsafe { libc::kill(group, s) }
+    };
+    let begin = Instant::now();
+    let (mut end, mut news) = (limit.map(|l| begin + l), begin + NEWS);
+    let mut stopped = false;
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| Error::io("wait", e))? {
+            break s;
+        }
+        if end.is_some_and(|e| Instant::now() > e) {
+            signal(if stopped { libc::SIGKILL } else { libc::SIGTERM });
+            stopped = true;
+            end = Some(Instant::now() + grace);
+        }
+        if Instant::now() > news {
+            let said = last.lock().unwrap().clone();
+            let said = if said.is_empty() { "nothing printed yet".to_owned() } else { format!("last printed: {said}") };
+            eprintln!("running for {} s, {said}", begin.elapsed().as_secs());
+            news += NEWS;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(30));
+    };
+    if stopped {
+        // What it started can need a moment longer.
+        let until = Instant::now() + grace;
+        while signal(0) == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        signal(libc::SIGKILL);
+    }
+    let output = out.join().unwrap_or_default() + &err.join().unwrap_or_default();
+    Ok(Ran { code: status.code(), stopped, output })
 }
 
 /// How many tests ran, so that a filter that fits none doesn't look like a success.

@@ -1071,3 +1071,16 @@ fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
     assert!(inside("test").starts_with("other test\nsvc:test ok in "));
     assert!(p.run(&["run", "test"]).1.contains("a.toy:1"));
 }
+
+#[test]
+fn a_task_that_hangs_can_be_stopped_and_shows_what_it_printed() {
+    let p = Project::new();
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let manifest = "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[task]]\nname = \"hang\"\ncommand = [\"sh\", \"-c\", \"echo test one; sleep 60; echo two\"]\n";
+    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    let begin = std::time::Instant::now();
+    let (code, out, _) = p.run(&["run", "hang", "--within", "1"]);
+    assert!(code == 1 && out.starts_with("test one\nhang was stopped, since its time was over, in "), "{out}");
+    assert!(begin.elapsed().as_secs() < 20);
+}

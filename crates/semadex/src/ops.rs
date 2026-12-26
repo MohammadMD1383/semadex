@@ -1785,7 +1785,7 @@ impl Call<'_> {
             v["seconds"] = json!((begin.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             return Ok(v);
         }
-        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
+        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args, self.params["within"].as_u64().map(|s| Duration::from_secs(s.max(1)))) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
         // `rust:unused` in a project with several languages.

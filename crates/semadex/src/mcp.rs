@@ -141,7 +141,7 @@ const TOOLS: [Tool; 14] = [
         about: "Run one of the project's tasks and return its problems. verify runs the real compiler.",
         schema: || {
             schema(
-                json!({"task": text("Task name"), "args": {"type": "array", "items": {"type": "string"}, "description": "Extra arguments"}}),
+                json!({"task": text("Task name"), "args": {"type": "array", "items": {"type": "string"}, "description": "Extra arguments"}, "within": {"type": "integer", "description": "Stop it after so many seconds"}}),
                 &["task"],
             )
         },

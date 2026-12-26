@@ -25,7 +25,7 @@ struct Cli {
     /// Longest list to print, 0 for no limit
     #[arg(long, global = true, default_value_t = ops::DEFAULT_LIMIT)]
     limit: usize,
-    /// Seconds to wait at most, such as while an engine loads a large project; it goes on loading
+    /// Seconds to wait at most, such as while an engine loads a large project; it goes on loading. A task that isn't done by then is stopped
     #[arg(long, global = true, value_name = "SECONDS")]
     within: Option<u64>,
     #[command(subcommand)]

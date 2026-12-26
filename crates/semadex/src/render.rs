@@ -265,6 +265,7 @@ pub fn text(op: &str, v: &Value) -> String {
             }
             let end = match (v["ok"] == Value::Bool(true), v["code"].as_i64()) {
                 (true, _) => "ok".to_owned(),
+                _ if v["stopped"] == Value::Bool(true) => "was stopped, since its time was over,".to_owned(),
                 (_, Some(c)) => format!("failed with exit code {c}"),
                 _ => "was killed".to_owned(),
             };
