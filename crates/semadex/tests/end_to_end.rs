@@ -233,7 +233,7 @@ fn edits_made_by_other_tools_are_seen_at_once() {
     p.write("b.toy", "def three\n");
     let (code, out, _) = p.run(&["check", "--all"]);
     assert_eq!(code, 1);
-    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n") && out.contains("\n1 errors in 2 files"), "{out}");
+    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n") && out.contains("\n1 error in 2 files"), "{out}");
     assert_eq!(p.run(&["check", "--all", "--fail-on", "warning"]).0, 1);
     p.write("new.toy", "def two\n");
     assert_eq!(p.run(&["check", "a.toy"]).0, 0);
@@ -267,12 +267,12 @@ fn a_check_also_tells_of_the_settings_a_file_is_under() {
     p.write("toy.settings", "x\n");
     let (code, out, _) = p.run(&["check", "a.toy"]);
     assert_eq!(code, 1);
-    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("1 errors in 1 files"), "{out}");
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("1 error in 1 file"), "{out}");
     for i in 0..30 {
         p.write(&format!("n{i}.toy"), "");
     }
     let (_, out, _) = p.run(&["check", "--all"]);
-    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("\n1 errors in 32 files"), "{out}");
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("\n1 error in 32 files"), "{out}");
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn a_refactoring_takes_a_range_and_a_name() {
     assert!(out.contains("-def one\n+def whole\n"), "{out}");
     let out = p.ok(&["fixes", "a.toy:1:1-2:8", "--pick", "1", "--apply"]);
     // The other file used what is gone.
-    assert!(out.starts_with("changed a.toy\n1 new errors:\nb.toy:2:"), "{out}");
+    assert!(out.starts_with("changed a.toy\n1 new error:\nb.toy:2:"), "{out}");
     assert_eq!(p.read("a.toy"), "def part\n");
     assert_eq!(p.run(&["fixes", "b.toy:2-1"]).0, 3);
 }
@@ -438,7 +438,7 @@ fn an_engine_does_a_task_of_its_own() {
     assert_eq!(p.run(&["run", "ask"]).0, 1);
     // What it wants to have written is written, and checked.
     let said = p.ok(&["run", "ask", "--", "write", "a.toy", "use nowhere"]);
-    assert!(said.starts_with("write a.toy use nowhere\n1 new errors:\na.toy:1:5: error: "), "{said}");
+    assert!(said.starts_with("write a.toy use nowhere\n1 new error:\na.toy:1:5: error: "), "{said}");
     assert!(p.read("a.toy").starts_with("use nowhere\n"));
 }
 
@@ -664,7 +664,7 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
     let (code, _, err) = p.run(&["def", "nothing"]);
     assert_eq!(code, 1);
     assert!(err.contains("could not start engine `absent`"), "{err}");
-    assert!(p.ok(&["check", "--all"]).contains("1 files have no working plugin"));
+    assert!(p.ok(&["check", "--all"]).contains("1 file has no working plugin"));
     // One that can't be read is named, too.
     std::fs::write(dir.join("plugin.toml"), manifest.replace("schema = 1", "schema = 1\nnews = 2")).unwrap();
     p.ok(&["stop"]);

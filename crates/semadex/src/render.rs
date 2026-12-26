@@ -22,6 +22,10 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v["items"].as_array().into_iter().flatten()
 }
 
+fn several(n: u64, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 /// How many tests a task ran, where its output tells.
 fn counts(v: &Value) -> String {
     let n = |k: &str| v[k].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {k}"));
@@ -178,7 +182,7 @@ pub fn text(op: &str, v: &Value) -> String {
             if let Some((p, n)) = items(v).find_map(|p| Some((p, p["fixes"][0]["n"].as_u64()?))) {
                 let _ = writeln!(o, "To take a fix: fixes {} with pick {n} and apply", place(p));
             }
-            let _ = write!(o, "{} errors in {} files", v["errors"], v["files"]);
+            let _ = write!(o, "{} in {}", several(v["errors"].as_u64().unwrap_or(0), "error"), several(v["files"].as_u64().unwrap_or(0), "file"));
             if v["complete"] == Value::Bool(false) {
                 o.push_str("; certain errors only");
                 if v["verify"] == Value::Bool(true) {
@@ -194,7 +198,8 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{n} turned off in semadex.toml");
             }
             if let Some(u) = v["unchecked"].as_array() {
-                let _ = writeln!(o, "{} files have no working plugin and were not checked", u.len());
+                let was = if u.len() == 1 { "has no working plugin and was" } else { "have no working plugin and were" };
+                let _ = writeln!(o, "{} {was} not checked", several(u.len() as u64, "file"));
             }
             return o;
         }
@@ -233,7 +238,7 @@ pub fn text(op: &str, v: &Value) -> String {
                 if let Some(new) = v["new_errors"].as_array() {
                     let _ = match new.len() {
                         0 => writeln!(o, "no new errors"),
-                        n => writeln!(o, "{n} new errors:"),
+                        n => writeln!(o, "{}:", several(n as u64, "new error")),
                     };
                     new.iter().for_each(|p| problem(p, &mut o));
                 }
