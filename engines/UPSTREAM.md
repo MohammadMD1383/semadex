@@ -216,6 +216,13 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/hir-ty/src/members.rs`: `MutableList.iterator()` is a `MutableIterator`, and the members of the Java class
   behind a Kotlin collection are used only where Kotlin has none of the name.
 - `kotlin/crates/hir-def/src/resolver.rs`: a class nested in an interface isn't in scope in what implements it.
+- `kotlin/crates/hir-ty/src/infer/`: more errors: calls that two functions take equally well, arguments outside a type
+  parameter's bound, `return` in a lambda with the wrong type, a Java setter given the wrong type, `f.invoke()` and
+  `val (a, b) = …` on what may be null, members of a `this` that may be null, a `when` that needs an `else`, and
+  a setter of a `val`. `a?.b[0]` isn't one: the index belongs to the safe call. A file with a top-level property that has its
+  accessor on a line of its own was taken for a script, where names aren't judged (`declarations.rs`, `is_script`).
+- `kotlin/crates/ide/src/diagnostics/`: a missing import is an error, as for the compiler, except where
+  generated sources are missing.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 
 ## Not a fork: `js/`

@@ -2082,7 +2082,23 @@ impl<'db> Inferrer<'db> {
             {
                 self.record_missing_operator(super::MissingOperator {
                     range: TextRange::of(variable),
-                    function: component,
+                    function: component.clone(),
+                    receiver: value.clone(),
+                });
+            }
+            // semadex: `singleOrNull().let { (a, b) -> … }`.
+            if index == 0
+                && certain
+                && kind == LocalKind::LambdaParameter
+                && let Ty::Class(class) = value
+                && value.nullability() == crate::ty::Nullability::Nullable
+                && self.types.hierarchy_complete(class.class)
+                && hir_def::def_map::classpath_complete(self.db, self.file)
+                && !self.has_nullable_extension(value, &component)
+            {
+                self.record_missing_operator(super::MissingOperator {
+                    range: TextRange::of(variable),
+                    function: component.clone(),
                     receiver: value.clone(),
                 });
             }
@@ -2194,6 +2210,9 @@ pub fn is_script(parse: &Parse) -> bool {
                 | "object_declaration"
                 | "function_declaration"
                 | "property_declaration"
+                // semadex: the grammar puts an accessor on its own line beside its property.
+                | "getter"
+                | "setter"
                 | "type_alias"
         )
     })
