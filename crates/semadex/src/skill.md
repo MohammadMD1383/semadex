@@ -18,7 +18,8 @@ comments, configuration and plain words.
 3. **See what a change touches** before you make it: `semadex refs 'Cart#total'`, `semadex callers 'Cart#total'`,
    `semadex impl Cart` for all that implement or extend it, at any depth; `subs` only lists the next level. `semadex history 'Cart#total' --patch` tells why it is as it is.
 4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
-   line, without touching the file. Name a line inside the function where `cart` is known.
+   line, without touching the file. The line has to be inside the
+   function where `cart` is known; its name does too: `semadex complete 'Cart#total' --expr 'this.'`.
 5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
    and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it can change
    the signature, move or delete; on lines, `semadex fixes src/cart.ts:12-20`, it extracts. It lists what is possible,
@@ -33,7 +34,7 @@ comments, configuration and plain words.
 8. **When something fails with a stack trace,** `npm test 2>&1 | semadex trace` shows which of its lines are in this
    project, with their code. It reads traces of every language, also from another machine.
 9. **When a value is not what you expect,** look at it instead of adding print statements:
-   `semadex debug start --at 'src/cart.ts:12 if n > 3' -- npm test`, then `semadex debug eval 'cart.items'`,
+   `semadex debug start --at 'src/cart.ts:12 if n > 3' -- npm test`, or `--at 'Cart#total'` for its first line, then `semadex debug eval 'cart.items'`,
    `semadex debug next`, and `semadex debug stop`. Without running it, `semadex flow src/cart.ts:12:total --from`
    shows where a value comes from, through calls, returns and fields, and `--to` where it ends up.
 

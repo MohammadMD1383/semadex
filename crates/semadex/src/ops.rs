@@ -734,7 +734,16 @@ impl Call<'_> {
     }
 
     fn complete(&self) -> Result<Value> {
-        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let mut place = self.ws.locate(self.need("at")?, self.cwd())?;
+        // In a function given by its name, what counts is what its code can see.
+        if self.str("expr").is_some()
+            && workspace::split_position(self.need("at")?).is_none()
+            && let Ok(body) = self.body()
+            && let (Some(line), Some(code)) = (body["line"].as_u64(), body["code"].as_str())
+            && let Some(inside) = crate::debug::first_statement(code, place.path.extension().and_then(|e| e.to_str()).unwrap_or(""))
+        {
+            place = Place { line: line as usize - 1 + inside, character: 0, ..place };
+        }
         let s = self.ws.session_for(&place.path)?;
         self.require(&s, "completionProvider")?;
         let uri = text::uri(&place.path);

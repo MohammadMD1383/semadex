@@ -951,7 +951,7 @@ impl Workspace {
 }
 
 /// `file:line:rest`, where `file` may itself contain colons.
-fn split_position(s: &str) -> Option<(&str, usize, &str)> {
+pub fn split_position(s: &str) -> Option<(&str, usize, &str)> {
     let (head, last) = s.rsplit_once(':')?;
     let (file, line) = head.rsplit_once(':')?;
     Some((file, line.parse().ok()?, last))

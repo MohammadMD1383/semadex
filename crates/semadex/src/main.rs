@@ -266,7 +266,7 @@ struct Wait {
 enum Debug {
     /// Run a command until it stops or ends
     Start {
-        /// file:12, file:12 if n > 3, or file:12 log n, total to print values and go on
+        /// file:12 or a function, file:12 if n > 3, or file:12 log n, total to print values and go on
         #[arg(long)]
         at: Vec<String>,
         /// Also stop at exceptions that are caught
