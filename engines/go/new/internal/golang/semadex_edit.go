@@ -108,16 +108,23 @@ func (f *changeFile) apply(edits []refactor.Edit) {
 	}
 }
 
-// text returns the source of a range with all rewrites inside it done.
+// text returns the source of a range with all rewrites inside it done, without what is added before it.
 func (f *changeFile) text(start, end token.Pos) string {
 	var inside []rewrite
 	for _, r := range f.rewrites {
-		if r.start >= start && r.end <= end && (r.start != start || r.end != end) {
+		if r.start >= start && r.end <= end && (r.start != start || r.end != end && r.end != start) {
 			inside = append(inside, r)
 		}
 	}
-	// Outer before inner, so that inner ones are left to the outer's text function.
+	// Outer before inner, so that inner ones are left to the outer's text function. What is only added
+	// comes before what is there.
 	slices.SortStableFunc(inside, func(a, b rewrite) int {
+		if a.start == b.start && (a.start == a.end) != (b.start == b.end) {
+			if a.start == a.end {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(b.end, a.end))
 	})
 	var out strings.Builder
