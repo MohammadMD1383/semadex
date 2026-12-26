@@ -222,6 +222,7 @@ struct Run<'p> {
 }
 
 impl Project {
+    #[cfg(test)]
     pub fn new(modules: Vec<Module>) -> Self {
         let by_name = Modules::new(modules.iter().map(|m| (Some(m.name.as_str()), SystemPath::new(&m.place))));
         Self { leads_to_circle: vec![false; modules.len()], modules, by_name, circle: vec![] }.with_circles()

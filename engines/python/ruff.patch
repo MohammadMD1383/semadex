@@ -398,6 +398,110 @@ index 29cb91a..629f530 100644
      /// Returns whether this symbol has a `@deprecated` decorator.
      pub fn deprecated(&self) -> bool {
          self.member.as_ref().is_some_and(|member| member.deprecated)
+diff --git a/crates/ty_ide/src/call_hierarchy/incoming_calls.rs b/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
+index e3cb9d2..73a2386 100644
+--- a/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
++++ b/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
+@@ -11,7 +11,7 @@ use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal
+ use ruff_python_ast::{self as ast, AnyNodeRef};
+ use ruff_python_trivia::NameMatcher;
+ use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use ty_module_resolver::ResolverFile;
+ use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
+ use ty_python_core::ProgramFile;
+@@ -29,6 +29,16 @@ const MAX_MIN_FILES_PER_PARALLEL_JOB: usize = 16;
+ /// Find every place in the project that calls the symbol at `offset`, grouped
+ /// by enclosing function/method/class/module.
+ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> Vec<IncomingCall> {
++    incoming_calls_among(db, file, offset, None)
++}
++
++/// The same, but looks only into some of the files.
++pub fn incoming_calls_among(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
++    among: Option<&FxHashSet<File>>,
++) -> Vec<IncomingCall> {
+     let module = parsed_module(db, file.python_file(db)).load(db);
+     let source_file = file.file(db);
+     let model = SemanticModel::new(db, file);
+@@ -76,7 +86,7 @@ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> V
+     if is_externally_visible {
+         let program = model.program();
+         let files = db.project().files(db);
+-        let files: Vec<_> = files.iter().filter(|other| *other != source_file).collect();
++        let files: Vec<_> = files.iter().filter(|other| *other != source_file && among.is_none_or(|all| all.contains(other))).collect();
+         let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
+         let matcher = needle.map(NameMatcher::new);
+         // The byte-level text prefilter still pays off as a coarse gate:
+diff --git a/crates/ty_ide/src/code_action.rs b/crates/ty_ide/src/code_action.rs
+index bdcd061..405bfc6 100644
+--- a/crates/ty_ide/src/code_action.rs
++++ b/crates/ty_ide/src/code_action.rs
+@@ -4,7 +4,7 @@ use ruff_db::parsed::parsed_module;
+ 
+ use ruff_diagnostics::Edit;
+ use ruff_python_ast::find_node::covering_node;
+-use ruff_text_size::TextRange;
++use ruff_text_size::{Ranged, TextRange};
+ use ty_project::Db;
+ use ty_python_core::ProgramFile;
+ use ty_python_semantic::lint::LintId;
+@@ -57,12 +57,15 @@ fn unresolved_fixes(
+     let parsed = parsed_module(db, file.python_file(db)).load(db);
+     let node = covering_node(parsed.syntax().into(), diagnostic_range).node();
+     let symbol = &node.expr_name()?.id;
++    let range = node.range();
+     Some(
+         completion::unresolved_fixes(db, file, &parsed, symbol, node)
+             .into_iter()
+-            .map(|import| QuickFix {
++            .map(move |import| QuickFix {
+                 title: import.label,
+-                edits: vec![import.edit],
++                edits: std::iter::once(import.edit)
++                    .chain(import.rename.map(|text| Edit::range_replacement(text, range)))
++                    .collect(),
+                 preferred: true,
+             }),
+     )
+diff --git a/crates/ty_ide/src/completion.rs b/crates/ty_ide/src/completion.rs
+index 2a26fcc..18b5cbe 100644
+--- a/crates/ty_ide/src/completion.rs
++++ b/crates/ty_ide/src/completion.rs
+@@ -203,9 +203,12 @@ impl<'db> Completions<'db> {
+             .into_iter()
+             .map(|CompletionRanker(c)| c)
+             .filter_map(|item| {
++                // `import httpx` makes `httpx.URL` of `URL`.
++                let rename = item.insert.filter(|text| **text != *item.name).map(|text| text.to_string());
+                 Some(ImportEdit {
+                     label: format!("import {}", item.qualified?),
+                     edit: item.import?,
++                    rename,
+                 })
+             })
+             .collect()
+@@ -227,6 +230,7 @@ impl<'db> Completions<'db> {
+                 Some(ImportEdit {
+                     label: format!("qualify {}", item.insert.as_ref()?),
+                     edit: Edit::replacement(item.insert?.to_string(), range.start(), range.end()),
++                    rename: None,
+                 })
+             })
+             .collect()
+@@ -2252,6 +2256,8 @@ fn detect_set_function_args<'m>(cursor: &ContextCursor<'m>) -> FxHashSet<&'m str
+ pub(crate) struct ImportEdit {
+     pub label: String,
+     pub edit: Edit,
++    /// What the use has to say after the import, if not what it says now.
++    pub rename: Option<String>,
+ }
+ 
+ /// Get fixes that would resolve an unresolved reference
 diff --git a/crates/ty_ide/src/hover.rs b/crates/ty_ide/src/hover.rs
 index a5d97c9..c958f3e 100644
 --- a/crates/ty_ide/src/hover.rs
@@ -421,9 +525,18 @@ index a5d97c9..c958f3e 100644
                  ty,
                  variance: None,
 diff --git a/crates/ty_ide/src/lib.rs b/crates/ty_ide/src/lib.rs
-index c46e14c..803bbcf 100644
+index c46e14c..cd3db3a 100644
 --- a/crates/ty_ide/src/lib.rs
 +++ b/crates/ty_ide/src/lib.rs
+@@ -37,7 +37,7 @@ mod will_rename;
+ mod workspace_symbols;
+ 
+ pub use all_symbols::{AllSymbolInfo, all_symbols};
+-pub use call_hierarchy::incoming_calls::{IncomingCall, incoming_calls};
++pub use call_hierarchy::incoming_calls::{IncomingCall, incoming_calls, incoming_calls_among};
+ pub use call_hierarchy::outgoing_calls::{OutgoingCall, outgoing_calls};
+ pub use call_hierarchy::{CallHierarchyItem, prepare_call_hierarchy};
+ pub use code_action::{QuickFix, code_actions};
 @@ -58,13 +58,15 @@ pub use inlay_hints::{
  };
  pub use markup::MarkupKind;
@@ -443,7 +556,7 @@ index c46e14c..803bbcf 100644
      TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_subtypes, type_hierarchy_supertypes,
  };
 diff --git a/crates/ty_ide/src/references.rs b/crates/ty_ide/src/references.rs
-index 3b93c30..4827e6e 100644
+index 3b93c30..16da919 100644
 --- a/crates/ty_ide/src/references.rs
 +++ b/crates/ty_ide/src/references.rs
 @@ -10,7 +10,7 @@
@@ -524,6 +637,36 @@ index 3b93c30..4827e6e 100644
  fn references_for_search(
      db: &dyn Db,
      file: ProgramFile<'_>,
+@@ -186,6 +239,8 @@ fn references_for_search(
+                 .collect()
+         };
+         let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
++        // The trees of thousands of files would take more memory than all that is found out from them.
++        let is_large = files.len() > 4000;
+         let other_references = files
+             .into_par_iter()
+             .with_min_len(minimum_job_len)
+@@ -198,7 +253,7 @@ fn references_for_search(
+                 let other_file = ProgramFile::new(db, other_file, program);
+                 // A parameter's declaration and body uses must also be searched when the
+                 // request starts from a keyword argument in another file.
+-                if has_fixture_target
++                let found = if has_fixture_target
+                     || is_externally_visible_symbol
+                     || search.target_definitions.iter().any(|resolved| {
+                         resolved
+@@ -211,7 +266,11 @@ fn references_for_search(
+                     // Outside their defining files, parameters can be referenced via keyword
+                     // argument labels (e.g. `f(param=...)`). Only consider keyword arguments here.
+                     references_for_keyword_arguments_in_file(db, other_file, search, mode)
++                };
++                if is_large {
++                    parsed_module(db, other_file.python_file(db)).clear_if_closed(db);
+                 }
++                found
+             })
+             .flat_map_iter(|references| references)
+             .collect::<Vec<_>>();
 diff --git a/crates/ty_ide/src/rename.rs b/crates/ty_ide/src/rename.rs
 index 4fc5503..7b39705 100644
 --- a/crates/ty_ide/src/rename.rs
@@ -873,6 +1016,19 @@ index e5ec137..e3dd1b4 100644
      // Even if this file is excluded, `program_for_dependency` prefers the project's
      // search paths over any script's. Skip the glob checks for files under a source root.
      if project_program
+diff --git a/crates/ty_project/src/lib.rs b/crates/ty_project/src/lib.rs
+index 7d9dc80..adae793 100644
+--- a/crates/ty_project/src/lib.rs
++++ b/crates/ty_project/src/lib.rs
+@@ -684,7 +684,7 @@ impl Project {
+     }
+ 
+     /// Returns the open files in the project.
+-    fn open_files(self, db: &dyn Db) -> &FxHashSet<File> {
++    pub fn open_files(self, db: &dyn Db) -> &FxHashSet<File> {
+         self.open_fileset(db)
+     }
+ 
 diff --git a/crates/ty_project/src/metadata/options.rs b/crates/ty_project/src/metadata/options.rs
 index fc12002..ea44aea 100644
 --- a/crates/ty_project/src/metadata/options.rs
@@ -2808,18 +2964,22 @@ index e082a66..dd75658 100644
  
 diff --git a/crates/ty_server/src/extension.rs b/crates/ty_server/src/extension.rs
 new file mode 100644
-index 0000000..e8ca068
+index 0000000..8f01d8a
 --- /dev/null
 +++ b/crates/ty_server/src/extension.rs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,137 @@
 +//! Lets the program around the server answer requests itself, with the server's own databases.
 +
 +use std::sync::OnceLock;
 +
 +use lsp_server::{Message, Notification, Request, ResponseError};
 +use serde_json::Value;
++use ruff_db::files::File;
++use ruff_text_size::TextSize;
++use rustc_hash::FxHashSet;
 +use ty_project::ProjectDatabase;
 +
++use crate::server::Action;
 +use crate::server::schedule::{BackgroundSchedule, Task};
 +use crate::session::Session;
 +use crate::session::client::Client;
@@ -2831,6 +2991,11 @@ index 0000000..e8ca068
 +    pub handle: fn(&Context, &str, Value) -> Result<Value, ResponseError>,
 +    /// Called with what the server announces.
 +    pub capabilities: fn(&mut Value),
++    /// The files that may call what is defined there, where not all are looked into, and what to say of it.
++    pub may_call: fn(&ProjectDatabase, File, TextSize) -> (Option<FxHashSet<File>>, Option<String>),
++    /// Whether what ty found out takes too much memory. The projects then start anew before the next
++    /// request, as it stays in memory as long as a database does.
++    pub is_full: fn() -> bool,
 +}
 +
 +static EXTENSION: OnceLock<Extension> = OnceLock::new();
@@ -2852,6 +3017,29 @@ index 0000000..e8ca068
 +            method.to_string(),
 +            params,
 +        )));
++    }
++}
++
++pub(crate) fn may_call(
++    db: &ProjectDatabase,
++    file: File,
++    offset: TextSize,
++) -> (Option<FxHashSet<File>>, Option<String>) {
++    EXTENSION
++        .get()
++        .map_or((None, None), |e| (e.may_call)(db, file, offset))
++}
++
++pub(crate) fn tell(client: &Client, note: &str) {
++    client.send(Message::Notification(Notification::new(
++        "semadex/note".to_string(),
++        serde_json::json!({"message": note}),
++    )));
++}
++
++pub(crate) fn forget_if_full(client: &Client) {
++    if EXTENSION.get().is_some_and(|e| (e.is_full)()) {
++        client.queue_action(Action::Forget);
 +    }
 +}
 +
@@ -2885,6 +3073,7 @@ index 0000000..e8ca068
 +                    params,
 +                )
 +            });
++            forget_if_full(client);
 +            match result {
 +                Ok(Ok(value)) => client.respond(&id, Ok(value)),
 +                Ok(Err(error)) => client.respond_err(id, error),
@@ -2965,6 +3154,68 @@ index 4f90a2c..a7e278d 100644
  
      match LspRequestMethod::from(req.method.as_str()) {
          requests::ExecuteCommand::METHOD => sync_request_task::<requests::ExecuteCommand>(req),
+diff --git a/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs b/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs
+index efdef9b..7c981a2 100644
+--- a/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs
++++ b/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs
+@@ -24,7 +24,7 @@ impl RequestHandler for CallHierarchyIncomingCallsRequestHandler {
+ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
+     fn run(
+         snapshot: &SessionSnapshot,
+-        _client: &Client,
++        client: &Client,
+         params: CallHierarchyIncomingCallsParams,
+     ) -> crate::server::Result<Option<Vec<CallHierarchyIncomingCall>>> {
+         let encoding = snapshot.position_encoding();
+@@ -41,7 +41,16 @@ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
+                 continue;
+             };
+ 
+-            for call in ty_ide::incoming_calls(db, db.program_file(file), offset) {
++            let (among, note) = crate::extension::may_call(db, file, offset);
++            if let Some(note) = note {
++                crate::extension::tell(client, &note);
++            }
++            for call in ty_ide::incoming_calls_among(
++                db,
++                db.program_file(file),
++                offset,
++                among.as_ref(),
++            ) {
+                 // `from_ranges` are byte offsets into `call.from.file` (the caller),
+                 // NOT into `file` (the prepared/queried symbol). Capture the caller
+                 // file before moving `call.from` into `convert_to_lsp_item`.
+@@ -58,6 +67,7 @@ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
+                 calls.push(CallHierarchyIncomingCall { from, from_ranges });
+             }
+         }
++        crate::extension::forget_if_full(client);
+         if calls.is_empty() {
+             Ok(None)
+         } else {
+diff --git a/crates/ty_server/src/server/main_loop.rs b/crates/ty_server/src/server/main_loop.rs
+index 49330c6..ba6e915 100644
+--- a/crates/ty_server/src/server/main_loop.rs
++++ b/crates/ty_server/src/server/main_loop.rs
+@@ -169,6 +169,8 @@ impl Server {
+                         // paths into account.
+                         // self.try_register_file_watcher(&client);
+                     }
++
++                    Action::Forget => self.session.forget(),
+                 },
+                 Event::PollUvEnvironments { project_root } => {
+                     self.session.poll_uv_sync(&client, &project_root);
+@@ -296,6 +298,9 @@ pub(crate) enum Action {
+     /// Initialize the workspace after the server received
+     /// the options from the client.
+     InitializeWorkspaces(Vec<(Uri, ClientOptions)>),
++
++    /// Start the projects anew, with nothing found out.
++    Forget,
+ }
+ 
+ #[derive(Debug)]
 diff --git a/crates/ty_server/src/server/schedule.rs b/crates/ty_server/src/server/schedule.rs
 index d5d791e..5aad85d 100644
 --- a/crates/ty_server/src/server/schedule.rs
@@ -3024,7 +3275,7 @@ index fd9510e..4c375c9 100644
  }
  
 diff --git a/crates/ty_server/src/session.rs b/crates/ty_server/src/session.rs
-index 5a0f943..f62d61e 100644
+index 5a0f943..54b0077 100644
 --- a/crates/ty_server/src/session.rs
 +++ b/crates/ty_server/src/session.rs
 @@ -848,10 +848,6 @@ impl Session {
@@ -3038,7 +3289,42 @@ index 5a0f943..f62d61e 100644
              ProjectDatabase::use_defaults(metadata, system)
          });
  
-@@ -1282,12 +1278,8 @@ impl Session {
+@@ -870,6 +866,34 @@ impl Session {
+         publish_settings_diagnostics(self, client, root);
+     }
+ 
++    /// Starts all projects anew. Only a new database gives back the memory of what was found out.
++    pub(crate) fn forget(&mut self) {
++        let Some(index) = &self.index else { return };
++        for state in self.projects.values_mut() {
++            let old = &state.db;
++            let system = LSPSystem::new(
++                index.clone(),
++                self.native_system.clone(),
++                self.initialization_options.workspace_trust,
++            );
++            let metadata = old.project().metadata(old).clone();
++            let mut db = ProjectDatabase::use_defaults(metadata, system);
++            for file in old.project().open_files(old) {
++                let path = file.path(old);
++                if let Some(path) = path.as_system_path()
++                    && let Ok(file) = system_path_to_file(&db, path)
++                {
++                    db.project().open_file(&mut db, file);
++                } else if let ruff_db::files::FilePath::SystemVirtual(path) = path {
++                    let file = db.files().virtual_file(&db, path);
++                    db.project().open_file(&mut db, file.file());
++                }
++            }
++            state.db = db;
++        }
++        self.bump_revision();
++    }
++
+     /// Adds an uninitialized workspace to this session.
+     ///
+     /// This returns `true` when this workspace is added and `false`
+@@ -1282,12 +1306,8 @@ impl Session {
      }
  
      /// Returns whether requests may target this file while it is closed.

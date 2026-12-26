@@ -399,7 +399,11 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
 - `ty_module_resolver/src/packages.rs` is new, and `resolve.rs` uses it: a repository can hold several projects, each with modules and
   installed packages of its own, which it sees before those of the others. `python/src/packages.rs` finds them.
-- `ty_ide`: some functions are public, and a symbol tells where its name is.
+- `ty_ide`: some functions are public, and a symbol tells where its name is. The search for references lets go of the trees of
+  files in projects of more than 4,000, incoming calls can be looked for in some files only, and the fix `import httpx.URL` changes
+  the use too, where it only adds `import httpx`.
+- `ty_server`: `Session::forget` starts the projects with a new database, as nothing else gives back the memory. The extension says when.
+- `ruff_workspace`: `required-version` is not checked, as it is about the project's own Ruff.
 
 [Salsa](https://github.com/salsa-rs/salsa) 0.29.0, which ty keeps its results in, Apache-2.0 or MIT, is changed by `salsa.patch`:
 what a result depends on is kept once and not again in each result above it, which saves sympy 60% of its memory.

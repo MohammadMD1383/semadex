@@ -1023,6 +1023,31 @@ fn says_which_name_was_meant() {
 }
 
 #[test]
+fn offers_the_fix_that_is_meant() {
+    let settings = "[project]\nname = \"a\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n";
+    let code = "\"\"\"Web.\"\"\"\n\nimport shop\n\n\nclass URL:\n    def join(self, url: URL | None) -> int: ...\n\n\nPath(\".\")\nprint(Cart)\ntyping.cast(int, 1)\n";
+    let broken = "def f():\n    rteurn False\n\nform os import path\n";
+    let mut e = Engine::new("fixes_meant", &[("pyproject.toml", settings), ("shop.py", "class Cart: ...\n"), ("a.py", code), ("b.py", broken)]);
+    e.open("a.py");
+    e.open("b.py");
+    let all = actions(&mut e, "a.py", "quickfix");
+    let now = |title: &str| {
+        let fix = all.iter().find(|a| a["title"] == title).unwrap_or_else(|| panic!("{title}: {all:?}"));
+        applied(&e, "a.py", &fix["edit"])
+    };
+    assert_eq!(now("Add `from __future__ import annotations`"), code.replacen("\n\n", "\n\nfrom __future__ import annotations\n\n", 1));
+    assert_eq!(now("Put the type in quotes"), code.replace("URL | None", "\"URL | None\""));
+    // The file reads the module as `shop` already.
+    assert_eq!(now("import shop.Cart"), code.replace("import shop\n", "import shop\nfrom shop import Cart\n"));
+    let titles: Vec<&str> = all.iter().filter_map(|a| a["title"].as_str()).collect();
+    assert!(titles.iter().position(|t| *t == "import pathlib.Path") < titles.iter().position(|t| *t == "import zipfile.Path"), "{titles:?}");
+    assert!(titles.contains(&"import typing") && !titles.iter().any(|t| t.contains("Create the variable `typing`") || t.contains("Create the constant `typing`")), "{titles:?}");
+    let all = actions(&mut e, "b.py", "quickfix");
+    let titles: Vec<&str> = all.iter().filter_map(|a| a["title"].as_str()).collect();
+    assert!(titles.contains(&"Change to `return`") && titles.contains(&"Change to `from`") && !titles.iter().any(|t| t.starts_with("Create")), "{titles:?}");
+}
+
+#[test]
 fn finds_who_uses_a_special_method() {
     let cart = "class Cart:\n    def __init__(self): ...\n    def __enter__(self): return self\n    def __exit__(self, *a): ...\n    def __len__(self): return 1\n    def __getitem__(self, i): return i\n    def __radd__(self, o): return o\n    def __repr__(self): return ''\n    def __iter__(self): return iter([])\n\nclass Big(Cart):\n    def __len__(self): return 2\n";
     let used = "from cart import Cart, Big\n\ndef f(c: Cart, b: Big, x):\n    with c, b as d:\n        len(c), len(b), len(x)\n        c[1], 1 + b\n    if c: ...\n    for i in c: ...\n    Cart().__enter__()\n";

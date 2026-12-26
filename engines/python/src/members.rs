@@ -211,8 +211,11 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
         }
     }
     if let Some((name, _)) = defined_at(&s, range) {
-        let refused = delete(db, &s, range).err();
-        offer(DELETE, format!("Delete `{name}`, which nothing uses"), "refactor.delete", None, refused);
+        // The search for a name that is everywhere takes seconds.
+        let is_rare = db.project_files().filter(|f| text::has_word(source_text(db, *f).as_str(), &name)).nth(100).is_none();
+        let refused = if is_rare { delete(db, &s, range).err() } else { None };
+        let which = if is_rare { "which nothing uses" } else { "if nothing uses it" };
+        offer(DELETE, format!("Delete `{name}`, {which}"), "refactor.delete", None, refused);
     }
     out
 }
@@ -687,6 +690,16 @@ fn delete(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change, 
     if let Some(d) = own_decorators.iter().find(|d| !plain.iter().any(|p| s.str(d.range()).trim_start_matches('@').split('(').next().is_some_and(|n| n.rsplit('.').next() == Some(p)))) {
         return Err(format!("{}: `{}` may keep it for later", s.place(d.start()), s.str(d.range())));
     }
+    let mut is_method = false;
+    if let Stmt::FunctionDef(_) = statement
+        && let Some(f) = signature::function_at(s.body(), at)
+        && f.class.is_some()
+    {
+        is_method = true;
+        if signature::family(db, s, &f)?.members.len() > 1 {
+            return Err(format!("`{name}` overrides a method or is overridden, so it may be called by way of another class"));
+        }
+    }
     let mut known = FxHashSet::default();
     let mut change = Change::default();
     let mut places: Vec<String> = Vec::new();
@@ -699,16 +712,6 @@ fn delete(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change, 
         match without_import(&u, r.range(), &name) {
             Ok(e) if !is_package => change.add(db, r.file(), e),
             _ => places.push(u.place(r.range().start())),
-        }
-    }
-    let mut is_method = false;
-    if let Stmt::FunctionDef(_) = statement
-        && let Some(f) = signature::function_at(s.body(), at)
-        && f.class.is_some()
-    {
-        is_method = true;
-        if signature::family(db, s, &f)?.members.len() > 1 {
-            return Err(format!("`{name}` overrides a method or is overridden, so it may be called by way of another class"));
         }
     }
     if places.is_empty() && is_method {

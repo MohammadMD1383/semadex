@@ -401,6 +401,11 @@ pub fn why_missing(db: &ProjectDatabase, file: File, range: TextRange) -> String
     }
 }
 
+/// Whether the project names the package of this module anywhere.
+pub fn is_wanted(db: &ProjectDatabase, top: &str) -> bool {
+    is_mentioned_in_project(db, &package_of(top))
+}
+
 /// The package that has this module, as far as names tell.
 fn package_of(top: &str) -> String {
     let package = PACKAGES.iter().find(|(import, _)| *import == top).map_or(top, |(_, p)| p);
