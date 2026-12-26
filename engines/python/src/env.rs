@@ -2,16 +2,20 @@
 
 use std::path::{Path, PathBuf};
 
+fn is_environment(p: &Path) -> bool {
+    p.join("pyvenv.cfg").is_file() || p.join("conda-meta").is_dir()
+}
+
+/// The environment that a project has for itself.
+pub fn own(root: &Path) -> Option<PathBuf> {
+    [".venv", "venv", "env", ".env", ".virtualenv", "virtualenv", ".conda"].iter().map(|d| root.join(d)).find(|p| is_environment(p)).or_else(|| of_tool(root))
+}
+
 /// Where the packages of a project are, when they are not in `.venv`, which ty finds itself.
 /// The environment that the caller has active may be another project's.
 pub fn choose(root: &Path) {
-    let own = |p: &Path| p.join("pyvenv.cfg").is_file() || p.join("conda-meta").is_dir();
-    let active = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from).filter(|p| own(p));
-    let chosen = if own(&root.join(".venv")) {
-        None
-    } else {
-        ["venv", "env", ".env", ".virtualenv", "virtualenv", ".conda"].iter().map(|d| root.join(d)).find(|p| own(p)).or_else(|| of_tool(root)).or(active)
-    };
+    let active = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from).filter(|p| is_environment(p));
+    let chosen = own(root).or(active).filter(|p| *p != root.join(".venv"));
     // SAFETY: called before any other thread starts.
     unsafe {
         match &chosen {
@@ -21,8 +25,14 @@ pub fn choose(root: &Path) {
     }
 }
 
-/// Folders that hold the packages, where the build tool's settings name others than ty looks into.
-pub fn source_roots(root: &Path) {
+/// Tells ty where the packages are, where the build tool's settings name others than it looks into.
+pub fn tell_source_roots(root: &Path) {
+    // SAFETY: called before any other thread starts.
+    unsafe { std::env::set_var("SEMADEX_SOURCE_ROOTS", std::env::join_paths(source_roots(root)).unwrap_or_default()) };
+}
+
+/// Folders that hold the packages, as the build tool's settings name them.
+pub fn source_roots(root: &Path) -> Vec<PathBuf> {
     let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
     let pyproject: toml::Table = read("pyproject.toml").parse().unwrap_or_default();
     let tool = pyproject.get("tool");
@@ -69,8 +79,7 @@ pub fn source_roots(root: &Path) {
             roots.push(path);
         }
     }
-    // SAFETY: called before any other thread starts.
-    unsafe { std::env::set_var("SEMADEX_SOURCE_ROOTS", std::env::join_paths(roots).unwrap_or_default()) };
+    roots
 }
 
 /// The environment of a project, as `choose` left it.

@@ -409,6 +409,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - `doc array_map`, `doc 'DateTimeImmutable#modify'`, `refs`, `impl Countable` and `search` also
   know what PHP and its extensions bring.
+- For a misspelled function, class, member, constant, variable or named argument `check` tells the name
+  that was probably meant, and `fixes` puts it there.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
 - `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
@@ -421,8 +423,13 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
 - `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
   Composer; each script in `composer.json` is a task too.
+- `run add monolog/monolog`, `run remove`, `run update` and `run install` change the packages; `run package-api psr/log`
+  lists what a package offers, and `run package-api psr/log LoggerInterface` all members of one class.
+- `run run bin/import.php` runs a script and tells every warning with its place; `run fix` runs the project's Rector.
+- `run tests tests/CartTest.php:12` runs one test, `run tests CartTest` those of a class, and `run tests --affected`
+  those that can notice what changed. It tells only what failed: the place, the name and the message.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
-  changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
+  changed since then. With a path or a commit it runs only the tests that can get there; `--all` runs all. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or
   `--since main`, or that use the files you give, or the line in `src/Cart.php:42`, with the command for
   each test file. Calls are followed
@@ -723,6 +730,15 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
   applies Ruff's fixes and adds missing imports.
+- A name that doesn't exist comes with the one that was probably meant, and `fixes` changes it.
+- Several projects in one repository, such as `libs/core` and `libs/openai`, know each other: usages, renames and subclasses go through all
+  of them, and each keeps its own settings, environment and `tests` folder. LangChain's 2,693 files take 7 seconds and 0.7 GB.
+- Very large projects are checked in parts, so that they fit into a small machine: Home Assistant's 22,000 files take 1.6 GB instead of 5.
+  `SEMADEX_PYTHON_MB` sets what the engine may take; without it, that depends on the memory of the machine.
+- `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
+  and the operators, and counts the places where the type is unknown.
+- Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
+  that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
   `requirements.txt` lists are warnings.
@@ -741,9 +757,19 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
   overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
   them down, extract a superclass or a protocol, turn a method into a function or a function into a method, invert a
-  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, and
-  delete what nothing uses. Each does all of it, or refuses and names the place
+  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, turn
+  a method into a property or back, hide an attribute behind a property, and delete what nothing uses. Each does all of it, or refuses and names the place
   in the way. Where the type before a call is unknown, it tells which calls it left alone.
+- `fixes` on a name that isn't there yet writes it where it belongs: a function, class, method, attribute, property, constant,
+  field, enum member or parameter, in the file or class that the code names, with the parameters and types that all its uses show.
+  On a class it writes the abstract members that are missing, or overrides an inherited method (`--name METHOD`), with its
+  types and the imports they need.
+- `fixes` also offers other ways to write a place that the project's rules don't ask for, such as f-strings, `with` for `open`,
+  `pathlib` or comprehensions, and says when one may change what the code does.
+- `run annotate` writes types to functions that have none, from what they return, their defaults and the calls to them. It writes only what is
+  known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
+- `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
+  description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
 - `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and

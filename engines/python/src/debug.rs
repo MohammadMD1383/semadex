@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Numbers of threads, calls and values are those of debugpy times this, plus the process.
 const PROCESSES: u64 = 4096;
 /// How long a program that runs already may take to load debugpy.
-const ATTACH: Duration = Duration::from_secs(40);
+const ATTACH: Duration = Duration::from_secs(60);
 /// Stands before what a breakpoint logs, with the number of the breakpoint.
 const LOG: &str = "\u{1}semadex:";
 

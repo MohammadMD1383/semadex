@@ -507,7 +507,7 @@ fn installed(b: &Backend, facts: &FileFacts, text: &str, function: bool, d: &Dia
     b.psr4_mappings().read().iter().any(mapped) || b.fqn_class_index().read().keys().any(below) || b.fqn_uri_index().read().keys().any(below)
 }
 
-fn full_name<'a>(facts: &'a FileFacts, text: &'a str, d: &Diagnostic) -> &'a str {
+pub fn full_name<'a>(facts: &'a FileFacts, text: &'a str, d: &Diagnostic) -> &'a str {
     let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
     facts.names.get(&start).map_or_else(|| covered(text, d), String::as_str).trim_start_matches('\\')
 }
@@ -519,7 +519,7 @@ fn guarded(facts: &FileFacts, text: &str, d: &Diagnostic) -> bool {
 }
 
 /// The text a finding is about.
-fn covered<'a>(text: &'a str, d: &Diagnostic) -> &'a str {
+pub fn covered<'a>(text: &'a str, d: &Diagnostic) -> &'a str {
     let at = |p: &tower_lsp_server::gen_lsp_types::Position| crate::text::offset(text, p.line, p.character);
     text.get(at(&d.range.start)..at(&d.range.end)).unwrap_or("")
 }
