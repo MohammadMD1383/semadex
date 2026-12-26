@@ -520,10 +520,17 @@ fn an_item_moves_with_its_impls_and_everything_follows() {
     let lib = e.edited(&r["edit"], "src/lib.rs");
     assert!(lib.contains("use crate::sale::Cart;\nuse cart::{Pear};") && lib.contains("half(&crate::sale::Cart::default())"), "{lib}");
 
+    // The modules on the way are made. It compiles, or it would be refused.
+    let mut deep = a.clone();
+    deep["data"]["newName"] = json!("crate::a::b");
+    let r = e.ask("codeAction/resolve", deep);
+    let made: Vec<&Value> =
+        r["edit"]["documentChanges"].as_array().unwrap().iter().filter(|c| c["kind"] == "create").map(|c| &c["uri"]).collect();
+    assert_eq!(made, [&json!(e.uri("src/a.rs")), &json!(e.uri("src/a/b.rs"))], "{r}");
     let mut away = a;
-    away["data"]["newName"] = json!("crate::a::b");
+    away["data"]["newName"] = json!("crate::a-b::c");
     let refused = e.answer("codeAction/resolve", away);
-    assert_eq!(refused["error"]["message"], "nothing was moved: there is no module `crate::a`");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("is neither a file"), "{refused}");
 }
 
 #[test]
