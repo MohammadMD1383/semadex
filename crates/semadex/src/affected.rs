@@ -19,7 +19,7 @@ const CLASSES: usize = 25;
 const USAGE: &str = "usage: affected-tests [FILE[:LINE]..] [--since COMMIT]";
 
 /// The lines that are not as in `base`, from 0. A place where lines are gone counts as the lines around it.
-fn changed_lines(root: &Path, path: &Path, base: &str) -> Result<Vec<(u32, u32)>> {
+pub fn changed_lines(root: &Path, path: &Path, base: &str) -> Result<Vec<(u32, u32)>> {
     let shown = path.strip_prefix(root).unwrap_or(path).display().to_string();
     let diff = git(root, &["diff", "-U0", "--no-ext-diff", "--no-color", base, "--", &shown])?;
     if diff.is_empty() {
@@ -158,43 +158,73 @@ impl<'a> Back<'a> {
 }
 
 /// `--tests` for Gradle, `-Dtest` for Maven, in the module of the file.
-fn command(ws: &Workspace, g: &Graph, module: &str, set: &str, classes: &[&Class]) -> String {
+fn command(ws: &Workspace, g: &Graph, module: &str, set: &str, classes: &[&Class]) -> Vec<String> {
     let dir = if module == "." { ws.root.clone() } else { ws.root.join(module) };
     let name = |c: &Class| {
         let package = &g.files[g.decls[c.decl].file].package;
         let inner = g.title(c.decl).replace('.', "$");
         if package.is_empty() { inner } else { format!("{package}.{inner}") }
     };
-    let quoted = |s: &str| if s.contains(|c: char| c.is_whitespace() || "$()`&*#".contains(c)) { format!("'{s}'") } else { s.to_owned() };
     if dir.join("pom.xml").exists() {
         // Maven has its own meaning for other signs.
         let plain = |c: &Class| c.tests.iter().all(|(t, _)| g.decls[*t].name.chars().all(|x| x.is_alphanumeric() || x == '_'));
         let tests: Vec<String> = classes.iter().map(|c| if c.whole || c.tests.len() > NAMED || !plain(c) { name(c) } else { format!("{}#{}", name(c), c.tests.iter().map(|(t, _)| g.decls[*t].name.as_str()).collect::<Vec<_>>().join("+")) }).collect();
-        let module = if module == "." { String::new() } else { format!(" -pl {module} -am -Dsurefire.failIfNoSpecifiedTests=false") };
-        let mvn = if ws.root.join("mvnw").exists() { "./mvnw" } else { "mvn" };
-        if classes.len() > CLASSES {
-            return format!("{mvn}{} test", module.split(" -D").next().unwrap_or(""));
+        let mut all = vec![maven(ws)];
+        if module != "." {
+            all.extend(["-pl", module, "-am"].map(str::to_owned));
         }
-        return format!("{mvn}{module} test -Dtest={}", quoted(&tests.join(",")));
+        all.push("test".into());
+        if classes.len() <= CLASSES {
+            all.extend((module != ".").then(|| "-Dsurefire.failIfNoSpecifiedTests=false".to_owned()));
+            all.push(format!("-Dtest={}", tests.join(",")));
+        }
+        return all;
     }
-    let gradle = if ws.root.join("gradlew").exists() { "./gradlew" } else { "gradle" };
-    let task = if module == "." { set.to_owned() } else { format!(":{}:{set}", module.replace('/', ":")) };
-    if classes.len() > CLASSES {
-        return format!("{gradle} {task}");
-    }
-    let mut tests = Vec::new();
-    for c in classes {
+    let mut all = vec![gradle(ws), if module == "." { set.to_owned() } else { format!(":{}:{set}", module.replace('/', ":")) }];
+    for c in classes.iter().filter(|_| classes.len() <= CLASSES) {
         if c.whole || c.tests.len() > NAMED {
-            tests.push(format!("--tests {}", quoted(&name(c))));
+            all.extend(["--tests".to_owned(), name(c)]);
         } else {
-            tests.extend(c.tests.iter().map(|(t, _)| format!("--tests {}", quoted(&format!("{}.{}", name(c), g.decls[*t].name)))));
+            all.extend(c.tests.iter().flat_map(|(t, _)| ["--tests".to_owned(), format!("{}.{}", name(c), g.decls[*t].name)]));
         }
     }
-    format!("{gradle} {task} {}", tests.join(" "))
+    all
+}
+
+pub fn maven(ws: &Workspace) -> String {
+    if ws.root.join("mvnw").exists() { "./mvnw" } else { "mvn" }.into()
+}
+
+pub fn gradle(ws: &Workspace) -> String {
+    if ws.root.join("gradlew").exists() { "./gradlew" } else { "gradle" }.into()
+}
+
+/// As one would write it in a shell.
+fn written(command: &[String]) -> String {
+    let quoted = |s: &String| if s.contains(|c: char| c.is_whitespace() || "$()`&*#'\"".contains(c)) { format!("'{}'", s.replace('\'', "'\\''")) } else { s.clone() };
+    command.iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
+/// The commands for all tests that can notice changes of these lines.
+pub fn commands(ws: &Workspace, changes: &[(PathBuf, Vec<(u32, u32)>)]) -> Result<Vec<Vec<String>>> {
+    let g = Graph::of(ws)?;
+    let (from, _) = starts(ws, &g, changes, false);
+    let back = Back::new(&g);
+    Ok(by_task(ws, &g, &classes(&g, &back, &back.reached(&from))))
+}
+
+/// One command for each task that has some.
+fn by_task(ws: &Workspace, g: &Graph, all: &[Class]) -> Vec<Vec<String>> {
+    let mut by: BTreeMap<(String, &str), Vec<&Class>> = BTreeMap::new();
+    for c in all {
+        let f = &g.files[g.decls[c.decl].file];
+        by.entry((ws.project_of(&f.path).unwrap_or_else(|| ".".into()), task_of(&f.shown))).or_default().push(c);
+    }
+    by.iter().map(|((module, set), classes)| command(ws, g, module, set, classes)).collect()
 }
 
 /// The Gradle task of a source set: `test` for `src/test`, `jvmTest` for `src/jvmTest`, `integrationTest` for its own.
-fn task_of(shown: &str) -> &str {
+pub fn task_of(shown: &str) -> &str {
     match shown.split('/').skip_while(|p| *p != "src").nth(1) {
         Some("commonTest") => "jvmTest",
         Some(set) if set != "test" && !set.starts_with("test") => set,
@@ -388,13 +418,7 @@ fn answer(ws: &Workspace, g: &Graph, all: &[Class], total: usize, what: &str, un
     if all.len() > LISTED {
         text.push(format!("  … and {} more classes", all.len() - LISTED));
     }
-    // One command for each task that has some.
-    let mut by: BTreeMap<(String, &str), Vec<&Class>> = BTreeMap::new();
-    for c in all {
-        let f = &g.files[g.decls[c.decl].file];
-        by.entry((ws.project_of(&f.path).unwrap_or_else(|| ".".into()), task_of(&f.shown))).or_default().push(c);
-    }
-    let commands: Vec<String> = by.iter().map(|((module, set), classes)| command(ws, g, module, set, classes)).collect();
+    let commands: Vec<String> = by_task(ws, g, all).iter().map(|c| written(c)).collect();
     if !commands.is_empty() {
         text.push("Run them:".into());
         let short = |c: &String| if c.len() > 600 { format!("{}… (all of it with --json)", c.chars().take(600).collect::<String>()) } else { c.clone() };
@@ -450,7 +474,7 @@ class §ShopTest {
         let (tests, commands) = ask(&files, "build.gradle", 7);
         assert_eq!(tests, ["ShopTest.near", "ShopTest.far"]);
         assert_eq!(commands, ["gradle test --tests a.ShopTest.near --tests a.ShopTest.far"]);
-        assert_eq!(ask(&files, "pom.xml", 8), (vec!["ShopTest.apart".to_owned()], vec!["mvn test -Dtest='a.ShopTest#apart'".to_owned()]));
+        assert_eq!(ask(&files, "pom.xml", 8), (vec!["ShopTest.apart".to_owned()], vec!["mvn test '-Dtest=a.ShopTest#apart'".to_owned()]));
         // Between two members it is the class that is meant.
         assert_eq!(ask(&files, "pom.xml", 6).0, ["ShopTest.near", "ShopTest.far"]);
     }

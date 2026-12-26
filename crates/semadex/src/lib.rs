@@ -1,4 +1,5 @@
 pub mod affected;
+pub mod coverage;
 pub mod daemon;
 pub mod dap;
 pub mod debug;

@@ -2,6 +2,7 @@
 //! server are two ways to call them.
 
 use crate::affected;
+use crate::coverage;
 use crate::dependencies;
 use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
@@ -1566,6 +1567,7 @@ impl Call<'_> {
             let mut v = match own {
                 CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
                 CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
             };

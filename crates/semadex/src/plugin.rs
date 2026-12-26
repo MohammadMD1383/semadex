@@ -114,6 +114,7 @@ pub enum CoreTask {
     Dependencies,
     Unused,
     AffectedTests,
+    Coverage,
     /// Of every language, so it is no plugin's.
     Duplicates,
 }
