@@ -34,6 +34,8 @@ at build time. No copy of gopls is kept here:
 | `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. For those the compiler only looks for errors, and what it said is remembered until a file changes. |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
+| `golang/semadex_inline.go` | Inlining a variable takes the variable away with its only use, and refuses where that changes what happens |
+| `cache/semadex_index.go` | Deletes old lists of the module cache, which gopls leaves behind with every new library |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
 The patch hooks these in, handles changes on disk before the next request is answered, limits gopls's caches, and names methods `Type.Method` in outlines and

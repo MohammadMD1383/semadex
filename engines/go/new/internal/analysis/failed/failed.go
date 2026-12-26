@@ -225,7 +225,11 @@ func (c *checker) failsWithNil(body *ast.BlockStmt, i, last int) bool {
 	fails := false
 	like := func(call *ast.CallExpr) bool {
 		fn, open := c.callee(call)
-		return open && isError(c.TypesInfo.TypeOf(call).(*types.Tuple).At(last).Type()) || fn != nil && slices.Contains(c.nils(fn).Fails, i)
+		results, ok := c.TypesInfo.TypeOf(call).(*types.Tuple)
+		if !ok || results.Len() != last+1 {
+			return false // this doesn't compile
+		}
+		return open && isError(results.At(last).Type()) || fn != nil && slices.Contains(c.nils(fn).Fails, i)
 	}
 	for ret := range returns(body) {
 		switch len(ret.Results) {

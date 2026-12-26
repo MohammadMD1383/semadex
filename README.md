@@ -458,7 +458,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
-  that the files ask for, and references, renames and refactorings reach them. A rename on Linux
+  that the files ask for, and references, renames and refactorings reach them. Where a system breaks much of the
+  project, that is one line, as it may not be meant for it. A rename on Linux
   changes the Windows file too.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
@@ -494,7 +495,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  error, surround with or take out of `if`, `for` and functions. Inlining the only use of a variable removes the
+  variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 
 Known gaps:

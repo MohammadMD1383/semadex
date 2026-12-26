@@ -92,7 +92,7 @@ index 0aec859..8d0735f 100644
  	return cfg
  }
 diff --git a/internal/cache/errors.go b/internal/cache/errors.go
-index d7c1ca9..4119263 100644
+index d7c1ca9..470392c 100644
 --- a/internal/cache/errors.go
 +++ b/internal/cache/errors.go
 @@ -322,7 +322,7 @@ func toSourceDiagnostic(srcAnalyzer *settings.Analyzer, gobDiag *gobDiagnostic)
@@ -100,7 +100,7 @@ index d7c1ca9..4119263 100644
  			// This is asserted by analysistest.RunWithSuggestedFixes, but there
  			// may be gaps in test coverage.
 -			if diag.Code == "" || diag.Code == "default" {
-+			if diag.Code == "" || diag.Code == string(diag.Source) {
++			if diag.Code == "" {
  				bug.Reportf("missing Diagnostic.Code: %#v", *diag)
  			}
  		}
@@ -144,7 +144,7 @@ index 6d0110b..7a651ea 100644
  		modTime: mtime,
  		uri:     uri,
 diff --git a/internal/cache/imports.go b/internal/cache/imports.go
-index 380ebf6..535de05 100644
+index 380ebf6..27600dd 100644
 --- a/internal/cache/imports.go
 +++ b/internal/cache/imports.go
 @@ -144,7 +144,7 @@ func newImportsState(backgroundCtx context.Context, modCache *sharedModCache, en
@@ -156,6 +156,14 @@ index 380ebf6..535de05 100644
  	return s
  }
  
+@@ -187,6 +187,7 @@ func (s *modcacheState) getIndex() (*modindex.Index, error) {
+ 
+ func (s *modcacheState) refreshIndex() {
+ 	index, err := modindex.Update(s.gomodcache)
++	removeOldModcacheIndexes() // semadex
+ 	s.mu.Lock()
+ 	if err != nil {
+ 		if s.indexErr != nil {
 diff --git a/internal/cache/load.go b/internal/cache/load.go
 index 351ffcd..4ac23a2 100644
 --- a/internal/cache/load.go
@@ -496,6 +504,30 @@ index c6487cd..88267f6 100644
  	// Type check the current package.
  	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
  	if err != nil {
+diff --git a/internal/golang/inline.go b/internal/golang/inline.go
+index cb344e5..418407d 100644
+--- a/internal/golang/inline.go
++++ b/internal/golang/inline.go
+@@ -264,7 +264,7 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+ 	// Add parens to 'new' as needed by the 'use' context.
+ 	rhs = astutil.MaybeParenthesize(curUse.Parent().Node(), use, rhs)
+ 
+-	return pkg.FileSet(), &analysis.SuggestedFix{
++	fix := &analysis.SuggestedFix{
+ 		Message: fmt.Sprintf("Replace variable %q by its initializer expression", use.Name),
+ 		TextEdits: []analysis.TextEdit{
+ 			{
+@@ -273,5 +273,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+ 				NewText: []byte(FormatNode(pkg.FileSet(), rhs)),
+ 			},
+ 		},
+-	}, nil
++	}
++	if err := semadexInlineOne(pkg, pgf, curUse, curRHS, fix); err != nil {
++		return nil, nil, err
++	}
++	return pkg.FileSet(), fix, nil
+ }
 diff --git a/internal/golang/references.go b/internal/golang/references.go
 index bc0a2e4..8f30550 100644
 --- a/internal/golang/references.go

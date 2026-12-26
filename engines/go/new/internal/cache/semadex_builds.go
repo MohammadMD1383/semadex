@@ -805,3 +805,37 @@ func (s *Snapshot) SemadexMakesRoom(ctx context.Context, mp *metadata.Package, t
 	}
 	return false
 }
+
+// SemadexIncomplete reports whether the build has a tag for which the project makes room but has
+// nothing to fill it, such as the parts of an edition that is not public.
+func (s *Snapshot) SemadexIncomplete(ctx context.Context) bool {
+	tags := s.view.SemadexChosenTags()
+	if len(tags) == 0 {
+		return false
+	}
+	all, err := s.WorkspaceMetadata(ctx)
+	if err != nil {
+		return false
+	}
+	gaps, filled := 0, 0
+	seen := make(map[PackagePath]bool)
+	for _, mp := range all {
+		if seen[mp.PkgPath] || len(mp.IgnoredFiles) == 0 {
+			continue
+		}
+		seen[mp.PkgPath] = true
+		if !s.SemadexMakesRoom(ctx, mp, tags) {
+			continue
+		}
+		gaps++
+		for _, uri := range mp.CompiledGoFiles {
+			if fh, err := s.ReadFile(ctx, uri); err == nil {
+				if src, err := fh.Content(); err == nil && slices.ContainsFunc(semadexTags(buildConstraintFile(file.Go, src), false), func(tag string) bool { return slices.Contains(tags, tag) }) {
+					filled++
+					break
+				}
+			}
+		}
+	}
+	return gaps > 2*filled
+}

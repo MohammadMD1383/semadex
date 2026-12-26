@@ -156,7 +156,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if len(snapshot.View().EnvOverlay()) > 0 {
 		ds = withoutClashes(ctx, snapshot, mps[0], slices.DeleteFunc(slices.Clone(ds), onPurpose))
 	}
-	if !snapshot.SemadexNamed(ctx, uri) {
+	if !snapshot.SemadexNamed(ctx, uri) || snapshot.SemadexIncomplete(ctx) {
 		ds = slices.DeleteFunc(slices.Clone(ds), missing)
 	}
 	return noC(ctx, snapshot, uri, withoutUnknownC(ctx, snapshot, mps[0], ds))
