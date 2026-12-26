@@ -1592,8 +1592,10 @@ impl Call<'_> {
                 new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(s, f, all)));
             }
         }
-        if let Some(new) = new {
-            v["new_errors"] = json!(new);
+        match new {
+            Some(new) => v["new_errors"] = json!(new),
+            None if !compare && !files.is_empty() => v["notices"] = json!(["so many files changed that they weren't looked at for new errors; `check --all` does it"]),
+            None => {}
         }
         Ok(v)
     }

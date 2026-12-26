@@ -1155,6 +1155,9 @@ fn errors_are_told_in_files_that_still_say_the_old_name() {
     p.write("more.toy", "use lent\n");
     let out = p.ok(&["rename", "shared.toy", "shared.txt", "--apply"]);
     assert!(out.contains("\n1 new error:\nother.toy:2:5: error: `lent` is not declared"), "{out}");
+    (0..21).for_each(|i| p.write(&format!("u{i}.toy"), "use shared\n"));
+    let out = p.ok(&["rename", "other.toy:1:shared", "common", "--apply"]);
+    assert!(out.ends_with("note: so many files changed that they weren't looked at for new errors; `check --all` does it\n"), "{out}");
 }
 
 #[test]
