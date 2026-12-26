@@ -263,12 +263,82 @@ fn what_well_known_projects_write_is_right() {
         ("dates.py", "import datetime\n\ndef parse(s):\n    if s:\n        return datetime.date.today()\n    return datetime.datetime.now()\n\nd = parse(\"\")\nd.replace(tzinfo=None), d.hour\n"),
         // Django: a class with a decorator that works with and without arguments.
         ("decorated.py", "def plain(*args, path=None):\n    def inner(cls): return cls\n    return inner(*args) if args else inner\n\n@plain(path=\"a\")\nclass A:\n    def f(self): ...\n\n@plain\nclass B(A): ...\n\nA().f(), B().f()\n"),
+        // luigi: a metaclass with its own `__call__`, and calls as arguments.
+        ("meta.py", "import datetime\n\nclass Register(type):\n    def __call__(cls, *args): return super().__call__()\n\nclass Task(metaclass=Register):\n    def __init__(self): ...\n\nTask(datetime.date(2000, 1, 2))\n"),
+        ("inner.py", "class Port:\n    def close(self, *a): ...\n\ndef later(x): ...\n\ndef f(a): ...\n\nf(f(1)), later(Port().close(f(2)))\n"),
+        // scrapy: another class's private names.
+        ("mangled.py", "class A:\n    def __hidden(self): ...\n\nA()._A__hidden\n"),
+        // rich: the annotation says less than the value is.
+        ("wide.py", "import io\nfrom typing import IO\n\nclass Console:\n    file: IO[str] = io.StringIO()\n\nConsole().file.getvalue()\n"),
+        // sympy: the annotation says something else than the code does, here and in what it replaces.
+        ("says.py", "from typing import Iterator\n\nclass Printer:\n    def show(self, expr) -> str:\n        return getattr(self, expr)()\n\n    def all(self) -> Iterator[str]: ...\n\nclass Other(Printer):\n    def all(self, items=()):\n        for i in items:\n            yield i\n\nshown = Printer().show(\"a\")\nshown.nodes, Printer().show(\"b\").nodes\n[x.key for x in Other().all()]\n"),
+        // Python doesn't stop at `tzinfo()`, nor at abstract methods without `ABC`.
+        ("abstract.py", "from abc import abstractmethod\nfrom datetime import tzinfo\n\nclass Matrix:\n    @abstractmethod\n    def new(self): ...\n\ntzinfo(), Matrix()\n"),
+        // celery: names that a module makes, tests that put names into modules, and a folder with
+        // the name of a package.
+        ("lazily.py", "import sys\n\nclass Lazy: ...\n\nnames = {\"canvas\": [\"Signature\"]}\nLazy.names = names\n"),
+        ("uses_lazily.py", "from lazily import Signature\n"),
+        ("puts.py", "import sys\n\nsys.exc_clear = lambda: None\n"),
+        ("examples/attrs/__init__.py", ""),
+        ("examples/attrs/tasks.py", "from attrs import define\n"),
+        // pip, distlib: a method below a condition.
+        ("method_if.py", "import os\n\nclass Maker:\n    def make(self):\n        return self.launcher()\n\n    if os.name == \"nt\":\n        def launcher(self): ...\n"),
+        // pip: comments for type checkers, whichever it is.
+        ("told.py", "import sys\n\nsys.pypy_version_info  # type: ignore[attr-defined]\nget_ipython()  # pyright: ignore\n_(\"text\")\n"),
+        // pandas, sympy: tests that are known to fail.
+        ("xfails.py", "import pytest\n\nunhashable = pytest.mark.xfail(reason=\"Unhashable\")\n\ndef f(a): ...\n\n@unhashable\ndef test_a():\n    f()\n\ndef XFAIL(f): return f\n\n@XFAIL\ndef test_b():\n    f()\n"),
+        // scikit-learn, lxml: modules that are not in Python.
+        ("fast/__init__.py", ""),
+        ("fast/_tree.pyx", ""),
+        ("uses_fast.py", "from fast._tree import a\nfrom fast import _tree\nimport fast._tree\n"),
+        ("fast/inside.py", "from ._tree import b\n"),
+        // sympy: a module that imports from itself.
+        ("itself.py", "class A: ...\n\nfrom itself import A\n"),
+        // ansible: a module that fills itself.
+        ("fills.py", "def put(n, v, into): into[n] = v\n\nput(\"SIZE\", 1, vars())\n"),
+        ("uses_fills.py", "import fills\n\nfills.SIZE\n"),
+        // A class made to be combined, though nothing here does that.
+        ("alone.py", "class FileTestMixin:\n    def test_a(self):\n        self.assertTrue(1)\n"),
     ];
     let mut files = vec![("pyproject.toml", "[project]\nname = \"a\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"pytest\", \"attrs\", \"somewhere\"]\n")];
     files.extend(cases);
     let mut e = Engine::new("right", &files);
     let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
     assert_eq!(e.found(&names, 1), [""; 0]);
+}
+
+#[test]
+fn reads_files_in_older_encodings() {
+    let mut e = Engine::new("encoded", &[("pyproject.toml", PROJECT), ("a.py", ""), ("b.py", "")]);
+    let text = "# -*- coding: latin-1 -*-\nname = \"Andr\u{e9}\"\nnmae\n";
+    std::fs::write(e.root.join("a.py"), text.chars().map(|c| c as u8).collect::<Vec<_>>()).unwrap();
+    std::fs::write(e.root.join("b.py"), b"name = \"Andr\xe9\"\n").unwrap();
+    assert_eq!(e.found(&["a.py"], 1), ["a.py:3: Name `nmae` used when not defined"]);
+    assert!(e.found(&["b.py"], 1)[0].contains("isn't UTF-8"));
+}
+
+#[test]
+fn says_why_a_module_is_missing() {
+    let project = "[project]\nname = \"a\"\nversion = \"1\"\ndependencies = [\"Missing_One>=2\"]\n[project.optional-dependencies]\nweb = [\"missing-two\"]\n[dependency-groups]\ndocs = [\"missing.three\"]\n";
+    let code = "import missing_one\nimport missing_two\nimport missing_three\nimport missing_four\nimport json.nothing\n";
+    let mut e = Engine::new("missing", &[("pyproject.toml", project), ("a.py", code)]);
+    let mut said = e.found(&["a.py"], 2);
+    said.extend(e.found(&["a.py"], 1));
+    let said: Vec<&str> = said.iter().filter_map(|l| l.split_once("module ")).map(|l| l.1).collect();
+    assert_eq!(said, [
+        "`missing_one`: missing-one is in `dependencies` of pyproject.toml, and isn't installed",
+        "`missing_two`: missing-two is in the extra `web` of pyproject.toml, and isn't installed",
+        "`missing_three`: missing-three is in the group `docs` of pyproject.toml, and isn't installed",
+        "`missing_four`: it isn't installed",
+        "`json.nothing`: `json` is there, and has no such part",
+    ]);
+}
+
+#[test]
+fn tells_how_an_object_is_made() {
+    let mut e = Engine::new("made", &[("pyproject.toml", PROJECT)]);
+    let about = text_of(&e.at("textDocument/hover", "a.py", "class Cl|ient:\n    \"\"\"Asks.\"\"\"\n\n    def __init__(self, url, *, tries: int = 3): ...\n"));
+    assert_eq!(about, "```python\nclass Client(\n    url,\n    *,\n    tries: int = 3\n)\n```\n---\nAsks.");
 }
 
 #[test]
@@ -1506,4 +1576,27 @@ fn reads_and_changes_notebooks() {
     let now = change("textDocument/formatting", json!({"textDocument": {"uri": uri}, "options": {}}));
     let expected = [cells[0], cells[1], "!ls\ndisplay(cart.totl())\nx = later + 1", cells[3], cells[4]];
     assert_eq!(now["a.ipynb"], notebook(&expected));
+}
+
+#[test]
+fn compares_a_package_with_a_commit() {
+    let shop = "def load(path): return path\n";
+    let mut e = Engine::new("api", &[("pyproject.toml", PROJECT), ("shop/__init__.py", "from .store import load\n"), ("shop/store.py", shop)]);
+    let git = |args: &[&str]| {
+        let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@b.c"]).args(args).current_dir(&e.root).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "a"]);
+    git(&["tag", "-m", "b", "v1"]);
+    std::fs::write(e.root.join("shop/store.py"), "def load(path, kind): return path\n").unwrap();
+    let cwd = e.root.clone();
+    for args in [json!([]), json!(["v1"]), json!(["v1", "."])] {
+        let now = e.ask("semadex/task", json!({"task": "api-diff", "args": args, "cwd": cwd}));
+        assert_eq!(now["data"]["breaks_callers"], json!([{"name": "shop.load()", "what": "new parameter `kind` needs a value"}]), "{now}");
+        assert_eq!(now["ok"], true);
+    }
+    let now = e.ask("semadex/task", json!({"task": "api-diff", "args": ["--fail-on", "breaking"], "cwd": cwd}));
+    assert_eq!(now["ok"], false);
 }

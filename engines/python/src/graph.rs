@@ -8,6 +8,7 @@ mod tests;
 mod unused;
 
 pub use affected::tests_for;
+pub use unused::NOT_OFFERED;
 pub use tests::is_test_file;
 
 use crate::imports::{self, ProjectFiles, Source, absolute, package_of};
@@ -798,6 +799,7 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
             "profile" => crate::profile::run(db, &args, &cwd)?,
             "import-cycles" => crate::cycles::run(db, &args, &cwd)?,
             "dependencies" => crate::dependencies::run(db, &args, &cwd)?,
+            "api-diff" => crate::api_diff::run(db, &args, &cwd)?,
             task @ ("find" | "replace") => {
                 let (ok, text, data, own) = crate::shape::run(db, task, &args, &cwd)?;
                 edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());

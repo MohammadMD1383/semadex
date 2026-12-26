@@ -450,3 +450,36 @@ while n < 3000:
     let said = String::from_utf8_lossy(&said.stderr);
     assert!(!said.contains("Traceback"), "{said}");
 }
+
+#[test]
+fn joins_a_program_whose_main_thread_waits() {
+    let code = "import threading, time
+
+
+def work():
+    n = 0
+    while n < 3000:
+        n += 1
+        time.sleep(0.02)
+
+
+threading.Thread(target=work, daemon=True).start()
+threading.Event().wait()
+";
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("waits");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.py"), code).unwrap();
+    // From 3.14 Python joins in another way.
+    for python in ["python3", "python3.14"] {
+        let Ok(mut program) = Command::new(python).arg("a.py").current_dir(&root).spawn() else { continue };
+        std::thread::sleep(Duration::from_millis(500));
+        let mut d = Debugger::attach(root.clone(), program.id(), &[("a.py", 8, json!({}))]);
+        assert_eq!(d.stop().1, "breakpoint work:8", "{python}");
+        d.ask("disconnect", json!({"terminateDebuggee": false}));
+        d.child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(program.try_wait().unwrap().is_none(), "it ends with the debugger");
+        program.kill().unwrap();
+        program.wait().unwrap();
+    }
+}

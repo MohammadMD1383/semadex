@@ -4,7 +4,7 @@ See [Known limitations](limitations.md) for the boundaries of the analysis.
 
 ## Language
 
-Syntax is covered up to Java 25 (records, sealed types, pattern matching, switch expressions, text
+Syntax is covered up to Java 27 (records, sealed types, pattern matching, switch expressions, text
 blocks, module declarations, module imports, compact source files, and so on), plus primitive types
 in patterns, `instanceof` and `switch` as a preview feature.
 

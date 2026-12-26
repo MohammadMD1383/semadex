@@ -4885,7 +4885,14 @@ fn primitive_pattern_applicable(
             Some(is_subtype(db, platform, &ty.boxed(db, platform), pattern))
         }
         (Ty::Class(_, args), Ty::Primitive(b)) if args.is_empty() => match ty.unboxed(db) {
-            Some(a) => Some(is_boolean(a) == is_boolean(*b)),
+            // semadex: what is unboxed can only get wider: no `Integer` is a `byte`.
+            Some(a) => {
+                use PrimitiveType::*;
+                Some(
+                    exact_primitive(a, *b)
+                        || matches!((a, b), (Int | Long, Float) | (Long, Double)),
+                )
+            }
             None => Some(is_subtype(db, platform, &pattern.boxed(db, platform), ty)),
         },
         _ => None,
@@ -5781,6 +5788,60 @@ fn switch_exhaustiveness(
     }
 }
 
+/// semadex: whether a constant is the same as a value of the primitive type that `pattern` is, so that
+/// the pattern matches it: `case byte b` takes `42`, but not `300`. JEP 530, from Java 26 on.
+fn exact_constant(db: &dyn Db, constant: &hir::Constant, pattern: &Ty) -> bool {
+    use PrimitiveType::*;
+    let to = match pattern {
+        Ty::Primitive(p) => *p,
+        Ty::Class(..) => match pattern.unboxed(db) {
+            Some(p) => p,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let whole = match constant {
+        hir::Constant::Char(c) => i64::from(*c),
+        hir::Constant::Int(v) => i64::from(*v),
+        hir::Constant::Long(v) => *v,
+        hir::Constant::Float(v) => return exact_floating(f64::from(*v), to),
+        hir::Constant::Double(v) => return exact_floating(*v, to),
+        hir::Constant::Bool(_) => return to == Boolean,
+        hir::Constant::Str(_) => return false,
+    };
+    match to {
+        Float => (whole as f32) as i128 == i128::from(whole),
+        Double => (whole as f64) as i128 == i128::from(whole),
+        _ => in_range(i128::from(whole), to),
+    }
+}
+
+fn in_range(value: i128, of: PrimitiveType) -> bool {
+    use PrimitiveType::*;
+    let (low, high) = match of {
+        Byte => (i128::from(i8::MIN), i128::from(i8::MAX)),
+        Short => (i128::from(i16::MIN), i128::from(i16::MAX)),
+        Char => (0, i128::from(u16::MAX)),
+        Int => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        Long => (i128::from(i64::MIN), i128::from(i64::MAX)),
+        _ => return false,
+    };
+    (low..=high).contains(&value)
+}
+
+fn exact_floating(value: f64, to: PrimitiveType) -> bool {
+    match to {
+        PrimitiveType::Double => true,
+        PrimitiveType::Float => value.is_nan() || f64::from(value as f32) == value,
+        // `-0.0` is no whole number.
+        _ => {
+            value.fract() == 0.0
+                && !(value == 0.0 && value.is_sign_negative())
+                && in_range(value as i128, to)
+        }
+    }
+}
+
 /// switch 标签的支配关系：前面不带守卫的类型模式能匹配的值，后面的标签就永远轮不到；
 /// 无条件的模式和 `default` 不能同时出现。
 fn switch_dominance(
@@ -5792,6 +5853,9 @@ fn switch_dominance(
     out: &mut Vec<Diagnostic>,
 ) {
     let platform = hir::Platform::of_file(db, file);
+    // semadex: Java 26 judges constants by their value, and lets nothing follow what matches all.
+    let by_value = crate::language_level::primitive_patterns_enabled(db, file)
+        && crate::language_level::language_level(db, file).is_some_and(|level| level >= 26);
     let dominated = |range: TextRange| {
         error(
             range,
@@ -5875,6 +5939,10 @@ fn switch_dominance(
                     continue;
                 }
                 let range = pattern.syntax().text_range();
+                if by_value && unconditional.is_some() {
+                    out.push(dominated(range));
+                    continue;
+                }
                 // default 之后出现的模式（带不带守卫都一样）永远匹配不到
                 if after_default {
                     out.push(dominated(range));
@@ -5939,9 +6007,14 @@ fn switch_dominance(
                 if ty.contains_unknown() {
                     continue;
                 }
-                if dominators
-                    .iter()
-                    .any(|d| is_unconditional(db, platform, &ty, d) == Some(true))
+                let constant = by_value
+                    .then(|| hir::expr_constant(db, result, expr.syntax()))
+                    .flatten();
+                if by_value && unconditional.is_some()
+                    || dominators.iter().any(|d| {
+                        is_unconditional(db, platform, &ty, d) == Some(true)
+                            || constant.as_ref().is_some_and(|c| exact_constant(db, c, d))
+                    })
                 {
                     out.push(dominated(expr.syntax().text_range()));
                 }

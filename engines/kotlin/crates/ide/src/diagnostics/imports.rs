@@ -3,8 +3,8 @@
 //! (`unused-import`).
 
 use hir::{
-    Certainty, ItemKind, ItemLocation, Name, NameSite, Path, Resolution, RootDatabase, Signature,
-    SourceFile, Ty,
+    Certainty, ClassKind, ItemKind, ItemLocation, Name, NameSite, Path, Resolution, RootDatabase,
+    Signature, SourceFile, Ty,
 };
 use rustc_hash::FxHashSet;
 use syntax::{Parse, SyntaxNode, TextRange, has_token, named_children};
@@ -141,6 +141,8 @@ fn missing_names(
         .collect();
     let mut missing = Vec::new();
     let is_of_a_tool = hir::is_script_of_a_tool(db, file, parse);
+    // What the file says it knows to be out of sight.
+    let sees_hidden = suppresses_invisible(db, file);
     let is_script_by_itself = hir::is_script_by_itself(db, file);
     let complete = hir::classpath_complete(db, file);
     let inference = hir::infer_file(db, file);
@@ -199,6 +201,7 @@ fn missing_names(
                 match (1..=segments.len()).find(|count| !known(*count)) {
                     None => continue,
                     Some(1) => first,
+                    Some(_) if sees_hidden => continue,
                     Some(n) => {
                         if !names_class(n - 1) && !complete {
                             continue;
@@ -220,7 +223,7 @@ fn missing_names(
             continue;
         }
         let resolution = hir::resolve_type_path(db, file, &Path::new([name]), only.start_byte());
-        if resolution == Resolution::Unresolved {
+        if resolution == Resolution::Unresolved && !may_be_inherited(db, file, parse, only) {
             missing.push((TextRange::of(only), name, Wanted::Classifier));
         }
     }
@@ -231,6 +234,39 @@ fn missing_names(
         missing.retain(|(_, name, _)| !ANDROID_GENERATED_CLASSES.contains(&name.as_str()));
     }
     missing
+}
+
+/// semadex: whether the type name `name` may be nested in what a class around
+/// it is made of (`Info` in a `LineMarkerContributor`), which isn't found.
+fn may_be_inherited(
+    db: &RootDatabase,
+    file: SourceFile,
+    parse: &Parse,
+    name: SyntaxNode<'_>,
+) -> bool {
+    let is_found = |supertype: SyntaxNode<'_>| {
+        let segments = named_children(supertype)
+            .filter(|child| child.kind() == "type_identifier")
+            .map(|segment| Name::new(parse.text_of(segment).trim_matches('`')));
+        match hir::resolve_type_path(db, file, &Path::new(segments), supertype.start_byte()) {
+            Resolution::Declaration(class) => hir::hierarchy_complete(db, file, class),
+            _ => false,
+        }
+    };
+    std::iter::successors(name.parent(), |node| node.parent())
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                "class_declaration" | "object_declaration" | "companion_object" | "object_literal"
+            )
+        })
+        .flat_map(named_children)
+        .filter(|part| part.kind() == "delegation_specifier")
+        .filter_map(|part| syntax::descendants(part).find(|node| node.kind() == "user_type"))
+        // The supertype's own name isn't inherited from it.
+        .any(|supertype| {
+            !TextRange::of(supertype).contains_range(TextRange::of(name)) && !is_found(supertype)
+        })
 }
 
 /// semadex: the annotations a `*.main.kts` can use without importing them.
@@ -246,7 +282,14 @@ fn names_hidden(db: &RootDatabase, file: SourceFile, path: &Path) -> bool {
     (0..segments.len()).any(|count| {
         let package = Path::new(segments[..count].iter().copied());
         hir::hidden_top_level(db, file, &package, segments[count])
+            && hir::visible_top_level(db, file, &package, segments[count]).is_empty()
     })
+}
+
+/// semadex: whether the file uses what it can't see (`kotlin.internal`),
+/// and says so.
+fn suppresses_invisible(db: &RootDatabase, file: SourceFile) -> bool {
+    file.text(db).contains("\"INVISIBLE_")
 }
 
 /// semadex: imports of what doesn't exist. Where nothing at all is known of
@@ -256,7 +299,7 @@ fn broken_imports(db: &RootDatabase, file: SourceFile, parse: &Parse) -> Vec<Dia
         return Vec::new();
     }
     // What the file says it knows to be out of sight.
-    if file.text(db).contains("\"INVISIBLE_") {
+    if suppresses_invisible(db, file) {
         return Vec::new();
     }
     let tree = hir::file_item_tree(db, file);
@@ -289,6 +332,16 @@ fn broken_imports(db: &RootDatabase, file: SourceFile, parse: &Parse) -> Vec<Dia
             if let [kotlin, .., name] = segments
                 && kotlin.as_str() == "kotlin"
                 && is_synthetic_function_type(name.as_str())
+            {
+                return None;
+            }
+            // What every enum has without declaring it.
+            if let [owner @ .., name] = segments
+                && matches!(name.as_str(), "values" | "valueOf" | "entries")
+                && let Resolution::Declaration(owner) =
+                    hir::resolve_import_path(db, file, &Path::new(owner.iter().copied()))
+                && hir::item_tree(db, owner.container).item(owner.item).kind
+                    == ItemKind::Class(ClassKind::Enum)
             {
                 return None;
             }

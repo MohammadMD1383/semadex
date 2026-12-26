@@ -202,9 +202,12 @@ impl Inferrer<'_> {
 
     /// What every way that goes on knows: per subject, the common supertype
     /// of its types on each way (its declared type where a way didn't
-    /// narrow it), unsure where there's none known. Dead without any.
+    /// narrow it), unsure where there's none known. Dead without any, and
+    /// then with what the dead ways know (semadex): the statements of what
+    /// never runs are read like others.
     pub(super) fn merge(&self, ways: Vec<Flow>) -> Flow {
-        let mut live: Vec<Flow> = ways.into_iter().filter(|way| !way.dead).collect();
+        let dead = ways.iter().all(|way| way.dead);
+        let mut live: Vec<Flow> = ways.into_iter().filter(|way| dead || !way.dead).collect();
         if live.len() <= 1 {
             return live.pop().unwrap_or(Flow {
                 dead: true,
@@ -219,7 +222,10 @@ impl Inferrer<'_> {
                 }
             }
         }
-        let mut merged = Flow::default();
+        let mut merged = Flow {
+            dead,
+            ..Flow::default()
+        };
         for subject in subjects {
             let declared = self.declared_type_of(subject);
             let mut joined: Option<Fact> = None;

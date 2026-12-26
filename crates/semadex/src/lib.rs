@@ -1,3 +1,4 @@
+pub mod advisories;
 pub mod affected;
 pub mod coverage;
 pub mod daemon;
@@ -12,9 +13,11 @@ pub mod generate;
 pub mod graph;
 pub mod history;
 pub mod install;
+pub mod libraries;
 pub mod lsp;
 pub mod mcp;
 pub mod memory;
+pub mod new_test;
 pub mod ops;
 pub mod plugin;
 pub mod profile;
