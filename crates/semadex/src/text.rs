@@ -65,6 +65,8 @@ pub fn find_word(line: &str, name: &str) -> Option<usize> {
 }
 
 /// Applies LSP text edits. Overlapping edits are an error, never a guess.
+///
+/// Engines write `\n`; a file with Windows line ends keeps those.
 pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
     // A name in a large file can have thousands of places, so the lines are counted once.
     let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
@@ -72,6 +74,7 @@ pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
         let (row, col) = (pos["line"].as_u64().unwrap_or(0) as usize, pos["character"].as_u64().unwrap_or(0) as usize);
         starts.get(row).map_or(text.len(), |start| in_line(text, *start, col))
     };
+    let windows = text.find('\n').is_some_and(|at| text[..at].ends_with('\r'));
     let mut list: Vec<(usize, usize, usize, &str)> = edits
         .iter()
         .enumerate()
@@ -87,7 +90,11 @@ pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
             return Err(Error::internal("the engine returned overlapping edits; nothing was changed"));
         }
         out.push_str(&text[at..start]);
-        out.push_str(new);
+        if windows && new.contains('\n') {
+            out.push_str(&new.replace("\r\n", "\n").replace('\n', "\r\n"));
+        } else {
+            out.push_str(new);
+        }
         at = end;
     }
     out.push_str(&text[at..]);
@@ -246,6 +253,8 @@ mod tests {
         let e = |a, b, c, d, t: &str| json!({"range": {"start": position(a, b), "end": position(c, d)}, "newText": t});
         let t = "ab\r\ncd\n";
         assert_eq!(apply_edits(t, &[e(1, 0, 1, 2, "X"), e(0, 1, 0, 1, "-")]).unwrap(), "a-b\r\nX\n");
+        // Windows line ends stay, whatever the engine writes.
+        assert_eq!(apply_edits(t, &[e(1, 0, 1, 0, "x\ny\r\n")]).unwrap(), "ab\r\nx\r\ny\r\ncd\n");
         assert!(apply_edits(t, &[e(0, 0, 1, 1, ""), e(0, 1, 0, 2, "")]).is_err());
         assert_eq!(apply_edits(t, &[e(0, 0, 9, 0, "new")]).unwrap(), "new");
     }
