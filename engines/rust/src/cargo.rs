@@ -357,10 +357,42 @@ pub fn available_memory() -> u64 {
         let o = Command::new("vm_stat").stdin(Stdio::null()).stderr(Stdio::null()).output();
         return o.ok().and_then(|o| free_pages(&String::from_utf8_lossy(&o.stdout))).unwrap_or(u64::MAX);
     }
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()))
-        .map_or(u64::MAX, |kb| kb / 1024)
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let machine = field(&read(Path::new("/proc/meminfo")), "MemAvailable:").map_or(u64::MAX, |kb| kb >> 10);
+    machine.min(left_in_groups(&read(Path::new("/proc/self/cgroup")), read).unwrap_or(u64::MAX))
+}
+
+/// A number after a label at the start of a line.
+fn field(text: &str, label: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(label)?.split_whitespace().next()?.parse().ok())
+}
+
+/// What the limits of a container, or of a service, leave for programs, in MB. Each of the groups around this process
+/// can have one. Files that the system keeps in memory count as used there, but it takes them back.
+fn left_in_groups(own: &str, read: impl Fn(&Path) -> String) -> Option<u64> {
+    let mut left = None;
+    for l in own.lines() {
+        let mut parts = l.splitn(3, ':').skip(1);
+        let (Some(kind), Some(path)) = (parts.next(), parts.next()) else { continue };
+        let (top, limit, used, cache) = match kind {
+            "" => ("/sys/fs/cgroup", "memory.max", "memory.current", "inactive_file "),
+            k if k.split(',').any(|k| k == "memory") => {
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file ")
+            }
+            _ => continue,
+        };
+        // In a container the path can be that of the machine, and what is at the top belongs to the container.
+        let at = Path::new(top).join(path.trim_start_matches('/'));
+        for d in at.ancestors().take_while(|d| d.starts_with(top)) {
+            let number = |name: &str| read(&d.join(name)).trim().parse::<u64>().ok();
+            if let (Some(all), Some(used)) = (number(limit), number(used)) {
+                let used = used.saturating_sub(field(&read(&d.join("memory.stat")), cache).unwrap_or(0));
+                let here = all.saturating_sub(used) >> 20;
+                left = Some(left.map_or(here, |l: u64| l.min(here)));
+            }
+        }
+    }
+    left
 }
 
 /// What `vm_stat` of macOS counts as unused or easy to take back, in MB.
@@ -1114,6 +1146,27 @@ fn normal(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_can_leave_less_than_the_machine() {
+        let gb = |n: u64| (n << 30).to_string();
+        let new = |p: &Path| match p.to_str().unwrap() {
+            "/sys/fs/cgroup/a/memory.max" => gb(4),
+            "/sys/fs/cgroup/a/memory.current" => gb(3),
+            "/sys/fs/cgroup/a/memory.stat" => format!("anon 5\ninactive_file {}\n", gb(1)),
+            "/sys/fs/cgroup/a/b/memory.max" => "max".into(),
+            "/sys/fs/cgroup/a/b/memory.current" => gb(1),
+            _ => String::new(),
+        };
+        assert_eq!(left_in_groups("0::/a/b\n", new), Some(2048));
+        assert_eq!(left_in_groups("0::/\n", new), None);
+        let old = |p: &Path| match p.to_str().unwrap() {
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes" => gb(4),
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes" => gb(1),
+            _ => String::new(),
+        };
+        assert_eq!(left_in_groups("4:cpu,memory:/of/the/machine\n0::/\n", old), Some(3072));
+    }
 
     #[test]
     fn columns_become_utf16() {
