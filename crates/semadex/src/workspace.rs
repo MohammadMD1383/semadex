@@ -21,6 +21,8 @@ pub struct Workspace {
     starting: Mutex<()>,
     /// By engine, for those that serve all roots of a project together.
     common_roots: Mutex<HashMap<String, PathBuf>>,
+    /// `engines_below`, for the many questions of one command.
+    below: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     log: Option<PathBuf>,
     failures: Mutex<Vec<String>>,
     /// Written while an engine is shown text that is not on disk, read by every other query.
@@ -65,7 +67,7 @@ fn has_project(p: &Plugin, dir: &Path) -> bool {
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
-        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), common_roots: Default::default(), log, failures: Default::default(), drafts: Default::default() }
+        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), common_roots: Default::default(), below: Default::default(), log, failures: Default::default(), drafts: Default::default() }
     }
 
     pub fn sessions(&self) -> Vec<Arc<Session>> {
@@ -133,6 +135,16 @@ impl Workspace {
             Some(root) if spec.together && root != self.root => self.common_root(spec, root),
             root => root.unwrap_or(&self.root).to_owned(),
         }
+    }
+
+    /// Where the engine that answers a task runs: the one that serves all roots of the project, if it has such a one.
+    pub fn root_for_tasks(&self, spec: &EngineSpec) -> PathBuf {
+        let has_mark = |d: &Path| spec.roots.iter().any(|r| d.join(r).exists());
+        if !spec.together || has_mark(&self.root) {
+            return self.root.clone();
+        }
+        let first = crate::session::walk(&self.root, |p| p.file_name().is_some_and(|n| spec.roots.iter().any(|r| n == r.as_str()))).into_iter().next();
+        first.and_then(|f| Some(self.common_root(spec, f.parent()?))).unwrap_or_else(|| self.root.clone())
     }
 
     /// The innermost folder with all roots of the project for this engine, `root` among them.
@@ -379,7 +391,22 @@ impl Workspace {
     /// Whether a task's engine has a project in the root. Others can be run, but are not listed.
     pub fn is_here(&self, t: &TaskSpec) -> bool {
         let Some(engine) = &t.engine else { return true };
-        self.has_project_of(engine)
+        // One engine for all projects below has them in folders.
+        self.has_project_of(engine) || self.engines_below().contains(engine)
+    }
+
+    /// Engines that take all projects of the root together and have one in some folder.
+    fn engines_below(&self) -> Vec<String> {
+        let mut below = self.below.lock().unwrap();
+        if let Some((_, all)) = below.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 2) {
+            return all.clone();
+        }
+        let shared: Vec<&EngineSpec> = self.specs().filter(|e| e.together && !self.has_project_of(&e.id)).collect();
+        let is_of = |f: &Path, e: &EngineSpec| e.roots.iter().any(|r| f.ends_with(r));
+        let marks = if shared.is_empty() { vec![] } else { session::walk(&self.root, |f| shared.iter().any(|e| is_of(f, e))) };
+        let all: Vec<String> = shared.iter().filter(|e| marks.iter().any(|f| is_of(f, e))).map(|e| e.id.clone()).collect();
+        *below = Some((std::time::Instant::now(), all.clone()));
+        all
     }
 
     /// Whether there is anything here that a task's engine could look at.
@@ -562,7 +589,12 @@ impl Workspace {
     pub fn locate_kind(&self, given: &str, cwd: &Path, fits: fn(u64) -> bool) -> Result<Place> {
         // Candidates carry their signature after two spaces; pasted back whole they still work.
         let given = given.split("  ").next().unwrap_or(given);
-        if let Some((file, line, last)) = split_position(given) {
+        // `package.json:9:test:unit` has a name with a colon.
+        let position = split_position(given).or_else(|| match split_range(given) {
+            Some((file, line, Last::Text(name))) => Some((file, line, name)),
+            _ => None,
+        });
+        if let Some((file, line, last)) = position {
             let path = self.resolve_path(file, cwd)?;
             let content = session::read(&path)?;
             let l = text::line(&content, line.wrapping_sub(1))
@@ -637,9 +669,19 @@ impl Workspace {
     }
 
     fn find_in_file(&self, path: &Path, name: &str) -> Result<Vec<Hit>> {
-        let q = SymbolQuery::parse(name)?;
         let mut hits = Vec::new();
         let s = self.session_for(path)?;
+        // Names in data can hold anything: `test:unit` and `@types/node` in a package.json.
+        if !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) {
+            let uri = text::uri(path);
+            for m in self.symbols_of(&s, path)?.iter().filter(|m| m.name == name) {
+                self.add_hit(&mut hits, Some(&uri), &m.at, name);
+            }
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+        let q = SymbolQuery::parse(name)?;
         self.members(&s, path, &q, &mut hits)?;
         self.narrow(vec![(s, hits)], &q)
     }
@@ -698,16 +740,23 @@ impl Workspace {
         Ok(found.into_iter().filter(|f| f.0 == best).map(|f| f.1).take(MOST).collect())
     }
 
-    fn members(&self, s: &Session, path: &Path, q: &SymbolQuery, hits: &mut Vec<Hit>) -> Result<()> {
+    fn symbols_of(&self, s: &Session, path: &Path) -> Result<Vec<Member>> {
         s.open(path)?;
-        let uri = text::uri(path);
-        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}))?;
+        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
         let mut all = Vec::new();
         collect(&tree, "", &mut all);
+        Ok(all)
+    }
+
+    fn members(&self, s: &Session, path: &Path, q: &SymbolQuery, hits: &mut Vec<Hit>) -> Result<()> {
+        let uri = text::uri(path);
+        let all = self.symbols_of(s, path)?;
         // The file is found, and its modules' names stand nowhere in it.
         let q = &SymbolQuery { gaps: false, ..q.clone() };
+        // `test:unit` is no `test` if there is one.
+        let exact = all.iter().any(|m| m.name == q.name());
         for m in all {
-            if q.matches(&m.name, &m.container) {
+            if q.matches(&m.name, &m.container) && !(exact && m.name.contains(':')) {
                 self.add_hit(hits, Some(&uri), &m.at, q.name());
             }
         }

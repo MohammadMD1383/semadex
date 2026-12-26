@@ -172,9 +172,10 @@ pub fn callers(e: &Engine, usages: &[Value]) -> Value {
     json!(out)
 }
 
-pub fn callees(e: &Engine, from: &Value) -> Answer {
+/// The ranges of the names that are called in an item.
+fn called(e: &Engine, from: &Value) -> Result<Vec<Value>, Value> {
     let uri = from["uri"].as_str().unwrap_or("");
-    let names = with_file(e, uri, |f| {
+    with_file(e, uri, |f| {
         let whole = text::offset(f.text, &from["range"]["start"])..text::offset(f.text, &from["range"]["end"]);
         let mut names = Vec::new();
         walk(f.file.as_node(), &mut |n| {
@@ -188,9 +189,54 @@ pub fn callees(e: &Engine, from: &Value) -> Answer {
             true
         });
         names
-    })?;
+    })
+}
+
+/// What tsrs knows to be called, with overloads as one, and methods that go by name.
+pub fn known_callees(e: &Engine, p: &Value) -> Answer {
+    let mut found: Vec<Value> = match e.ask("callHierarchy/outgoingCalls", p.clone())? {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    // The same calls lead to each declaration of a function that has several.
+    let mut seen: Vec<(Value, Value)> = Vec::new();
+    found.retain(|c| {
+        let key = (c["to"]["name"].clone(), c["fromRanges"].clone());
+        let new = !seen.contains(&key);
+        if new {
+            seen.push(key);
+        }
+        new
+    });
+    let from = &p["item"];
+    let uri = from["uri"].as_str().unwrap_or("");
+    if is_js(uri) {
+        let known = |r: &Value, all: &[Value]| all.iter().any(|c| c["fromRanges"].as_array().is_some_and(|a| a.iter().any(|k| k["start"] == r["start"] || k["end"] == r["end"])));
+        let mut by_name = false;
+        for range in called(e, from)? {
+            if known(&range, &found) {
+                continue;
+            }
+            let place = json!({"textDocument": {"uri": uri}, "position": range["start"]});
+            if !definitions(e, &place)?.is_empty() {
+                continue;
+            }
+            for to in crate::untyped::declarations(e, &place)?.iter().filter_map(|l| declared(e, l)) {
+                by_name = true;
+                add(&mut found, "to", to, range.clone());
+            }
+        }
+        if by_name {
+            e.note("some are matched by name, since the types of these values are not known");
+        }
+    }
+    Ok(json!(found))
+}
+
+pub fn callees(e: &Engine, from: &Value) -> Answer {
+    let uri = from["uri"].as_str().unwrap_or("");
     let mut out = Vec::new();
-    for range in names {
+    for range in called(e, from)? {
         let place = json!({"textDocument": {"uri": uri}, "position": range["start"]});
         // tsrs knows functions better; it has nothing for the kind that brought us here.
         for to in prepare(e, &place)?.as_array().into_iter().flatten() {

@@ -220,7 +220,7 @@ fn meaning(e: &Engine, f: &mut File, s: P<Symbol>) -> Meaning {
 
 /// What a name means at the top of a file.
 fn meaning_in(e: &Engine, f: &mut File, name: &str) -> Option<Meaning> {
-    let place = f.file.statements().nodes().first().copied()?;
+    let place = f.statements().first().copied()?;
     let all = SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace | SymbolFlags::Alias;
     let s = f.checker.resolve_name_exported(name, place, all, false)?;
     Some(meaning(e, f, s))

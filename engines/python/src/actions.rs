@@ -1,7 +1,8 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, extract, inline, lint, members, relocate, signature, text, turn};
+use crate::{annotate, check, create, extract, implement, imports, inline, lint, meant, members, property, relocate, signature, text, turn};
 use ruff_db::files::File;
+use ruff_text_size::Ranged as _;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_server::extension::Context;
@@ -17,11 +18,10 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
             quick_fixes(db, file, uri, d, &mut out);
         }
     }
-    if only.is_none() {
-        // Last, because the problem stays.
-        for d in params["context"]["diagnostics"].as_array().into_iter().flatten() {
-            ignores(db, file, uri, d, &mut out);
-        }
+    if wants("quickfix") {
+        let range = text::offsets(db, file, &params["range"]);
+        let offers = salsa::attach(db, || create::offers(db, file, range));
+        out.extend(offers.into_iter().map(|o| o.action(uri, &params["range"])));
     }
     if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
         let range = text::offsets(db, file, &params["range"]);
@@ -36,9 +36,23 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
             all.extend(members::offers(db, file, range));
             all.extend(relocate::offer(db, file, range));
             all.extend(turn::offers(db, file, range));
+            all.extend(property::offers(db, file, range));
+            all.extend(implement::offers(db, file, range));
+            all.extend(annotate::offers(db, file, range));
             all
         });
         out.extend(offers.into_iter().map(|o| o.action(uri, &params["range"])));
+        for d in lint::rewrites(db, file, range).iter().filter_map(|d| check::of_ruff(db, file, d)["data"].get("fix").cloned()).take(12) {
+            let title = d["title"].as_str().unwrap_or("Rewrite");
+            let title = if d["safe"] == true { title.to_string() } else { format!("{title} (may change what the code does)") };
+            out.push(json!({"title": title, "kind": "refactor.rewrite.ruff", "edit": edit(uri, d["edits"].clone())}));
+        }
+    }
+    if only.is_none() {
+        // Last, because the problem stays.
+        for d in params["context"]["diagnostics"].as_array().into_iter().flatten() {
+            ignores(db, file, uri, d, &mut out);
+        }
     }
     // Asked for by name only: the core has a command for it.
     if only.is_some()
@@ -93,6 +107,10 @@ pub fn resolved(context: &Context, mut action: Value) -> Result<Value, String> {
         Some(what @ (inline::VARIABLE | inline::FUNCTION)) => Ok((inline::done(db, file, range, what)?, None)),
         Some(what @ (members::UP | members::DOWN | members::SUPERCLASS | members::PROTOCOL | members::DELETE)) => Ok((members::done(db, file, range, what, name)?, None)),
         Some(what @ (turn::FUNCTION | turn::METHOD | turn::INVERT | turn::DATACLASS | turn::OBJECT | turn::ALIAS)) => turn::done(db, file, range, what, name),
+        Some(what @ (implement::IMPLEMENT | implement::OVERRIDE)) => implement::done(db, file, range, what, name),
+        Some(annotate::WHAT) => annotate::done(db, file, range),
+        Some(what @ (property::PROPERTY | property::METHOD | property::HIDE)) => property::done(db, file, range, what, name),
+        Some(what) if create::ALL.contains(&what) => create::done(db, file, range, what, name),
         _ => Err("this is not offered here any more".to_string()),
     })?;
     if let Some(note) = note {
@@ -118,11 +136,40 @@ fn quick_fixes(db: &ProjectDatabase, file: File, uri: &str, d: &Value, out: &mut
     }
     let code = d["code"].as_str().unwrap_or("");
     let range = text::offsets(db, file, &d["range"]);
+    let meant = &d["data"]["meant"];
+    if let Some(title) = meant["title"].as_str() {
+        offer(title, meant["edits"].clone(), false);
+    }
     if d["source"] == check::TY {
+        if code == "unresolved-reference"
+            && let Some(fixes) = salsa::attach(db, || meant::early(db, file, range))
+        {
+            for (n, f) in fixes.iter().enumerate() {
+                offer(f["title"].as_str().unwrap_or(""), f["edits"].clone(), n == 0);
+            }
+            return;
+        }
         let mut found = salsa::attach(db, || ty_ide::code_actions(db, db.program_file(file), range, code));
-        found.sort_by_key(|a| !a.preferred);
-        for a in found.into_iter().filter(|a| !is_ignore(&a.title)).take(12) {
-            offer(&a.title, text::edits(db, file, &a.edits), a.preferred);
+        // Not what a type checker brings along for itself.
+        found.retain(|a| !a.title.starts_with("import mypy.typeshed."));
+        let away = |a: &ty_ide::QuickFix| a.title.strip_prefix("import ").map_or(0, |name| salsa::attach(db, || meant::distance_of(db, file, name)));
+        let mut found: Vec<_> = found.into_iter().filter(|a| !is_ignore(&a.title)).map(|a| (!a.preferred, away(&a), a)).collect();
+        found.sort_by_key(|(is_last, away, _)| (*is_last, *away));
+        // Packages that happen to be installed, too, have a name such as `Path`.
+        let mut far = 0;
+        found.retain(|(_, away, _)| {
+            far += u32::from(*away >= 3);
+            *away < 3 || far <= 4
+        });
+        for (_, _, a) in found.into_iter().take(12) {
+            // ty puts it above all others, also right below the docstring.
+            let source = imports::Source::new(db, file);
+            let below = |e: ruff_diagnostics::Edit| {
+                let line = e.content().unwrap_or("").strip_suffix('\n').filter(|t| e.range().is_empty() && (t.starts_with("import ") || t.starts_with("from ")) && !t.contains('\n'));
+                line.map(|l| imports::add_imports(&source, &[l.to_string()])).map_or(e.clone(), |(at, text)| ruff_diagnostics::Edit::range_replacement(text, at))
+            };
+            let edits: Vec<_> = a.edits.into_iter().map(below).collect();
+            offer(&a.title, text::edits(db, file, &edits), a.preferred);
         }
     }
 }

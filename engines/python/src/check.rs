@@ -3,7 +3,7 @@
 //! An error is what Python fails on when it gets to that line, whatever the values. A type that
 //! contradicts an annotation is a warning, because Python runs such code.
 
-use crate::{certain, lint, text};
+use crate::{certain, lint, meant, text};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticTag, Severity, SubDiagnostic};
 use ruff_db::files::{File, FileRange};
 use ruff_db::source::source_text;
@@ -19,9 +19,14 @@ pub const RUFF: &str = "ruff";
 pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let known = salsa::attach(db, || db.check_file(file));
-    let policy = certain::policy(db);
+    let policy = certain::policy(db, file);
+    // A function here says that it returns something else than it does, so what follows from that is not sure.
+    let is_misdescribed = known.iter().any(|d| matches!(d.id().as_str(), "invalid-explicit-return" | "invalid-generator-return-type"));
     for d in &known {
-        let Some(level) = certain::level(db, &policy, file, d) else { continue };
+        let Some(mut level) = certain::level(db, &policy, file, d) else { continue };
+        if is_misdescribed && level == Severity::Error && d.id().as_str() == "missing-attribute" && !salsa::attach(db, || certain::is_on_exact_object(db, file, d)) {
+            level = Severity::Warning;
+        }
         out.push(of_ty(db, file, d, level));
     }
     // A file that can't be read as Python has only that to say.
@@ -88,9 +93,16 @@ fn of_ty(db: &ProjectDatabase, file: File, d: &Diagnostic, level: Severity) -> V
             None => {}
         }
     }
+    let meant = if number(level) < 3 && !message.contains("Did you mean") { salsa::attach(db, || meant::by(db, file, d)) } else { None };
+    if let Some((_, name)) = &meant {
+        message += &format!("\nDid you mean `{name}`?");
+    }
     let range = d.range().map_or_else(|| text::range(db, file, Default::default()), |r| text::range(db, file, r));
     let mut o = json!({"range": range, "severity": number(level), "code": d.id().to_string(), "source": TY, "message": message});
     add_fix(db, file, d, &mut o);
+    if let Some((at, name)) = meant {
+        o["data"]["meant"] = meant::fix(db, file, at, &name);
+    }
     if !related.is_empty() {
         o["relatedInformation"] = json!(related);
     }

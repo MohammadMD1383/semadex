@@ -152,6 +152,23 @@ impl Known {
         out
     }
 
+    /// The names that it gives to others: those in `__all__`, or all that are public. In a package,
+    /// imports count, since that is how it offers what its modules hold.
+    pub fn given(&self, is_init: bool) -> Vec<String> {
+        let mut all: Vec<String> = match &self.offered {
+            Some(all) => all.clone(),
+            None => {
+                let top = self.module.split('.').next().unwrap_or("");
+                let is_own = |i: &Import| i.from.split('.').next() == Some(top) && i.item.is_some();
+                let is_given = |b: &Bind| b.is_made || b.is_set || is_init && b.imports.iter().any(is_own);
+                self.globals.iter().filter(|(n, b)| !n.starts_with('_') && is_given(b)).map(|(n, _)| n.clone()).collect()
+            }
+        };
+        all.sort();
+        all.dedup();
+        all
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.globals.contains_key(name)
     }

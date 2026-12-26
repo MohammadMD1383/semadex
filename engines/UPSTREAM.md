@@ -26,6 +26,10 @@ Kept: everything needed to build and test, plus the Kotlin engine's Gradle expor
 Each folder is its own Cargo workspace, because the two use different versions of `salsa`
 and share crate names.
 
+`js/` uses tsrs (https://github.com/oxc-project/tsrs, Apache-2.0) 7.1.0 from crates.io. One of its
+crates, `tsrs_project`, is a changed copy in `js/vendor/`. With a new version, copy that crate again
+and look for `semadex:` in the old one.
+
 ## Changes made here
 
 List every change to engine code here, so upstream fixes can still be merged.
@@ -34,6 +38,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   so a second checkout or a worktree next door is not loaded.
 - `java/crates/java-analyzer/src/handlers.rs`: `workspace/diagnostic` lists clean files and hints too,
   so that a file that was not checked can be told from one without problems.
+- `js/vendor/tsrs_project/src/overlayfs.rs`, `snapshotfs.rs`: an open file keeps its place in the
+  project's list, because what TypeScript makes of merged interfaces depends on the order.
+- `js/vendor/tsrs_project/src/configfileregistrybuilder.rs`: a config that another one extends learns
+  of new files, too.
 - `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
   native types from those with docblocks, a cache for the calls of a long method, and a project's
   own function winning over one of an extension that is not part of PHP (`defer` of Swoole),
@@ -414,6 +422,7 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   the project is checked, not only open files.
 - `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
   what is certain to fail (`python/src/certain.rs`), and the classes of an object (`--where` in `python/src/shape.rs`).
+- `ty_python_semantic/src/types/written.rs`: types as names that can be written into another file, for `python/src/annotation.rs`.
 - `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
   exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
 - `ty_python_semantic/src/types/definition_resolution.rs` and `bound_super.rs`: `super().name` leads to the member of the class that follows,
@@ -424,8 +433,18 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   annotation has the type of the fixture that pytest passes, and plugins of installed packages are searched for fixtures.
 - `ruff_db/src/notebook_file.rs` is new, and `ty_server/src/document/range.rs` uses it: positions in a notebook that no editor has
   open are those in the `.ipynb` file. `ty_server/src/session.rs` answers questions about such notebooks.
+  It leaves telling of settings that can't be read to `src/settings.rs`.
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
-- `ty_ide`: some functions are public, and a symbol tells where its name is.
+- `ty_module_resolver/src/packages.rs` is new, and `resolve.rs` uses it: a repository can hold several projects, each with modules and
+  installed packages of its own, which it sees before those of the others. `python/src/packages.rs` finds them.
+- `ty_ide`: some functions are public, and a symbol tells where its name is. The search for references lets go of the trees of
+  files in projects of more than 4,000, incoming calls can be looked for in some files only, and the fix `import httpx.URL` changes
+  the use too, where it only adds `import httpx`.
+- `ty_server`: `Session::forget` starts the projects with a new database, as nothing else gives back the memory. The extension says when.
+- `ruff_workspace`: `required-version` is not checked, as it is about the project's own Ruff.
+
+[Salsa](https://github.com/salsa-rs/salsa) 0.29.0, which ty keeps its results in, Apache-2.0 or MIT, is changed by `salsa.patch`:
+what a result depends on is kept once and not again in each result above it, which saves sympy 60% of its memory.
 
 The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, change the pin in `fetch.sh`, apply the patch by hand
 in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.

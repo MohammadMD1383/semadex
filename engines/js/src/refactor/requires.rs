@@ -798,7 +798,16 @@ fn split(m: &Module, moved: &Moved, keep: bool, new: &Path) -> Result<Parts, Ref
         if m.top.iter().flat_map(|t| &t.exports).any(|e| missing.iter().any(|n| **n == e.name)) {
             return Err(format!("the file exports something else as `{}`", missing[0]));
         }
-        edits.extend(export_more(m, &missing.into_iter().cloned().collect::<Vec<_>>())?);
+        for more in export_more(m, &missing.into_iter().cloned().collect::<Vec<_>>())? {
+            // All of `{ a }` went away, and this takes its place.
+            match edits.iter_mut().find(|e| e.text.is_empty() && m.object.as_ref().is_some_and(|o| e.at == (o.start + 1..o.end - 1)) && e.at.contains(&more.at.start)) {
+                Some(e) => {
+                    let list = more.text.trim_start_matches(',').trim_end();
+                    e.text = if list.contains('\n') { format!("{list}\n") } else { format!(" {} ", list.trim_start()) };
+                }
+                None => edits.push(more),
+            }
+        }
         let names: Vec<String> = from_old.iter().map(|(_, n)| n.clone()).collect();
         let line = m.require_line(&names, &m.path_from(new, old));
         requires.push((names, line));

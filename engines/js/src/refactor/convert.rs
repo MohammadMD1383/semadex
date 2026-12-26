@@ -381,9 +381,14 @@ fn namespace(f: &mut File, bindings: P<Node>, name: &str) -> Result<Vec<Edit>, R
             return Err(format!("{} is not a name", f.slice(imported)));
         }
         let access = format!("{name}.{}", imported.text());
+        let of = e.name().and_then(|n| f.checker.get_symbol_at_location_exported(n)).map(|s| f.checker.skip_alias(s));
+        let asks_for_this = of.is_some_and(|s| s.declarations().iter().any(|d| ast::is_function_like(*d) && d.parameters().first().and_then(|p| p.name()).is_some_and(|n| n.kind() == Kind::Identifier && n.text() == "this")));
         for u in uses(f, e)? {
             let p = u.parent().unwrap_or(u);
             let line = f.line(f.start(u));
+            if asks_for_this && p.kind() == Kind::CallExpression && p.expression() == Some(u) {
+                return Err(format!("`{}` on line {line} would get the namespace as its `this`", u.text()));
+            }
             if matches!(p.kind(), Kind::ExportSpecifier) {
                 return Err(format!("line {line} exports `{}`", u.text()));
             }

@@ -24,9 +24,10 @@ def with_lldb(pid, code):
 
 
 def lldb_runs(pid, run):
+    # When the time is over, LLDB drops the call wherever it is, with Python's lock held: that would stop the program for good.
     lldb = ["lldb", "--batch", "--no-lldbinit", "-p", str(pid)]
     # It counts no failed command as a failure, so what it prints is all there is to go by.
-    done = subprocess.run(lldb + ["-o", "thread select 1", "-o", "expression -l c++ -t 10000000 -- " + run, "-o", "detach"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    done = subprocess.run(lldb + ["-o", "thread select 1", "-o", "expression -l c++ -t 60000000 -- " + run, "-o", "detach"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     said = done.stdout.decode(errors="replace")
     if "attach failed" in said or "unable to attach" in said:
         sys.exit("Could not attach: " + said)

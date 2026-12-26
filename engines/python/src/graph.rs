@@ -13,6 +13,7 @@ pub use tests::is_test_file;
 
 use crate::imports::{self, ProjectFiles, Source, absolute, package_of};
 use crate::moving::{is_init, module_at, roots};
+use crate::packages::Modules;
 use crate::{members, scopes, signature, text};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
@@ -25,6 +26,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use ty_project::{ProjectDatabase, SemanticDb as _};
+use ty_python_semantic::types::certainty;
 use ty_python_semantic::types::ide_support::definitions_for_callable;
 use ty_python_semantic::{ImportAliasResolution, ResolvedDefinition, definitions_for_attribute, definitions_for_imported_symbol, definitions_for_name};
 
@@ -121,7 +123,7 @@ pub struct Graph {
     unsure: FxHashSet<(usize, usize)>,
     above: Vec<Above>,
     by_name: FxHashMap<String, Vec<usize>>,
-    by_module: FxHashMap<String, usize>,
+    by_module: Modules,
     /// Beginnings of names that are put together, as in `getattr(self, f"visit_{name}")`.
     beginnings: BTreeSet<String>,
 }
@@ -173,7 +175,7 @@ fn is_named(db: &ProjectDatabase, file: File, names: &[&str]) -> bool {
 /// Whether objects of a class of the project are handled by code from elsewhere.
 fn has_foreign_base(db: &ProjectDatabase, file: File, at: TextRange) -> bool {
     let s = Source::new(db, file);
-    let is_foreign = |p: &signature::Place| !is_named(db, p.file, &["builtins", "typing", "abc", "collections", "enum"]) && text::disk_path(db, p.file).is_none_or(|p| p.components().any(|c| c.as_str() == "site-packages"));
+    let is_foreign = |p: &signature::Place| !is_named(db, p.file, &["builtins", "typing", "abc", "collections", "enum"]) && text::disk_path(db, p.file).is_none_or(|p| p.components().any(|c| matches!(c.as_str(), "site-packages" | "dist-packages")));
     members::class_at(&s, at).is_some_and(|c| c.name.range() == at)
         && members::above(db, &signature::Place { file, name: at }).iter().any(|(n, p)| !PLAIN_BASES.contains(&n.as_str()) && is_foreign(p))
 }
@@ -286,29 +288,37 @@ impl Reader<'_, '_> {
         let is_from_elsewhere = |d: &ResolvedDefinition| {
             let file = d.focus_range(db).file();
             match text::disk_path(db, file) {
-                Some(p) if p.components().any(|c| c.as_str() == "site-packages") => true,
+                Some(p) if p.components().any(|c| matches!(c.as_str(), "site-packages" | "dist-packages")) => true,
                 Some(_) => d.definition().is_some_and(|d| has_foreign_base(db, file, d.focus_range(db, &parsed_module(db, d.python_file(db)).load(db)).range())),
                 None if is_named(db, file, &["builtins"]) => matches!(&*c.func, Expr::Name(n) if n.id == "print"),
                 None => !is_named(db, file, QUIET),
             }
         };
-        if !to.iter().any(is_from_elsewhere) {
-            return;
+        // Of a package that isn't installed, or a method of an unknown object.
+        if to.iter().any(is_from_elsewhere) || certainty::is_unknown(&self.s.model, &c.func) {
+            c.arguments.iter_source_order().for_each(|a| self.hands_over(a.value()));
         }
-        for a in c.arguments.iter_source_order() {
-            let at = match a.value() {
+    }
+
+    /// Others can use all that this value has.
+    fn hands_over(&mut self, value: &Expr) {
+        let db = self.s.db;
+        let at = match value {
+            Expr::Name(n) => n.start(),
+            Expr::Call(c) => match &*c.func {
                 Expr::Name(n) => n.start(),
-                Expr::Call(c) => match &*c.func {
-                    Expr::Name(n) => n.start(),
-                    Expr::Attribute(a) => a.attr.start(),
-                    _ => continue,
-                },
                 Expr::Attribute(a) => a.attr.start(),
-                _ => continue,
-            };
-            for t in ty_ide::goto_type_definition(db, db.program_file(self.s.file), at).into_iter().flat_map(|t| t.value) {
-                self.out.given.push((at, t.file(), t.focus_range()));
-            }
+                _ => return,
+            },
+            Expr::Attribute(a) => a.attr.start(),
+            _ => return,
+        };
+        for t in ty_ide::goto_type_definition(db, db.program_file(self.s.file), at).into_iter().flat_map(|t| t.value) {
+            self.out.given.push((at, t.file(), t.focus_range()));
+        }
+        // `config=Config`, the class itself.
+        if let Some((file, class, true)) = certainty::owner(&self.s.model, value) {
+            self.out.given.push((at, file, class));
         }
     }
 
@@ -370,6 +380,8 @@ impl<'n> SourceOrderVisitor<'n> for Reader<'_, '_> {
                     self.link(i.start(), all, How::Imports);
                 }
             }
+            // `edge.view = Viewer()`
+            AnyNodeRef::StmtAssign(a) if a.targets.iter().any(|t| matches!(t, Expr::Attribute(t) if certainty::is_unknown(&self.s.model, &t.value))) => self.hands_over(&a.value),
             AnyNodeRef::ExprCall(c) => {
                 let all = definitions_for_callable(&self.s.model, c);
                 self.link(c.start(), all, How::Reads);
@@ -531,7 +543,7 @@ impl Graph {
             unsure: FxHashSet::default(),
             above: vec![Above::default(); count],
             by_name: FxHashMap::default(),
-            by_module: modules.iter().enumerate().filter_map(|(i, m)| Some((m.name.clone()?, i))).collect(),
+            by_module: Modules::new(modules.iter().map(|m| (m.name.as_deref(), m.path.as_path()))),
             beginnings: BTreeSet::new(),
             modules,
             nodes,
@@ -605,7 +617,7 @@ impl Graph {
             }
             let mut part = name.as_str();
             while !part.is_empty() {
-                if let Some(to) = self.by_module.get(part).copied().filter(|t| *t != m) {
+                if let Some(to) = self.by_module.get(m, part).filter(|t| *t != m) {
                     let to = self.body(to);
                     self.uses[from].insert(to);
                     if is_member && part == name {
@@ -717,17 +729,17 @@ impl Graph {
         }
     }
 
-    /// The item with this full name, such as `shop.cart.Cart.add` or `shop.cart:main`.
-    fn called(&self, name: &str) -> Option<usize> {
+    /// The item with this full name, such as `shop.cart.Cart.add` or `shop.cart:main`, for a module.
+    fn called(&self, from: usize, name: &str) -> Option<usize> {
         let name = name.replace(':', ".");
         let mut module = name.as_str();
         while !module.is_empty() {
-            if let Some(m) = self.by_module.get(module) {
+            if let Some(m) = self.by_module.get(from, module) {
                 let rest = name[module.len()..].trim_start_matches('.');
                 if rest.is_empty() {
-                    return Some(self.body(*m));
+                    return Some(self.body(m));
                 }
-                return self.modules[*m].nodes.iter().copied().find(|n| self.nodes[*n].name == rest);
+                return self.modules[m].nodes.iter().copied().find(|n| self.nodes[*n].name == rest);
             }
             module = imports::parent(module);
         }
@@ -736,7 +748,7 @@ impl Graph {
 
     fn link_strings(&mut self) {
         for n in 0..self.nodes.len() {
-            let full: Vec<usize> = self.strings[n].iter().filter(|s| s.contains(['.', ':'])).filter_map(|s| self.called(s)).collect();
+            let full: Vec<usize> = self.strings[n].iter().filter(|s| s.contains(['.', ':'])).filter_map(|s| self.called(self.nodes[n].file, s)).collect();
             self.uses[n].extend(full);
         }
     }
@@ -799,9 +811,15 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
             "profile" => crate::profile::run(db, &args, &cwd)?,
             "import-cycles" => crate::cycles::run(db, &args, &cwd)?,
             "dependencies" => crate::dependencies::run(db, &args, &cwd)?,
+            "package-api" => crate::package_api::run(db, &args)?,
             "api-diff" => crate::api_diff::run(db, &args, &cwd)?,
             task @ ("find" | "replace") => {
                 let (ok, text, data, own) = crate::shape::run(db, task, &args, &cwd)?;
+                edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());
+                (ok, text, data)
+            }
+            "annotate" => {
+                let (ok, text, data, own) = crate::annotate::run(db, &args, &cwd)?;
                 edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());
                 (ok, text, data)
             }

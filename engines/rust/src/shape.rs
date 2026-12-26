@@ -282,7 +282,9 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
                 let range = text::offset(&content, &m["range"]["start"])..text::offset(&content, &m["range"]["end"]);
                 new.replace_range(range, m["newText"].as_str().unwrap_or(""));
             }
-            std::fs::write(f, &new).map_err(|x| failure(format!("{}: {x}", f.display())))?;
+            let wrong = |x: std::io::Error| failure(format!("{}: {x}", f.display()));
+            std::fs::write(f, &new).map_err(wrong)?;
+            crate::away::get().map_or(Ok(()), |a| a.give_back(f, &new)).map_err(wrong)?;
         }
         let errors = e.after_writing(&w, &by_file.keys().collect::<Vec<_>>())?;
         out += &format!("\n\nreplaced {places}");

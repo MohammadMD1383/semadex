@@ -25,12 +25,30 @@ import (
 // SemadexAffected returns a filter for files outside the build that the changes could break: those
 // of the same package, or of one that imports it, with the name of a declaration that changed.
 // It returns nil if no declaration did.
+//
+// If methods or interfaces changed, that is each file that imports the package: a type can stop
+// implementing an interface where nothing names the method.
 func SemadexAffected(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) (func(protocol.DocumentURI, []byte) bool, error) {
+	wanted, _, err := semadexAffected(ctx, snapshot, changes)
+	return wanted, err
+}
+
+// SemadexImplementing is SemadexAffected if methods or interfaces changed, else it returns nil.
+func SemadexImplementing(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) (func(protocol.DocumentURI, []byte) bool, error) {
+	wanted, methods, err := semadexAffected(ctx, snapshot, changes)
+	if !methods {
+		wanted = nil
+	}
+	return wanted, err
+}
+
+func semadexAffected(ctx context.Context, snapshot *cache.Snapshot, changes []protocol.DocumentChange) (_ func(protocol.DocumentURI, []byte) bool, methods bool, _ error) {
 	contents, err := changedFiles(ctx, snapshot, changes)
 	if err != nil || contents == nil {
-		return nil, err
+		return nil, false, err
 	}
 	names := make(map[string]bool)
+	owners := make(map[string]bool) // of methods
 	dirs := make(map[string]bool)
 	paths := make(map[string]bool)
 	for uri, after := range contents {
@@ -40,14 +58,25 @@ func SemadexAffected(ctx context.Context, snapshot *cache.Snapshot, changes []pr
 		}
 		was, is := declarations(before), declarations(after)
 		differs := false
+		changed := func(name string) {
+			names[base(name)], differs = true, true
+			for _, text := range []string{was[name], is[name]} {
+				if strings.HasPrefix(text, "func (") || strings.Contains(text, "interface") {
+					methods = true
+					owner, _, _ := strings.Cut(name, "[")
+					owner, _, _ = strings.Cut(owner, ".")
+					owners[owner] = true
+				}
+			}
+		}
 		for name, text := range was {
 			if is[name] != text {
-				names[base(name)], differs = true, true
+				changed(name)
 			}
 		}
 		for name := range is {
 			if _, ok := was[name]; !ok {
-				names[base(name)], differs = true, true
+				changed(name)
 			}
 		}
 		if !differs {
@@ -61,15 +90,16 @@ func SemadexAffected(ctx context.Context, snapshot *cache.Snapshot, changes []pr
 		}
 	}
 	if len(names) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	word := wordOf(slices.Sorted(maps.Keys(names))...)
 	return func(uri protocol.DocumentURI, src []byte) bool {
-		if !dirs[path.Dir(string(uri))] && !slices.ContainsFunc(slices.Collect(maps.Keys(paths)), func(p string) bool { return bytes.Contains(src, []byte(p)) }) {
-			return false
+		has := func(text string) bool { return bytes.Contains(src, []byte(text)) }
+		if slices.ContainsFunc(slices.Collect(maps.Keys(paths)), has) {
+			return methods || word.Match(src)
 		}
-		return word.Match(src)
-	}, nil
+		return dirs[path.Dir(string(uri))] && (word.Match(src) || slices.ContainsFunc(slices.Collect(maps.Keys(owners)), has))
+	}, methods, nil
 }
 
 func base(name string) string { return name[strings.LastIndexByte(name, '.')+1:] }

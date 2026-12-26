@@ -207,7 +207,7 @@ impl Mirror<'_> {
         let there = std::fs::read_dir(from).into_iter().flatten().flatten().map(|e| e.file_name());
         for name in there.chain(made) {
             let (a, b) = (from.join(&name), to.join(&name));
-            if self.left_out(&a) || !names.insert(name) {
+            if self.left_out(&a, own) || !names.insert(name) {
                 continue;
             }
             if own.contains(&a) {
@@ -224,10 +224,12 @@ impl Mirror<'_> {
         Ok(())
     }
 
-    fn left_out(&self, p: &Path) -> bool {
+    fn left_out(&self, p: &Path, own: &HashSet<PathBuf>) -> bool {
         // Cargo finds the settings of all folders above the mirror by itself; twice they would mean something else.
         let settings = p.file_name().is_some_and(|n| n == ".cargo") && p.parent().is_some_and(|d| self.place.starts_with(d));
-        settings || self.place.starts_with(p) || p.join("CACHEDIR.TAG").is_file()
+        // The mirror of a workspace inside of the project lies below a folder that belongs in it.
+        let mirror = self.place.starts_with(p) && !own.contains(p);
+        settings || mirror || p.join("CACHEDIR.TAG").is_file()
     }
 
     fn file(&self, a: &Path, b: &Path, texts: &Texts) -> std::io::Result<()> {

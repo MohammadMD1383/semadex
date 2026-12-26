@@ -16,9 +16,9 @@ pub fn symbols(e: &Engine, p: &Value) -> Answer {
         if f.js() {
             by_member(&mut found, &assigned(f));
         }
-        let (heads, kinds) = (heads(f), kinds(f));
-        add(&mut found, &|start| heads.get(&text::offset(f.text, start)).cloned());
-        correct(&mut found, &|s| kinds.get(&text::offset(f.text, &s["selectionRange"]["start"])).copied());
+        let (heads, kinds, at) = (heads(f), kinds(f), text::Index::new(f.text));
+        add(&mut found, &|start| heads.get(&at.offset(start)).cloned());
+        correct(&mut found, &|s| kinds.get(&at.offset(&s["selectionRange"]["start"])).copied());
     });
     Ok(found)
 }
@@ -26,6 +26,7 @@ pub fn symbols(e: &Engine, p: &Value) -> Answer {
 /// Functions that are values of a member, as in `app.use = function use(fn) {}`: by the position
 /// tsrs gives them, that of the member's name, of the whole, and what is in the parentheses.
 fn assigned(f: &File) -> HashMap<String, (Value, Value, String)> {
+    let lines = text::Index::new(f.text);
     let mut out = HashMap::new();
     crate::refactor::walk(f.file.as_node(), &mut |n| {
         if ast::is_function_like(n)
@@ -37,7 +38,7 @@ fn assigned(f: &File) -> HashMap<String, (Value, Value, String)> {
             let start = f.text[f.start(n)..].find('(').map_or(f.start(n), |i| f.start(n) + i);
             let head = f.text[start..f.start(body)].trim_end().trim_end_matches("=>");
             let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
-            let place = |start: usize, end: usize| text::range(f.text, start, end);
+            let place = |start: usize, end: usize| lines.range(start, end);
             out.insert(place(f.start(at), 0)["start"].to_string(), (place(f.start(member), f.end(member)), place(f.start(whole), f.end(whole)), head));
         }
         true
@@ -58,39 +59,17 @@ fn by_member(v: &mut Value, assigned: &HashMap<String, (Value, Value, String)>) 
     }
 }
 
-/// `workspace/symbol`, with the kinds an outline shows.
-pub fn search(e: &Engine, p: &Value) -> Answer {
-    let mut found = e.ask("workspace/symbol", p.clone())?;
-    // The only ones tsrs may have wrong.
-    let doubtful = |s: &Value| s["kind"] == CLASS || s["kind"] == VARIABLE;
-    let mut files: HashMap<String, Vec<&mut Value>> = HashMap::new();
-    for s in found.as_array_mut().into_iter().flatten().filter(|s| doubtful(s)) {
-        files.entry(s["location"]["uri"].as_str().unwrap_or("").to_owned()).or_default().push(s);
-    }
-    for (uri, all) in files {
-        let _ = with_file(e, &uri, |f| {
-            let kinds = kinds(f);
-            for s in all {
-                if let Some(k) = kinds.get(&text::offset(f.text, &s["location"]["range"]["start"])) {
-                    s["kind"] = json!(k);
-                }
-            }
-        });
-    }
-    one_of_two(e, &mut found);
-    Ok(found)
-}
-
 /// `app.use = function use() {}` is one function, by the name others use.
-fn one_of_two(e: &Engine, found: &mut Value) {
+pub fn one_of_two(e: &Engine, found: &mut Value) {
     let Some(all) = found.as_array_mut() else { return };
     let mut files: Vec<String> = all.iter().filter(|s| s["kind"] == FUNCTION).filter_map(|s| s["location"]["uri"].as_str().map(str::to_owned)).collect();
     files.sort_unstable();
     files.dedup();
     for uri in files.iter().filter(|u| crate::commonjs::is_js(u)) {
         let source = e.text(uri).unwrap_or_default();
+        let lines = text::Index::new(&source);
         for (member, name) in crate::untyped::pairs(uri, &source, None) {
-            let is = |s: &Value, at: usize| s["location"]["uri"] == **uri && s["location"]["range"]["start"] == text::position(&source, at);
+            let is = |s: &Value, at: usize| s["location"]["uri"] == **uri && s["location"]["range"]["start"] == lines.position(at);
             if let Some(function) = all.iter().position(|s| is(s, name))
                 && let Some(other) = all.iter().position(|s| is(s, member))
             {
@@ -128,11 +107,11 @@ pub fn without_closing_tags(e: &Engine, found: &mut Vec<Value>) {
     });
 }
 
-const CLASS: u32 = 5;
-const FUNCTION: u32 = 12;
-const VARIABLE: u32 = 13;
+pub const CLASS: u32 = 5;
+pub const FUNCTION: u32 = 12;
+pub const VARIABLE: u32 = 13;
 /// The core's own number for a type alias, which LSP has none for.
-const TYPE: u32 = 101;
+pub const TYPE: u32 = 101;
 
 /// What tsrs calls a class or a variable and is not, by where its name begins: type aliases,
 /// and constants that hold a function.

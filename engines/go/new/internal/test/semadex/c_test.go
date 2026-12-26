@@ -93,8 +93,8 @@ func TestC(t *testing.T) {
 		if refs := env.References(env.RegexpSearch("num.go", `C\.()add`)); len(refs) != 4 {
 			t.Errorf("references to add: %v", refs)
 		}
-		if err := env.Editor.Rename(env.Ctx, env.RegexpSearch("num.go", `C\.()add`), "plus"); err == nil || !strings.Contains(err.Error(), "only Go names can be renamed") {
-			t.Errorf("a C name was renamed: %v", err)
+		if refs := env.References(env.RegexpSearch("num.go", `p\.p\.()x`)); len(refs) != 2 {
+			t.Errorf("references to x: %v", refs)
 		}
 
 		// The types that cgo writes follow the C code and the names in use.
@@ -115,6 +115,112 @@ func TestC(t *testing.T) {
 		}
 		env.Editor.Server.DidChangeWatchedFiles(env.Ctx, &protocol.DidChangeWatchedFilesParams{Changes: []protocol.FileEvent{{URI: header, Type: protocol.Changed}}})
 		check("num.go:9 could not determine what C.sub refers to")
+	})
+}
+
+func TestRenameC(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- num.h --
+// A point.
+typedef struct point { int x; int y; } point;
+#define LIMIT 10
+#define TWICE(n) add(n, n)
+#define CALL(what) call_##what()
+int add(int a, int b);
+int norm(point *p);
+int outside(void);
+static int call_me(void) { return 1; }
+static int pasted(void) { return CALL(me); }
+-- num.c --
+#include <stddef.h>
+#include "num.h"
+// add adds.
+int add(int a, int b) { return a + b; }
+int norm(point *p) { int x = p->x; struct point q = { .x = 1 }; return x * TWICE(q.x) + offsetof(point, x); }
+-- num.go --
+package m
+
+/*
+#include "num.h"
+static int twice(int n) { return add(n, n); }
+*/
+import "C"
+import "unsafe"
+
+func Sum(a, b int) int { return int(C.add(C.int(a), C.int(b))) }
+
+func All(n int) int { return int(C.twice(C.int(n)) + C.norm(&C.point{x: 1}) + C.sizeof_point + C.pasted() + C.call_me() + C.outside()) }
+
+type Point struct{ p C.struct_point }
+
+func (p *Point) X() int { return int(p.p.x) + C.LIMIT + int(unsafe.Sizeof(p)) }
+-- num_plan9.go --
+package m
+
+/*
+int add(int a, int b);
+*/
+import "C"
+
+func other() { C.add(1, 2) }
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("num.go")
+		for _, test := range []struct{ at, to, file, want string }{
+			{`C\.()add`, "plus", "num.h", "#define TWICE(n) plus(n, n)\n#define CALL(what) call_##what()\nint plus(int a, int b);"},
+			{`C\.()add`, "plus", "num.c", "// add adds.\nint plus(int a, int b) {"},
+			{`C\.()add`, "plus", "num.go", "return plus(n, n); }"},
+			{`C\.()add`, "plus", "num.go", "int(C.plus("},
+			{`C\.()add`, "plus", "num_plan9.go", "C.plus(1, 2)"},
+			{`C\.()add`, "norm", "", "already a name in C"},
+			{`C\.()add`, "abs-1", "", "not a name in C"},
+			{`C\.()add`, "range", "", "a word of Go"},
+			{`C\.()point`, "spot", "num.h", "typedef struct spot { int x; int y; } spot;"},
+			{`C\.()point`, "spot", "num.go", "C.norm(&C.spot{x: 1}) + C.sizeof_spot"},
+			{`C\.()struct_point`, "spot", "num.go", "p C.struct_spot }"},
+			{`C\.()LIMIT`, "MOST", "num.h", "#define MOST 10"},
+			{`p\.p\.()x`, "left", "num.h", "{ int left; int y; }"},
+			{`p\.p\.()x`, "left", "num.c", "int x = p->left; struct point q = { .left = 1 }; return x * TWICE(q.left) + offsetof(point, left);"},
+			{`p\.p\.()x`, "left", "num.go", "C.point{left: 1}"},
+			{`p\.p\.()x`, "type", "num.go", "int(p.p._type)"},
+			{`C\.()call_me`, "call_you", "", "a macro makes the name"},
+			{`C\.()outside`, "inside", "", "is only declared"},
+		} {
+			loc := env.RegexpSearch("num.go", test.at)
+			edit, err := env.Editor.Server.Rename(env.Ctx, &protocol.RenameParams{TextDocumentPositionParams: protocol.LocationTextDocumentPositionParams(loc), NewName: test.to})
+			if err != nil {
+				if test.file != "" || !strings.Contains(err.Error(), test.want) {
+					t.Errorf("%s to %s: %v", test.at, test.to, err)
+				}
+				continue
+			}
+			got := ""
+			for _, ch := range edit.DocumentChanges {
+				uri := ch.TextDocumentEdit.TextDocument.URI
+				if env.Sandbox.Workdir.URIToPath(uri) != test.file {
+					continue
+				}
+				b, err := os.ReadFile(uri.Path())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, _, err := protocol.ApplyEdits(protocol.NewMapper(uri, b), protocol.AsTextEdits(ch.TextDocumentEdit.Edits))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = string(out)
+			}
+			if test.file == "" || !strings.Contains(got, test.want) {
+				t.Errorf("%s to %s: got\n%s\nwant %s", test.at, test.to, got, test.want)
+			}
+		}
 	})
 }
 

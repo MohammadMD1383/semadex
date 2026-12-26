@@ -40,6 +40,11 @@ pub struct Source<'db> {
 impl<'db> Source<'db> {
     pub fn new(db: &'db ProjectDatabase, file: File) -> Self {
         let program = db.program_file(file);
+        READ.with_borrow_mut(|all| {
+            if let Some(all) = all {
+                all.push(file);
+            }
+        });
         Self { db, file, text: source_text(db, file), parsed: parsed_module(db, program.python_file(db)).load(db), model: SemanticModel::new(db, program) }
     }
 
@@ -172,12 +177,23 @@ pub trait ProjectFiles {
     fn project_files(&self) -> Box<dyn Iterator<Item = File> + '_>;
 }
 
+thread_local! {
+    /// The files that `Source` read for `in_each`.
+    static READ: std::cell::RefCell<Option<Vec<File>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Runs on several threads, in the order of the files.
 pub fn in_each<R: Send>(db: &ProjectDatabase, files: Vec<File>, f: impl Fn(&ProjectDatabase, File) -> R + Sync) -> Vec<R> {
     let out = Mutex::new(Vec::with_capacity(files.len()));
+    let is_large = files.len() > 1000;
     let numbered: Vec<(usize, File)> = files.into_iter().enumerate().collect();
     numbered.into_par_iter().for_each_with_project_db(db, |db, (n, file)| {
+        READ.set(is_large.then(Vec::new));
         let r = f(db, file);
+        // Their trees would take more memory than all else. Only those that were read: asking for one reads it.
+        for f in READ.take().into_iter().flatten() {
+            parsed_module(db, db.program_file(f).python_file(db)).clear_if_closed(db);
+        }
         out.lock().unwrap().push((n, r));
     });
     let mut out = out.into_inner().unwrap();
@@ -422,7 +438,21 @@ impl Rewriter<'_, '_> {
         let Expr::Name(root) = parts[parts.len() - 1] else { return false };
         for (n, part) in parts.iter().enumerate() {
             let Some(module) = certainty::module(&self.s.model, part) else { continue };
-            let module = module.name(self.s.db).as_str().to_string();
+            let mut module = module.name(self.s.db).as_str().to_string();
+            // `app.net` after `import app` alone, where some other file imports `app.net`.
+            let (mut n, mut part) = (n, *part);
+            let mut longer = module.clone();
+            for (k, next) in parts[..n].iter().enumerate().rev() {
+                let Expr::Attribute(next) = next else { break };
+                longer = format!("{longer}.{}", next.attr);
+                let is_unknown = next.inferred_type(&self.s.model).is_none_or(|t| matches!(t, Type::Dynamic(_) | Type::Never));
+                if !is_unknown || self.s.model.resolve_module(Some(&longer), 0).is_none() {
+                    break;
+                }
+                if self.moved.modules.contains_key(&longer) || self.moved.symbols.keys().any(|(m, _)| *m == longer) {
+                    (module, n, part) = (longer.clone(), k, parts[k]);
+                }
+            }
             let is_plain = self.s.str(part.range()) == module;
             let member = n.checked_sub(1).and_then(|n| match parts[n] {
                 Expr::Attribute(a) => Some((parts[n], a.attr.to_string())),

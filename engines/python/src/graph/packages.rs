@@ -72,9 +72,9 @@ fn declared(root: &SystemPath) -> (BTreeSet<String>, BTreeSet<String>) {
 }
 
 /// Installed packages: their modules, and whether they offer something by a name in their own settings.
-fn installed(root: &SystemPath) -> BTreeMap<String, (BTreeSet<String>, bool)> {
+fn installed(root: &SystemPath, whole: &SystemPath) -> BTreeMap<String, (BTreeSet<String>, bool)> {
     let mut out = BTreeMap::new();
-    let Some(chosen) = env::chosen(root.as_std_path()) else { return out };
+    let Some(chosen) = env::own(root.as_std_path()).or_else(|| env::chosen(whole.as_std_path())) else { return out };
     let folders = std::fs::read_dir(chosen.join("lib")).into_iter().flatten().flatten().map(|e| e.path().join("site-packages")).filter(|p| p.is_dir());
     for folder in folders.collect::<Vec<PathBuf>>() {
         for e in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -105,22 +105,35 @@ fn installed(root: &SystemPath) -> BTreeMap<String, (BTreeSet<String>, bool)> {
     out
 }
 
-pub fn compare(g: &Graph, root: &SystemPath, words: &Words) -> Packages {
+/// `homes` has the folder of the project that each module belongs to.
+pub fn compare(g: &Graph, root: &SystemPath, homes: &[&SystemPath], words: &Words) -> Packages {
+    let all: BTreeSet<&SystemPath> = homes.iter().copied().collect();
+    let mut out = Packages::default();
+    for home in all {
+        let one = of_project(g, home, root, homes, words);
+        let place = home.strip_prefix(root).map_or("", |p| p.as_str());
+        out.unused.extend(one.unused.into_iter().map(|p| if place.is_empty() { p } else { format!("{p}, in {place}") }));
+        out.undeclared.extend(one.undeclared);
+    }
+    out
+}
+
+fn of_project(g: &Graph, root: &SystemPath, whole: &SystemPath, homes: &[&SystemPath], words: &Words) -> Packages {
     let (run, other) = declared(root);
-    let installed = installed(root);
+    let installed = installed(root, whole);
     let mut out = Packages::default();
     if run.is_empty() || installed.is_empty() {
         return out;
     }
     let mut imported: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut used: FxHashSet<String> = FxHashSet::default();
-    for (i, m) in g.modules.iter().enumerate() {
+    for (i, m) in g.modules.iter().enumerate().filter(|(i, _)| homes[*i] == root) {
         for (name, line) in &m.imports {
             let mut parts = name.split('.');
             let first = parts.next().unwrap_or("");
             used.insert(first.to_string());
             used.extend(parts.next().map(|p| format!("{first}.{p}")));
-            if !m.is_test && !g.by_module.contains_key(first) {
+            if !m.is_test && !g.by_module.has(first) {
                 let top = m.path.strip_prefix(root).ok().and_then(|p| p.components().next()).map_or("", |c| c.as_str().split('.').next().unwrap_or(""));
                 if !super::unused::NOT_OFFERED.contains(&top) {
                     imported.entry(first).or_insert((i, *line));

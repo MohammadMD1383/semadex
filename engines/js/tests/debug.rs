@@ -187,6 +187,19 @@ fn programs_started_by_the_program_are_debugged_too() {
 }
 
 #[test]
+fn a_test_of_node_is_debugged() {
+    let test = "const test = require('node:test');\ntest('a', () => {\n  const x = 1;\n  console.log(x);\n});\n";
+    let mut a = Adapter::on(&[("package.json", r#"{"scripts": {"test": "node --test"}}"#), ("a.test.js", test)]);
+    a.run(&["npm", "test"], "a.test.js", json!([{"line": 4}]));
+    let (stop, _) = a.next();
+    let (place, variables) = a.place(&stop);
+    assert!(place.ends_with(" a.test.js:4") && variables["x"] == "1", "{place} {variables:?}");
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    let (end, _) = a.next();
+    assert_eq!(end["exitCode"], 0);
+}
+
+#[test]
 fn a_pause_waits_for_code_of_the_program() {
     let mut a = Adapter::on(&[("a.js", "let n = 0;\nconsole.log('up');\nsetInterval(function tick() {\n  n++;\n}, 20);\n")]);
     a.run(&["node", "a.js"], "a.js", json!([]));

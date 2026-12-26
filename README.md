@@ -296,12 +296,33 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
 | `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
+| `verify` | the project's own TypeScript over all of it. In plain JavaScript Node reads every file, and a monorepo without a `tsconfig.json` at its root has each package compiled |
+| `dependencies` | which folders and files use which, how often and where first, and those that need each other; for one file or folder what it uses, what uses it, and its packages. `--cycles` fails if there are circles, for CI |
+| `api-diff` | what breaks between the installed version of a package and the newest or another one, and where the project uses it: `run api-diff zod@4`. `--used` shows only that |
+| `install`, `add`, `remove`, `update`, `why`, `outdated`, `audit` | the package manager of the project, whichever it is |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
 In CommonJS files `unused` counts what is written as `exports.a = ..` or `module.exports = { a, b }`, unless somebody
 uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
+
+`check` of plain JavaScript needs no settings: names that nothing defines, assignments to constants, imports and
+exports that aren't there, and members that a value surely lacks. It knows the globals in ESLint's settings, `/* global */`
+and `// eslint-disable`, and what other scripts of a page define is no error. Node's types are fetched once, into
+`~/.cache/semadex`, where `@types/node` isn't installed (`SEMADEX_NO_FETCH=1` turns that off).
+
+`check` warns about code that runs but can't do what it was written for, in JavaScript and TypeScript: a condition
+that was asked before, `=` where `===` was meant, a `map` callback without `return`, a text method whose result is
+dropped, both branches the same, the same operand twice, an async Promise executor, and the like. The rules have the names
+of ESLint, so `eslint-disable` comments and rules that are off in the project's settings count.
+
+`check` also reads each `package.json`: keys, versions and ranges, files in `exports`, `main` and `bin` that aren't
+there, scripts that call a missing script or file, and packages that aren't installed. `def`, `refs`, `doc` and `rename`
+work on its scripts and dependencies, such as `semadex refs package.json#test:unit`.
+
+Packages that aren't installed or built give one note with the command that installs them. What follows from it is left
+out, and so are test cases that the settings of ESLint or Prettier ignore and no `tsconfig.json` includes.
 
 ## Known gaps in JavaScript and TypeScript
 
@@ -325,18 +346,19 @@ uses the whole object. It also lists the packages in each
   `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
   `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
   `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
-- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
-  interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
-  `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
-  parameters into one object, delete what nothing uses, write out a return type, turn a property
-  into a getter and setter, and convert between default and named exports (with every import),
-  namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, arrow functions with and without braces, and chains
-  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
-  refuse what would change the program. Overloads can't be joined into one signature. In rare
-  cases, mostly where a type was inferred from its surroundings, the result needs a type
-  annotation; `check` shows where.
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or interface
+  (from a class), extract members to a new superclass or pull them up to the one there is, push them down to
+  the subclasses, make a method static, turn a static method into a function, invert a boolean, take an object
+  apart where it is received, inline a variable, function or method (longer ones go before the statement with
+  the call, and names that clash get others), move declarations to another file (`import` and `export`, or
+  CommonJS with `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a
+  signature with all calls, turn its parameters into one object, delete what nothing uses, write out a return
+  type, turn a property into a getter and setter, and convert between default and named exports (with every
+  import), namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`, function
+  declarations and arrow functions, arrow functions with and without braces, and chains of `.then`, `.catch`
+  and `.finally` that a function returns to `await`. They refuse what would change the program. Overloads
+  can't be joined into one signature. In rare cases, mostly where a type was inferred from its surroundings,
+  the result needs a type annotation; `check` shows where.
 - Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
   types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
   a getter for an inherited property, `super` properties, and hints that are not errors.
@@ -353,6 +375,11 @@ uses the whole object. It also lists the packages in each
   not installed, a config to extend that is missing, and options that the project's TypeScript has given up.
 - A file that no `tsconfig.json` includes is checked with the options of the nearest one. What depends on
   options is left out, and errors in types are warnings marked as a guess.
+- A package of the project that is not built yet is read from its sources, so a fresh clone can be checked after
+  `npm install` alone. For files that a tool writes, such as `.nuxt` or Prisma's client, `check` names the command
+  that makes them and leaves out the errors that follow from their absence.
+- A check of a whole project uses up to three type checkers at a time, as many as there is free memory for.
+  VS Code (15,658 files) takes about a minute and 3.1 GB on 2 cores; TypeORM (3,620 files) 7 seconds.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
@@ -385,6 +412,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - `doc array_map`, `doc 'DateTimeImmutable#modify'`, `refs`, `impl Countable` and `search` also
   know what PHP and its extensions bring.
+- For a misspelled function, class, member, constant, variable or named argument `check` tells the name
+  that was probably meant, and `fixes` puts it there.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
 - `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
@@ -397,8 +426,13 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
 - `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
   Composer; each script in `composer.json` is a task too.
+- `run add monolog/monolog`, `run remove`, `run update` and `run install` change the packages; `run package-api psr/log`
+  lists what a package offers, and `run package-api psr/log LoggerInterface` all members of one class.
+- `run run bin/import.php` runs a script and tells every warning with its place; `run fix` runs the project's Rector.
+- `run tests tests/CartTest.php:12` runs one test, `run tests CartTest` those of a class, and `run tests --affected`
+  those that can notice what changed. It tells only what failed: the place, the name and the message.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
-  changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
+  changed since then. With a path or a commit it runs only the tests that can get there; `--all` runs all. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or
   `--since main`, or that use the files you give, or the line in `src/Cart.php:42`, with the command for
   each test file. Calls are followed
@@ -481,6 +515,9 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
   your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
   compares your own module with its last tag, or `--since COMMIT`, for the next version number.
+- It counts in SQL: a query for `database/sql`, sqlx or pgx that gets more or fewer values than it has placeholders, and a
+  `Scan` that reads another number of columns than the query gives, fail every time they run. Queries that are put
+  together at run time are left out.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
@@ -501,7 +538,13 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
   place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
-  have is no error.
+  have is no error. `rename` on such a name or a field of a C struct changes the project's C code as well; it refuses for
+  names of libraries, and where a macro makes the name out of parts.
+- A project that has no `go.mod` because Bazel builds it with rules_go is read through Bazel, with the code that its rules
+  generate. `run build`, `test` and `verify` call Bazel, with targets after `--`. That runs the rules of the project, and
+  the first time takes as long as they do. For another way to list packages set `GOPACKAGESDRIVER`, or `off` for none.
+- `go.mod` and `go.work` have an outline, `refs` on a module lists its imports, `def` opens its own `go.mod`, and `doc` tells
+  why it is needed.
 - `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
   `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
   that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
@@ -518,10 +561,22 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
   git shows as changed, since a commit (`--since`), or of files or `FILE:LINE` you name. It follows calls and
   not only packages, so it often names a few tests where go would run all.
-- `run profile -- ./store -bench Get` shows where time and memory go.
+- `run profile ./cmd/server ARGS` builds a program, runs it and tells which functions and lines take the time, make objects
+  and hold locks others wait for. `run profile test ./store -bench Get` does it for tests and benchmarks, and
+  `run profile http://localhost:6060` for a running program with `net/http/pprof`. `--seconds 10` in front ends a server.
+  Nothing changes in the project: what writes the profile is added only while building.
+- `debug start -- dlv core ./server core.1234` looks at a crash afterwards, on Linux: the place, the values and the calls of
+  every function in the file that a program with `GOTRACEBACK=crash` leaves behind where `ulimit -c` allows it. Delve
+  need not be installed.
+- `fixes` at an error offers, besides what gopls has: declare the missing field, method or parameter, take or ignore the
+  results of a call, add or leave out results of a `return`, convert to the wanted type, add or remove `*` and `&`, the
+  name that was probably meant, and more. `doc len` and `doc builtin.append` answer for what the language has built in.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. Inlining the only use of a variable removes the
+  error, surround with or take out of `if`, `for` and functions, make a function a method and back, put parameters
+  into a struct, make a value a parameter that callers pass, hide a field behind a getter and a setter, write a test with
+  a table for its cases, turn a yes/no function or variable around with its name and all uses, make a switch of an
+  if and back, join and split ifs. Inlining the only use of a variable removes the
   variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 
@@ -540,7 +595,10 @@ Known gaps:
   `sudo DevToolsSecurity -enable` has allowed debugging.
   `eval` can call only functions that the program uses itself, and not those that may keep a pointer
   to a value on the stack. It says so then.
-- Names of C code are not renamed.
+- C code doesn't say which struct a field is of: `refs` on one lists every field of that name in C files, and renaming is
+  refused if several structs have it.
+- In a Bazel project, moving a file or adding one doesn't change the BUILD files; Gazelle does that. `run tests`,
+  `coverage` and `api-diff` need the go command.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
@@ -551,6 +609,10 @@ Known gaps:
 Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.101.0
 with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
 
+- Without Cargo it works for single files built with `rustc`, for scripts with their `Cargo.toml` at the top, and for
+  projects described by a `rust-project.json`, the file that rust-analyzer reads. `rules_rust` of Bazel and `rust-project` of
+  Buck2 write one; the message says how when it is missing. Files are read, changed, tested and debugged where they
+  are. Behind the scenes a copy in `~/.cache/semadex/rust` gives Cargo what it needs.
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
   when a file was not checked, because no target includes it or a crate it needs is broken.
 - `check` reads `Cargo.toml` too. What Cargo says, warnings included, is put on its line, also when Cargo stops there and
@@ -659,6 +721,8 @@ Known gaps:
   they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
+- With `rust-project.json`, libraries and their build variables are as exact as that file is, and code that the other
+  build tool generates has to be there. A library that doesn't compile is named. Write the file again when dependencies change.
 - LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
   the arguments it gets. GDB follows both.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
@@ -674,10 +738,20 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
-  applies Ruff's fixes and adds missing imports.
+  applies Ruff's fixes, adds missing imports, and `from __future__ import annotations` where a class is used in its own annotations.
+- A name that doesn't exist comes with the one that was probably meant, and `fixes` changes it.
+- Several projects in one repository, such as `libs/core` and `libs/openai`, know each other: usages, renames and subclasses go through all
+  of them, and each keeps its own settings, environment and `tests` folder. LangChain's 2,693 files take 7 seconds and 0.7 GB.
+- Very large projects are checked in parts, so that they fit into a small machine: Home Assistant's 22,000 files take 1.6 GB instead of 5.
+  `SEMADEX_PYTHON_MB` sets what the engine may take; without it, that depends on the memory of the machine.
+  Questions give back what they took once it is too much, and renaming a method that 2,228 places use takes 13 seconds on two cores.
+- `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
+  and the operators, and counts the places where the type is unknown.
+- Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
+  that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
-  `requirements.txt` lists are warnings.
+  `requirements.txt` lists are warnings, and without an environment all imports of packages are.
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
 - Functions without annotations are understood by what they return, and the parameters of tests by the pytest fixture of that name:
   from the class, the module, `conftest.py`, `pytest_plugins`, or an installed plugin such as pytest-mock.
@@ -693,9 +767,19 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
   overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
   them down, extract a superclass or a protocol, turn a method into a function or a function into a method, invert a
-  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, and
-  delete what nothing uses. Each does all of it, or refuses and names the place
+  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, turn
+  a method into a property or back, hide an attribute behind a property, and delete what nothing uses. Each does all of it, or refuses and names the place
   in the way. Where the type before a call is unknown, it tells which calls it left alone.
+- `fixes` on a name that isn't there yet writes it where it belongs: a function, class, method, attribute, property, constant,
+  field, enum member or parameter, in the file or class that the code names, with the parameters and types that all its uses show.
+  On a class it writes the abstract members that are missing, or overrides an inherited method (`--name METHOD`), with its
+  types and the imports they need.
+- `fixes` also offers other ways to write a place that the project's rules don't ask for, such as f-strings, `with` for `open`,
+  `pathlib` or comprehensions, and says when one may change what the code does.
+- `run annotate` writes types to functions that have none, from what they return, their defaults and the calls to them. It writes only what is
+  known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
+- `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
+  description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
 - `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
