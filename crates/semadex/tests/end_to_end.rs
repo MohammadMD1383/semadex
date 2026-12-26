@@ -29,6 +29,7 @@ id = "toy"
 command = ["{}"]
 languages = {{ toy = "toy" }}
 roots = ["toy.root"]
+background-progress = ["toy/"]
 [[task]]
 name = "verify"
 command = ["sh", "-c", "echo a.toy:2: bad; exit 3"]
@@ -345,6 +346,15 @@ fn a_wait_can_be_limited() {
     assert!(err.contains("ask again later"), "{err}");
     // The engine was not stopped by that.
     assert_eq!(p.ok(&["run", "ask", "--within", "20", "--", "a"]), "a\n");
+
+    // Who waits for an engine that is still loading hears how far it is.
+    p.write("c.toy", "def late\nuse late\n");
+    let (code, _, err) = p.run(&["refs", "late", "--within", "1"]);
+    assert_eq!(code, 7);
+    assert!(err.contains("(Indexing: 1 of 2)"), "{err}");
+    assert!(p.ok(&["status"]).contains("loading: \"Indexing: 1 of 2\""));
+    assert!(p.ok(&["refs", "late"]).contains("c.toy"));
+    assert!(!p.ok(&["status"]).contains("loading"));
 }
 
 #[test]
@@ -366,7 +376,7 @@ fn a_program_is_debugged() {
     assert_eq!((code, err.contains("debug start")), (1, true), "{err}");
     let missed = p.ok(&["debug", "start", "--at", "a.toy:1", "--", "toy", "c.toy"]);
     assert!(missed.ends_with("ended with exit code 0\nbreakpoint a.toy:1: not reached\n"), "{missed}");
-    assert_eq!(p.run(&["debug", "start", "--", "python", "x"]).0, 4);
+    assert_eq!(p.run(&["debug", "start", "--", "perl", "x"]).0, 4);
     assert_eq!(p.run(&["debug", "start", "--at", "c.toy:99", "--", "toy", "c.toy"]).0, 3);
 }
 

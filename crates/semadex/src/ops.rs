@@ -91,6 +91,7 @@ impl Call<'_> {
             "tasks" => Ok(self.tasks()),
             "run" => self.run_task(),
             "status" => Ok(self.status()),
+            "loading" => Ok(json!(self.loading())),
             _ => Err(Error::usage(format!("unknown operation `{op}`"))),
         }
     }
@@ -968,7 +969,7 @@ impl Call<'_> {
         }
         let declaration = a["data"]["declaration"].clone();
         if a.get("edit").is_none() {
-            a = s.query("codeAction/resolve", a)?;
+            a = s.resolve_action(a)?;
         }
         if let Some(why) = a["disabled"]["reason"].as_str() {
             return Err(Error::usage(why));
@@ -1319,7 +1320,7 @@ impl Call<'_> {
                 continue;
             };
             if a.get("edit").is_none() {
-                a = s.query("codeAction/resolve", a)?;
+                a = s.resolve_action(a)?;
             }
             plan.merge(Plan::from_workspace_edit(&a["edit"])?);
         }
@@ -1360,6 +1361,12 @@ impl Call<'_> {
         }))
     }
 
+    /// What engines are loading, for those who wait.
+    fn loading(&self) -> Option<String> {
+        let all: Vec<String> = self.ws.sessions().iter().filter_map(|s| s.client.loading()).collect();
+        (!all.is_empty()).then(|| all.join(", "))
+    }
+
     fn status(&self) -> Value {
         let engines: Vec<Value> = self
             .ws
@@ -1368,6 +1375,9 @@ impl Call<'_> {
             .map(|s| {
                 let mut o = json!({"id": s.spec.id, "root": s.root, "pid": s.client.pid(), "memory_mb": memory::of_tree(s.client.pid()),
                     "check": if s.spec.check == Coverage::Complete { "complete" } else { "certain" }});
+                if let Some(l) = s.client.loading() {
+                    o["loading"] = json!(l);
+                }
                 let notices = s.notices();
                 if !notices.is_empty() {
                     o["notices"] = json!(notices);
