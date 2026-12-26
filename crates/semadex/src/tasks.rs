@@ -35,7 +35,9 @@ pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
         "problems": problems,
     });
     if t.show || !out.status.success() && !problems.iter().any(|p| p["severity"] == "error") {
-        let (lines, kept) = if t.show { (text.lines().collect(), SHOWN) } else { (rest, TAIL) };
+        // Problems are listed on their own.
+        let all = t.show && problems.iter().all(|p| p["severity"] != "error");
+        let (lines, kept) = (if all { text.lines().collect() } else { rest }, if t.show { SHOWN } else { TAIL });
         v["output"] = json!(lines[lines.len().saturating_sub(kept)..].join("\n"));
     }
     Ok(v)

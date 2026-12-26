@@ -786,8 +786,10 @@ pub fn shown(path: &SystemPath, cwd: &SystemPath) -> String {
 pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
     let args: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let cwd = SystemPathBuf::from(p["cwd"].as_str().unwrap_or("/"));
+    // What runs something does it for the project that the caller is in.
+    let own = text::project_of(projects, &cwd).filter(|_| matches!(p["task"].as_str(), Some("coverage" | "profile" | "affected-tests")));
     let (mut text, mut data, mut ok) = (Vec::new(), Vec::new(), true);
-    for db in projects {
+    for db in projects.iter().filter(|db| own.is_none_or(|o| std::ptr::eq(o, *db))) {
         let (own_ok, own_text, own_data) = match p["task"].as_str().unwrap_or("") {
             "unused" => unused::run(db, &args, &cwd)?,
             "affected-tests" => affected::run(db, &args, &cwd)?,

@@ -137,7 +137,11 @@ impl Project {
             };
         }
         let mut c = self.test_command(&args)?;
-        if self.runs_django() { ends(&mut c, traceback) } else { ends(&mut c, as_it_is) }
+        if self.runs_django() {
+            return ends(&mut c, traceback);
+        }
+        // Our own reporter has named the failed tests already.
+        ends(&mut c, |l| if ["FAILED ", "ERROR ", "=====", "!!!!!"].iter().any(|s| l.starts_with(s)) { String::new() } else { l.to_string() })
     }
 
     /// The tests that a change can break; none if there are none.
@@ -164,6 +168,13 @@ impl Project {
         Ok(Some(found.names))
     }
 
+    /// Tests that `unittest` doesn't find: functions of their own, or with `import pytest`.
+    fn has_plain_tests(&self) -> bool {
+        let files = ignore::WalkBuilder::new(&self.root).max_depth(Some(5)).build().flatten();
+        let mut tests = files.filter(|f| f.file_name().to_str().is_some_and(|n| n.ends_with(".py") && (n.starts_with("test_") || n.ends_with("_test.py"))));
+        tests.any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.starts_with("import pytest") || ["\nimport pytest", "\nfrom pytest", "\ndef test_", "\nasync def test_"].iter().any(|s| t.contains(s))))
+    }
+
     fn runs_django(&self) -> bool {
         self.has("manage.py") && self.tool("pytest").is_none() && !self.has("pytest.ini")
     }
@@ -180,7 +191,7 @@ impl Project {
             c.env("PYTHONPATH", path).args(["-m", "pytest", "-p", "semadex_pytest", "-q", "--tb=no"]).args(args);
             return Ok(c);
         }
-        let configured = self.tool("pytest").is_some() || self.has("pytest.ini") || self.has("conftest.py") || self.has("tests/conftest.py");
+        let configured = self.tool("pytest").is_some() || self.has("pytest.ini") || self.has("conftest.py") || self.has("tests/conftest.py") || self.has_plain_tests();
         if configured {
             return Err(self.missing("pytest"));
         }
@@ -458,9 +469,14 @@ fn ends(c: &mut Command, line: impl Fn(&str) -> String) -> Done {
     let out = c.stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", c.get_program().display()))?;
     let all = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     let mut text = String::new();
-    for l in all.lines() {
-        text += &line(l);
-        text.push('\n');
+    // `....F..   [ 12%]`
+    let is_progress = |l: &str| l.trim_end().ends_with("%]") && l.split_once('[').is_some_and(|(dots, _)| dots.chars().all(|c| ".sxXFEpP ".contains(c)));
+    for l in all.lines().filter(|l| !is_progress(l)) {
+        let new = line(l);
+        if !new.is_empty() || !text.ends_with("\n\n") && !text.is_empty() {
+            text += &new;
+            text.push('\n');
+        }
     }
     let _ = std::io::stdout().write_all(text.as_bytes());
     Ok(code(out.status))

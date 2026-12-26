@@ -8,11 +8,11 @@ def _start():
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != here]
     # The project or its environment can have one of its own.
-    sys.modules.pop("sitecustomize", None)
+    own = sys.modules.pop("sitecustomize")
     try:
         import sitecustomize  # noqa: F401
     except ImportError:
-        pass
+        sys.modules["sitecustomize"] = own
     sys.path.append(os.path.dirname(here))
     try:
         if os.environ.get("SEMADEX_COVERAGE"):
