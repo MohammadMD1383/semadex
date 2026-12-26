@@ -39,6 +39,9 @@ pub(super) fn diagnostics(
             let message = match mismatch.candidates.len() {
                 _ if delegated => format!("No constructor takes the arguments of `{name}`"),
                 _ if !is_name => format!("The operator doesn't take the right side of `{name}`"),
+                count if mismatch.reason == hir::MismatchReason::Ambiguous => format!(
+                    "{count} `{name}` overloads take these arguments and none is the closest"
+                ),
                 0 | 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),
             };
@@ -597,7 +600,10 @@ fn declaration_errors(
     if !wanted.iter().any(|check| config.runs(*check)) {
         return Vec::new();
     }
-    hir::declaration_findings(db, file)
+    // semadex: and those of the classes that have no items.
+    let mut findings = hir::declaration_findings(db, file);
+    findings.extend_from_slice(hir::infer_file(db, file).local_class_findings());
+    findings
         .into_iter()
         .map(|finding| match finding {
             DeclarationFinding::NothingToOverride { name, member } => (
@@ -622,9 +628,11 @@ fn declaration_errors(
             } => (
                 Check::AbstractMemberNotImplemented,
                 name,
-                format!(
+                if class.as_str() == hir::ANONYMOUS {
+                    format!("This `object` doesn't implement abstract member `{member}` of `{owner}`")
+                } else { format!(
                     "Class `{class}` isn't abstract and doesn't implement abstract member `{member}` of `{owner}`"
-                ),
+                ) },
             ),
         })
         .filter(|(check, _, _)| config.runs(*check))

@@ -1269,6 +1269,22 @@ fn unused_exports_and_files_are_told_from_what_tests_and_tools_use() {
 }
 
 #[test]
+fn unused_exports_of_commonjs_files_are_found() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"name": "a", "main": "index.js"}"#),
+        ("index.js", "const a = require('./lib/a');\nconst { two } = require('./lib/b');\nconst c = require('./lib/c');\nconst d = require('./lib/d');\na.used();\na.m();\ntwo();\nc.x;\nconsole.log(d);\n"),
+        ("lib/a.js", "function used() { return own(); }\nfunction never() {}\nfunction own() {}\nmodule.exports = { used, never, own, m() { return this.n(); }, n() {}, k: 1 };\nmodule.exports.__esModule = true;\n"),
+        ("lib/b.js", "exports.one = () => 1;\nexports.two = exports.three = function () { return exports.one(); };\nmodule.exports.four = 4;\n"),
+        // Whoever holds the whole object can read all of it.
+        ("lib/c.js", "const o = { x: 1, y: 2 };\nmodule.exports = o;\n"),
+        ("lib/d.js", "exports.z = 1;\n"),
+    ]);
+    let v = task(&mut e, "unused", &[]);
+    assert_eq!(names(&v["unused"], "name"), ["never", "k", "three", "four"], "{v}");
+    assert_eq!(names(&v["used_in_own_file"], "name"), ["own", "n", "one"], "{v}");
+}
+
+#[test]
 fn tests_are_affected_by_what_they_run_and_not_by_types() {
     let mut e = Engine::on(SHOP);
     let v = task(&mut e, "affected-tests", &["src/money/rates.ts"]);
@@ -1331,6 +1347,58 @@ fn failed_tests_are_told_by_name_place_and_message() {
     assert!(v["failed"][0]["message"].as_str().unwrap().contains("Cannot find module './missing'"), "{v}");
     let r = e.answer("semadex/task", json!({"task": "tests", "args": ["add.js"], "cwd": e.root}));
     assert!(r["error"]["message"].as_str().unwrap().contains("affected-tests add.js"), "{r}");
+}
+
+#[test]
+fn lines_that_no_test_runs_are_told() {
+    let a = "import { b } from \"./b.ts\";\ntype X = { a: number };\nexport function one(x: X) {\n  if (x.a > 1) {\n    return b(x.a);\n  }\n  return 0;\n}\n";
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"type": "module", "scripts": {"test": "node --test"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"allowImportingTsExtensions": true, "noEmit": true}}"#),
+        ("a.ts", a),
+        ("b.ts", "export const b = (n: number) => {\n  return n;\n};\n"),
+        ("c.ts", "export const c = 1;\n"),
+        ("a.test.ts", "import { test } from \"node:test\";\nimport { one } from \"./a.ts\";\ntest(\"one\", () => { one({ a: 0 }); });\n"),
+    ]);
+    let files = |v: &Value| v["files"].as_array().unwrap().iter().map(|f| (f["file"].as_str().unwrap().to_owned(), f["never_ran"].clone())).collect::<Vec<_>>();
+    let v = task(&mut e, "coverage", &[]);
+    assert_eq!(files(&v), [("a.ts".to_owned(), json!([[5, 5]])), ("b.ts".to_owned(), json!([[2, 2]]))], "{v}");
+    assert_eq!((v["lines"].clone(), v["ran"].clone(), v["never_loaded"].clone()), (json!(5), json!(3), json!(["c.ts"])));
+    let v = task(&mut e, "coverage", &["c.ts"]);
+    assert_eq!((files(&v), v["test_files"].clone()), (vec![("c.ts".to_owned(), json!([[1, 1]]))], json!([])));
+    let git = |e: &Engine, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&e.root).args(args).output().unwrap().status.success());
+    git(&e, &["init", "-q"]);
+    git(&e, &["add", "."]);
+    git(&e, &["-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "a"]);
+    std::fs::write(e.root.join("a.ts"), a.replace("return 0", "return 7").replace("b(x.a)", "b(x.a + 1)")).unwrap();
+    let v = task(&mut e, "coverage", &["--since", "HEAD"]);
+    assert_eq!((files(&v), v["lines"].clone()), (vec![("a.ts".to_owned(), json!([[5, 5]]))], json!(2)));
+}
+
+#[test]
+fn a_profile_names_what_takes_the_time() {
+    let map = "data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImIudHMiXSwibWFwcGluZ3MiOiJBQUdBO0FBQ0E7QUFDQTtBQUNBO0FBQ0E7QUFDQSJ9";
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"scripts": {"test": "node --test", "work": "node a.js 200"}}"#),
+        ("a.js", "const { busy } = require(\"./b.js\");\nfunction outer(ms) {\n  return busy(ms);\n}\nouter(Number(process.argv[2]));\n"),
+        // Its lines are three further down in `b.ts`.
+        ("b.js", &format!("exports.busy = function busy(ms) {{\n  const end = Date.now() + ms;\n  let s = \"\";\n  while (Date.now() < end) s = JSON.stringify([s.length]);\n  return s;\n}};\n//# sourceMappingURL={map}\n")),
+        ("a.test.js", "require(\"node:test\")(\"a\", () => require(\"./b.js\").busy(200));\n"),
+        ("s.js", "while (true);\n"),
+    ]);
+    let of = |v: &Value, name: &str| v["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("{name}: {v}")).clone();
+    let v = task(&mut e, "profile", &["a.js", "200"]);
+    let (busy, outer) = (of(&v, "busy"), of(&v, "outer"));
+    assert_eq!((busy["file"].clone(), busy["line"].clone(), outer["line"].clone()), (json!("b.ts"), json!(4), json!(2)), "{v}");
+    assert!(busy["own_ms"].as_f64().unwrap() > 50.0 && outer["ms"].as_f64() >= busy["ms"].as_f64(), "{v}");
+    assert_eq!((v["lines"][0]["file"].clone(), v["lines"][0]["line"].clone()), (json!("b.ts"), json!(7)), "{v}");
+    for words in [&["work"][..], &["test", "a.test.js"]] {
+        let v = task(&mut e, "profile", words);
+        assert_eq!(of(&v, "busy")["line"], 4);
+    }
+    // One that never comes to rest.
+    let v = task(&mut e, "profile", &["--seconds", "1", "s.js"]);
+    assert_eq!(v["lines"][0]["file"], "s.js", "{v}");
 }
 
 #[test]

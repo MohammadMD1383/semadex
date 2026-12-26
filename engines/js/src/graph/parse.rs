@@ -38,6 +38,8 @@ pub struct Import {
     pub line: usize,
     pub when: When,
     pub require: bool,
+    /// The `a` of `const a = require(..)`.
+    pub local: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -103,6 +105,8 @@ pub struct Parsed {
     pub tests: bool,
     /// Has imports or exports.
     pub module: bool,
+    /// Assigns to `exports` or `module.exports` in ways that are understood.
+    pub common: bool,
     /// Has JSX, with the package that `@jsxImportSource` names for it.
     pub jsx: Option<String>,
 }
@@ -165,7 +169,7 @@ fn loads<'b>(e: &'b Expression) -> Option<(&'b str, u32, bool)> {
 impl Visitor {
     fn import(&mut self, (from, at, require): (&str, u32, bool), wanted: Vec<Wanted>) {
         let when = if require { When::First } else { When::Later };
-        self.imports.push(Import { from: from.into(), wanted, line: line_of(&self.lines, at), when, require });
+        self.imports.push(Import { from: from.into(), wanted, line: line_of(&self.lines, at), when, require, local: None });
     }
 
     fn string(&mut self, s: &str, mocked: bool) {
@@ -247,6 +251,9 @@ impl<'a> Visit<'a> for Visitor {
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
         if let Some((load, names)) = d.init.as_ref().and_then(loads).zip(taken(&d.id)) {
             self.import(load, names);
+        } else if let (BindingPattern::BindingIdentifier(i), Some(load @ (.., true))) = (&d.id, d.init.as_ref().and_then(loads)) {
+            self.import(load, vec![Wanted::All]);
+            self.imports.last_mut().expect("just added").local = Some(i.name.to_string());
         } else {
             walk::walk_variable_declarator(self, d);
         }
@@ -478,13 +485,20 @@ fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
         pieces.push(piece);
     }
     (v.names, v.imports, v.strings) = (all.names, all.imports, all.strings);
+    if !markup {
+        for i in &mut v.imports {
+            // Another variable of the same name only adds to what counts as used.
+            let Some(uses) = i.local.take().map(|n| v.names.get(&n).cloned().unwrap_or_default()).filter(|u| !u.whole) else { continue };
+            i.wanted = if uses.members.is_empty() { vec![Wanted::Nothing] } else { uses.members.into_iter().map(Wanted::Name).collect() };
+        }
+    }
     let mut out = Parsed { imports: v.imports, strings: v.strings, jsx: jsx.then(|| pragma("@jsxImportSource ").unwrap_or("").to_owned()), ..Default::default() };
     let line = |at: u32| line_of(&v.lines, at);
     // `/// <reference path="..." />`
     for l in text.lines().take_while(|l| l.starts_with("//") || l.trim().is_empty()) {
         if let Some(p) = l.strip_prefix("///").and_then(|l| l.split_once("path=")).and_then(|(_, p)| p.split(['"', '\'']).nth(1)) {
             let from = if p.starts_with('.') { p.to_owned() } else { format!("./{p}") };
-            out.imports.push(Import { from, wanted: vec![Wanted::All], line: 1, when: When::Never, require: false });
+            out.imports.push(Import { from, wanted: vec![Wanted::All], line: 1, when: When::Never, require: false, local: None });
         }
     }
     let mut imported: HashMap<&str, (&str, Wanted, usize)> = HashMap::new();
@@ -536,7 +550,7 @@ fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
                 if wanted.is_empty() {
                     wanted.push(Wanted::Nothing);
                 }
-                out.imports.push(Import { from: from.into(), wanted, line: line(d.span.start), when: if value { When::First } else { When::Never }, require: false });
+                out.imports.push(Import { from: from.into(), wanted, line: line(d.span.start), when: if value { When::First } else { When::Never }, require: false, local: None });
             }
             Statement::TSImportEqualsDeclaration(d) => {
                 if let TSModuleReference::ExternalModuleReference(r) = &d.module_reference {
@@ -547,6 +561,7 @@ fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
                         line: line(d.span.start),
                         when,
                         require: true,
+                        local: None,
                     });
                 }
             }
@@ -629,10 +644,128 @@ fn script(text: &str, kind: SourceType, markup: bool) -> Parsed {
             _ => {}
         }
     }
+    let common = Common::of(&parsed.program);
+    out.common = common.is_known;
+    for (name, local, value, at, statement) in common.exports {
+        let (kind, declared) = match local.and_then(|l| declared_at.get(l)) {
+            Some((k, _)) => (*k, 1),
+            None => (value, 0),
+        };
+        if out.exports.iter().any(|e| e.name == name) {
+            continue;
+        }
+        // Where it is exported, and where it is declared. `this.name` is a use, too.
+        let own = 1 + declared + usize::from(local.is_some_and(|l| l == name && !text[at as usize..].trim_start_matches(name).starts_with([',', ' ', '}', '\n', '\r'])));
+        let mut e = export(name, None, kind, at, statement);
+        e.used_here = crate::text::mentions(text, name).count() > own || local.is_some_and(|l| l != name && crate::text::mentions(text, l).count() > 2);
+        out.exports.push(e);
+    }
     out.module = parsed.program.body.iter().any(|s| s.as_module_declaration().is_some());
     let common = ["module", "exports", "require"].iter().any(|n| v.names.get(*n).is_some_and(|u| u.value));
     out.units = if markup || common || !out.module || !parsed.diagnostics.is_empty() { vec![whole(&out, &bare(text, 0..text.len(), &parsed.program.comments))] } else { units(text, &parsed.program, pieces, &v.lines) };
     out
+}
+
+/// What a CommonJS file exports by name.
+#[derive(Default)]
+struct Common<'b> {
+    /// The name, the variable that it stands for, what kind of value, and where it and its statement begin.
+    exports: Vec<(&'b str, Option<&'b str>, &'static str, u32, u32)>,
+    is_known: bool,
+}
+
+/// How often `module.exports` or `exports` is used other than for one of its members.
+#[derive(Default)]
+struct Whole(usize);
+
+impl<'a> Visit<'a> for Whole {
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        let is_module = matches!(m.object.get_inner_expression(), Expression::Identifier(i) if i.name == "module");
+        if is_module && m.property.name == "exports" {
+            self.0 += 1;
+        } else if !is_module && !is_exports(&m.object) {
+            walk::walk_static_member_expression(self, m);
+        }
+    }
+
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        self.0 += usize::from(matches!(i.name.as_str(), "module" | "exports"));
+    }
+}
+
+/// `exports` or `module.exports`
+fn is_exports(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::Identifier(i) => i.name == "exports",
+        Expression::StaticMemberExpression(m) => m.property.name == "exports" && matches!(m.object.get_inner_expression(), Expression::Identifier(i) if i.name == "module"),
+        _ => false,
+    }
+}
+
+impl<'b> Common<'b> {
+    fn of(program: &'b Program) -> Common<'b> {
+        let mut out = Common::default();
+        let mut whole = Whole::default();
+        whole.visit_program(program);
+        let mut assigned = 0;
+        for s in &program.body {
+            match s {
+                Statement::ExpressionStatement(e) => assigned += out.assigned(&e.expression, s.span().start),
+                Statement::VariableDeclaration(v) => assigned += v.declarations.iter().filter_map(|d| d.init.as_ref()).map(|i| out.assigned(i, s.span().start)).sum::<usize>(),
+                _ => {}
+            }
+        }
+        // Whoever gets the whole object can use any of it.
+        if whole.0 > assigned {
+            return Common::default();
+        }
+        out.is_known = assigned > 0 || !out.exports.is_empty();
+        out
+    }
+
+    /// Reads `exports.a = exports.b = ..` and gives how often the whole object was assigned.
+    fn assigned(&mut self, e: &'b Expression, statement: u32) -> usize {
+        let mut names = Vec::new();
+        let (mut e, mut count, mut all) = (e.get_inner_expression(), 0, false);
+        while let Expression::AssignmentExpression(a) = e {
+            match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) if is_exports(&m.object) => names.push((m.property.name.as_str(), m.property.span.start)),
+                AssignmentTarget::StaticMemberExpression(m) if m.property.name == "exports" && matches!(&m.object, Expression::Identifier(i) if i.name == "module") => (count, all) = (count + 1, true),
+                AssignmentTarget::AssignmentTargetIdentifier(i) if i.name == "exports" => count += 1,
+                _ => {}
+            }
+            e = a.right.get_inner_expression();
+        }
+        let of = |e: &'b Expression| match e.get_inner_expression() {
+            Expression::Identifier(i) => (Some(i.name.as_str()), "value"),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => (None, "function"),
+            Expression::ClassExpression(_) => (None, "class"),
+            _ => (None, "value"),
+        };
+        let (local, kind) = of(e);
+        self.exports.extend(names.into_iter().filter(|(n, _)| *n != "__esModule").map(|(n, at)| (n, local, kind, at, statement)));
+        if let Expression::ObjectExpression(o) = e
+            && all
+        {
+            for p in &o.properties {
+                match p {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        let PropertyKey::StaticIdentifier(k) = &p.key else { continue };
+                        let (local, kind) = of(&p.value);
+                        if k.name != "__esModule" {
+                            self.exports.push((k.name.as_str(), local, kind, k.span.start, p.span.start));
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        let PropertyKey::StaticIdentifier(k) = &m.key else { continue };
+                        self.exports.push((k.name.as_str(), None, "function", k.span.start, m.span.start));
+                    }
+                    ObjectPropertyKind::SpreadProperty(_) => {}
+                }
+            }
+        }
+        count
+    }
 }
 
 /// What one statement uses.

@@ -2863,6 +2863,23 @@ fn assist_generate_accessors_keep_uppercase_second_char() {
     }
 }
 
+/// semadex: other files too.
+#[test]
+fn assist_generate_constructor_keeps_the_one_that_is_called() {
+    let cart = "//- /app/Cart.java\npackage app;\nclass Ca$0rt<T> { private int size; }\n";
+    for (user, kept) in [
+        ("Object cart = new Cart<>();", true),
+        ("java.util.function.Supplier<Cart> make = Cart::new;", true),
+        ("class Big\n    extends Cart<String> { }", true),
+        ("Cart cart; Object other = new Cartoon();", false),
+    ] {
+        let source = format!("{cart}//- /app/Use.java\npackage app;\nclass Use {{ {user} }}\n");
+        let text = assist(&fixture(&source), "generate_constructor").unwrap();
+        assert!(text.contains("public Cart(int size) {"), "{text}");
+        assert_eq!(text.contains("public Cart() {}"), kept, "{user}\n{text}");
+    }
+}
+
 #[test]
 fn assist_generate_constructor_calls_super_constructor() {
     // 父类没有无参构造器、只有一个可用的：形参加在前面、调用 `super(...)`

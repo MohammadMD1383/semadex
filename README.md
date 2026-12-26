@@ -167,8 +167,6 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its `package` line and every import. For Java it refuses
   and lists the places that could no longer see each other. `rename com.shop.cart basket` renames a package of
   Java and Kotlin, with the ones below it and its folders in all source roots.
-- A generated constructor can leave calls in other files without the one they need; `fixes --apply`
-  lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 
 ## JavaScript and TypeScript projects
@@ -180,10 +178,13 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `unused` | exports and files that nothing uses, and what only tests or only its own file uses. Follows re-exports, `package.json`, scripts, pages, globs and what the common frameworks load by its place |
 | `affected-tests` | the test files that a change can break, the nearest first: of what git shows as changed, since a commit (`--since`), or of a file, or the function at `FILE:LINE`. It goes by function, so that one changed helper does not bring every test that loads its file |
 | `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
+| `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
+| `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
-Exports of CommonJS files are not counted in `unused`, only the files. It also lists the packages in each
+In CommonJS files `unused` counts what is written as `exports.a = ..` or `module.exports = { a, b }`, unless somebody
+uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
 
 ## Known gaps in JavaScript and TypeScript
