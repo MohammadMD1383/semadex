@@ -88,6 +88,27 @@ func main() {
 	fmt.Println(len(all), err)
 }
 `,
+	"limits/main.go": `package main
+
+import "fmt"
+
+type Point struct{ X, Y int }
+
+var kept *Point
+
+func (p Point) Sum() int         { return p.X + p.Y }
+func (p *Point) Escapes() *Point { kept = p; return p }
+func never(n int) int            { return n }
+
+func main() {
+	p := Point{1, 2}
+	total := p.Sum()
+	fmt.Println(total, p.X)
+	q := &Point{3, 4}
+	fmt.Println(q.Escapes())
+	fmt.Println(total)
+}
+`,
 	"broken/main.go": "package main\n\nfunc main() { missing() }\n",
 }
 
@@ -214,10 +235,14 @@ func begin(t *testing.T, program, dir, how string, arguments map[string]any, bre
 		cmd.Wait()
 	})
 	c := &client{t: t, in: in, out: bufio.NewReader(out)}
+	file := "shop/shop.go"
+	if command, _ := arguments["command"].([]string); strings.Contains(strings.Join(command, " "), "limits") {
+		file = "limits/main.go"
+	}
 	c.ask("initialize", map[string]any{"adapterID": "go", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path"})
 	c.send(how, arguments)
 	c.until("initialized")
-	c.ask("setBreakpoints", map[string]any{"source": map[string]any{"path": filepath.Join(dir, "shop/shop.go")}, "breakpoints": breakpoints})
+	c.ask("setBreakpoints", map[string]any{"source": map[string]any{"path": filepath.Join(dir, file)}, "breakpoints": breakpoints})
 	c.ask("setExceptionBreakpoints", map[string]any{"filters": []string{"unrecovered-panic", "runtime-fatal-throw"}})
 	c.send("configurationDone", nil)
 	return c
@@ -249,6 +274,35 @@ func TestSession(t *testing.T) {
 		}
 		if r := c.ask("evaluate", map[string]any{"expression": "nope", "frameId": id}); !strings.Contains(r["failed"].(string), "could not find symbol value for nope") {
 			t.Error(r)
+		}
+	})
+	t.Run("limits", func(t *testing.T) {
+		for _, optimized := range []bool{false, true} {
+			command := "go run ./limits"
+			tests := [][2]string{
+				{"never(1)", "never calls is not in it"},
+				{"p.Escapes()", "only values on the heap allow"},
+				{"p.Sum()", ""},
+			}
+			if optimized {
+				command = "./limits.exe"
+				build := exec.Command("go", "build", "-o", command, "./limits")
+				build.Dir = dir
+				if out, err := build.CombinedOutput(); err != nil {
+					t.Fatalf("%s", out)
+				}
+				tests = [][2]string{{"never(1)", "build it with -gcflags"}, {"p.Sum()", "build it with -gcflags"}}
+			}
+			c := begin(t, program, dir, "launch", map[string]any{"command": strings.Fields(command), "cwd": dir}, map[string]any{"line": 18})
+			id, _, _ := c.top(c.until("stopped"))
+			c.ask("scopes", map[string]any{"frameId": id})
+			for _, q := range tests {
+				r := c.ask("evaluate", map[string]any{"expression": q[0], "frameId": id})
+				if failed, _ := r["failed"].(string); !strings.Contains(failed, q[1]) || (q[1] == "") != (failed == "") {
+					t.Errorf("optimized %v, %s: %v", optimized, q[0], r)
+				}
+			}
+			c.ask("disconnect", map[string]any{"terminateDebuggee": true})
 		}
 	})
 	t.Run("log", func(t *testing.T) {
