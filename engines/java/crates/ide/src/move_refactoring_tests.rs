@@ -1531,33 +1531,6 @@ class B {
 }
 
 #[test]
-fn recursive_instance_method_is_refused() {
-    let fx = fixture(
-        r#"
-class A {
-    int m(B b) { return m(b); }
-}
-class B {
-}
-"#,
-    );
-    let position = at(&fx, "int m(B b)");
-    let error = crate::move_refactoring::move_edit(
-        &fx.db,
-        position,
-        &choice("parameter", "parameter:b"),
-        crate::MoveKind::InstanceMethod,
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .iter()
-            .any(|message| message.contains("ecursive") || message.contains("递归")),
-        "{error:?}"
-    );
-}
-
-#[test]
 fn instance_method_info_has_only_local_destinations() {
     let fx = fixture(
         r#"

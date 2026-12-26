@@ -179,7 +179,8 @@ The last column counts the errors that follow from a mistake elsewhere too. What
 - `fixes` on the name of a Java declaration also:
   - changes the signature with all overrides and calls: `--name 'b, a, int count = 1'` keeps the parameters that
     are named, in that order, and gives new ones a value for the calls; `--name 'public long sum(int from)'`
-    writes the whole signature. Or it puts parameters into a record: `--name 'Range(from, to)'`.
+    writes the whole signature. A new checked exception goes into the `throws` of the callers that don't catch it.
+    Or it puts parameters into a record: `--name 'Range(from, to)'`.
   - moves a class to another package or into another class, a static member to another class, an instance
     method to one of its parameters or fields: `--name` is the target.
   - moves members up and down, or into a new superclass: `--name 'Base(id, abstract total)'`.

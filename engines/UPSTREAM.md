@@ -235,6 +235,13 @@ List every change to engine code here, so upstream fixes can still be merged.
   that is private where it would go.
 - `java/crates/ide/src/facade.rs`: `facade`, a refactoring that isn't offered: what uses a static member finds it in a class
   that another engine makes. `move_class.rs`: names written in full don't stop a move.
+- `java/crates/ide/src/assists/invert_boolean.rs`: also record components, parameters of methods that override each other,
+  what lambdas return, and `Boolean` that is never `null`. `rename.rs`: a written accessor goes with its component.
+- `java/crates/ide/src/change_signature/{parameter_object,exceptions}.rs`: parameter objects for methods that override each
+  other, lambdas, type variables, nested types and `...`; a new checked exception goes to the callers.
+- `java/crates/ide/src/hierarchy_refactor.rs`: abstract methods and generic classes when pushing down, generic classes when pulling
+  up; what a subclass couldn't see or the class still needs is refused. `move_refactoring.rs`: methods that call themselves,
+  members of generic classes, generic destinations.
 - `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
   imported, the sources and Kotlin classes of its modules are found by their folders.
 

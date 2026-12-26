@@ -36,12 +36,13 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
+mod exceptions;
 mod parameter_object;
 mod written;
 
 use parameter_object::Pack;
 pub(crate) use parameter_object::{
-    introduce_parameter_object_edit, introduce_parameter_object_info,
+    introduce_parameter_object_edit, introduce_parameter_object_info, type_params_in,
 };
 pub use parameter_object::{
     IntroduceParameterObjectKind, IntroduceParameterObjectRequest, ParameterObjectInfo,
@@ -1255,6 +1256,7 @@ struct Refactoring<'a> {
     rewritten_docs: Vec<(FileId, TextRange)>,
     /// Introduce Parameter Object：被打包的形参和新类
     pack: Option<Pack>,
+    untouched: bool,
 }
 
 impl<'a> Refactoring<'a> {
@@ -1338,6 +1340,7 @@ impl<'a> Refactoring<'a> {
             decl_header: None,
             rewritten_docs: Vec::new(),
             pack: None,
+            untouched,
         })
     }
 
@@ -1369,9 +1372,7 @@ impl<'a> Refactoring<'a> {
             self.edits.replace(db, self.file, range, text);
         }
         self.rename_in_own_body(&decl);
-        if self.pack.is_some() {
-            self.rewrite_packed_reads(&decl)?;
-        }
+        self.rewrite_packed_reads(self.file, &decl)?;
 
         // 覆写链上的其它声明
         let members: Vec<MethodId> = self.family[1..].to_vec();
@@ -1408,6 +1409,9 @@ impl<'a> Refactoring<'a> {
 
         // 调用处
         self.rewrite_usages()?;
+        if self.untouched {
+            self.change_callers_for_exceptions()?;
+        }
         self.edits.finish(db)
     }
 
@@ -1840,7 +1844,8 @@ impl<'a> Refactoring<'a> {
             self.rewritten_docs.push((file.file_id(db), range));
             self.edits.replace(db, file, range, text);
         }
-        Ok(())
+        self.import_pack_class(file);
+        self.rewrite_packed_reads(file, decl)
     }
 
     /// 实现这个函数式接口方法的 lambda：形参个数、顺序和显式类型跟着新签名改。
@@ -1881,21 +1886,21 @@ impl<'a> Refactoring<'a> {
                     continue;
                 };
                 if self.family.contains(&sam.id) {
-                    self.rewrite_lambda(file, &lambda);
+                    self.rewrite_lambda(file, &lambda)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn rewrite_lambda(&mut self, file: SourceFile, lambda: &ast::LambdaExpr) {
+    fn rewrite_lambda(&mut self, file: SourceFile, lambda: &ast::LambdaExpr) -> Result<(), String> {
         let db = self.db;
         let Some(list) = lambda.param_list() else {
-            return;
+            return Ok(());
         };
         let params: Vec<ast::Param> = list.params().collect();
         if params.len() != self.old.params.len() {
-            return;
+            return Ok(());
         }
         let explicit = params.iter().any(|param| param.ty().is_some());
         let has_parens = list
@@ -1906,8 +1911,15 @@ impl<'a> Refactoring<'a> {
             .iter()
             .filter_map(|param| param.name().map(|name| name.text().to_string()))
             .collect();
-        for token in lambda
+        // semadex: a local around the lambda can't have the name either.
+        let around = lambda
             .syntax()
+            .ancestors()
+            .take_while(|n| !ast::TypeDecl::can_cast(n.kind()))
+            .filter(|n| ast::Member::can_cast(n.kind()));
+        for token in around
+            .last()
+            .unwrap_or(lambda.syntax().clone())
             .descendants_with_tokens()
             .filter_map(|element| element.into_token())
             .filter(|token| token.kind() == SyntaxKind::IDENT)
@@ -1915,6 +1927,7 @@ impl<'a> Refactoring<'a> {
             used.insert(token.text().to_string());
         }
         let mut parts = Vec::new();
+        let mut object = None;
         let mut identity = params.len() == self.new.params.len();
         for (j, new_param) in self.new.params.iter().enumerate() {
             match self.mapping.get(j).copied().flatten() {
@@ -1940,6 +1953,7 @@ impl<'a> Refactoring<'a> {
                         n += 1;
                     }
                     used.insert(name.clone());
+                    object = Some(name.clone());
                     parts.push(match explicit {
                         true => {
                             let ty = if new_param.varargs {
@@ -1955,7 +1969,7 @@ impl<'a> Refactoring<'a> {
             }
         }
         if identity {
-            return;
+            return Ok(());
         }
         let needs_parens = has_parens || parts.len() != 1 || explicit;
         let replacement = if needs_parens {
@@ -1965,6 +1979,15 @@ impl<'a> Refactoring<'a> {
         };
         self.edits
             .replace(db, file, list.syntax().text_range(), replacement);
+        // semadex: the values that went into an object.
+        if explicit && self.pack.is_some() {
+            self.import_pack_class(file);
+        }
+        let body = lambda.syntax().children().last();
+        match (body, object) {
+            (Some(body), Some(object)) => self.rewrite_reads_in(file, &params, &body, &object),
+            _ => Ok(()),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2602,12 +2625,13 @@ impl<'a> Refactoring<'a> {
                 None => match self.pack.clone() {
                     Some(pack) => {
                         self.import_pack_class(file);
-                        let mut part = vec![Piece::Text(format!("new {}(", pack.class_name))];
-                        for (k, i) in pack.indices.iter().enumerate() {
+                        let mut part = vec![Piece::Text(pack.creation.clone())];
+                        let packed = pack.indices.iter().flat_map(|i| &groups[*i]);
+                        for (k, arg) in packed.enumerate() {
                             if k > 0 {
                                 part.push(Piece::Text(", ".to_owned()));
                             }
-                            part.push(Piece::Orig(groups[*i][0].syntax().text_range()));
+                            part.push(Piece::Orig(arg.syntax().text_range()));
                         }
                         part.push(Piece::Text(")".to_owned()));
                         part

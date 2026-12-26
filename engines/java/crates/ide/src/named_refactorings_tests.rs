@@ -617,3 +617,180 @@ class Star { int x = top(1); }
     ];
     check(&several, "facade", "c.OtherKt", &parts);
 }
+
+const TILL: &str = r#"
+//- /shop/Empty.java
+package shop;
+public class Empty extends Exception {}
+//- /shop/Till.java
+package shop;
+public class Till {
+    public Till() {}
+    public int cou$0nt() { return 1; }
+    int twice() throws java.io.IOException { return count() * 2; }
+    int safe() { try { return count(); } catch (Exception e) { return 0; } }
+    int ready() throws Exception { return count(); }
+    int all() { return twice2() + safe(); }
+    int twice2() { return count(); }
+}
+//- /other/Uses.java
+package other;
+import shop.Till;
+interface Counts { int all(Till t); }
+class Uses implements Counts {
+    public int all(Till t) {
+        try { return 1; } catch (RuntimeException e) { return t.count(); }
+    }
+    int more(Counts c, Till t) { return c.all(t); }
+}
+"#;
+
+#[test]
+fn a_new_checked_exception_goes_to_the_callers() {
+    let after = told(TILL, "signature", "public int count() throws Empty").unwrap();
+    for part in [
+        "public int count() throws Empty {",
+        "int twice() throws java.io.IOException, Empty {",
+        "int safe() {",
+        "int ready() throws Exception {",
+        "int all() throws Empty { return twice2()",
+        "int twice2() throws Empty {",
+        "import shop.Empty;",
+        "interface Counts { int all(Till t) throws Empty; }",
+        "public int all(Till t) throws Empty {",
+        "int more(Counts c, Till t) throws Empty {",
+    ] {
+        assert!(after.contains(part), "no {part:?} in\n{after}");
+    }
+    check(
+        TILL,
+        "signature",
+        "public int count() throws IllegalStateException",
+        &["int twice2() {"],
+    );
+}
+
+#[test]
+fn a_checked_exception_needs_a_place_to_go() {
+    for user in [
+        "int n = new Till().count();",
+        "Runnable r = () -> new Till().count();",
+        "Runnable r = new Till()::count;",
+        "static { new Till().count(); }",
+    ] {
+        let code = format!("{TILL}//- /shop/More.java\npackage shop;\nclass More {{\n{user}\n}}\n");
+        refused(
+            &code,
+            "signature",
+            "public int count() throws Empty",
+            "More.java:3",
+        );
+    }
+    let code = TILL
+        .replace("cou$0nt", "count")
+        .replace("public Till()", "public Ti$0ll()")
+        + "//- /shop/Sub.java\npackage shop;\nclass Sub extends Till { }\n";
+    refused(
+        &code,
+        "signature",
+        "public Till() throws Empty",
+        "Sub.java:2",
+    );
+}
+
+#[test]
+fn an_exception_that_is_gone_can_leave_no_catch_behind() {
+    let code = |caller: &str| {
+        format!(
+            "\n//- /Bad.java\nclass Bad extends Exception {{}}\n//- /A.java\nclass A {{\n    \
+             void a$0() throws Bad {{}}\n    void b() throws Bad {{}}\n    {caller}\n}}\n"
+        )
+    };
+    let alone = code("void c() { try { a(); } catch (Bad e) {} }");
+    refused(&alone, "signature", "void a()", "A.java:4");
+    let both = code("void c() { try { a(); b(); } catch (Bad e) {} }");
+    check(&both, "signature", "void a()", &["void a() {}"]);
+    let general = code("void c() { try { a(); } catch (Exception e) {} }");
+    check(&general, "signature", "void a()", &["void a() {}"]);
+}
+
+#[test]
+fn a_method_that_calls_itself_moves() {
+    let tree = |more: &str| {
+        format!(
+            r#"
+//- /Main.java
+class Tree {{
+    Tree left;
+    Tree right;
+    boolean leaf;
+}}
+class Printer {{
+    int depth;
+    int si$0ze(int n, Tree tree) {{
+        {more}
+        if (tree.leaf) return n;
+        return this.size(size(n + 1, tree.left), tree.right) + (tree.leaf ? 1 : size(0, tree));
+    }}
+    int all(Tree t) {{ return size(1, t); }}
+}}
+"#
+        )
+    };
+    check(
+        &tree("n++;"),
+        "move",
+        "tree",
+        &[
+            "int size(int n) {\n        n++;\n        if (leaf) return n;",
+            "return right.size(left.size(n + 1)) + (leaf ? 1 : this.size(0));",
+            "int all(Tree t) { return t.size(1); }",
+        ],
+    );
+    check(
+        &tree("depth++;"),
+        "move",
+        "tree",
+        &[
+            "int size(int n, Printer printer) {\n        printer.depth++;",
+            "return right.size(left.size(n + 1, printer), printer) + (leaf ? 1 : this.size(0, printer));",
+            "return t.size(1, this);",
+        ],
+    );
+    let field = "\n//- /Main.java\nclass Pen { int ink; }\nclass Printer {\n    Pen pen;\n    \
+                 int use$0(int n) { pen.ink--; return n == 0 ? 0 : use(n - 1); }\n}\n";
+    check(
+        field,
+        "move",
+        "pen",
+        &["int use(int n) { ink--; return n == 0 ? 0 : this.use(n - 1); }"],
+    );
+}
+
+#[test]
+fn moves_with_generic_classes() {
+    let code = |body: &str| {
+        format!(
+            "\n//- /Main.java\nclass Box<T> {{\n    static int size() {{ return 1; }}\n    T value;\n    \
+             {body}\n}}\nclass Other<K, Main> {{ }}\nclass Main {{ int a() {{ return Box.size(); }} }}\n"
+        )
+    };
+    let text = code("").replace("int size()", "int si$0ze()");
+    check(
+        &text,
+        "move",
+        "Other",
+        &[
+            "return Other.size();",
+            "class Other<K, Main> { \n    static int size()",
+        ],
+    );
+    let hides = code("static Main m$0ain(Main main) { return main; }");
+    refused(&hides, "move", "Other", "Main");
+    let free = code("int ne$0xt(Main main) { return main.a(); }");
+    check(&free, "move", "main", &["int next() { return a(); }"]);
+    let uses = code("Object g$0et(Main main) { return value; }");
+    refused(&uses, "move", "main", "泛型");
+    let named = code("void s$0et(T value, Main main) { }");
+    refused(&named, "move", "main", "`T`");
+}
