@@ -10,6 +10,7 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 pub mod module;
+pub mod up;
 
 /// What has to be asked about the project.
 pub trait Project {
@@ -318,7 +319,10 @@ impl Source {
 
     /// With the comments right before it.
     fn start_of(&self, i: &syn::Item) -> usize {
-        let mut start = bytes(i.span()).start;
+        self.before(bytes(i.span()).start)
+    }
+
+    fn before(&self, mut start: usize) -> usize {
         loop {
             let line = self.text[..start].trim_end_matches([' ', '\t']).len();
             let Some(before) = self.text[..line].strip_suffix('\n') else { return start };
@@ -1195,7 +1199,7 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, root: &Path, to: &str) -> R
         }
     }
 
-    let needed = bring(&mut m, file, &from, &target, new, &target_module, &chunks, &kept, &name)?;
+    let needed = bring(&mut m, file, &from, &target, new, &target_module, &chunks, &kept, &name, Some(&(0..0)))?;
 
     // Out of the old file, into the new one.
     let own: Vec<Edit> = m.edits.remove(file).unwrap_or_default().into_iter().collect();
@@ -1397,12 +1401,15 @@ fn bring(
     chunks: &[Range<usize>],
     kept: &[Member],
     name: &str,
+    // Code that goes away besides the moved one. `None` when nothing goes, and all imports stay.
+    gone: Option<&Range<usize>>,
 ) -> Result<Vec<String>, String> {
     let p = m.p;
     let mut all = Vec::new();
     words(&m.sources[file].tokens, false, &mut all);
     let is_moved = |at: usize| chunks.iter().any(|c| c.contains(&at));
-    let (inside, rest): (Vec<Word>, Vec<Word>) = all.into_iter().partition(|w| is_moved(w.at));
+    let (inside, mut rest): (Vec<Word>, Vec<Word>) = all.into_iter().partition(|w| is_moved(w.at));
+    rest.retain(|w| !gone.is_some_and(|g| g.contains(&w.at)));
     let called: HashSet<String> = rest.iter().filter(|w| w.after_dot).map(|w| w.text.clone()).collect();
     // `hir::x` for what `use hir::{self}` brings in, not a variable `hir`.
     let as_module: HashSet<String> = rest.iter().filter(|w| w.goes_on).map(|w| w.text.clone()).collect();
@@ -1605,7 +1612,7 @@ fn bring(
     // Imports that only the moved code had use for.
     let below = below(file, from, &s.file.items);
     let mut cut: Vec<&Import> = Vec::new();
-    for i in &top {
+    for i in top.iter().filter(|_| gone.is_some()) {
         let used = inside.iter().any(|w| w.text == i.name);
         let still = if s.text[i.at..].starts_with("self") { as_module.contains(&i.name) } else { rest.contains(i.name.as_str()) };
         if used && i.name != "*" && below.as_ref().is_some_and(|b| !b.contains(&i.name)) && !still && !i.before.contains("pub") {
