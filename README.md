@@ -580,6 +580,15 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
   can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
   the time, over all threads and processes. Both need nothing installed.
+- `run find '$a == None'` lists code by its shape, however it is laid out. `$a` is one expression, statement or name, `$$$a` any
+  number of arguments or statements, and the same name twice means the same code twice; `$_` may differ. Named arguments fit in any
+  order. Names mean what they mean in Python: `json.loads($a)` finds `loads(x)` after `from json import loads`, and leaves another
+  `json` alone. `--where a=str` keeps places where `$a` is of that class, and `--at FILE` settles a name that means several things.
+- `run replace '$a == None' '$a is None'` shows what it would change, and with `--apply` writes it and reports new errors. Imports
+  that the new code needs are added, and those at the top that nothing uses any more go. A place where a comment would be lost, a name is
+  something else, or Python couldn't read the result, is named and left as it is.
+- `run dependencies` shows which modules import which, how often and where first, and modules that need each other. For a file or
+  folder it lists what that imports and what imports it.
 - `run import-cycles` lists modules that need each other while they load, and which of them fail when they are imported first.
 - `run test` uses pytest, unittest or `manage.py test`, and names the line in your code where each test failed. Folders that
   hold packages, such as `src`, are on the search path, so nothing has to be installed first.

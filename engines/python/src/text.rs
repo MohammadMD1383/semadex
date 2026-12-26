@@ -107,3 +107,8 @@ pub fn append_to_line(db: &dyn ruff_db::Db, file: File, line: &Value, text: &str
     let at = json!({"line": n, "character": width});
     json!([{"range": {"start": at, "end": at}, "newText": text}])
 }
+
+pub fn has_word(text: &str, word: &str) -> bool {
+    let is_edge = |c: Option<char>| c.is_none_or(|c| c != '_' && !c.is_alphanumeric());
+    text.match_indices(word).any(|(at, _)| is_edge(text[..at].chars().next_back()) && is_edge(text[at + word.len()..].chars().next()))
+}

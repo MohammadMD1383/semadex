@@ -782,13 +782,14 @@ pub fn shown(path: &SystemPath, cwd: &SystemPath) -> String {
     }
 }
 
-/// `semadex/task`: `{task, args, cwd}` gives `{ok, text, data}`.
+/// `semadex/task`: `{task, args, cwd}` gives `{ok, text, data}`, and `edit` with what is to be written.
 pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
     let args: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let cwd = SystemPathBuf::from(p["cwd"].as_str().unwrap_or("/"));
     // What runs something does it for the project that the caller is in.
     let own = text::project_of(projects, &cwd).filter(|_| matches!(p["task"].as_str(), Some("coverage" | "profile" | "affected-tests")));
     let (mut text, mut data, mut ok) = (Vec::new(), Vec::new(), true);
+    let mut edits: Vec<Value> = Vec::new();
     for db in projects.iter().filter(|db| own.is_none_or(|o| std::ptr::eq(o, *db))) {
         let (own_ok, own_text, own_data) = match p["task"].as_str().unwrap_or("") {
             "unused" => unused::run(db, &args, &cwd)?,
@@ -796,6 +797,12 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
             "coverage" => crate::coverage::run(db, &args, &cwd)?,
             "profile" => crate::profile::run(db, &args, &cwd)?,
             "import-cycles" => crate::cycles::run(db, &args, &cwd)?,
+            "dependencies" => crate::dependencies::run(db, &args, &cwd)?,
+            task @ ("find" | "replace") => {
+                let (ok, text, data, own) = crate::shape::run(db, task, &args, &cwd)?;
+                edits.extend(own.and_then(|c| c.into_edit(db)["documentChanges"].as_array().cloned()).into_iter().flatten());
+                (ok, text, data)
+            }
             other => return Err(format!("no task `{other}`")),
         };
         ok &= own_ok;
@@ -803,5 +810,6 @@ pub fn task(projects: &[ProjectDatabase], p: &Value) -> Result<Value, String> {
         data.push(own_data);
     }
     let data = if data.len() == 1 { data.remove(0) } else { json!(data) };
-    Ok(json!({"ok": ok, "text": text.join("\n"), "data": data}))
+    let edit = if edits.is_empty() { Value::Null } else { json!({"documentChanges": edits}) };
+    Ok(json!({"ok": ok, "text": text.join("\n"), "data": data, "edit": edit}))
 }

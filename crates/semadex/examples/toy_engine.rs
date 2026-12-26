@@ -271,7 +271,14 @@ fn main() {
                 if words == ["slowly"] {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
-                json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}})
+                let mut answer = json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}});
+                // `write FILE TEXT` puts the text at the start of the file.
+                if let ["write", file, text] = words[..] {
+                    let uri = format!("file://{}/{file}", p["cwd"].as_str().unwrap_or(""));
+                    let start = json!({"line": 0, "character": 0});
+                    answer["edit"] = json!({"changes": {uri: [{"range": {"start": start, "end": start}, "newText": format!("{text}\n")}]}});
+                }
+                answer
             }
             "exit" => return,
             _ => Value::Null,

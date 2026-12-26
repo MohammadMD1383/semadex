@@ -305,7 +305,7 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
 - `ty_server/src/extension.rs`: a program around the server can answer requests itself, with the server's databases. All of
   the project is checked, not only open files.
 - `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
-  what is certain to fail (`python/src/certain.rs`).
+  what is certain to fail (`python/src/certain.rs`), and the classes of an object (`--where` in `python/src/shape.rs`).
 - `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
   exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
 - `ty_python_semantic/src/types/definition_resolution.rs` and `bound_super.rs`: `super().name` leads to the member of the class that follows,
