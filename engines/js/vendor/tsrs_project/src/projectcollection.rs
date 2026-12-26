@@ -291,7 +291,11 @@ impl ProjectCollection {
                         multiple_direct_inclusions = true;
                     }
                 }
-                if first_configured_project.is_none() {
+                // semadex: upstream takes the first by name.
+                if first_configured_project
+                    .as_ref()
+                    .is_none_or(|first| closeness(&p, path) > closeness(first, path))
+                {
                     first_configured_project = Some(p);
                 }
             }
@@ -433,6 +437,18 @@ pub(crate) fn open_file_paths(overlays: &OverlayMap) -> Set<Path> {
     open_files
 }
 
+// semadex: how much a project that has a file is the file's own one. It is when its config includes
+// the file, and not only a file that imports it, and then the nearer its config is above the file. Once
+// the "solution" config that leads to the right project is unloaded, nothing else tells it from the
+// project of some tests that import the file.
+fn closeness(project: &Project, path: &Path) -> (bool, usize) {
+    let is_root =
+        project.command_line.is_some_and(|c| c.file_names_by_path().contains_key(path));
+    let dir = project.config_file_path().0.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let is_above = path.0.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+    (is_root, if is_above { dir.len() + 1 } else { 0 })
+}
+
 // projectcollection.go:348
 // findDefaultConfiguredProjectFromProgramInclusion finds the default configured project for a file
 // based on the file's inclusion in existing projects. The projects should be sorted, as ties will
@@ -450,6 +466,7 @@ pub(crate) fn find_default_configured_project_from_program_inclusion(
     let mut first_configured_project = Path::default();
     let mut first_non_source_of_project_reference_redirect = Path::default();
     let mut multiple_direct_inclusions = false;
+    let mut closest = (false, 0);
 
     for project_path in project_paths {
         let p = get_project(project_path);
@@ -462,8 +479,11 @@ pub(crate) fn find_default_configured_project_from_program_inclusion(
                     multiple_direct_inclusions = true;
                 }
             }
-            if first_configured_project.0.is_empty() {
+            // semadex: upstream takes the first by name.
+            let close = closeness(&p, path);
+            if first_configured_project.0.is_empty() || close > closest {
                 first_configured_project = project_path.clone();
+                closest = close;
             }
         }
     }

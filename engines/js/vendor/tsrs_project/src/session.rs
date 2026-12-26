@@ -2464,7 +2464,9 @@ impl Session {
         _old_snapshot: &Snapshot,
         new_snapshot: &Arc<Snapshot>,
     ) {
-        if change.changed.len() == 1 {
+        // semadex: an agent changes files far more often than it asks for an import.
+        const WARM: bool = false;
+        if WARM && change.changed.len() == 1 {
             let changed_file = change.changed[0].clone();
             if !new_snapshot.is_open_file(&changed_file.file_name()) {
                 return;
@@ -2476,7 +2478,7 @@ impl Session {
             let Some(project) = new_snapshot.get_default_project(&changed_file) else {
                 return;
             };
-            if new_snapshot.auto_imports.is_prepared_for_importing_file(
+            if new_snapshot.current_auto_imports().is_prepared_for_importing_file(
                 &changed_file.file_name(),
                 &ProjectID(project.id().0),
                 prefs,
