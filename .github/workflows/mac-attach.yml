@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: sudo DevToolsSecurity -enable; which -a python3 lldb gdb; python3 --version; sed -n 1,40p engines/python/fetch.sh
+      - run: sudo DevToolsSecurity -enable; which -a python3 lldb gdb || true
       - run: |
           pip3 download --break-system-packages --no-deps -d /tmp/w debugpy==1.8.23 && mkdir -p /tmp/d && (cd /tmp/d && unzip -q /tmp/w/*.whl)
           printf 'import time\nn = 0\nwhile n < 100000:\n    n += 1\n    time.sleep(0.02)\n' > /tmp/a.py
