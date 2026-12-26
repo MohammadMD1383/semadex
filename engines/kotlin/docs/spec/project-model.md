@@ -123,7 +123,8 @@ reported in it (diagnostics.md).
    (`jsMain`, `iosArm64Test`, `nativeMain`, `webMain` are `other`). A
    `classpath` the build only partly resolved (a library that couldn't be
    fetched, a toolchain that isn't installed) is `partial`: names that
-   would come from it are never called missing. The JDK is read from
+   would come from it are never called missing. `unresolved` names those libraries
+   (`group:artifact`) for the reader of a check. The JDK is read from
    `ct.sym` for the release asked for, or the newest one before it that
    `ct.sym` describes in full (JDK 21's own release is in its runtime image,
    not its `ct.sym`). The release is the root project's toolchain's, else

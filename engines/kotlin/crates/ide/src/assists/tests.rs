@@ -472,6 +472,218 @@ fun f(b: B): B? {
 }
 
 #[test]
+fn a_property_that_can_change_is_checked_in_a_variable() {
+    let code = "\
+class B(var next: B?, val last: B?) {
+    fun f(): B? {
+        val after = next
+        if (after != null) return g(after)
+        val end = last
+        if (end != null) return g(end)
+        return null
+    }
+    fun h(): B? {
+        val old = next
+        next = null
+        return old
+    }
+    fun g(b: B) = b
+}
+";
+    assert!(one(code, "after", "inline").starts_with("refused: it is compared with `null`"));
+    assert!(one(code, "end", "inline").contains("if (last != null) return g(last)"));
+    assert!(one(code, "old", "inline").contains("`next`, which changes later"));
+}
+
+#[test]
+fn what_an_object_names_is_named_with_it_outside() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+
+object Limits {
+    const val LEAST = 8
+    fun tell(n: Int): String = \"$n is not $LEAST\"
+    fun own() = tell(1)
+}
+//- /app/b/Other.kt
+package b
+import a.Limits
+
+fun use(x: Int) = Limits.tell(x)
+";
+    assert_eq!(
+        after(files, "tell", "inline", None),
+        "package a\n\nobject Limits {\n    const val LEAST = 8\n    fun own() = \"${1} is not $LEAST\"\n}\npackage b\nimport a.Limits\n\nfun use(x: Int) = \"${x} is not ${Limits.LEAST}\"\n"
+    );
+}
+
+#[test]
+fn an_interface_names_the_classes_inside_of_the_class() {
+    let code = "\
+class Store {
+    class Row(val n: Int)
+    fun first(rows: List<Row>): Row = rows.first()
+    val last = Row(1)
+}
+";
+    let after = one(code, "Store", "extract.interface");
+    let interface = "\
+interface StoreApi {
+    fun first(rows: List<Store.Row>): Store.Row
+    val last: Store.Row
+}";
+    assert!(after.contains(interface), "{after}");
+}
+
+#[test]
+fn a_type_whose_name_is_taken_is_written_in_full() {
+    let files = "\
+//- /app/a/Reply.kt
+package a
+class Reply
+//- /app/b/Reply.kt
+package b
+class Reply { class Builder }
+//- /app/a/Main.kt
+package a
+fun wrap(reply: Reply) {
+    val result = b.Reply.Builder()
+}
+";
+    let after = after(files, "result", "type.add", None);
+    assert!(
+        after.contains("package a\nfun wrap(reply: Reply) {\n    val result: b.Reply.Builder = "),
+        "{after}"
+    );
+}
+
+#[test]
+fn an_import_of_several_functions_stays_when_one_is_replaced() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+object All {
+    fun make(x: Int) = x
+    fun make(x: String) = x
+}
+//- /app/c/Other.kt
+package c
+import a.All.make
+
+fun use() { make(1); make(\"\") }
+";
+    let after = after(files, "make", "inline", None);
+    assert!(
+        after.contains("import a.All.make\n\nfun use() { 1; make("),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_member_called_without_its_object_has_a_type() {
+    let code = "\
+class Lines {
+    fun next(): String = \"\"
+    fun all() {
+        val line = next()
+        val more = line
+    }
+}
+";
+    assert!(one(code, "val line", "type.add").contains("val line: String = next()"));
+}
+
+#[test]
+fn a_function_stays_where_its_names_mean_something_else() {
+    let code = "\
+class Tool(val params: List<String>)
+fun Tool.has(key: String): Boolean = params.contains(key)
+fun Tool.use(params: Int): Boolean = has(\"\")
+";
+    let why = one(code, "has", "inline");
+    assert!(why.contains("`params` has another meaning"), "{why}");
+    let code = "\
+enum class Code {
+    A;
+    companion object {
+        fun first() = values()
+    }
+}
+fun use() = Code.first()
+";
+    let why = one(code, "first", "inline");
+    assert!(why.contains("`values` of the enum"), "{why}");
+}
+
+#[test]
+fn a_function_of_two_interfaces_binds_all_of_both() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+interface One { fun stop() }
+interface Two { fun stop() }
+class Both : One, Two { override fun stop() {} }
+class First : One { override fun stop() {} }
+class Second : Two { override fun stop() {} }
+";
+    let after = after(files, "stop", "signature", Some("n: Int = 7"));
+    assert_eq!(after.matches("stop(n: Int)").count(), 5, "{after}");
+}
+
+#[test]
+fn an_import_with_another_name_goes_along() {
+    let line = crate::diagnostics::imports::import_line("a.in.B as C");
+    assert_eq!(line, "import a.`in`.B as C\n");
+}
+
+#[test]
+fn a_member_stays_below_a_class_that_can_not_see_its_type() {
+    let files = "\
+//- /app/a/Main.kt module=:app deps=:base
+package a
+import b.Base
+class Low : Base() {
+    fun me() = this
+}
+//- /base/b/Base.kt module=:base
+package b
+abstract class Base
+";
+    let why = after(files, "me", "pull.up", Some("abstract Base"));
+    assert!(why.contains("a module that can't be used there"), "{why}");
+}
+
+#[test]
+fn a_named_argument_keeps_its_name() {
+    let code = "\
+object Search {
+    val exact = true
+    fun has(text: String): Boolean = same(text, exact = exact) || same(text, exact = true)
+    fun same(text: String, exact: Boolean) = exact
+}
+fun use() = Search.has(\"\")
+";
+    let after = one(code, "has", "inline");
+    assert!(
+        after.contains("same(\"\", exact = Search.exact) || Search.same(\"\", exact = true)"),
+        "{after}"
+    );
+}
+
+#[test]
+fn an_argument_after_any_number_of_others_is_named() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+fun put(vararg names: String) {}
+fun use() = put(\"a\", \"b\")
+";
+    let after = after(files, "put", "signature", Some("names, n: Int = 7"));
+    assert!(after.contains("put(\"a\", \"b\", n = 7)"), "{after}");
+}
+
+#[test]
 fn an_override_of_something_unknown_stays() {
     let code = "class A : Missing() {\n    override fun made(a: Int): Int = a\n}\n";
     assert_eq!(
@@ -566,5 +778,123 @@ fn the_start_of_a_program_is_used() {
     assert_eq!(
         one("fun main() {}\n", "main", "delete"),
         "refused: the program starts there"
+    );
+}
+#[test]
+fn an_interface_has_what_a_class_shows() {
+    let code = "\
+class Store<T>(val name: String, private val code: Int) {
+    fun load(key: String, tries: Int = 3): T? = null
+    fun size() = code
+    private fun hidden() {}
+}
+";
+    assert_eq!(
+        one(code, "Store", "extract.interface"),
+        "\
+interface StoreApi<T> {
+    val name: String
+    fun load(key: String, tries: Int = 3): T?
+    fun size(): Int
+}
+
+class Store<T>(override val name: String, private val code: Int) : StoreApi<T> {
+    override fun load(key: String, tries: Int): T? = null
+    override fun size() = code
+    private fun hidden() {}
+}
+"
+    );
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "Store", "extract.interface", Some("Sized(size)"));
+    assert!(
+        text.contains("interface Sized {\n    fun size(): Int\n}\n")
+            && text.contains("private val code: Int) : Sized {"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_member_moves_up_with_what_it_needs() {
+    let files = "\
+//- /app/a/Base.kt
+package a
+open class Base
+//- /app/a/Main.kt
+package b
+import a.Base
+class Low : Base() {
+    /** Twice. */
+    fun twice(): Int = two() * factor
+    private fun two(): Int = 2
+    private val factor = 1
+    fun other(): Int = factor
+}
+";
+    assert_eq!(
+        after(files, "twice", "pull.up", None),
+        "\
+package a
+open class Base {
+    /** Twice. */
+    fun twice(): Int = two() * factor
+
+    private fun two(): Int = 2
+
+    protected val factor = 1
+}
+package b
+import a.Base
+class Low : Base() {
+    fun other(): Int = factor
+}
+"
+    );
+}
+
+#[test]
+fn an_interface_gets_only_the_declaration() {
+    let code = "interface Base\nclass Low : Base {\n    fun one(): Int = 1\n}\n";
+    assert_eq!(
+        one(code, "one", "pull.up"),
+        "interface Base {\n    fun one(): Int\n}\nclass Low : Base {\n    override fun one(): Int = 1\n}\n"
+    );
+    let code = "interface Base\nclass B : Base\nclass Low : Base {\n    fun one(): Int = 1\n}\n";
+    assert_eq!(
+        one(code, "one", "pull.up"),
+        "refused: `B` would have to implement it too"
+    );
+}
+
+#[test]
+fn a_member_moves_down_to_every_class_below() {
+    let code = "\
+open class Base {
+    fun one(): Int = 1
+}
+class A : Base() {
+    fun two(): Int = one() + 1
+}
+class B : Base()
+";
+    assert_eq!(
+        one(code, "one", "push.down"),
+        "\
+open class Base {
+}
+class A : Base() {
+    fun two(): Int = one() + 1
+
+    fun one(): Int = 1
+}
+class B : Base() {
+    fun one(): Int = 1
+}
+"
+    );
+    let code = format!("{code}fun f(base: Base): Int = base.one()\n");
+    assert_eq!(
+        one(&code, "one", "push.down"),
+        "refused: line 9 uses it on the class above, not on one below"
     );
 }

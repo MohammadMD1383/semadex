@@ -183,6 +183,18 @@ impl Inferrer<'_> {
         (result, end)
     }
 
+    /// semadex: what `end` knows that isn't known here.
+    pub(super) fn learned(&self, end: &Flow) -> Vec<(Narrowed, Ty)> {
+        end.facts
+            .iter()
+            .filter(|(subject, fact)| self.flow.fact(**subject) != Some(*fact))
+            .filter_map(|(subject, fact)| match fact {
+                Fact::Known(ty) => Some((*subject, ty.clone())),
+                Fact::Unsure => None,
+            })
+            .collect()
+    }
+
     /// What every way that goes on knows: per subject, the common supertype
     /// of its types on each way (its declared type where a way didn't
     /// narrow it), unsure where there's none known. Dead without any.

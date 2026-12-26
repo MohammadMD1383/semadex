@@ -103,8 +103,19 @@ pub fn text(op: &str, v: &Value) -> String {
             }
         }
         "check" => {
-            items(v).for_each(|p| problem(p, &mut o));
+            for p in items(v) {
+                problem(p, &mut o);
+                for f in p["fixes"].as_array().into_iter().flatten() {
+                    let _ = writeln!(o, "  fix {}: {}", f["n"], s(f, "title"));
+                }
+                if let Some(n) = p["more_fixes"].as_u64() {
+                    let _ = writeln!(o, "  {n} more fixes");
+                }
+            }
             more(v, &mut o);
+            if let Some((p, n)) = items(v).find_map(|p| Some((p, p["fixes"][0]["n"].as_u64()?))) {
+                let _ = writeln!(o, "To take a fix: fixes {} with pick {n} and apply", place(p));
+            }
             let _ = write!(o, "{} errors in {} files", v["errors"], v["files"]);
             if v["complete"] == Value::Bool(false) {
                 o.push_str("; certain errors only");
@@ -128,6 +139,9 @@ pub fn text(op: &str, v: &Value) -> String {
                     Some(why) => writeln!(o, "-  {}: {why}", s(i, "title")),
                     None => writeln!(o, "{}  {}", i["n"], s(i, "title")),
                 };
+            }
+            if let Some(n) = v["refused"].as_u64() {
+                let _ = writeln!(o, "{n} more can't be done here; give a range, as in FILE:3:5-3:9, to see why");
             }
         }
         "fixes" | "rename" | "format" | "imports" => {

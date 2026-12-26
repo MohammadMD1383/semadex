@@ -3,10 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use intern::Name;
+
 use crate::{
-    ClassContents, ClassKind, DeprecationLevel, DeprecationOrigin, JarContents, LibraryClass,
-    LibraryType, Member, MemberKind, OptInLevel, PackageMembers, TypeArgument, read_class,
-    read_jar,
+    ClassContents, ClassKind, ClassName, DeprecationLevel, DeprecationOrigin, JarContents,
+    LibraryClass, LibraryType, Member, MemberKind, OptInLevel, PackageMembers, TypeArgument,
+    read_class, read_jar,
 };
 
 /// The newest cached compiled JAR of `group:artifact`.
@@ -666,4 +668,91 @@ fn nearly_all_of_a_java_librarys_bodies_decompile() {
     eprintln!("{}: {decompiled} of {bodies} bodies", jar.display());
     // 99.6% for 2.0.20: `finally` is left.
     assert!(share > 0.95, "{decompiled} of {bodies}");
+}
+
+/// semadex: `AbstractStringBuilder.setLength` is `StringBuilder`'s to all
+/// who can't see the superclass.
+#[test]
+fn a_public_class_has_the_members_of_its_hidden_superclasses() {
+    let class = |name: &str| ClassName {
+        package: crate::QualifiedPath::parse("java.lang"),
+        classes: Box::new([Name::new(name)]),
+    };
+    let named = |name: &str| LibraryType::Class {
+        name: class(name),
+        arguments: Vec::new(),
+        nullable: false,
+    };
+    let method = |name: &str, parameter: LibraryType, result: LibraryType| Member {
+        name: Name::new(name),
+        kind: MemberKind::Function,
+        visibility: crate::Visibility::Public,
+        modifiers: Default::default(),
+        deprecation: None,
+        annotations: Box::new([]),
+        type_parameters: Vec::new(),
+        receiver: None,
+        parameters: vec![crate::ValueParameter {
+            name: Name::new("value"),
+            type_ref: parameter,
+            has_default: false,
+            vararg: false,
+        }],
+        return_type: Some(result),
+        contract: None,
+    };
+    let library_class =
+        |name: &str, supertypes: Vec<LibraryType>, members: Vec<Member>| crate::LibraryClass {
+            name: class(name),
+            kind: crate::ClassKind::Class,
+            origin: crate::Origin::Java,
+            visibility: crate::Visibility::Public,
+            modifiers: Default::default(),
+            deprecation: None,
+            annotations: Box::new([]),
+            opt_in_marker: None,
+            type_parameters: Vec::new(),
+            supertypes,
+            members,
+            enum_entries: Vec::new(),
+            sealed_subclasses: Vec::new(),
+            source_file: None,
+        };
+    let parameter = LibraryType::TypeParameter {
+        name: Name::new("T"),
+        nullable: false,
+    };
+    let mut base = library_class(
+        "Base",
+        vec![named("Appendable")],
+        vec![
+            method("append", named("String"), named("Base")),
+            method("keep", parameter.clone(), parameter),
+        ],
+    );
+    base.type_parameters = vec![crate::TypeParameter {
+        name: Name::new("T"),
+        bounds: Vec::new(),
+        variance: crate::Variance::Invariant,
+    }];
+    let base_of_string = LibraryType::Class {
+        name: class("Base"),
+        arguments: vec![TypeArgument::Type {
+            variance: crate::Variance::Invariant,
+            type_ref: named("String"),
+        }],
+        nullable: false,
+    };
+    let own = method("append", named("String"), named("Builder"));
+    let mut classes = vec![library_class("Builder", vec![base_of_string], vec![own])];
+    crate::give_hidden_members(&mut classes, vec![base]);
+    let members: Vec<String> = classes[0].members.iter().map(signature).collect();
+    assert_eq!(
+        members,
+        [
+            "append(value: java.lang.String): java.lang.Builder",
+            "keep(value: java.lang.String): java.lang.String",
+        ]
+    );
+    assert_eq!(render(&classes[0].supertypes[0]), "java.lang.Appendable");
 }

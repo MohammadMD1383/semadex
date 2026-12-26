@@ -9,9 +9,9 @@ pub use base_db::{
 };
 pub use hir_def::decompiled::MissingSources;
 pub use hir_def::def_map::{
-    LibraryName, classpath_complete, importable_names, library_classes_in, library_names_matching,
-    package_exists, package_names, package_prefix_exists, packages_declaring, sees,
-    visible_top_level,
+    LibraryName, classpath_complete, generated_sources_missing, hidden_top_level, importable_names,
+    library_classes_in, library_names_matching, package_exists, package_names,
+    package_prefix_exists, packages_declaring, sees, visible_top_level,
 };
 pub use hir_def::expect_actual::{
     Side as MultiplatformSide, expect_actual_family, side_of as multiplatform_side,
@@ -23,7 +23,7 @@ pub use hir_def::item_tree::{
 };
 pub use hir_def::item_tree::{Deprecation, DeprecationLevel};
 pub use hir_def::library::{
-    LibrarySourceLocation, SourceOrigin, index_library, library_archives,
+    INDEX_REVISION, LibrarySourceLocation, SourceOrigin, index_library, library_archives,
     library_declaration_archive, library_declaration_source, library_entry_text, release_letter,
 };
 pub use hir_def::library_tree_store::archive_directory as library_tree_directory;
@@ -44,7 +44,9 @@ pub use hir_ty::infer::{
     TypeMismatch, TypeOperationFinding, TypeOperationKind, UnresolvedName, UnsafeCall, WhenFinding,
     declaration_type, infer_file,
 };
-pub use hir_ty::infer::{CompletionScope, PLACEHOLDER, Qualifier, completion_scope};
+pub use hir_ty::infer::{
+    CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type,
+};
 pub use hir_ty::infer::{LocalFinding, local_findings};
 pub use hir_ty::members::{Member, Types};
 pub use hir_ty::opt_in::{OptInUse, opt_in_uses};

@@ -445,7 +445,7 @@ impl Differ<'_> {
                 && (plain(n.desc).as_deref() == Some(erased(m.desc))
                     || plain(m.desc).as_deref() == Some(erased(n.desc)))
         };
-        if let Some(i) = came.iter().position(|n| flipped(n)) {
+        if let Some(i) = came.iter().position(flipped) {
             let n = came.remove(i);
             let to = if plain(n.desc).is_some() {
                 "is `suspend` now"

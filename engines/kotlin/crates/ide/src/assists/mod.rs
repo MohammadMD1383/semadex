@@ -5,6 +5,7 @@
 
 mod convert;
 mod extract;
+mod hierarchy;
 mod inline;
 mod members;
 mod quickfix;
@@ -96,9 +97,13 @@ struct Context<'db> {
 type Make = fn(&Context<'_>) -> Vec<Offer>;
 
 /// What makes offers, with how their ids start.
-const ASSISTS: [(&[&str], Make); 9] = [
+const ASSISTS: [(&[&str], Make); 10] = [
     (&["fix.", "create."], quickfix::offers),
     (&["implement", "override"], members::offers),
+    (
+        &["extract.interface", "pull.up", "push.down"],
+        hierarchy::offers,
+    ),
     (&["extract.variable"], |c| {
         extract::variable(c).into_iter().collect()
     }),
@@ -260,17 +265,7 @@ impl<'db> Context<'db> {
     /// The type of an expression, with the smart casts there.
     fn type_of(&self, expression: SyntaxNode<'_>) -> Option<Ty> {
         let range = TextRange::of(expression).as_range();
-        let text = self.parse.text();
-        let before = &text[..range.start];
-        let probe = format!("{before}({}).{}", &text[range.clone()], hir::PLACEHOLDER);
-        let offset = probe.len() - hir::PLACEHOLDER.len();
-        let probed = format!("{probe}{}", &text[range.end..]);
-        let scope =
-            hir::completion_scope(self.db, self.source, probed.into(), offset as u32, false)?;
-        match scope.qualifier? {
-            hir::Qualifier::Value(ty) if !ty.has_unknown_part() && !ty.is_error() => Some(ty),
-            _ => None,
-        }
+        hir::expression_type(self.db, self.source, self.parse.text(), range)
     }
 
     /// What is visible at a name: the locals with their smart casts, and the receivers.
@@ -284,6 +279,10 @@ impl<'db> Context<'db> {
         let mut text = String::new();
         let mut imports = Vec::new();
         for part in hir::display_type_parts(self.db, ty) {
+            if let Some(package) = part.class.and_then(|class| self.package_to_say(class)) {
+                text.push_str(&format!("{package}.{}", part.text));
+                continue;
+            }
             text.push_str(&part.text);
             if let Some(import) = part.class.and_then(|class| self.import_of(class)) {
                 imports.push(import);
@@ -291,6 +290,31 @@ impl<'db> Context<'db> {
         }
         // `T!`, a type of Java, can't be written.
         (text.replace('!', ""), imports)
+    }
+
+    /// The package of a class whose name means another one here, so an import would change what
+    /// is written already.
+    fn package_to_say(&self, class: ItemLocation) -> Option<String> {
+        let tree = hir::item_tree(self.db, class.container);
+        let mut item = class.item;
+        while let Some(parent) = tree.item(item).parent {
+            item = parent;
+        }
+        let path = hir::Path::new([tree.item(item).name]);
+        match hir::resolve_type_path(self.db, self.source, &path, self.range.start as usize) {
+            hir::Resolution::Declaration(found)
+                if found.item != item || found.container != class.container =>
+            {
+                let there = hir::item_tree(self.db, found.container);
+                // A class of the default imports gives way to an import.
+                let is_default = hir::DEFAULT_IMPORT_PACKAGES
+                    .iter()
+                    .chain(hir::PLATFORM_DEFAULT_IMPORT_PACKAGES)
+                    .any(|package| *package == there.package.to_string());
+                (!is_default && !tree.package.is_root()).then(|| tree.package.to_string())
+            }
+            _ => None,
+        }
     }
 
     /// What to import to name a top-level declaration here, unless that is possible already.
@@ -469,7 +493,12 @@ fn syntax_has(node: SyntaxNode<'_>, kind: &str) -> bool {
 
 /// The names in a piece of code, those of declarations and arguments included.
 fn names(node: SyntaxNode<'_>) -> impl Iterator<Item = SyntaxNode<'_>> {
-    syntax::descendants(node).filter(|n| is_name(*n))
+    // `name =` before an argument is no use of a value.
+    let is_label = |n: SyntaxNode<'_>| {
+        n.parent().is_some_and(|p| p.kind() == "value_argument")
+            && n.next_sibling().is_some_and(|next| next.kind() == "=")
+    };
+    syntax::descendants(node).filter(move |n| is_name(*n) && !is_label(*n))
 }
 
 /// Whether a name is the start of a chain and not what comes after a dot.
@@ -593,6 +622,8 @@ struct Changes<'a, 'db> {
     created: Vec<(std::path::PathBuf, String)>,
     /// The code that a file has the imports for, by where it starts.
     imported: Vec<(FileId, usize)>,
+    /// What goes along, so it can be private.
+    moving: Vec<ItemLocation>,
 }
 
 impl<'a, 'db> Changes<'a, 'db> {
@@ -604,6 +635,7 @@ impl<'a, 'db> Changes<'a, 'db> {
             imports: Vec::new(),
             created: Vec::new(),
             imported: Vec::new(),
+            moving: Vec::new(),
         }
     }
 
@@ -669,10 +701,15 @@ impl<'a, 'db> Changes<'a, 'db> {
             .to_string();
         let known = imports_in(&there);
         let carried = carried_imports(owner, code);
-        for declaration in names_of_others(owner, code)? {
+        for declaration in names_beside(owner, code, &self.moving)? {
             let name = hir::item_tree(owner.db, declaration.container)
                 .item(declaration.item)
                 .name;
+            if !hir::sees(owner.db, there.source, declaration) {
+                return Err(format!(
+                    "it uses `{name}`, which is in a module that can't be used there"
+                ));
+            }
             if carried.iter().any(|(word, _)| *word == name.to_string()) {
                 continue;
             }
@@ -796,6 +833,14 @@ fn is_directly_in(import: &str, package: &str) -> bool {
 
 /// The top-level declarations that `code` names and that are not in it.
 fn names_of_others(owner: &Context<'_>, code: SyntaxNode<'_>) -> Result<Vec<ItemLocation>, String> {
+    names_beside(owner, code, &[])
+}
+
+fn names_beside(
+    owner: &Context<'_>,
+    code: SyntaxNode<'_>,
+    moving: &[ItemLocation],
+) -> Result<Vec<ItemLocation>, String> {
     let map = hir::file_item_source_map(owner.db, owner.source);
     let mut out: Vec<ItemLocation> = Vec::new();
     for name in syntax::descendants(code) {
@@ -824,6 +869,9 @@ fn names_of_others(owner: &Context<'_>, code: SyntaxNode<'_>) -> Result<Vec<Item
         }
         let item = tree.item(declaration.item);
         let own = declaration.file() == Some(owner.source);
+        if moving.contains(&declaration) {
+            continue;
+        }
         if own && TextRange::of(code).contains_range(map.ranges(declaration.item).range) {
             continue;
         }

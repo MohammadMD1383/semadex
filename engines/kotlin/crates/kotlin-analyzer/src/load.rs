@@ -441,6 +441,7 @@ mod tests {
                 dependencies: Vec::new(),
                 libraries: Vec::new(),
                 classpath: project_model::Classpath::Complete,
+                unresolved: Vec::new(),
                 compiler: project_model::CompilerOptions {
                     jdk_release: *release,
                     ..project_model::CompilerOptions::default()
@@ -492,6 +493,7 @@ mod tests {
             dependencies: Vec::new(),
             libraries: Vec::new(),
             classpath: project_model::Classpath::Complete,
+            unresolved: Vec::new(),
             compiler: project_model::CompilerOptions::default(),
         };
         let model_of = |source_set: project_model::SourceSet| {

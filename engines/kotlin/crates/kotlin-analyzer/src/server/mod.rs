@@ -1855,6 +1855,14 @@ impl GlobalState {
         self.requests_received += 1;
         // semadex: a client asks again after "cancelled", and has to get an answer then.
         self.host.recover();
+        if [
+            request::DocumentDiagnosticRequest::METHOD,
+            request::WorkspaceDiagnosticRequest::METHOD,
+        ]
+        .contains(&request.method.as_str())
+        {
+            self.say_what_is_not_checked();
+        }
         if request.method == request::ExecuteCommand::METHOD {
             self.execute_command(request);
             return;
@@ -1876,6 +1884,18 @@ impl GlobalState {
             return;
         }
         self.answer_on_pool(request, handlers::handle);
+    }
+
+    /// semadex: `semadex/note` when libraries are missing. The Java engine
+    /// says it in the same words, so a project with both is told once.
+    fn say_what_is_not_checked(&self) {
+        if let Some(message) = self.model.missing_libraries_note() {
+            let note = Notification::new(
+                "semadex/note".to_owned(),
+                serde_json::json!({ "message": message }),
+            );
+            let _ = self.sender.send(Message::Notification(note));
+        }
     }
 
     /// Answers `request` with `handle` on a worker, against a snapshot: a

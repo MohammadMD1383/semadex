@@ -434,6 +434,11 @@ impl Types<'_> {
         if class_item.kind != ItemKind::Class(ClassKind::Interface) {
             return None;
         }
+        // semadex: a Kotlin interface says so (`KClass` has one function).
+        let is_kotlin = !crate::members::is_java(self.db, class_type.class);
+        if is_kotlin && !class_item.modifiers.contains(Modifiers::FUN_INTERFACE) {
+            return None;
+        }
         let mut abstract_methods = Vec::new();
         for supertype in self.all_supertypes(class_type) {
             let tree = hir_def::item_tree(self.db, supertype.class.container);
@@ -458,7 +463,11 @@ impl Types<'_> {
         };
         let signature = self.signature(crate::signature::Callable::Function(*method))?;
         Some(FunctionType {
-            receiver: None,
+            // semadex: `fun interface F<A> { fun A.combine(b: A): A }`.
+            receiver: signature
+                .receiver
+                .as_ref()
+                .map(|receiver| receiver.substitute(substitution)),
             parameters: signature
                 .parameters
                 .iter()

@@ -461,6 +461,8 @@ fn build_layout(parse: &syntax::Parse, index: &UnitIndex, unit: BodyUnit) -> Uni
             items.push((TextRange { start, end }, *item));
         }
     }
+    // semadex: `x as A.B` at the end of a text reads as `(x as A).B`.
+    builder.make_up("\n;");
     items.sort_by_key(|(range, item)| (range.start, std::cmp::Reverse(range.end), *item));
     UnitLayout {
         text: Arc::from(builder.text),

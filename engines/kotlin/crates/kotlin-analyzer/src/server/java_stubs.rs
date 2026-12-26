@@ -80,6 +80,7 @@ pub(super) fn handle(snapshot: &Snapshot, params: Params) -> Cancellable<Value> 
         })
         .collect();
     let mut wanted: BTreeMap<PathBuf, String> = BTreeMap::new();
+    #[allow(clippy::type_complexity)]
     let mut facades: BTreeMap<PathBuf, Vec<(String, Vec<StubLine>, Arc<str>)>> = BTreeMap::new();
     for part in written {
         for file in part? {
@@ -180,7 +181,7 @@ fn source_set_folder(path: &Path) -> Option<PathBuf> {
         .components()
         .filter(|component| matches!(component, Component::Normal(_)))
         .collect();
-    Some(module.join("src/main"))
+    Some(module.join("src").join("main"))
 }
 
 fn text_of(uri: &str, lines: &[StubLine], kotlin: &str) -> String {

@@ -310,6 +310,7 @@ impl<'db> Types<'db> {
     /// supertypes all resolve, and no annotation processor adds members to
     /// it (Lombok) — only then are its members all known.
     pub fn hierarchy_complete(&self, class: ItemLocation) -> bool {
+        let class = self.unaliased(class);
         if let Some(known) = self.complete_hierarchies.borrow().get(&class) {
             return *known;
         }
@@ -417,6 +418,41 @@ impl<'db> Types<'db> {
         let found = self.visible_members(receiver, Wanted::Named(name));
         self.members_by_name.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    /// semadex: the class a type alias stands for, or the class itself.
+    pub fn unaliased(&self, class: ItemLocation) -> ItemLocation {
+        let tree = item_tree(self.db, class.container);
+        let Signature::TypeAlias { target } = &tree.item(class.item).signature else {
+            return class;
+        };
+        let scope = TypeScope::of_declaration(self.db, self.from, class);
+        match lower_type(self.db, scope, target) {
+            Ty::Class(target) => target.class,
+            _ => class,
+        }
+    }
+
+    /// semadex: `receiver` as the Java classes behind the Kotlin ones it is.
+    pub fn java_views(&self, receiver: &Ty) -> Vec<Ty> {
+        let mut views = Vec::new();
+        for holder in self.member_holders(receiver) {
+            for class_type in self.all_supertypes(&holder) {
+                if let Some(class) = crate::lower::java_view(self.db, self.from, class_type.class)
+                    && item_tree(self.db, class.container)
+                        .item(class.item)
+                        .type_parameters
+                        .len()
+                        == class_type.arguments.len()
+                {
+                    views.push(Ty::Class(ClassType {
+                        class,
+                        ..class_type
+                    }));
+                }
+            }
+        }
+        views
     }
 
     /// The non-static members of `receiver`'s hierarchy whose name `wanted`
@@ -628,6 +664,30 @@ impl<'db> Types<'db> {
     /// The getters a Java class has for the property `name` Kotlin lets you
     /// write: `user.name` for `getName()`, `page.url` for `getURL()`,
     /// `user.isActive` for `isActive()`.
+    fn overrides_java_getter(&self, receiver: &Ty, member: &Member, name: Name) -> bool {
+        let tree = item_tree(self.db, member.location.container);
+        let item = tree.item(member.location.item);
+        let takes_nothing = matches!(
+            &item.signature,
+            Signature::Function { parameters, receiver: None, .. } if parameters.is_empty()
+        );
+        takes_nothing
+            && item.modifiers.contains(Modifiers::OVERRIDE)
+            && self.member_holders(receiver).iter().any(|holder| {
+                self.all_supertypes(holder).iter().any(|supertype| {
+                    let class = supertype.class;
+                    let tree = item_tree(self.db, class.container);
+                    tree.named(Some(class.item), name).iter().any(|child| {
+                        let location = ItemLocation {
+                            container: class.container,
+                            item: *child,
+                        };
+                        is_java_getter(self.db, location)
+                    })
+                })
+            })
+    }
+
     pub fn java_getters(&self, receiver: &Ty, name: Name) -> Vec<Member> {
         let spelled = name.as_str();
         let names_property = |member: &Member| {
@@ -637,6 +697,22 @@ impl<'db> Types<'db> {
         let Some(first) = spelled.chars().next() else {
             return Vec::new();
         };
+        // semadex: a Java annotation's values are properties.
+        let values: Vec<Member> = self
+            .members_named(receiver, name)
+            .into_iter()
+            .filter(|member| {
+                let tree = item_tree(self.db, member.location.container);
+                let owner = tree.item(member.location.item).parent;
+                is_java_getter(self.db, member.location)
+                    && owner.is_some_and(|owner| {
+                        tree.item(owner).kind == ItemKind::Class(ClassKind::Annotation)
+                    })
+            })
+            .collect();
+        if !values.is_empty() {
+            return values;
+        }
         // A getter's name is looked up, never interned: one nothing declares
         // isn't interned, and the interner keeps every name for good.
         let mut getter = String::with_capacity(spelled.len() + 3);
@@ -649,13 +725,22 @@ impl<'db> Types<'db> {
             Name::existing(&getter)
         };
         if let Some(likely_getter) = likely_getter {
-            let getters: Vec<Member> = self
-                .members_named(receiver, likely_getter)
-                .into_iter()
-                .filter(names_property)
+            let named = self.members_named(receiver, likely_getter);
+            let getters: Vec<Member> = named
+                .iter()
+                .filter(|m| names_property(m))
+                .cloned()
                 .collect();
             if !getters.is_empty() {
                 return getters;
+            }
+            // semadex: a Java getter that a Kotlin class overrides still is one.
+            let overriding: Vec<Member> = named
+                .into_iter()
+                .filter(|member| self.overrides_java_getter(receiver, member, likely_getter))
+                .collect();
+            if !overriding.is_empty() {
+                return overriding;
             }
         }
         // An acronym's getter: `getURL` for `url`, `getURLName` for `urlName`
@@ -680,7 +765,10 @@ impl<'db> Types<'db> {
             found.extend(
                 self.members_named(receiver, acronym)
                     .into_iter()
-                    .filter(names_property),
+                    .filter(|member| {
+                        names_property(member)
+                            || self.overrides_java_getter(receiver, member, acronym)
+                    }),
             );
         }
         found
@@ -714,6 +802,7 @@ impl<'db> Types<'db> {
     /// What a class's name means where a value is expected: an object's
     /// own instance, or a class's companion object (`Money.ZERO`).
     pub fn object_instance(&self, class: ItemLocation) -> Option<ClassType> {
+        let class = self.unaliased(class);
         let tree = item_tree(self.db, class.container);
         let item = tree.item(class.item);
         match item.kind {
@@ -743,6 +832,7 @@ impl<'db> Types<'db> {
     /// What `Class.name` can mean besides the companion's members: a
     /// nested classifier, an enum entry, or a Java static member.
     pub fn static_members_named(&self, class: ItemLocation, name: Name) -> Vec<ItemLocation> {
+        let class = self.unaliased(class);
         let tree = item_tree(self.db, class.container);
         let mut found: Vec<ItemLocation> = tree
             .named(Some(class.item), name)
@@ -762,10 +852,14 @@ impl<'db> Types<'db> {
         // is reachable through the subclass, and so are a superclass's
         // overloads of a static method — unless the nearer class hides one
         // with the same parameter types.
-        if !is_java(self.db, class) {
+        // semadex: a Kotlin class's code sees its Java superclasses' too.
+        if !is_java(self.db, class) && !found.is_empty() {
             return found;
         }
         for supertype in self.hierarchy(class).iter() {
+            if !is_java(self.db, supertype.class) {
+                continue;
+            }
             let tree = item_tree(self.db, supertype.class.container);
             let from_nearer_classes = found.len();
             for child in tree.named(Some(supertype.class.item), name) {

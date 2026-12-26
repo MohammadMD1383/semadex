@@ -138,6 +138,16 @@ def resolveClasspathInto = { Map found, project, String configurationName, boole
             text.contains("Could not resolve") || text.contains("Could not download") || text.contains("Could not find")
         }
         if (missing) found.complete = false
+        // semadex: which ones, for the reader of what is checked without them.
+        failures.each { failure ->
+            for (def cause = failure; cause != null; cause = cause.cause == cause ? null : cause.cause) {
+                def named = cause.toString() =~ /Could not (?:resolve|download|find) (?:[^\s(]+ \()?([\w.\-]+:[\w.\-]+):[\w.\-+]+/
+                if (named.find()) {
+                    if (!found.unresolved.contains(named.group(1))) found.unresolved << named.group(1)
+                    break
+                }
+            }
+        }
         view.artifacts.each { artifact ->
             def component = artifact.id.componentIdentifier
             if (component instanceof ProjectComponentIdentifier) {
@@ -169,7 +179,7 @@ def resolveClasspathInto = { Map found, project, String configurationName, boole
 // installed, a repository that's down) gives what resolved before it failed,
 // with a warning: one source set's classpath doesn't stop the export.
 def resolveClasspath = { project, String configurationName, boolean android ->
-    def found = [libraries: [], projects: [], complete: true]
+    def found = [libraries: [], projects: [], complete: true, unresolved: []]
     try {
         resolveClasspathInto(found, project, configurationName, android)
     } catch (Exception failure) {
@@ -334,6 +344,7 @@ def javaSourceSetExport = { project, sourceSet ->
         moduleDependencies: moduleDependencies,
         libraries: resolved.libraries,
         classpath: resolved.complete ? "complete" : "partial",
+        unresolved: resolved.unresolved,
     ] + (compiler != null ? [compilerOptions: compiler] : [:])
 }
 
@@ -433,11 +444,21 @@ def multiplatformExport = { project ->
             jvmCompilations.find()
         def libraries = standardLibrary
         def complete = true
+        def unresolved = []
         if (preferred != null) {
             def resolved = classpathOf(preferred)
             libraries = resolved.libraries
             complete = resolved.complete
-            if (platformOf(preferred) == "androidJvm") libraries = libraries + androidBootClasspath(project)
+            unresolved = resolved.unresolved
+            if (platformOf(preferred) == "androidJvm") {
+                def sdk = androidBootClasspath(project)
+                libraries = libraries + sdk
+                // semadex: nothing of Android is missing when it isn't installed.
+                if (sdk.isEmpty()) {
+                    complete = false
+                    unresolved = unresolved + "the Android SDK"
+                }
+            }
             resolved.projects.each { dependency ->
                 projectSourceSets(sourceSet.name).each { addDependency(moduleDependencies, dependency.path, it) }
             }
@@ -459,6 +480,7 @@ def multiplatformExport = { project ->
             moduleDependencies: moduleDependencies,
             libraries: libraries,
             classpath: complete ? "complete" : "partial",
+            unresolved: unresolved,
         ] + (compiler != null ? [compilerOptions: compiler] : [:])
     }
 }
@@ -483,7 +505,7 @@ def androidExport = { project ->
     def isFixtures = { String name -> name.startsWith("testFixtures") }
     def isUnitTest = { String name -> name.startsWith("test") && !isFixtures(name) }
     def isDeviceTest = { String name -> name.startsWith("androidTest") }
-    def mainClasspath = variant == null ? [libraries: [], projects: [], complete: true] : resolveClasspath(project, "${variant}CompileClasspath", true)
+    def mainClasspath = variant == null ? [libraries: [], projects: [], complete: true, unresolved: []] : resolveClasspath(project, "${variant}CompileClasspath", true)
     def unitTestClasspath = variant == null ? mainClasspath : resolveClasspath(project, "${variant}UnitTestCompileClasspath", true)
     def deviceTestClasspath = variant == null ? mainClasspath : resolveClasspath(project, "${variant}AndroidTestCompileClasspath", true)
     def variantSets = android.sourceSets.names.findAll {
@@ -521,7 +543,8 @@ def androidExport = { project ->
             sourceDirectories: directories.toList(),
             moduleDependencies: moduleDependencies,
             libraries: classpath.libraries + bootClasspath,
-            classpath: classpath.complete == false ? "partial" : "complete",
+            classpath: classpath.complete == false || bootClasspath.isEmpty() ? "partial" : "complete",
+            unresolved: (classpath.unresolved ?: []) + (bootClasspath.isEmpty() ? ["the Android SDK"] : []),
         ] + (compiler != null ? [compilerOptions: compiler] : [:])
     }
 }

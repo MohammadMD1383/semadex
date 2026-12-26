@@ -197,6 +197,16 @@ impl Inferrer<'_> {
             "prefix_expression" => self.prefix(node, expected),
             "postfix_expression" => self.postfix(node),
             "as_expression" => self.cast(node),
+            // semadex: `Array<Int>::class` where the grammar takes `<` for a
+            // comparison: what it refers to isn't followed.
+            "comparison_expression"
+                if named_children(node)
+                    .last()
+                    .is_some_and(|last| self.text(last).starts_with("::"))
+                    && self.text(node).contains('<') =>
+            {
+                Ty::Unknown
+            }
             "check_expression"
             | "equality_expression"
             | "comparison_expression"
@@ -298,6 +308,13 @@ impl Inferrer<'_> {
                 self.record(node, Reference::Declaration(location), ty.clone());
                 return Typed::Value(ty);
             }
+            if let Some(value) = self.receiver_classifier(&receiver, name)
+                && !self.item_kind(value).is_classifier()
+            {
+                let ty = self.types.property_type(value);
+                self.record(node, Reference::Declaration(value), ty.clone());
+                return Typed::Value(ty);
+            }
             if let Some(classifier) = self.receiver_classifier(&receiver, name) {
                 self.record(node, Reference::Declaration(classifier), Ty::Unknown);
                 return Typed::Class(classifier);
@@ -312,6 +329,16 @@ impl Inferrer<'_> {
             let ty = self.read_property(node, root, location, ty);
             self.record(node, Reference::Declaration(location), ty.clone());
             return Typed::Value(ty);
+        }
+        for class in self.static_scopes.clone() {
+            let ty = Ty::Class(self.types.self_type(class));
+            if let Some(value) = self.receiver_classifier(&ty, name)
+                && !self.item_kind(value).is_classifier()
+            {
+                let ty = self.types.property_type(value);
+                self.record(node, Reference::Declaration(value), ty.clone());
+                return Typed::Value(ty);
+            }
         }
         let path = Path::new([name]);
         match self.resolve_type_path_at(&path, node.start_byte()) {
@@ -376,6 +403,7 @@ impl Inferrer<'_> {
             .find(|member| {
                 self.item_kind(*member).is_classifier()
                     || self.item_kind(*member) == ItemKind::EnumEntry
+                    || matches!(self.item_kind(*member), ItemKind::Property { .. })
             })
     }
 
@@ -423,6 +451,8 @@ impl Inferrer<'_> {
         let properties: Vec<(ItemLocation, Ty)> = members
             .iter()
             .filter(|member| matches!(self.item_kind(member.location), ItemKind::Property { .. }))
+            // semadex: `val Other.name` in the class isn't its own.
+            .filter(|member| self.types.property_receiver(member.location).is_none())
             .map(|member| {
                 let ty = self
                     .property_type_here(member.location)
@@ -442,6 +472,22 @@ impl Inferrer<'_> {
             return Some((getter.location, ty));
         }
         self.extension_property(receiver, name)
+            .or_else(|| self.hidden_java_property(receiver, name))
+    }
+
+    /// semadex: a getter only the Java class behind a Kotlin one has:
+    /// `throwable.localizedMessage`.
+    fn hidden_java_property(&self, receiver: &Ty, name: Name) -> Option<(ItemLocation, Ty)> {
+        let getter = self
+            .types
+            .java_views(receiver)
+            .iter()
+            .find_map(|view| self.types.java_getters(view, name).into_iter().next())?;
+        let signature = self.types.signature(Callable::Function(getter.location))?;
+        Some((
+            getter.location,
+            signature.result.substitute(&getter.substitution),
+        ))
     }
 
     /// The type of a property several supertypes declare (none overriding
@@ -464,6 +510,23 @@ impl Inferrer<'_> {
     }
 
     fn extension_property(&mut self, receiver: &Ty, name: Name) -> Option<(ItemLocation, Ty)> {
+        // semadex: declared in a class around: `private val Char.isMark`.
+        for index in (0..self.receivers.len()).rev() {
+            let dispatch = self.receiver_type(index);
+            for member in self.types.members_named(&dispatch, name) {
+                if !matches!(self.item_kind(member.location), ItemKind::Property { .. }) {
+                    continue;
+                }
+                let Some(declared) = self.types.property_receiver(member.location) else {
+                    continue;
+                };
+                let declared = declared.substitute(&member.substitution);
+                if self.types.fits(&receiver.clone().non_null(), &declared) != super::Fit::No {
+                    let ty = self.types.property_type(member.location);
+                    return Some((member.location, ty.substitute(&member.substitution)));
+                }
+            }
+        }
         let levels = self.top_level(name);
         for level in levels.iter() {
             for location in level {
@@ -539,7 +602,17 @@ impl Inferrer<'_> {
         let safe = has_token(suffix, "?.");
         self.check_safe_call(receiver_node, &receiver, suffix);
         let Some(name_node) = name_node else {
-            // `Foo::class` and the like.
+            // `Foo::class` and the like. semadex: `Array<Int>::class`.
+            if let Typed::Class(class) = receiver {
+                let class = Ty::Class(self.erased_type(class));
+                return Typed::Value(crate::lower::builtin(
+                    self.db,
+                    self.file,
+                    crate::lower::KnownPackage::KotlinReflect,
+                    "KClass",
+                    vec![class],
+                ));
+            }
             return Typed::Value(Ty::Unknown);
         };
         if self.probed(name_node) {
@@ -589,17 +662,15 @@ impl Inferrer<'_> {
     /// `value::name` / `Class::name` as the grammar sometimes splits it (a
     /// navigation with a `::` suffix): the members named so.
     fn member_reference(&mut self, receiver: &Typed, name_node: SyntaxNode<'_>, name: Name) -> Ty {
-        let receiver_type = match receiver {
-            Typed::Value(ty) => ty.clone(),
-            Typed::Class(class) => Ty::Class(self.types.self_type(*class)),
+        let (receiver_type, class) = match receiver {
+            Typed::Value(ty) => (ty.clone(), None),
+            Typed::Class(class) => {
+                let class = self.types.unaliased(*class);
+                (Ty::Class(self.erased_type(class)), Some(class))
+            }
             Typed::Package(_) => return Ty::Unknown,
         };
-        let members: Vec<ItemLocation> = self
-            .types
-            .members_named(&receiver_type, name)
-            .into_iter()
-            .map(|member| member.location)
-            .collect();
+        let members = self.referable(&receiver_type, class, name).0;
         match &members[..] {
             [] => {
                 if !receiver_type.is_unknown() && !matches!(receiver_type, Ty::Function(_)) {
@@ -614,6 +685,13 @@ impl Inferrer<'_> {
             ),
         }
         Ty::Unknown
+    }
+
+    /// semadex: a class with nothing known of its type arguments.
+    pub(super) fn erased_type(&self, class: ItemLocation) -> crate::ty::ClassType {
+        let mut erased = self.types.self_type(class);
+        erased.arguments.iter_mut().for_each(|a| *a = Ty::Unknown);
+        erased
     }
 
     /// `Class.name`: a nested class, an enum entry, a Java static, or a
@@ -723,12 +801,28 @@ impl Inferrer<'_> {
                         self.expression(inner, None);
                     }
                 }
-                "interpolated_identifier" if self.text(child) != "this" => {
+                "interpolated_identifier"
+                    if self.text(child) != "this" && !self.is_escaped(child) =>
+                {
                     self.identifier(child);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// semadex: whether the `$` before `name` is a character of the text: the
+    /// grammar takes the second `$` of `"\$\$name"` for the start of a name.
+    fn is_escaped(&self, name: SyntaxNode<'_>) -> bool {
+        let before = &self.parse.text()[..name.start_byte()];
+        let Some(before) = before.strip_suffix('$') else {
+            return false;
+        };
+        let slashes = before.len() - before.trim_end_matches('\\').len();
+        let raw = name
+            .parent()
+            .is_some_and(|string| self.parse.text()[string.start_byte()..].starts_with("\"\"\""));
+        slashes % 2 == 1 && !raw
     }
 
     fn this(&mut self, node: SyntaxNode<'_>) -> Ty {
@@ -871,7 +965,13 @@ impl Inferrer<'_> {
         };
         let operand_type = self.expression(operand, None);
         self.examine_cast(node, operand, &operand_type, target);
-        let target_type = self.written_type(target);
+        let target_type = match self.written_type(target) {
+            Ty::Class(class) => {
+                let holders = self.types.member_holders(&operand_type);
+                Ty::Class(self.with_inferred_arguments(&holders, class))
+            }
+            other => other,
+        };
         if has_token(node, "as?") {
             return target_type.nullable();
         }
@@ -1090,10 +1190,18 @@ impl Inferrer<'_> {
     /// `receiver[index]`.
     fn assignable(&mut self, node: SyntaxNode<'_>) -> Ty {
         let children: Vec<SyntaxNode<'_>> = named_children(node).collect();
-        match children[..] {
-            [only] => self.expression(only, None),
-            [receiver, suffix] if suffix.kind() == "navigation_suffix" => {
-                let receiver_type = self.typed(receiver, None);
+        let Some((suffix, before)) = children.split_last() else {
+            return Ty::Unknown;
+        };
+        let suffix = *suffix;
+        match before {
+            [] => self.expression(suffix, None),
+            // semadex: more than one suffix, as in `a.b[0].c = 1`.
+            [first, steps @ ..] if suffix.kind() == "navigation_suffix" => {
+                let mut receiver_type = self.typed(*first, None);
+                for step in steps {
+                    receiver_type = self.assignable_step(receiver_type, *step);
+                }
                 let Some(name_node) =
                     named_children(suffix).find(|child| child.kind() == "simple_identifier")
                 else {
@@ -1116,8 +1224,11 @@ impl Inferrer<'_> {
                     Typed::Package(_) => Ty::Unknown,
                 }
             }
-            [receiver, suffix] if suffix.kind() == "indexing_suffix" => {
-                self.expression(receiver, None);
+            [first, steps @ ..] if suffix.kind() == "indexing_suffix" => {
+                let mut receiver_type = self.typed(*first, None);
+                for step in steps {
+                    receiver_type = self.assignable_step(receiver_type, *step);
+                }
                 for index in named_children(suffix) {
                     self.expression(index, None);
                 }
@@ -1129,6 +1240,40 @@ impl Inferrer<'_> {
                 }
                 Ty::Unknown
             }
+        }
+    }
+
+    /// semadex: what a suffix inside an assignment's target gives: the grammar
+    /// lists them, it doesn't nest them. `!!` and `?.` leave no node, so what is
+    /// known of null isn't checked.
+    fn assignable_step(&mut self, receiver: Typed, suffix: SyntaxNode<'_>) -> Typed {
+        if suffix.kind() == "indexing_suffix" {
+            let receiver = self.value_of(receiver);
+            let indices: Vec<Ty> = named_children(suffix)
+                .map(|index| self.expression(index, None))
+                .collect();
+            let element = self.operator_result(&receiver.non_null(), "get", indices);
+            return Typed::Value(element.unwrap_or(Ty::Unknown));
+        }
+        let name = named_children(suffix).find(|child| child.kind() == "simple_identifier");
+        let Some(name_node) = name.filter(|_| suffix.kind() == "navigation_suffix") else {
+            return Typed::Value(Ty::Unknown);
+        };
+        let name = self.name(name_node);
+        match receiver {
+            Typed::Value(ty) => {
+                let ty = ty.non_null();
+                Typed::Value(match self.property_of(&ty, name) {
+                    Some((location, found)) => {
+                        self.record(name_node, Reference::Declaration(location), found.clone());
+                        found
+                    }
+                    None if ty.is_unknown() || matches!(ty, Ty::Function(_)) => Ty::Unknown,
+                    None => self.record_unresolved(name_node, NameSite::Member(ty)),
+                })
+            }
+            Typed::Class(class) => self.static_member(class, name_node, name),
+            Typed::Package(package) => self.package_member(package, name_node, name),
         }
     }
 
@@ -1613,6 +1758,8 @@ impl Inferrer<'_> {
             .find(|child| child.kind() == "control_structure_body")
         {
             self.body(*body, None);
+        } else if let Some(body) = super::declarations::loose_body(node) {
+            self.statement(body);
         }
         self.pop_scope();
         let frame = self.leave_loop();
@@ -1786,6 +1933,17 @@ impl Inferrer<'_> {
         if let Some(receiver) = &receiver {
             self.push_receiver(receiver.clone(), label);
         }
+        // semadex: Gradle's `Action` lambdas have a receiver in build logic
+        // written with its Kotlin DSL, elsewhere an `it`.
+        let action = match (&receiver, expected, expected_function.as_ref()) {
+            (None, Some(Ty::Class(class)), Some(function)) if self.is_gradle_action(class) => {
+                function.parameters.first().cloned()
+            }
+            _ => None,
+        };
+        if let Some(action) = &action {
+            self.push_receiver(action.clone(), label);
+        }
         let parameters = self.lambda_parameters(node, expected_function.as_ref());
         let expected_result = expected_function
             .as_ref()
@@ -1801,6 +1959,9 @@ impl Inferrer<'_> {
         } else {
             body_type
         };
+        if action.is_some() {
+            self.pop_receiver();
+        }
         if receiver.is_some() {
             self.pop_receiver();
         }
@@ -1820,6 +1981,12 @@ impl Inferrer<'_> {
                 .is_some_and(|function| function.suspend),
             nullability: Nullability::NotNull,
         }))
+    }
+
+    fn is_gradle_action(&self, class: &crate::ty::ClassType) -> bool {
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        tree.item(class.class.item).name.as_str() == "Action"
+            && tree.package.to_string() == "org.gradle.api"
     }
 
     /// A lambda's parameters, declared in its scope: as written, typed as
@@ -2000,7 +2167,10 @@ impl Inferrer<'_> {
                     self.required(child, None, requirement);
                 }
                 None => {
-                    self.expression(child, None);
+                    let ty = self.expression(child, None);
+                    if is_plain_return {
+                        self.returned.push(ty);
+                    }
                 }
             }
         }
@@ -2035,7 +2205,14 @@ impl Inferrer<'_> {
         let mut supertypes = Vec::new();
         for child in named_children(node) {
             if child.kind() == "delegation_specifier" {
+                let outer = self.static_scopes.len();
+                let written = syntax::descendants(child).find(|part| part.kind() == "user_type");
+                let class = written.and_then(|written| {
+                    self.written_type(written).class().map(|class| class.class)
+                });
+                self.static_scopes.extend(class);
                 self.delegation(child);
+                self.static_scopes.truncate(outer);
                 if let Some(written) =
                     syntax::descendants(child).find(|part| part.kind() == "user_type")
                 {

@@ -824,6 +824,7 @@ fn model_of(root: PathBuf, modules: Vec<ResolvedModule>) -> ProjectModel {
                 dependencies: Vec::new(),
                 libraries: module.libraries.of(code),
                 classpath: module.libraries.classpath_of(code),
+                unresolved: Vec::new(),
                 compiler: CompilerOptions::default(),
             });
             Some(id)

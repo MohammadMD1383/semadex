@@ -613,10 +613,10 @@ impl Checker<'_> {
                         self.excludes(id, &range, parsed, false, "advises against")
                     }
                     Some("required") => self.needs(id, &range, parsed),
-                    None if neo || d["mandatory"] == json!(true) => {
-                        if d["mandatory"] != json!(false) {
-                            self.needs(id, &range, parsed);
-                        }
+                    None if d["mandatory"] == json!(true)
+                        || neo && d["mandatory"] != json!(false) =>
+                    {
+                        self.needs(id, &range, parsed)
                     }
                     _ => {}
                 }

@@ -67,13 +67,20 @@ impl Inferrer<'_> {
                 };
                 let left = self.condition(left);
                 // The right side runs only where the left held.
-                let (right, _) = self.fork(|this| {
+                let (right, end) = self.fork(|this| {
                     this.narrow(&left.when_true);
                     this.condition(right)
                 });
+                // semadex: a cast on the right was made where both hold.
+                let cast = self.learned(&end);
                 Narrowing {
                     when_false: self.join_narrowings(&left.when_false, &right.when_false),
-                    when_true: left.when_true.into_iter().chain(right.when_true).collect(),
+                    when_true: left
+                        .when_true
+                        .into_iter()
+                        .chain(cast)
+                        .chain(right.when_true)
+                        .collect(),
                 }
             }
             "disjunction_expression" => {
@@ -231,13 +238,16 @@ impl Inferrer<'_> {
         let negated = test == TypeTest::IsNot;
         self.examine_type_test(node, Some(operand), &operand_type, *target, negated);
         let target_type = self.written_type(*target);
-        let Some(subject) = self.narrowable(operand) else {
-            return Narrowing::default();
+        // semadex: `x?.y is T` says of `x` what `x?.y != null` says.
+        let mut narrowed = match target_type.nullability() {
+            Nullability::NotNull => self.not_null_chain(operand),
+            _ => Vec::new(),
         };
-        let narrowed = vec![(
-            subject,
-            self.smart_cast(&self.narrowed_type(subject), target_type),
-        )];
+        if let Some(subject) = self.narrowable(operand) {
+            let cast = self.smart_cast(&self.narrowed_type(subject), target_type);
+            narrowed.retain(|(known, _)| *known != subject);
+            narrowed.push((subject, cast));
+        }
         if test == TypeTest::IsNot {
             Narrowing {
                 when_false: narrowed,
@@ -265,6 +275,14 @@ impl Inferrer<'_> {
         };
         let holders = self.types.member_holders(current);
         if holders.is_empty() {
+            return target.non_null();
+        }
+        // semadex: `x as Box<Int>` for an `x: Box<*>` tells its arguments.
+        if current
+            .class()
+            .is_some_and(|class| class.class == target_class)
+            && !target.has_unknown_part()
+        {
             return target.non_null();
         }
         if self.types.as_supertype(current, target_class).is_some() {
@@ -300,7 +318,11 @@ impl Inferrer<'_> {
     /// `x is Value` for `x: ReferenceOr<Schema>`: a generic class tested
     /// without arguments gets the ones `x`'s type gives it (`Value<A> :
     /// ReferenceOr<A>`, so `Value<Schema>`); what it can't tell is unknown.
-    fn with_inferred_arguments(&self, holders: &[ClassType], target: ClassType) -> ClassType {
+    pub(super) fn with_inferred_arguments(
+        &self,
+        holders: &[ClassType],
+        target: ClassType,
+    ) -> ClassType {
         let declared = self.types.self_type(target.class);
         let written_arguments = target.arguments.len() == declared.arguments.len()
             && target
@@ -465,7 +487,11 @@ impl Inferrer<'_> {
     /// was made on (`x?.y` isn't null only when `x` isn't), up to the name
     /// the chain starts from.
     pub(super) fn not_null_chain(&self, node: SyntaxNode<'_>) -> Vec<(Narrowed, Ty)> {
-        let mut found: Vec<Narrowed> = self.narrowable(node).into_iter().collect();
+        let as_not_null = |narrowed| (narrowed, self.narrowed_type(narrowed).non_null());
+        let mut found: Vec<(Narrowed, Ty)> =
+            self.narrowable(node).into_iter().map(as_not_null).collect();
+        // semadex: whether `current` itself isn't null then.
+        let mut itself = true;
         let mut current = node;
         let mut safe = false;
         loop {
@@ -485,33 +511,47 @@ impl Inferrer<'_> {
                     };
                     if has_token(suffix, "?.") {
                         safe = true;
-                        found.extend(self.narrowable(receiver));
+                        itself = true;
+                        found.extend(self.narrowable(receiver).map(as_not_null));
                     } else if has_safe_step(receiver) {
                         // `x?.y.orEmpty()`: a call taking `x?.y` even when
                         // it's null — its value says nothing of `x`.
                         break;
+                    } else {
+                        itself = false;
                     }
                     current = receiver;
                 }
                 "simple_identifier" => {
                     if safe {
-                        found.extend(self.narrowable(current));
+                        found.extend(self.narrowable(current).map(as_not_null));
+                    }
+                    break;
+                }
+                // semadex: `(x as? T)?.y` isn't null only when `x` is a `T`.
+                "as_expression" if itself && has_token(current, "as?") => {
+                    let mut parts = named_children(current);
+                    if let (Some(operand), Some(target)) = (parts.next(), parts.next())
+                        && let Some(subject) = self.narrowable(operand)
+                    {
+                        let target = self.written_type(target);
+                        found.push((
+                            subject,
+                            self.smart_cast(&self.narrowed_type(subject), target),
+                        ));
                     }
                     break;
                 }
                 _ => break,
             }
         }
-        let mut unique: Vec<Narrowed> = Vec::new();
-        for narrowed in found {
-            if !unique.contains(&narrowed) {
-                unique.push(narrowed);
+        let mut unique: Vec<(Narrowed, Ty)> = Vec::new();
+        for (narrowed, ty) in found {
+            if !unique.iter().any(|(known, _)| *known == narrowed) {
+                unique.push((narrowed, ty));
             }
         }
         unique
-            .into_iter()
-            .map(|narrowed| (narrowed, self.narrowed_type(narrowed).non_null()))
-            .collect()
     }
 }
 
