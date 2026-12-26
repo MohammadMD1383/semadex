@@ -212,11 +212,14 @@ uses the whole object. It also lists the packages in each
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, and arrow functions with and without braces. They
+  function declarations and arrow functions, arrow functions with and without braces, and chains
+  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
+  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
+  a getter for an inherited property, `super` properties, and hints that are not errors.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`; `run unused` lists named

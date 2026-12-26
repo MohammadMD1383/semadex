@@ -727,6 +727,34 @@ fn code_is_converted_to_its_other_forms() {
 }
 
 #[test]
+fn chains_of_promises_become_async_functions() {
+    let ok = |body: &str, expected: &str| {
+        let lib = "declare const get: (a: string) => Promise<{ json(): Promise<number[]>; ok: boolean }>;\ndeclare const log: (a: unknown) => void;\n";
+        assert_eq!(refactor("a.ts", &format!("{lib}{body}"), "Convert to async").unwrap(), format!("{lib}{expected}"));
+    };
+    ok(
+        "export function «»load(url: string) {\n  return get(url).then(r => r.json()).then(all => all.length);\n}\n",
+        "export async function load(url: string) {\n  const r = await get(url);\n  const all = await r.json();\n  return all.length;\n}\n",
+    );
+    ok(
+        "export const «»load = (url: string): Promise<number> => get(url).then((r) => {\n  // Why.\n  if (!r.ok) throw new Error(url);\n  return r.json();\n}).then(([a]) => a);\n",
+        "export const load = async (url: string): Promise<number> => {\n  const r = await get(url);\n  // Why.\n  if (!r.ok) throw new Error(url);\n  const [a] = await r.json();\n  return a;\n};\n",
+    );
+    ok(
+        "export class A {\n  «»load(r: string) {\n    if (!r) return Promise.resolve(false);\n    if (r > \"a\")\n      return get(r).then(r => r.ok);\n    return get(r).then(r => { r = r; return r.ok; }).catch(e => { log(e); return false; }).finally(() => log(1));\n  }\n}\n",
+        "export class A {\n  async load(r: string) {\n    if (!r) return Promise.resolve(false);\n    if (r > \"a\") {\n      const r2 = await get(r);\n      return r2.ok;\n    }\n    try {\n      let r3 = await get(r);\n      r3 = r3; return r3.ok;\n    } catch (e: any) {\n      log(e); return false;\n    } finally {\n      log(1);\n    }\n  }\n}\n",
+    );
+    ok(
+        "declare const save: (a: unknown) => Promise<string>;\nexport function «»both(a: string) {\n  if (a) {\n    return get(a).then(x => { log(x); });\n  }\n  return get(a).catch(() => null).then(x => save(x)).then(save).then(log);\n}\n",
+        "declare const save: (a: unknown) => Promise<string>;\nexport async function both(a: string) {\n  if (a) {\n    const x = await get(a);\n    log(x);\n    return;\n  }\n  let x;\n  try {\n    x = await get(a);\n  } catch {\n    x = null;\n  }\n  const result = await save(x);\n  return log(await save(result));\n}\n",
+    );
+    let refused = |code: &str| refactor("a.ts", &format!("declare const p: Promise<number>;\n{code}"), "Convert to async").unwrap_err();
+    assert!(refused("export function «»f() { try { return p.then(a => a); } catch { return p; } }\n").contains("in a `try`"));
+    assert!(refused("export const «»f = (b: boolean) => { if (b) return 1; return p.then(a => a); };\n").contains("always returns a `Promise`"));
+    assert!(refused("export const «»f = () => p.then(a => { if (a) return 1; return 2; }).then(b => b);\n").contains("returns before the end"));
+}
+
+#[test]
 fn an_export_changes_its_form_everywhere() {
     let convert = |files: &[(&str, &str)], name: &str| across(files, "a.ts", name, "Convert", "made");
     let files = [

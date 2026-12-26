@@ -1032,7 +1032,7 @@ fn put(f: &File, u: P<Node>, argument: Option<P<Node>>) -> Result<Edit, Refusal>
     Ok(Edit { at: f.start(u)..f.end(u), text })
 }
 
-fn renamed(f: &File, u: P<Node>, name: &str) -> Edit {
+pub fn renamed(f: &File, u: P<Node>, name: &str) -> Edit {
     let short = u.parent().is_some_and(|p| match p.kind() {
         Kind::ShorthandPropertyAssignment => p.name() == Some(u),
         Kind::BindingElement => {
@@ -1047,10 +1047,14 @@ fn renamed(f: &File, u: P<Node>, name: &str) -> Edit {
 
 /// The code of a node with some places replaced, moved to another indentation.
 fn render(f: &File, n: P<Node>, edits: &[Edit], indent: &str) -> String {
-    let range = f.start(n)..f.end(n);
+    render_all(f, &[n], f.start(n)..f.end(n), edits, indent)
+}
+
+/// The same for a range that lies in some nodes.
+pub fn render_all(f: &File, nodes: &[P<Node>], range: Range<usize>, edits: &[Edit], indent: &str) -> String {
     let mut all: Vec<(Range<usize>, &str)> = edits.iter().filter(|e| range.start <= e.at.start && e.at.end <= range.end).map(|e| (e.at.clone(), e.text.as_str())).collect();
     let from = f.indent(range.start);
-    let literal = f.literal_lines(&[n], &range);
+    let literal = f.literal_lines(nodes, &range);
     let code = &f.text[range.clone()];
     for (i, _) in code.match_indices('\n').filter(|(i, _)| !literal.contains(&(i + 1))) {
         let line = code[i + 1..].split('\n').next().unwrap_or("");
@@ -1084,7 +1088,7 @@ fn own_this(n: P<Node>, out: &mut Vec<P<Node>>) {
 }
 
 /// `a.name`, `{ name: 1 }`: not the variable `name`.
-fn is_member(n: P<Node>) -> bool {
+pub fn is_member(n: P<Node>) -> bool {
     n.parent().is_some_and(|p| match p.kind() {
         Kind::PropertyAccessExpression | Kind::PropertyAssignment | Kind::JsxAttribute | Kind::PropertySignature | Kind::MethodSignature | Kind::EnumMember => p.name() == Some(n),
         Kind::QualifiedName => p.as_qualified_name().right == n,

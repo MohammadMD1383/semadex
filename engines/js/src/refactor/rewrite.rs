@@ -5,7 +5,7 @@
 use super::convert::closing;
 use super::fixes::at;
 use super::project::{function_of, name_at};
-use super::scope;
+use super::{promises, scope};
 use super::{Edit, File, Refactoring, Refusal};
 use std::ops::Range;
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags};
@@ -21,6 +21,9 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
             Kind::FunctionDeclaration if function.body().is_some() => add("Convert to arrow function", "refactor.rewrite.function.arrow", "arrow", declaration_to_arrow(f, function)),
             Kind::FunctionExpression => add("Convert to arrow function", "refactor.rewrite.function.arrow", "arrow", expression_to_arrow(f, function)),
             _ => {}
+        }
+        if !promises::chains(function).is_empty() {
+            add("Convert to async function", "refactor.rewrite.function.async", "async", promises::convert(f, function));
         }
         if let Some(v) = variable_of(function) {
             add("Convert to function declaration", "refactor.rewrite.function.named", "function", to_declaration(f, function, v));
@@ -66,7 +69,7 @@ fn variable_of(function: P<Node>) -> Option<P<Node>> {
 }
 
 /// What a function takes from the way it is called, which an arrow function does not have.
-fn own_context(function: P<Node>) -> Option<&'static str> {
+pub fn own_context(function: P<Node>) -> Option<&'static str> {
     let mut found = None;
     let mut look = |n: P<Node>| {
         scope::walk(n, &mut |n| {

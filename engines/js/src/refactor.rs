@@ -16,6 +16,7 @@ mod modules;
 mod moving;
 pub use moving::package;
 mod project;
+mod promises;
 pub mod prototype;
 mod repairs;
 mod requires;
