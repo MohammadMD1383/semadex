@@ -305,6 +305,16 @@ fn results_name_their_project() {
 }
 
 #[test]
+fn duplicated_code_is_found() {
+    let p = Project::new();
+    let code = "def add ( a b ) { use a use b\n call c ( 1 2 )\n call d ( 3 4 )\n call e ( 5 6 )\n call f\n}\n";
+    p.write("a.toy", code);
+    p.write("b.toy", &format!("def z\n\n{code}"));
+    assert_eq!(p.ok(&["run", "duplicates", "--tokens", "20"]), "6 lines, 2 times:\n  a.toy:1-6\n  b.toy:3-8\n");
+    assert_eq!(p.ok(&["run", "duplicates"]), "no code repeats\n");
+}
+
+#[test]
 fn the_project_chooses_its_checks() {
     let p = Project::new();
     p.write("a.toy", "use nothing\n");
@@ -360,7 +370,7 @@ fn the_scripts_of_a_project_are_tasks() {
     p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
     // A plugin's own `verify` comes before the script of that name.
     let tasks = p.ok(&["tasks"]);
-    assert!(tasks.starts_with("verify  sh -c echo a.toy:2: bad; exit 3\n") && tasks.ends_with("\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\n"), "{tasks}");
+    assert!(tasks.starts_with("verify  sh -c echo a.toy:2: bad; exit 3\n") && tasks.contains("\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\nduplicates  "), "{tasks}");
     assert_eq!(tasks.matches("verify").count(), 1);
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
     std::fs::create_dir_all(p.root.join("packages/a")).unwrap();

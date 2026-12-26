@@ -103,6 +103,13 @@ Works for:
   the test and in the code of the page it drives. The same for `next dev` and other servers, for the code
   that runs in them.
 
+## Duplicated code
+
+`semadex run duplicates` finds code that repeats, in one file or across files of all languages, also where names and
+constants differ, and says which name stands for which. It lists first what is worth most to write once.
+`--changed` tells only of files changed in git, a folder or file only of what is in there, and `--tokens 40` also finds
+shorter pieces. It reads text, not types, and takes a second or so for a large project.
+
 ## Several projects in one folder
 
 In a monorepo, or in a build with modules, each result has a `project` in `--json` and `--yaml`: the folder of the
@@ -153,11 +160,12 @@ Languages are plugins: a manifest and a native engine that speaks LSP. See
 
 ## Java and Kotlin libraries
 
-Questions about the libraries of a project, or about any jar or Maven coordinates, are tasks.
+Questions about the packages of a project, its libraries, or any jar or Maven coordinates are tasks.
 `semadex tasks` lists them with their arguments.
 
 | task | answers |
 |---|---|
+| `dependencies` | which modules and packages of the project use which, how often and where first, and packages that need each other, by the shortest circle; for one package, folder or file what it uses and what uses it. `--cycles` fails if there are any, for CI. It goes by the names in the code of both languages, so a type that is only inferred doesn't count |
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
 | `since` | the first Java version that has a class or method of the JDK, and when it went; with `--history` the version of a library |
 | `library-uses` | which libraries call, read, write or create something |

@@ -96,6 +96,13 @@ problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(
 # and --limit N.
 
 [[task]]
+name = "dependencies"
+engine = "java"
+anywhere = true
+core = "dependencies"
+about = "Which modules and packages use which, and packages that need each other: [PACKAGE|PATH..] [--depth N] [--cycles]; --cycles fails if there are any"
+
+[[task]]
 name = "api-diff"
 engine = "java"
 anywhere = true

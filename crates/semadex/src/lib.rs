@@ -1,6 +1,8 @@
 pub mod daemon;
 pub mod dap;
 pub mod debug;
+pub mod dependencies;
+pub mod duplicates;
 pub mod edits;
 pub mod error;
 pub mod history;

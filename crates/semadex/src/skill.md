@@ -29,6 +29,7 @@ comments, configuration and plain words.
    it finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
 7. **Before you are done:** `semadex verify` asks the real compiler, `semadex tasks` lists what else the project has,
    and `semadex run test` runs its tests and prints what failed.
+   Before you add a function, or after a large change, `semadex run duplicates --changed` finds code that is there twice.
 8. **When something fails with a stack trace,** `npm test 2>&1 | semadex trace` shows which of its lines are in this
    project, with their code. It reads traces of every language, also from another machine.
 9. **When a value is not what you expect,** look at it instead of adding print statements:

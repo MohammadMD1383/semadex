@@ -1,11 +1,13 @@
 //! What semadex can do. Every operation takes JSON and returns JSON; the CLI and the MCP
 //! server are two ways to call them.
 
+use crate::dependencies;
+use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
-use crate::history::{self, git};
+use crate::history;
 use crate::memory;
-use crate::plugin::Coverage;
+use crate::plugin::{CoreTask, Coverage};
 use crate::session::{self, Session};
 use crate::settings::{Level, Settings};
 use crate::stubs;
@@ -810,15 +812,9 @@ impl Call<'_> {
     }
 
     fn changed_files(&self) -> Result<Vec<PathBuf>> {
-        let names = |args: &[&str]| Ok(git(&self.ws.root, args)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>());
-        let base = self.str("base").unwrap_or("HEAD");
-        if base.starts_with('-') {
-            return Err(Error::usage(format!("`{base}` is not a git revision")));
-        }
-        let mut changed = names(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
-        changed.extend(names(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        let changed = history::changed(&self.ws.root, self.str("base").unwrap_or("HEAD"))?;
         let ours = self.ws.source_files();
-        Ok(changed.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
+        Ok(changed.into_iter().filter(|p| ours.contains(p)).collect())
     }
 
     fn check(&self) -> Result<Value> {
@@ -1521,6 +1517,16 @@ impl Call<'_> {
         let t = self.ws.task(self.need("task")?)?;
         let args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        if let Some(own) = t.core {
+            let begin = Instant::now();
+            let mut v = match own {
+                CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
+            };
+            v["task"] = json!(t.name);
+            v["seconds"] = json!((begin.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+            return Ok(v);
+        }
         let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
