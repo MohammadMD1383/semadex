@@ -2,8 +2,10 @@
 //! and stdout, and the Chrome DevTools Protocol to the inspector inside each Node process.
 //!
 //! `boot.cjs`, loaded through NODE_OPTIONS, opens the inspector in every process the command
-//! starts and says where it listens. So test runners and scripts that start Node work too.
+//! starts and says where it listens. So test runners and scripts that start Node work too. In a
+//! process that runs already, a signal opens it.
 
+mod running;
 mod source_map;
 mod websocket;
 
@@ -20,6 +22,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 const BOOT: &str = include_str!("boot.cjs");
+/// What the debugger needs inside a process: a function that takes `require`.
+const SETUP: &str = include_str!("setup.cjs");
 
 /// What Node's inspector says on stderr about itself.
 const NOISE: [&str; 5] = ["Debugger listening on ws://", "For help, see: https://nodejs.org/", "Debugger attached.", "Waiting for the debugger to disconnect...", "Debugger ending on ws://"];
@@ -93,6 +97,8 @@ struct Adapter {
     seq: i64,
     launch: Value,
     child: Option<u32>,
+    /// The process attached to, and whether its inspector was opened for us.
+    guest: Option<(i32, bool)>,
     dir: PathBuf,
     breakpoints: Vec<Breakpoint>,
     next_breakpoint: u64,
@@ -118,6 +124,7 @@ pub fn serve() {
         seq: 0,
         launch: Value::Null,
         child: None,
+        guest: None,
         dir: PathBuf::new(),
         breakpoints: Vec::new(),
         next_breakpoint: 1,
@@ -227,6 +234,11 @@ impl Adapter {
                 self.launch = p.clone();
                 Ok(Value::Null)
             }
+            "attach" => {
+                let pid = p["processId"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
+                self.guest = Some((pid.ok_or("`processId` must be the number of a process")?, false));
+                Ok(Value::Null)
+            }
             "setBreakpoints" => Ok(self.set_breakpoints(p)),
             "setExceptionBreakpoints" => {
                 let has = |f: &str| p["filters"].as_array().is_some_and(|a| a.iter().any(|x| x == f));
@@ -236,6 +248,7 @@ impl Adapter {
                 }
                 Ok(Value::Null)
             }
+            "configurationDone" if self.guest.is_some() => self.join().map(|()| Value::Null),
             "configurationDone" => self.start().map(|()| Value::Null).map_err(|e| format!("{}: {e}", self.launch["command"][0].as_str().unwrap_or(""))),
             "threads" => {
                 let open = self.processes.iter().enumerate().filter(|(_, p)| p.socket.is_some());
@@ -297,7 +310,7 @@ impl Adapter {
         self.dir = std::env::temp_dir().join(format!("semadex-debug-{}-{time:x}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
         let boot = self.dir.join("boot.cjs");
-        std::fs::write(&boot, BOOT)?;
+        std::fs::write(&boot, BOOT.replace("SETUP", SETUP.trim_end()))?;
         let words: Vec<&str> = self.launch["command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let mut c = Command::new(words[0]);
         c.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -341,7 +354,31 @@ impl Adapter {
         Ok(())
     }
 
+    /// Attaches to a process that runs already.
+    fn join(&mut self) -> Result<(), String> {
+        let pid = self.guest.expect("asked before").0;
+        let (url, opened) = running::inspector(pid)?;
+        self.guest = Some((pid, opened));
+        let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let argv: Vec<String> = words.split(|b| *b == 0).skip(1).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+        self.attach(&json!({"url": url, "pid": pid, "argv": argv}));
+        if self.processes.is_empty() { Err(format!("the inspector of process {pid} does not answer")) } else { Ok(()) }
+    }
+
+    /// Lets a process that was attached to go on as it was before.
+    fn let_go(&mut self) {
+        if let Some((_, opened)) = self.guest
+            && self.processes.first().is_some_and(|p| p.socket.is_some())
+        {
+            // Without its breakpoints first, or the cleaning up could stop at one.
+            let _ = self.ask(0, "Debugger.disable", json!({}));
+            let _ = self.ask(0, "Runtime.evaluate", json!({"expression": format!("globalThis.__semadex?.leave({opened})"), "silent": true}));
+            self.leave(0);
+        }
+    }
+
     fn kill(&mut self) {
+        self.let_go();
         if let Some(pid) = self.child.take() {
             // SAFETY: a signal to a process group we made; if it is gone, nothing happens.
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
@@ -443,7 +480,8 @@ impl Adapter {
             let _ = sender.send(Event::NodeGone(i));
         });
         let argv: Vec<&str> = p["argv"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let name = format!("node {} (process {})", argv.join(" "), p["pid"]);
+        let worker = p["worker"].as_u64().filter(|n| *n > 0).map_or_else(String::new, |n| format!(", worker {n}"));
+        let name = format!("node {} (process {}{worker})", argv.join(" "), p["pid"]);
         self.processes.push(Process { name, socket: Some(socket), next: 1, scripts: HashMap::new(), set: HashMap::new(), early: HashSet::new(), frames: Vec::new(), step: None, pausing: false });
         self.event("thread", json!({"reason": "started", "threadId": i + 1}));
         let first = [
@@ -458,6 +496,10 @@ impl Adapter {
         ];
         for (method, params) in first {
             let _ = self.ask(i, method, params);
+        }
+        if self.guest.is_some() {
+            let code = format!("{}(require)\n//# sourceURL=/semadex/boot.cjs", SETUP.trim_end());
+            let _ = self.ask(i, "Runtime.evaluate", json!({"expression": code, "includeCommandLineAPI": true, "silent": true}));
         }
         for b in self.breakpoints.clone() {
             self.place(i, &b, None);
@@ -540,6 +582,9 @@ impl Adapter {
         self.leave(i);
         self.processes[i].frames.clear();
         self.event("thread", json!({"reason": "exited", "threadId": i + 1}));
+        if self.guest.is_some() {
+            self.event("terminated", json!({}));
+        }
     }
 
     /// The source of a place in a script, and the line and column there.

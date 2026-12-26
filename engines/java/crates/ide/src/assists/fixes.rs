@@ -688,6 +688,15 @@ pub(super) fn add_missing_switch_cases(ctx: &AssistCtx<'_>, out: &mut Vec<Assist
 
 /// 光标在一个声明时没有初值的局部变量的引用上：给声明补上初值。
 pub(super) fn initialize_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
+    // semadex: only where it has no value.
+    let problems = ide_diagnostics::cached_diagnostics(ctx.db, ctx.file);
+    let is_needed = problems.iter().any(|d| {
+        d.code == ide_diagnostics::DiagnosticCode::UninitializedVariable
+            && d.range.contains_inclusive(ctx.range.start())
+    });
+    if !is_needed {
+        return;
+    }
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
         return;
     };

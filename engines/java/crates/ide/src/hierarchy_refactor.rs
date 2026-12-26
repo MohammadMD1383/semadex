@@ -702,6 +702,19 @@ fn dependencies_of(
     let mut definitions = Vec::new();
     match &member.decl {
         ast::Member::MethodDecl(method) => {
+            // semadex: the object is one of the class above there.
+            let escapes = method.syntax().descendants().any(|n| {
+                n.kind() == SyntaxKind::THIS_EXPR
+                    && n.parent().is_none_or(|p| {
+                        !matches!(p.kind(), SyntaxKind::FIELD_ACCESS | SyntaxKind::METHOD_CALL)
+                    })
+            });
+            if escapes {
+                return Err(format!(
+                    "`{}` passes `this` on, which has another type in the class above",
+                    member.name
+                ));
+            }
             if let Some(body) = method.body() {
                 let Some(body_id) = sema.body_of(source.file, body.syntax()) else {
                     return Ok(Vec::new());
@@ -1019,13 +1032,33 @@ pub(crate) fn pull_up_edit(
             && (member.kind == HierarchyMemberKind::Method
                 || member.kind == HierarchyMemberKind::Field)
         {
-            for dependency in
-                dependencies_of(db, &source, target_class, &member, &members).map_err(fail)?
-            {
-                if seen.insert(dependency.id.clone()) {
-                    moving.push((dependency, false));
+            // semadex: what a member needs that is needed goes along too.
+            let mut open = vec![member.clone()];
+            while let Some(user) = open.pop() {
+                for dependency in
+                    dependencies_of(db, &source, target_class, &user, &members).map_err(fail)?
+                {
+                    if dependency.id != member.id && seen.insert(dependency.id.clone()) {
+                        open.push(dependency.clone());
+                        moving.push((dependency, false));
+                    }
                 }
             }
+        }
+        // semadex: the constructors that set such a field stay behind.
+        let blank = |member: &Member| match &member.decl {
+            ast::Member::FieldDecl(field) => {
+                has_modifier(&member.decl, SyntaxKind::FINAL_KW)
+                    && field.declarators().any(|d| d.initializer().is_none())
+            }
+            _ => false,
+        };
+        let left = moving.iter().map(|(member, _)| member).chain([&member]);
+        if let Some(field) = left.into_iter().find(|member| blank(member)) {
+            return Err(fail(format!(
+                "`{}` gets its value in a constructor, which stays where it is",
+                field.name
+            )));
         }
         if seen.insert(member.id.clone()) {
             moving.push((member, abstracted));

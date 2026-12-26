@@ -337,6 +337,55 @@ struct Flow {
     types: Vec<Ty>,
 }
 
+/// Whether a local variable has a value from its declaration. A loop or a pattern gives one too.
+fn has_initializer(root: &SyntaxNode, name: TextRange) -> bool {
+    let node = match root.covering_element(name) {
+        syntax::SyntaxElement::Node(node) => Some(node),
+        syntax::SyntaxElement::Token(token) => token.parent(),
+    };
+    let declarator = node
+        .iter()
+        .flat_map(|n| n.ancestors())
+        .find_map(ast::VariableDeclarator::cast);
+    declarator.is_none_or(|d| {
+        d.initializer().is_some()
+            || d.syntax()
+                .parent()
+                .is_none_or(|p| p.kind() != SyntaxKind::LOCAL_VAR_DECL)
+    })
+}
+
+/// Whether the selected statements give the variable a value before anything else uses it.
+fn is_written_first(root: &SyntaxNode, selection: TextRange, refs: &[Reference]) -> bool {
+    let inside = refs.iter().filter(|r| selection.contains_range(r.range));
+    let Some(first) = inside.clone().min_by_key(|r| r.range.start()) else {
+        return false;
+    };
+    let node = match root.covering_element(first.range) {
+        syntax::SyntaxElement::Node(node) => Some(node),
+        syntax::SyntaxElement::Token(token) => token.parent(),
+    };
+    let statement = node
+        .iter()
+        .flat_map(|n| n.ancestors())
+        .find(|n| n.kind() == SyntaxKind::EXPR_STMT);
+    let Some(statement) = statement else {
+        return false;
+    };
+    let assigned = statement
+        .children()
+        .find_map(ast::AssignExpr::cast)
+        .filter(|a| a.op_token().is_some_and(|t| t.text() == "="))
+        .and_then(|a| a.lhs());
+    let whole = statement.text_range();
+    let is_outermost = statement
+        .parent()
+        .is_some_and(|p| !selection.contains_range(p.text_range()) || p.text_range() == selection);
+    is_outermost
+        && assigned.is_some_and(|lhs| lhs.syntax().text_range() == first.range)
+        && inside.filter(|r| whole.contains_range(r.range)).count() == 1
+}
+
 fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) -> Option<Flow> {
     let body = ctx.sema.body_of(ctx.file, anchor)?;
     let infer = hir::infer(ctx.db, body);
@@ -372,11 +421,19 @@ fn analyze_flow(ctx: &AssistCtx<'_>, selection: TextRange, anchor: &SyntaxNode) 
         if data.ty.contains_unknown() || matches!(data.ty, Ty::Null | Ty::Intersection(_)) {
             return None;
         }
-        params.push((
-            data.decl_range.start(),
-            data.ty.display(ctx.db),
-            data.name.to_string(),
-        ));
+        // semadex: one that has no value before can't be passed.
+        let before = |r: &Reference| r.range.start() < selection.start();
+        let first_value = data.kind == LocalKind::Local
+            && !has_initializer(&ctx.root, data.decl_range)
+            && (!refs.iter().any(|r| before(r) && r.range != data.decl_range)
+                || is_written_first(&ctx.root, selection, &refs));
+        if !first_value {
+            params.push((
+                data.decl_range.start(),
+                data.ty.display(ctx.db),
+                data.name.to_string(),
+            ));
+        }
         types.push(data.ty.clone());
         let written_inside = refs.iter().filter(inside).any(|r| r.kind.is_write());
         if written_inside && used_after {
@@ -635,7 +692,20 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(selection) = trimmed_selection(ctx) else {
         return;
     };
-    let name = "extracted";
+    // semadex: a method with this name may be there already.
+    let taken: Vec<String> = ctx
+        .enclosing_class()
+        .and_then(|(class, _)| class_data(ctx.db, class))
+        .map_or_else(Vec::new, |data| {
+            data.methods.iter().map(|m| m.name.to_string()).collect()
+        });
+    let mut name = "extracted".to_owned();
+    let mut n = 2;
+    while taken.contains(&name) {
+        name = format!("extracted{n}");
+        n += 1;
+    }
+    let name = ctx.name.unwrap_or(&name);
 
     // 两种形态：选中若干条完整的语句，或选中一个表达式
     let covering = match ctx.root.covering_element(selection) {
@@ -687,9 +757,17 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         {
             return;
         }
+        // Nothing after a `throw` needs a value, unlike after a call.
+        let throws_away = statements
+            .last()
+            .is_some_and(|s| s.kind() == SyntaxKind::THROW_STMT);
+        if throws_away || assigns_final_field(ctx, &statements) {
+            return;
+        }
         let Some(flow) = analyze_flow(ctx, selection, first) else {
             return;
         };
+        let modifiers = extracted_modifiers(ctx, &callable, is_static);
 
         let args: Vec<&str> = flow.params.iter().map(|(_, name)| name.as_str()).collect();
         let call = format!("{name}({})", args.join(", "));
@@ -704,6 +782,12 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let stmt_indent = ctx.indent_at(selection.start());
         let selected = &ctx.text[usize::from(selection.start())..usize::from(selection.end())];
         let mut body = reindent(selected, &stmt_indent, &body_indent);
+        // semadex: a variable that gets its first value here.
+        if let Some((ty, var, false)) = &flow.output {
+            if !flow.params.iter().any(|(_, name)| name == var) {
+                body.insert_str(0, &format!("{body_indent}{ty} {var};\n"));
+            }
+        }
         if let Some(var) = tail {
             body.push_str(&format!("\n{body_indent}return {var};"));
         }
@@ -724,7 +808,7 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let type_params = used_type_params(&callable, &statements, &signature_types);
         let method = render_method(
             &method_indent,
-            is_static,
+            modifiers,
             type_params,
             &ret_ty,
             name,
@@ -738,12 +822,15 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         ];
         edits.extend(imports);
         edits.sort_by_key(|e| e.range.start());
-        out.push(ctx.assist(
-            "extract_method",
-            base_db::trs!("提取为方法", "Extract method"),
-            AssistKind::RefactorExtract,
-            edits,
-        ));
+        out.push(
+            ctx.assist(
+                "extract_method",
+                base_db::trs!("提取为方法", "Extract method"),
+                AssistKind::RefactorExtract,
+                edits,
+            )
+            .named(name),
+        );
         return;
     }
 
@@ -762,6 +849,9 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     {
         return;
     }
+    if assigns_final_field(ctx, &[expr.syntax().clone()]) {
+        return;
+    }
     let Some((callable, is_static, throws)) = enclosing_callable(expr.syntax()) else {
         return;
     };
@@ -778,6 +868,7 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(flow) = analyze_flow(ctx, selection, expr.syntax()) else {
         return;
     };
+    let modifiers = extracted_modifiers(ctx, &callable, is_static);
     // 表达式里声明的模式变量 / 被赋值的外部变量无法带出来
     if flow.output.is_some() {
         return;
@@ -802,7 +893,7 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let type_params = used_type_params(&callable, &nodes, &signature_types);
     let method = render_method(
         &method_indent,
-        is_static,
+        modifiers,
         type_params,
         &ret_ty,
         name,
@@ -816,12 +907,15 @@ pub(super) fn extract_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ];
     edits.extend(imports);
     edits.sort_by_key(|e| e.range.start());
-    out.push(ctx.assist(
-        "extract_method",
-        base_db::trs!("提取为方法", "Extract method"),
-        AssistKind::RefactorExtract,
-        edits,
-    ));
+    out.push(
+        ctx.assist(
+            "extract_method",
+            base_db::trs!("提取为方法", "Extract method"),
+            AssistKind::RefactorExtract,
+            edits,
+        )
+        .named(name),
+    );
 }
 
 /// 新方法签名里的类型按简单名写出：把需要的 import 并进 `imports`。有类型只能写全限定名时
@@ -843,10 +937,46 @@ fn add_signature_imports(
     true
 }
 
+/// semadex: only a constructor can do that.
+fn assigns_final_field(ctx: &AssistCtx<'_>, statements: &[SyntaxNode]) -> bool {
+    let all = statements.iter().flat_map(|n| n.descendants());
+    all.filter_map(ast::AssignExpr::cast).any(|assign| {
+        let name = assign.lhs().and_then(|lhs| match lhs {
+            ast::Expr::NameExpr(name) => name.name_ref(),
+            ast::Expr::FieldAccess(access) => access.name_ref(),
+            _ => None,
+        });
+        let field = name.and_then(|n| ctx.sema.classify_name_ref(ctx.file, &n));
+        let Some(Definition::Field(field)) = field else {
+            return false;
+        };
+        class_data(ctx.db, field.class)
+            .and_then(|data| data.fields.get(field.idx as usize).map(|f| f.flags))
+            .is_some_and(|flags| flags.is_final())
+    })
+}
+
+/// semadex: an interface can't hide a method before Java 9.
+fn extracted_modifiers(
+    ctx: &AssistCtx<'_>,
+    callable: &SyntaxNode,
+    is_static: bool,
+) -> &'static str {
+    let owner = callable.parent().and_then(|body| body.parent());
+    let is_open = owner.is_some_and(|n| n.kind() == SyntaxKind::INTERFACE_DECL)
+        && ide_diagnostics::language_level(ctx.db, ctx.file).is_some_and(|level| level < 9);
+    match (is_open, is_static) {
+        (false, true) => "private static",
+        (false, false) => "private",
+        (true, true) => "static",
+        (true, false) => "default",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_method(
     indent: &str,
-    is_static: bool,
+    modifiers: &str,
     type_params: Option<String>,
     ret_ty: &str,
     name: &str,
@@ -858,11 +988,6 @@ fn render_method(
         .iter()
         .map(|(ty, name)| format!("{ty} {name}"))
         .collect();
-    let modifiers = if is_static {
-        "private static"
-    } else {
-        "private"
-    };
     let type_params = type_params.map(|t| format!("{t} ")).unwrap_or_default();
     let throws = throws.map(|t| format!(" {t}")).unwrap_or_default();
     format!(
@@ -916,7 +1041,7 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     if data.is_interface() || (data.outer.is_some() && !data.flags.is_static()) {
         return;
     }
-    let name = "EXTRACTED";
+    let name = ctx.name.unwrap_or("EXTRACTED");
     if data.fields.iter().any(|f| f.name == name) {
         return;
     }
@@ -924,10 +1049,42 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         "private static final {ty} {name} = {};",
         expr.syntax().text()
     );
-    let Some(insert) = ctx.insert_members(&decl, &[vec![line]]) else {
+    let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, None);
+    // semadex: a static field can only use those above it, and a constant of an enum none.
+    let used_at = other_occurrences.iter().copied().chain([selection]);
+    let body = decl.body().map(|body| body.syntax().clone());
+    let members: Vec<SyntaxNode> = body
+        .iter()
+        .flat_map(|body| body.children())
+        .filter(|m| {
+            used_at
+                .clone()
+                .any(|used| m.text_range().contains_range(used))
+        })
+        .collect();
+    if members
+        .iter()
+        .any(|m| m.kind() == SyntaxKind::ENUM_CONSTANT)
+    {
+        return;
+    }
+    let first = members.iter().find(|m| {
+        matches!(
+            m.kind(),
+            SyntaxKind::FIELD_DECL | SyntaxKind::INITIALIZER_BLOCK
+        )
+    });
+    let insert = match first {
+        Some(first) => {
+            let start = first.text_range().start();
+            let indent = ctx.indent_at(start);
+            Some(TextEdit::insert(start, format!("{line}\n{indent}")))
+        }
+        None => ctx.insert_members(&decl, &[vec![line]]),
+    };
+    let Some(insert) = insert else {
         return;
     };
-    let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, None);
     // 常量名被同名的局部变量遮住的地方不能替换
     let shadowed = ctx
         .sema
@@ -952,24 +1109,30 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         edits.sort_by_key(|e| e.range.start());
         edits
     };
-    out.push(ctx.assist(
-        "extract_constant",
-        base_db::trs!("提取为常量", "Extract constant"),
-        AssistKind::RefactorExtract,
-        make_edits(false),
-    ));
+    out.push(
+        ctx.assist(
+            "extract_constant",
+            base_db::trs!("提取为常量", "Extract constant"),
+            AssistKind::RefactorExtract,
+            make_edits(false),
+        )
+        .named(name),
+    );
     let count = other_occurrences.len() + 1;
     if count > 1 && !shadowed {
-        out.push(ctx.assist(
-            "extract_constant",
-            base_db::tr!(
-                "提取为常量（替换全部 {} 处）",
-                "Extract constant (replace all {} occurrences)",
-                count
-            ),
-            AssistKind::RefactorExtract,
-            make_edits(true),
-        ));
+        out.push(
+            ctx.assist(
+                "extract_constant",
+                base_db::tr!(
+                    "提取为常量（替换全部 {} 处）",
+                    "Extract constant (replace all {} occurrences)",
+                    count
+                ),
+                AssistKind::RefactorExtract,
+                make_edits(true),
+            )
+            .named(name),
+        );
     }
 }
 
@@ -1084,6 +1247,7 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     }
 
     out.push(Assist {
+        new_name: None,
         id: "remove_unused_parameter",
         label: base_db::tr!(
             "删除未使用的形参 {param_name}",
@@ -1845,6 +2009,7 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             continue;
         }
         out.push(Assist {
+            new_name: None,
             id,
             label: label.to_owned(),
             kind: AssistKind::Refactor,
@@ -1921,6 +2086,7 @@ pub(super) fn pull_up_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             continue;
         }
         out.push(Assist {
+            new_name: None,
             id: "pull_up_method",
             label: base_db::tr!(
                 "把 {} 上移到 {}",
@@ -1987,6 +2153,13 @@ pub(super) fn anonymous_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(functional) = hir::functional_method(db, ctx.platform(), &ty) else {
         return;
     };
+    // semadex: a lambda can't implement a generic method.
+    let is_generic = class_data(db, functional.id.class)
+        .and_then(|data| data.methods.get(functional.id.idx as usize).cloned())
+        .is_some_and(|m| !m.type_params.is_empty());
+    if is_generic {
+        return;
+    }
     let matches_interface = class_data(db, functional.id.class)
         .and_then(|d| {
             d.methods

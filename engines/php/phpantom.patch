@@ -30,19 +30,817 @@ index f188934..8df6332 100644
          let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
          for span in call_sites {
              let position = offset_to_position(&content, span.start as usize);
+diff --git a/src/code_actions/create_from_use.rs b/src/code_actions/create_from_use.rs
+new file mode 100644
+index 0000000..1748a57
+--- /dev/null
++++ b/src/code_actions/create_from_use.rs
+@@ -0,0 +1,767 @@
++//! Create the class, method, property, constant or function that the code at the cursor uses and
++//! nothing declares.
++//!
++//! The new declaration takes its types from the values it is used with. A method or function
++//! that has to give something back throws until it is written, so a forgotten one can't pass for
++//! a finished one.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
++
++use mago_span::{HasSpan, Span};
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::extract_variable::path_to;
++use super::helpers::create_file_edit;
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
++use crate::names::{resolve_to_fqn, shorten_from_fqn};
++use crate::php_type::PhpType;
++use crate::resolution::FileLoaders;
++use crate::signature_render::detect_class_indent;
++use crate::text_position::{offset_to_position, position_to_byte_offset};
++use crate::type_engine::variable::iterable_elements::resolve_expression_type;
++use crate::types::{BackedEnumType, ClassInfo, ClassLikeKind, PhpVersion};
++
++/// A parameter of the new declaration.
++struct Param {
++    ty: Option<PhpType>,
++    name: String,
++    unpacked: bool,
++}
++
++/// What the result of a call is used for.
++enum Result_ {
++    Unused,
++    Type(PhpType),
++    Unknown,
++}
++
++enum Member {
++    Method { params: Vec<Param>, result: Result_ },
++    /// A type and an initial value.
++    Property { ty: Option<PhpType>, value: Option<&'static str> },
++    Constant,
++}
++
++/// The class a missing member belongs to.
++struct Receiver {
++    class: Arc<ClassInfo>,
++    /// The use is inside of the class itself, and says `$this`, `self` or `static`.
++    inside: bool,
++    /// The use says `parent` or `static`, which a subclass has a part in.
++    shared: bool,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum NewClass {
++    Class,
++    Exception,
++    Interface,
++    Trait,
++    Attribute,
++}
++
++struct Site<'a> {
++    backend: &'a Backend,
++    uri: &'a str,
++    content: &'a str,
++    loaders: &'a FileLoaders<'a>,
++    version: PhpVersion,
++    /// The cursor.
++    at: u32,
++}
++
++fn text_of(content: &str, span: Span) -> &str {
++    &content[span.start.offset as usize..span.end.offset as usize]
++}
++
++/// A type as it is written in a file: a class without a namespace needs its `\` in one.
++fn shorten(ty: &PhpType, use_map: &HashMap<String, String>, namespace: &Option<String>) -> String {
++    ty.resolve_names(&|name| {
++        let short = shorten_from_fqn(name, use_map, namespace);
++        let imported = use_map.values().any(|known| known.eq_ignore_ascii_case(name));
++        if namespace.is_some() && !imported && !name.contains('\\') && short == name {
++            format!("\\{name}")
++        } else {
++            short
++        }
++    })
++    .to_string()
++}
++
++fn holds(span: Span, at: u32) -> bool {
++    span.start.offset <= at && at <= span.end.offset
++}
++
++/// The types PHP can declare for a parameter or a property, in this version.
++fn declarable(ty: &PhpType, version: PhpVersion) -> Option<PhpType> {
++    let ty = ty.to_native_hint_typed()?;
++    let text = ty.to_string().to_ascii_lowercase();
++    let unions = (version.major, version.minor) >= (8, 0);
++    let nothing = ["null", "void", "never", "resource", "mixed", "static", "parent", "true", "false"];
++    if nothing.contains(&text.as_str())
++        || (!unions && (text.contains('|') || text.contains("mixed")))
++        || text.contains('&')
++        || text.contains("resource")
++        || text.split(['|', '?']).any(|part| part == "true" || part == "false" && !unions)
++    {
++        return None;
++    }
++    Some(ty)
++}
++
++/// A variable name for a value, without its `$`.
++fn name_of(value: &Expression<'_>, ty: Option<&PhpType>) -> String {
++    let lower_first = |name: &str| {
++        let mut chars = name.chars();
++        chars.next().map(|c| c.to_ascii_lowercase()).into_iter().chain(chars).collect::<String>()
++    };
++    let member = |selector: &ClassLikeMemberSelector<'_>| match selector {
++        ClassLikeMemberSelector::Identifier(name) => Some(bytes_to_str(name.value).to_string()),
++        _ => None,
++    };
++    let named = match value {
++        Expression::Variable(Variable::Direct(var)) => {
++            Some(bytes_to_str(var.name).trim_start_matches('$').to_string()).filter(|name| name != "this")
++        }
++        Expression::Access(Access::Property(access)) => member(&access.property),
++        Expression::Access(Access::StaticProperty(access)) => match &access.property {
++            Variable::Direct(var) => Some(bytes_to_str(var.name).trim_start_matches('$').to_string()),
++            _ => None,
++        },
++        Expression::Call(Call::Method(call)) => member(&call.method).map(|name| {
++            match name.strip_prefix("get") {
++                Some(rest) if rest.starts_with(|c: char| c.is_ascii_uppercase()) => lower_first(rest),
++                _ => name,
++            }
++        }),
++        _ => None,
++    };
++    named.unwrap_or_else(|| {
++        let text = ty.map(ToString::to_string).unwrap_or_default();
++        let text = text.trim_start_matches('?');
++        let short = text.rsplit('\\').next().unwrap_or_default();
++        match short {
++            _ if text.contains('|') => "value".into(),
++            "int" | "float" => "number".into(),
++            "string" => "text".into(),
++            "bool" => "flag".into(),
++            "array" | "iterable" => "items".into(),
++            "callable" | "Closure" => "callback".into(),
++            "" | "object" | "self" => "value".into(),
++            name => lower_first(name),
++        }
++    })
++}
++
++impl Site<'_> {
++    fn type_of(&self, value: &Expression<'_>) -> Option<PhpType> {
++        let ctx = self.loaders.var_ctx_at(self.content, value.span().start.offset);
++        let loader = self.loaders.resolved_class_loader();
++        let ty = resolve_expression_type(value, &ctx)?;
++        Some(ty.resolve_names(&|name: &str| match loader(Fqn::new(name)) {
++            Some(class) => class.fqn().to_string(),
++            None => name.trim_start_matches('\\').to_string(),
++        }))
++    }
++
++    fn params(&self, list: &ArgumentList<'_>) -> Vec<Param> {
++        let mut seen = HashSet::new();
++        list.arguments
++            .iter()
++            .map(|argument| {
++                let value = argument.value();
++                let found = self.type_of(value);
++                let ty = found.as_ref().and_then(|ty| declarable(ty, self.version));
++                let unpacked = matches!(argument, Argument::Positional(p) if p.ellipsis.is_some());
++                let base = match argument {
++                    Argument::Named(named) => bytes_to_str(named.name.value).to_string(),
++                    _ => name_of(value, ty.as_ref()),
++                };
++                let name = super::naming::deduplicate_name(&base, "", |name| seen.contains(name));
++                seen.insert(name.clone());
++                Param { ty: if unpacked { None } else { ty }, name, unpacked }
++            })
++            .collect()
++    }
++
++    /// What the call `path` ends with is used for.
++    fn result(&self, path: &[Node<'_, '_>]) -> Result_ {
++        let mut at = path.len();
++        while at > 0 {
++            at -= 1;
++            match path[at] {
++                Node::Call(_)
++                | Node::Expression(_)
++                | Node::Parenthesized(_)
++                | Node::MethodCall(_)
++                | Node::NullSafeMethodCall(_)
++                | Node::StaticMethodCall(_)
++                | Node::FunctionCall(_) => {}
++                Node::ExpressionStatement(_) => return Result_::Unused,
++                Node::Return(_) => {
++                    let hint = path[..at].iter().rev().find_map(|node| match node {
++                        Node::Function(f) => Some(f.return_type_hint.as_ref()),
++                        Node::Method(m) => Some(m.return_type_hint.as_ref()),
++                        Node::Closure(c) => Some(c.return_type_hint.as_ref()),
++                        _ => None,
++                    });
++                    let Some(Some(hint)) = hint else { return Result_::Unknown };
++                    let text = text_of(self.content, hint.hint.span());
++                    // `self` and `static` mean another class there.
++                    if ["self", "static", "parent"].iter().any(|t| text.to_ascii_lowercase().contains(t)) {
++                        return Result_::Unknown;
++                    }
++                    let ctx = self.backend.file_context_at(self.uri, hint.span().start.offset);
++                    let ty = PhpType::parse(text)
++                        .resolve_names(&|name| resolve_to_fqn(name, &ctx.use_map, &ctx.namespace));
++                    return Result_::Type(ty);
++                }
++                Node::UnaryPrefix(unary) if matches!(unary.operator, UnaryPrefixOperator::Not(_)) => {
++                    return Result_::Type(PhpType::bool());
++                }
++                Node::Foreach(_) => return Result_::Type(PhpType::parse("iterable")),
++                Node::If(_) | Node::While(_) => return Result_::Type(PhpType::bool()),
++                _ => return Result_::Unknown,
++            }
++        }
++        Result_::Unknown
++    }
++
++    fn class(&self, name: &str) -> Option<Arc<ClassInfo>> {
++        let loader = self.loaders.resolved_class_loader();
++        loader(Fqn::new(name))
++    }
++
++    /// The class an object is of, when it can only be one.
++    fn receiver(&self, object: &Expression<'_>) -> Option<Receiver> {
++        let own = self.backend.class_at_offset(self.uri, object.span().start.offset);
++        if let Expression::Variable(Variable::Direct(var)) = object
++            && var.name == b"$this"
++        {
++            return Some(Receiver { class: own?, inside: true, shared: false });
++        }
++        let ty = self.type_of(object)?;
++        let ty = ty.non_null_type().unwrap_or(ty);
++        let names = ty.top_level_class_names();
++        let [name] = names.as_slice() else { return None };
++        if ty.to_string().contains('|') {
++            return None;
++        }
++        let class = self.class(name)?;
++        let inside = own.is_some_and(|own| own.fqn() == class.fqn());
++        Some(Receiver { class, inside, shared: false })
++    }
++
++    /// The class before a `::`.
++    fn static_receiver(&self, class: &Expression<'_>) -> Option<Receiver> {
++        let own = self.backend.class_at_offset(self.uri, class.span().start.offset);
++        match class {
++            Expression::Self_(_) => Some(Receiver { class: own?, inside: true, shared: false }),
++            Expression::Static(_) => Some(Receiver { class: own?, inside: true, shared: true }),
++            Expression::Parent(_) => {
++                Some(Receiver { class: self.class(own?.parent_class.as_ref()?)?, inside: false, shared: true })
++            }
++            Expression::Identifier(name) => {
++                let class = self.class(&self.fqn(name))?;
++                let inside = own.is_some_and(|own| own.fqn() == class.fqn());
++                Some(Receiver { class, inside, shared: false })
++            }
++            _ => None,
++        }
++    }
++
++    fn fqn(&self, name: &Identifier<'_>) -> String {
++        let ctx = self.backend.file_context_at(self.uri, name.span().start.offset);
++        resolve_to_fqn(bytes_to_str(name.value()), &ctx.use_map, &ctx.namespace)
++    }
++
++    /// Declares `member` in the class, unless it exists, may exist, or can't be there.
++    fn member(&self, to: &Receiver, name: &str, member: Member, is_static: bool) -> Option<(String, WorkspaceEdit)> {
++        let class = &to.class;
++        let loader = self.loaders.resolved_class_loader();
++        let full = crate::virtual_members::resolve_class_fully_cached(class, loader, &self.backend.resolved_class_cache);
++        // A parent that isn't known may declare it.
++        if !crate::inheritance::ancestry::ancestors_load(class, loader) {
++            return None;
++        }
++        let magic = |names: &[&str]| names.iter().any(|name| full.get_method_ci(name).is_some());
++        let taken = match member {
++            Member::Method { .. } => {
++                full.get_method_ci(name).is_some() || magic(if is_static { &["__callStatic", "__call"] } else { &["__call"] })
++            }
++            Member::Property { .. } => full.get_property(name).is_some() || (!is_static && magic(&["__get", "__set"])),
++            Member::Constant => full.get_constant(name).is_some(),
++        };
++        if taken {
++            return None;
++        }
++        let kind = class.kind;
++        let fits = match member {
++            Member::Method { .. } => true,
++            Member::Property { .. } => {
++                matches!(kind, ClassLikeKind::Class | ClassLikeKind::Trait) && !class.is_readonly
++            }
++            Member::Constant => kind != ClassLikeKind::Trait || (self.version.major, self.version.minor) >= (8, 2),
++        };
++        if !fits {
++            return None;
++        }
++        let target_uri = match self.backend.class_at_offset(self.uri, class.keyword_offset) {
++            Some(own) if own.fqn() == class.fqn() => self.uri.to_string(),
++            _ => self.backend.find_class_file_uri(&class.fqn(), self.uri)?,
++        };
++        if !self.backend.is_editable_uri(&target_uri) {
++            return None;
++        }
++        let content = self.backend.get_file_content(&target_uri)?;
++        let ctx = self.backend.file_context_at(&target_uri, class.start_offset);
++        let indent = detect_class_indent(&content, class);
++        let short = |ty: &PhpType| {
++            shorten(ty, &ctx.use_map, &ctx.namespace)
++        };
++        let visibility = match (to.inside, to.shared) {
++            _ if kind == ClassLikeKind::Interface => "public",
++            (_, true) => "protected",
++            (true, _) => "private",
++            _ => "public",
++        };
++        let fixed = if is_static { "static " } else { "" };
++        let is_case = matches!(member, Member::Constant) && kind == ClassLikeKind::Enum;
++        let (title, text) = match &member {
++            Member::Method { params, result } => {
++                let (head, body) = function_text(name, params, result, self.version, &short);
++                let body = match kind {
++                    ClassLikeKind::Interface => ";".to_string(),
++                    _ => format!("\n{indent}{{\n{}{indent}}}", body.map(|b| format!("{indent}{indent}{b}\n")).unwrap_or_default()),
++                };
++                ("method", format!("{indent}{visibility} {fixed}{head}{body}"))
++            }
++            Member::Property { ty, value } => {
++                let ty = ty.as_ref().map(|ty| format!("{} ", short(ty))).unwrap_or_default();
++                let value = value.map(|v| format!(" = {v}")).unwrap_or_default();
++                ("property", format!("{indent}{visibility} {fixed}{ty}${name}{value};"))
++            }
++            Member::Constant if is_case => {
++                let value = match class.backed_type {
++                    None => String::new(),
++                    Some(BackedEnumType::String) => format!(" = '{}'", name.to_lowercase()),
++                    // Which number is free, and what it means, only the author knows.
++                    Some(_) => return None,
++                };
++                ("case", format!("{indent}case {name}{value};"))
++            }
++            Member::Constant => ("constant", format!("{indent}{visibility} const {name} = null;")),
++        };
++        let edit = crate::parser::with_parsed_program(&content, "create_from_use", |program, content| {
++            insertion(program, content, class, &member, is_case, &text)
++        })?;
++        let sigil = if matches!(member, Member::Property { .. }) { "$" } else { "" };
++        let note = if title == "constant" { ", with the value null" } else { "" };
++        Some((
++            format!("Create {title} '{sigil}{name}' in {}{note}", class.name),
++            super::single_file_edit(target_uri.parse().ok()?, vec![edit]),
++        ))
++    }
++
++    /// Declares a class of this name in the file where it is looked for.
++    fn new_class(&self, fqn: &str, kind: NewClass, params: Vec<Param>) -> Option<(String, WorkspaceEdit)> {
++        let fqn = fqn.trim_start_matches('\\');
++        if self.class(fqn).is_some() || !self.backend.caps().file_create {
++            return None;
++        }
++        let here = crate::util::uri_to_path(self.uri)?;
++        let (space, name) = fqn.rsplit_once('\\').map_or((None, fqn), |(space, name)| (Some(space), name));
++        let root = self.backend.workspace_root().read().clone()?;
++        let mapped = {
++            let mappings = self.backend.psr4_mappings().read();
++            crate::composer::psr4_path_for_class(&mappings, &root, fqn)
++        };
++        // Without a PSR-4 place, a class of the same namespace goes beside this file.
++        let own = self.backend.file_context_at(self.uri, self.at).namespace.clone();
++        let path = match mapped {
++            Some(path) => path,
++            None if own.as_deref() == space => here.parent()?.join(format!("{name}.php")),
++            None => return None,
++        };
++        let uri = crate::util::path_to_uri(&path);
++        if path.exists() || !self.backend.is_editable_uri(&uri) {
++            return None;
++        }
++        let strict = super::create_test::has_strict_types(self.content);
++        let space_of = space.map(str::to_string);
++        let short = |ty: &PhpType| {
++            shorten(ty, &Default::default(), &space_of)
++        };
++        let (word, before, after) = match kind {
++            NewClass::Class => ("class", "", ""),
++            NewClass::Exception => ("class", "", " extends \\RuntimeException"),
++            NewClass::Interface => ("interface", "", ""),
++            NewClass::Trait => ("trait", "", ""),
++            NewClass::Attribute => ("class", "#[\\Attribute]\n", ""),
++        };
++        // An exception takes the arguments of its parent.
++        let body = if params.is_empty() || !matches!(kind, NewClass::Class | NewClass::Attribute) {
++            String::new()
++        } else {
++            let (head, _) = function_text("__construct", &params, &Result_::Unknown, self.version, &short);
++            format!("    public {head}\n    {{\n    }}\n")
++        };
++        let text = format!(
++            "<?php\n\n{}{}{before}{word} {name}{after}\n{{\n{body}}}\n",
++            if strict { "declare(strict_types=1);\n\n" } else { "" },
++            space.map(|space| format!("namespace {space};\n\n")).unwrap_or_default(),
++        );
++        Some((format!("Create {word} '{name}'"), create_file_edit(uri.parse().ok()?, text, Vec::new())))
++    }
++
++    /// Declares a function after the statement that calls it.
++    fn new_function(&self, path: &[Node<'_, '_>], call: &FunctionCall<'_>) -> Option<(String, WorkspaceEdit)> {
++        let Expression::Identifier(id) = call.function else { return None };
++        let written = bytes_to_str(id.value());
++        let ctx = self.backend.file_context_at(self.uri, id.span().start.offset);
++        let short_name = written.rsplit('\\').next()?;
++        let own = match &ctx.namespace {
++            Some(space) => format!("{space}\\{short_name}"),
++            None => short_name.to_string(),
++        };
++        // A name of another namespace belongs to another file.
++        if written.contains('\\') && resolve_to_fqn(written, &ctx.use_map, &ctx.namespace) != own
++            || self.backend.find_or_load_function(&[&own, short_name]).is_some()
++            || !self.backend.is_editable_uri(self.uri)
++        {
++            return None;
++        }
++        // Its place is after the outermost statement that isn't the namespace.
++        let list = path.iter().rposition(|n| matches!(n, Node::Namespace(_) | Node::Program(_)))?;
++        let after = path[list + 1..].iter().find(|n| matches!(n, Node::Statement(_)))?.span();
++        let short = |ty: &PhpType| {
++            shorten(ty, &ctx.use_map, &ctx.namespace)
++        };
++        let (head, body) =
++            function_text(short_name, &self.params(&call.argument_list), &self.result(path), self.version, &short);
++        let body = body.map(|b| format!("    {b}\n")).unwrap_or_default();
++        let at = offset_to_position(self.content, after.end.offset as usize);
++        let edit = TextEdit { range: Range::new(at, at), new_text: format!("\n\n{head}\n{{\n{body}}}") };
++        Some((
++            format!("Create function '{short_name}'"),
++            super::single_file_edit(self.uri.parse().ok()?, vec![edit]),
++        ))
++    }
++
++    /// The property an assignment, a counter or an array write needs.
++    fn property(&self, path: &[Node<'_, '_>], access: Span, inside: bool) -> Member {
++        let mut appended = false;
++        let mut plain = Member::Property { ty: None, value: None };
++        for node in path.iter().rev() {
++            match node {
++                Node::Expression(_) | Node::Access(_) | Node::PropertyAccess(_) | Node::StaticPropertyAccess(_) => {}
++                Node::ArrayAppend(append) if holds(append.array.span(), access.start.offset) => appended = true,
++                Node::ArrayAccess(element) if holds(element.array.span(), access.start.offset) => appended = true,
++                Node::Assignment(assignment) if holds(assignment.lhs.span(), access.start.offset) => {
++                    if appended {
++                        return Member::Property { ty: Some(PhpType::array()), value: Some("[]") };
++                    }
++                    let AssignmentOperator::Assign(_) = assignment.operator else {
++                        let (ty, value) = match assignment.operator {
++                            AssignmentOperator::Concat(_) => ("string", "''"),
++                            AssignmentOperator::Addition(_) | AssignmentOperator::Subtraction(_) => match self
++                                .type_of(assignment.rhs)
++                                .and_then(|ty| ty.to_native_hint())
++                                .as_deref()
++                            {
++                                Some("float") => ("float", "0.0"),
++                                Some("int") => ("int", "0"),
++                                _ => return plain,
++                            },
++                            _ => return plain,
++                        };
++                        return Member::Property { ty: Some(PhpType::parse(ty)), value: Some(value) };
++                    };
++                    let Some(ty) = self
++                        .type_of(assignment.rhs)
++                        .and_then(|ty| declarable(&ty, self.version))
++                        // PHP knows it for parameters only.
++                        .filter(|ty| !ty.to_string().contains("callable"))
++                    else {
++                        return plain;
++                    };
++                    let in_constructor = inside
++                        && path.iter().any(|node| {
++                            matches!(node, Node::Method(m) if m.name.value.eq_ignore_ascii_case(b"__construct"))
++                        });
++                    // Read before that assignment, a typed property without a value is an error.
++                    if in_constructor {
++                        return Member::Property { ty: Some(ty), value: None };
++                    }
++                    return Member::Property { ty: Some(ty.or_null()), value: Some("null") };
++                }
++                Node::UnaryPostfix(_) => {
++                    return Member::Property { ty: Some(PhpType::int()), value: Some("0") };
++                }
++                Node::UnaryPrefix(unary)
++                    if matches!(
++                        unary.operator,
++                        UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_)
++                    ) =>
++                {
++                    return Member::Property { ty: Some(PhpType::int()), value: Some("0") };
++                }
++                Node::Foreach(each) if holds(each.expression.span(), access.start.offset) => {
++                    plain = Member::Property { ty: Some(PhpType::array()), value: Some("[]") };
++                    return plain;
++                }
++                _ => return plain,
++            }
++        }
++        plain
++    }
++
++    fn create(&self, program: &Program<'_>) -> Option<(String, WorkspaceEdit)> {
++        let at = self.at;
++        let mut path = path_to(program, (at, at));
++        // A name that ends where the next token starts.
++        if at > 0 && !self.content[at as usize..].starts_with(|c: char| c == '_' || c == '$' || c == '\\' || c.is_alphanumeric()) {
++            path = path_to(program, (at - 1, at));
++        }
++        let on = |selector: &ClassLikeMemberSelector<'_>| match selector {
++            ClassLikeMemberSelector::Identifier(name) if holds(name.span, at) => {
++                Some(bytes_to_str(name.value).to_string())
++            }
++            _ => None,
++        };
++        for i in (0..path.len()).rev() {
++            let up_to = &path[..=i];
++            match path[i] {
++                Node::MethodCall(call) => {
++                    let name = on(&call.method)?;
++                    let member = Member::Method { params: self.params(&call.argument_list), result: self.result(up_to) };
++                    return self.member(&self.receiver(call.object)?, &name, member, false);
++                }
++                Node::NullSafeMethodCall(call) => {
++                    let name = on(&call.method)?;
++                    let member = Member::Method { params: self.params(&call.argument_list), result: self.result(up_to) };
++                    return self.member(&self.receiver(call.object)?, &name, member, false);
++                }
++                Node::StaticMethodCall(call) if holds(call.method.span(), at) => {
++                    let name = on(&call.method)?;
++                    let member = Member::Method { params: self.params(&call.argument_list), result: self.result(up_to) };
++                    let to = self.static_receiver(call.class)?;
++                    let in_static = path.iter().any(|node| {
++                        matches!(node, Node::Method(m) if m.modifiers.iter().any(|m| m.is_static()))
++                    });
++                    return self.member(&to, &name, member, in_static || !matches!(call.class, Expression::Parent(_)));
++                }
++                Node::PropertyAccess(access) => {
++                    let name = on(&access.property)?;
++                    let to = self.receiver(access.object)?;
++                    let member = self.property(up_to, access.span(), to.inside);
++                    return self.member(&to, &name, member, false);
++                }
++                Node::NullSafePropertyAccess(access) => {
++                    let name = on(&access.property)?;
++                    let member = Member::Property { ty: None, value: None };
++                    return self.member(&self.receiver(access.object)?, &name, member, false);
++                }
++                Node::StaticPropertyAccess(access) if holds(access.property.span(), at) => {
++                    let Variable::Direct(var) = &access.property else { return None };
++                    let name = bytes_to_str(var.name).trim_start_matches('$').to_string();
++                    let to = self.static_receiver(access.class)?;
++                    let member = self.property(up_to, access.span(), false);
++                    return self.member(&to, &name, member, true);
++                }
++                Node::ClassConstantAccess(access) if holds(access.constant.span(), at) => {
++                    let ClassLikeConstantSelector::Identifier(name) = &access.constant else { return None };
++                    let name = bytes_to_str(name.value);
++                    if name.eq_ignore_ascii_case("class") {
++                        return None;
++                    }
++                    return self.member(&self.static_receiver(access.class)?, name, Member::Constant, false);
++                }
++                Node::FunctionCall(call) if holds(call.function.span(), at) => {
++                    return self.new_function(up_to, call);
++                }
++                Node::Identifier(id) => {
++                    // The name of a function is one too.
++                    let Some((kind, params)) = self.class_use(&path[..i], id) else { continue };
++                    return self.new_class(&self.fqn(id), kind, params);
++                }
++                Node::Statement(_) | Node::ClassLikeMember(_) | Node::Argument(_) => return None,
++                _ => {}
++            }
++        }
++        None
++    }
++
++    /// What a class name stands for where it is used, and what it is created with.
++    fn class_use(&self, path: &[Node<'_, '_>], id: &Identifier<'_>) -> Option<(NewClass, Vec<Param>)> {
++        let class = |kind| Some((kind, Vec::new()));
++        let is_it = |e: &Expression<'_>| e.span() == id.span();
++        for (i, node) in path.iter().enumerate().rev() {
++            match node {
++                Node::Expression(_) | Node::Hint(_) | Node::NullableHint(_) | Node::UnionHint(_) => {}
++                Node::Instantiation(new) if is_it(new.class) => {
++                    let thrown = path[..i].iter().rev().find(|n| !matches!(n, Node::Expression(_)));
++                    if matches!(thrown, Some(Node::Throw(_))) {
++                        return class(NewClass::Exception);
++                    }
++                    let params = new.argument_list.as_ref().map(|list| self.params(list));
++                    return Some((NewClass::Class, params.unwrap_or_default()));
++                }
++                Node::TryCatchClause(_) => return class(NewClass::Exception),
++                Node::Implements(_) => return class(NewClass::Interface),
++                Node::Extends(_) => {
++                    let interface = path[..i].iter().rev().find_map(|n| match n {
++                        Node::Interface(_) => Some(true),
++                        Node::Class(_) | Node::AnonymousClass(_) => Some(false),
++                        _ => None,
++                    });
++                    return class(if interface? { NewClass::Interface } else { NewClass::Class });
++                }
++                Node::TraitUse(_) => return class(NewClass::Trait),
++                Node::Attribute(_) => return class(NewClass::Attribute),
++                Node::StaticMethodCall(call) if is_it(call.class) => return class(NewClass::Class),
++                Node::StaticPropertyAccess(access) if is_it(access.class) => return class(NewClass::Class),
++                Node::ClassConstantAccess(access) if is_it(access.class) => return class(NewClass::Class),
++                Node::Binary(binary) if binary.operator.is_instanceof() && is_it(binary.rhs) => {
++                    return class(NewClass::Class);
++                }
++                Node::FunctionLikeParameter(_) | Node::FunctionLikeReturnTypeHint(_) | Node::PlainProperty(_) => {
++                    return class(NewClass::Class);
++                }
++                _ => return None,
++            }
++        }
++        None
++    }
++}
++
++/// `function name(…): type`, and the statement its body needs.
++fn function_text(
++    name: &str,
++    params: &[Param],
++    result: &Result_,
++    version: PhpVersion,
++    short: &dyn Fn(&PhpType) -> String,
++) -> (String, Option<&'static str>) {
++    let params: Vec<String> = params
++        .iter()
++        .map(|p| {
++            let ty = p.ty.as_ref().map(|ty| format!("{} ", short(ty))).unwrap_or_default();
++            format!("{ty}{}${}", if p.unpacked { "..." } else { "" }, p.name)
++        })
++        .collect();
++    let (returns, body) = match result {
++        _ if name == "__construct" => (String::new(), None),
++        Result_::Unused => (": void".to_string(), None),
++        Result_::Type(ty) => {
++            let known = declarable(ty, version).map(|ty| format!(": {}", short(&ty)));
++            (known.unwrap_or_default(), Some("throw new \\LogicException('Not implemented yet');"))
++        }
++        Result_::Unknown => (String::new(), Some("throw new \\LogicException('Not implemented yet');")),
++    };
++    (format!("function {name}({}){returns}", params.join(", ")), body)
++}
++
++/// Where the new member goes: a method at the end, the rest after the last of their kind.
++fn insertion(
++    program: &Program<'_>,
++    content: &str,
++    class: &ClassInfo,
++    member: &Member,
++    is_case: bool,
++    text: &str,
++) -> Option<TextEdit> {
++    let path = path_to(program, (class.end_offset - 1, class.end_offset));
++    let (open, members, close) = path.iter().rev().find_map(|node| match node {
++        Node::Class(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::AnonymousClass(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::Interface(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::Trait(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        Node::Enum(c) => Some((c.left_brace, &c.members, c.right_brace)),
++        _ => None,
++    })?;
++    let edit = |from: usize, to: usize, text: String| {
++        let range = Range::new(offset_to_position(content, from), offset_to_position(content, to));
++        Some(TextEdit { range, new_text: text })
++    };
++    let (open, close) = (open.end.offset as usize, close.start.offset as usize);
++    let ends_at = |wanted: &dyn Fn(&ClassLikeMember<'_>) -> bool| {
++        members.iter().filter(|m| wanted(m)).last().map(|m| m.span().end.offset as usize)
++    };
++    let is_property = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::Property(_));
++    let is_constant = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::Constant(_));
++    let is_enum_case = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::EnumCase(_));
++    let is_trait_use = |m: &ClassLikeMember<'_>| matches!(m, ClassLikeMember::TraitUse(_));
++    let (beside, before) = match member {
++        // After the last member and what is written behind it.
++        Member::Method { .. } => (None, ends_at(&|_| true)),
++        Member::Property { .. } => (ends_at(&is_property), ends_at(&is_constant).max(ends_at(&is_trait_use))),
++        Member::Constant if is_case => (ends_at(&is_enum_case), None),
++        Member::Constant => (ends_at(&is_constant), ends_at(&is_enum_case).max(ends_at(&is_trait_use))),
++    };
++    // A comment behind a member stays with it.
++    let line_end = |at: usize| {
++        let line = content[at..close].lines().next().unwrap_or("");
++        let rest = line.trim();
++        if rest.starts_with("//") || rest.starts_with('#') || (rest.starts_with("/*") && rest.ends_with("*/")) {
++            at + line.trim_end().len()
++        } else {
++            at
++        }
++    };
++    let gap = |at: usize| if content[at..close].trim().is_empty() { "" } else { "\n" };
++    // The closing brace goes to a line of its own.
++    let closing = |at: usize| if content[at..close].contains('\n') { "" } else { "\n" };
++    if members.is_empty() && content[open..close].trim().is_empty() {
++        let line = content[..close].rfind('\n').map_or(0, |i| i + 1);
++        let margin: String = content[line..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
++        return edit(open, close, format!("\n{text}\n{margin}"));
++    }
++    if let Some(at) = beside.map(line_end) {
++        return edit(at, at, format!("\n{text}{}", closing(at)));
++    }
++    if let Some(at) = before.map(line_end) {
++        return edit(at, at, format!("\n\n{text}{}", closing(at)));
++    }
++    edit(open, open, format!("\n{text}{}", gap(open)))
++}
++
++impl Backend {
++    pub(crate) fn collect_create_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        let at = position_to_byte_offset(content, params.range.start) as u32;
++        let end = position_to_byte_offset(content, params.range.end);
++        // A selection of more than a name asks for something else.
++        let name = |c: char| c == '_' || c == '$' || c == '\\' || c.is_alphanumeric();
++        if !content[at as usize..end].chars().all(name) {
++            return;
++        }
++        let ctx = self.file_context(uri);
++        let _parse_guard = crate::parser::with_parse_cache(content);
++        let loaders = self.file_loaders(&ctx);
++        let site = Site { backend: self, uri, content, loaders: &loaders, version: self.php_version(), at };
++        let created = crate::parser::with_parsed_program(content, "create_from_use", |program, _| {
++            if !program.errors.is_empty() {
++                return None;
++            }
++            site.create(program)
++        });
++        if let Some((title, edit)) = created {
++            out.push(CodeActionResponse::CodeAction(CodeAction {
++                title,
++                kind: Some(CodeActionKind::QuickFix),
++                edit: Some(edit),
++                ..CodeAction::default()
++            }));
++        }
++    }
++}
+diff --git a/src/code_actions/create_test.rs b/src/code_actions/create_test.rs
+index d2f13b9..3a6325a 100644
+--- a/src/code_actions/create_test.rs
++++ b/src/code_actions/create_test.rs
+@@ -226,7 +226,7 @@ fn base_test_case(backend: &Backend, test_root: &Path, test_path: &Path) -> Opti
+ }
+ 
+ /// Whether `content` declares `strict_types=1`, which the test then does too.
+-fn has_strict_types(content: &str) -> bool {
++pub(super) fn has_strict_types(content: &str) -> bool {
+     content.split("declare").skip(1).take(3).any(|rest| {
+         let compact: String = rest
+             .chars()
 diff --git a/src/code_actions/dispatch.rs b/src/code_actions/dispatch.rs
-index 9927ce0..4eb5fca 100644
+index 9927ce0..2ec5270 100644
 --- a/src/code_actions/dispatch.rs
 +++ b/src/code_actions/dispatch.rs
-@@ -163,6 +163,8 @@ static COLLECTORS: &[Collector] = &[
+@@ -163,6 +163,9 @@ static COLLECTORS: &[Collector] = &[
          &["quickfix", "refactor.rewrite"],
          Backend::collect_remove_parameter_actions,
      ),
++    skip_in_template(QUICKFIX, Backend::collect_create_actions),
 +    skip_in_template(REWRITE, Backend::collect_delete_actions),
 +    skip_in_template(REFACTOR, Backend::collect_override_actions),
      offer(REWRITE, Backend::collect_generate_constructor_actions),
      offer(REFACTOR, Backend::collect_generate_getter_setter_actions),
      offer(REFACTOR, Backend::collect_generate_property_hook_actions),
+@@ -172,6 +175,10 @@ static COLLECTORS: &[Collector] = &[
+     offer(INLINE, Backend::collect_inline_variable_actions),
+     skip_in_template(INLINE, Backend::collect_inline_method_actions),
+     skip_in_template(MOVE, Backend::collect_pull_up_method_actions),
++    skip_in_template(MOVE, Backend::collect_push_down_actions),
++    skip_in_template(MOVE, Backend::collect_move_member_actions),
++    skip_in_template(REWRITE, Backend::collect_make_static_actions),
++    skip_in_template(EXTRACT, Backend::collect_introduce_parameter_actions),
+     offer(
+         EXTRACT,
+         Backend::collect_convert_to_instance_variable_actions,
 diff --git a/src/code_actions/extract_constant.rs b/src/code_actions/extract_constant.rs
 index af51621..930dac6 100644
 --- a/src/code_actions/extract_constant.rs
@@ -2771,11 +3569,475 @@ index fe24d82..79b4f68 100644
      let is_whole = |expr: &Expression<'_>| {
          let s = expr.span();
          (s.start.offset, s.end.offset) == span
+diff --git a/src/code_actions/introduce_parameter.rs b/src/code_actions/introduce_parameter.rs
+new file mode 100644
+index 0000000..f62040d
+--- /dev/null
++++ b/src/code_actions/introduce_parameter.rs
+@@ -0,0 +1,231 @@
++//! **Introduce parameter** (`semadex.introduceParameter`): a constant value in a body becomes the
++//! default of a new last parameter, so every call goes on as it did.
++
++use mago_span::HasSpan;
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::cursor_context::FunctionLike;
++use super::extract_variable::path_to;
++use super::remove_parameter::signature;
++use super::{CodeActionData, make_code_action_data, selected_byte_range};
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::parser::with_parsed_program;
++use crate::text_position::byte_range_to_lsp_range;
++
++pub(super) const INTRODUCE_PARAMETER: &str = "semadex.introduceParameter";
++const STALE: &str = "the code changed since this was offered";
++
++struct Site {
++    name_start: usize,
++    suggested: String,
++    hint: Option<&'static str>,
++    value: String,
++    range: (usize, usize),
++    /// What it says depends on the class it is in.
++    of_class: bool,
++}
++
++/// The native type of a value that says it, or `None`. `Err` when it is no constant value.
++fn constant_type(value: &Expression<'_>, of_class: &mut bool) -> Result<Option<&'static str>, ()> {
++    let mut all = |values: &[&Expression<'_>]| values.iter().try_for_each(|v| constant_type(v, of_class).map(drop));
++    match value {
++        Expression::Literal(literal) => Ok(match literal {
++            Literal::String(_) => Some("string"),
++            Literal::Integer(_) => Some("int"),
++            Literal::Float(_) => Some("float"),
++            Literal::True(_) | Literal::False(_) => Some("bool"),
++            Literal::Null(_) => None,
++        }),
++        Expression::Parenthesized(p) => constant_type(p.expression, of_class),
++        Expression::ConstantAccess(_) => Ok(None),
++        Expression::Access(Access::ClassConstant(access)) => {
++            match access.class {
++                Expression::Identifier(_) => {}
++                Expression::Self_(_) => *of_class = true,
++                _ => return Err(()),
++            }
++            let ClassLikeConstantSelector::Identifier(name) = &access.constant else { return Err(()) };
++            Ok(bytes_to_str(name.value).eq_ignore_ascii_case("class").then_some("string"))
++        }
++        Expression::UnaryPrefix(unary) => match unary.operator {
++            UnaryPrefixOperator::Negation(_) | UnaryPrefixOperator::Plus(_) => constant_type(unary.operand, of_class),
++            UnaryPrefixOperator::Not(_) => all(&[unary.operand]).map(|()| Some("bool")),
++            _ => Err(()),
++        },
++        Expression::Binary(binary) => {
++            all(&[binary.lhs, binary.rhs])?;
++            match binary.operator {
++                BinaryOperator::StringConcat(_) => Ok(Some("string")),
++                BinaryOperator::Addition(_)
++                | BinaryOperator::Subtraction(_)
++                | BinaryOperator::Multiplication(_)
++                | BinaryOperator::Division(_)
++                | BinaryOperator::Modulo(_)
++                | BinaryOperator::BitwiseOr(_) => Ok(None),
++                _ => Err(()),
++            }
++        }
++        Expression::Array(array) => {
++            for element in array.elements.iter() {
++                match element {
++                    ArrayElement::Value(v) => all(&[v.value])?,
++                    ArrayElement::KeyValue(v) => all(&[v.key, v.value])?,
++                    _ => return Err(()),
++                }
++            }
++            Ok(Some("array"))
++        }
++        _ => Err(()),
++    }
++}
++
++fn site(program: &Program<'_>, content: &str, range: (usize, usize)) -> Option<Site> {
++    let span = (range.0 as u32, range.1 as u32);
++    let path = path_to(program, span);
++    let target = path.iter().rposition(|node| {
++        let s = node.span();
++        matches!(node, Node::Expression(_)) && (s.start.offset, s.end.offset) == span
++    })?;
++    let Node::Expression(value) = path[target] else { return None };
++    let mut of_class = false;
++    let hint = constant_type(value, &mut of_class).ok()?;
++    let mut foreign = false;
++    crate::parser::walk_nodes(path[target], |node| {
++        foreign |= match node {
++            Node::ConstantAccess(_) => true,
++            Node::ClassConstantAccess(c) => matches!(c.class, Expression::Identifier(_)),
++            _ => false,
++        };
++        true
++    });
++    for node in path[..target].iter().rev() {
++        let (name_start, body) = match node {
++            Node::Function(f) => (f.name.span, f.body.span()),
++            Node::Method(m) => {
++                let name = bytes_to_str(m.name.value).to_ascii_lowercase();
++                // PHP says what the others take.
++                if name.starts_with("__") && name != "__construct" && name != "__invoke" {
++                    return None;
++                }
++                (m.name.span, m.body.span())
++            }
++            Node::ArrowFunction(_) => continue,
++            Node::PropertyHook(_)
++            | Node::Closure(_)
++            | Node::AnonymousClass(_)
++            | Node::Static(_)
++            | Node::Constant(_)
++            | Node::Attribute(_)
++            | Node::Break(_)
++            | Node::Continue(_)
++            | Node::Declare(_)
++            | Node::FunctionLikeParameterList(_) => return None,
++            // A default is computed on every call, and a constant may only be there when asked for.
++            Node::If(_)
++            | Node::Conditional(_)
++            | Node::Match(_)
++            | Node::Switch(_)
++            | Node::Try(_)
++            | Node::For(_)
++            | Node::Foreach(_)
++            | Node::While(_)
++            | Node::Binary(_)
++                if foreign =>
++            {
++                return None;
++            }
++            _ => {
++                FunctionLike::of(*node).is_none().then_some(())?;
++                continue;
++            }
++        };
++        if span.0 < body.start.offset {
++            return None;
++        }
++        let body = &content[body.start.offset as usize..body.end.offset as usize];
++        let last = content[range.0..range.1].rsplit([':', '\\']).next().unwrap_or("");
++        let word = last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !last.starts_with(|c: char| c.is_ascii_digit());
++        let named = matches!(value, Expression::ConstantAccess(_) | Expression::Access(_)) && word && last != "class";
++        let base = if named { super::naming::to_camel_case(&last.to_ascii_lowercase()) } else { "value".into() };
++        let taken = |name: &str| body.contains(&format!("${name}")) || content[name_start.start.offset as usize..].split('{').next().is_some_and(|l| l.contains(&format!("${name}")));
++        let numbered = (2..).map(|n| format!("{base}{n}"));
++        let suggested = std::iter::once(base.clone()).chain(numbered).find(|n| !taken(n))?;
++        return Some(Site {
++            name_start: name_start.start.offset as usize,
++            suggested,
++            hint,
++            value: content[range.0..range.1].to_string(),
++            range,
++            of_class,
++        });
++    }
++    None
++}
++
++impl Backend {
++    pub(crate) fn collect_introduce_parameter_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start == params.range.end || !self.is_editable_uri(uri) {
++            return;
++        }
++        let Some(range) = selected_byte_range(content, params.range) else { return };
++        let Some(site) = with_parsed_program(content, "introduce_parameter", |p, text| site(p, text, range)) else { return };
++        let mut data = make_code_action_data(INTRODUCE_PARAMETER, uri, &params.range, serde_json::json!({}));
++        data["newName"] = site.suggested.into();
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title: "Introduce parameter".into(),
++            kind: Some(CodeActionKind::RefactorExtract),
++            data: Some(data),
++            ..CodeAction::default()
++        }));
++    }
++
++    pub(super) fn introduce_parameter_edit(
++        &self,
++        data: &mut CodeActionData,
++        content: &str,
++        name: &str,
++    ) -> Result<WorkspaceEdit, String> {
++        let range = selected_byte_range(content, data.range).ok_or(STALE)?;
++        let site = with_parsed_program(content, "introduce_parameter", |p, text| site(p, text, range)).ok_or(STALE)?;
++        let refuse = |why: String| Err(format!("no parameter was introduced: {why}"));
++        let name = name.trim().trim_start_matches('$');
++        let name = if name.is_empty() { &site.suggested } else { name };
++        let list = signature::list_at(content, site.name_start).ok_or(STALE)?;
++        if list.contains("...") {
++            return refuse("a parameter after `...` can't be".into());
++        }
++        let hint = site.hint.map(|h| format!("{h} ")).unwrap_or_default();
++        let comma = if list.is_empty() { "" } else { ", " };
++        data.extra = serde_json::json!({
++            "declUri": data.uri,
++            "declOffset": site.name_start,
++            "index": 0,
++            "below": true,
++            "signature": format!("{list}{comma}{hint}${name} = {}", site.value),
++        });
++        let mut edit = match self.remove_parameter_edit(data) {
++            Ok(edit) => edit,
++            Err(why) => return refuse(why),
++        };
++        let own = crate::util::parse_url(&data.uri).ok_or(STALE)?;
++        let changes = edit.changes.get_or_insert_default();
++        if site.of_class && changes.keys().any(|u| *u != own) {
++            return refuse("an override or a call in another file would need the constant of this class".into());
++        }
++        let edits = changes.entry(own).or_default();
++        edits.push(TextEdit {
++            range: byte_range_to_lsp_range(content, site.range.0, site.range.1),
++            new_text: format!("${name}"),
++        });
++        super::sort_edits_by_position(edits);
++        Ok(edit)
++    }
++}
+diff --git a/src/code_actions/make_static.rs b/src/code_actions/make_static.rs
+new file mode 100644
+index 0000000..aa213fb
+--- /dev/null
++++ b/src/code_actions/make_static.rs
+@@ -0,0 +1,208 @@
++//! **Make static** (`semadex.makeStatic`): for a method that needs no object.
++//!
++//! Calls through `$this` in the class become `self::` ones. Calls through another object stay: PHP
++//! lets a static method be called on one.
++
++use mago_span::HasSpan;
++use mago_syntax::cst::modifier::Modifier;
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::cursor_context::innermost_at;
++use super::{CodeActionData, make_code_action_data};
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
++use crate::parser::with_parsed_program;
++use crate::text_position::{byte_range_to_lsp_range, position_to_byte_offset};
++use crate::types::ClassLikeKind;
++
++pub(super) const MAKE_STATIC: &str = "semadex.makeStatic";
++const STALE: &str = "the method changed since this was offered";
++
++/// The method whose name is at the cursor, when it is an ordinary one with a body.
++struct Found {
++    name: String,
++    name_start: usize,
++    keyword: usize,
++    /// Why it needs an object.
++    needs: Option<String>,
++    /// The static-looking calls in it: the class as written, and the method.
++    calls: Vec<(String, String)>,
++}
++
++fn is_this(expression: &Expression<'_>) -> bool {
++    matches!(expression, Expression::Variable(Variable::Direct(v)) if v.name == b"$this")
++}
++
++fn found_at(program: &Program<'_>, content: &str, offset: u32) -> Option<Found> {
++    innermost_at(program, offset, |node| {
++        let Node::Method(method) = node else { return None };
++        let name = method.name.span;
++        let fixed = method.modifiers.iter().any(|m| matches!(m, Modifier::Static(_) | Modifier::Abstract(_)));
++        if offset < name.start.offset || offset > name.end.offset || fixed || !matches!(method.body, MethodBody::Concrete(_)) {
++            return None;
++        }
++        let mut needs = None;
++        let mut calls = Vec::new();
++        let mut call = |class: &Expression<'_>, selector: &ClassLikeMemberSelector<'_>| {
++            let span = class.span();
++            let class = content[span.start.offset as usize..span.end.offset as usize].to_string();
++            let method = match selector {
++                ClassLikeMemberSelector::Identifier(id) => bytes_to_str(id.value).to_string(),
++                _ => String::new(),
++            };
++            calls.push((class, method));
++        };
++        super::super::parser::walk_nodes(node, |node| {
++            let why = match node {
++                Node::DirectVariable(v) if v.name == b"$this" => Some("it uses `$this`"),
++                Node::IndirectVariable(_) | Node::NestedVariable(_) => Some("it reads a variable by a computed name"),
++                Node::IncludeConstruct(_) | Node::IncludeOnceConstruct(_) | Node::RequireConstruct(_) | Node::RequireOnceConstruct(_) => {
++                    Some("a file it includes may use `$this`")
++                }
++                Node::EvalConstruct(_) => Some("code it evaluates may use `$this`"),
++                Node::StaticMethodCall(c) => {
++                    call(c.class, &c.method);
++                    None
++                }
++                Node::StaticMethodPartialApplication(c) => {
++                    call(c.class, &c.method);
++                    None
++                }
++                Node::FunctionCall(c) => match c.function {
++                    Expression::Identifier(id) => {
++                        let word = bytes_to_str(id.value()).trim_start_matches('\\').to_ascii_lowercase();
++                        matches!(word.as_str(), "compact" | "get_defined_vars").then_some("it reads variables by name")
++                    }
++                    _ => None,
++                },
++                // Its own `$this`.
++                Node::AnonymousClass(_) => return false,
++                _ => None,
++            };
++            if needs.is_none() {
++                needs = why.map(str::to_string);
++            }
++            true
++        });
++        Some(Found {
++            name: bytes_to_str(method.name.value).to_string(),
++            name_start: name.start.offset as usize,
++            keyword: method.function.span.start.offset as usize,
++            needs,
++            calls,
++        })
++    })
++}
++
++impl Backend {
++    pub(crate) fn collect_make_static_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start != params.range.end || !self.is_editable_uri(uri) {
++            return;
++        }
++        let offset = position_to_byte_offset(content, params.range.start) as u32;
++        let found = with_parsed_program(content, "make_static", |program, text| found_at(program, text, offset));
++        // One that uses `$this` is what most methods are, so nothing is offered for it.
++        let Some(found) = found.filter(|f| f.needs.is_none() && !f.name.starts_with("__")) else { return };
++        let Some(class) = self.class_at_offset(uri, offset) else { return };
++        if !matches!(class.kind, ClassLikeKind::Class | ClassLikeKind::Enum) {
++            return;
++        }
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title: format!("Make '{}' static", found.name),
++            kind: Some(CodeActionKind::RefactorRewrite),
++            data: Some(make_code_action_data(MAKE_STATIC, uri, &params.range, serde_json::json!({"name": found.name}))),
++            ..CodeAction::default()
++        }));
++    }
++
++    pub(super) fn make_static_edit(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let offset = position_to_byte_offset(content, data.range.start) as u32;
++        let found = with_parsed_program(content, "make_static", |program, text| found_at(program, text, offset))
++            .filter(|f| data.extra["name"].as_str() == Some(f.name.as_str()))
++            .ok_or(STALE)?;
++        let name = &found.name;
++        let refuse = |why: String| Err(format!("`{name}` was not made static: {why}"));
++        if let Some(why) = found.needs {
++            return refuse(why);
++        }
++        self.declared_once(uri, found.name_start)?;
++        if !matches!(self.ancestor_declarations(uri, found.name_start, name), Ok(above) if above.is_empty()) {
++            return refuse("it overrides or implements a method of a parent, an interface or a trait".into());
++        }
++        let class = self.class_at_offset(uri, found.name_start as u32).ok_or(STALE)?;
++        let ctx = self.file_context_at(uri, found.name_start as u32);
++        let loader = self.resolved_class_loader(&ctx);
++        let fqn = class.fqn();
++        let below = self.find_implementors(crate::util::short_name(&fqn), &fqn, &loader, true, false, false);
++        for c in &below {
++            if c.methods.iter().any(|m| m.name.eq_ignore_ascii_case(name) && !m.is_virtual) {
++                return refuse(format!("`{}` overrides it", c.name));
++            }
++        }
++        if let Some(m) = self.missed_usages(&class, name, true).iter().find(|m| {
++            m.certain
++                && self.get_file_content(&m.uri).is_some_and(|t| {
++                    t[..m.offset].trim_end().trim_end_matches('&').trim_end().ends_with("function")
++                })
++        }) {
++            return refuse(format!("an anonymous class overrides it at {}", self.listed(&[(m.uri.clone(), m.line)])));
++        }
++
++        // A call such as `parent::x()` can pass the object on.
++        for (on, method) in &found.calls {
++            let on_class = match on.to_ascii_lowercase().as_str() {
++                "self" | "static" => Some(class.clone()),
++                "parent" => class.parent_class.and_then(|p| self.find_or_load_class(&p)),
++                _ => self.find_or_load_class(Fqn::new(ctx.resolve_name_at(on, found.name_start as u32).trim_start_matches('\\')).as_ref()),
++            };
++            let resolved = on_class.map(|c| {
++                crate::virtual_members::resolve_class_fully_maybe_cached(
++                    &c,
++                    &|n: Fqn<'_>| self.find_or_load_class(&n),
++                    Some(&self.resolved_class_cache),
++                )
++            });
++            let same = method.eq_ignore_ascii_case(name);
++            if !same && !resolved.is_some_and(|c| c.get_method_ci(method).is_some_and(|m| m.is_static)) {
++                return refuse(format!("`{on}::{method}()` in it may need the object"));
++            }
++        }
++
++        let mut edits = vec![TextEdit {
++            range: byte_range_to_lsp_range(content, found.keyword, found.keyword),
++            new_text: "static ".into(),
++        }];
++        with_parsed_program(content, "make_static", |program, _| {
++            crate::parser::walk_nodes(Node::Program(program), |node| {
++                let (object, arrow, selector) = match node {
++                    Node::MethodCall(c) => (c.object, c.arrow, &c.method),
++                    Node::MethodPartialApplication(c) => (c.object, c.arrow, &c.method),
++                    _ => return true,
++                };
++                let ClassLikeMemberSelector::Identifier(id) = selector else { return true };
++                let at = object.span().start.offset;
++                if is_this(object)
++                    && bytes_to_str(id.value).eq_ignore_ascii_case(name)
++                    && self.class_at_offset(uri, at).is_some_and(|c| c.start_offset == class.start_offset)
++                {
++                    edits.push(TextEdit {
++                        range: byte_range_to_lsp_range(content, at as usize, arrow.end.offset as usize),
++                        new_text: "self::".into(),
++                    });
++                }
++                true
++            });
++        });
++        super::sort_edits_by_position(&mut edits);
++        Ok(super::single_file_edit(crate::util::parse_url(uri).ok_or(STALE)?, edits))
++    }
++}
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..5dd5d08 100644
+index a8787d0..d286f44 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
-@@ -154,6 +154,7 @@ mod promote_constructor_param;
+@@ -126,6 +126,7 @@ mod convert_to_closure;
+ mod convert_to_instance_variable;
+ mod convert_to_interpolation;
+ pub(crate) mod create_missing_view;
++mod create_from_use;
+ mod create_test;
+ pub(crate) mod cursor_context;
+ mod data_provider_fixes;
+@@ -151,9 +152,12 @@ pub(crate) mod naming;
+ mod parent_call_fixes;
+ pub(crate) mod phpstan;
+ mod promote_constructor_param;
++mod introduce_parameter;
++mod make_static;
  mod pull_up_method;
  mod remove_incompatible_method_tag;
  mod remove_parameter;
@@ -2783,6 +4045,1390 @@ index a8787d0..5dd5d08 100644
  mod remove_unused_import;
  mod remove_unused_member;
  mod replace_deprecated;
+diff --git a/src/code_actions/pull_up_method.rs b/src/code_actions/pull_up_method.rs
+index 2447f1f..993504a 100644
+--- a/src/code_actions/pull_up_method.rs
++++ b/src/code_actions/pull_up_method.rs
+@@ -20,6 +20,9 @@
+ //! static) wait for the workspace index, so they are made when the action
+ //! is resolved.
+ 
++pub(super) mod move_member;
++pub(super) mod push_down;
++
+ use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+@@ -38,7 +41,7 @@ use crate::class_lookup::Fqn;
+ use crate::completion::use_edit::{analyze_use_block_in, build_use_edit};
+ use crate::references::MemberRefKind;
+ use crate::symbol_map::{SymbolKind, SymbolMap};
+-use crate::text_position::{byte_range_to_lsp_range, position_to_byte_offset};
++use crate::text_position::{byte_range_to_lsp_range, offset_to_position, position_to_byte_offset};
+ use crate::types::{ClassInfo, ClassLikeKind, Visibility};
+ 
+ /// The action kind used for the deferred resolve dispatch.
+@@ -63,23 +66,51 @@ struct Moved {
+     strings: Vec<Span>,
+     /// Why the method's own text cannot move.
+     refusal: Option<String>,
++    /// The same, a `self` aside.
++    refusal_but_self: Option<String>,
++    has_static_variable: bool,
++    selves: Vec<Span>,
+ }
+ 
+ impl Moved {
+     fn analyse(program: &Program<'_>, content: &str, method: &Method<'_>) -> Self {
+-        let span = method.span();
++        let name = bytes_to_str(method.name.value);
++        let at = method.name.span.start.offset;
++        let mut moved = Self::read(program, content, Node::Method(method), method, name, at, &method.modifiers);
++        if method
++            .parameter_list
++            .parameters
++            .iter()
++            .any(|p| p.is_promoted_property())
++        {
++            moved.refusal = Some("it promotes constructor parameters".to_string());
++        }
++        moved
++    }
++
++    /// Reads any member: `node`, which is `member`.
++    fn read(
++        program: &Program<'_>,
++        content: &str,
++        node: Node<'_, '_>,
++        member: &impl HasSpan,
++        name: &str,
++        name_start: u32,
++        modifiers: &Sequence<'_, Modifier<'_>>,
++    ) -> Self {
++        let span = member.span();
+         let decl = (span.start.offset as usize, span.end.offset as usize);
+         let whole_start = crate::symbol_map::docblock::get_docblock_text_with_offset(
+             program.trivia.as_slice(),
+             content,
+-            method,
++            member,
+         )
+         .map_or(decl.0, |(_, offset)| offset as usize);
+ 
+         let mut private = None;
+         let mut is_abstract = false;
+         let mut is_static = false;
+-        for modifier in method.modifiers.iter() {
++        for modifier in modifiers.iter() {
+             match modifier {
+                 Modifier::Private(keyword) => {
+                     private = Some((
+@@ -93,22 +124,14 @@ impl Moved {
+             }
+         }
+ 
+-        let mut refusal = None;
+-        if method
+-            .parameter_list
+-            .parameters
+-            .iter()
+-            .any(|p| p.is_promoted_property())
+-        {
+-            refusal = Some("it promotes constructor parameters".to_string());
+-        }
+-
++        let mut refusal: Option<String> = None;
++        let mut has_static_variable = false;
+         let mut strings = Vec::new();
+         // The `self` keywords that reach a member, which mean the same
+         // wherever the method is declared as long as the member does.
+         let mut member_selves: HashSet<u32> = HashSet::new();
+         let mut selves: Vec<u32> = Vec::new();
+-        walk(Node::Method(method), &mut |node| match node {
++        walk(node, &mut |node| match node {
+             Node::Literal(Literal::String(string)) => strings.push(span_of(string.span())),
+             Node::CompositeString(string) => strings.push(span_of(string.span())),
+             Node::StaticMethodCall(call) => note_self(call.class, &mut member_selves),
+@@ -123,6 +146,24 @@ impl Moved {
+                     note_self(access.class, &mut member_selves);
+                 }
+             }
++            // What these say depends on the class.
++            Node::MagicConstant(MagicConstant::Class(id) | MagicConstant::Method(id)) => {
++                let word = bytes_to_str(id.value);
++                refusal.get_or_insert_with(|| format!("it names `{word}`"));
++            }
++            Node::Static(_) => {
++                has_static_variable = true;
++            }
++            Node::FunctionCall(call) => {
++                if let Expression::Identifier(id) = call.function {
++                    let word = bytes_to_str(id.value()).trim_start_matches('\\');
++                    let own = ["get_class", "get_parent_class"].iter().any(|f| word.eq_ignore_ascii_case(f))
++                        && call.argument_list.arguments.is_empty();
++                    if own || word.eq_ignore_ascii_case("get_object_vars") {
++                        refusal.get_or_insert_with(|| format!("`{word}()` depends on the class it is in"));
++                    }
++                }
++            }
+             Node::Keyword(keyword) => {
+                 let word = bytes_to_str(keyword.value);
+                 if word.eq_ignore_ascii_case("parent") {
+@@ -133,13 +174,17 @@ impl Moved {
+             }
+             _ => {}
+         });
++        let refusal_but_self = refusal.clone();
++        if has_static_variable {
++            refusal.get_or_insert_with(|| "it has a static variable".to_string());
++        }
+         if selves.iter().any(|at| !member_selves.contains(at)) {
+             refusal.get_or_insert_with(|| "it names `self`, which would mean the parent".into());
+         }
+ 
+         Self {
+-            name: bytes_to_str(method.name.value).to_string(),
+-            name_start: method.name.span.start.offset as usize,
++            name: name.to_string(),
++            name_start: name_start as usize,
+             whole: (whole_start, decl.1),
+             decl,
+             private,
+@@ -147,6 +192,9 @@ impl Moved {
+             is_static,
+             strings,
+             refusal,
++            refusal_but_self,
++            has_static_variable,
++            selves: selves.iter().map(|&at| (at as usize, at as usize + 4)).collect(),
+         }
+     }
+ 
+@@ -200,6 +248,8 @@ struct NameUse {
+     kind: NameKind,
+     /// What it means where the method is declared now.
+     fqn: String,
++    /// Whether the text is to be written over what is at `span`.
++    new: bool,
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -218,6 +268,8 @@ struct Plan {
+     members: Vec<MemberUse>,
+     names: Vec<NameUse>,
+     declared_visibility: Visibility,
++    /// More to write over the moved text.
++    raw: Vec<(Span, String)>,
+ }
+ 
+ impl Backend {
+@@ -267,11 +319,7 @@ impl Backend {
+         data: &CodeActionData,
+         content: &str,
+     ) -> Option<WorkspaceEdit> {
+-        let offset = position_to_byte_offset(content, data.range.start) as u32;
+-        let result = self
+-            .pull_up_plan(&data.uri, content, offset)
+-            .and_then(|plan| self.pull_up_edit(&data.uri, content, &plan));
+-        match result {
++        match self.pull_up(data, content) {
+             Ok(edit) => Some(edit),
+             Err(message) => {
+                 self.show_message_detached(MessageType::Warning, format!("Pull up: {message}"));
+@@ -280,6 +328,12 @@ impl Backend {
+         }
+     }
+ 
++    pub(super) fn pull_up(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
++        let offset = position_to_byte_offset(content, data.range.start) as u32;
++        let plan = self.pull_up_plan(&data.uri, content, offset)?;
++        self.pull_up_edit(&data.uri, content, &plan)
++    }
++
+     /// Read the method at `offset` and check what can be checked without
+     /// the workspace index.
+     fn pull_up_plan(&self, uri: &str, content: &str, offset: u32) -> Result<Plan, String> {
+@@ -368,8 +422,18 @@ impl Backend {
+             members,
+             names,
+             declared_visibility,
++            raw: Vec::new(),
+         };
+         self.check_member_uses(&plan)?;
++        let start = plan.parent.start_offset as usize + 1;
++        if let Some(hidden) =
++            self.hidden_in(uri, content, plan.moved.name_start, &plan.parent_uri, start)
++        {
++            return Err(format!(
++                "`{}()` uses {hidden}, which `{}` has no access to",
++                plan.moved.name, plan.parent.name
++            ));
++        }
+         Ok(plan)
+     }
+ 
+@@ -674,10 +738,13 @@ impl Backend {
+             .ok_or(STALE)?;
+ 
+         // How each name is written in the parent, and what it imports.
+-        let mut rewrites: Vec<(Span, String)> = Vec::new();
++        let mut rewrites: Vec<(Span, String)> = plan.raw.clone();
+         let mut imports: Vec<String> = Vec::new();
+         for name in &plan.names {
+             if self.read_name(name, &scope).eq_ignore_ascii_case(&name.fqn) {
++                if name.new {
++                    rewrites.push((name.span, name.text.clone()));
++                }
+                 continue;
+             }
+             let fqn = name.fqn.trim_start_matches('\\');
+@@ -686,6 +753,9 @@ impl Backend {
+                 && name.text.eq_ignore_ascii_case(crate::util::short_name(fqn))
+                 && self.can_import(fqn, &scope, &declared_here, &imports);
+             if importable {
++                if name.new {
++                    rewrites.push((name.span, name.text.clone()));
++                }
+                 if !imports.iter().any(|i| i.eq_ignore_ascii_case(fqn)) {
+                     imports.push(fqn.to_string());
+                 }
+@@ -839,6 +909,7 @@ fn method_uses(
+                         .resolve_name_at(text, span.start)
+                         .trim_start_matches('\\')
+                         .to_string(),
++                    new: false,
+                 });
+             }
+             SymbolKind::FunctionCall {
+@@ -878,6 +949,7 @@ fn push_name(names: &mut Vec<NameUse>, content: &str, (s, e): Span, kind: NameKi
+         text: text.to_string(),
+         kind,
+         fqn: String::new(),
++        new: false,
+     });
+ }
+ 
+diff --git a/src/code_actions/pull_up_method/move_member.rs b/src/code_actions/pull_up_method/move_member.rs
+new file mode 100644
+index 0000000..0a2fb52
+--- /dev/null
++++ b/src/code_actions/pull_up_method/move_member.rs
+@@ -0,0 +1,780 @@
++//! **Move to a class**: a static method, static property, constant or function to a class the client
++//! names (`semadex.moveMember`), and an instance method to the class of one of its parameters
++//! (`semadex.moveMethod`), where that parameter becomes `$this`.
++//!
++//! Every usage goes along, or the refusal names one that can't.
++
++use mago_syntax::cst::function_like::parameter::FunctionLikeParameter;
++
++use super::push_down::{has, member_at};
++use super::*;
++use crate::code_actions::extract_variable::path_to;
++use crate::inheritance::supertypes;
++use crate::parser::{walk_nodes, with_parsed_program};
++
++pub(in crate::code_actions) const MOVE_MEMBER: &str = "semadex.moveMember";
++pub(in crate::code_actions) const MOVE_METHOD: &str = "semadex.moveMethod";
++const STALE: &str = "the declaration changed since this was offered";
++
++type Edits = HashMap<String, Vec<TextEdit>>;
++
++/// The function whose name is at `offset`, when it is declared on its own.
++fn function_at(program: &Program<'_>, content: &str, offset: usize) -> Option<(Moved, usize)> {
++    let at = offset as u32;
++    let path = path_to(program, (at, at));
++    let i = path.iter().rposition(|n| matches!(n, Node::Function(_)))?;
++    let Node::Function(function) = path[i] else { return None };
++    let name = function.name.span;
++    let alone = path[..i].iter().all(|n| match n {
++        Node::Program(_) | Node::Namespace(_) | Node::NamespaceBody(_) | Node::NamespaceImplicitBody(_) | Node::Block(_) => true,
++        Node::Statement(s) => matches!(s, Statement::Namespace(_) | Statement::Function(_)),
++        _ => false,
++    });
++    if at < name.start.offset || at > name.end.offset || !alone {
++        return None;
++    }
++    let none = Sequence::empty();
++    let moved = Moved::read(program, content, path[i], function, bytes_to_str(function.name.value), name.start.offset, &none);
++    Some((moved, function.function.span.start.offset as usize))
++}
++
++/// The class written ahead of the member named at `at`, as in `Foo::bar`. `None` for an object or a
++/// computed one.
++fn class_before(text: &str, at: usize) -> Option<Span> {
++    let before = text[..at].strip_suffix('$').unwrap_or(&text[..at]).trim_end().strip_suffix("::")?.trim_end();
++    let name = |c: char| c.is_alphanumeric() || c == '_' || c == '\\';
++    let start = before.trim_end_matches(name).len();
++    let ahead = before[..start].chars().next_back();
++    (start < before.len() && !matches!(ahead, Some('$' | '>' | ':'))).then_some((start, before.len()))
++}
++
++/// The modifier that says who sees the member at `decl`.
++fn visibility_at(content: &str, program: &Program<'_>, name_start: usize) -> Option<Span> {
++    let at = name_start as u32;
++    path_to(program, (at, at)).iter().rev().find_map(|node| {
++        let modifiers = match node {
++            Node::Method(m) => &m.modifiers,
++            Node::PlainProperty(m) => &m.modifiers,
++            Node::ClassLikeConstant(m) => &m.modifiers,
++            _ => return None,
++        };
++        let is = |m: &&Modifier<'_>| matches!(m, Modifier::Private(_) | Modifier::Protected(_));
++        modifiers.iter().find(is).map(|m| span_of(m.span()))
++    })
++    .filter(|&(s, e)| content.get(s..e).is_some())
++}
++
++impl Backend {
++    /// How code at `at` can write the class `fqn`, with the import that takes.
++    fn class_text(&self, text: &str, at: usize, fqn: &str) -> (String, Vec<TextEdit>) {
++        let (scope, declared) = with_parsed_program(text, "move_member", |p, _| {
++            (Backend::import_block_in_program(p, at as u32), declared_short_names(p))
++        });
++        let short = crate::util::short_name(fqn).to_string();
++        if crate::names::resolve_to_fqn(&short, &scope.use_map, &scope.namespace).eq_ignore_ascii_case(fqn) {
++            return (short, Vec::new());
++        }
++        if self.can_import(fqn, &scope, &declared, &[])
++            && let Some(edits) = build_use_edit(fqn, &analyze_use_block_in(text, scope.range), &scope.namespace)
++        {
++            return (short, edits);
++        }
++        (format!("\\{fqn}"), Vec::new())
++    }
++
++    pub(crate) fn collect_move_member_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start != params.range.end || !self.is_editable_uri(uri) {
++            return;
++        }
++        let offset = position_to_byte_offset(content, params.range.start);
++        let mut offer = |title: String, kind: &str, name: &str, extra: Option<usize>| {
++            let mut data = make_code_action_data(kind, uri, &params.range, serde_json::json!({"name": name, "parameter": extra}));
++            if kind == MOVE_MEMBER {
++                data["newName"] = "".into();
++            }
++            out.push(CodeActionResponse::CodeAction(CodeAction {
++                title,
++                kind: Some(CodeActionKind::new("refactor.move")),
++                data: Some(data),
++                ..CodeAction::default()
++            }));
++        };
++        let movable = with_parsed_program(content, "move_member", |p, text| {
++            if let Some((moved, _)) = function_at(p, text, offset) {
++                return Some((moved.name, true));
++            }
++            let m = member_at(p, text, offset)?;
++            let fixed = m.moved.is_abstract || m.moved.name.starts_with("__");
++            (!fixed).then_some((m.moved.name, m.moved.is_static || m.kind == MemberRefKind::Constant))
++        });
++        match movable {
++            Some((name, true)) => {
++                offer(format!("Move '{name}' to another class (name it)"), MOVE_MEMBER, &name, None);
++            }
++            Some((name, false)) => {
++                let ctx = self.file_context_at(uri, offset as u32);
++                let targets = with_parsed_program(content, "move_member", |p, _| {
++                    let at = offset as u32;
++                    let Some(Node::Method(m)) = path_to(p, (at, at)).into_iter().rfind(|n| matches!(n, Node::Method(_))) else {
++                        return Vec::new();
++                    };
++                    let list = m.parameter_list.parameters.iter().enumerate();
++                    list.filter_map(|(i, p)| Some((i, class_hint(p)?, bytes_to_str(p.variable.name).to_string()))).collect()
++                });
++                for (i, hint, variable) in targets {
++                    let class = self.find_or_load_class(ctx.resolve_name_at(&hint, offset as u32).trim_start_matches('\\'));
++                    let there = class.filter(|c| c.kind == ClassLikeKind::Class);
++                    let there = there.filter(|c| self.class_declaration_uri(&c.fqn()).is_some_and(|u| self.is_editable_uri(&u)));
++                    if let Some(class) = there {
++                        offer(format!("Move '{name}' to '{}', the class of {variable}", class.name), MOVE_METHOD, &name, Some(i));
++                    }
++                }
++            }
++            None => {}
++        }
++    }
++
++    /// Whether a class above or below `class`, or itself, has the member.
++    fn taken_in(&self, class: &ClassInfo, uri: &str, name: &str, kind: MemberRefKind) -> Option<String> {
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        if has(class, name, kind) {
++            return Some(class.name.to_string());
++        }
++        self.declared_around(class, uri, name, kind).or_else(|| {
++            let magic = if kind == MemberRefKind::Method { ["__call", "__callStatic"] } else { ["__get", "__set"] };
++            let up = supertypes(class, &loader).into_iter().map(|(_, c)| c);
++            let all = up.chain([Arc::new(class.clone())]);
++            let mut all = all.filter(|c| kind != MemberRefKind::Constant && magic.iter().any(|m| has(c, m, MemberRefKind::Method)));
++            all.next().map(|c| format!("{}, by a magic method,", c.name))
++        })
++    }
++
++    /// A class above or below `class` that declares the member.
++    fn declared_around(&self, class: &ClassInfo, uri: &str, name: &str, kind: MemberRefKind) -> Option<String> {
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let up = supertypes(class, &loader).into_iter().map(|(_, c)| c);
++        let ctx = self.file_context(uri);
++        let resolved = self.resolved_class_loader(&ctx);
++        let fqn = class.fqn();
++        let down = self.find_implementors(crate::util::short_name(&fqn), &fqn, &resolved, true, false, false);
++        up.chain(down).find(|c| has(c, name, kind)).map(|c| c.name.to_string())
++    }
++
++    /// A private or protected member that the text at `span` reaches.
++    fn hidden_member(&self, uri: &str, content: &str, span: Span, own: Option<&ClassInfo>, but: &str) -> Option<String> {
++        let map = self.symbol_map_for(uri)?;
++        let source = map.source(content)?;
++        let ctx = self.file_context(uri);
++        let hidden = |class: &ClassInfo, name: &str, kind: MemberRefKind| {
++            let class = crate::virtual_members::resolve_class_fully_maybe_cached(
++                class,
++                &|n: Fqn<'_>| self.find_or_load_class(&n),
++                Some(&self.resolved_class_cache),
++            );
++            let v = match kind {
++                MemberRefKind::Method => class.get_method_ci(name).map(|m| m.visibility),
++                MemberRefKind::Property => class.get_property(name).map(|m| m.visibility),
++                _ => class.get_constant(name).map(|m| m.visibility),
++            };
++            v.is_some_and(|v| v != Visibility::Public)
++        };
++        map.spans.iter().filter(|s| span.0 <= s.start as usize && s.end as usize <= span.1).find_map(|s| match &s.kind {
++            SymbolKind::MemberAccess { subject_text, member_name, is_static, .. } => {
++                let kind = MemberRefKind::of_access(s)?;
++                let subject = subject_text.as_str(source);
++                if member_name.eq_ignore_ascii_case(but) {
++                    return None;
++                }
++                let on = self.resolve_subject_to_fqns(subject, *is_static, &ctx, s.start, content);
++                let mut on = on.iter().filter_map(|f| self.find_or_load_class(f));
++                // Of an unknown object, it may be the one of this class.
++                let mine = own.is_some_and(|c| on.next().is_none() && hidden(c, member_name, kind));
++                let known = self.resolve_subject_to_fqns(subject, *is_static, &ctx, s.start, content);
++                let theirs = known.iter().filter_map(|f| self.find_or_load_class(f)).any(|c| hidden(&c, member_name, kind));
++                (mine || theirs).then(|| format!("`{member_name}`"))
++            }
++            _ => None,
++        })
++    }
++
++    pub(in crate::code_actions) fn move_member_edit(
++        &self,
++        data: &CodeActionData,
++        content: &str,
++        to: &str,
++    ) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let offset = position_to_byte_offset(content, data.range.start);
++        let (mut moved, kind, keyword) = with_parsed_program(content, "move_member", |p, text| {
++            if let Some((moved, keyword)) = function_at(p, text, offset) {
++                return Some((moved, MemberRefKind::Method, Some(keyword)));
++            }
++            let m = member_at(p, text, offset)?;
++            Some((m.moved, m.kind, None))
++        })
++        .filter(|(m, ..)| data.extra["name"].as_str() == Some(m.name.as_str()))
++        .ok_or(STALE)?;
++        let name = moved.name.clone();
++        let refuse = |why: String| Err(format!("`{name}` was not moved: {why}"));
++        let to = to.trim().trim_start_matches('\\');
++        if to.is_empty() {
++            return refuse("say where to, by the name of a class".into());
++        }
++        let ctx = self.file_context_at(uri, moved.name_start as u32);
++        let target = [to.to_string(), ctx.resolve_name_at(to, moved.name_start as u32)]
++            .iter()
++            .find_map(|n| self.find_or_load_class(n.trim_start_matches('\\')));
++        let Some(target) = target else { return refuse(format!("there is no class `{to}`")) };
++        let target_fqn = target.fqn().trim_start_matches('\\').to_string();
++        let own = if keyword.is_some() { None } else { Some(self.class_at_offset(uri, moved.name_start as u32).ok_or(STALE)?) };
++        let holds = match target.kind {
++            ClassLikeKind::Class => true,
++            ClassLikeKind::Enum => kind != MemberRefKind::Property,
++            ClassLikeKind::Interface => kind == MemberRefKind::Constant,
++            _ => false,
++        };
++        if !holds {
++            return refuse(format!("`{}` can't hold it", target.name));
++        }
++        let target_uri = self.class_declaration_uri(&target_fqn).ok_or(STALE)?;
++        if !self.is_editable_uri(&target_uri) {
++            return refuse(format!("`{}` is not in the project", target.name));
++        }
++        if let Some(why) = moved.refusal_but_self.take() {
++            return refuse(why);
++        }
++        if own.as_ref().is_some_and(|c| c.fqn() == target.fqn()) {
++            return refuse("it is there already".into());
++        }
++        if moved.has_static_variable && own.is_some() && self.php_version() < crate::types::PhpVersion::new(8, 1) {
++            return refuse("its static variable is one for each subclass before PHP 8.1".into());
++        }
++        if let Some(own) = &own {
++            self.declared_once(uri, moved.name_start)?;
++            if own.kind == ClassLikeKind::Trait {
++                return refuse("every class that uses the trait has its own".into());
++            }
++            if let Some(other) = self.declared_around(own, uri, &name, kind) {
++                return refuse(format!("`{other}` declares it too"));
++            }
++        }
++        if let Some(there) = self.taken_in(&target, &target_uri, &name, kind) {
++            return refuse(format!("`{there}` has one already"));
++        }
++        if let Some(hidden) = self.hidden_member(uri, content, moved.whole, own.as_deref(), &name) {
++            return refuse(format!("it uses {hidden}, which others can't"));
++        }
++        let target_at = target.start_offset as usize + 1;
++        if own.is_some()
++            && let Some(hidden) = self.hidden_in(uri, content, moved.name_start, &target_uri, target_at)
++        {
++            return refuse(format!("it uses {hidden}, which `{}` can't", target.name));
++        }
++        let late = with_parsed_program(content, "move_member", |p, _| {
++            let at = moved.name_start as u32;
++            let mut late = false;
++            let path = path_to(p, (at, at));
++            let node = path.iter().find(|n| span_of(n.span()) == moved.decl && !matches!(n, Node::Statement(_)));
++            if let Some(node) = node {
++                walk_nodes(*node, |n| {
++                    late |= matches!(n, Node::Expression(Expression::Static(_)) | Node::Hint(Hint::Static(_)));
++                    true
++                });
++            }
++            late
++        });
++        if late {
++            return refuse("it names `static`, the class it is called on".into());
++        }
++
++        // The usages.
++        let at = offset_to_position(content, moved.name_start);
++        let mut changes: Edits = HashMap::new();
++        let mut raw: Vec<(Span, String)> = Vec::new();
++        let mut left: Vec<(String, u32)> = Vec::new();
++        let mut known: HashSet<(String, u32)> = HashSet::new();
++        let mut inner_uses: Vec<usize> = Vec::new();
++        let (mut outside, mut done) = (false, HashSet::new());
++        for place in self.find_references(uri, content, at, false).unwrap_or_default() {
++            let at_uri = place.uri.to_string();
++            let text = if at_uri == uri { content.to_string() } else { self.get_file_content(&at_uri).ok_or(STALE)? };
++            let start = position_to_byte_offset(&text, place.range.start);
++            let end = position_to_byte_offset(&text, place.range.end);
++            let line = place.range.start.line + 1;
++            known.insert((at_uri.clone(), line));
++            if start == moved.name_start && at_uri == uri || !done.insert((at_uri.clone(), start)) {
++                continue;
++            }
++            if !self.is_editable_uri(&at_uri) {
++                left.push((at_uri, line));
++                continue;
++            }
++            let within = at_uri == uri && moved.whole.0 <= start && start < moved.whole.1;
++            let there = self.class_at_offset(&at_uri, start as u32);
++            outside |= !within && there.is_none_or(|c| c.fqn() != target.fqn());
++            let quote = |at: usize| text[..at].chars().next_back().filter(|c| matches!(c, '\'' | '"'));
++            let span = if keyword.is_some() {
++                // What an import names is imported no more, so its usages are spelled anew.
++                let import = with_parsed_program(&text, "move_member", |p, _| {
++                    let path = path_to(p, (start as u32, end as u32));
++                    path.iter().find_map(|n| match n {
++                        Node::Use(u) => Some((span_of(u.span()), matches!(u.items, UseItems::TypedSequence(ref s) if s.items.len() == 1))),
++                        _ => None,
++                    })
++                });
++                match import {
++                    Some((import, true)) => {
++                        let (from, to) = declaration_removal(&text, import);
++                        let edit = TextEdit { range: byte_range_to_lsp_range(&text, from, to.min(import.1 + 1).max(import.1)), new_text: String::new() };
++                        changes.entry(at_uri).or_default().push(edit);
++                        continue;
++                    }
++                    Some((_, false)) => {
++                        left.push((at_uri, line));
++                        continue;
++                    }
++                    None => Some((start, end)),
++                }
++            } else {
++                class_before(&text, start)
++            };
++            let Some((from, to)) = span else {
++                left.push((at_uri, line));
++                continue;
++            };
++            let written = &text[from..to];
++            if within {
++                if keyword.is_some() {
++                    raw.push(((from, to), format!("self::{name}")));
++                } else {
++                    inner_uses.push(from);
++                    if !written.eq_ignore_ascii_case("self") {
++                        raw.push(((from, to), "self".into()));
++                    }
++                }
++                continue;
++            }
++            let edits = changes.entry(at_uri).or_default();
++            let class = if let Some(quote) = quote(from) {
++                crate::rename::class_in_string(written, &target_fqn, quote)
++            } else {
++                let (class, imports) = self.class_text(&text, from, &target_fqn);
++                for import in imports {
++                    if !edits.contains(&import) {
++                        edits.push(import);
++                    }
++                }
++                class
++            };
++            let new_text = if keyword.is_some() { format!("{class}::{name}") } else { class };
++            edits.push(TextEdit { range: byte_range_to_lsp_range(&text, from, to), new_text });
++        }
++        let inside = |u: &str, at: usize| u == uri && (moved.whole.0..moved.whole.1).contains(&at);
++        if let Some(own) = &own {
++            for m in self.missed_usages(own, &name, kind == MemberRefKind::Method) {
++                if !inside(&m.uri, m.offset) && !known.contains(&(m.uri.clone(), m.line)) {
++                    left.push((m.uri, m.line));
++                }
++            }
++        }
++        if kind == MemberRefKind::Method {
++            // A callable in a string that isn't among the usages.
++            for at_uri in self.uris_with_symbol_maps() {
++                let Some(text) = self.is_editable_uri(&at_uri).then(|| self.get_file_content(&at_uri)).flatten() else { continue };
++                for (i, _) in text.match_indices(&name) {
++                    let whole = crate::code_actions::semadex::is_whole_string(&text, i, i + name.len());
++                    if whole && !done.contains(&(at_uri.clone(), i)) && !inside(&at_uri, i) {
++                        left.push((at_uri.clone(), text[..i].matches('\n').count() as u32 + 1));
++                    }
++                }
++            }
++        }
++        left.sort();
++        left.dedup();
++        if !left.is_empty() {
++            return refuse(format!("it is used in a way that can't be changed, or may be, at {}", self.listed(&left)));
++        }
++
++        // The text that moves.
++        let map = self.symbol_map_for(uri).ok_or(STALE)?;
++        let (_, mut names) = method_uses(&map, content, &moved, &ctx);
++        let scope = with_parsed_program(content, "move_member", |p, _| Backend::import_block_in_program(p, moved.name_start as u32));
++        for n in names.iter_mut().filter(|n| n.kind != NameKind::Class) {
++            n.fqn = self.read_name(n, &scope);
++        }
++        names.retain(|n| !raw.iter().any(|(span, _)| span.0 <= n.span.0 && n.span.1 <= span.1));
++        if let Some(own) = &own {
++            let fqn = own.fqn().trim_start_matches('\\').to_string();
++            for &span in moved.selves.iter().filter(|s| !inner_uses.contains(&s.0)) {
++                let text = crate::util::short_name(&fqn).to_string();
++                names.push(NameUse { span, text, kind: NameKind::Class, fqn: fqn.clone(), new: true });
++            }
++        }
++        match keyword {
++            Some(keyword) => raw.push(((keyword, keyword), "public static ".into())),
++            None if outside || target.kind == ClassLikeKind::Interface => {
++                let hidden = with_parsed_program(content, "move_member", |p, text| visibility_at(text, p, moved.name_start));
++                raw.extend(hidden.map(|span| (span, "public".to_string())));
++            }
++            None => {}
++        }
++        moved.private = None;
++        let whole = moved.whole;
++        let plan = Plan {
++            moved,
++            source: target.clone(),
++            parent: target,
++            parent_uri: target_uri.clone(),
++            members: Vec::new(),
++            names,
++            declared_visibility: Visibility::Public,
++            raw,
++        };
++        self.finish_move(uri, content, whole, &plan, changes)
++    }
++
++    /// Takes the declaration out of its file and writes it in the target.
++    fn finish_move(&self, uri: &str, content: &str, whole: Span, plan: &Plan, mut changes: Edits) -> Result<WorkspaceEdit, String> {
++        let there = if plan.parent_uri == uri { content.to_string() } else { self.get_file_content(&plan.parent_uri).ok_or(STALE)? };
++        let edits = self.insertion_edits(content, &there, plan)?;
++        let all = changes.entry(plan.parent_uri.clone()).or_default();
++        for edit in edits {
++            if !all.contains(&edit) {
++                all.push(edit);
++            }
++        }
++        let (from, to) = declaration_removal(content, whole);
++        changes.entry(uri.to_string()).or_default().push(TextEdit {
++            range: byte_range_to_lsp_range(content, from, to),
++            new_text: String::new(),
++        });
++        let mut by_url = HashMap::new();
++        for (file, mut edits) in changes {
++            crate::code_actions::sort_edits_by_position(&mut edits);
++            by_url.insert(crate::util::parse_url(&file).ok_or(STALE)?, edits);
++        }
++        Ok(crate::code_actions::multi_file_edit(by_url))
++    }
++
++    pub(in crate::code_actions) fn move_method_edit(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let offset = position_to_byte_offset(content, data.range.start);
++        let index = data.extra["parameter"].as_u64().ok_or(STALE)? as usize;
++        let read = with_parsed_program(content, "move_method", |p, text| {
++            let m = member_at(p, text, offset)?;
++            let at = offset as u32;
++            let Node::Method(method) = path_to(p, (at, at)).into_iter().rfind(|n| matches!(n, Node::Method(_)))? else { return None };
++            Some((m.moved, reading(method, index)?))
++        });
++        let (mut moved, r) = read.filter(|(m, _)| data.extra["name"].as_str() == Some(m.name.as_str())).ok_or(STALE)?;
++        let name = moved.name.clone();
++        let refuse = |why: String| Err(format!("`{name}` was not moved: {why}"));
++        if let Some(why) = moved.refusal_but_self.take().or(r.refusal) {
++            return refuse(why);
++        }
++        if moved.has_static_variable {
++            return refuse("it has a static variable".into());
++        }
++        if r.parameter_uses.iter().any(|&s| self.is_passed_by_reference(uri, content, s)) {
++            return refuse(format!("a call in it takes `{}` by reference", &content[r.variable.0..r.variable.1]));
++        }
++        self.declared_once(uri, moved.name_start)?;
++        let ctx = self.file_context_at(uri, moved.name_start as u32);
++        let own = self.class_at_offset(uri, moved.name_start as u32).ok_or(STALE)?;
++        let target = self.find_or_load_class(ctx.resolve_name_at(&r.hint, moved.name_start as u32).trim_start_matches('\\')).ok_or(STALE)?;
++        let target_uri = self.class_declaration_uri(&target.fqn()).ok_or(STALE)?;
++        if own.kind != ClassLikeKind::Class || own.name.starts_with("__anonymous") {
++            return refuse("only a method of a named class can move".into());
++        }
++        if own.fqn() == target.fqn() {
++            return refuse("it is there already".into());
++        }
++        let method = MemberRefKind::Method;
++        if let Some(other) = self.declared_around(&own, uri, &name, method) {
++            return refuse(format!("`{other}` declares it too"));
++        }
++        if let Some(there) = self.taken_in(&target, &target_uri, &name, method) {
++            return refuse(format!("`{there}` has one already"));
++        }
++        if let Some(hidden) = self.hidden_member(uri, content, moved.whole, Some(&own), "") {
++            return refuse(format!("it uses {hidden}, which others can't"));
++        }
++        if let Some(hidden) = self.hidden_in(uri, content, moved.name_start, &target_uri, target.start_offset as usize + 1) {
++            return refuse(format!("it uses {hidden}, which `{}` can't", target.name));
++        }
++
++        // `$a->m($b)` becomes `$b->m($a)`.
++        let at = offset_to_position(content, moved.name_start);
++        let mut changes: Edits = HashMap::new();
++        let mut known: HashSet<(String, u32)> = HashSet::new();
++        let mut left: Vec<(String, u32)> = Vec::new();
++        for place in self.find_references(uri, content, at, false).unwrap_or_default() {
++            let at_uri = place.uri.to_string();
++            let text = if at_uri == uri { content.to_string() } else { self.get_file_content(&at_uri).ok_or(STALE)? };
++            let start = position_to_byte_offset(&text, place.range.start);
++            let line = place.range.start.line + 1;
++            known.insert((at_uri.clone(), line));
++            if at_uri == uri && start == moved.name_start {
++                continue;
++            }
++            if at_uri == uri && moved.whole.0 <= start && start < moved.whole.1 {
++                return refuse("it calls itself".into());
++            }
++            match turned(&text, start, index, r.this.is_empty()) {
++                Turned::Call(edits) if self.is_editable_uri(&at_uri) => {
++                    let all = changes.entry(at_uri).or_default();
++                    all.extend(edits.into_iter().map(|((s, e), new_text)| TextEdit { range: byte_range_to_lsp_range(&text, s, e), new_text }));
++                }
++                Turned::Comment => {}
++                _ => left.push((at_uri, line)),
++            }
++        }
++        let missed = self.missed_usages(&own, &name, true).into_iter().map(|m| (m.uri, m.line));
++        left.extend(missed.filter(|m| !known.contains(m)));
++        left.extend(self.doubtful_usages(uri, moved.name_start, &name, None, moved.whole, &known));
++        left.sort();
++        left.dedup();
++        if !left.is_empty() {
++            return refuse(format!("a call can't be changed at {}", self.listed(&left)));
++        }
++
++        let map = self.symbol_map_for(uri).ok_or(STALE)?;
++        let (_, mut names) = method_uses(&map, content, &moved, &ctx);
++        let scope = with_parsed_program(content, "move_method", |p, _| Backend::import_block_in_program(p, moved.name_start as u32));
++        for n in names.iter_mut().filter(|n| n.kind != NameKind::Class) {
++            n.fqn = self.read_name(n, &scope);
++        }
++        let own_fqn = own.fqn().trim_start_matches('\\').to_string();
++        let short = crate::util::short_name(&own_fqn).to_string();
++        let own_name = |span| NameUse { span, text: short.clone(), kind: NameKind::Class, fqn: own_fqn.clone(), new: true };
++        let mut raw: Vec<(Span, String)> = r.parameter_uses.iter().map(|&s| (s, "$this".to_string())).collect();
++        let variable = {
++            let base = crate::code_actions::naming::to_camel_case(&short);
++            let body = &content[moved.decl.0..moved.decl.1];
++            let taken = |n: &str| crate::code_actions::remove_parameter::rewrite::body_uses_variable(body, n);
++            std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}{n}"))).find(|n| !taken(n)).ok_or(STALE)?
++        };
++        if r.this.is_empty() {
++            raw.push((r.with_comma, String::new()));
++            names.retain(|n| !(r.with_comma.0 <= n.span.0 && n.span.1 <= r.with_comma.1));
++        } else {
++            names.retain(|n| n.span != r.hint_span);
++            names.push(own_name(r.hint_span));
++            raw.push((r.variable, format!("${variable}")));
++            raw.extend(r.this.iter().map(|&s| (s, format!("${variable}"))));
++        }
++        names.extend(moved.selves.iter().map(|&s| own_name(s)));
++        // Its `@param` line says what the parameter was.
++        let docblock = &content[moved.whole.0..moved.decl.0];
++        let mut at = moved.whole.0;
++        for line in docblock.split_inclusive('\n') {
++            let written = &content[r.variable.0..r.variable.1];
++            let about = line.contains("@param") && line.split(|c: char| c.is_whitespace() || c == '*').any(|w| w == written);
++            if about && let Some(i) = line.find("@param") {
++                let end = line.trim_end().strip_suffix("*/").unwrap_or(line).trim_end().len();
++                let span = (at + i, at + end);
++                names.retain(|n| !(span.0 <= n.span.0 && n.span.1 <= span.1));
++                if r.this.is_empty() {
++                    raw.push((span, String::new()));
++                } else {
++                    raw.push(((span.0 + 6, span.1), format!(" {} ${variable}", format_args!("\\{own_fqn}"))));
++                }
++            }
++            at += line.len();
++        }
++        raw.extend(with_parsed_program(content, "move_method", |p, text| visibility_at(text, p, moved.name_start)).map(|s| (s, "public".to_string())));
++        moved.private = None;
++        let whole = moved.whole;
++        let plan = Plan {
++            moved,
++            source: target.clone(),
++            parent: target,
++            parent_uri: target_uri,
++            members: Vec::new(),
++            names,
++            declared_visibility: Visibility::Public,
++            raw,
++        };
++        self.finish_move(uri, content, whole, &plan, changes)
++    }
++}
++
++/// The class a parameter is always an object of.
++fn class_hint(p: &FunctionLikeParameter<'_>) -> Option<String> {
++    let plain = p.ampersand.is_none() && p.ellipsis.is_none() && p.default_value.is_none() && !p.is_promoted_property();
++    match &p.hint {
++        Some(Hint::Identifier(id)) if plain && p.attribute_lists.is_empty() => Some(bytes_to_str(id.value()).to_string()),
++        _ => None,
++    }
++}
++
++/// What moving a method to the class of a parameter has to know.
++struct Reading {
++    hint: String,
++    hint_span: Span,
++    /// The parameter's variable in the list.
++    variable: Span,
++    with_comma: Span,
++    parameter_uses: Vec<Span>,
++    this: Vec<Span>,
++    refusal: Option<String>,
++}
++
++fn reading(method: &Method<'_>, index: usize) -> Option<Reading> {
++    let list: Vec<_> = method.parameter_list.parameters.iter().collect();
++    let p = *list.get(index)?;
++    let hint = class_hint(p)?;
++    let start = |p: &FunctionLikeParameter<'_>| p.span().start.offset as usize;
++    let end = |p: &FunctionLikeParameter<'_>| p.span().end.offset as usize;
++    let with_comma = match (list.get(index + 1), index.checked_sub(1)) {
++        (Some(next), _) => (start(p), start(next)),
++        (None, Some(before)) => (end(list[before]), end(p)),
++        (None, None) => (start(p), end(p)),
++    };
++    let mut r = Reading {
++        hint,
++        hint_span: span_of(p.hint.as_ref()?.span()),
++        variable: span_of(p.variable.span),
++        with_comma,
++        parameter_uses: Vec::new(),
++        this: Vec::new(),
++        refusal: None,
++    };
++    let MethodBody::Concrete(body) = &method.body else { return None };
++    let own = p.variable.name;
++    let is = |e: &Expression<'_>| matches!(e, Expression::Variable(Variable::Direct(v)) if v.name == own);
++    walk_nodes(Node::Block(body), |node| {
++        let shown = bytes_to_str(own);
++        let written = |to: &Expression<'_>| {
++            let mut found = false;
++            walk_nodes(Node::Expression(to), |n| {
++                found |= matches!(n, Node::Expression(e) if is(e));
++                !matches!(n, Node::PropertyAccess(_) | Node::ArrayAccess(_) | Node::MethodCall(_))
++            });
++            found
++        };
++        let why = match node {
++            Node::DirectVariable(v) if v.name == own => {
++                r.parameter_uses.push(span_of(v.span));
++                None
++            }
++            Node::DirectVariable(v) if v.name == b"$this" => {
++                r.this.push(span_of(v.span));
++                None
++            }
++            Node::Assignment(a) if written(a.lhs) => Some(format!("it assigns to `{shown}`")),
++            Node::UnaryPrefix(u) if matches!(u.operator, UnaryPrefixOperator::Reference(_)) && is(u.operand) => Some(format!("it takes a reference to `{shown}`")),
++            Node::ForeachTarget(t) => {
++                let (key, value) = match t {
++                    ForeachTarget::Value(v) => (None, v.value),
++                    ForeachTarget::KeyValue(v) => (Some(v.key), v.value),
++                };
++                (key.is_some_and(&written) || written(value)).then(|| format!("it assigns to `{shown}`"))
++            }
++            Node::Unset(u) if u.values.iter().any(|v| is(v)) => Some(format!("it unsets `{shown}`")),
++            Node::Global(_) | Node::TryCatchClause(_) => {
++                let mut found = false;
++                node.visit_children(|c| found |= matches!(c, Node::DirectVariable(v) if v.name == own) || matches!(c, Node::Variable(Variable::Direct(v)) if v.name == own));
++                found.then(|| format!("it assigns to `{shown}`"))
++            }
++            Node::ClosureUseClauseVariable(v) if v.variable.name == own => Some(format!("a closure in it uses `{shown}`")),
++            Node::Closure(c) if c.r#static.is_some() => Some("a static closure in it has no `$this`".into()),
++            Node::ArrowFunction(c) if c.r#static.is_some() => Some("a static closure in it has no `$this`".into()),
++            Node::Closure(c) => {
++                let mut uses = false;
++                walk_nodes(Node::Block(&c.body), |n| {
++                    uses |= matches!(n, Node::DirectVariable(v) if v.name == b"$this");
++                    true
++                });
++                uses.then(|| "a closure in it uses `$this`".into())
++            }
++            Node::IndirectVariable(_) | Node::NestedVariable(_) => Some("it reads a variable by a computed name".into()),
++            Node::IncludeConstruct(_) | Node::IncludeOnceConstruct(_) | Node::RequireConstruct(_) | Node::RequireOnceConstruct(_) | Node::EvalConstruct(_) => {
++                Some("code it includes may use its variables".into())
++            }
++            Node::AnonymousClass(_) => Some("it declares a class".into()),
++            Node::Expression(Expression::Static(_)) | Node::Hint(Hint::Static(_)) => Some("it names `static`".into()),
++            Node::FunctionCall(c) => match c.function {
++                Expression::Identifier(id) => {
++                    let word = bytes_to_str(id.value()).trim_start_matches('\\').to_ascii_lowercase();
++                    let reads = ["compact", "extract", "get_defined_vars", "func_get_args", "func_get_arg", "func_num_args", "parse_str"];
++                    reads.contains(&word.as_str()).then(|| format!("it calls `{word}()`"))
++                }
++                _ => None,
++            },
++            _ => None,
++        };
++        if r.refusal.is_none() {
++            r.refusal = why;
++        }
++        true
++    });
++    if matches!(method.return_type_hint.as_ref().map(|h| &h.hint), Some(Hint::Static(_))) {
++        r.refusal.get_or_insert("it returns `static`".into());
++    }
++    Some(r)
++}
++
++#[derive(Default)]
++enum Turned {
++    Call(Vec<(Span, String)>),
++    Comment,
++    #[default]
++    Other,
++}
++
++/// The call whose method is named at `start`, with its object and the argument at `index` swapped, or
++/// without the object as an argument when `drop`.
++fn turned(text: &str, start: usize, index: usize, drop: bool) -> Turned {
++    with_parsed_program(text, "move_method", |program, text| {
++        let at = start as u32;
++        if program.trivia.iter().any(|t| t.kind.is_comment() && t.span.start.offset <= at && at < t.span.end.offset) {
++            return Turned::Comment;
++        }
++        let path = path_to(program, (at, at + 1));
++        let call = path.iter().rev().find_map(|n| match n {
++            Node::MethodCall(c) if c.method.span().start.offset == at => Some(*c),
++            _ => None,
++        });
++        let Some(call) = call else { return Turned::Other };
++        let args: Vec<_> = call.argument_list.arguments.iter().collect();
++        let plain = |e: &Expression<'_>| {
++            let mut e = e;
++            loop {
++                match e {
++                    Expression::Variable(Variable::Direct(_)) => return true,
++                    Expression::Access(Access::Property(p)) if matches!(p.property, ClassLikeMemberSelector::Identifier(_)) => e = p.object,
++                    _ => return false,
++                }
++            }
++        };
++        if args.iter().any(|a| !matches!(a, Argument::Positional(p) if p.ellipsis.is_none())) {
++            return Turned::Other;
++        }
++        let Some(Argument::Positional(new)) = args.get(index) else { return Turned::Other };
++        // Both are computed in another order now, and one of them maybe not at all.
++        if !plain(new.value) || !plain(call.object) {
++            return Turned::Other;
++        }
++        let words = |s: Span| text[s.0..s.1].to_string();
++        let (object, argument) = (span_of(call.object.span()), span_of(new.value.span()));
++        let mut edits = vec![(object, words(argument))];
++        if !drop {
++            edits.push((argument, words(object)));
++        } else {
++            let (from, to) = match (args.get(index + 1), index.checked_sub(1)) {
++                (Some(next), _) => (argument.0, next.span().start.offset as usize),
++                (None, Some(before)) => (args[before].span().end.offset as usize, argument.1),
++                (None, None) => argument,
++            };
++            edits.push(((from, to), String::new()));
++        }
++        Turned::Call(edits)
++    })
++}
+diff --git a/src/code_actions/pull_up_method/push_down.rs b/src/code_actions/pull_up_method/push_down.rs
+new file mode 100644
+index 0000000..d9e6bfb
+--- /dev/null
++++ b/src/code_actions/pull_up_method/push_down.rs
+@@ -0,0 +1,329 @@
++//! **Push down** (`semadex.pushDown`): a method, property or constant goes to every direct subclass.
++//!
++//! An abstract class keeps an abstract declaration of a method that is reached through it. Anything
++//! else that is reached through the class itself stays where it is, and the refusal names the place.
++
++use std::collections::HashSet;
++
++use mago_syntax::cst::class_like::property::Property;
++
++use super::*;
++use crate::code_actions::extract_variable::path_to;
++use crate::inheritance::{supertypes, used_traits_deep};
++
++pub(in crate::code_actions) const PUSH_DOWN: &str = "semadex.pushDown";
++const STALE: &str = "the declaration changed since this was offered";
++
++/// The member whose name is at the cursor.
++pub(super) struct Member {
++    pub(super) moved: Moved,
++    pub(super) kind: MemberRefKind,
++    /// The declaration up to its body, without what an abstract one can't have.
++    pub(super) head: String,
++}
++
++pub(super) fn member_at(program: &Program<'_>, content: &str, offset: usize) -> Option<Member> {
++    let at = offset as u32;
++    let on = |span: mago_span::Span| span.start.offset <= at && at <= span.end.offset;
++    let only = |moved, kind| Some(Member { moved, kind, head: String::new() });
++    innermost_at(program, at, |node| match node {
++        Node::Method(method) if on(method.name.span) => {
++            let moved = Moved::analyse(program, content, method);
++            let function = method.function.span.start.offset as usize;
++            let first = method.modifiers.iter().next().map_or(function, |m| m.span().start.offset as usize);
++            let kept = method.modifiers.iter().filter(|m| !matches!(m, Modifier::Final(_)));
++            let kept: String = kept.map(|m| format!("{} ", &content[span_of(m.span()).0..span_of(m.span()).1])).collect();
++            let end = method.body.span().start.offset as usize;
++            let head = format!("{}abstract {kept}{};", &content[moved.decl.0..first], content[function..end].trim_end());
++            Some(Member { moved, kind: MemberRefKind::Method, head })
++        }
++        Node::PlainProperty(property) => {
++            let item = property.items.iter().find(|i| on(i.variable().span))?;
++            let name = bytes_to_str(item.variable().name).trim_start_matches('$');
++            let whole = Property::Plain((*property).clone());
++            let mut moved = Moved::read(program, content, node, &whole, name, item.variable().span.start.offset + 1, &property.modifiers);
++            if property.items.len() > 1 {
++                moved.refusal = Some("it is declared together with others".into());
++            }
++            only(moved, MemberRefKind::Property)
++        }
++        Node::ClassLikeConstant(constant) => {
++            let item = constant.items.iter().find(|i| on(i.name.span))?;
++            let name = bytes_to_str(item.name.value);
++            let mut moved = Moved::read(program, content, node, constant, name, item.name.span.start.offset, &constant.modifiers);
++            if constant.items.len() > 1 {
++                moved.refusal = Some("it is declared together with others".into());
++            }
++            only(moved, MemberRefKind::Constant)
++        }
++        _ => None,
++    })
++}
++
++/// Whether the member named at `offset` is reached through `parent`, and whether that place is a
++/// declaration or a comment, which use nothing.
++fn read_at(content: &str, offset: usize) -> (bool, bool) {
++    crate::parser::with_parsed_program(content, "push_down", |program, _| {
++        let at = offset as u32;
++        if program.trivia.iter().any(|t| t.kind.is_comment() && t.span.start.offset <= at && at < t.span.end.offset) {
++            return (false, true);
++        }
++        let on = |span: mago_span::Span| span.start.offset <= at && at < span.end.offset;
++        let path = path_to(program, (at, at + 1));
++        for node in path.iter().rev() {
++            let class = match node {
++                Node::StaticMethodCall(c) => c.class,
++                Node::StaticMethodPartialApplication(c) => c.class,
++                Node::StaticPropertyAccess(c) => c.class,
++                Node::ClassConstantAccess(c) => c.class,
++                Node::Method(m) if on(m.name.span) => return (false, true),
++                Node::PropertyItem(p) if on(p.variable().span) => return (false, true),
++                Node::ClassLikeConstantItem(c) if on(c.name.span) => return (false, true),
++                Node::Statement(_) => break,
++                _ => continue,
++            };
++            return (matches!(class, Expression::Parent(_)), false);
++        }
++        (false, false)
++    })
++}
++
++pub(super) fn has(class: &ClassInfo, name: &str, kind: MemberRefKind) -> bool {
++    match kind {
++        MemberRefKind::Method => class.methods.iter().any(|m| m.name.eq_ignore_ascii_case(name) && !m.is_virtual),
++        MemberRefKind::Property => class.properties.iter().any(|p| p.name == name && !p.is_virtual),
++        _ => class.constants.iter().any(|c| c.name == name),
++    }
++}
++
++impl Backend {
++    fn direct_subclasses(&self, uri: &str, class: &ClassInfo) -> Vec<Arc<ClassInfo>> {
++        let ctx = self.file_context(uri);
++        let loader = self.resolved_class_loader(&ctx);
++        let fqn = class.fqn();
++        let mut found = self.find_implementors(crate::util::short_name(&fqn), &fqn, &loader, true, false, false);
++        found.retain(|c| {
++            c.parent_class.is_some_and(|p| p.trim_start_matches('\\').eq_ignore_ascii_case(&fqn))
++        });
++        found
++    }
++
++    pub(crate) fn collect_push_down_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start != params.range.end || !self.is_editable_uri(uri) {
++            return;
++        }
++        let offset = position_to_byte_offset(content, params.range.start);
++        let member = crate::parser::with_parsed_program(content, "push_down", |p, text| member_at(p, text, offset));
++        let Some(Member { moved, .. }) = member.filter(|m| m.moved.private.is_none() && !m.moved.is_abstract) else {
++            return;
++        };
++        let Some(class) = self.class_at_offset(uri, offset as u32) else { return };
++        if class.kind != ClassLikeKind::Class || class.is_final || self.direct_subclasses(uri, &class).is_empty() {
++            return;
++        }
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title: format!("Push '{}' down to the subclasses", moved.name),
++            kind: Some(CodeActionKind::new("refactor.move")),
++            data: Some(make_code_action_data(PUSH_DOWN, uri, &params.range, serde_json::json!({"name": moved.name}))),
++            ..CodeAction::default()
++        }));
++    }
++
++    pub(in crate::code_actions) fn push_down_edit(
++        &self,
++        data: &CodeActionData,
++        content: &str,
++    ) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let offset = position_to_byte_offset(content, data.range.start);
++        let member = crate::parser::with_parsed_program(content, "push_down", |p, text| member_at(p, text, offset))
++            .filter(|m| data.extra["name"].as_str() == Some(m.moved.name.as_str()))
++            .ok_or(STALE)?;
++        let Member { mut moved, kind, head } = member;
++        let name = moved.name.clone();
++        let refuse = |why: String| Err(format!("`{name}` was not pushed down: {why}"));
++        self.declared_once(uri, moved.name_start)?;
++        if let Some(why) = moved.refusal.take() {
++            return refuse(why);
++        }
++        if moved.is_static && kind == MemberRefKind::Property {
++            return refuse("each subclass would get its own copy of a static property".into());
++        }
++        if name.starts_with("__") {
++            return refuse("PHP calls it by itself".into());
++        }
++        let class = self.class_at_offset(uri, moved.name_start as u32).ok_or(STALE)?;
++        let own = class.fqn().to_string();
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let below = |c: &ClassInfo| {
++            !c.fqn().eq_ignore_ascii_case(&own) && supertypes(c, &loader).iter().any(|(_, s)| s.fqn().eq_ignore_ascii_case(&own))
++        };
++        let parent_is_own =
++            |c: &ClassInfo| c.parent_class.is_some_and(|p| p.trim_start_matches('\\').eq_ignore_ascii_case(&own));
++
++        // What is reached through the class itself, by `parent::` or by what isn't known.
++        let at = offset_to_position(content, moved.name_start);
++        let mut through: Vec<(String, u32)> = Vec::new();
++        let mut parents: Vec<(String, u32)> = Vec::new();
++        let mut seen: HashSet<(String, u32)> = HashSet::new();
++        for place in self.find_references(uri, content, at, false).unwrap_or_default() {
++            let at_uri = place.uri.to_string();
++            let text = if at_uri == uri { content.to_string() } else { self.get_file_content(&at_uri).ok_or(STALE)? };
++            let offset = position_to_byte_offset(&text, place.range.start);
++            let line = place.range.start.line + 1;
++            seen.insert((at_uri.clone(), line));
++            if at_uri == uri && (moved.whole.0..moved.whole.1).contains(&offset) {
++                continue;
++            }
++            let (by_parent, no_use) = read_at(&text, offset);
++            let here = self.class_at_offset(&at_uri, offset as u32);
++            if no_use {
++                continue;
++            }
++            if by_parent {
++                if here.as_ref().is_none_or(|c| parent_is_own(c)) {
++                    parents.push((at_uri, line));
++                }
++                continue;
++            }
++            let ctx = self.file_context(&at_uri);
++            let _scope = self.enter_request_scope_borrowed(&at_uri, &text);
++            let map = self.symbol_map_for(&at_uri).ok_or(STALE)?;
++            let source = map.source(&text).ok_or(STALE)?;
++            let on = map.spans.iter().find_map(|s| match &s.kind {
++                SymbolKind::MemberAccess { subject_text, is_static, .. } if s.start as usize <= offset && offset < s.end as usize => {
++                    Some(self.resolve_subject_to_fqns(subject_text.as_str(source), *is_static, &ctx, s.start, &text))
++                }
++                _ => None,
++            });
++            let fine = on.is_some_and(|on| {
++                !on.is_empty() && on.iter().all(|f| loader(Fqn::new(f)).is_some_and(|c| below(&c)))
++            });
++            if !fine {
++                through.push((at_uri, line));
++            }
++        }
++        for m in self.missed_usages(&class, &name, kind == MemberRefKind::Method) {
++            let inside = m.uri == uri && (moved.whole.0..moved.whole.1).contains(&m.offset);
++            if !inside && !seen.contains(&(m.uri.clone(), m.line)) {
++                through.push((m.uri, m.line));
++            }
++        }
++        if kind == MemberRefKind::Method {
++            through.extend(self.doubtful_usages(uri, moved.name_start, &name, None, moved.whole, &seen));
++        }
++        if !parents.is_empty() {
++            return refuse(format!("`parent::` reaches it at {}", self.listed(&parents)));
++        }
++        let above = supertypes(&class, &loader).into_iter().map(|(_, s)| s);
++        let traits = used_traits_deep(&class.used_traits, &loader);
++        let above: Vec<String> = above
++            .chain(traits.into_iter().map(|(_, t)| t))
++            .filter(|c| has(c, &name, kind))
++            .map(|c| c.name.to_string())
++            .collect();
++        let keep = kind == MemberRefKind::Method && class.is_abstract && !moved.is_static;
++        if !keep {
++            if let Some(above) = above.first() {
++                return refuse(format!("`{above}` declares it too"));
++            }
++            if !through.is_empty() {
++                return refuse(format!("it is used through `{}`, or may be, at {}", class.name, self.listed(&through)));
++            }
++        }
++
++        // What it uses has to be there, and be the same, in the subclasses.
++        let map = self.symbol_map_for(uri).ok_or(STALE)?;
++        let source = map.source(content).ok_or(STALE)?;
++        for span in map.spans.iter().filter(|s| moved.whole.0 <= s.start as usize && (s.end as usize) <= moved.whole.1) {
++            let SymbolKind::MemberAccess { subject_text, member_name, .. } = &span.kind else { continue };
++            let private = match MemberRefKind::of_access(span) {
++                Some(MemberRefKind::Method) => class.methods.iter().any(|m| m.name.eq_ignore_ascii_case(member_name) && m.visibility == Visibility::Private),
++                Some(MemberRefKind::Property) => class.properties.iter().any(|m| m.name == *member_name && m.visibility == Visibility::Private),
++                _ => class.constants.iter().any(|m| m.name == *member_name && m.visibility == Visibility::Private),
++            };
++            if private {
++                let subject = subject_text.as_str(source);
++                return refuse(format!("it uses `{member_name}` of `{subject}`, which may be the one private to `{}`", class.name));
++            }
++        }
++        let ctx = self.file_context_at(uri, moved.name_start as u32);
++        let (members, mut names) = method_uses(&map, content, &moved, &ctx);
++        let scope = crate::parser::with_parsed_program(content, "push_down", |p, _| {
++            Backend::import_block_in_program(p, moved.name_start as u32)
++        });
++        for n in names.iter_mut().filter(|n| n.kind != NameKind::Class) {
++            n.fqn = self.read_name(n, &scope);
++        }
++        let nameless = self.symbols.uri_classes_index.read().iter().find_map(|(file, classes)| {
++            let c = classes.iter().find(|c| c.name.starts_with("__anonymous") && parent_is_own(c))?;
++            Some((file.to_string(), c.start_offset as usize))
++        });
++        if let Some((file, start)) = nameless {
++            let line = self.get_file_content(&file).map_or(0, |t| t[..start.min(t.len())].matches('\n').count());
++            return refuse(format!("an anonymous class extends `{}` at {}", class.name, self.listed(&[(file, line as u32 + 1)])));
++        }
++        let subclasses = self.direct_subclasses(uri, &class);
++        if subclasses.is_empty() {
++            return refuse(format!("`{}` has no subclass", class.name));
++        }
++        let (moved_whole, declared_visibility) = (moved.whole, Visibility::Public);
++        let mut plan = Plan {
++            moved,
++            source: class.clone(),
++            parent: class.clone(),
++            parent_uri: String::new(),
++            members,
++            names,
++            declared_visibility,
++            raw: Vec::new(),
++        };
++        let mut changes: HashMap<String, Vec<TextEdit>> = HashMap::new();
++        for sub in subclasses {
++            let sub_uri = self.class_declaration_uri(&sub.fqn()).ok_or("a subclass cannot be found")?;
++            if !self.is_editable_uri(&sub_uri) {
++                return refuse(format!("the subclass `{}` is not in the project", sub.name));
++            }
++            if has(&sub, &name, kind) || used_traits_deep(&sub.used_traits, &loader).iter().any(|(_, t)| has(t, &name, kind)) {
++                continue;
++            }
++            if let Some(again) = plan.members.iter().find(|m| m.through_self && has(&sub, &m.name, m.kind)) {
++                return refuse(format!("it uses `self::{}`, which `{}` declares again", again.name, sub.name));
++            }
++            let start = sub.start_offset as usize + 1;
++            if let Some(hidden) = self.hidden_in(uri, content, plan.moved.name_start, &sub_uri, start) {
++                return refuse(format!("it uses {hidden}, which `{}` has no access to", sub.name));
++            }
++            let text = if sub_uri == uri { content.to_string() } else { self.get_file_content(&sub_uri).ok_or(STALE)? };
++            plan.parent = sub;
++            let edits = self.insertion_edits(content, &text, &plan)?;
++            let all = changes.entry(sub_uri).or_default();
++            for edit in edits {
++                // Two subclasses in one file need an import once.
++                if !all.contains(&edit) {
++                    all.push(edit);
++                }
++            }
++        }
++        let own_edits = changes.entry(uri.to_string()).or_default();
++        if keep && (!through.is_empty() || !above.is_empty()) {
++            let (from, to) = plan.moved.decl;
++            own_edits.push(TextEdit { range: byte_range_to_lsp_range(content, from, to), new_text: head });
++        } else {
++            let (from, to) = declaration_removal(content, moved_whole);
++            own_edits.push(TextEdit { range: byte_range_to_lsp_range(content, from, to), new_text: String::new() });
++        }
++        let mut by_url = HashMap::new();
++        for (file, mut edits) in changes {
++            crate::code_actions::sort_edits_by_position(&mut edits);
++            by_url.insert(crate::util::parse_url(&file).ok_or(STALE)?, edits);
++        }
++        Ok(crate::code_actions::multi_file_edit(by_url))
++    }
++}
 diff --git a/src/code_actions/remove_parameter/declaration.rs b/src/code_actions/remove_parameter/declaration.rs
 index abec09f..523433d 100644
 --- a/src/code_actions/remove_parameter/declaration.rs
@@ -2797,13 +5443,15 @@ index abec09f..523433d 100644
      }
  
 diff --git a/src/code_actions/remove_parameter/mod.rs b/src/code_actions/remove_parameter/mod.rs
-index e1c5f55..cd8e344 100644
+index e1c5f55..bcf4ad3 100644
 --- a/src/code_actions/remove_parameter/mod.rs
 +++ b/src/code_actions/remove_parameter/mod.rs
-@@ -25,6 +25,7 @@
+@@ -24,7 +24,8 @@
+ //! refused by a client that cannot.
  
  mod declaration;
- mod rewrite;
+-mod rewrite;
++pub(super) mod rewrite;
 +pub(super) mod signature;
  mod sites;
  
@@ -2826,7 +5474,27 @@ index e1c5f55..cd8e344 100644
              return Err(STALE.to_string());
          }
  
-@@ -273,12 +275,41 @@ impl Backend {
+@@ -247,7 +249,18 @@ impl Backend {
+         // A search from a declaration finds the overrides below it, so an
+         // override is searched from the declarations above it as well.
+         let mut origins = vec![(decl_uri.to_string(), decl_offset)];
+-        if base.is_method && !base.is_constructor() {
++        // A new optional parameter is no matter to what is overridden, only to what overrides.
++        let own = data.extra["below"].as_bool() == Some(true);
++        let own = own.then(|| self.class_at_offset(decl_uri, decl_offset as u32)).flatten();
++        let concerned = |uri: &str, decl: &Declaration| {
++            let Some(own) = &own else { return true };
++            let loader = |name: Fqn<'_>| self.find_or_load_class(&name);
++            self.class_at_offset(uri, decl.name_start as u32).is_none_or(|c| {
++                c.fqn() == own.fqn()
++                    || crate::inheritance::supertypes(&c, &loader).iter().any(|(_, s)| s.fqn() == own.fqn())
++            })
++        };
++        if base.is_method && !base.is_constructor() && own.is_none() {
+             origins.extend(self.ancestor_declarations(decl_uri, decl_offset, &base.name)?);
+         }
+         let mut ranges: HashMap<String, Vec<Range>> = HashMap::new();
+@@ -273,12 +286,41 @@ impl Backend {
              }
          }
  
@@ -2868,7 +5536,7 @@ index e1c5f55..cd8e344 100644
                  skipped += ranges.len();
                  continue;
              }
-@@ -304,7 +335,14 @@ impl Backend {
+@@ -304,10 +346,18 @@ impl Backend {
                  declarations: Vec::new(),
                  calls: Vec::new(),
              };
@@ -2883,8 +5551,13 @@ index e1c5f55..cd8e344 100644
 +                }
                  match found {
                      Found::Declaration(decl) => {
-                         if !work
-@@ -328,6 +366,20 @@ impl Backend {
+-                        if !work
++                        if concerned(&uri, &decl)
++                            && !work
+                             .declarations
+                             .iter()
+                             .any(|d| d.name_start == decl.name_start)
+@@ -328,6 +378,20 @@ impl Backend {
              files.push((uri, work));
          }
          files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2905,7 +5578,7 @@ index e1c5f55..cd8e344 100644
  
          for (_, work) in &files {
              for decl in &work.declarations {
-@@ -416,7 +468,7 @@ impl Backend {
+@@ -416,7 +480,7 @@ impl Backend {
      /// declared around `decl_offset`, as file and name offset.  A method
      /// that overrides one outside the project has to keep its signature, so
      /// that refuses the removal.
@@ -3274,12 +5947,25 @@ index 0000000..8937fd0
 +        assert_eq!(change(php, "go", "$b, $a, ...$r").unwrap(), "<?php\nfunction go($b, $a, ...$r) {}\ngo(2, 1, 3, 4);");
 +    }
 +}
+diff --git a/src/code_actions/replace_fqcn.rs b/src/code_actions/replace_fqcn.rs
+index 67625ea..524678f 100644
+--- a/src/code_actions/replace_fqcn.rs
++++ b/src/code_actions/replace_fqcn.rs
+@@ -92,7 +92,7 @@ impl ImportBatch {
+ fn symbol_name_and_kind(span: &SymbolSpan) -> Option<(&str, ImportKind)> {
+     match &span.kind {
+         SymbolKind::ClassReference { name, context, .. }
+-            if !matches!(context, ClassRefContext::UseImport | ClassRefContext::Dql) =>
++            if !matches!(context, ClassRefContext::UseImport | ClassRefContext::Dql | ClassRefContext::InString) =>
+         {
+             Some((name, ImportKind::Class))
+         }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..bfc682d
+index 0000000..98eb757
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,781 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -3426,6 +6112,17 @@ index 0000000..bfc682d
 +                    self.extract_named(&data, &content, name)
 +                })
 +            }
++            super::make_static::MAKE_STATIC => Some(self.make_static_edit(&data, &content)),
++            super::introduce_parameter::INTRODUCE_PARAMETER => {
++                let name = raw["newName"].as_str().unwrap_or("");
++                Some(self.introduce_parameter_edit(&mut data, &content, name))
++            }
++            super::pull_up_method::move_member::MOVE_MEMBER => {
++                Some(self.move_member_edit(&data, &content, raw["newName"].as_str().unwrap_or("")))
++            }
++            super::pull_up_method::move_member::MOVE_METHOD => Some(self.move_method_edit(&data, &content)),
++            super::pull_up_method::push_down::PUSH_DOWN => Some(self.push_down_edit(&data, &content)),
++            super::pull_up_method::ACTION_KIND => Some(self.pull_up(&data, &content)),
 +            super::inline_method::CALL_KIND => Some(self.inline_call_edit(&data, &content)),
 +            super::inline_method::ALL_KIND => Some(self.inline_all_calls_edit(&data)),
 +            super::remove_parameter::ACTION_KIND => Some(self.remove_parameter_edit(&data)),
@@ -3505,7 +6202,7 @@ index 0000000..bfc682d
 +            let is_it = |value: &Expression<'_>| {
 +                let span = value.span();
 +                (span.start.offset, span.end.offset) == range
-+                    && matches!(value, Expression::ArrayAccess(_) | Expression::Access(Access::Property(_) | Access::StaticProperty(_)))
++                    && matches!(value, Expression::ArrayAccess(_) | Expression::Variable(_) | Expression::Access(Access::Property(_) | Access::StaticProperty(_)))
 +            };
 +            let Some(index) = list.arguments.iter().position(|a| is_it(a.value())) else {
 +                return false;
@@ -3947,7 +6644,7 @@ index 0000000..bfc682d
 +}
 +
 +/// `'name'`, `'A::name'` or `'A\name'`: the end of a quoted string.
-+fn is_whole_string(text: &str, start: usize, end: usize) -> bool {
++pub(super) fn is_whole_string(text: &str, start: usize, end: usize) -> bool {
 +    let Some(quote @ (b'\'' | b'"')) = text.as_bytes().get(end) else { return false };
 +    let before = &text.as_bytes()[..start];
 +    before.last() == Some(quote) || before.ends_with(b"::") || before.ends_with(b"\\")
@@ -4050,6 +6747,38 @@ index 0000000..bfc682d
 +    }
 +    count == 1
 +}
+diff --git a/src/diagnostics/invalid_class_kind.rs b/src/diagnostics/invalid_class_kind.rs
+index a824dae..e1a80d2 100644
+--- a/src/diagnostics/invalid_class_kind.rs
++++ b/src/diagnostics/invalid_class_kind.rs
+@@ -101,6 +101,7 @@ impl Backend {
+                     | ClassRefContext::CoversTarget
+                     | ClassRefContext::DocblockSee
+                     | ClassRefContext::Annotation
++                    | ClassRefContext::InString
+                     | ClassRefContext::Dql
+             ) {
+                 continue;
+@@ -405,6 +406,7 @@ fn check_kind_in_context(
+         | ClassRefContext::TypeOperatorOperand
+         | ClassRefContext::DocblockSee
+         | ClassRefContext::Annotation
++        | ClassRefContext::InString
+         | ClassRefContext::Dql => None,
+     }
+ }
+diff --git a/src/diagnostics/newer_builtins.rs b/src/diagnostics/newer_builtins.rs
+index 17029d4..b69bedd 100644
+--- a/src/diagnostics/newer_builtins.rs
++++ b/src/diagnostics/newer_builtins.rs
+@@ -365,6 +365,7 @@ fn names_class_in_code(context: ClassRefContext) -> bool {
+             | ClassRefContext::Dql
+             | ClassRefContext::DocblockSee
+             | ClassRefContext::Annotation
++            | ClassRefContext::InString
+     )
+ }
+ 
 diff --git a/src/diagnostics/type_errors/arguments.rs b/src/diagnostics/type_errors/arguments.rs
 index 466d203..6535a48 100644
 --- a/src/diagnostics/type_errors/arguments.rs
@@ -4067,6 +6796,19 @@ index 466d203..6535a48 100644
          if let Some(native) = native {
              self.check_against(call, filled, &native, out);
          }
+diff --git a/src/diagnostics/unknown_classes.rs b/src/diagnostics/unknown_classes.rs
+index 9805833..272ef27 100644
+--- a/src/diagnostics/unknown_classes.rs
++++ b/src/diagnostics/unknown_classes.rs
+@@ -108,7 +108,7 @@ impl Backend {
+             // (`@Given`, `@SuppressWarnings`).
+             if matches!(
+                 ref_context,
+-                ClassRefContext::DocblockSee | ClassRefContext::Annotation
++                ClassRefContext::DocblockSee | ClassRefContext::Annotation | ClassRefContext::InString
+             ) {
+                 continue;
+             }
 diff --git a/src/diagnostics/workspace.rs b/src/diagnostics/workspace.rs
 index 045bebe..71e0a6f 100644
 --- a/src/diagnostics/workspace.rs
@@ -4080,6 +6822,26 @@ index 045bebe..71e0a6f 100644
          let vendor_prefixes = self.workspace.vendor_uri_prefixes.lock().clone();
          let excludes = self.diagnostic_excludes();
          uris.retain(|uri| {
+diff --git a/src/indexing/watch.rs b/src/indexing/watch.rs
+index ede1336..5065321 100644
+--- a/src/indexing/watch.rs
++++ b/src/indexing/watch.rs
+@@ -155,6 +155,15 @@ impl Backend {
+         }
+         self.note_magento_component_changes(changes.iter().map(|change| change.uri.as_str()));
+         let theme_hooks_changed = self.note_drupal_theme_watched_changes(&changes);
++        // An open file that changes on disk was saved, by a client that has no
++        // other way to say so.
++        for change in changes.iter().filter(|c| c.kind == FileChangeType::Changed) {
++            let uri = change.uri.as_str();
++            if self.open_files.read().contains_key(uri) && !self.is_resource_uri(uri) {
++                self.parse_pending_edit(uri);
++                self.schedule_diagnostics_for_open_files(uri);
++            }
++        }
+         let mut batch = self.classify_watched_changes(&changes, root);
+         if batch.is_empty() {
+             if theme_hooks_changed {
 diff --git a/src/lib.rs b/src/lib.rs
 index 7202006..92718f9 100644
 --- a/src/lib.rs
@@ -4093,7 +6855,7 @@ index 7202006..92718f9 100644
  // always compiled; the feature only makes its API public.
  #[cfg(feature = "semantic-export")]
 diff --git a/src/parser/ast_publish/globals.rs b/src/parser/ast_publish/globals.rs
-index 3f8c113..063c205 100644
+index 3f8c113..7689791 100644
 --- a/src/parser/ast_publish/globals.rs
 +++ b/src/parser/ast_publish/globals.rs
 @@ -251,7 +251,13 @@ impl Backend {
@@ -4107,10 +6869,154 @@ index 3f8c113..063c205 100644
 +                            .stub_function_index
 +                            .read()
 +                            .get(fqn.as_str())
-+                            .is_some_and(|stub| crate::stubs::is_bundled_extension_stub_file(stub))
++                            .is_some_and(|stub| !crate::stubs::is_unbundled_extension_stub_file(stub))
                          && !stubs.contains_uri(&update.uri)
                          && self
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
+diff --git a/src/rename/class/mod.rs b/src/rename/class/mod.rs
+index cbfd9e5..872f33c 100644
+--- a/src/rename/class/mod.rs
++++ b/src/rename/class/mod.rs
+@@ -25,6 +25,7 @@ use crate::symbol_map::SymbolKind;
+ use crate::util::{build_fqn, strip_fqn_prefix};
+ 
+ use super::RenameOutcome;
++pub(crate) use rewrite::class_in_string;
+ use rewrite::locations_by_block;
+ 
+ impl Backend {
+diff --git a/src/rename/class/rewrite.rs b/src/rename/class/rewrite.rs
+index 32f23e5..3797563 100644
+--- a/src/rename/class/rewrite.rs
++++ b/src/rename/class/rewrite.rs
+@@ -13,6 +13,7 @@ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+ use crate::text_position::{position_to_byte_offset, ranges_overlap};
++use crate::util::strip_fqn_prefix;
+ 
+ use super::super::parse_edit_target_uri;
+ use super::imports::{
+@@ -54,6 +55,8 @@ pub(super) struct ReferenceRewrite {
+     /// Whether short-name references are rewritten at all: a move that
+     /// keeps the short name and adds no aliased import leaves them alone.
+     rewrite_short_refs: bool,
++    /// The class's new name in full.
++    new_fqn: String,
+ }
+ 
+ impl Backend {
+@@ -147,6 +150,7 @@ impl FileRewrite {
+             skip_alias_refs,
+             in_code_replacement,
+             rewrite_short_refs: class_name_changed || new_import_alias.is_some(),
++            new_fqn: strip_fqn_prefix(new_fqn).to_string(),
+         }
+     }
+ 
+@@ -205,7 +209,14 @@ impl FileRewrite {
+                 continue;
+             }
+ 
+-            if source_text.contains('\\') {
++            // A string names the class in full, whatever the file imports.
++            let quote = self.content[..start].chars().next_back();
++            if let Some(quote @ ('\'' | '"')) = quote {
++                edits.push(TextEdit {
++                    range: loc.range,
++                    new_text: class_in_string(source_text, &rewrite.new_fqn, quote),
++                });
++            } else if source_text.contains('\\') {
+                 edits.push(TextEdit {
+                     range: loc.range,
+                     new_text: qualified(source_text),
+@@ -230,3 +241,15 @@ impl FileRewrite {
+         (edits, has_short_name_ref)
+     }
+ }
++
++/// `new_fqn` as a string between `quote`s spells it that spelled `source`.
++pub(crate) fn class_in_string(source: &str, new_fqn: &str, quote: char) -> String {
++    let root = if source.starts_with('\\') { "\\" } else { "" };
++    let name = format!("{root}{new_fqn}");
++    // `"App\new"` would hold a line break.
++    if source.contains("\\\\") || quote == '"' {
++        name.replace('\\', "\\\\")
++    } else {
++        name
++    }
++}
+diff --git a/src/rename/mod.rs b/src/rename/mod.rs
+index 3a930df..efe5748 100644
+--- a/src/rename/mod.rs
++++ b/src/rename/mod.rs
+@@ -38,6 +38,7 @@
+ 
+ mod alias;
+ mod class;
++pub(crate) use class::class_in_string;
+ mod conflict;
+ mod file_operations;
+ mod namespace;
+diff --git a/src/rename/namespace/mod.rs b/src/rename/namespace/mod.rs
+index 7b21c98..1c90a81 100644
+--- a/src/rename/namespace/mod.rs
++++ b/src/rename/namespace/mod.rs
+@@ -433,6 +433,21 @@ impl Backend {
+                 .get(span.start as usize..span.end as usize)
+                 .unwrap_or("");
+ 
++            if *ref_context == ClassRefContext::InString {
++                let quote = content[..span.start as usize].chars().next_back().unwrap_or('"');
++                if !source_spells_reference_fully(&source.replace("\\\\", "\\"), name) {
++                    return false;
++                }
++                edits.push(TextEdit {
++                    range: Range {
++                        start: offset_to_position(content, span.start as usize),
++                        end: offset_to_position(content, span.end as usize),
++                    },
++                    new_text: super::class::class_in_string(source, &new_fqn, quote),
++                });
++                continue;
++            }
++
+             // A same-length edit keeps `matches_source` happy while still
+             // moving the token, so re-read the span and require it to
+             // spell the name the map recorded.
+diff --git a/src/rename/validate.rs b/src/rename/validate.rs
+index bf830ba..77834c5 100644
+--- a/src/rename/validate.rs
++++ b/src/rename/validate.rs
+@@ -28,7 +28,7 @@ use std::sync::Arc;
+ use tower_lsp_server::gen_lsp_types::{Location, Range};
+ 
+ use crate::Backend;
+-use crate::symbol_map::{SymbolKind, SymbolSpan};
++use crate::symbol_map::{ClassRefContext, SymbolKind, SymbolSpan};
+ use crate::text_position::position_to_byte_offset;
+ 
+ /// What the source text at a reference range must still look like.
+@@ -171,6 +171,9 @@ pub(super) fn span_spells_its_name(content: &str, span: &SymbolSpan) -> bool {
+             SymbolKind::FunctionCall {
+                 callback: Some(_),
+                 ..
++            } | SymbolKind::ClassReference {
++                context: ClassRefContext::InString,
++                ..
+             }
+         ) && unescaped_name(text).is_some_and(|text| text.eq_ignore_ascii_case(name))
+ }
+@@ -304,8 +307,7 @@ fn range_matches(content: &str, range: Range, expected: &Expected) -> bool {
+         Expected::Method(name) => {
+             text.eq_ignore_ascii_case(name) || escaped_action_matches(content, start, text, name)
+         }
+-        Expected::Name => is_name_token(text),
+-        Expected::FunctionName => {
++        Expected::Name | Expected::FunctionName => {
+             is_name_token(text) || unescaped_name(text).is_some_and(|text| is_name_token(&text))
+         }
+         Expected::Key(key) => {
 diff --git a/src/scope_collector/mod.rs b/src/scope_collector/mod.rs
 index 8605cbb..c0b0080 100644
 --- a/src/scope_collector/mod.rs
@@ -4294,3 +7200,200 @@ index 0000000..5dfa2cb
 +        .unwrap_or_default()
 +    }
 +}
+diff --git a/src/semantic_export/occurrences.rs b/src/semantic_export/occurrences.rs
+index c61795a..246c4fc 100644
+--- a/src/semantic_export/occurrences.rs
++++ b/src/semantic_export/occurrences.rs
+@@ -111,6 +111,7 @@ pub(super) fn export_span(
+                     ClassRefContext::TypeOperatorOperand
+                         | ClassRefContext::DocblockSee
+                         | ClassRefContext::Annotation
++                        | ClassRefContext::InString
+                 )
+             {
+                 output.diagnostics.push(ExportDiagnostic {
+diff --git a/src/semantic_tokens.rs b/src/semantic_tokens.rs
+index a723490..c449487 100644
+--- a/src/semantic_tokens.rs
++++ b/src/semantic_tokens.rs
+@@ -291,6 +291,8 @@ impl Backend {
+                             continue;
+                         }
+                         (TT_DECORATOR, 0)
++                    } else if *context == ClassRefContext::InString {
++                        continue;
+                     } else if *context == ClassRefContext::UseImport {
+                         if !is_blade {
+                             continue;
+diff --git a/src/stubs.rs b/src/stubs.rs
+index 6314042..fba133e 100644
+--- a/src/stubs.rs
++++ b/src/stubs.rs
+@@ -255,6 +255,12 @@ pub(crate) fn is_bundled_extension_stub_file(content: &str) -> bool {
+     embedded_file_index(content).is_some_and(|i| is_bundled_extension(STUB_FILE_EXTENSIONS[i]))
+ }
+ 
++/// Whether `content` is the stub file of an extension that doesn't come with
++/// PHP, so that what it declares may not be there.
++pub(crate) fn is_unbundled_extension_stub_file(content: &str) -> bool {
++    embedded_file_index(content).is_some_and(|i| !is_bundled_extension(STUB_FILE_EXTENSIONS[i]))
++}
++
+ /// Build a lookup table mapping class/interface/trait short names to their
+ /// embedded PHP source code.
+ ///
+diff --git a/src/symbol_map/extraction/expressions/calls.rs b/src/symbol_map/extraction/expressions/calls.rs
+index a020809..46b1b58 100644
+--- a/src/symbol_map/extraction/expressions/calls.rs
++++ b/src/symbol_map/extraction/expressions/calls.rs
+@@ -356,6 +356,9 @@ fn extract_function_call<'a>(
+                     false,
+                     &mut ctx.spans,
+                 );
++                if let Some(first) = func_call.argument_list.arguments.first() {
++                    emit_class_constant_string_spans(first.value(), ctx.content, &mut ctx.spans);
++                }
+             }
+             emit_clone_with_spans(func_call, ctx);
+             crate::tempest::record_function_call(func_call, ident, ctx);
+diff --git a/src/symbol_map/extraction/expressions/mod.rs b/src/symbol_map/extraction/expressions/mod.rs
+index c35e257..af8fc30 100644
+--- a/src/symbol_map/extraction/expressions/mod.rs
++++ b/src/symbol_map/extraction/expressions/mod.rs
+@@ -469,6 +469,7 @@ pub(super) fn extract_from_expression<'a>(
+             if ctx.yii {
+                 record_yii_alias(literal, ctx);
+             }
++            try_emit_class_string_span(expr, ctx.content, &mut ctx.string_callables);
+             try_emit_string_callable_span(expr, ctx.content, &mut ctx.string_callables);
+         }
+ 
+diff --git a/src/symbol_map/extraction/expressions/string_names.rs b/src/symbol_map/extraction/expressions/string_names.rs
+index f72f0db..53c66d9 100644
+--- a/src/symbol_map/extraction/expressions/string_names.rs
++++ b/src/symbol_map/extraction/expressions/string_names.rs
+@@ -112,6 +112,45 @@ pub(super) fn try_emit_array_callable_span(
+     }
+ }
+ 
++/// Record a class reference over a string that spells a qualified name
++/// (`'App\Mail\Mailer'`), held back like a callable string's method (see
++/// [`try_emit_string_callable_span`]).
++///
++/// A name without a namespace is left out: it is any word.
++pub(super) fn try_emit_class_string_span(
++    expr: &Expression<'_>,
++    content: &str,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
++    if let Some((value, start, end)) = resolved_string_literal(expr, content)
++        && value.trim_start_matches('\\').contains('\\')
++    {
++        hold_back_class(value, (start, end), (start, end), content, string_callables);
++    }
++}
++
++/// Hold back a class reference to `name`, spelled at `at` in the string at
++/// `string`, unless escapes other than of backslashes spell it.
++fn hold_back_class(
++    name: &str,
++    at: (usize, usize),
++    string: (usize, usize),
++    content: &str,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
++    let spelled = &content[at.0..at.1];
++    if spelled != name && spelled.replace("\\\\", "\\") != name {
++        return;
++    }
++    let Some(name) = class_string_subject(name).filter(|name| name.starts_with('\\')) else {
++        return;
++    };
++    string_callables.push((
++        class_ref_span_ctx(at.0 as u32, at.1 as u32, &name, ClassRefContext::InString),
++        (string.0 as u32, string.1 as u32),
++    ));
++}
++
+ /// Detect a callable string naming a static method — `'Class::method'`,
+ /// as `is_callable()`, `call_user_func()`, `array_map()` and
+ /// `Closure::fromCallable()` accept it — and record a span over the method
+@@ -141,6 +180,7 @@ pub(super) fn try_emit_string_callable_span(
+     let method_start = end - method.len();
+     // The class half is spelled as written unless an escape changed it.
+     let class_end = method_start - 2;
++    hold_back_class(class, (start, class_end), (start, end), content, string_callables);
+     let subject = SubjectText::new(subject, start as u32, class_end as u32, content);
+     string_callables.push((
+         array_callable_span(subject, method, method_start, true),
+@@ -148,6 +188,23 @@ pub(super) fn try_emit_string_callable_span(
+     ));
+ }
+ 
++/// The class and constant that the argument of `constant('Foo::BAR')` or
++/// `defined('Foo::BAR')` names.
++pub(super) fn emit_class_constant_string_spans(
++    argument: &Expression<'_>,
++    content: &str,
++    spans: &mut Vec<SymbolSpan>,
++) {
++    let mut found = Vec::new();
++    try_emit_string_callable_span(argument, content, &mut found);
++    for (mut span, _) in found {
++        if let SymbolKind::MemberAccess { is_method_call, .. } = &mut span.kind {
++            *is_method_call = false;
++        }
++        spans.push(span);
++    }
++}
++
+ /// Add the spans held back for callables named by strings to the file's
+ /// `spans`, sorted by start, keeping each only where no other span reaches
+ /// into the strings it was read from.
+diff --git a/src/symbol_map/span.rs b/src/symbol_map/span.rs
+index 83043d3..406b7ca 100644
+--- a/src/symbol_map/span.rs
++++ b/src/symbol_map/span.rs
+@@ -129,6 +129,12 @@ pub(crate) enum ClassRefContext {
+     /// a docblock tag is not obliged to name a class (`@Given`, `@group`),
+     /// so one that resolves to nothing is not an error.
+     Annotation,
++    /// As a class name in a string (`'App\Mail\Mailer'`), which PHP reads as
++    /// fully qualified when it uses the string as a class.
++    ///
++    /// Whether the string is used as one isn't known, so one that names no
++    /// class is not an error.
++    InString,
+ }
+ 
+ /// What reads the string a [`SymbolKind::FunctionCall`] callback span
+diff --git a/src/symbol_map/tests.rs b/src/symbol_map/tests.rs
+index 139ace2..e98c7a5 100644
+--- a/src/symbol_map/tests.rs
++++ b/src/symbol_map/tests.rs
+@@ -2664,16 +2664,20 @@ fn constant_call_names_the_constant_it_reads() {
+ 
+ #[test]
+ fn constant_call_naming_a_class_constant_declares_nothing() {
+-    // `constant('Foo::BAR')` names a class constant, not a global one; the
+-    // member half belongs to `MemberAccess`, which this does not emit.
++    // `constant('Foo::BAR')` names a class constant, not a global one.
+     let php = "<?php\necho constant('Foo::BAR');\n";
+     let map = parse_and_extract(php);
+ 
+     let name_offset = php.find("Foo::BAR").unwrap() as u32;
++    let hit = map.lookup(name_offset).expect("the class it names");
+     assert!(
+-        map.lookup(name_offset).is_none(),
+-        "A class constant name should declare nothing, got {:?}",
+-        map.lookup(name_offset).map(|hit| &hit.kind)
++        matches!(
++            hit.kind,
++            SymbolKind::ClassReference { ref name, context: ClassRefContext::InString, .. }
++                if name == "Foo"
++        ),
++        "Expected a use of the class only, got {:?}",
++        hit.kind
+     );
+ }
+ 

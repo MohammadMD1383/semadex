@@ -191,3 +191,55 @@ fn a_pause_waits_for_code_of_the_program() {
     assert_eq!(stop["reason"], "pause");
     assert_eq!(a.place(&stop).0, "tick a.js:4");
 }
+
+#[test]
+fn a_worker_thread_stops_on_its_own() {
+    let main = "const { Worker } = require('node:worker_threads');\nconst flag = new Int32Array(new SharedArrayBuffer(4));\nconst w = new Worker('./w.js', { workerData: flag });\nAtomics.wait(flag, 0, 0);\nconsole.log('main', flag[0]);\n";
+    let worker = "const { workerData: flag } = require('node:worker_threads');\nconst n = 7;\nflag[0] = n;\nAtomics.notify(flag, 0);\n";
+    let mut a = Adapter::on(&[("m.js", main), ("w.js", worker)]);
+    a.run(&["node", "m.js"], "w.js", json!([{"line": 3}]));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "breakpoint", "{stop}");
+    let threads = a.ask("threads", json!({}));
+    assert!(threads["threads"][1]["name"].as_str().unwrap().ends_with(", worker 1)"), "{threads}");
+    assert_eq!(a.place(&stop).0, "(anonymous) w.js:3");
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    let (end, said) = a.next();
+    assert_eq!((end["exitCode"].clone(), said), (json!(0), vec!["main 7".to_owned()]));
+}
+
+#[test]
+fn a_running_program_is_attached_to_and_let_go() {
+    let code = "require('node:http').createServer(() => console.log('asked')).listen(0, '127.0.0.1');\nlet n = 0;\nfunction tick() {\n  n++;\n  Math.max(n);\n}\nsetInterval(tick, 20);\nconsole.log('up');\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.js"), code).unwrap();
+    let mut c = Command::new("node").arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut String::new()).unwrap();
+    // Twice, because the first has to leave the process as it was.
+    for _ in 0..2 {
+        let mut a = Adapter::on(&[]);
+        a.ask("attach", json!({"processId": c.id()}));
+        a.ask("setBreakpoints", json!({"source": {"path": root.join("a.js")}, "breakpoints": [{"line": 5, "condition": "n > 3"}]}));
+        a.ask("configurationDone", json!({}));
+        let (stop, _) = a.next();
+        assert_eq!((&stop["reason"], a.place(&stop).0), (&json!("breakpoint"), "tick a.js:5".to_owned()));
+        a.ask("disconnect", json!({"terminateDebuggee": false}));
+        assert!(a.child.wait().unwrap().success());
+        assert!(c.try_wait().unwrap().is_none(), "the program ended");
+    }
+    c.kill().unwrap();
+    let mut said = String::new();
+    c.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!(said, "", "its own server got a request");
+    c.wait().unwrap();
+    // A program that knows nothing of the signal would end from it.
+    let mut a = Adapter::on(&[]);
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    a.ask("attach", json!({"processId": other.id()}));
+    let r = a.answer("configurationDone", json!({}));
+    assert!(r["message"].as_str().unwrap().contains("not Node.js"), "{r}");
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+}

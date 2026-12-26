@@ -340,6 +340,16 @@ fn refactorings_take_a_name_and_tell_what_they_broke() {
     let refused = titled(&a, "Delete `sum`")["disabled"]["reason"].as_str().unwrap();
     assert!(refused.contains("src/lib.rs:25") && refused.contains("tests/it.rs:3"), "{refused}");
 
+    let at = e.at("src/cart.rs", "sum(&self)", 0);
+    let a = e.actions("src/cart.rs", at.clone(), at, &[]);
+    let mut a = titled(&a, "Change the signature of `sum`").clone();
+    assert_eq!(a["data"]["newName"], "");
+    a["data"]["newName"] = json!("less: u32 = 0 -> i64");
+    let a = e.ask("codeAction/resolve", a);
+    assert!(e.edited(&a["edit"], "src/cart.rs").contains("pub fn sum(&self, less: u32) -> i64 {"));
+    assert!(e.edited(&a["edit"], "src/lib.rs").contains("c.sum(0) + apple()"));
+    assert!(e.edited(&a["edit"], "tests/it.rs").contains("default().sum(0), 0"));
+
     let near = json!({"textDocument": {"uri": e.uri("src/lib.rs")}});
     assert!(e.ask("semadex/newErrors", near.clone()).is_null(), "nothing was checked before");
     e.problems("src/lib.rs");
@@ -411,4 +421,105 @@ fn a_workspace_beside_the_main_one_is_part_of_the_project() {
     let all = ["fuzz/src/main.rs:1", "fuzz/src/main.rs:5", "lib/src/lib.rs:7", "lib/src/lib.rs:7"];
     assert_eq!(refs(&mut e, "lib/src/lib.rs", "go()", 0), all);
     assert_eq!(refs(&mut e, "fuzz/src/main.rs", "go()", 0), all);
+}
+
+#[test]
+fn an_item_moves_with_its_impls_and_everything_follows() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "mod cart;\nmod sale;\nuse cart::{Cart, Pear};\nuse std::fmt::Write;\n\npub fn text(c: &Cart) -> String {\n    let mut s = String::new();\n    write!(s, \"{} {}\", c.sum(), Pear(2).0).unwrap();\n    s\n}\npub fn sale() -> u32 {\n    sale::half(&crate::cart::Cart::default())\n}\n",
+        ),
+        (
+            "src/cart.rs",
+            "use std::collections::HashMap;\nuse std::fmt;\n\npub struct Pear(pub u32);\n\n/// What is bought.\n#[derive(Default)]\npub struct Cart {\n    items: HashMap<String, u32>,\n}\n\nimpl Cart {\n    pub fn sum(&self) -> u32 {\n        self.items.values().sum::<u32>() + start()\n    }\n}\n\nimpl fmt::Debug for Cart {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        write!(f, \"{}\", self.items.len())\n    }\n}\n\nfn start() -> u32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn empty() {\n        assert!(Cart::default().items.is_empty());\n    }\n}\n",
+        ),
+        ("src/sale.rs", "use crate::cart::Cart;\n\npub fn half(c: &Cart) -> u32 {\n    c.sum() / 2\n}\n"),
+    ]);
+    let at = e.at("src/cart.rs", "Cart {", 0);
+    let a = e.actions("src/cart.rs", at.clone(), at, &[]);
+    let a = titled(&a, "Move `Cart`").clone();
+    let mut beside = a.clone();
+    beside["data"]["newName"] = json!("crate::sale");
+    let r = e.ask("codeAction/resolve", beside);
+    let new = e.edited(&r["edit"], "src/sale.rs");
+    assert!(new.starts_with("use crate::cart::start;\nuse std::collections::HashMap;\nuse std::fmt;\n\npub fn half"), "{new}");
+    assert!(new.contains("/// What is bought.\n#[derive(Default)]\npub struct Cart {\n    pub(crate) items:"), "{new}");
+    let old = e.edited(&r["edit"], "src/cart.rs");
+    assert_eq!(
+        old,
+        "\npub struct Pear(pub u32);\n\npub(crate) fn start() -> u32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use crate::sale::Cart;\n    #[test]\n    fn empty() {\n        assert!(Cart::default().items.is_empty());\n    }\n}\n"
+    );
+    let lib = e.edited(&r["edit"], "src/lib.rs");
+    assert!(lib.contains("use crate::sale::Cart;\nuse cart::{Pear};") && lib.contains("half(&crate::sale::Cart::default())"), "{lib}");
+
+    let mut away = a;
+    away["data"]["newName"] = json!("crate::a::b");
+    let refused = e.answer("codeAction/resolve", away);
+    assert_eq!(refused["error"]["message"], "nothing was moved: there is no module `crate::a`");
+}
+
+#[test]
+fn code_is_found_and_replaced_by_its_shape() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "pub mod new;\npub mod old;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
+        ),
+        ("src/old.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    a + b\n}\n"),
+        ("src/new.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    b + a\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let run = |e: &mut Engine, task: &str, args: &[&str]| e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}));
+
+    let found = run(&mut e, "find", &["old::sum($a, $b)"]);
+    let lines: Vec<u64> = found["result"]["data"]["matches"].as_array().unwrap().iter().map(|m| m["line"].as_u64().unwrap()).collect();
+    assert_eq!(lines, [7, 9, 17], "inside others and in `assert_eq!`, not the comment and not the other `sum`: {found}");
+    assert_eq!(run(&mut e, "find", &["$a.len() == 0"])["result"]["data"]["count"], 1);
+    assert_eq!(run(&mut e, "find", &["$a.pop()"])["result"]["ok"], false);
+    assert_eq!(run(&mut e, "find", &["sum($a, $b)", "--at", "src/new.rs"])["result"]["data"]["count"], 1);
+    assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 3 places"));
+
+    let before = e.text("src/lib.rs");
+    let shown = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a"]);
+    assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(2), before), "only shown");
+    let done = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a", "--apply"]);
+    assert_eq!(done["result"]["data"]["new_errors"], json!([]), "{done}");
+    let after = e.text("src/lib.rs");
+    assert!(
+        after.contains("Some(3 + 2 + 1)") && after.contains("assert_eq!(2 * (2 + 1), 6)") && after.contains("// old::sum(1, 2)"),
+        "{after}"
+    );
+
+    let wrong = run(&mut e, "replace", &["Some($a)", "Option::Some($a + \"\")", "src", "--apply"]);
+    assert_eq!(wrong["result"]["data"]["new_errors"].as_array().map(Vec::len), Some(1), "{wrong}");
+    assert!(e.text("src/lib.rs").contains("Option::Some(3 + 2 + 1 + \"\")"), "{}", e.text("src/lib.rs"));
+}
+
+#[test]
+fn lines_that_no_test_runs_are_told() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"runs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        // The one with the LLVM tools, which `build-engines.sh` adds.
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\n"),
+        ("src/lib.rs", "pub fn half(n: u32) -> Option<u32> {\n    if n % 2 == 1 {\n        return None;\n    }\n    Some(n / 2)\n}\n"),
+        ("src/main.rs", "fn main() {\n    println!(\"{:?}\", runs::half(3));\n}\n"),
+        ("tests/it.rs", "#[test]\nfn even() {\n    assert_eq!(runs::half(4), Some(2));\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let run = |e: &mut Engine, args: &[&str]| e.answer("semadex/task", json!({"task": "coverage", "args": args, "cwd": cwd}));
+    let a = run(&mut e, &["src/lib.rs"]);
+    assert_eq!(a["result"]["data"]["files"], json!([{"file": "src/lib.rs", "lines": 6, "ran": 5, "never_ran": [[3, 3]]}]), "{a}");
+    let text = e.text("tests/it.rs")
+        + "#[test]\nfn odd() {\n    let p = std::process::Command::new(env!(\"CARGO_BIN_EXE_runs\"));\n    assert!({ p }.status().unwrap().success());\n    panic!();\n}\n";
+    e.write("tests/it.rs", &text);
+    let a = run(&mut e, &[]);
+    assert_eq!(
+        (&a["result"]["ok"], &a["result"]["data"]["ran"], &a["result"]["data"]["lines"]),
+        (&json!(false), &json!(9), &json!(9)),
+        "a program that a test starts counts too: {a}"
+    );
+    assert_eq!(run(&mut e, &["--", "odd"])["result"]["data"]["failed"], json!(["test odd ... FAILED"]));
 }

@@ -18,6 +18,7 @@ command = ["{plugin}/bin/js-engine", "debug"]
 programs = ["node", "npm", "npx", "pnpm", "yarn", "tsx", "ts-node", "vitest", "jest", "mocha"]
 files = ["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+attach = { processId = "{pid}" }
 
 # Every script of package.json is a task, run with the package manager its lock file names.
 #
@@ -172,7 +173,12 @@ about = "[PATH..] [--entry GLOB]: exports and files that nothing uses, or only t
 [[task]]
 name = "affected-tests"
 engine = "js"
-about = "[FILE..] [--since COMMIT]: test files that can notice a change, by default what git shows as changed"
+about = "[FILE[:LINE]..] [--since COMMIT]: test files that can notice a change of a function or file, by default what git shows as changed"
+
+[[task]]
+name = "tests"
+engine = "js"
+about = "[FILE[:LINE]..] [--affected] [--since COMMIT] [--name TEXT] [--timeout SECONDS]: runs these tests, or those that a change can break, and tells only what failed"
 
 [[task]]
 name = "import-cycles"

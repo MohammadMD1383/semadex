@@ -104,3 +104,19 @@ show = true
 name = "clean"
 when = "Cargo.toml"
 command = ["cargo", "clean"]
+
+[[task]]
+name = "coverage"
+engine = "rust"
+about = "[PATH..] [--since COMMIT] [-- CARGO-TEST-ARGS]: lines that no test runs, or only those changed since a commit"
+
+# `$x` stands for any expression or type.
+[[task]]
+name = "find"
+engine = "rust"
+about = "'PATTERN' [PATH..] [--at FILE]: code of a shape, such as '$a.unwrap()' or 'Vec<$t>'"
+
+[[task]]
+name = "replace"
+engine = "rust"
+about = "'PATTERN' 'NEW' [PATH..] [--at FILE] [--apply]: rewrite code of a shape, such as '$a.wrapping_add($b)' '$a + $b'"
