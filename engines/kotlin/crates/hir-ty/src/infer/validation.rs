@@ -71,6 +71,35 @@ pub(super) struct Findings {
     pub(super) when_findings: Vec<WhenFinding>,
     pub(super) val_reassignments: Vec<TextRange>,
     pub(super) unsafe_calls: Vec<UnsafeCall>,
+    pub(super) incomplete_expressions: Vec<TextRange>,
+}
+
+/// semadex: whether `node`'s value surely goes somewhere: it needs one
+/// whichever way it takes.
+fn is_used(node: SyntaxNode<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "property_declaration"
+        | "value_argument"
+        | "additive_expression"
+        | "multiplicative_expression"
+        | "comparison_expression"
+        | "equality_expression" => true,
+        "jump_expression" => has_token(parent, "return"),
+        "function_body" => has_token(parent, "="),
+        "assignment" => named_children(parent).last() == Some(node),
+        "parenthesized_expression" => is_used(parent),
+        _ => false,
+    }
+}
+
+fn has_else(when: SyntaxNode<'_>) -> bool {
+    named_children(when).any(|entry| {
+        entry.kind() == "when_entry"
+            && !named_children(entry).any(|part| part.kind() == "when_condition")
+    })
 }
 
 pub(super) fn validate(facts: &BodyFacts<'_, '_>, pending: &Pending) -> Findings {
@@ -78,7 +107,19 @@ pub(super) fn validate(facts: &BodyFacts<'_, '_>, pending: &Pending) -> Findings
     let root = facts.parse.root();
     for node in syntax::descendants(root) {
         match node.kind() {
+            "if_expression" if is_used(node) && !syntax::has_token(node, "else") => {
+                findings.incomplete_expressions.push(TextRange::new(
+                    node.start_byte(),
+                    node.start_byte() + "if".len(),
+                ));
+            }
             "when_expression" => {
+                if is_used(node) && !has_else(node) && facts.needs_else(node, pending) {
+                    findings.non_exhaustive_whens.push(NonExhaustiveWhen {
+                        range: TextRange::new(node.start_byte(), node.start_byte() + "when".len()),
+                        missing: Vec::new(),
+                    });
+                }
                 if let Some(subject_type) = pending.when_subjects.get(&(node.start_byte() as u32)) {
                     when_with_subject(facts, node, subject_type, &mut findings);
                 }
@@ -144,6 +185,29 @@ fn when_with_subject(
     );
     if has_else && facts.covers_all_cases(node, subject_type) {
         findings.when_findings.extend(redundant_else(node));
+    }
+}
+
+impl BodyFacts<'_, '_> {
+    /// semadex: whether no branches but an `else` can cover all: a `when`
+    /// without a subject, or on a number or a text.
+    fn needs_else(&self, when: SyntaxNode<'_>, pending: &Pending) -> bool {
+        let has_subject = named_children(when).any(|part| part.kind() == "when_subject");
+        if !has_subject {
+            return true;
+        }
+        let subject = pending.when_subjects.get(&(when.start_byte() as u32));
+        let Some(Ty::Class(class)) = subject else {
+            return false;
+        };
+        let endless = [
+            "Int", "Long", "Short", "Byte", "Char", "Double", "Float", "String",
+        ];
+        let is_endless = endless.iter().any(
+            |name| matches!(self.types.builtin(name), Ty::Class(one) if one.class == class.class),
+        );
+        // `is Int` covers all.
+        is_endless && !syntax::descendants(when).any(|part| part.kind() == "type_test")
     }
 }
 

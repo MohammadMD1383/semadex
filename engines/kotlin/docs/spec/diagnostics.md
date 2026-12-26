@@ -37,6 +37,18 @@ whenever something it would need is `Unknown`, it stays silent.
 | `nothing-to-override` | error | `override` on a member no supertype has one of the same name, kind and JVM signature (`NOTHING_TO_OVERRIDE`) — see "Overrides" below |
 | `missing-override` | error | a member with an inherited, non-private member's name, kind and JVM signature that doesn't say `override` (`VIRTUAL_MEMBER_HIDDEN`) |
 | `abstract-member-not-implemented` | error | a class or object, not abstract or sealed, that implements nowhere in its hierarchy an abstract member it inherits (`ABSTRACT_MEMBER_NOT_IMPLEMENTED`, `ABSTRACT_CLASS_MEMBER_NOT_IMPLEMENTED`); reported on the class's name, with the first such member |
+| `missing-operator` | error | an operator (`a + b`, `-a`, `a++`, `a[i]`, `a < b`), a destructuring or a delegate whose value's type surely has no function for it, member or extension (`UNRESOLVED_REFERENCE_WRONG_RECEIVER`, `COMPONENT_FUNCTION_MISSING`, `DELEGATE_SPECIAL_FUNCTION_MISSING`) |
+| `missing-else` | error | an `if` without `else` whose value is used (`INVALID_IF_AS_EXPRESSION`); a `when` on a number, a text or nothing is `non-exhaustive-when` and offers "Add an `else` branch" |
+| `uninitialized-variable` | error | a local declared without a value whose first use in the text reads it (`UNINITIALIZED_VARIABLE`); not where a loop or a lambda around the use may come after a value |
+| `invisible-member` | error | a private or protected member used from where it can't be seen (`INVISIBLE_MEMBER`, `INVISIBLE_REFERENCE`) |
+| `conflicting-declarations` | error | two declarations of one name, or two functions of one name and parameters, in one place (`REDECLARATION`, `CONFLICTING_OVERLOADS`) |
+| `invalid-declaration` | error | a function or property without a body where it needs one, `abstract` outside an abstract class, `lateinit` and `const` where they can't be, a data class's parameters, a secondary constructor that doesn't call the primary one, a declaration seen from further away than its type |
+| `invalid-override` | error | an override of a final member, a less visible one, or one of another type |
+| `invalid-supertype` | error | two classes extended, a final class, a constructor call missing or on an interface, a class that extends itself |
+| `type-arguments` | error | as many type arguments as the class doesn't take, or one outside its bound |
+| `suspend-call` | error | a `suspend` function called outside a coroutine or another one (`ILLEGAL_SUSPEND_FUNCTION_CALL`) |
+| `invalid-construction` | error | an instance of an abstract class, an interface or an enum, or of an inner class without one of the class around it |
+| `unresolved-label` | error | `break`, `continue` or `return` to a label nothing around has, or outside a loop |
 
 A value *can't be null* when its type is a class or function type without
 `?`: after smart casts for a value that can't change (a `val`, a
@@ -128,8 +140,7 @@ missing library's contract would have narrowed a local. Silent:
   cast checks require, below):
   - anything but a name, property, `this`, literal or call of a function
     without type parameters — a generic call may take its type from where
-    it goes; lambdas and references (a lambda's result isn't required
-    yet); the left side of `?:`;
+    it goes; references; the left side of `?:`;
   - a local whose type is neither written nor that of such a value
     (`val charset = a ?: b`: a common supertype isn't followed);
   - a local or stable property after a call nothing resolves asserted
@@ -146,14 +157,21 @@ missing library's contract would have narrowed a local. Silent:
     chosen where a property of function type of its name could be
     invoked instead;
   - a Java value (`T!`), whose type may come through generics not
-    followed; numbers (an integer literal converts); `expect` classes and
+    followed; `expect` classes and
     calls of `expect`/`actual` members (an `actual typealias`, an
     extension of another platform);
 - for a `return` inside a lambda (an inline lambda's leaves the function
   around it) or labelled;
 - for an assignment to a `var` whose type is inferred;
-- for an argument when other functions of the name exist, for `vararg`
-  and spread arguments, and for parameters whose type depends on the call.
+- for an argument when other functions of the name exist, for spread
+  arguments, and for parameters whose type depends on the call, unless
+  the type argument is written (`make<String>(1)`) or bound (`T : Number`).
+
+A number written down is judged as what it can become: `1` is a `Long`
+or a `Byte` where one is expected, `300` no `Byte`, `1` no `Double`. A
+condition has to be a `Boolean`, what `throw` and `catch` take a
+`Throwable`, and what `for` goes through needs an `iterator()`. The last
+value of a lambda is judged against the function type that is expected.
 
 Inference follows Kotlin for what these depend on: a `private` function
 of another file or of a library isn't called (an extension of its name

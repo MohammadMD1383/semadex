@@ -51,6 +51,28 @@ impl Placement {
         items_by_range.get(&range).copied()
     }
 
+    /// semadex: whether `offset` is in `class`, an item of the file.
+    pub(super) fn is_inside(
+        &self,
+        db: &dyn SourceDatabase,
+        file: SourceFile,
+        class: ItemId,
+        offset: usize,
+    ) -> bool {
+        match self {
+            Placement::File { .. } => hir_def::file_item_source_map(db, file)
+                .ranges(class)
+                .range
+                .contains(offset),
+            Placement::Unit { items, .. } => innermost(items, offset).is_none_or(|item| {
+                item == class
+                    || hir_def::file_item_tree(db, file)
+                        .ancestors(item)
+                        .contains(&class)
+            }),
+        }
+    }
+
     /// Where a type written at `offset` is read.
     pub(super) fn type_scope(
         &self,

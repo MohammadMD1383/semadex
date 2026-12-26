@@ -580,6 +580,13 @@ impl<'db> Inferrer<'db> {
         result.or_else(|| self.data_class_component(receiver, name))
     }
 
+    /// semadex: whether a value of `receiver`, which may be null, can be
+    /// called `name` on as it is.
+    pub(super) fn has_nullable_extension(&mut self, receiver: &Ty, name: &str) -> bool {
+        let level = Level::NullableReceiverExtensions(receiver.clone());
+        !self.level_candidates(&level, Name::new(name)).is_empty()
+    }
+
     /// `componentN()` of a workspace data class: its N-th constructor
     /// property.
     fn data_class_component(&self, receiver: &Ty, name: Name) -> Option<Ty> {
@@ -1028,11 +1035,24 @@ impl<'db> Inferrer<'db> {
             expected,
         };
         let mut progress = ResolutionProgress::default();
+        // semadex: private ones of other classes only when nothing else fits.
+        let mut private = Vec::new();
         for level in &levels {
             let shaped = self.shaped_candidates(level, &call, arguments, &mut progress.seen);
+            let (hidden, shaped): (Vec<Shaped>, Vec<Shaped>) = shaped
+                .into_iter()
+                .partition(|one| self.is_private_elsewhere(one.candidate.callable.location()));
+            if !hidden.is_empty() {
+                private.push(hidden);
+            }
             if shaped.is_empty() {
                 continue;
             }
+            if let Some(result) = self.resolve_level(shaped, &call, arguments, &mut progress) {
+                return Some(result);
+            }
+        }
+        for shaped in private {
             if let Some(result) = self.resolve_level(shaped, &call, arguments, &mut progress) {
                 return Some(result);
             }
@@ -1087,18 +1107,21 @@ impl<'db> Inferrer<'db> {
         if !progress.arguments_typed && shaped.len() == 1 {
             let only = shaped.into_iter().next().expect("one candidate");
             progress.arguments_typed = true;
-            let Some(result) = self.complete(
-                &only,
-                arguments,
-                call.type_arguments,
-                call.expected,
-                Some(call.name),
-            ) else {
+            let Some(result) = self
+                .complete(
+                    &only,
+                    arguments,
+                    call.type_arguments,
+                    call.expected,
+                    Some(call.name),
+                )
+                .filter(|_| !self.rejects_type_argument(&only, arguments, call.type_arguments))
+            else {
                 progress.rejected = Some((only.candidate.clone(), only.parameter_of.clone()));
                 progress.shaped.push(only);
                 return None;
             };
-            self.mark_call_certainty(call.name_node, true);
+            self.mark_call_certainty(call.name_node, !self.receiver_is_guessed(&only));
             self.record_chosen(call, &only, arguments, &result);
             return Some(result);
         }
@@ -1128,9 +1151,11 @@ impl<'db> Inferrer<'db> {
         if let [only] = &best[..] {
             // Chosen among several by specificity, which isn't
             // modelled as fully as the compiler's.
-            self.mark_call_certainty(call.name_node, !several_applicable);
+            let guessed = self.receiver_is_guessed(only);
+            self.mark_call_certainty(call.name_node, !several_applicable && !guessed);
             if let Some(name_node) = call.name_node
                 && is_one_class
+                && !guessed
             {
                 self.one_class_calls.insert(name_node.start_byte() as u32);
             }
@@ -1159,6 +1184,37 @@ impl<'db> Inferrer<'db> {
             .collect();
         self.record_callee(call.name_node, Reference::Candidates(locations), &result);
         Some(result)
+    }
+
+    /// semadex: whether an extension was taken although its receiver may not
+    /// fit: a `Sequence<A>` where a `Sequence<Validated<A>>` is extended.
+    fn receiver_is_guessed(&self, shaped: &Shaped) -> bool {
+        let (Some(value), Some(declared)) = (
+            &shaped.candidate.receiver,
+            &shaped.candidate.signature.receiver,
+        ) else {
+            return false;
+        };
+        self.is_guess(value, declared)
+    }
+
+    fn is_guess(&self, value: &Ty, declared: &Ty) -> bool {
+        match (value, declared) {
+            (Ty::TypeParameter { .. }, Ty::Class(class)) => {
+                self.types.fits(value, &Ty::Class(class.clone())) != Fit::Yes
+            }
+            (Ty::Class(_), Ty::Class(class)) => self
+                .types
+                .as_supertype(value, class.class)
+                .is_none_or(|value| {
+                    value
+                        .arguments
+                        .iter()
+                        .zip(class.arguments.iter())
+                        .any(|(value, declared)| self.is_guess(value, declared))
+                }),
+            _ => false,
+        }
     }
 
     /// What the call resolved to: its name and its arguments' labels.
@@ -1197,7 +1253,7 @@ impl<'db> Inferrer<'db> {
         if let (true, Some((candidate, parameter_of))) = (only_candidate, &progress.rejected)
             && lookup_certain
         {
-            self.check_arguments(candidate, parameter_of, arguments);
+            self.check_arguments(candidate, parameter_of, arguments, call.type_arguments);
         }
         // semadex: also when every one its shape fits surely doesn't take an argument.
         let none_fits = |this: &Self| {
@@ -1246,6 +1302,7 @@ impl<'db> Inferrer<'db> {
         candidate: &Candidate,
         parameter_of: &[usize],
         arguments: &[Argument<'_>],
+        type_arguments: &[Ty],
     ) {
         // A multiplatform `expect` (or `actual`) declaration may have
         // counterparts and extensions this resolution doesn't weigh.
@@ -1259,13 +1316,77 @@ impl<'db> Inferrer<'db> {
             else {
                 continue;
             };
-            let declared = parameter.ty.substitute(&candidate.substitution);
-            let independent = !declared.has_type_parameter();
-            if parameter.vararg || argument.spread || !independent {
+            let declared = self.declared_for(candidate, &parameter.ty, type_arguments);
+            let independent = !declared.has_type_parameter() && !declared.is_unknown();
+            let named_vararg = parameter.vararg && argument.name.is_some();
+            if named_vararg || argument.spread || !independent {
                 continue;
             }
             self.check_value(super::MismatchSite::Argument, written, ty, &declared);
         }
+    }
+
+    /// semadex: what an argument for a parameter of type `written` has to be:
+    /// a `String` in `make<String>(1)`, a `Number` where `T : Number`.
+    fn declared_for(&self, candidate: &Candidate, written: &Ty, type_arguments: &[Ty]) -> Ty {
+        let declared = written.substitute(&candidate.substitution);
+        let own = &candidate.signature.type_parameters;
+        if !type_arguments.is_empty() && own.len() == type_arguments.len() {
+            let mut given = Substitution::default();
+            for (parameter, argument) in own.iter().zip(type_arguments) {
+                given.insert(*parameter, argument.clone());
+            }
+            return declared.substitute(&given);
+        }
+        if let Ty::TypeParameter {
+            parameter,
+            nullability,
+        } = &declared
+            && let [bound] = &self.types.type_parameter_bounds(*parameter)[..]
+            && own.contains(parameter)
+            && !bound.has_type_parameter()
+        {
+            return match nullability {
+                Nullability::NotNull => bound.clone(),
+                _ => bound.clone().nullable(),
+            };
+        }
+        declared
+    }
+
+    /// semadex: whether an argument surely isn't what its type parameter
+    /// was given or is bound to.
+    fn rejects_type_argument(
+        &self,
+        shaped: &Shaped,
+        arguments: &[Argument<'_>],
+        type_arguments: &[Ty],
+    ) -> bool {
+        let signature = &shaped.candidate.signature;
+        if signature.type_parameters.is_empty()
+            || self.is_multiplatform(shaped.candidate.callable.location())
+        {
+            return false;
+        }
+        arguments
+            .iter()
+            .zip(&shaped.parameter_of)
+            .any(|(argument, index)| {
+                let parameter = &signature.parameters[*index];
+                let (ArgumentValue::Typed { ty, .. }, Some(written)) =
+                    (&argument.value, argument.written)
+                else {
+                    return false;
+                };
+                let is_own = matches!(&parameter.ty, Ty::TypeParameter { .. });
+                let declared = self.declared_for(&shaped.candidate, &parameter.ty, type_arguments);
+                is_own
+                    && !argument.spread
+                    && !(parameter.vararg && argument.name.is_some())
+                    && !declared.has_type_parameter()
+                    && !declared.is_unknown()
+                    && self.is_certain_mismatch(written, ty, &declared)
+            })
     }
 
     /// semadex: whether an argument's class can't be its parameter's.
@@ -2199,7 +2320,8 @@ fn match_arguments(
                 .position(|parameter| parameter.name == name)?;
             // A named argument in its own position counts as positional for
             // the ones after it (`f(a = 1, 2)`).
-            if index == position && !parameters[index].vararg {
+            // semadex: a `vararg` named takes the one value, an array.
+            if index == position {
                 position += 1;
             }
             index

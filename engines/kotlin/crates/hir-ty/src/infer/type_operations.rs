@@ -446,13 +446,25 @@ impl Inferrer<'_> {
                     && receiver_certain
                     && last_name(operand).is_some_and(|name| self.recorded_at(name).is_some())
             }
-            "boolean_literal" | "character_literal" => true,
-            "string_literal" => named_children(operand).all(|part| {
-                !matches!(
-                    part.kind(),
-                    "interpolated_identifier" | "interpolated_expression"
-                )
-            }),
+            // semadex: numbers and templates too: each has one type, but for
+            // what a literal of a number converts to (`number_mismatch`).
+            "boolean_literal"
+            | "character_literal"
+            | "integer_literal"
+            | "hex_literal"
+            | "bin_literal"
+            | "long_literal"
+            | "real_literal"
+            | "unsigned_literal"
+            | "string_literal"
+            | "line_string_literal"
+            | "multiline_string_literal" => true,
+            "prefix_expression" => signed_literal(operand).is_some(),
+            "equality_expression" | "conjunction_expression" | "disjunction_expression" => true,
+            "check_expression" => true,
+            "comparison_expression" => !named_children(operand)
+                .last()
+                .is_some_and(|last| self.parse.text_of(last).starts_with("::")),
             "call_expression" => self.is_plain_call(operand, class_only),
             _ => false,
         }
@@ -597,6 +609,17 @@ impl Inferrer<'_> {
     fn text_of_token(&self, token: SyntaxNode<'_>) -> &str {
         &self.parse.text()[token.byte_range()]
     }
+}
+
+/// semadex: the number of `-1`.
+pub(super) fn signed_literal(prefix: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let operand = named_children(prefix).last()?;
+    let is_number = matches!(
+        operand.kind(),
+        "integer_literal" | "hex_literal" | "bin_literal" | "long_literal" | "real_literal"
+    );
+    let signed = syntax::has_token(prefix, "-") || syntax::has_token(prefix, "+");
+    (is_number && signed).then_some(operand)
 }
 
 /// `ty` when it's known whole and a class or type parameter: a function

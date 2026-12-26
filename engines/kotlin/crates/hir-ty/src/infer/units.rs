@@ -627,5 +627,18 @@ impl InferenceResult {
             });
             self.type_mismatches.insert(offset(*start), placed);
         }
+        self.incomplete_expressions.extend(
+            unit.incomplete_expressions
+                .iter()
+                .map(|found| range(*found)),
+        );
+        for missing in unit.missing_operators.values() {
+            let placed = super::MissingOperator {
+                range: range(missing.range),
+                ..missing.clone()
+            };
+            let at = (placed.range.start, placed.range.end);
+            self.missing_operators.insert(at, placed);
+        }
     }
 }

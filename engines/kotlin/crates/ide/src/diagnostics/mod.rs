@@ -44,6 +44,19 @@ pub enum Check {
     NothingToOverride,
     MissingOverride,
     AbstractMemberNotImplemented,
+    // semadex: the rules of `hir_ty::rules`.
+    InvisibleMember,
+    ConflictingDeclarations,
+    InvalidDeclaration,
+    InvalidOverride,
+    InvalidSupertype,
+    TypeArguments,
+    SuspendCall,
+    InvalidConstruction,
+    UnresolvedLabel,
+    MissingOperator,
+    MissingElse,
+    UninitializedVariable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,7 +81,7 @@ pub enum Stability {
 }
 
 impl Check {
-    pub const ALL: [Check; 31] = [
+    pub const ALL: [Check; 43] = [
         Check::Syntax,
         Check::UnresolvedReference,
         Check::MissingImport,
@@ -100,6 +113,18 @@ impl Check {
         Check::NothingToOverride,
         Check::MissingOverride,
         Check::AbstractMemberNotImplemented,
+        Check::InvisibleMember,
+        Check::ConflictingDeclarations,
+        Check::InvalidDeclaration,
+        Check::InvalidOverride,
+        Check::InvalidSupertype,
+        Check::TypeArguments,
+        Check::SuspendCall,
+        Check::InvalidConstruction,
+        Check::UnresolvedLabel,
+        Check::MissingOperator,
+        Check::MissingElse,
+        Check::UninitializedVariable,
     ];
 
     pub fn name(self) -> &'static str {
@@ -135,6 +160,18 @@ impl Check {
             Check::NothingToOverride => "nothing-to-override",
             Check::MissingOverride => "missing-override",
             Check::AbstractMemberNotImplemented => "abstract-member-not-implemented",
+            Check::InvisibleMember => "invisible-member",
+            Check::ConflictingDeclarations => "conflicting-declarations",
+            Check::InvalidDeclaration => "invalid-declaration",
+            Check::InvalidOverride => "invalid-override",
+            Check::InvalidSupertype => "invalid-supertype",
+            Check::TypeArguments => "type-arguments",
+            Check::SuspendCall => "suspend-call",
+            Check::InvalidConstruction => "invalid-construction",
+            Check::UnresolvedLabel => "unresolved-label",
+            Check::MissingOperator => "missing-operator",
+            Check::MissingElse => "missing-else",
+            Check::UninitializedVariable => "uninitialized-variable",
         }
     }
 
@@ -157,7 +194,19 @@ impl Check {
             | Check::MissingReturn
             | Check::NothingToOverride
             | Check::MissingOverride
-            | Check::AbstractMemberNotImplemented => Severity::Error,
+            | Check::AbstractMemberNotImplemented
+            | Check::InvisibleMember
+            | Check::ConflictingDeclarations
+            | Check::InvalidDeclaration
+            | Check::InvalidOverride
+            | Check::InvalidSupertype
+            | Check::TypeArguments
+            | Check::SuspendCall
+            | Check::InvalidConstruction
+            | Check::UnresolvedLabel
+            | Check::MissingOperator
+            | Check::MissingElse
+            | Check::UninitializedVariable => Severity::Error,
             Check::MissingImport | Check::MissingPackage => Severity::Warning,
             Check::UnnecessaryNotNullAssertion
             | Check::UnnecessarySafeCall
@@ -204,6 +253,37 @@ impl Check {
                 "DUPLICATE_BRANCH_CONDITION_IN_WHEN",
                 "DUPLICATE_LABEL_IN_WHEN",
             ],
+            Check::InvisibleMember => &[
+                "INVISIBLE_MEMBER",
+                "INVISIBLE_REFERENCE",
+                "INVISIBLE_SETTER",
+            ],
+            Check::ConflictingDeclarations => &[
+                "CONFLICTING_OVERLOADS",
+                "REDECLARATION",
+                "CONFLICTING_JVM_DECLARATIONS",
+            ],
+            Check::InvalidDeclaration => &[
+                "MUST_BE_INITIALIZED",
+                "MUST_BE_INITIALIZED_OR_BE_ABSTRACT",
+                "NON_ABSTRACT_FUNCTION_WITH_NO_BODY",
+            ],
+            Check::InvalidOverride => &[
+                "CANNOT_WEAKEN_ACCESS_PRIVILEGE",
+                "CANNOT_OVERRIDE_INVISIBLE_MEMBER",
+                "OVERRIDING_FINAL_MEMBER",
+                "RETURN_TYPE_MISMATCH_ON_OVERRIDE",
+                "PROPERTY_TYPE_MISMATCH_ON_OVERRIDE",
+            ],
+            Check::InvalidSupertype => &["FINAL_SUPERTYPE", "SUPERTYPE_NOT_INITIALIZED"],
+            Check::TypeArguments => &["UPPER_BOUND_VIOLATED", "WRONG_NUMBER_OF_TYPE_ARGUMENTS"],
+            Check::SuspendCall => &["ILLEGAL_SUSPEND_FUNCTION_CALL"],
+            Check::InvalidConstruction => &["CREATING_AN_INSTANCE_OF_ABSTRACT_CLASS"],
+            Check::UnresolvedLabel => &[
+                "UNRESOLVED_LABEL",
+                "NOT_A_LOOP_LABEL",
+                "BREAK_OR_CONTINUE_OUTSIDE_A_LOOP",
+            ],
             Check::Syntax
             | Check::UnresolvedReference
             | Check::MissingImport
@@ -216,7 +296,10 @@ impl Check {
             | Check::MissingReturn
             | Check::NothingToOverride
             | Check::MissingOverride
+            | Check::MissingOperator
+            | Check::MissingElse
             | Check::AbstractMemberNotImplemented => &[],
+            Check::UninitializedVariable => &["UNINITIALIZED_VARIABLE"],
         }
     }
 
