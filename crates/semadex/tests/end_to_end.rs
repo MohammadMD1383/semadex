@@ -646,6 +646,11 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
     assert_eq!(code, 1);
     assert!(err.contains("could not start engine `absent`"), "{err}");
     assert!(p.ok(&["check", "--all"]).contains("1 files have no working plugin"));
+    // One that can't be read is named, too.
+    std::fs::write(dir.join("plugin.toml"), manifest.replace("schema = 1", "schema = 1\nnews = 2")).unwrap();
+    p.ok(&["stop"]);
+    let (_, _, err) = p.run(&["outline", "stray.zzz"]);
+    assert!(err.contains("a plugin can't be read") && err.contains("unknown field `news`"), "{err}");
 }
 
 #[test]

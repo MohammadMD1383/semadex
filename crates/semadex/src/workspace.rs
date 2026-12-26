@@ -193,13 +193,14 @@ impl Workspace {
 
     fn session_of(&self, spec: Option<&EngineSpec>, file: &Path) -> Result<Arc<Session>> {
         let spec = spec.ok_or_else(|| {
-            Error::new(
-                Kind::NoEngine,
-                match crate::install::advice_for(file) {
-                    Some(how) => format!("no installed plugin handles {}; {how}", self.shown(file)),
-                    None => format!("no installed plugin handles {}; `semadex plugin list` lists them", self.shown(file)),
-                },
-            )
+            // One that is there and can't be read may be the very one, such as after half an update.
+            let broken = self.plugin_problems.iter().map(|p| format!("\nnote: {}", p.trim_end())).collect::<String>();
+            let how = match crate::install::advice_for(file) {
+                _ if !broken.is_empty() => "a plugin can't be read, which may need a newer or older `semadex`".to_owned(),
+                Some(how) => how,
+                None => "`semadex plugin list` lists them".to_owned(),
+            };
+            Error::new(Kind::NoEngine, format!("no installed plugin handles {}; {how}{broken}", self.shown(file)))
         })?;
         self.session(spec, &self.engine_root(spec, file))
     }
