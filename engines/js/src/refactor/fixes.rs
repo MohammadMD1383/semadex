@@ -333,7 +333,7 @@ fn spelling(f: &mut File, mut n: P<Node>, range: &Range<usize>, message: &str) -
         return Vec::new();
     }
     // `const a = a()`, which only a function in between can mean.
-    let own = |p: P<Node>| p.kind() == Kind::VariableDeclaration && p.name().is_some_and(|d| d != n && d.kind() == Kind::Identifier && d.text() == new);
+    let own = |p: P<Node>| matches!(p.kind(), Kind::VariableDeclaration | Kind::TypeAliasDeclaration | Kind::InterfaceDeclaration) && p.name().is_some_and(|d| d != n && d.kind() == Kind::Identifier && d.text() == new);
     let around = ast::find_ancestor(n, |p| own(p) || ast::is_function_like(p));
     if quote.is_none() && !n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && p.name() == Some(n)) && around.is_some_and(own) {
         return Vec::new();

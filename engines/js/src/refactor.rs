@@ -342,6 +342,10 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
         out.retain(|a| {
             let title = a["title"].as_str().unwrap_or("");
             let guess = [" import from ", "Add annotation of type ", "Rename unused ", "Remove unused ", "Declare function ", "Remove the unused label", "Remove what never runs"].iter().any(|g| title.contains(g));
+            // Any name that is near, unless the error itself says which.
+            let near = title.strip_prefix("Change to `").and_then(|t| t.strip_suffix('`'));
+            let said = |n: &str| a["diagnostics"].as_array().or(p["context"]["diagnostics"].as_array()).is_some_and(|l| l.iter().any(|d| d["message"].as_str().is_some_and(|m| m.contains(&format!("'{n}'")))));
+            let guess = guess || near.is_some_and(|n| !said(n));
             !(broken.0 && title.starts_with("Add all missing ") || broken.1 && guess)
         });
     }
