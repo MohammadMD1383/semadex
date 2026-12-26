@@ -692,6 +692,7 @@ impl Graph {
             }
         }
         let mut idle = cargo::unnamed_dependencies(root);
+        idle.retain(|d| !d.only_tests);
         idle.retain(|d| paths.is_empty() || paths.iter().any(|p| d.manifest.starts_with(p)));
         if !idle.is_empty() {
             text.push("No code of their package names these dependencies:".into());

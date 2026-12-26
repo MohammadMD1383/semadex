@@ -749,6 +749,13 @@ impl Adapter {
                         self.parsed(j, &m["params"]);
                     }
                 }
+                // Another document. Handled later, it would forget the scripts that came after it.
+                Event::Node(l, m) if m["method"] == "Runtime.executionContextsCleared" => {
+                    self.later.retain(|e| !matches!(e, Event::Node(k, o) if *k == l && o["sessionId"] == m["sessionId"] && o["method"] == "Debugger.paused"));
+                    if let Some(j) = self.of(l, &m) {
+                        self.node_says(j, &m);
+                    }
+                }
                 Event::NodeGone(l) if l == link => {
                     self.later.push_back(Event::NodeGone(l));
                     return Err(gone());

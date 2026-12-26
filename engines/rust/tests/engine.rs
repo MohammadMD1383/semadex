@@ -724,3 +724,67 @@ fn a_module_moves_with_its_file() {
     let p = ask(&e, "src/base.rs", "src/base/base.rs");
     assert!(e.answer("workspace/willRenameFiles", p)["error"]["message"].as_str().unwrap().contains("into itself"));
 }
+
+#[test]
+fn a_manifest_is_checked_and_its_features_renamed() {
+    let good = "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2024\"\nreadme = \"NONE.md\"\nlicence = \"MIT\"\n\n[dependencies]\npart = { path = \"part\", features = [\"fast\"] }\nonly = { path = \"only\" }\n\n[features]\nquick = [\"part/fast\"]\nidle = []\n\n[workspace]\n";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", good),
+        ("src/lib.rs", "#[cfg(feature = \"quick\")]\npub fn quick() {}\npub fn one() -> u32 {\n    part::one()\n}\n"),
+        ("tests/it.rs", "#[test]\nfn it() {\n    only::one();\n}\n"),
+        (
+            "part/Cargo.toml",
+            "[package]\nname = \"part\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\n# Without care.\nfast = []\n",
+        ),
+        ("part/src/lib.rs", "pub fn one() -> u32 {\n    if cfg!(feature = \"fast\") { 1 } else { 2 }\n}\n"),
+        ("only/Cargo.toml", "[package]\nname = \"only\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("only/src/lib.rs", "pub fn one() {}\n"),
+    ]);
+    let of = |e: &mut Engine, f: &str| -> Vec<(String, String)> {
+        let p = json!({"textDocument": {"uri": e.uri(f)}});
+        let r = e.ask("textDocument/diagnostic", p);
+        let text = e.text(f);
+        let line = |d: &Value| text.lines().nth(d["range"]["start"]["line"].as_u64().unwrap() as usize).unwrap_or("").to_owned();
+        r["items"].as_array().unwrap().iter().map(|d| (line(d), d["message"].as_str().unwrap().to_owned())).collect()
+    };
+    let has = |all: &[(String, String)], line: &str, message: &str| {
+        assert!(all.iter().any(|(l, m)| l.starts_with(line) && m.contains(message)), "{line}: {message}\n{all:#?}");
+    };
+    let all = of(&mut e, "Cargo.toml");
+    has(&all, "readme", "there is no file `NONE.md`");
+    has(&all, "licence", "did you mean `license`?");
+    has(&all, "only", "dev-dependencies");
+    has(&all, "idle", "turns nothing on");
+    assert!(!all.iter().any(|(l, _)| l.starts_with("quick") || l.starts_with("part")), "{all:#?}");
+
+    let at = e.place("Cargo.toml", "only =", 1);
+    let p = json!({"textDocument": at["textDocument"], "range": {"start": at["position"], "end": at["position"]}, "context": {"diagnostics": []}});
+    let fixes = e.ask("textDocument/codeAction", p);
+    let to_tests = titled(fixes.as_array().unwrap(), "Move `only`");
+    assert!(e.edited(&to_tests["edit"], "Cargo.toml").ends_with("[dev-dependencies]\nonly = { path = \"only\" }\n"));
+
+    // From the code, and into the manifest of another package.
+    let mut p = e.place("part/src/lib.rs", "fast", 1);
+    let told = e.ask("textDocument/hover", p.clone());
+    assert!(told["contents"]["value"].as_str().unwrap().contains("Without care."), "{told}");
+    p["newName"] = json!("careless");
+    let r = e.ask("textDocument/rename", p);
+    let main = e.edited(&r, "Cargo.toml");
+    assert!(main.contains("features = [\"careless\"]") && main.contains("quick = [\"part/careless\"]"), "{main}");
+    assert!(e.edited(&r, "part/Cargo.toml").contains("\ncareless = []"));
+    assert!(e.edited(&r, "part/src/lib.rs").contains("cfg!(feature = \"careless\")"));
+
+    // What stops Cargo has a place, and no file looks clean.
+    for (from, to, line, message) in [
+        ("version = \"0.1.0\"", "version = 1", "version", "invalid type"),
+        ("\"part\", ", "\"parts\", ", "part =", "parts/Cargo.toml"),
+        ("\"part/fast\"", "\"nothing\"", "quick", "`nothing`"),
+        ("idle = []", "idle = = []", "idle", "="),
+    ] {
+        e.write("Cargo.toml", &good.replace(from, to));
+        has(&of(&mut e, "Cargo.toml"), line, message);
+        has(&of(&mut e, "src/lib.rs"), "", "not checked: Cargo stops before it compiles it. Cargo.toml:");
+    }
+    e.write("Cargo.toml", good);
+    assert!(of(&mut e, "src/lib.rs").is_empty());
+}

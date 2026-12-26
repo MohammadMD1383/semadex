@@ -101,6 +101,9 @@ pub struct TaskSpec {
     /// Instead of a command: the engine that does it, asked with `semadex/task`.
     #[serde(default)]
     pub engine: Option<String>,
+    /// The engine can do it before it has loaded the project.
+    #[serde(default)]
+    pub early: bool,
     /// What it does and takes, for the list of tasks.
     #[serde(default)]
     pub about: Option<String>,
@@ -203,8 +206,9 @@ impl TaskSpec {
 
 impl EngineSpec {
     pub fn language_of(&self, path: &Path) -> Option<&str> {
-        let ext = path.extension()?.to_str()?;
-        self.languages.get(ext).map(String::as_str)
+        // A whole name, such as `Cargo.toml`, goes before an extension.
+        let part = |p: Option<&std::ffi::OsStr>| self.languages.get(p?.to_str()?).map(String::as_str);
+        part(path.file_name()).or_else(|| part(path.extension()))
     }
 
     /// The manifest's options with `{stubs}` filled in.
@@ -358,12 +362,14 @@ mod tests {
     #[test]
     fn watching_covers_languages_roots_and_patterns() {
         let p = parse(
-            "schema=1\nid='x'\nname='X'\nversion='1'\n[[engine]]\nid='e'\ncommand=['{plugin}/e']\nlanguages={ java='java' }\nroots=['pom.xml']\nwatch=['*.gradle.kts']\n",
+            "schema=1\nid='x'\nname='X'\nversion='1'\n[[engine]]\nid='e'\ncommand=['{plugin}/e']\nlanguages={ java='java', 'Make.toml'='make' }\nroots=['pom.xml']\nwatch=['*.gradle.kts']\n",
             Path::new("/p"),
         )
         .unwrap();
         let e = &p.engines[0];
         assert_eq!(e.command, ["/p/e"]);
+        let of = |f: &str| e.language_of(Path::new(f));
+        assert_eq!([of("/x/A.java"), of("/x/Make.toml"), of("/x/other.toml")], [Some("java"), Some("make"), None]);
         for (f, yes) in [("a/B.java", true), ("pom.xml", true), ("build.gradle.kts", true), ("x.kts", false)] {
             assert_eq!(e.watches(Path::new(f)), yes, "{f}");
         }
