@@ -24,10 +24,10 @@ struct Asked {
 }
 
 impl Asked {
-    fn read(args: &[&str], cwd: &Path) -> Result<Asked, String> {
+    fn read(args: &[String], cwd: &Path) -> Result<Asked, String> {
         let mut asked = Asked::default();
         let mut all = args.iter().peekable();
-        while let Some(a) = all.next_if(|a| **a == "--since" || !a.starts_with('-')) {
+        while let Some(a) = all.next_if(|a| *a == "--since" || !a.starts_with('-')) {
             if *a == "--since" {
                 asked.since = Some(all.next().ok_or("`--since` needs a commit, such as HEAD")?.to_string());
                 continue;
@@ -35,8 +35,8 @@ impl Asked {
             let p = cwd.join(a);
             asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; what is for PHPUnit goes after `--`", p.display()))?);
         }
-        all.next_if(|a| **a == "--");
-        asked.rest = all.map(|a| a.to_string()).collect();
+        all.next_if(|a| *a == "--");
+        asked.rest = all.cloned().collect();
         Ok(asked)
     }
 }
@@ -158,7 +158,7 @@ fn counts(clover: &str) -> Result<BTreeMap<PathBuf, Lines>, String> {
     Ok(files)
 }
 
-pub fn run(args: &[&str], cwd: &Path) -> Result<Value, String> {
+pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
     let asked = Asked::read(args, cwd)?;
     let end = Instant::now() + LIMIT;
     let near = asked.paths.first().map_or(cwd, PathBuf::as_path);
@@ -263,8 +263,9 @@ mod tests {
 
     #[test]
     fn what_is_for_phpunit_comes_last() {
-        let a = Asked::read(&["--since", "HEAD", "/", "--", "--filter", "x"], Path::new("/")).unwrap();
+        let of = |a: &[&str]| -> Vec<String> { a.iter().map(|a| a.to_string()).collect() };
+        let a = Asked::read(&of(&["--since", "HEAD", "/", "--", "--filter", "x"]), Path::new("/")).unwrap();
         assert_eq!((a.since.as_deref(), a.paths.len(), a.rest.len()), (Some("HEAD"), 1, 2));
-        assert!(Asked::read(&["no-such-file"], Path::new("/")).is_err());
+        assert!(Asked::read(&of(&["no-such-file"]), Path::new("/")).is_err());
     }
 }

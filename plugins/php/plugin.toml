@@ -194,6 +194,11 @@ name = "coverage"
 engine = "php"
 about = "[PATH..] [--since COMMIT] [-- PHPUNIT-ARGS]: lines that no test runs, or only those changed since a commit; needs PCOV or Xdebug"
 
+[[task]]
+name = "api-diff"
+engine = "php"
+about = "[OLD] NEW [--used] [--all]: what changed for callers and subclasses between two versions of a package, and where your code uses it; each a folder, `vendor/name` as installed, or `vendor/name:version` to download; OLD is the installed one if left out"
+
 # Composer's scripts, those of the names above aside.
 [[task]]
 name = "{script}"

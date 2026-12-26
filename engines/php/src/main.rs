@@ -3,6 +3,8 @@
 //! Requests PHPantom answers in a way semadex can't use are renamed on their way in and
 //! handled here, mostly by asking PHPantom and working on its answer.
 
+mod api;
+mod api_diff;
 mod certainty;
 mod compile;
 mod coverage;
@@ -162,16 +164,14 @@ async fn hover(b: &Backend, params: HoverParams) -> Result<Option<Hover>> {
 
 /// Tells why a refactoring is refused. PHPantom shows that to the user and answers without an edit.
 /// The tasks that the plugin's manifest leaves to the engine.
-async fn task(_: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
-    let done = tokio::task::spawn_blocking(move || {
-        let args: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
-        let cwd = std::path::Path::new(p["cwd"].as_str().unwrap_or("/"));
-        match p["task"].as_str() {
-            Some("coverage") => coverage::run(&args, cwd),
-            other => Err(format!("no task `{}`", other.unwrap_or(""))),
-        }
-    });
-    let told = done.await.unwrap_or_else(|e| Err(e.to_string()));
+async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
+    let args: Vec<String> = p["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(String::from).collect();
+    let cwd = std::path::PathBuf::from(p["cwd"].as_str().unwrap_or("/"));
+    let told = match p["task"].as_str() {
+        Some("coverage") => tokio::task::spawn_blocking(move || coverage::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
+        Some("api-diff") => api_diff::run(b, args, cwd).await,
+        other => Err(format!("no task `{}`", other.unwrap_or(""))),
+    };
     told.map_err(|e| Error { code: ErrorCode::InvalidParams, message: e.into(), data: None })
 }
 
