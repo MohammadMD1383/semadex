@@ -287,7 +287,7 @@ impl Workspace {
         if scripts.is_empty() {
             return Vec::new();
         }
-        let mut found = session::walk(&self.root, |f| scripts.iter().any(|t| t.scripts.as_deref() == f.file_name().and_then(|n| n.to_str())));
+        let mut found = session::walk(&self.root, |f| scripts.iter().any(|t| t.scripts.as_deref().and_then(|s| s.split('#').next()) == f.file_name().and_then(|n| n.to_str())));
         found.sort();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         for dir in found.iter().filter_map(|f| f.parent()).filter(|d| *d != self.root) {

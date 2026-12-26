@@ -61,7 +61,7 @@ show = true                               # optional: print the output when noth
 
 [[task]]                # one task for each key of the object `scripts` in a JSON file
 name = "{script}"
-scripts = "package.json"
+scripts = "package.json"                  # "deno.json#tasks" where the object has another name
 command = ["npm", "run", "{script}"]
 
 [[task]]                # a task the engine does itself: a question no other command asks

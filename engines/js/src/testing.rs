@@ -23,6 +23,7 @@ enum Kind {
     Jest,
     Mocha,
     Node,
+    Deno,
 }
 
 impl Kind {
@@ -32,6 +33,7 @@ impl Kind {
             Kind::Jest => "jest",
             Kind::Mocha => "mocha",
             Kind::Node => "node",
+            Kind::Deno => "deno",
         }
     }
 }
@@ -51,7 +53,7 @@ struct Runner {
 /// Options that take the next word as their value.
 const VALUED: [&str; 15] = ["--require", "-r", "--config", "-c", "--ui", "-u", "--import", "--loader", "--project", "--timeout", "--environment", "--root", "--dir", "--extension", "--testTimeout"];
 /// Options that change what is printed, or that never end.
-const DROPPED: [&str; 12] = ["--watch", "--watchAll", "-w", "--coverage", "--ui", "--reporter", "--reporters", "-R", "--verbose", "--run", "--silent", "--outputFile"];
+const DROPPED: [&str; 14] = ["--junit-path", "--clean", "--watch", "--watchAll", "-w", "--coverage", "--ui", "--reporter", "--reporters", "-R", "--verbose", "--run", "--silent", "--outputFile"];
 
 /// Reads `cross-env A=1 mocha --require x test/` from a script.
 fn from_script(script: &str) -> Option<Runner> {
@@ -63,6 +65,7 @@ fn from_script(script: &str) -> Option<Runner> {
             match (base(w).as_str(), next) {
                 ("vitest", _) => Some((Kind::Vitest, i + 1)),
                 ("vp", "test") => Some((Kind::Vitest, i + 2)),
+                ("deno", "test") => Some((Kind::Deno, i + 2)),
                 ("jest", _) => Some((Kind::Jest, i + 1)),
                 ("mocha" | "_mocha", _) => Some((Kind::Mocha, i + 1)),
                 ("node" | "tsx", _) if words[i + 1..].iter().any(|w| w == "--test") => Some((Kind::Node, i + 1)),
@@ -94,7 +97,20 @@ fn from_script(script: &str) -> Option<Runner> {
 
 /// How tests are run for a file or folder: by the nearest package that says so.
 fn runner(root: &Path, at: &Path) -> Option<Runner> {
+    let mut deno = None;
     for dir in at.ancestors().take_while(|d| d.starts_with(root)) {
+        if let Some(config) = crate::deno::config_in(dir) {
+            let config = crate::deno::read(&config).unwrap_or_default();
+            let tasks = config["tasks"].as_object();
+            let text = |v: &Value| v.as_str().or(v["command"].as_str()).and_then(from_script).filter(|r| r.kind == Kind::Deno);
+            let named = |n: &str| tasks.and_then(|t| t.get(n)).and_then(text);
+            let found = named("test").or_else(|| tasks.into_iter().flatten().filter(|(n, _)| n.starts_with("test")).find_map(|(_, v)| text(v)));
+            if let Some(r) = found {
+                deno = Some(Runner { dir: dir.to_owned(), ..r });
+            } else if deno.is_none() {
+                deno = Some(Runner { kind: Kind::Deno, dir: dir.to_owned(), env: Vec::new(), flags: Vec::new(), paths: Vec::new() });
+            }
+        }
         let Some(package) = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
         let scripts = package["scripts"].as_object();
         let text = |n: &str| scripts.and_then(|s| s.get(n)).and_then(Value::as_str);
@@ -108,8 +124,11 @@ fn runner(root: &Path, at: &Path) -> Option<Runner> {
         if let Some(r) = found.or_else(installed) {
             return Some(Runner { dir: dir.to_owned(), ..r });
         }
+        if deno.as_ref().is_some_and(|d| !d.flags.is_empty()) {
+            break;
+        }
     }
-    None
+    deno
 }
 
 // One test by its line
@@ -142,6 +161,14 @@ impl<'a> Visit<'a> for Titles<'_> {
         {
             let title = match c.arguments.first() {
                 Some(Argument::StringLiteral(s)) => s.value.as_str().map(str::to_owned),
+                Some(Argument::ObjectExpression(o)) => o.properties.iter().find_map(|p| match p {
+                    ObjectPropertyKind::ObjectProperty(p) if p.key.is_specific_static_name("name") => match &p.value {
+                        Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                        _ => None,
+                    },
+                    _ => None,
+                }),
+                Some(Argument::FunctionExpression(f)) => f.id.as_ref().map(|i| i.name.to_string()),
                 Some(Argument::TemplateLiteral(t)) => Some(t.quasis.iter().map(|q| q.value.cooked.as_ref().and_then(|c| c.as_str()).unwrap_or("")).collect::<Vec<_>>().join("%s")),
                 _ => None,
             };
@@ -154,14 +181,18 @@ impl<'a> Visit<'a> for Titles<'_> {
     }
 }
 
-/// A pattern for the full names of the tests around a line.
-fn pattern_at(file: &Path, line: usize) -> Option<String> {
+/// A pattern for the full names of the tests around a line. Deno only knows the names of the
+/// outermost ones, `steps`.
+fn pattern_at(file: &Path, line: usize, steps: bool) -> Option<String> {
     let text = std::fs::read_to_string(file).ok()?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &text, SourceType::from_path(file).unwrap_or_default()).parse();
     let mut t = Titles { at: line, text: &text, found: Vec::new(), leaf: false };
     t.visit_program(&parsed.program);
     let all: Vec<String> = t.found.iter().map(|t| escaped(t)).collect();
+    if steps {
+        return all.first().map(|t| format!("^{t}$"));
+    }
     // A title can begin the pattern of its siblings, such as `adds` and `adds more`.
     (!all.is_empty()).then(|| format!("{}{}", all.join(" "), if t.leaf { "$" } else { "" }))
 }
@@ -340,6 +371,62 @@ fn from_node(text: &str) -> Results {
     out
 }
 
+fn from_deno(xml: &str, printed: &str, dir: &Path) -> Results {
+    let text = |t: &str| ["&lt;<", "&gt;>", "&quot;\"", "&apos;'", "&#39;'", "&amp;&"].iter().fold(t.to_owned(), |t, r| t.replace(&r[..r.len() - 1], &r[r.len() - 1..]));
+    let value = |tag: &str, name: &str| tag.split_once(&format!(" {name}=\"")).and_then(|(_, r)| r.split_once('"')).map(|(v, _)| text(v)).unwrap_or_default();
+    let path = |p: &str| dir.join(p.trim_start_matches("file://").trim_start_matches("./"));
+    let mut out = Results::default();
+    // The steps of a test can be listed under the library that made them.
+    let mut of: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let cases: Vec<&str> = xml.split("<testcase ").skip(1).map(|c| c.split("</testcase>").next().unwrap_or(c)).collect();
+    let outer = |name: &str| name.split(" > ").next().unwrap_or("").to_owned();
+    for c in &cases {
+        let (tag, name) = (format!(" {c}"), value(&format!(" {c}"), "name"));
+        let class = value(&tag, "classname");
+        if !class.contains(':') || class.starts_with("file:") {
+            of.entry(outer(&name)).or_insert_with(|| path(&class));
+        }
+    }
+    out.files = of.values().collect::<std::collections::BTreeSet<_>>().len();
+    for c in &cases {
+        let name = value(&format!(" {c}"), "name");
+        let failed = c.split_once("<failure ").and_then(|(_, f)| f.split_once("\">")).map(|(_, f)| text(f.split("</failure>").next().unwrap_or(f)));
+        match failed {
+            // What failed in it is listed too.
+            Some(f) if f.contains(" test step") && f.ends_with("failed.") => {}
+            Some(f) => {
+                let (message, stack) = split(&f);
+                let title = name.rsplit(" > ").next().unwrap_or("").to_owned();
+                out.failed.push(Failure { file: of.get(&outer(&name)).cloned().unwrap_or_default(), message: without_source(&message), stack, name, title });
+            }
+            None if c.contains("<skipped") => out.skipped += 1,
+            None => out.passed += 1,
+        }
+    }
+    // Of a file that did not load only the printed text tells.
+    let mut rest = printed;
+    while let Some((before, after)) = rest.split_once(" (uncaught error)\n") {
+        let file = before.lines().last().unwrap_or("");
+        let said = after.split("\nThis error was not caught").next().filter(|s| s.len() < after.len() && s.starts_with("error:"));
+        if let Some(said) = said {
+            let (message, stack) = split(said);
+            out.failed.push(Failure { file: path(file), message: without_source(&message), stack, ..Default::default() });
+        }
+        rest = after;
+    }
+    out
+}
+
+/// Without the line of code that Deno puts under a message, and the mark below it.
+fn without_source(message: &str) -> String {
+    let mut lines: Vec<&str> = message.lines().collect();
+    if lines.last().is_some_and(|l| l.trim_matches([' ', '~', '^']).is_empty() && l.contains(['~', '^'])) {
+        lines.truncate(lines.len().saturating_sub(2));
+    }
+    lines.retain(|l| !l.trim().is_empty());
+    lines.join("\n")
+}
+
 /// The line that names a test, for a failure that has no line of its own.
 fn declared(file: &Path, title: &str) -> Option<usize> {
     let text = std::fs::read_to_string(file).ok().filter(|_| !title.is_empty())?;
@@ -367,6 +454,7 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
     }
     let mut c = match r.kind {
         Kind::Node => Command::new("node"),
+        Kind::Deno => Command::new("deno"),
         k => pnp::program(root, &r.dir, k.name()).ok_or_else(|| failure(format!("{} is not installed; `semadex run install` does it", k.name())))?,
     };
     match r.kind {
@@ -374,12 +462,14 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
         Kind::Jest => c.args(["--json", &format!("--outputFile={to}")]).args(&r.flags),
         Kind::Mocha => c.args(["--reporter", "json", "--reporter-option", &format!("output={to}")]).args(&r.flags),
         Kind::Node => c.args(["--test", &format!("--test-reporter={}", reporter.display()), &format!("--test-reporter-destination={to}")]).args(&r.flags),
+        Kind::Deno => c.args(["test", "--no-prompt", &format!("--junit-path={to}")]).args(&r.flags),
     };
     if let Some(p) = pattern {
         match r.kind {
             Kind::Vitest | Kind::Jest => c.args(["-t", p]),
             Kind::Mocha => c.args(["--grep", p]),
             Kind::Node => c.arg(format!("--test-name-pattern={p}")),
+            Kind::Deno => c.arg(format!("--filter=/{p}/")),
         };
     }
     if r.kind == Kind::Jest && !files.is_empty() {
@@ -426,6 +516,7 @@ fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>, li
     let _ = std::fs::remove_dir_all(&dir);
     let results = match r.kind {
         Kind::Node => (!text.is_empty()).then(|| from_node(&text)),
+        Kind::Deno => (!text.is_empty()).then(|| from_deno(&text, &plain(&format!("{out}\n")), &r.dir)),
         k => {
             // An older Mocha only prints it.
             let printed = || out.find("{\n  \"stats\"").and_then(|i| serde_json::Deserializer::from_str(&out[i..]).into_iter::<Value>().next()?.ok());
@@ -456,7 +547,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     };
     let mut by_runner: BTreeMap<Runner, Vec<PathBuf>> = BTreeMap::new();
     let mut patterns: Vec<String> = last("--name").map(escaped).into_iter().collect();
-    let none = |p: &Path| failure(format!("no package around {} says how to test it; Vitest, Jest, Mocha and node --test are known", p.display()));
+    let none = |p: &Path| failure(format!("no package around {} says how to test it; Vitest, Jest, Mocha, node --test and deno test are known", p.display()));
     let mut add = |p: PathBuf| -> Result<(), Value> {
         let r = runner(e.root(), &p).ok_or_else(|| none(&p))?;
         by_runner.entry(r).or_default().push(p);
@@ -472,7 +563,8 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     for f in &files {
         let (p, lines) = place(cwd, f)?;
         if let Some((line, _)) = lines {
-            patterns.push(pattern_at(&p, line).ok_or_else(|| failure(format!("no test around {f}")))?);
+            let steps = runner(e.root(), &p).is_some_and(|r| r.kind == Kind::Deno);
+            patterns.push(pattern_at(&p, line, steps).ok_or_else(|| failure(format!("no test around {f}")))?);
         }
         if p.is_file() && !is_test_name(&p) && lines.is_none() && !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("test" | "tests" | "__tests__"))) {
             return Err(failure(format!("{f} is no test; `semadex run affected-tests {f}` names the ones it can break")));

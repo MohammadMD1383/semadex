@@ -91,8 +91,8 @@ pub fn resolve(root: &Path, dir: &Path, from: &str) -> Option<PathBuf> {
     let region = Region::new(256 << 10);
     let _scope = region.enter();
     let folders = || dir.ancestors().take_while(|d| d.starts_with(root)).chain([root]);
-    let config = folders().flat_map(|d| [d.join("tsconfig.json"), d.join("jsconfig.json")]).find(|c| c.is_file());
     let host = Host { fs: file_system(), dir: dir.to_string_lossy().into_owned() };
+    let config = folders().flat_map(|d| [d.join("tsconfig.json"), d.join("jsconfig.json")]).find(|c| host.fs.file_exists(&c.to_string_lossy()));
     let options = config.and_then(|c| options_of(&c, &host.fs)).unwrap_or_else(|| P::new(CompilerOptions::default()));
     let resolver = new_resolver(ResolverOptions::new(&host, options));
     let file = dir.join("semadex.ts");

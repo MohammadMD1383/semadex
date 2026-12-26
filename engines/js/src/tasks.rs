@@ -16,6 +16,8 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         "package-api" => crate::api::run(e, cwd, &args),
         "tests" => crate::testing::run(e, cwd, &args),
         "import-cycles" => cycles(e, cwd, &args),
+        // Of a project with a deno.json.
+        "verify" => crate::deno::verify(e.root()),
         t => Err(failure(format!("no task `{t}`"))),
     }
 }

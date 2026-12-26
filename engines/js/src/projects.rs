@@ -62,7 +62,7 @@ pub struct Projects {
 }
 
 pub fn has_config_above(file: &Path, root: &Path) -> bool {
-    file.ancestors().skip(1).take_while(|d| d.starts_with(root)).any(|d| CONFIGS.iter().any(|c| d.join(c).exists()))
+    file.ancestors().skip(1).take_while(|d| d.starts_with(root)).any(|d| CONFIGS.iter().any(|c| d.join(c).exists()) || crate::deno::config_in(d).is_some())
 }
 
 /// Reads a config as it is on the disk.
@@ -92,7 +92,7 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
 
 fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
     let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
-    let mut packages = Vec::new();
+    let (mut packages, mut denos) = (Vec::new(), Vec::new());
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
@@ -102,11 +102,15 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
             files.insert(p, Vec::new());
         } else if crate::graph::is_mixed(&p) {
             components.push(p);
+        } else if crate::deno::is_config(&p) {
+            denos.extend(p.parent().map(Path::to_owned));
         } else if p.ends_with("package.json") {
             packages.extend(p.parent().map(Path::to_owned));
         }
     }
-    pnp::load(root, &packages);
+    pnp::load(root, &packages, &denos);
+    let made = pnp::deno_configs();
+    configs.extend(made.iter().map(|(p, _)| p.clone()));
     let mut read: HashMap<PathBuf, Config> = HashMap::new();
     while let Some(c) = configs.pop() {
         if read.contains_key(&c) {
@@ -121,7 +125,8 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
         configs.extend(config.references.iter().cloned());
         read.insert(c, config);
     }
-    let added = uncovered::add(&mut files, &read, read_config);
+    let mut added = uncovered::add(&mut files, &read, read_config);
+    added.texts.extend(made.into_iter().map(|(p, t)| (p.to_string_lossy().into_owned(), t)));
     (files, added, components)
 }
 
@@ -272,7 +277,7 @@ impl Projects {
         self.files = None;
         self.loaded.clear();
         self.done.clear();
-        pnp::manifests()
+        pnp::manifests().into_iter().chain(pnp::deno_configs().into_iter().map(|(p, _)| p)).collect()
     }
 
     /// Forgets what `didChangeWatchedFiles` may have made untrue.
