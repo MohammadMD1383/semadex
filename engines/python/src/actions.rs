@@ -26,6 +26,10 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
     if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
         let range = text::offsets(db, file, &params["range"]);
         let offers = salsa::attach(db, || {
+            // Code of two cells can't become one.
+            if text::is_across_cells(db, file, range) {
+                return vec![];
+            }
             let mut all = extract::offers(db, file, range);
             all.extend(inline::offers(db, file, range));
             all.extend(signature::offer(db, file, range));
@@ -41,7 +45,7 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
         && wants("source.organizeImports")
         && let Some(now) = lint::organize_imports(db, file)
     {
-        out.push(json!({"title": "Organize imports", "kind": "source.organizeImports", "edit": edit(uri, text::replace_all(db, file, &now))}));
+        out.push(json!({"title": "Organize imports", "kind": "source.organizeImports", "edit": edit(uri, now)}));
     }
     json!(out)
 }

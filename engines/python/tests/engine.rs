@@ -1456,3 +1456,54 @@ Then https://x.org/shop.total and shop.total(3).
     assert_eq!(now["README.md"], "# Shop\n\n::: shop.Cart\n    :members: pay\n\n```python\nimport shop\nshop.zz(shop.Cart().pay())\n>>> shop.zz\n```\n\n```sh\npay total shop.total\n```\n\nUse `zz` or `shop.zz`.\n", "{}", now["README.md"]);
     assert_eq!(now["CHANGES.rst"], history.replace(":func:`shop.total`", ":func:`shop.zz`"));
 }
+
+#[test]
+fn reads_and_changes_notebooks() {
+    let cell = |id: usize, code: &str| {
+        let lines: Vec<&str> = code.split_inclusive('\n').collect();
+        json!({"cell_type": "code", "execution_count": id, "metadata": {}, "outputs": [{"output_type": "stream", "name": "stdout", "text": ["load total\n"]}], "source": lines})
+    };
+    let notebook = |cells: &[&str]| {
+        let mut all = vec![json!({"cell_type": "markdown", "metadata": {}, "source": ["# load\n", "text"]})];
+        all.extend(cells.iter().enumerate().map(|(i, c)| cell(i, c)));
+        serde_json::to_string_pretty(&json!({"cells": all, "metadata": {"language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 5})).unwrap() + "\n"
+    };
+    let shop = "class Cart:\n    def total(self, n: int = 1) -> int:\n        return n\n\n\ndef load(path: str) -> Cart:\n    return Cart()\n";
+    let cells = ["%matplotlib inline\nfrom shop import load", "%%time\ncart = load(\"ä\\n\")  # 😀 \"x\"\ncart.total()", "!ls\ndisplay( cart.totl() )\nx = later+1\n", "later = 1\nnothing", "%%bash\nls | load"];
+    let text = notebook(&cells);
+    let files = [("pyproject.toml", PROJECT), ("shop.py", shop), ("a.ipynb", &text)];
+    let mut e = Engine::new("notebook", &files);
+    let line = |code: &str| text.lines().position(|l| l.contains(code)).unwrap();
+    let uri = e.uri("a.ipynb");
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].clone();
+    let short: Vec<(usize, i64, String)> = found.as_array().unwrap().iter().map(|d| (d["range"]["start"]["line"].as_u64().unwrap() as usize, d["severity"].as_i64().unwrap(), d["message"].as_str().unwrap().to_string())).collect();
+    let has = |code: &str, level: i64, words: &str| short.iter().any(|(l, s, m)| *l == line(code) && *s == level && m.contains(words));
+    assert!(has("totl", 1, "has no attribute `totl` (cell 4)") && has("later+1", 2, "later") && has("nothing", 1, "nothing"), "{short:#?}");
+    assert_eq!(short.len(), 3, "{short:#?}");
+
+    let root = e.root.clone();
+    let mut change = |method: &str, params: Value| {
+        let mut answer = e.ask(method, params);
+        if method == "semadex/task" {
+            answer = answer["edit"].take();
+        }
+        let edit = if answer.is_array() { json!({"documentChanges": [{"textDocument": {"uri": e.uri("a.ipynb")}, "edits": answer}]}) } else { answer };
+        changed(&e, &edit)
+    };
+    // From the module, and from a place in the notebook.
+    let now = change("textDocument/rename", json!({"textDocument": {"uri": uri.replace("a.ipynb", "shop.py")}, "position": {"line": 5, "character": 5}, "newName": "read"}));
+    let expected = cells.map(|c| if c.contains("bash") { c.to_string() } else { c.replace("load", "read") });
+    assert_eq!(now["a.ipynb"], notebook(&expected.each_ref().map(String::as_str)));
+    let at = line("cart.total()");
+    let now = change("textDocument/rename", json!({"textDocument": {"uri": uri}, "position": {"line": at, "character": text.lines().nth(at).unwrap().find("total").unwrap()}, "newName": "sum"}));
+    assert_eq!(now["a.ipynb"], text.replace("cart.total()", "cart.sum()"));
+    assert!(now["shop.py"].contains("def sum("));
+
+    let args = json!(["$a.total()", "$a.total(2)", "--apply"]);
+    let now = change("semadex/task", json!({"task": "replace", "args": args, "cwd": root}));
+    assert_eq!(now["a.ipynb"], text.replace("cart.total()", "cart.total(2)"));
+
+    let now = change("textDocument/formatting", json!({"textDocument": {"uri": uri}, "options": {}}));
+    let expected = [cells[0], cells[1], "!ls\ndisplay(cart.totl())\nx = later + 1", cells[3], cells[4]];
+    assert_eq!(now["a.ipynb"], notebook(&expected));
+}

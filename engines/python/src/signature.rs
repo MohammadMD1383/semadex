@@ -357,7 +357,7 @@ pub fn family(db: &ProjectDatabase, s: &Source, f: &Found) -> Result<Family, Str
     let start = Place { file: s.file, name: class.name.range() };
     let item = |i: ty_ide::TypeHierarchyItem| Place { file: i.file, name: i.selection_range };
     let below = |c: &Place| -> Vec<Place> { crate::members::below(db, c).into_iter().map(|(_, p)| p).collect() };
-    let is_ours = |c: &Place| text::disk_path(db, c.file).is_some_and(|p| p.extension() == Some("py")) && is_of_project(db, c.file);
+    let is_ours = |c: &Place| text::disk_path(db, c.file).is_some_and(text::is_code) && is_of_project(db, c.file);
     if name == "__init__" {
         let mut built = vec![start.clone()];
         let mut work = vec![start];

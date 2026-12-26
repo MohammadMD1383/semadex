@@ -131,7 +131,7 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
             }
             change.into_edit(db)
         }
-        "textDocument/formatting" => text::replace_all(db, file, &lint::format(db, file).map_err(refuse)?),
+        "textDocument/formatting" => lint::format(db, file).map_err(refuse)?,
         _ => return Err(refuse(format!("{method} is not known"))),
     })
 }

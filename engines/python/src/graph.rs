@@ -15,7 +15,7 @@ use crate::moving::{is_init, module_at, roots};
 use crate::{members, scopes, signature, text};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
-use ruff_db::source::{line_index, source_text};
+use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
@@ -154,7 +154,7 @@ struct Found {
 }
 
 fn line_of(db: &ProjectDatabase, file: File, at: TextSize) -> usize {
-    line_index(db, file).line_index(at).get()
+    text::line(db, file, at)
 }
 
 fn is_main_check(e: &Expr) -> bool {

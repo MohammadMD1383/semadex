@@ -587,6 +587,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
 - Functions without annotations are understood by what they return, and the parameters of tests by the pytest fixture of that name:
   from the class, the module, `conftest.py`, `pytest_plugins`, or an installed plugin such as pytest-mock.
+- Jupyter notebooks are read as one program, cell after cell. Errors, usages, renames, `fixes` and `format` work in them, with the
+  lines of the `.ipynb` file, and leave outputs as they are. A name that only a later cell defines is a warning.
 - `rename` changes every use, with the methods that override or are overridden, pytest fixtures, `getattr(x, "name")`,
   `patch("package.module.name")`, `__all__` and docstrings. In `.rst`, `.md` and `.txt` files of the project it changes Sphinx roles
   and directives, `:::` lines of mkdocs, full names, and code blocks, and names the lines that may mean something else; what a

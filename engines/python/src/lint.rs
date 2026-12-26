@@ -20,6 +20,7 @@ use ruff_linter::suppression::Suppressions;
 use ruff_python_ast::{PySourceType, SourceType};
 use ruff_python_codegen::Stylist;
 use ruff_python_index::Indexer;
+use ruff_text_size::TextRange;
 use ruff_workspace::Settings;
 use ruff_workspace::configuration::Configuration;
 use ruff_workspace::pyproject::{find_fallback_target_version, find_settings_toml};
@@ -183,8 +184,8 @@ fn check_source(path: &Path, kind: &SourceKind, only: Option<&[Rule]>) -> Vec<Di
     found
 }
 
-/// The file with unused imports removed and the others in order, as text.
-pub fn organize_imports(db: &dyn ruff_db::Db, file: File) -> Option<String> {
+/// Edits that remove unused imports and put the others in order.
+pub fn organize_imports(db: &dyn ruff_db::Db, file: File) -> Option<serde_json::Value> {
     let path = text::disk_path(db, file)?.as_std_path();
     let mut linter = rules_for(path).settings.linter.clone();
     linter.rules = RuleTable::empty();
@@ -197,13 +198,22 @@ pub fn organize_imports(db: &dyn ruff_db::Db, file: File) -> Option<String> {
     let package = package_of(path, &linter);
     let fixed = lint_fix(path, package, flags::Noqa::Enabled, UnsafeFixes::Disabled, &linter, &kind, source_type(path)).ok()?;
     match fixed.transformed.as_ref() {
-        SourceKind::Python { code, .. } => Some(code.clone()),
+        SourceKind::Python { code, .. } => Some(text::replace_all(db, file, code)),
+        SourceKind::IpyNotebook(n) => {
+            let old: Vec<TextRange> = source_text(db, file).as_notebook()?.cell_offsets().ranges().collect();
+            let new = n.cell_offsets().ranges().map(|c| n.source_code()[c].to_string());
+            Some(text::replace_cells(db, file, &old.into_iter().zip(new).collect::<Vec<_>>()))
+        }
         _ => None,
     }
 }
 
 /// The text with its imports in the project's order.
 pub fn sort_imports(path: &Path, code: String) -> String {
+    // The imports of a notebook stand in more than one cell.
+    if source_type(path).is_ipynb() {
+        return code;
+    }
     let mut linter = rules_for(path).settings.linter.clone();
     linter.rules = RuleTable::empty();
     linter.rules.enable(Rule::UnsortedImports, true);
@@ -219,11 +229,18 @@ fn package_of<'a>(path: &'a Path, linter: &LinterSettings) -> Option<PackageRoot
     path.parent().and_then(|p| detect_package_root(p, &linter.namespace_packages)).map(PackageRoot::root)
 }
 
-/// The whole file as the project's style has it. An error where it can't be read.
-pub fn format(db: &dyn ruff_db::Db, file: File) -> Result<String, String> {
+/// Edits that give the file the project's style. An error where it can't be read.
+pub fn format(db: &dyn ruff_db::Db, file: File) -> Result<serde_json::Value, String> {
     let path = text::disk_path(db, file).ok_or("not a file on the disk")?.as_std_path();
     let source = source_text(db, file);
     let options = rules_for(path).settings.formatter.to_format_options(source_type(path), source.as_str(), Some(path));
-    let printed = ruff_python_formatter::format_module_source(source.as_str(), options).map_err(|e| e.to_string())?;
-    Ok(printed.into_code())
+    let formatted = |code: &str| ruff_python_formatter::format_module_source(code, options.clone()).map(|p| p.into_code()).map_err(|e| e.to_string());
+    match source.as_notebook() {
+        Some(n) => {
+            let cells: Vec<TextRange> = n.cell_offsets().ranges().collect();
+            let new: Vec<(TextRange, String)> = cells.into_iter().map(|c| Ok((c, formatted(&source.as_str()[c])?))).collect::<Result<_, String>>()?;
+            Ok(text::replace_cells(db, file, &new))
+        }
+        None => Ok(text::replace_all(db, file, &formatted(source.as_str())?)),
+    }
 }

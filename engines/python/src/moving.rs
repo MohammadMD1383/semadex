@@ -59,7 +59,7 @@ impl Change {
             }
         }
         for (path, (file, edits)) in self.edits {
-            let edits = text::replace_all(db, file, &cycles::apply(source_text(db, file).as_str(), &edits));
+            let edits = text::replace_parts(db, file, &edits);
             all.push(json!({"textDocument": {"uri": text::uri_of(&path), "version": null}, "edits": edits}));
         }
         if all.is_empty() { Value::Null } else { json!({"documentChanges": all}) }

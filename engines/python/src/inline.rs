@@ -59,7 +59,7 @@ fn variable_at<'a>(s: &'a Source, range: TextRange) -> Option<Result<Variable<'a
 }
 
 pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> {
-    if text::disk_path(db, file).is_none_or(|p| p.extension() != Some("py")) {
+    if text::disk_path(db, file).is_none_or(|p| !text::is_code(p)) {
         return vec![];
     }
     let s = Source::new(db, file);
@@ -114,7 +114,8 @@ fn variable(s: &Source, v: &Variable) -> Result<Edits, String> {
     let (name, e) = (&v.name, v.value);
     let body: &[Stmt] = v.function.map_or(s.body(), |f| &f.body);
     let list = list_of(s, v.statement).ok_or("it is not set by a statement of its own")?;
-    if v.function.is_none() && (imports::is_shared(s, &module_name(s), name) || s.body().iter().flat_map(relocate::listed).any(|l| l == name)) {
+    // Nothing imports a notebook.
+    if v.function.is_none() && !s.text.is_notebook() && (imports::is_shared(s, &module_name(s), name) || s.body().iter().flat_map(relocate::listed).any(|l| l == name)) {
         return Err(format!("other files may use `{name}`"));
     }
     let uses: Vec<scopes::Free> = scopes::read(body, all).into_iter().filter(|f| f.name == *name).collect();
