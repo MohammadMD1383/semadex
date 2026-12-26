@@ -423,6 +423,11 @@ fn colon(f: &File, range: &Range<usize>) -> Option<Vec<Edit>> {
 
 fn comma(f: &File, range: &Range<usize>) -> Option<Vec<Edit>> {
     let before = f.text[..range.start].trim_end().len();
+    // `f(a type T = ..`: it is the end of the call that is missing.
+    let word = f.text[..before].rsplit(|c| !crate::text::is_name_char(c)).next();
+    if !f.text[before..range.start].contains('\n') && matches!(word, Some("type" | "interface" | "namespace" | "module" | "declare" | "abstract" | "async" | "enum" | "class")) {
+        return None;
+    }
     let edit = if &f.text[range.clone()] == ";" { Edit { at: range.clone(), text: ",".into() } } else { insert(before, ",") };
     // Something else can be wrong. Then there are other errors at this place.
     let path = std::path::Path::new(f.file.file_name());

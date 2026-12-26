@@ -1236,6 +1236,9 @@ fn a_changed_signature_reaches_callers() {
         ("c.ts", "import { on, pad } from \"./a\";\non(pad);\n"),
     ];
     let change = |name: &str, list: &str| across(&files, "a.ts", name, "Change signature", list);
+    let given = [("a.ts", "declare function on(all: Record<string, (a: number, b: string) => void>): void;\non({ add(a: number, b: string) {} });\ninterface I { go(a: number, b: string): void }\nexport const i: I = { go(a: number, b: string) {} };\ni.go(1, \"\");\n")];
+    assert!(across(&given, "a.ts", "add", "Change signature", "b, a").unwrap_err().contains("is given to"));
+    assert!(across(&given, "a.ts", "go", "Change signature", "b, a").is_ok());
     let out = change("write", "level, tag: string = \"t\", text").unwrap();
     assert!(out["a.ts"].starts_with("export interface Log { write(level: number, tag: string, text: string): void }"), "{out:#?}");
     assert!(out["a.ts"].contains("  write(level: number, tag: string, line: string) {"), "{out:#?}");
