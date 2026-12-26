@@ -1,5 +1,5 @@
 //! Adding and removing plugins. They come as archives: from the release that belongs to this
-//! build, from any address, or from a file or folder.
+//! build, from a release of someone else's repository, from any address, or from a file or folder.
 
 use crate::error::{Error, Result};
 use crate::plugin::{self, Plugin};
@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Where the archives of this version are, next to a list of their checksums.
 fn release() -> String {
@@ -16,7 +17,16 @@ fn release() -> String {
     )
 }
 
+/// Where the repositories of others are. Another place is for a GitHub of a company, or a mirror.
+fn github() -> String {
+    let own = std::env::var("SEMADEX_GITHUB_URL").ok().filter(|u| !u.is_empty());
+    own.map_or_else(|| "https://github.com".into(), |u| u.trim_end_matches('/').to_owned())
+}
+
 const SUMS: &str = "SHA256SUMS";
+
+/// Where an installed plugin came from, in its folder.
+const SOURCE: &str = ".source";
 
 /// `x86_64-linux`, as in the names of the archives.
 fn platform() -> String {
@@ -36,10 +46,46 @@ const OURS: &[(&str, &[&str])] = &[
     ("rust", &["rs", "Cargo.toml"]),
 ];
 
-/// The plugin of ours that would handle a file.
-pub fn plugin_for(file: &Path) -> Option<&'static str> {
-    let part = |p: Option<&std::ffi::OsStr>| OURS.iter().find(|(_, files)| p.and_then(|p| p.to_str()).is_some_and(|p| files.contains(&p)));
-    part(file.file_name()).or_else(|| part(file.extension())).map(|(id, _)| *id)
+/// A plugin of someone else, from `community-plugins.toml`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Outside {
+    id: String,
+    repository: String,
+    files: Vec<String>,
+    about: String,
+}
+
+/// The list comes with the program, so it needs no network.
+fn outside() -> &'static [Outside] {
+    static LIST: OnceLock<Vec<Outside>> = OnceLock::new();
+    LIST.get_or_init(|| parse_outside(include_str!("../../../community-plugins.toml")).unwrap_or_default())
+}
+
+fn parse_outside(text: &str) -> std::result::Result<Vec<Outside>, toml::de::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct List {
+        #[serde(default)]
+        plugin: Vec<Outside>,
+    }
+    toml::from_str::<List>(text).map(|l| l.plugin)
+}
+
+/// How to get a plugin for a file that nothing installed handles: one of ours, or else one of the list.
+pub fn advice_for(file: &Path) -> Option<String> {
+    advice(file, outside())
+}
+
+fn advice(file: &Path, outside: &[Outside]) -> Option<String> {
+    let parts = [file.file_name(), file.extension()].map(|p| p.and_then(|p| p.to_str()));
+    let mut parts = parts.into_iter().flatten();
+    let ours = parts.clone().find_map(|p| OURS.iter().find(|(_, files)| files.contains(&p)));
+    if let Some((id, _)) = ours {
+        return Some(format!("`semadex plugin install {id}` gets one"));
+    }
+    let o = parts.find_map(|p| outside.iter().find(|o| o.files.iter().any(|f| f == p)))?;
+    Some(format!("there is one from outside semadex, {}: `semadex plugin install {}` gets it", o.about, o.repository))
 }
 
 pub fn list() -> Value {
@@ -50,15 +96,26 @@ pub fn list() -> Value {
         .map(|p| {
             let files: Vec<&String> = p.engines.iter().flat_map(|e| e.languages.keys()).collect();
             json!({"id": p.id, "name": p.name, "version": p.version, "files": files, "dir": p.dir,
-                "removable": own.as_ref().is_some_and(|d| p.dir.starts_with(d))})
+                "removable": own.as_ref().is_some_and(|d| p.dir.starts_with(d)), "from": source_of(&p.dir)})
         })
         .collect();
     let more: Vec<&str> = OURS.iter().map(|(id, _)| *id).filter(|id| !found.iter().any(|p| p.id == *id)).collect();
-    json!({"total": items.len(), "items": items, "available": more, "problems": problems})
+    let outside: Vec<Value> = outside()
+        .iter()
+        .filter(|o| !found.iter().any(|p| p.id == o.id))
+        .map(|o| json!({"id": o.id, "repository": o.repository, "files": o.files, "about": o.about}))
+        .collect();
+    json!({"total": items.len(), "items": items, "available": more, "outside": outside, "problems": problems})
 }
 
-/// Installs a plugin over an older one of the same id.
-pub fn install(source: &str, cwd: &Path) -> Result<Value> {
+/// Known for what came from a repository or an address.
+fn source_of(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(SOURCE)).ok().map(|s| s.trim().to_owned())
+}
+
+/// Installs a plugin over an older one of the same id. One of someone else takes the place of a plugin
+/// that came from elsewhere only with `replace`.
+pub fn install(source: &str, replace: bool, cwd: &Path) -> Result<Value> {
     let home = plugin::user_dir().ok_or_else(|| Error::usage("neither HOME nor XDG_DATA_HOME is set"))?;
     std::fs::create_dir_all(&home).map_err(|e| Error::io(home.display(), e))?;
     // On the same disk as its final place, and not read as a plugin: the manifest is deeper.
@@ -66,15 +123,25 @@ pub fn install(source: &str, cwd: &Path) -> Result<Value> {
     let unpacked = work.0.join("plugin");
     std::fs::create_dir(&unpacked).map_err(|e| Error::io(unpacked.display(), e))?;
     let local = cwd.join(source);
+    let (mut from, mut unchecked) = (None, None);
     if local.is_dir() {
         // Links are followed, so what is installed doesn't depend on the folder any more.
         run(Command::new("cp").arg("-RL").arg(local.join(".")).arg(&unpacked))?;
     } else if local.is_file() {
         unpack(&local, &unpacked)?;
+    } else if let Some(r) = Repository::parse(source) {
+        let to = work.0.join("archive");
+        if !r.fetch(&to)? {
+            unchecked = Some(format!("the release has no {SUMS}"));
+        }
+        unpack(&to, &unpacked)?;
+        from = Some(r.name);
     } else if source.contains("://") {
         let to = work.0.join("archive");
         download(source, &to)?;
         unpack(&to, &unpacked)?;
+        unchecked = Some("an address has no checksum".into());
+        from = Some(source.to_owned());
     } else {
         let to = work.0.join("archive");
         from_release(source, &to)?;
@@ -83,13 +150,28 @@ pub fn install(source: &str, cwd: &Path) -> Result<Value> {
     let dir = manifest_dir(&unpacked).ok_or_else(|| Error::usage(format!("{source} has no plugin.toml")))?;
     let new = check(&dir)?;
     let to = home.join(&new.id);
+    // The archive doesn't say where it is from.
+    let _ = std::fs::remove_file(dir.join(SOURCE));
+    if let Some(from) = &from {
+        let old = plugin::discover().0.into_iter().find(|p| p.id == new.id);
+        let origin = old.as_ref().and_then(|p| source_of(&p.dir));
+        let other = match &old {
+            _ if replace || origin.as_ref() == Some(from) => None,
+            Some(p) => Some(format!("another `{}`{} is in {}", new.id, origin.map_or(String::new(), |o| format!(" from {o}")), p.dir.display())),
+            None => OURS.iter().any(|(id, _)| *id == new.id).then(|| "semadex has one of that name".into()),
+        };
+        if let Some(other) = other {
+            return Err(Error::usage(format!("{from} calls its plugin `{}`, and {other}; nothing was installed. `--replace` installs it all the same", new.id)));
+        }
+        std::fs::write(dir.join(SOURCE), from).map_err(|e| Error::io(dir.display(), e))?;
+    }
     let before = std::fs::read_to_string(to.join("plugin.toml")).ok().and_then(|t| plugin::parse(&t, &to).ok());
     // Running engines keep the files they have open.
     if to.exists() {
         std::fs::rename(&to, work.0.join("old")).map_err(|e| Error::io(to.display(), e))?;
     }
     std::fs::rename(&dir, &to).map_err(|e| Error::io(to.display(), e))?;
-    let mut v = json!({"id": new.id, "version": new.version, "dir": to, "replaced": before.map(|p| p.version)});
+    let mut v = json!({"id": new.id, "version": new.version, "dir": to, "replaced": before.map(|p| p.version), "from": from, "unchecked": unchecked});
     // A folder that is searched first can still hide it.
     if let Some(p) = plugin::discover().0.iter().find(|p| p.id == new.id && p.dir != to) {
         v["hidden_by"] = json!(p.dir);
@@ -114,31 +196,140 @@ pub fn remove(id: &str) -> Result<Value> {
 
 fn from_release(id: &str, to: &Path) -> Result<()> {
     if !valid_id(id) {
-        return Err(Error::usage(format!("`{id}` is no file, no address and no name of a plugin")));
+        return Err(Error::usage(format!("`{id}` is no file, no address, no owner/repository and no name of a plugin")));
+    }
+    if let Some(o) = outside().iter().find(|o| o.id == id) {
+        return Err(Error::usage(format!("`{id}` comes from outside semadex: `semadex plugin install {}`", o.repository)));
     }
     let base = release();
     let sums = to.with_extension("sums");
     download(&format!("{base}/{SUMS}"), &sums)
         .map_err(|e| Error::new(e.kind, format!("no downloads for semadex {}: {}; a checkout can build its plugins with scripts/build-engines.sh", env!("CARGO_PKG_VERSION"), e.message)))?;
-    let list = std::fs::read_to_string(&sums).map_err(|e| Error::io(sums.display(), e))?;
+    let sums = Sums::read(&sums)?;
     let name = archive_name(id);
-    // `sha256sum` writes a star in front of the name of a file read as binary.
-    let entries = || list.lines().filter_map(|l| l.split_once(' ')).map(|(sum, n)| (sum, n.trim_start().trim_start_matches('*')));
-    let Some((want, _)) = entries().find(|(_, n)| *n == name) else {
-        let suffix = format!("-{}.tar.gz", platform());
-        let have: Vec<&str> = entries().filter_map(|(_, n)| n.strip_prefix("semadex-plugin-")?.strip_suffix(&suffix)).collect();
+    if sums.of(&name).is_none() {
+        let have: Vec<&str> = sums.names().filter_map(id_in).collect();
         let have = if have.is_empty() { format!("none for {}", platform()) } else { have.join(", ") };
         return Err(Error::not_found(format!("{base} has no plugin `{id}`; there: {have}")));
-    };
-    download(&format!("{base}/{name}"), to)?;
-    let mut hash = Sha256::new();
-    let mut file = std::fs::File::open(to).map_err(|e| Error::io(to.display(), e))?;
-    std::io::copy(&mut file, &mut hash).map_err(|e| Error::io(to.display(), e))?;
-    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if !want.eq_ignore_ascii_case(&got) {
-        return Err(Error::io(&name, format!("the checksum is {got} and should be {want}; nothing was installed")));
     }
-    Ok(())
+    download(&format!("{base}/{name}"), to)?;
+    sums.compare(&name, to)
+}
+
+/// The id in the name of an archive that this system can use.
+fn id_in(archive: &str) -> Option<&str> {
+    let name = archive.strip_prefix("semadex-plugin-")?.strip_suffix(".tar.gz")?;
+    // For all systems, when it only names programs that are installed already.
+    name.strip_suffix(&platform()).or_else(|| name.strip_suffix("any"))?.strip_suffix('-')
+}
+
+/// The list of checksums of a release, as `sha256sum` writes it.
+struct Sums(String);
+
+impl Sums {
+    fn read(file: &Path) -> Result<Sums> {
+        std::fs::read_to_string(file).map(Sums).map_err(|e| Error::io(file.display(), e))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
+        // There is a star in front of the name of a file read as binary.
+        self.0.lines().filter_map(|l| l.split_once(' ')).map(|(sum, n)| (sum, n.trim_start().trim_start_matches('*')))
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> + Clone {
+        self.entries().map(|(_, n)| n)
+    }
+
+    fn of(&self, name: &str) -> Option<&str> {
+        self.entries().find(|(_, n)| *n == name).map(|(sum, _)| sum)
+    }
+
+    fn compare(&self, name: &str, file: &Path) -> Result<()> {
+        let want = self.of(name).ok_or_else(|| Error::io(name, format!("it is not in {SUMS}; nothing was installed")))?;
+        let mut hash = Sha256::new();
+        let mut open = std::fs::File::open(file).map_err(|e| Error::io(file.display(), e))?;
+        std::io::copy(&mut open, &mut hash).map_err(|e| Error::io(file.display(), e))?;
+        let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if !want.eq_ignore_ascii_case(&got) {
+            return Err(Error::io(name, format!("the checksum is {got} and should be {want}; nothing was installed")));
+        }
+        Ok(())
+    }
+}
+
+/// `owner/repo` or `owner/repo@v1.2.0`, also as the address of its page.
+#[derive(Debug, PartialEq)]
+struct Repository {
+    name: String,
+    tag: Option<String>,
+}
+
+impl Repository {
+    fn parse(source: &str) -> Option<Repository> {
+        let page = source.strip_prefix(&github()).and_then(|s| s.strip_prefix('/'));
+        let source = page.map_or(source, |s| s.trim_end_matches('/').trim_end_matches(".git"));
+        let (name, tag) = source.split_once('@').map_or((source, None), |(n, t)| (n, Some(t)));
+        let (owner, repo) = name.split_once('/')?;
+        let plain = |s: &str, more: &[u8]| {
+            !s.is_empty() && !s.starts_with('.') && !s.contains("..") && s.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
+        };
+        let valid = plain(owner, b"-_") && plain(repo, b"-_.") && tag.is_none_or(|t| plain(t, b"-_./+"));
+        valid.then(|| Repository { name: name.to_owned(), tag: tag.map(str::to_owned) })
+    }
+
+    /// Downloads the archive for this system, and says whether there was a checksum to compare it with.
+    fn fetch(&self, to: &Path) -> Result<bool> {
+        let releases = format!("{}/{}/releases", github(), self.name);
+        let base = match &self.tag {
+            Some(t) => format!("{releases}/download/{t}"),
+            None => format!("{releases}/latest/download"),
+        };
+        let file = to.with_extension("sums");
+        if let Err(e) = download(&format!("{base}/{SUMS}"), &file) {
+            // Either there is none, or something else is wrong.
+            let assets = self.assets(&file)?;
+            if assets.iter().any(|a| a == SUMS) {
+                return Err(e);
+            }
+            download(&format!("{base}/{}", self.choose(assets.iter().map(String::as_str))?), to)?;
+            return Ok(false);
+        }
+        let sums = Sums::read(&file)?;
+        let name = self.choose(sums.names())?;
+        download(&format!("{base}/{name}"), to)?;
+        sums.compare(name, to)?;
+        Ok(true)
+    }
+
+    /// The names of the files of the release.
+    fn assets(&self, file: &Path) -> Result<Vec<String>> {
+        let site = github();
+        let api = if site == "https://github.com" { "https://api.github.com".into() } else { format!("{site}/api/v3") };
+        let release = self.tag.as_ref().map_or("latest".into(), |t| format!("tags/{t}"));
+        download(&format!("{api}/repos/{}/releases/{release}", self.name), file)
+            .map_err(|e| Error::new(e.kind, format!("no release {}of {} could be read, and no such file is here: {}", self.tag.as_ref().map_or(String::new(), |t| format!("{t} ")), self.name, e.message)))?;
+        let text = std::fs::read_to_string(file).map_err(|e| Error::io(file.display(), e))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| Error::io(&self.name, e))?;
+        Ok(v["assets"].as_array().into_iter().flatten().filter_map(|a| Some(a["name"].as_str()?.to_owned())).collect())
+    }
+
+    fn choose<'a>(&self, names: impl Iterator<Item = &'a str> + Clone) -> Result<&'a str> {
+        let mut fit: Vec<&str> = names.clone().filter(|n| id_in(n).is_some()).collect();
+        // One made for this system is better than one for all.
+        if let Some(own) = fit.iter().find(|n| n.ends_with(&format!("-{}.tar.gz", platform()))).copied() {
+            let id = id_in(own);
+            fit.retain(|n| *n == own || id_in(n) != id);
+        }
+        match fit[..] {
+            [one] => Ok(one),
+            [] => {
+                let have: Vec<&str> = names.filter(|n| n.starts_with("semadex-plugin-")).collect();
+                let have = if have.is_empty() { "no plugin for semadex".into() } else { have.join(", ") };
+                Err(Error::not_found(format!("the release of {} has nothing for {}; there: {have}", self.name, platform())))
+            }
+            _ => Err(Error::usage(format!("the release of {} has several plugins, so give the address of one: {}", self.name, fit.join(", ")))),
+        }
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -207,5 +398,48 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repositories_are_told_from_other_sources() {
+        let at = |s: &str| Repository::parse(s).map(|r| (r.name, r.tag.unwrap_or_default()));
+        let is = |name: &str, tag: &str| Some((name.to_owned(), tag.to_owned()));
+        assert_eq!(at("someone/semadex-cpp"), is("someone/semadex-cpp", ""));
+        assert_eq!(at("someone/cpp@v1.2.0"), is("someone/cpp", "v1.2.0"));
+        assert_eq!(at("https://github.com/someone/cpp.git"), is("someone/cpp", ""));
+        for other in ["go", "../new/go", "a/b/c", "/a/b", "a/..", "a/b@../c", "https://github.com/a/b/releases/download/v1/x.tar.gz", "https://a.example/b"] {
+            assert_eq!(at(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_outside_plugins_is_in_order() {
+        let list = parse_outside(include_str!("../../../community-plugins.toml")).unwrap();
+        for o in &list {
+            assert!(valid_id(&o.id) && !OURS.iter().any(|(id, _)| *id == o.id), "{} is no id, or one of ours", o.id);
+            assert!(Repository::parse(&o.repository).is_some_and(|r| r.tag.is_none() && r.name == o.repository), "{}", o.repository);
+            assert!(!o.files.is_empty() && o.files.iter().all(|f| !f.starts_with(['.', '*'])), "{}: files are endings without a dot", o.id);
+            assert!((1..=100).contains(&o.about.len()) && !o.about.contains('\n') && !o.about.ends_with('.'), "{}: about is one line", o.id);
+        }
+        assert!(list.windows(2).all(|w| w[0].id < w[1].id), "sorted by id, each once");
+    }
+
+    #[test]
+    fn outside_plugins_are_named_as_such() {
+        let list = parse_outside(
+            "[[plugin]]\nid = 'cpp'\nrepository = 'someone/cpp'\nfiles = ['cpp', 'CMakeLists.txt', 'go']\nabout = 'C++ with clangd'",
+        )
+        .unwrap();
+        let of = |f: &str| advice(Path::new(f), &list);
+        let cpp = Some("there is one from outside semadex, C++ with clangd: `semadex plugin install someone/cpp` gets it".to_owned());
+        assert_eq!(of("src/a.cpp"), cpp);
+        assert_eq!(of("CMakeLists.txt"), cpp);
+        assert_eq!(of("a.go"), Some("`semadex plugin install go` gets one".into()));
+        assert_eq!(of("a.txt"), None);
     }
 }

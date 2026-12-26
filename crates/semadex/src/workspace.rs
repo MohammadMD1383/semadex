@@ -137,8 +137,8 @@ impl Workspace {
         let spec = self.spec_for(file).ok_or_else(|| {
             Error::new(
                 Kind::NoEngine,
-                match crate::install::plugin_for(file) {
-                    Some(id) => format!("no installed plugin handles {}; `semadex plugin install {id}` gets one", self.shown(file)),
+                match crate::install::advice_for(file) {
+                    Some(how) => format!("no installed plugin handles {}; {how}", self.shown(file)),
                     None => format!("no installed plugin handles {}; `semadex plugin list` lists them", self.shown(file)),
                 },
             )

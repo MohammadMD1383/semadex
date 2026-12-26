@@ -32,7 +32,8 @@ curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/in
 
 This puts the program in `~/.local/bin` and adds the plugins named. Languages come and go with
 `semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
-takes the address or path of an archive or folder. Linux on x86-64 and ARM64, macOS on Apple and Intel
+takes the address or path of an archive or folder. Anyone can write a plugin for another language in a repository of
+their own: `semadex plugin install owner/repository` gets it from there ([how](docs/plugins.md#publishing-a-plugin)). Linux on x86-64 and ARM64, macOS on Apple and Intel
 processors. The tests of all languages run on Linux and on macOS with an Apple processor. No release has been
 published yet, so for now build it:
 

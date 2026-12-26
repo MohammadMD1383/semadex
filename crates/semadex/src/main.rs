@@ -301,10 +301,14 @@ enum Debug {
 enum Plugin {
     /// What is installed, and what else there is
     List,
-    /// Install or update: jvm, js, php, go, rust; or the address or path of an archive or folder
+    /// Install or update: jvm, js, php, go, rust; OWNER/REPO or OWNER/REPO@TAG for a release on GitHub;
+    /// or the address or path of an archive or folder
     Install {
         #[arg(required = true)]
         sources: Vec<String>,
+        /// Also when a plugin from elsewhere has the same id
+        #[arg(long)]
+        replace: bool,
     },
     /// Delete an installed plugin
     Remove { id: String },
@@ -427,9 +431,9 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         let changes = !matches!(p, Plugin::List);
         match p {
             Plugin::List => show("plugins", &install::list()),
-            Plugin::Install { sources } => {
+            Plugin::Install { sources, replace } => {
                 for s in &sources {
-                    show("installed", &install::install(s, &cwd)?);
+                    show("installed", &install::install(s, replace, &cwd)?);
                 }
             }
             Plugin::Remove { id } => show("removed", &install::remove(&id)?),

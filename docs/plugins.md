@@ -18,11 +18,43 @@ First match for an `id` wins:
 3. `plugins` next to the program, or up to three folders above it
 
 `semadex plugin list` shows what was found and what could not be read. `semadex plugin install`
-puts plugins into the second of these, from a folder, a `.tar.gz` with the plugin's folder or its
-content, the address of one, or the release of this semadex by id. An archive in a release is called
-`semadex-plugin-<id>-<arch>-<os>.tar.gz`, such as `semadex-plugin-go-x86_64-linux.tar.gz`, and is listed in the
-release's `SHA256SUMS`. `SEMADEX_PLUGINS_URL` names another place with such files, for a mirror or a
-machine without internet (`file:///...`). `scripts/package.sh` makes them.
+puts plugins into the second of these. It takes
+
+- `owner/repository`, or `owner/repository@v1.2.0`: the latest or that release on GitHub, see below
+- a folder, a `.tar.gz` with the plugin's folder or its content, or the address of one
+- the id of one of semadex's own, from the release of this semadex
+
+`SEMADEX_PLUGINS_URL` names another place with the files of that release, and `SEMADEX_GITHUB_URL` another
+GitHub: for a company's own, a mirror, or a machine without internet (`file:///...`).
+
+## Publishing a plugin
+
+Any public repository on GitHub will do. Its releases need these files, and nobody has to ask semadex:
+
+- `semadex-plugin-<id>-<arch>-<os>.tar.gz` for each system, such as `semadex-plugin-cpp-x86_64-linux.tar.gz`.
+  `<arch>` is `x86_64` or `aarch64`, `<os>` is `linux` or `macos`.
+- Or `semadex-plugin-<id>-any.tar.gz`, when the plugin only names programs that are installed already
+  or that run everywhere. An archive for the system goes before this one.
+- `SHA256SUMS`, as `sha256sum *.tar.gz` writes it. Without it semadex installs the plugin and says that the
+  download was not checked. It finds broken downloads; it doesn't show who made them.
+
+An archive holds the plugin's folder or its content. The latest release is the one that GitHub calls so, and not
+a pre-release. A plugin whose `id` is already taken by one from elsewhere, or by one of semadex's own, is
+installed only with `--replace`.
+
+### Getting listed
+
+[`community-plugins.toml`](../community-plugins.toml) is the list of plugins by others. It comes with semadex,
+which names a plugin from it for a file that nothing installed handles. It says that the plugin is from
+outside, and never installs one by itself. Add yours with a pull request. A plugin in the list
+
+- is in a public repository with an open source licence, and has a release that `semadex plugin install owner/repository` installs,
+  with `SHA256SUMS`
+- has an `id` and files that no plugin of semadex has
+- answers `outline`, `def`, `refs` and `check` in a small project that is in its repository, tested there
+- says in its README what has to be installed first, and whether anything leaves the machine
+
+It leaves the list when it stops working and nobody repairs it.
 
 `semadex status` also shows running engines.
 

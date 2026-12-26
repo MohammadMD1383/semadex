@@ -639,6 +639,65 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
 }
 
 #[test]
+fn plugins_of_others_come_from_the_releases_of_their_repository() {
+    let p = Project::new();
+    let base = p.dir.path().canonicalize().unwrap();
+    let sh = |script: &str| {
+        let o = Command::new("sh").args(["-ec", script]).current_dir(&base).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let system = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    // `make REPOSITORY ID VERSION RELEASE SYSTEM`, in the shape of GitHub's addresses.
+    let make = |repo: &str, id: &str, version: &str, release: &str, system: &str| {
+        sh(&format!(
+            "to=hub/{repo}/releases/{release}; mkdir -p $to {id}
+            printf 'schema=1\\nid=\"{id}\"\\nname=\"C\"\\nversion=\"{version}\"\\n[[engine]]\\nid=\"{id}\"\\ncommand=[\"clangd\"]\\nlanguages={{c=\"c\"}}\\n' > {id}/plugin.toml
+            tar -czf $to/semadex-plugin-{id}-{system}.tar.gz {id}; cd $to; sha256sum *.tar.gz > SHA256SUMS"
+        ));
+    };
+    let run = |args: &[&str]| {
+        let mut c = p.command(args);
+        let o = c.env("SEMADEX_GITHUB_URL", format!("file://{}/hub", base.display())).output().unwrap();
+        (o.status.code().unwrap(), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
+    };
+    make("some/c", "c", "1", "download/v1", "any");
+    make("some/c", "c", "2", "latest/download", "any");
+    make("some/c", "c", "3", "latest/download", &system);
+    let to = base.join("none/semadex/plugins/c");
+    assert_eq!(run(&["plugin", "install", "some/c@v1"]), (0, format!("installed c 1 from some/c in {}\n", to.display())));
+    // The latest, and the archive that is made for this system.
+    assert_eq!(run(&["plugin", "install", "some/c"]), (0, format!("installed c 3 from some/c, was 1 in {}\n", to.display())));
+    assert!(run(&["plugin", "list"]).1.contains("  from some/c\n"));
+
+    // Someone else's of the same id doesn't take its place unasked.
+    make("other/c", "c", "9", "latest/download", "any");
+    let (code, out) = run(&["plugin", "install", "other/c"]);
+    assert!(code == 3 && out.contains("another `c` from some/c is in") && out.contains("--replace"), "{out}");
+    assert!(run(&["plugin", "install", "other/c", "--replace"]).1.starts_with("installed c 9 from other/c, was 3 in"));
+    make("other/go", "go", "1", "latest/download", "any");
+    let (code, out) = run(&["plugin", "install", "other/go"]);
+    assert!(code == 3 && out.contains("other/go calls its plugin `go`, and "), "{out}");
+
+    // Without checksums there is a word about it; with wrong ones nothing is installed.
+    sh("rm hub/other/c/releases/latest/download/SHA256SUMS; mkdir -p hub/api/v3/repos/other/c/releases
+        echo '{\"assets\": [{\"name\": \"semadex-plugin-c-any.tar.gz\"}]}' > hub/api/v3/repos/other/c/releases/latest
+        echo more >> hub/some/c/releases/download/v1/semadex-plugin-c-any.tar.gz");
+    let (code, out) = run(&["plugin", "install", "other/c"]);
+    assert!(code == 0 && out.contains("note: the download was not checked: the release has no SHA256SUMS"), "{out}");
+    let (code, out) = run(&["plugin", "install", "some/c@v1"]);
+    assert!(code == 5 && out.contains("the checksum is"), "{out}");
+    make("some/two", "a", "1", "latest/download", "any");
+    make("some/two", "b", "1", "latest/download", "any");
+    let (code, out) = run(&["plugin", "install", "some/two"]);
+    assert!(code == 3 && out.contains("several plugins"), "{out}");
+    make("some/far", "a", "1", "latest/download", "z80-cpm");
+    let (code, out) = run(&["plugin", "install", "some/far"]);
+    assert!(code == 1 && out.contains("has nothing for") && out.contains("semadex-plugin-a-z80-cpm.tar.gz"), "{out}");
+    let (code, out) = run(&["plugin", "install", "no/body"]);
+    assert!(code == 5 && out.contains("no release of no/body"), "{out}");
+}
+
+#[test]
 fn an_agent_gets_a_skill_that_stays_up_to_date() {
     let p = Project::new();
     std::fs::create_dir(p.dir.path().join("home")).unwrap();

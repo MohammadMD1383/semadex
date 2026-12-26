@@ -204,10 +204,21 @@ pub fn text(op: &str, v: &Value) -> String {
             for i in items(v) {
                 let files: Vec<&str> = i["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let _ = writeln!(o, "{} {}  {}: {}  {}", s(i, "id"), s(i, "version"), s(i, "name"), files.join(" "), s(i, "dir"));
+                if !s(i, "from").is_empty() {
+                    let _ = writeln!(o, "  from {}", s(i, "from"));
+                }
             }
             let more: Vec<&str> = v["available"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !more.is_empty() {
                 let _ = writeln!(o, "to install: {}", more.join(", "));
+            }
+            let outside = v["outside"].as_array().map_or(&[][..], Vec::as_slice);
+            if !outside.is_empty() {
+                let _ = writeln!(o, "by others, not checked by semadex:");
+            }
+            for i in outside {
+                let files: Vec<&str> = i["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let _ = writeln!(o, "  {}  {}: {}", s(i, "repository"), s(i, "about"), files.join(" "));
             }
             for p in v["problems"].as_array().into_iter().flatten() {
                 let _ = writeln!(o, "note: {}", p.as_str().unwrap_or(""));
@@ -215,7 +226,11 @@ pub fn text(op: &str, v: &Value) -> String {
         }
         "installed" => {
             let old = if s(v, "replaced").is_empty() { String::new() } else { format!(", was {}", s(v, "replaced")) };
-            let _ = writeln!(o, "installed {} {}{old} in {}", s(v, "id"), s(v, "version"), s(v, "dir"));
+            let from = if s(v, "from").is_empty() { String::new() } else { format!(" from {}", s(v, "from")) };
+            let _ = writeln!(o, "installed {} {}{from}{old} in {}", s(v, "id"), s(v, "version"), s(v, "dir"));
+            if !s(v, "unchecked").is_empty() {
+                let _ = writeln!(o, "note: the download was not checked: {}", s(v, "unchecked"));
+            }
             if !s(v, "hidden_by").is_empty() {
                 let _ = writeln!(o, "note: the one in {} is found first and stays in use", s(v, "hidden_by"));
             }
