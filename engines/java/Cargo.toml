@@ -31,6 +31,8 @@ test-fixture = { path = "crates/test-fixture" }
 
 # 第三方依赖。版本为手写，尚未经过编译确认，首次构建时可能需要调整。
 anyhow = "1"
+# semadex: finds the code of Kotlin that runs, for the debugger.
+brokk-tree-sitter-kotlin = "0.4"
 criterion = { version = "0.5", default-features = false }
 crossbeam-channel = "0.5"
 dirs = "5"
@@ -56,6 +58,7 @@ smol_str = "0.3"
 text-size = "1.1"
 toml = "0.8"
 tracing = "0.1"
+tree-sitter = "0.26"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

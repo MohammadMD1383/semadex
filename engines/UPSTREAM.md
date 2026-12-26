@@ -277,6 +277,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   the statements of a script are inferred, and one that `kotlin` runs is judged like other code.
 - `kotlin/crates/hir-ty/src/infer/call.rs`: a top-level property that is a function is called rather than a function of its
   name from further away (`val run = { n: Int -> n }`).
+- `java/crates/dap/src/compiled_kotlin.rs`: in Kotlin code they take all of Kotlin. The text is written into a copy of the source
+  file, in front of the statement that runs, and compiled with the compiler from Gradle's or Maven's cache.
+- `java/crates/dap/src/breakpoints.rs`: a breakpoint in a class that isn't loaded yet doesn't move to a later line of the
+  class around it.
 - `java/crates/dap/src/{compiled,class_patch}.rs`: `evaluate` and conditions of breakpoints take all of Java. What the interpreter
   can't do (lambdas, method references, `switch`, `try`, classes) goes into a copy of the source as a nested class, `javac`
   compiles it, and the class is loaded into the program, with its uses of private members turned into `invokedynamic`.
