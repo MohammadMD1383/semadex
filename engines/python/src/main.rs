@@ -5,6 +5,8 @@
 //! findings are errors.
 
 mod actions;
+mod api;
+mod api_diff;
 mod asks;
 mod certain;
 mod check;

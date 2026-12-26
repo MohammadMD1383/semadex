@@ -148,6 +148,11 @@ engine = "python"
 about = "[PATH..]: which modules import which, how often and where first, and modules that need each other; for a file or folder, what it imports and what imports it"
 
 [[task]]
+name = "api-diff"
+engine = "python"
+about = "[OLD] [NEW] [--used] [--all] [--fail-on breaking]: what changed for those who use a package; each a commit, a folder, a package as installed, or `package==version` to download. Alone it compares the last tag with the files here; `package==version` compares with the installed one and tells where your code uses what changed (--used: only that)"
+
+[[task]]
 name = "find"
 engine = "python"
 about = "'PATTERN' [PATH..] [--where x=CLASS] [--at FILE]: code of a shape, such as '$a == None' or 'json.loads($a)'; $$$x stands for any number of arguments or statements"

@@ -109,7 +109,7 @@ impl<'a> SourceOrderVisitor<'a> for Reader<'_> {
 }
 
 /// The names in `__all__`. None without one, or if some of it can't be read here.
-fn offered(body: &[Stmt]) -> Option<Vec<String>> {
+pub fn offered(body: &[Stmt]) -> Option<Vec<String>> {
     let is_all = |e: &Expr| matches!(e, Expr::Name(n) if n.id == "__all__");
     let mut out: Option<Vec<String>> = None;
     for s in body {

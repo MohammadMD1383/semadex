@@ -671,11 +671,15 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
 - `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
 - Django, 2,943 files, on 2 cores: the first check of everything takes 9 seconds and 1 GB, of which 0.8 stay, and a repeated one about a second.
+- `run api-diff` tells what the files here break for those who use the package, compared with its last tag or a commit that you
+  name: names, parameters, types, superclasses, the Python version it needs. `--fail-on breaking` makes it a check for CI.
+  `run api-diff click==8.2.0` compares with the installed version and tells where your code uses what changed. Only the text of
+  the files is read, nothing of the package runs, so names that a program makes at run time are not compared.
 - `debug start -- pytest -k total` stops where a test fails, or at `--at src/shop/cart.py:12`. It works for scripts, `python -m`,
   pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
   processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a
   breakpoint is in it. It is [debugpy](https://github.com/microsoft/debugpy), which comes with the plugin, for Python 3.10 and later.
-- `debug attach PID` needs GDB or LLDB before Python 3.14, and a system that lets one program look into another: on Linux
+- `debug attach PID` needs GDB or LLDB before Python 3.14, and later for a program whose main thread waits, and a system that lets one program look into another: on Linux
   `sysctl kernel.yama.ptrace_scope=0`.
 
 ## Reports and contributions
