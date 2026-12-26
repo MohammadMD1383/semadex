@@ -523,7 +523,7 @@ impl Engine {
             },
             Some(2307 | 2882) => {
                 let message = d["message"].as_str().unwrap_or("");
-                if message.split('\'').nth(1).is_some_and(deno::is_module) {
+                if message.split('\'').nth(1).is_some_and(|name| deno::is_fetched(&file, name)) {
                     let name = file.strip_prefix(self.root()).unwrap_or(&file).display();
                     d["message"] = json!(format!("{message} `deno cache {name}` fetches what is missing."));
                 }

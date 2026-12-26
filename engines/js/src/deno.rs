@@ -258,6 +258,17 @@ pub fn is_module(name: &str) -> bool {
     SCHEMES.iter().any(|s| name.starts_with(s))
 }
 
+/// Is this name in `file` one that `deno cache` fetches, by itself or by what deno.json makes of it?
+pub fn is_fetched(file: &Path, name: &str) -> bool {
+    let leads_there = |config: Value| {
+        config["imports"].as_object().into_iter().flatten().any(|(k, v)| {
+            v.as_str().is_some_and(is_module)
+                && name.strip_prefix(k.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/') || k.ends_with('/'))
+        })
+    };
+    is_module(name) || file.ancestors().skip(1).filter_map(config_in).filter_map(|c| read(&c)).any(leads_there)
+}
+
 pub fn is_stored(path: &str) -> bool {
     path.strip_prefix(STORE.as_str()).is_some_and(|r| r.starts_with('/'))
 }

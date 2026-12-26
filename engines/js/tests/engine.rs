@@ -1544,7 +1544,7 @@ fn deno_finds_its_modules_in_its_own_places() {
         ("deno.json", r#"{
             // The names in this project.
             "workspace": ["./member"],
-            "imports": {"@s/path": "jsr:@s/path@1", "$std/": "https://x.io/std/", "~/": "./src/", "plain": "npm:plain@2"},
+            "imports": {"@s/path": "jsr:@s/path@1", "$std/": "https://x.io/std/", "~/": "./src/", "plain": "npm:plain@2", "gone": "jsr:@s/gone@1"},
         }"#),
         ("deno.lock", r#"{"version": "5", "specifiers": {"jsr:@s/path@1": "1.2.0", "npm:plain@2": "2.1.0", "npm:@o/p@1": "1.0.0"},
             "npm": {"plain@2.1.0": {"dependencies": ["inner@1.0.0"]}, "inner@1.0.0": {}, "inner@0.9.0": {}, "@o/p@1.0.0": {}}}"#),
@@ -1565,7 +1565,7 @@ export const all: [0, 0, 0, 0, 0, 0, 0, 0, 0] = [join('a'), same('a'), n, p, sub
 "),
         ("src/untyped.ts", "import { a } from 'npm:untyped@1';\na.b.c();\n"),
         (".cache/deno/npm/registry.npmjs.org/untyped/1.0.0/package.json", "{}"),
-        ("src/unknown.ts", "import 'npm:unknown@1';\n"),
+        ("src/unknown.ts", "import 'npm:unknown@1';\nimport 'gone';\n"),
         (".cache/deno/npm/registry.npmjs.org/plain/2.1.0/package.json", r#"{"types": "i.d.ts"}"#),
         (".cache/deno/npm/registry.npmjs.org/plain/2.1.0/i.d.ts", "export { n } from 'inner';\n"),
         // A newer one that nobody asked for.
@@ -1583,7 +1583,9 @@ export const all: [0, 0, 0, 0, 0, 0, 0, 0, 0] = [join('a'), same('a'), n, p, sub
     found.sort();
     let is_not = |t: &str| format!("Type '{t}' is not assignable to type '0'.");
     let mut wanted: Vec<String> = ["string", "string", "7", "8", "9", "1", "number", "true", "string"].map(is_not).into();
-    wanted.push("Cannot find module or type declarations for side-effect import of 'npm:unknown@1'. `deno cache src/unknown.ts` fetches what is missing.".to_owned());
+    for name in ["npm:unknown@1", "gone"] {
+        wanted.push(format!("Cannot find module or type declarations for side-effect import of '{name}'. `deno cache src/unknown.ts` fetches what is missing."));
+    }
     wanted.sort();
     assert_eq!(found, wanted);
     // To a file that a person can open, too.
