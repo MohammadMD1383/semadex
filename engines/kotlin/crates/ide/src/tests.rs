@@ -1375,6 +1375,188 @@ fun use(clock: Clock) {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A runtime image as JDKs have them in `lib/modules`: `java.base`, that exports `demo` only.
+#[test]
+fn the_jdks_own_release_is_in_its_image_and_older_ones_beside_it() {
+    let home = std::env::temp_dir().join(format!("ka-jdk-image-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let java = |arguments: &[&std::ffi::OsStr]| {
+        let run = std::process::Command::new(arguments[0])
+            .args(&arguments[1..])
+            .output();
+        run.is_ok_and(|output| output.status.success())
+    };
+    let compile = |name: &str, extra: &str| {
+        let sources = home.join(name);
+        std::fs::create_dir_all(sources.join("java/util/demo")).unwrap();
+        let file = sources.join("java/util/demo/Clock.java");
+        let text = format!(
+            "package java.util.demo; public class Clock {{ public void tick() {{}} \
+             public void at(int hour) {{}} public static void stop() {{}} {extra} }}"
+        );
+        std::fs::write(&file, text).unwrap();
+        let module = "--patch-module=java.base=".to_owned() + sources.to_str().unwrap();
+        java(&[
+            "javac".as_ref(),
+            module.as_ref(),
+            "-d".as_ref(),
+            home.join(name).as_ref(),
+            file.as_ref(),
+        ])
+    };
+    let newer = "public void tock() {} public void at(String time) {} public static void go() {}";
+    if !compile("old", "") || !compile("new", newer) {
+        eprintln!("skipped: javac unavailable");
+        return;
+    }
+    let read = |name: &str, class: &str| {
+        std::fs::read(home.join(name).join("java/util/demo").join(class)).unwrap()
+    };
+    let lib = home.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let symbols = home.join("symbols");
+    let directory = symbols.join("89/java.base/java/util/demo");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("Clock.sig"), read("old", "Clock.class")).unwrap();
+    let zipped = java(&[
+        "jar".as_ref(),
+        "cfM".as_ref(),
+        lib.join("ct.sym").as_ref(),
+        "-C".as_ref(),
+        symbols.as_ref(),
+        "89".as_ref(),
+    ]);
+    assert!(zipped);
+    std::fs::write(
+        lib.join("modules"),
+        image_of(&[
+            ("java/util/demo", "Clock", &read("new", "Clock.class")),
+            ("jdk/hidden", "Clock", &read("new", "Clock.class")),
+            ("", "module-info", &module_exporting("java/util/demo")),
+        ]),
+    )
+    .unwrap();
+    let unresolved = |release: &str| {
+        let mut marked = Fixture::with_mini_stdlib(&format!(
+            r#"
+//- /app/b/Use.kt jdk={release}
+package b
+import java.util.demo.Clock
+fun use(clock: Clock) {{
+    clock.tick()
+    clock.tock()
+    clock.at(1)
+    Clock.stop()
+    Clock.go()
+}}
+"#
+        ));
+        let jdk = base_db::LibrarySource {
+            archive: lib.join("modules"),
+            kind: base_db::ArchiveKind::JdkSymbols {
+                release: 'L',
+                known: base_db::JdkRelease::RunningJdk,
+            },
+            sources: None,
+        };
+        let indexed = hir::index_library(&jdk).unwrap();
+        assert_eq!(indexed.packages.len(), 1, "only what is exported");
+        marked
+            .database
+            .set_libraries(vec![(jdk, indexed)], Vec::new(), Some(0));
+        let file = marked.file("/app/b/Use.kt");
+        let config = crate::DiagnosticsConfig {
+            only: vec![crate::Check::UnresolvedReference],
+            ..crate::DiagnosticsConfig::default()
+        };
+        let found = analysis(&marked).diagnostics(file, &config).unwrap();
+        let found = found.iter().map(|diagnostic| diagnostic.message.clone());
+        found.collect::<Vec<_>>()
+    };
+    assert_eq!(unresolved("21"), Vec::<String>::new());
+    assert_eq!(
+        unresolved("8"),
+        vec![
+            "Unresolved reference `tock`, did you mean `tick`?",
+            "Unresolved reference `go`"
+        ]
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A `module-info.class` of a module that exports one package.
+fn module_exporting(package: &str) -> Vec<u8> {
+    let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65, 0, 8];
+    let mut text = |tag_of: Option<u8>, name: &str, index: u8| {
+        out.push(1);
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        if let Some(tag) = tag_of {
+            out.extend_from_slice(&[tag, 0, index]);
+        }
+    };
+    text(Some(7), "module-info", 1);
+    text(Some(19), "java.base", 3);
+    text(Some(20), package, 5);
+    text(None, "Module", 0);
+    // Flags, name, superclass, no interfaces, fields and methods; one attribute.
+    out.extend_from_slice(&[0x80, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let module = [
+        0, 4, 0, 0, 0, 0, // name, flags, version
+        0, 0, // requires
+        0, 1, 0, 6, 0, 0, 0, 0, // exports
+        0, 0, 0, 0, 0, 0, // opens, uses, provides
+    ];
+    out.extend_from_slice(&[0, 7, 0, 0, 0, module.len() as u8]);
+    out.extend_from_slice(&module);
+    out
+}
+
+/// A runtime image with these classes (package, name, bytes) of `java.base`.
+fn image_of(classes: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let mut strings = b"\0java.base\0class\0".to_vec();
+    let (mut offsets, mut attributes, mut data) = (Vec::new(), vec![0u8], Vec::new());
+    for (package, name, bytes) in classes {
+        offsets.push(attributes.len() as u32);
+        let mut value = |kind: u8, value: usize| {
+            attributes.push((kind << 3) | 3);
+            attributes.extend_from_slice(&(value as u32).to_be_bytes());
+        };
+        value(1, 1);
+        value(4, 11);
+        value(2, strings.len());
+        strings.extend_from_slice(package.as_bytes());
+        strings.push(0);
+        value(3, strings.len());
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+        value(5, data.len());
+        value(7, bytes.len());
+        attributes.push(0);
+        data.extend_from_slice(bytes);
+    }
+    let count = classes.len() as u32;
+    let header = [
+        0xCAFE_DADA,
+        1,
+        0,
+        count,
+        count,
+        attributes.len() as u32,
+        strings.len() as u32,
+    ];
+    let mut out = Vec::new();
+    let numbers = header
+        .iter()
+        .chain(classes.iter().map(|_| &0))
+        .chain(&offsets);
+    numbers.for_each(|number| out.extend_from_slice(&number.to_le_bytes()));
+    out.extend_from_slice(&attributes);
+    out.extend_from_slice(&strings);
+    out.extend_from_slice(&data);
+    out
+}
+
 #[test]
 fn deprecated_since_kotlin_follows_the_api_version_and_werror_makes_warnings_errors() {
     let Some(jar) = newest_cached_stdlib() else {
@@ -5788,7 +5970,7 @@ fun use(shop: Shop, till: Shop.Tilll) {
             [unresolved-reference] 6: Unresolved reference `nope`
             [unresolved-reference] 7: Unresolved reference `zork`
             [unresolved-reference] 8: Unresolved reference `zork`
-            [unresolved-reference] 9: Unresolved reference `opened`
+            [unresolved-reference] 9: Unresolved reference `opened`, did you mean `open`? | Change to `open`: "open"
             [unresolved-reference] 10: Unresolved reference `Tills`
             [unresolved-reference] 11: Unresolved reference `foo`
             [missing-import] 12: `close` isn't imported: `import a.close` | Import `a.close`: "import a.close\n"
@@ -7669,5 +7851,101 @@ fun <@Outer.OnlyInput T> same(one: T) {{}}
     check_errors(
         &annotated("unused"),
         expect!["[unresolved-reference] 4: Unresolved reference `OnlyInput`"],
+    );
+}
+
+#[test]
+fn a_library_says_what_is_public_and_of_which_type() {
+    let code = "\
+class A(val p: Int, private val q: Int) {
+    constructor() : this(1, 2)
+    @Suppress(\"x\") fun f() = 1
+    public fun h() { fun local() = 1 }
+    public val w get() = 1
+    public val typed: Int = 1
+    internal fun i() = 1
+    @PublishedApi internal fun pub() = 1
+    override fun toString() = \"a\"
+}
+public data class D(val a: Int) { val b: Int = 1 }
+public enum class E { X { fun inX() = 1 } }
+interface I { fun a() }
+internal class Hidden { fun f() = 1 }
+typealias T = String
+";
+    let expected = expect![[r#"
+        [explicit-api] 2: Visibility must be specified in explicit API mode | Add `public`: "public "
+        [explicit-api] 2: Visibility must be specified in explicit API mode | Add `public`: "public "
+        [explicit-api] 3: Visibility must be specified in explicit API mode | Add `public`: "public "
+        [explicit-api] 4: Visibility must be specified in explicit API mode | Add `public`: "public "
+        [explicit-api] 4: Return type must be specified in explicit API mode
+        [explicit-api] 6: Return type must be specified in explicit API mode
+        [explicit-api] 9: Return type must be specified in explicit API mode
+        [explicit-api] 10: Return type must be specified in explicit API mode
+        [explicit-api] 14: Visibility must be specified in explicit API mode | Add `public`: "public "
+        [explicit-api] 14: Visibility must be specified in explicit API mode | Add `public`: "public "
+        [explicit-api] 16: Visibility must be specified in explicit API mode | Add `public`: "public ""#]];
+    let of = |words: &str| format!("//- /app/b/Use.kt{words}\npackage b\n{code}");
+    let config = crate::DiagnosticsConfig {
+        only: vec![crate::Check::ExplicitApi],
+        ..Default::default()
+    };
+    check_diagnostics(&of(" explicit-api"), config.clone(), expected);
+    check_diagnostics(&of(""), config, expect![""]);
+}
+
+#[test]
+fn an_extension_of_one_type_argument_is_none_of_a_type_parameter() {
+    let fixture = "\
+//- /app/a/Use.kt
+package a
+class Opt<A, E, V>
+typealias Nul<E, V> = Opt<E?, E, V>
+fun <I : Any, V : Any> Nul<I, I>.convert(s: String? = null, f: (I) -> V): Nul<V, V> = TODO()
+fun <O> Opt<Boolean, Boolean, Boolean>.convert(f: (Boolean) -> O): Opt<O, O, O> = TODO()
+fun <T : Comparable<T>> Opt<T?, T, T>.limit(): Opt<T?, T, T> = conv$0ert { it }
+fun own(o: Opt<Boolean, Boolean, Boolean>) = o.convert { it }
+";
+    let of = |code: &str| format!("{}\n{code}", base_db::fixture::MINI_STDLIB);
+    check_definition(&of(fixture), expect!["/app/a/Use.kt:4:convert"]);
+    let own = fixture
+        .replace("$0", "")
+        .replace("o.convert", "o.conv$0ert");
+    check_definition(&of(&own), expect!["/app/a/Use.kt:5:convert"]);
+}
+
+#[test]
+fn the_name_that_was_meant_is_told_and_offered() {
+    let code = "\
+//- /app/util/Basket.kt
+package util
+class Basket
+//- /app/b/Use.kt
+package b
+class Cart(val price: Int) { fun total() = price }
+fun String.shout() = this
+fun use(cart: Cart, name: String): Int {
+    val amount = cart.totl()
+    cart.prize
+    name.shuot()
+    val basket: Baskt? = null
+    cart.price()
+    return amuont + nothing
+}
+";
+    let config = crate::DiagnosticsConfig {
+        only: vec![crate::Check::UnresolvedReference],
+        ..Default::default()
+    };
+    check_diagnostics(
+        code,
+        config,
+        expect![[r#"
+        [unresolved-reference] 5: Unresolved reference `totl`, did you mean `total`? | Change to `total`: "total"
+        [unresolved-reference] 6: Unresolved reference `prize`, did you mean `price`? | Change to `price`: "price"
+        [unresolved-reference] 7: Unresolved reference `shuot`, did you mean `shout`? | Change to `shout`: "shout"
+        [unresolved-reference] 8: Unresolved reference `Baskt`, did you mean `Basket`? | Change to `Basket`: "Basket"
+        [unresolved-reference] 10: Unresolved reference `amuont`, did you mean `amount`? | Change to `amount`: "amount"
+        [unresolved-reference] 10: Unresolved reference `nothing`"#]],
     );
 }

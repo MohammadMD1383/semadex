@@ -6,7 +6,7 @@ Which JDK the server uses, and getting one when the machine has none.
 
 Two things need one: the programs the server starts (Gradle exporting the
 model, the debugger's Gradle and `java`, a formatter's jar) need a `java` to
-run, and the analysis reads the JDK's API (`lib/ct.sym`) and sources
+run, and the analysis reads the JDK's API (`lib/modules`, `lib/ct.sym` or `rt.jar`) and sources
 (`lib/src.zip`, see libraries.md).
 
 | where | runs programs | its API read |

@@ -1121,9 +1121,7 @@ pub(crate) fn complete_expr(acc: &mut Completions, ctx: &CompletionContext<'_>) 
     let db = ctx.db;
 
     // `T x = |`：正在声明的变量自己还不能用
-    let declaring = ctx
-        .original_root
-        .token_at_offset(ctx.offset)
+    let declaring = syntax::algo::token_at_offset(&ctx.original_root, ctx.offset)
         .left_biased()
         .and_then(|t| t.parent_ancestors().find_map(ast::LocalVarDecl::cast))
         .and_then(|decl| {

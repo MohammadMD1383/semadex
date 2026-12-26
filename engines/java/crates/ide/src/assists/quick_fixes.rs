@@ -806,7 +806,7 @@ fn writable(ty: &Ty) -> bool {
 pub(super) fn change_type_to_match(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start())
-        .or_else(|| ctx.root.token_at_offset(ctx.range.start()).right_biased())
+        .or_else(|| syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased())
     else {
         return;
     };

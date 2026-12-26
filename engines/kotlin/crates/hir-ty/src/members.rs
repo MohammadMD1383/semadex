@@ -103,6 +103,8 @@ pub struct Types<'db> {
     bounds: RefCell<FxHashMap<TypeParameterId, Arc<[Ty]>>>,
     /// A mutable collection class's read-only counterpart.
     pub(crate) read_only_collections: RefCell<FxHashMap<ItemLocation, Option<ItemLocation>>>,
+    /// semadex: the JDK release this code is for, when the JDK read is newer.
+    older_release: std::cell::OnceCell<Option<char>>,
 }
 
 impl<'db> Types<'db> {
@@ -119,6 +121,7 @@ impl<'db> Types<'db> {
             builtins: RefCell::default(),
             bounds: RefCell::default(),
             read_only_collections: RefCell::default(),
+            older_release: std::cell::OnceCell::new(),
         }
     }
 
@@ -521,6 +524,45 @@ impl<'db> Types<'db> {
         views
     }
 
+    /// semadex: whether a member of a class of the JDK came after the release that this code is
+    /// for. `classes` are the class it is asked of and its supertypes: another of them may have
+    /// had the member.
+    pub(crate) fn is_newer(
+        &self,
+        owner: ItemLocation,
+        member: &hir_def::item_tree::Item,
+        mut classes: impl Iterator<Item = ItemLocation>,
+    ) -> bool {
+        use hir_def::jdk_release::{class_has_at, older_release};
+        let older = self
+            .older_release
+            .get_or_init(|| older_release(self.db, self.from));
+        let Some(release) = *older else {
+            return false;
+        };
+        let had = |class| class_has_at(self.db, release, class, member);
+        match had(owner) {
+            Some(true) => return false,
+            Some(false) => {}
+            // No class of the JDK, or a new one: then the class asked must be old.
+            None if !self.is_of_jdk(owner) => return false,
+            None => match classes.next().map(had) {
+                Some(Some(false)) => {}
+                _ => return false,
+            },
+        }
+        !classes.any(|class| had(class) == Some(true))
+    }
+
+    fn is_of_jdk(&self, class: ItemLocation) -> bool {
+        match class.container {
+            ItemContainer::Library(package) => {
+                Some(package.library(self.db)) == self.db.classpaths().jdk(self.db)
+            }
+            ItemContainer::File(_) => false,
+        }
+    }
+
     /// The non-static members of `receiver`'s hierarchy whose name `wanted`
     /// takes, the most derived first. Overloads of one class all stay; a
     /// nearer class's member hides (overrides) a farther one of the same
@@ -552,6 +594,10 @@ impl<'db> Types<'db> {
                         item: *child,
                     };
                     if item.modifiers.contains(Modifiers::STATIC) || !self.may_see(location, item) {
+                        continue;
+                    }
+                    let classes = generic_supertypes.iter().map(|generic| generic.class);
+                    if self.is_newer(class_type.class, item, classes) {
                         continue;
                     }
                     let Some(shape) = MemberShape::of(&item.kind, &item.signature) else {
@@ -969,14 +1015,10 @@ impl<'db> Types<'db> {
     /// A class's companion object.
     pub fn companion(&self, class: ItemLocation) -> Option<ItemLocation> {
         let tree = item_tree(self.db, class.container);
-        tree.item(class.item)
-            .children
-            .iter()
-            .find(|child| tree.item(**child).kind == ItemKind::Class(ClassKind::CompanionObject))
-            .map(|child| ItemLocation {
-                container: class.container,
-                item: *child,
-            })
+        tree.companion(class.item).map(|item| ItemLocation {
+            container: class.container,
+            item,
+        })
     }
 
     /// What `Class.name` can mean besides the companion's members: a
@@ -987,6 +1029,7 @@ impl<'db> Types<'db> {
         let mut found: Vec<ItemLocation> = tree
             .named(Some(class.item), name)
             .iter()
+            .filter(|child| !self.is_newer(class, tree.item(**child), std::iter::once(class)))
             .filter(|child| {
                 let child = tree.item(**child);
                 child.modifiers.contains(Modifiers::STATIC)
@@ -1014,7 +1057,9 @@ impl<'db> Types<'db> {
             let from_nearer_classes = found.len();
             for child in tree.named(Some(supertype.class.item), name) {
                 let candidate = tree.item(*child);
-                if !candidate.modifiers.contains(Modifiers::STATIC) {
+                if !candidate.modifiers.contains(Modifiers::STATIC)
+                    || self.is_newer(supertype.class, candidate, std::iter::once(class))
+                {
                     continue;
                 }
                 let location = ItemLocation {

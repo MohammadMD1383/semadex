@@ -138,9 +138,10 @@ reported in it (diagnostics.md).
    fetched, a toolchain that isn't installed) is `partial`: names that
    would come from it are never called missing. `unresolved` names those libraries
    (`group:artifact`) for the reader of a check. The JDK is read from
-   `ct.sym` for the release asked for, or the newest one before it that
-   `ct.sym` describes in full (JDK 21's own release is in its runtime image,
-   not its `ct.sym`). The release is the root project's toolchain's, else
+   its runtime image (`lib/modules`) for its own release, which its `ct.sym`
+   doesn't have, and from `ct.sym` for an older one; JDK 8 has `rt.jar`.
+   A source set for an older release than the one read sees only the classes
+   and members which that release had (`-Xjdk-release`, `jdk_release.rs`). The release is the root project's toolchain's, else
    the one every JVM source set compiles against (below) when they agree;
    else the JDK the build runs on is read, and what it alone says (a
    deprecation) isn't reported.

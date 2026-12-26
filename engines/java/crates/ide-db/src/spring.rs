@@ -606,8 +606,7 @@ fn reference_at(
     conditions: bool,
 ) -> Option<(Placeholder, Option<ModuleId>)> {
     let root = base_db::parse(db, file).syntax_node();
-    let token = root
-        .token_at_offset(offset)
+    let token = syntax::algo::token_at_offset(&root, offset)
         .find(|t| t.kind() == SyntaxKind::STRING_LITERAL)?;
     let sema = hir::Semantics::new(db);
     let found = match property_use(&token, |r| is_environment(db, &sema, file, r))? {

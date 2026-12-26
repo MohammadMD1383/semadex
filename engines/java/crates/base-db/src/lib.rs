@@ -8,6 +8,7 @@
 
 mod class_paths;
 mod interner;
+pub mod jdk_release;
 #[path = "line_index.rs"]
 mod line_idx;
 mod parse_cache;
