@@ -226,6 +226,39 @@ fn what_well_known_projects_write_is_right() {
     let cases: &[(&str, &str)] = &[
         // Flask, Django: a test writes the module first.
         ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
+        // tornado: the runner sends what was waited for.
+        ("runs.py", "def coroutine(f): ...\n"),
+        ("runner.py", "from typing import Awaitable, Iterator\n\nimport runs\n\n@runs.coroutine\ndef f(read) -> Iterator[Awaitable[bytes]]:\n    line = yield read()\n    line.startswith(b'a')\n"),
+        // scikit-learn: a decorator with and without options.
+        ("options.py", "import functools\n\ndef old(f=None, *, version='1'):\n    def inner(f):\n        @functools.wraps(f)\n        def g(*args, **kw):\n            return f(*args, **kw)\n        return g\n    if f is not None:\n        return inner(f)\n    return inner\n\nclass A:\n    @old\n    def __init__(self, a, *, c=1): ...\n\nA(1, 2)\n"),
+        // Ansible: a field keeps its value under another name, and names that only a type checker wants.
+        ("fields.py", "from typing import TypedDict, Unpack\n\nclass Field:\n    def __set_name__(self, owner, name):\n        self.name = name\n    def __get__(self, obj, of=None):\n        return getattr(obj, f'_{self.name}')\n    def __set__(self, obj, value):\n        setattr(obj, f'_{self.name}', value)\n\nclass Base:\n    size = Field()\n\nb = Base()\nb.size = 1\nprint(b._size)\n\nclass Options(TypedDict):\n    pid: str\n\ndef f(a, **options: Unpack[Options]): ...\n\nf(1)\n"),
+        // SymPy: one of two printers, whose `str` is something else.
+        ("printers.py", "class Printer:\n    def show(self, e) -> str:\n        return getattr(self, 'show_' + e)(e)\n\nclass A(Printer): ...\nclass B(Printer): ...\n\ndef f(a, e):\n    p = A() if a else B()\n    xml = p.show(e)\n    xml.toprettyxml()\n"),
+        // Pygments: a library's class that is there to be extended.
+        ("extended.py", "class Formatter:\n    \"\"\"Subclasses write the text.\"\"\"\n    def format(self):\n        return self.format_unencoded()\n"),
+        // Twisted: interfaces of zope have no `self`, and tests are made from a class in one of its methods.
+        ("zope.py", "class InterfaceClass:\n    def __init__(self, name): ...\n\nInterface = InterfaceClass('Interface')\n"),
+        ("calls.py", "from zope import Interface\n\nclass Call(Interface):\n    def cancel(): ...\n\ndef f(a: Call | None):\n    if a:\n        a.cancel()\n\nclass Builder:\n    def test_a(self):\n        self.assertIsNone(None)\n"),
+        ("terminal.py", "import tty\n\ntty.tcsetattr(0, tty.TCSANOW, [])\n"),
+        ("windows.py", "import errno, msvcrt, os\n\nmsvcrt.setmode(1, os.O_BINARY)\nprint(errno.WSAEDISCON)\n"),
+        // Matplotlib: Python's `dict` has no `MutableMapping`, and Tk takes any option.
+        ("params.py", "from collections.abc import MutableMapping\nfrom tkinter.filedialog import asksaveasfilename\n\nclass Params(MutableMapping, dict): ...\n\nasksaveasfilename(master=1)\n"),
+        // Litestar: a parameter gets another type. Hypothesis: `None` is filled later, and a test adds to `time`.
+        ("paths.py", "import time\nfrom pathlib import Path\n\ndef f(out: str, names, monkeypatch):\n    out = Path(out)\n    out.mkdir()\n    data = dict((n, None) for n in names)\n    data[names[0]].tolist()\n    monkeypatch.setattr(time, 'freeze', f, raising=False)\n    time.freeze()\n"),
+        // OpenAI: any class.
+        ("anything.py", "from typing import cast\n\ndef f(kind: object):\n    kind = cast('type[object]', kind)\n    return kind.__value__\n"),
+        // Transformers: what is passed isn't of the enumeration, and a protocol says less than there is.
+        ("sizes.py", "from enum import Enum\nfrom typing import Protocol\n\nclass Kind(Enum):\n    A = 'a'\n\ndef f(sizes: Kind | list):\n    if isinstance(sizes, list):\n        return\n    return sizes.unbind(1)\n\nclass Tester(Protocol):\n    def config(self): ...\n\ndef g(t: Tester):\n    t.config(layers=1)\n"),
+        // Salt: names that a loader or a decorator gives, functions for one system, linters that are told to be quiet, and mocks.
+        ("loader.py", "def device(f):\n    def g(*a):\n        f.__globals__['proxy'] = 1\n        return f(*a)\n    return g\n\ndef is_windows(): ...\n"),
+        ("loaded.py", "import logging, tarfile\nfrom loader import device, is_windows\n\nlogging.TRACE = 5\n\ndef perms(name): ...\n\n@device\ndef f():\n    __salt__['cmd.run'](proxy, logging.TRACE)\n    if is_windows():\n        perms(path=1)\n    tarfile.open().method_calls\n    return other  # pylint: disable=undefined-variable\n"),
+        ("dropped.py", "import pytest\n\nimport loader\n\nM = pytest.importorskip('not_here')\n\ndef test_a():\n    loader.encrypt()\n"),
+        // Home Assistant: an annotation that nobody knows, and exceptions with more than Python's.
+        ("typed.py", "from unknown_here import Data  # type: ignore\n\nclass Api:\n    def __init__(self):\n        self.all = {}\n    def get(self, n):\n        return self.all.get(n, {})\n\ndef f(api: Api):\n    data: Data = api.get(1)\n    return data.calls\n\nclass Group(ExceptionGroup):\n    def __init__(self, message, all, domain): ...\n\nGroup('', [ValueError()], domain=1)\n"),
+        // Xarray, Pydantic: tests that don't run.
+        ("skipped.py", "import pytest\n\ndef f(a): ...\n\n@pytest.mark.skip\ndef test_a():\n    f()\n"),
+        ("later.py", "import sys\n\nimport pytest\n\npytestmark = pytest.mark.skipif(sys.version_info < (3, 14), reason='')\n\ndef test_a():\n    class A:\n        a: Later\n"),
         // pytest
         ("raises.py", "import pytest\n\ndef f(a): ...\n\ndef test_a():\n    with pytest.raises(TypeError):\n        f()\n    try:\n        f()\n    except TypeError:\n        pass\n"),
         // Django: folders that Python can't name.
@@ -484,6 +517,14 @@ fn a_rename_changes_every_file() {
     let edit = e.ask("workspace/willRenameFiles", json!({"files": files}));
     assert!(applied(&e, "a.py", &edit).contains("from basket import Cart"), "{edit}");
     assert!(applied(&e, "shop/one.py", &edit).contains("import basket\n\nbasket.Cart()"), "{edit}");
+}
+
+#[test]
+fn a_move_finds_modules_that_another_file_imports() {
+    let mut e = Engine::new("beside", &[("app/__init__.py", ""), ("app/net.py", "def get(): ...\n"), ("app/web/__init__.py", ""), ("main.py", "import app.net\n"), ("use.py", "import app\n\nwith app.net.get():\n    pass\n")]);
+    let files = json!([{"oldUri": e.uri("app/net.py"), "newUri": e.uri("app/web/net.py")}]);
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": files}));
+    assert_eq!(applied(&e, "use.py", &edit), "import app\nimport app.web.net\n\nwith app.web.net.get():\n    pass\n");
 }
 
 /// Every file after the first refactoring whose title contains `title`, at the place of `|`.
@@ -847,6 +888,23 @@ fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
         out.extend(r.as_array().unwrap().iter().cloned());
     }
     out
+}
+
+#[test]
+fn a_variable_of_a_module_goes_to_all_files_that_use_it() {
+    let init = ("pk/__init__.py", "");
+    let used = "import pk.ty\nfrom . import ty as ft\nfrom .ty import SIZE, other\n\nx = ft.SIZE * SIZE\ny = [pk.ty.SIZE]\n";
+    let try_it = |name: &str, own: &str, user: &str| refactored(name, &[("pyproject.toml", PROJECT), init, ("pk/ty.py", own), ("pk/m.py", user)], "Inline the variable", "");
+    let now = try_it("everywhere", "|SIZE = 2 + 1\n\ndef other(): return SIZE\n", used).unwrap();
+    assert_eq!(now["pk/ty.py"], "\ndef other(): return 2 + 1\n");
+    assert_eq!(now["pk/m.py"], "import pk.ty\nfrom . import ty as ft\nfrom .ty import other\n\nx = (2 + 1) * (2 + 1)\ny = [2 + 1]\n");
+    let refused = |name: &str, own: &str, user: &str| try_it(name, own, user).unwrap_err();
+    assert_eq!(refused("needs", "B = int\n|A = B\n", "from . import ty as ft\nx: ft.A = 1\n"), "pk/m.py:2: `A` is used there too, and its value needs `B`, which that file may not have");
+    assert_eq!(refused("object", "|A = []\n", "from . import ty as ft\nft.A.append(1)\n"), "pk/m.py:2: `A` is used there too, and its value would be made again");
+    assert_eq!(refused("changed", "|A = 1\n", "from . import ty as ft\nft.A = 2\n"), "pk/m.py:2: `A` is more than read there");
+    assert_eq!(refused("patched", "|A = 1\n", "from unittest import mock\nmock.patch('pk.ty.A', 2)\n"), "pk/m.py:2: a string names it");
+    assert_eq!(refused("offered", "|A = 1\n__all__ = ['A']\n", ""), "`__all__` offers `A` to others");
+    assert_eq!(refused("unknown", "|A = 1\n", "def f(x): return x.A\n"), "pk/m.py:1: this may be it, but the type before `.A` is unknown");
 }
 
 #[test]

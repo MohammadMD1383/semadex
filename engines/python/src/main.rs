@@ -26,11 +26,13 @@ mod graph;
 mod implement;
 mod imports;
 mod inline;
+mod large;
 mod lint;
 mod members;
 mod moving;
 mod names;
 mod package_api;
+mod packages;
 mod profile;
 mod property;
 mod relocate;
@@ -48,9 +50,8 @@ use lsp_server::{ErrorCode, ResponseError};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
-use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
-use ty_project::{ProjectDatabase, SemanticDb as _};
+use ty_project::{Db as _, ProjectDatabase, SemanticDb as _};
 use ty_project::parallel::ParallelIteratorExt;
 use ty_server::extension::{Context, Extension, install};
 
@@ -86,13 +87,14 @@ fn main() -> std::process::ExitCode {
     let root = std::env::current_dir().unwrap_or_default();
     env::choose(&root);
     let args: Vec<String> = std::env::args().skip(1).collect();
-    env::source_roots(&root);
+    env::tell_source_roots(&root);
     if args.first().is_some_and(|a| a == "run") {
         return run::main(&root, &args[1..]);
     }
     if args.first().is_some_and(|a| a == "debug") {
         return debug::main();
     }
+    packages::find(&root);
     install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities });
     match ty_server::run_server() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -175,7 +177,15 @@ fn everything(projects: &[ProjectDatabase], params: &Value) -> Value {
         }
     }
     let out = Mutex::new(settings);
-    for (db, files) in by_project {
+    for (db, mut files) in by_project {
+        let is_large = large::is_large(db.project().files(db).iter().count());
+        if is_large {
+            files = large::pending(db, files, &previous, &out);
+            if large::is_large(files.len()) {
+                large::check(db, files, &previous, &out);
+                continue;
+            }
+        }
         // Trees of files that nobody works on take half of the memory, and are read again when needed. So all
         // that needs the tree of a file comes first, before others ask what it defines.
         let forget = |db: &ProjectDatabase, file| ruff_db::parsed::parsed_module(db, db.program_file(file).python_file(db)).clear_if_closed(db);
@@ -184,15 +194,11 @@ fn everything(projects: &[ProjectDatabase], params: &Value) -> Value {
             forget(db, *file);
         });
         files.into_par_iter().for_each_with_project_db(db, |db, (uri, file)| {
-            let items = check::file(db, file);
-            let mut h = rustc_hash::FxHasher::default();
-            json!(items).to_string().hash(&mut h);
-            let id = format!("{:016x}", h.finish());
-            let report = if previous.get(uri) == Some(&id) {
-                json!({"kind": "unchanged", "uri": uri, "resultId": id, "version": null})
-            } else {
-                json!({"kind": "full", "uri": uri, "resultId": id, "version": null, "items": items})
-            };
+            let stamp = if is_large { large::stamp(db, file) } else { 0 };
+            let (id, report) = large::report(uri, &check::file(db, file), previous.get(uri));
+            if is_large {
+                large::keep(db, uri, stamp, id);
+            }
             out.lock().unwrap().push(report);
             forget(db, file);
         });

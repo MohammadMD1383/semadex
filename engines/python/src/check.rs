@@ -19,7 +19,7 @@ pub const RUFF: &str = "ruff";
 pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let known = salsa::attach(db, || db.check_file(file));
-    let policy = certain::policy(db);
+    let policy = certain::policy(db, file);
     for d in &known {
         let Some(level) = certain::level(db, &policy, file, d) else { continue };
         out.push(of_ty(db, file, d, level));

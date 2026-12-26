@@ -422,7 +422,21 @@ impl Rewriter<'_, '_> {
         let Expr::Name(root) = parts[parts.len() - 1] else { return false };
         for (n, part) in parts.iter().enumerate() {
             let Some(module) = certainty::module(&self.s.model, part) else { continue };
-            let module = module.name(self.s.db).as_str().to_string();
+            let mut module = module.name(self.s.db).as_str().to_string();
+            // `app.net` after `import app` alone, where some other file imports `app.net`.
+            let (mut n, mut part) = (n, *part);
+            let mut longer = module.clone();
+            for (k, next) in parts[..n].iter().enumerate().rev() {
+                let Expr::Attribute(next) = next else { break };
+                longer = format!("{longer}.{}", next.attr);
+                let is_unknown = next.inferred_type(&self.s.model).is_none_or(|t| matches!(t, Type::Dynamic(_) | Type::Never));
+                if !is_unknown || self.s.model.resolve_module(Some(&longer), 0).is_none() {
+                    break;
+                }
+                if self.moved.modules.contains_key(&longer) || self.moved.symbols.keys().any(|(m, _)| *m == longer) {
+                    (module, n, part) = (longer.clone(), k, parts[k]);
+                }
+            }
             let is_plain = self.s.str(part.range()) == module;
             let member = n.checked_sub(1).and_then(|n| match parts[n] {
                 Expr::Attribute(a) => Some((parts[n], a.attr.to_string())),
