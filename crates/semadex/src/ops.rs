@@ -172,6 +172,11 @@ fn is_quick(action: &Value) -> bool {
     action["kind"].as_str().unwrap_or("").starts_with("quickfix")
 }
 
+/// Whether an action only makes a tool say nothing.
+fn suppresses(action: &Value) -> bool {
+    action["title"].as_str().unwrap_or("").starts_with("Suppress ")
+}
+
 /// 1-based line of an LSP position.
 fn line_of(pos: &Value) -> u64 {
     pos["line"].as_u64().unwrap_or(0) + 1
@@ -647,9 +652,31 @@ impl Call<'_> {
             }
         }
         self.require(&s, "hoverProvider")?;
-        let t = markup(&s.query("textDocument/hover", p)?["contents"]);
+        let mut t = markup(&s.query("textDocument/hover", p.clone())?["contents"]);
         if t.trim().is_empty() {
             return Err(Error::not_found("there is no symbol at this place"));
+        }
+        // Another engine may know the text of what this one only knows compiled.
+        let has_text = |t: &str| {
+            let mut in_code = false;
+            plain(t).lines().any(|l| {
+                let fence = l.starts_with("```");
+                in_code ^= fence;
+                !in_code && !fence && !l.trim().is_empty() && !l.starts_with("in `") && !l.starts_with("Returns here: ") && !l.starts_with("---") && !(l.starts_with('*') && l.ends_with('*'))
+            })
+        };
+        if !has_text(&t)
+            && let Some((path, start)) = self.declaration(&s, &p)?
+            && !path.starts_with(&self.ws.root)
+        {
+            let writer = self.ws.session_for(&path)?;
+            if writer.spec.id != s.spec.id {
+                writer.open(&path)?;
+                let more = markup(&writer.query("textDocument/hover", json!({"textDocument": {"uri": text::uri(&path)}, "position": start}))?["contents"]);
+                if has_text(&more) {
+                    t = more;
+                }
+            }
         }
         Ok(json!({"path": self.ws.shown(&place.path), "line": place.line + 1, "doc": plain(&t)}))
     }
@@ -746,9 +773,17 @@ impl Call<'_> {
     }
 
     fn complete(&self) -> Result<Value> {
-        let mut place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let mut place = self.ws.locate(self.need("at")?, self.cwd());
+        // Text on a line of its own needs no column.
+        let line = if place.is_err() && self.str("expr").is_some() { self.ws.locate_range(self.need("at")?, self.cwd()).ok().flatten() } else { None };
+        let is_line = line.is_some();
+        if let Some(r) = line {
+            place = Ok(Place { path: r.path, line: r.start.0, character: r.start.1 });
+        }
+        let mut place = place?;
         // In a function given by its name, what counts is what its code can see.
         if self.str("expr").is_some()
+            && !is_line
             && workspace::split_position(self.need("at")?).is_none()
             && let Ok(body) = self.body()
             && let (Some(line), Some(code)) = (body["line"].as_u64(), body["code"].as_str())
@@ -759,10 +794,24 @@ impl Call<'_> {
         let s = self.ws.session_for(&place.path)?;
         self.require(&s, "completionProvider")?;
         let uri = text::uri(&place.path);
-        let ask = |line: usize, character: usize| {
-            s.query("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": text::position(line, character), "context": {"triggerKind": 1}}))
+        // The answer, and what is wrong with the name before the dot if there is none.
+        let ask = |line: usize, character: usize, before: &str| {
+            let answer = s.query("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": text::position(line, character), "context": {"triggerKind": 1}}))?;
+            let is_empty = [&answer, &answer["items"]].iter().all(|l| l.as_array().is_none_or(Vec::is_empty));
+            let owner = before.strip_suffix(&trailing_word(before)).and_then(|b| b.strip_suffix('.')).map(trailing_word).unwrap_or_default();
+            if !is_empty || owner.is_empty() || !owner.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                return Ok((answer, None));
+            }
+            let at = character.saturating_sub(trailing_word(before).encode_utf16().count() + 2);
+            let hover = s.query("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": text::position(line, at)})).unwrap_or_default();
+            let known = !hover["contents"].is_null();
+            Ok((answer, Some(match trailing_word(before).as_str() {
+                _ if !known => format!("`{owner}` is not known here"),
+                "" => format!("nothing to complete: the type of `{owner}` has no members, or was not found"),
+                typed => format!("`{owner}` has nothing that starts with `{typed}`, or its type was not found"),
+            })))
         };
-        let (answer, typed) = match self.str("expr") {
+        let ((answer, wrong), typed) = match self.str("expr") {
             // Completes text that is not in the file, as if typed on a line of its own.
             Some(expr) => {
                 let content = s.open(&place.path)?;
@@ -772,14 +821,14 @@ impl Call<'_> {
                 let draft = format!("{}{expr}\n{}", &content[..at], &content[at..]);
                 let row = place.line + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
-                (s.with_draft(&place.path, &draft, || ask(row, col))?, trailing_word(expr))
+                (s.with_draft(&place.path, &draft, || ask(row, col, expr))?, trailing_word(expr))
             }
             None => {
                 let content = s.open(&place.path)?;
                 let l = text::line(&content, place.line).unwrap_or("");
                 let col = text::from_utf16(l, place.character) - 1;
                 let before: String = l.chars().take(col).collect();
-                (ask(place.line, place.character)?, trailing_word(&before))
+                (ask(place.line, place.character, &before)?, trailing_word(&before))
             }
         };
         let list = if answer.is_array() { &answer } else { &answer["items"] };
@@ -799,7 +848,7 @@ impl Call<'_> {
                     "deprecated": (i["deprecated"] == json!(true)).then_some(true)}))
             })
             .collect();
-        some(items, || "nothing to complete here".into()).and_then(|i| self.page(i))
+        some(items, || wrong.unwrap_or_else(|| "nothing to complete here".into())).and_then(|i| self.page(i))
     }
 
     fn signature(&self) -> Result<Value> {
@@ -1073,7 +1122,8 @@ impl Call<'_> {
         for d in on_lines(found, line, line) {
             let mut own: Vec<Value> = Vec::new();
             for a in actions_for(s, path, &d["range"], json!({"diagnostics": [d], "only": ["quickfix"]}))? {
-                if a.get("disabled").is_some() || !is_quick(&a) {
+                // To say nothing any more is no repair; `fixes` has it last.
+                if a.get("disabled").is_some() || !is_quick(&a) || suppresses(&a) {
                     continue;
                 }
                 // What is offered again is about the line, or the problem before.
@@ -1118,7 +1168,13 @@ impl Call<'_> {
                 }
             }
         }
-        actions.sort_by_key(|a| !is_quick(a));
+        // Whoever selects code wants to move it.
+        let extracts = |a: &Value| start != end && a["kind"].as_str().unwrap_or("").starts_with("refactor.extract");
+        actions.sort_by_key(|a| match () {
+            () if extracts(a) => 0,
+            () if is_quick(a) => 1 + usize::from(suppresses(a)),
+            () => 3,
+        });
         let at = (start.0 as u64, start.1 as u64);
         let test = match path.extension().and_then(|e| e.to_str()) {
             Some("java" | "kt") if start.0 == end.0 => {
@@ -1598,7 +1654,11 @@ impl Call<'_> {
             self.require(&s, "documentFormattingProvider")?;
             let content = s.open(f)?;
             let options = indentation(&content);
-            match s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(f)}, "options": options})) {
+            let answer = match self.changed_ranges(&s, f, &content)? {
+                Some(ranges) => format_ranges(&s, f, &ranges, &options),
+                None => s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(f)}, "options": options})),
+            };
+            match answer {
                 Ok(e) => plan.edit(f, e.as_array().map_or(&[], Vec::as_slice))?,
                 // Often a syntax error. The other files don't have to wait until it is gone.
                 Err(e) if matches!(e.kind, Kind::Usage) => {
@@ -1617,6 +1677,20 @@ impl Call<'_> {
             v["refused"] = json!(refused);
         }
         Ok(v)
+    }
+
+    /// With `--changed`, the lines of a file that differ, if its formatter can keep to them.
+    fn changed_ranges(&self, s: &Session, path: &Path, content: &str) -> Result<Option<Vec<Value>>> {
+        if !self.flag("changed") || !s.client.supports("documentRangeFormattingProvider") {
+            return Ok(None);
+        }
+        let Some(hunks) = affected::hunks(&self.ws.root, path, self.str("base").unwrap_or("HEAD"))? else {
+            return Ok(None);
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        let end = |line: u32| lines.get(line as usize).map_or(0, |l| l.encode_utf16().count());
+        let range = |(from, n): (u32, u32)| json!({"start": text::position(from as usize - 1, 0), "end": text::position((from + n) as usize - 2, end(from + n - 2))});
+        Ok(Some(hunks.into_iter().filter(|(_, n)| *n > 0).map(range).collect()))
     }
 
     fn imports(&self) -> Result<Value> {
@@ -1831,8 +1905,12 @@ pub fn severity_rank(s: &str) -> Result<usize> {
         .ok_or_else(|| Error::usage(format!("unknown severity `{s}`; use error, warning, info or hint")))
 }
 
+/// Those of the project first: paths outside of it are absolute.
 fn sort_locations(v: &mut Vec<Value>) {
-    let key = |x: &Value| (x["path"].as_str().unwrap_or("").to_owned(), x["line"].as_u64(), x["col"].as_u64());
+    let key = |x: &Value| {
+        let path = x["path"].as_str().unwrap_or("");
+        (std::path::Path::new(path).is_absolute(), path.to_owned(), x["line"].as_u64(), x["col"].as_u64())
+    };
     v.sort_by_key(key);
     v.dedup();
 }
@@ -1852,6 +1930,23 @@ fn names_match(query: &str, symbol: &Value) -> bool {
     let plain = |s: &str| s.replace("::", ".").replace(['\\', '#', '$', '/'], ".");
     let have = format!(".{}.{}", plain(symbol["containerName"].as_str().unwrap_or("")), last_part(symbol["name"].as_str().unwrap_or("")));
     have.ends_with(&format!(".{}", plain(query).trim_start_matches('.')))
+}
+
+/// Formats some lines of a file and leaves the others.
+fn format_ranges(s: &Session, path: &Path, ranges: &[Value], options: &Value) -> Result<Value> {
+    if s.client.supports_also("documentRangeFormattingProvider", "rangesSupport") {
+        return s.query("textDocument/rangesFormatting", json!({"textDocument": {"uri": text::uri(path)}, "ranges": ranges, "options": options}));
+    }
+    let mut edits: Vec<Value> = Vec::new();
+    for range in ranges {
+        let more = s.query("textDocument/rangeFormatting", json!({"textDocument": {"uri": text::uri(path)}, "range": range, "options": options}))?;
+        let at = |p: &Value| (p["line"].as_u64(), p["character"].as_u64());
+        // Lines next to each other can ask for the same thing.
+        let is_new = |e: &Value, before: &[Value]| before.iter().all(|b| at(&b["range"]["end"]) <= at(&e["range"]["start"]) && b["range"] != e["range"] || at(&e["range"]["end"]) <= at(&b["range"]["start"]) && b["range"] != e["range"]);
+        let more: Vec<Value> = more.as_array().into_iter().flatten().filter(|e| is_new(e, &edits)).cloned().collect();
+        edits.extend(more);
+    }
+    Ok(json!(edits))
 }
 
 /// Formatting options read off the file itself.

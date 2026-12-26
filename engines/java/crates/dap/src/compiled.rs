@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use anyhow::{bail, Context};
@@ -661,28 +662,40 @@ impl Javac {
             let text = String::from_utf8_lossy(&output.stderr);
             return Ok(Outcome::Failed(compiler_message(&text, line)));
         }
-        let mut classes = Vec::new();
-        let mut folders = vec![out.clone()];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    folders.push(path);
-                } else if let (Ok(relative), true) = (
-                    path.strip_prefix(&out),
-                    path.extension().is_some_and(|e| e == "class"),
-                ) {
-                    let name = relative
-                        .with_extension("")
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    classes.push((name.replace('/', "."), std::fs::read(&path)?));
-                }
+        Ok(Outcome::Classes(classes_in(&out)?))
+    }
+}
+
+/// A folder for one text. Several programs can be debugged by one process.
+pub(crate) fn work_folder() -> PathBuf {
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("semadex-eval-{}-{number}", std::process::id()))
+}
+
+/// The classes that a compiler wrote to a folder: name and content, the ones with short names first.
+pub(crate) fn classes_in(out: &Path) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut classes = Vec::new();
+    let mut folders = vec![out.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let (Ok(relative), true) = (
+                path.strip_prefix(out),
+                path.extension().is_some_and(|e| e == "class"),
+            ) {
+                let name = relative
+                    .with_extension("")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                classes.push((name.replace('/', "."), std::fs::read(&path)?));
             }
         }
-        classes.sort_by_key(|(name, _)| (name.len(), name.clone()));
-        Ok(Outcome::Classes(classes))
     }
+    classes.sort_by_key(|(name, _)| (name.len(), name.clone()));
+    Ok(classes)
 }
 
 /// The variables that a text uses: name, and type in the source.
@@ -694,10 +707,6 @@ struct Parameters {
 
 impl Session {
     pub(crate) fn eval_compiled(&mut self, cx: &mut Cx, text: &str) -> anyhow::Result<Val> {
-        anyhow::ensure!(
-            !cx.kotlin,
-            "Lambdas, method references and `switch` are not supported in Kotlin code"
-        );
         let location = cx.frame.location;
         let key = (
             location.class,
@@ -864,7 +873,7 @@ impl Session {
         .map(|ty| format!("private Object {WRAP}({ty} v) {{ return new {ty}[] {{ v }}; }} "))
         .collect();
         let file = relative.rsplit('/').next().unwrap_or("Main.java");
-        let folder = std::env::temp_dir().join(format!("semadex-eval-{}", std::process::id()));
+        let folder = work_folder();
         let package = class_name
             .rsplit_once('.')
             .map_or("", |(package, _)| package);
@@ -927,14 +936,7 @@ impl Session {
 
     /// The compiler of the JDK that runs the program, or else of another one.
     fn javac(&mut self, cx: &mut Cx, java: u32) -> anyhow::Result<Javac> {
-        let class_path = self.property(cx, "java.class.path")?.unwrap_or_default();
-        let modules = self.property(cx, "jdk.module.path")?;
-        let class_path = [Some(class_path), modules]
-            .into_iter()
-            .flatten()
-            .filter(|path| !path.is_empty())
-            .collect::<Vec<_>>()
-            .join(if cfg!(windows) { ";" } else { ":" });
+        let class_path = self.class_path_of(cx)?;
         let exe = format!("javac{}", std::env::consts::EXE_SUFFIX);
         if let Some(home) = self.property(cx, "java.home")?.map(PathBuf::from) {
             // The `java.home` of Java 8 is the `jre` in the JDK.
@@ -959,7 +961,36 @@ impl Session {
         })
     }
 
-    fn property(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Option<String>> {
+    /// Compiles one file of Java.
+    pub(crate) fn compile_java(
+        &mut self,
+        cx: &mut Cx,
+        folder: &Path,
+        file: &str,
+        text: &str,
+        java: u32,
+    ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        let javac = self.javac(cx, java)?;
+        let outcome = javac.compile(folder, file, text, 1, ("Nothing.java", ""));
+        let _ = std::fs::remove_dir_all(folder);
+        match outcome? {
+            Outcome::Classes(classes) => Ok(classes),
+            Outcome::Failed(message) => bail!("javac: {message}"),
+        }
+    }
+
+    pub(crate) fn class_path_of(&mut self, cx: &mut Cx) -> anyhow::Result<String> {
+        let class_path = self.property(cx, "java.class.path")?.unwrap_or_default();
+        let modules = self.property(cx, "jdk.module.path")?;
+        Ok([Some(class_path), modules]
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.is_empty())
+            .collect::<Vec<_>>()
+            .join(if cfg!(windows) { ";" } else { ":" }))
+    }
+
+    pub(crate) fn property(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Option<String>> {
         let name = self.new_string(cx, name)?;
         let value = self.call_named(
             cx,
@@ -975,7 +1006,7 @@ impl Session {
     }
 
     /// Loads the classes, the first of which is the one that evaluates, next to the class `host`.
-    fn define(
+    pub(crate) fn define(
         &mut self,
         cx: &mut Cx,
         host: u64,
@@ -1032,7 +1063,7 @@ impl Session {
     }
 
     /// The classes of the text `name`, changed so that they work outside of the class they were compiled in.
-    fn own_classes(
+    pub(crate) fn own_classes(
         &mut self,
         cx: &mut Cx,
         host: &str,
@@ -1075,7 +1106,10 @@ impl Session {
         let host = nest(&host.replace('.', "/"));
         let mut private = HashMap::new();
         for member in own.iter().flat_map(|(_, class)| class.members()) {
-            if nest(&member.owner) != host || private.contains_key(&member) {
+            // Kotlin writes a private function outside of a class, and a class next to it, into one file.
+            let is_of_file =
+                member.name.starts_with("access$") && others.contains_key(&member.owner);
+            if (nest(&member.owner) != host && !is_of_file) || private.contains_key(&member) {
                 continue;
             }
             if member.name.starts_with("access$") {
@@ -1108,13 +1142,13 @@ impl Session {
         }
         let mut out = Vec::new();
         let mut linked = false;
-        let link = link.context("The compiler wrote no class")?;
+        let link_name = link.as_ref().map(|(name, _)| name.replace('.', "/"));
         for (name, mut class) in own {
-            linked |= class.use_private(&private, &link.0.replace('.', "/"))?;
+            linked |= class.use_private(&private, link_name.as_deref().unwrap_or_default())?;
             out.push((name, class.write()));
         }
         if linked {
-            out.push(link);
+            out.push(link.context("The compiler wrote no class")?);
         }
         Ok(out)
     }
