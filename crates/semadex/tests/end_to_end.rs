@@ -290,6 +290,19 @@ fn a_declaration_has_a_history() {
 }
 
 #[test]
+fn the_project_chooses_its_checks() {
+    let p = Project::new();
+    p.write("a.toy", "use nothing\n");
+    p.write("b.toy", "use nothing\n");
+    p.write("semadex.toml", "[checks]\nunknown = \"warning\"\n[[folder]]\npaths = [\"b.toy\"]\nchecks = { \"toy:*\" = \"off\" }\n");
+    let shown = p.ok(&["check", "--all"]);
+    assert!(shown.starts_with("a.toy:1:5: warning: `nothing` is not declared [unknown]") && shown.contains("\n1 turned off in semadex.toml"), "{shown}");
+    p.write("semadex.toml", "[checks]\nunknown = \"loud\"\n");
+    let (code, _, err) = p.run(&["check", "--all"]);
+    assert!(code == 3 && err.contains("semadex.toml"), "{err}");
+}
+
+#[test]
 fn a_stack_trace_leads_to_its_code() {
     let p = Project::new();
     p.write("trace.txt", "no\n  at one (/ci/project/a.toy:2:5)\n  at x (node:internal/x:3:1)\n");

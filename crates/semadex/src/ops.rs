@@ -7,10 +7,12 @@ use crate::history::{self, git};
 use crate::memory;
 use crate::plugin::Coverage;
 use crate::session::{self, Session};
+use crate::settings::{Level, Settings};
 use crate::stubs;
 use crate::text;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,10 +39,11 @@ type Fixable = (Value, Vec<Value>);
 pub struct Call<'a> {
     pub ws: &'a Workspace,
     pub params: &'a Value,
+    settings: OnceCell<Settings>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params };
+    let c = Call { ws, params, settings: OnceCell::new() };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
@@ -788,13 +791,15 @@ impl Call<'_> {
 
     fn check(&self) -> Result<Value> {
         let files = self.chosen_files()?;
+        // Elsewhere a mistake in the settings only means that there are none.
+        let _ = self.settings.set(Settings::of(&self.ws.root)?);
         let floor = severity_rank(self.str("severity").unwrap_or("warning"))?;
         let mut synced = Vec::new();
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
         let mut whole = Vec::new();
         let mut reports = HashMap::new();
-        let (mut checked, mut ignored) = (0, 0);
+        let (mut checked, mut ignored, mut off) = (0, 0, 0);
         let mut complete = true;
         for f in &files {
             let s = match self.ws.session_for_known(f, &mut synced) {
@@ -821,7 +826,8 @@ impl Call<'_> {
                 }
                 None => s.diagnostics(f)?,
             };
-            items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+            off += found.iter().filter(|d| self.level(&s, f, d) == Some(Level::Off)).count();
+            items.extend(self.problems(&s, f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
             if !found.is_empty() {
                 reports.insert(self.ws.shown(f), (s, found));
             }
@@ -838,6 +844,9 @@ impl Call<'_> {
         if ignored > 0 {
             v["ignored"] = json!(ignored);
         }
+        if off > 0 {
+            v["off"] = json!(off);
+        }
         v["complete"] = json!(complete);
         v["verify"] = json!(self.ws.tasks().iter().any(|t| t.name == "verify"));
         // A half-read project makes for wrong errors, so say it here.
@@ -851,23 +860,28 @@ impl Call<'_> {
         Ok(v)
     }
 
-    fn problems(&self, f: &Path, found: &[Value]) -> Vec<Value> {
+    /// What the project's settings say of a problem.
+    fn level(&self, s: &Session, f: &Path, d: &Value) -> Option<Level> {
+        let settings = self.settings.get_or_init(|| Settings::of(&self.ws.root).unwrap_or_default());
+        settings.level(f, &s.spec.id, &code_of(d))
+    }
+
+    fn problems(&self, s: &Session, f: &Path, found: &[Value]) -> Vec<Value> {
         let mut lines = Lines::default();
         let uri = json!(text::uri(f));
         let mut out: Vec<Value> = found
             .iter()
-            .map(|d| {
-                let mut o = self.location(&uri, &d["range"], &mut lines);
-                o["severity"] = json!(match d["severity"].as_u64() {
-                    Some(2) => "warning",
-                    Some(3) => "info",
-                    Some(4) => "hint",
-                    _ => "error",
-                });
-                o["code"] = match &d["code"] {
-                    Value::Number(n) => json!(n.to_string()),
-                    c => c.clone(),
+            .filter_map(|d| {
+                let own = match d["severity"].as_u64() {
+                    Some(2) => Level::Warning,
+                    Some(3) => Level::Info,
+                    Some(4) => Level::Hint,
+                    _ => Level::Error,
                 };
+                let severity = self.level(s, f, d).unwrap_or(own).name()?;
+                let mut o = self.location(&uri, &d["range"], &mut lines);
+                o["severity"] = json!(severity);
+                o["code"] = json!(code_of(d));
                 o["message"] = d["message"].clone();
                 o["source"] = d["source"].clone();
                 let related: Vec<Value> = d["relatedInformation"]
@@ -883,7 +897,7 @@ impl Call<'_> {
                 if !related.is_empty() {
                     o["related"] = json!(related);
                 }
-                tidy(o)
+                Some(tidy(o))
             })
             .collect();
         sort_locations(&mut out);
@@ -1166,7 +1180,7 @@ impl Call<'_> {
                 None
             };
             if let Some(found) = found {
-                new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(f, all)));
+                new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(s, f, all)));
             }
         }
         if let Some(new) = new {
@@ -1546,6 +1560,14 @@ fn step_name(step: &str) -> &'static str {
 
 fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {
     if items.is_empty() { Err(Error::not_found(none())) } else { Ok(items) }
+}
+
+/// The name of a check, which some engines give as a number.
+fn code_of(d: &Value) -> String {
+    match &d["code"] {
+        Value::Number(n) => n.to_string(),
+        c => c.as_str().unwrap_or("").to_owned(),
+    }
 }
 
 pub fn severity_rank(s: &str) -> Result<usize> {

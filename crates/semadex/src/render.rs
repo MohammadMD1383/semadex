@@ -161,6 +161,9 @@ pub fn text(op: &str, v: &Value) -> String {
             if let Some(n) = v["ignored"].as_u64() {
                 let _ = writeln!(o, "{n} files were left out, such as test data that the language's own tools ignore; name them to check them");
             }
+            if let Some(n) = v["off"].as_u64() {
+                let _ = writeln!(o, "{n} turned off in semadex.toml");
+            }
             if let Some(u) = v["unchecked"].as_array() {
                 let _ = writeln!(o, "{} files have no working plugin and were not checked", u.len());
             }

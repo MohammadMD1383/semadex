@@ -103,6 +103,26 @@ Works for:
   the test and in the code of the page it drives. The same for `next dev` and other servers, for the code
   that runs in them.
 
+## Choosing checks
+
+`semadex.toml` in the root of a project says what `check` tells, in the same way for every language. A check
+has the name that `check` prints in brackets, or `*`, alone or at the end, for several. With `java:` or the id of
+another engine before it (`semadex status` lists them), it is that of one language only.
+
+```toml
+[checks]
+unused-import = "off"        # or hint, info, warning, error
+"TS6*" = "hint"
+"java:unused-local" = "error"
+
+[[folder]]                   # patterns as in .gitignore; the last folder that has a file counts
+paths = ["src/generated", "*.gen.ts"]
+checks = { "*" = "off" }
+```
+
+To have a check only in some folders, turn it off in `[checks]` and on in a `[[folder]]`. This is about `check`;
+`verify` and other tasks follow the settings of their own tools.
+
 ## Exit codes
 
 | | |

@@ -12,6 +12,7 @@ pub mod ops;
 pub mod plugin;
 pub mod render;
 pub mod session;
+pub mod settings;
 pub mod setup;
 pub mod skill;
 pub mod stubs;
