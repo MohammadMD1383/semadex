@@ -436,12 +436,14 @@ impl Inferrer<'_> {
                 .next()
                 .is_some_and(|inner| self.examinable_as(inner, class_only)),
             "this_expression" => true,
-            "simple_identifier" => self.is_certain_name(operand),
+            "simple_identifier" => self.is_certain_name(operand, class_only),
             "navigation_expression" => {
                 let is_reference = syntax::has_token(operand, "::");
-                let receiver_certain = named_children(operand)
-                    .next()
-                    .is_some_and(|receiver| self.examinable(receiver));
+                let receiver_certain = named_children(operand).next().is_some_and(|receiver| {
+                    self.examinable(receiver)
+                        || self.class_examinable(receiver)
+                            && last_name(operand).is_some_and(|name| self.is_same_for_all(name))
+                });
                 !is_reference
                     && receiver_certain
                     && last_name(operand).is_some_and(|name| self.recorded_at(name).is_some())
@@ -471,7 +473,7 @@ impl Inferrer<'_> {
     }
 
     /// A name whose meaning and type are certain (see `examinable`).
-    fn is_certain_name(&self, name: SyntaxNode<'_>) -> bool {
+    fn is_certain_name(&self, name: SyntaxNode<'_>, class_only: bool) -> bool {
         let Some(resolved) = self.recorded_at(name) else {
             return false;
         };
@@ -490,11 +492,36 @@ impl Inferrer<'_> {
                     });
                 // Ways that disagree about it leave its type unjudged.
                 let unsure = self.is_unsure(super::narrowing::Narrowed::Local(local));
-                self.certain_locals.contains(&local) && !shadowing_member && !unsure
+                let known = self.certain_locals.contains(&local)
+                    || class_only && self.one_class_locals.contains(&local);
+                known && !shadowing_member && !unsure
             }
             Reference::Declaration(_) => self.receivers_known() && !self.any_local_named(spelled),
             _ => false,
         }
+    }
+
+    /// semadex: whether `name` is a member whose type doesn't depend on the
+    /// type arguments of what it is taken from: `size` of any `List`.
+    fn is_same_for_all(&self, name: SyntaxNode<'_>) -> bool {
+        let Some(Reference::Declaration(location)) =
+            self.recorded_at(name).map(|resolved| resolved.reference)
+        else {
+            return false;
+        };
+        let tree = hir_def::item_tree(self.db, location.container);
+        let item = tree.item(location.item);
+        let ty = match item.kind {
+            ItemKind::Property { .. } => Some(self.types.property_type(location)),
+            ItemKind::Function => self
+                .types
+                .signature(crate::signature::Callable::Function(location))
+                .filter(|signature| signature.receiver.is_none())
+                .map(|signature| signature.result.clone()),
+            _ => None,
+        };
+        let is_member = item.parent.is_some();
+        is_member && ty.is_some_and(|ty| !ty.is_unknown() && !ty.has_type_parameter())
     }
 
     /// A call of a function (or constructor of a class) without type
@@ -522,9 +549,10 @@ impl Inferrer<'_> {
             return false;
         };
         let receiver_certain = match callee.kind() {
-            "navigation_expression" => named_children(callee)
-                .next()
-                .is_some_and(|receiver| self.examinable(receiver)),
+            "navigation_expression" => named_children(callee).next().is_some_and(|receiver| {
+                self.examinable(receiver)
+                    || self.class_examinable(receiver) && self.is_same_for_all(name)
+            }),
             _ => true,
         };
         let gives_class = || {

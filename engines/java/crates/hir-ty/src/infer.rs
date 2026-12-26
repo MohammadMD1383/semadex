@@ -255,6 +255,24 @@ pub enum Resolution {
     ArrayLength,
 }
 
+/// semadex: what the `yield`s in `node` give, but for those of a switch
+/// expression, a lambda or a class in it.
+fn yielded_values(node: &SyntaxNode, values: &mut Vec<ast::Expr>) {
+    if matches!(
+        node.kind(),
+        SyntaxKind::SWITCH_EXPR | SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
+    ) {
+        return;
+    }
+    if let Some(it) = ast::YieldStmt::cast(node.clone()) {
+        values.extend(it.expr());
+        return;
+    }
+    for child in node.children() {
+        yielded_values(&child, values);
+    }
+}
+
 /// switch 表达式的一个结果：类型，以及能拿到时的结果表达式本身（求 int 常量用）。
 #[derive(Clone, Debug)]
 struct ResultTy {
@@ -820,6 +838,9 @@ pub(crate) struct InferCtx<'a> {
     ret_expected: Vec<Option<Ty>>,
     /// 当前 switch 表达式各分支的结果
     yield_tys: Vec<Vec<ResultTy>>,
+    /// semadex: what the values of the switch expressions around are for, and
+    /// whether that is a declared type.
+    yield_expected: Vec<(Option<Ty>, bool)>,
     /// 是否抑制"无法解析"类诊断（没有 JDK 时什么都解析不了）。Lombok 不再按文件整体抑制：
     /// 成员查找看接收者所属的类是否带 Lombok 注解（见 `hierarchy_is_reliable`）。
     suppress_unresolved: bool,
@@ -904,6 +925,7 @@ impl<'a> InferCtx<'a> {
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
+            yield_expected: Vec::new(),
             suppress_unresolved: no_jdk,
             extension_methods: expr::class_or_outer_has_lombok_annotation(
                 db,
@@ -1434,6 +1456,10 @@ impl<'a> InferCtx<'a> {
         }
         if let ast::Expr::ConditionalExpr(cond) = &inner {
             self.check_conditional_assignable(range, cond, from, to);
+            return;
+        }
+        if let ast::Expr::SwitchExpr(switch) = &inner {
+            self.check_switch_assignable(switch, to);
             return;
         }
         // `int x = null;`：`null` 不能赋给基本类型。条件表达式的分支（`c ? null : 1`）除外，
@@ -2339,7 +2365,17 @@ impl<'a> InferCtx<'a> {
             && self.type_is_certain(iter_expr)
             && !self.mentions_raw(iterable)
             && self.certainly_incompatible(&element, declared);
-        if certain && !is_assignable(self.db, self.platform, &element, declared) || generic {
+        // semadex: `for (int n : List.of("a"))`: nothing else decides what the call gives.
+        let unrelated = matches!(iter_expr, ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_))
+            && !self.suppress_unresolved
+            && simple(self, &element)
+            && simple(self, declared)
+            && !self.mentions_raw(iterable)
+            && !self.chain_involves_raw(iter_expr)
+            && !is_assignable(self.db, self.platform, &element, declared)
+            && !is_assignable(self.db, self.platform, declared, &element);
+        let mismatch = certain && !is_assignable(self.db, self.platform, &element, declared);
+        if mismatch || generic || unrelated {
             self.diagnostic(
                 iter_expr.syntax().text_range(),
                 InferDiagnosticKind::TypeMismatch {
@@ -2623,7 +2659,7 @@ impl<'a> InferCtx<'a> {
             }
             ast::Stmt::YieldStmt(it) => {
                 if let Some(expr) = it.expr() {
-                    let ty = self.infer_expr(&expr, None);
+                    let ty = self.infer_switch_value(&expr);
                     if let Some(yields) = self.yield_tys.last_mut() {
                         yields.push(ResultTy {
                             ty,
@@ -2782,6 +2818,35 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// semadex: a value of a switch expression, inferred for what the whole is for.
+    fn infer_switch_value(&mut self, expr: &ast::Expr) -> Ty {
+        let (expected, declared) = self.yield_expected.last().cloned().unwrap_or_default();
+        self.declared_target = declared;
+        self.infer_expr(expr, expected.as_ref())
+    }
+
+    /// semadex: every value of a switch expression has to fit by itself.
+    fn check_switch_assignable(&mut self, switch: &ast::SwitchExpr, to: &Ty) {
+        let Some(block) = switch.block() else {
+            return;
+        };
+        let mut values = Vec::new();
+        for case in block.cases() {
+            for stmt in case.statements() {
+                match &stmt {
+                    ast::Stmt::ExprStmt(it) if case.is_arrow() => values.extend(it.expr()),
+                    _ => yielded_values(stmt.syntax(), &mut values),
+                }
+            }
+        }
+        for value in values {
+            let range = value.syntax().text_range();
+            if let Some(ty) = self.result.type_of(range).cloned() {
+                self.check_assignable(range, &ty, to, &value);
+            }
+        }
+    }
+
     /// `is_expr` 为真时收集各分支的结果（压在 `yield_tys` 栈顶）。
     fn infer_switch_block(&mut self, block: &ast::SwitchBlock, scrutinee: &Ty, is_expr: bool) {
         // 旧式 `case X:` 的各组语句同属一个块：前面分支里声明的变量后面还能用
@@ -2811,7 +2876,7 @@ impl<'a> InferCtx<'a> {
                     // `case X -> expr;`：表达式的值就是该分支的结果
                     ast::Stmt::ExprStmt(it) if is_arrow && is_expr => {
                         if let Some(expr) = it.expr() {
-                            let ty = self.infer_expr(&expr, None);
+                            let ty = self.infer_switch_value(&expr);
                             if let Some(yields) = self.yield_tys.last_mut() {
                                 yields.push(ResultTy {
                                     ty,
