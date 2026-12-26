@@ -30,6 +30,12 @@ mago-syntax = "=1.69.1"
 tokio = { version = "1", features = ["io-std", "rt-multi-thread", "sync"] }
 tower-service = "0.3"
 
+# JavaScript (the version of engines/js) and SQL in PHP files.
+oxc_allocator = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
+
 # The debugger.
 base64 = "0.23"
 libc = "0.2"

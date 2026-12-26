@@ -11,6 +11,8 @@ mod compare;
 mod compile;
 mod coverage;
 mod debug;
+mod embedded;
+mod graph;
 mod guess;
 mod hover;
 mod moves;
@@ -18,6 +20,8 @@ mod patterns;
 mod process;
 mod profile;
 mod project;
+mod refused;
+mod shape;
 mod text;
 
 use std::future::Future;
@@ -49,6 +53,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     phpantom_lsp::configure_allocator();
+    std::thread::spawn(end_with_the_client);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(phpantom_lsp::PARSE_WORKER_STACK_SIZE)
@@ -70,6 +75,20 @@ fn main() -> std::process::ExitCode {
     });
     // The thread that reads stdin would keep the process alive.
     std::process::exit(0)
+}
+
+/// Ends this program soon after the other side of stdin is gone. While a request is worked on,
+/// nothing else would notice, and a long one would go on for nobody.
+fn end_with_the_client() {
+    let mut stdin = libc::pollfd { fd: 0, events: 0, revents: 0 };
+    // SAFETY: one valid `pollfd`, which lives longer than the call.
+    while unsafe { libc::poll(&mut stdin, 1, -1) } >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        if stdin.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            // What was asked last may still be answered.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::process::exit(0);
+        }
+    }
 }
 
 /// Sends the requests of [`RENAMED`] to the methods here, and keeps a request that follows a change
@@ -180,6 +199,11 @@ async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
     let told = match p["task"].as_str() {
         Some("coverage") => tokio::task::spawn_blocking(move || coverage::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
         Some("profile") => tokio::task::spawn_blocking(move || profile::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
+        Some("unused") => graph::run(b, true, args, cwd).await,
+        Some("affected-tests") => graph::run(b, false, args, cwd).await,
+        Some("find") => shape::run(b, false, args, cwd).await,
+        Some("replace") => shape::run(b, true, args, cwd).await,
+        Some("dependencies") => graph::dependencies(b, args, cwd).await,
         Some("api-diff") => api_diff::run(b, args, cwd).await,
         other => Err(format!("no task `{}`", other.unwrap_or(""))),
     };

@@ -75,6 +75,15 @@ impl Workspace {
         drop(stop);
     }
 
+    /// Stops every engine, also one that is at work. It would go on alone when this process ends.
+    pub fn stop_all(&self) {
+        for s in std::mem::take(&mut *self.sessions.lock().unwrap()) {
+            if Arc::strong_count(&s) > 1 {
+                s.client.kill();
+            }
+        }
+    }
+
     /// Stops engines while all of them together use more than `limit` MB.
     pub fn save_memory(&self, limit: u64) {
         let mut all = self.sessions.lock().unwrap();
@@ -166,6 +175,11 @@ impl Workspace {
 
     fn spec_for(&self, file: &Path) -> Option<&EngineSpec> {
         self.specs().find(|e| self.handles(e, file))
+    }
+
+    /// Which engine finds the errors in a file: its id and its root.
+    pub fn engine_of(&self, file: &Path) -> Option<(String, PathBuf)> {
+        self.spec_for(file).or_else(|| self.specs().find(|e| self.checks(e, file))).map(|s| (s.id.clone(), self.engine_root(s, file)))
     }
 
     pub(crate) fn specs(&self) -> impl Iterator<Item = &EngineSpec> {
@@ -406,13 +420,17 @@ impl Workspace {
             return Err(Error::not_found(format!("`{name}` is for {}, and there is none of it here", of.join("; "))));
         }
         let at = match same[..] {
-            // None has a project in the root itself, but one may have it below.
+            // None has a project in the root itself, but one may have it below. Of several, such as the
+            // PHP and the themes of WordPress, the one with the most files.
             [first, _, ..] if !self.is_here(&all[first]) => {
-                let has = |i: &&usize| {
-                    let roots: Vec<&String> = self.specs().filter(|e| all[**i].engine.as_ref() == Some(&e.id)).flat_map(|e| &e.roots).collect();
-                    !session::walk(&self.root, |f| f.file_name().is_some_and(|n| roots.iter().any(|r| n == r.as_str()))).is_empty()
+                let counted = |i: usize| {
+                    let specs: Vec<&EngineSpec> = self.specs().filter(|e| all[i].engine.as_ref() == Some(&e.id)).collect();
+                    let root = |f: &Path| specs.iter().flat_map(|e| &e.roots).any(|r| f.file_name().is_some_and(|n| n == r.as_str()));
+                    let found = session::walk(&self.root, |f| root(f) || specs.iter().any(|e| self.handles(e, f)));
+                    (found.iter().any(|f| root(f)), found.len())
                 };
-                Some(*same.iter().find(has).unwrap_or(&first))
+                // `max_by_key` takes the last of equals.
+                same.iter().rev().copied().max_by_key(|i| counted(*i))
             }
             _ => same.first().copied(),
         };

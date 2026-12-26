@@ -77,7 +77,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, Python, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Go, PHP, Python, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -319,6 +319,11 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
+- `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
+  named `HTML`, `CSS`, `JS` or `SQL`, and in queries. It tells mistakes in how they are written, and
+  only where nothing that PHP prints there could make them right. It doesn't know the tables of the
+  database, so names in a query are not checked. A script that a browser can't read is an error if no
+  PHP is in it, all else is a warning.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
@@ -326,6 +331,21 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   Composer; each script in `composer.json` is a task too.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
   changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
+- `run affected-tests` names the tests that can notice what changed since the last commit, or
+  `--since main`, or that use the files you give, with the command for each test file. Calls are followed
+  through interfaces, traits, callbacks and data providers, but not through data files that a test reads.
+- `run unused` lists classes, functions, methods, properties and constants that nothing uses, and those
+  only tests use. What a library offers counts as used; `--public` lists that as well. What a string, a
+  computed name, a template or a call on an object of unknown type may mean is only counted; `--json` names it.
+- `run find 'count($a) === 0'` lists code by its shape, however it is laid out; every variable stands for any
+  expression, `...$rest` for any number of arguments or statements, and `count` is the function that the code around
+  means. `--type 'a=App\Cart'` keeps the places where `$a` is of that class. `run replace 'count($a) === 0' '$a === []'`
+  shows what it would change, and with `--apply` writes it and reports new errors. It adds parentheses and full names
+  where they are needed, and leaves a place alone, with the reason, where PHP would refuse the new code or a comment
+  would be lost.
+- `run dependencies` tells which namespaces use which and which packages, every cycle between them with the
+  use that is easiest to give up, and packages that `composer.json` lacks or doesn't need. Give it a
+  namespace, a file or a folder, and it lists every place where that and the rest use each other.
 - `run profile bin/import.php` or `run profile vendor/bin/phpunit` runs it and tells which functions and
   lines take the time. It needs Xdebug 3.
 - `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells
@@ -359,6 +379,10 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.
+- `debug attach PID` joins a running script, worker or server that has Xdebug loaded with
+  `xdebug.mode=debug`. On Linux with Xdebug 3.5 it connects at the next line that PHP runs, and in each
+  request of a server. With an older Xdebug, or on macOS, the program has to connect by itself, with
+  `xdebug_connect_to_client()` (Xdebug 3.1 or later) or in a request with `XDEBUG_SESSION=1`.
 
 Known gaps:
 

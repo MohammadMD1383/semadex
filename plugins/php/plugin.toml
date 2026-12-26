@@ -6,10 +6,13 @@ version = "0.1.0"
 notes = [
   '''Without installed packages much stays unknown, so run `semadex run install` first if `vendor` is missing.''',
   '''What depends on a type that only a docblock gives is a warning, not an error.''',
+  '''`check` reads the HTML, CSS, JavaScript and SQL inside PHP files too, but only how they are written: tables and columns in a query are not looked up.''',
   '''There is no framework support yet: calls through a Laravel facade or container are mostly not checked.''',
   '''`semadex rename src/Cart.php src/Shop/Cart.php` changes the namespace, the class and every use. Names that a program puts together at run time are not found.''',
   '''`fixes` on a name that nothing declares creates the class, method, property or function, with types taken from its use.''',
-  '''The debugger needs Xdebug 3 in the PHP that runs.''',
+  '''`semadex run affected-tests` names the tests that a change can break. `semadex run unused` leaves out what only a string or a computed name may use; before you delete something that a framework could find by its name or folder, look for it there.''',
+  '''`semadex run find 'in_array($a, $b)'` finds code by its shape, and `semadex run replace 'count($a) === 0' '$a === []'` rewrites it, by meaning and not as text. Every variable stands for any expression, `...$rest` for any number; `--type 'a=App\Cart'` keeps the calls on one class.''',
+  '''The debugger needs Xdebug 3 in the PHP that runs. `semadex debug attach 1234 --at src/Job.php:12` also needs that program to have been started with `XDEBUG_MODE=debug`.''',
 ]
 
 [[engine]]
@@ -28,6 +31,7 @@ command = ["{plugin}/bin/semadex-php", "debug"]
 programs = ["php", "php7.4", "php8.0", "php8.1", "php8.2", "php8.3", "php8.4", "php8.5", "php8.6", "composer", "phpunit", "pest", "paratest", "codecept", "behat", "phpspec", "artisan", "console", "wp", "drush"]
 files = ["php", "phtml", "inc", "phpt"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+attach = { pid = "{pid}" }
 
 # Every task runs the project's own tools, so versions and rules are the project's.
 # Of several with one name, the first whose file exists wins.
@@ -213,6 +217,32 @@ name = "api-diff"
 engine = "php"
 anywhere = true
 about = "[OLD] NEW [--used] [--all]: what changed for callers and subclasses between two versions of a package, and where your code uses it; each a folder, `vendor/name` as installed, or `vendor/name:version` to download; OLD is the installed one if left out"
+
+[[task]]
+name = "unused"
+engine = "php"
+about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what only users of a library could use"
+
+[[task]]
+name = "affected-tests"
+engine = "php"
+about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
+
+[[task]]
+name = "dependencies"
+engine = "php"
+about = "[NAMESPACE|PATH] [--depth N] [--cycles] [--tests]: which namespaces use which, their cycles, and packages that composer.json lacks or doesn't need; for one, every place"
+
+# `$a` stands for any expression, `...$rest` for any number of arguments or statements.
+[[task]]
+name = "find"
+engine = "php"
+about = "'PATTERN' [PATH..] [--type 'a=CLASS'] [--at FILE]: code of a shape, such as 'count($a) === 0' or '$a->save()'"
+
+[[task]]
+name = "replace"
+engine = "php"
+about = "'PATTERN' 'NEW' [PATH..] [--type 'a=CLASS'] [--at FILE] [--apply]: rewrite code of a shape, such as 'count($a) === 0' '$a === []'"
 
 # Composer's scripts, those of the names above aside.
 [[task]]
