@@ -23,6 +23,89 @@ index edf74c0..4cfb0f5 100644
  golang.org/x/exp/typeparams v0.0.0-20261113113407-e3970619a1a4 h1:R/Bi4Cu3qhe1hBBrVB5q08XcADEYn+UEHtBj4lFx/SI=
  golang.org/x/exp/typeparams v0.0.0-20261113113407-e3970619a1a4/go.mod h1:qkMnvgP8C7+xkci04txL2SJFc/0PGqnkf6gs5JUC43E=
  golang.org/x/mod v0.6.0-dev.0.20220419223038-86c51ed26bb4/go.mod h1:jJ57K6gSWd91VN4djpZkiMVwK6gcyfeH4XE8wZrZaV4=
+diff --git a/internal/analysis/fillreturns/fillreturns.go b/internal/analysis/fillreturns/fillreturns.go
+index b9469a2..e85f9d3 100644
+--- a/internal/analysis/fillreturns/fillreturns.go
++++ b/internal/analysis/fillreturns/fillreturns.go
+@@ -102,7 +102,7 @@ outer:
+ 		remaining := make([]ast.Expr, len(ret.Results))
+ 		copy(remaining, ret.Results)
+ 
+-		fixed := make([]ast.Expr, len(funcType.Results.List))
++		fixed := make([]ast.Expr, funcType.Results.NumFields())
+ 
+ 		// For each value in the return function declaration, find the leftmost element
+ 		// in the return statement that has the desired type. If no such element exists,
+@@ -114,7 +114,9 @@ outer:
+ 			if retTyp == nil {
+ 				return nil, nil
+ 			}
+-			retTyps = append(retTyps, retTyp)
++			for range max(1, len(ret.Names)) {
++				retTyps = append(retTyps, retTyp)
++			}
+ 		}
+ 
+ 		file := astutil.EnclosingFile(curRet)
+@@ -164,6 +166,9 @@ outer:
+ 				nonZeroRemaining = append(nonZeroRemaining, expr)
+ 			}
+ 		}
++		if len(nonZeroRemaining) > 0 && len(ret.Results) >= len(retTyps) {
++			continue // still too many
++		}
+ 		// Append leftover return values to end of new return statement.
+ 		fixed = append(fixed, nonZeroRemaining...)
+ 
+diff --git a/internal/analysis/fillswitch/fillswitch.go b/internal/analysis/fillswitch/fillswitch.go
+index 466e0fc..30623d0 100644
+--- a/internal/analysis/fillswitch/fillswitch.go
++++ b/internal/analysis/fillswitch/fillswitch.go
+@@ -163,6 +163,7 @@ func suggestedFixSwitch(f *ast.File, stmt *ast.SwitchStmt, pkg *types.Package, i
+ 		return nil
+ 	}
+ 
++	// By value: two names of one, such as reflect.Pointer and reflect.Ptr, would not compile.
+ 	existingCases := caseConsts(stmt.Body, info)
+ 	// Gather accessible named constants of the same type as the switch value.
+ 	scope := namedType.Obj().Pkg().Scope()
+@@ -172,7 +173,8 @@ func suggestedFixSwitch(f *ast.File, stmt *ast.SwitchStmt, pkg *types.Package, i
+ 		if c, ok := obj.(*types.Const); ok &&
+ 			(obj.Pkg() == pkg || obj.Exported()) && // accessible
+ 			types.Identical(obj.Type(), namedType.Obj().Type()) &&
+-			!existingCases.Contains(c) {
++			!existingCases.Contains(c.Val().ExactString()) {
++			existingCases.Insert(c.Val().ExactString())
+ 
+ 			if buf.Len() > 0 {
+ 				buf.WriteString("\t")
+@@ -277,22 +279,12 @@ func hasDefaultCase(body *ast.BlockStmt) bool {
+ 	return false
+ }
+ 
+-func caseConsts(body *ast.BlockStmt, info *types.Info) set.Set[*types.Const] {
+-	out := make(set.Set[*types.Const])
++func caseConsts(body *ast.BlockStmt, info *types.Info) set.Set[string] {
++	out := make(set.Set[string])
+ 	for _, stmt := range body.List {
+ 		for _, e := range stmt.(*ast.CaseClause).List {
+-			if info.Types[e].Value == nil {
+-				continue // not a constant
+-			}
+-
+-			if sel, ok := e.(*ast.SelectorExpr); ok {
+-				e = sel.Sel // replace pkg.C with C
+-			}
+-
+-			if e, ok := e.(*ast.Ident); ok {
+-				if c, ok := info.Uses[e].(*types.Const); ok {
+-					out.Insert(c)
+-				}
++			if v := info.Types[e].Value; v != nil {
++				out.Insert(v.ExactString())
+ 			}
+ 		}
+ 	}
 diff --git a/internal/cache/analysis.go b/internal/cache/analysis.go
 index fa4820d..7ebec18 100644
 --- a/internal/cache/analysis.go
@@ -165,10 +248,20 @@ index 380ebf6..27600dd 100644
  	if err != nil {
  		if s.indexErr != nil {
 diff --git a/internal/cache/load.go b/internal/cache/load.go
-index 351ffcd..4ac23a2 100644
+index 351ffcd..80a775a 100644
 --- a/internal/cache/load.go
 +++ b/internal/cache/load.go
-@@ -365,8 +365,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
+@@ -107,6 +107,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
+ 				query = append(query, "./")
+ 			} else {
+ 				query = append(query, "./...")
++				if s.view.typ == GoPackagesDriverView {
++					query = append(query, semadexPrograms(s.view.folder.Dir.Path())...)
++				}
+ 			}
+ 
+ 		default:
+@@ -365,8 +368,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
  			packages.NeedEmbedFiles |
  			packages.LoadMode(packagesinternal.DepsErrors) |
  			packages.NeedForTest,
@@ -179,7 +272,7 @@ index 351ffcd..4ac23a2 100644
  		Logf: func(format string, args ...any) {
  			if s.view.folder.Options.VerboseOutput {
  				event.Log(ctx, fmt.Sprintf(format, args...))
-@@ -592,6 +592,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
+@@ -592,6 +595,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
  		// Filter out parse errors from go list. We'll get them when we
  		// actually parse, and buggy overlay support may generate spurious
  		// errors. (See TestNewModule_Issue38207.)
@@ -452,11 +545,156 @@ index 4fe5565..9eed73e 100644
  
  type memKey struct {
  	kind string
+diff --git a/internal/golang/addtest.go b/internal/golang/addtest.go
+index 3da6eae..87b31f5 100644
+--- a/internal/golang/addtest.go
++++ b/internal/golang/addtest.go
+@@ -118,7 +118,7 @@ func {{.TestFuncName}}(t *{{.TestingPackageName}}.T) {
+ 			{{- .Receiver.Var.Name}}.
+ 			{{- else if .PackageName}}{{/* Call function by PACKAGE.FUNC. */}}
+ 			{{- .PackageName}}.
+-			{{- end}}{{.Func.Name}}
++			{{- end}}{{.Func.Name}}{{.Func.TypeArgs}}
+ 
+ 			{{- /* Input parameters. */ -}}
+ 			(
+@@ -145,11 +145,18 @@ func {{.TestFuncName}}(t *{{.TestingPackageName}}.T) {
+ 
+ 			{{- /* Compare the returned values except for the last returned error. */}}
+ 			{{- if or (and .Func.Results (ne $last.Type "error")) (and (gt (len .Func.Results) 1) (eq $last.Type "error"))}}
+-			// TODO: update the condition below to compare got with tt.want.
+ 			{{- range $index, $res := .Func.Results}}
+ 			{{- if ne $res.Name "gotErr"}}
+-			if true {
+-				t.Errorf("{{$.Func.Name}}() = %v, want %v", {{.Name}}, tt.{{if eq $index 0}}want{{else}}want{{add $index 1}}{{end}})
++			{{- $verb := "%v"}}{{if eq $res.Compare "nil"}}{{$verb = "%p"}}{{end}}
++			{{- $want := "want"}}{{if ne $index 0}}{{$want = printf "want%d" (add $index 1)}}{{end}}
++			{{- if eq $res.Compare "!="}}
++			if {{.Name}} != tt.{{$want}} {
++			{{- else if eq $res.Compare "nil"}}
++			if ({{.Name}} == nil) != (tt.{{$want}} == nil) {
++			{{- else}}
++			if !{{$res.Compare}}({{.Name}}, tt.{{$want}}) {
++			{{- end}}
++				t.Errorf("{{$.Func.Name}}() = {{$verb}}, want {{$verb}}", {{.Name}}, tt.{{if eq $index 0}}want{{else}}want{{add $index 1}}{{end}})
+ 			}
+ 			{{- end}}
+ 			{{- end}}
+@@ -165,12 +172,15 @@ func {{.TestFuncName}}(t *{{.TestingPackageName}}.T) {
+ // Exactly one of Name or Value must be set.
+ type field struct {
+ 	Name, Type, Value string
++	Compare           string // of results: !=, nil for whether they are, or a function (semadex)
+ }
+ 
+ type function struct {
+-	Name    string
+-	Args    []field
+-	Results []field
++	Name string
++	// TypeArgs is as written in a call, with brackets (semadex).
++	TypeArgs string
++	Args     []field
++	Results  []field
+ 	// IsVariadic holds information if the function is variadic.
+ 	// In case of the IsVariadic=true must expand it in the function-under-test call.
+ 	IsVariadic bool
+@@ -276,7 +286,7 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
+ 		return nil, nil, err
+ 	}
+ 
+-	testBase := strings.TrimSuffix(loc.URI.Base(), ".go") + "_test.go"
++	testBase := semadexTestFile(ctx, snapshot, pkg, pgf, loc)
+ 	goTestFileURI := protocol.URIFromPath(filepath.Join(loc.URI.DirPath(), testBase))
+ 
+ 	testFH, err := snapshot.ReadFile(ctx, goTestFileURI)
+@@ -314,7 +324,10 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
+ 	}
+ 
+ 	fn := pkg.TypesInfo().Defs[decl.Name].(*types.Func)
+-	sig := fn.Signature()
++	sig, typeArgs, ok := semadexInstance(fn)
++	if !ok {
++		return nil, nil, fmt.Errorf("no type is known to fit the type parameters of %s", fn.Name())
++	}
+ 
+ 	testPGF, err := snapshot.ParseGo(ctx, testFH, parsego.Header)
+ 	if err != nil {
+@@ -494,6 +507,12 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
+ 			IsVariadic: sig.Variadic(),
+ 		},
+ 	}
++	for i, t := range typeArgs {
++		data.Func.TypeArgs += map[bool]string{true: "[", false: ", "}[i == 0] + types.TypeString(t, qual)
++	}
++	if len(typeArgs) > 0 {
++		data.Func.TypeArgs += "]"
++	}
+ 
+ 	// populateArgs fills fn.Args from sig's parameters, applying the conventions
+ 	// used by the test-generation template:
+@@ -549,6 +568,14 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
+ 			Name: name,
+ 			Type: types.TypeString(typ, qual),
+ 		})
++		if r := &data.Func.Results[i]; name != "gotErr" {
++			r.Compare = "!="
++			if is[*types.Signature](typ.Underlying()) {
++				r.Compare = "nil"
++			} else if !is[*types.Basic](typ.Underlying()) {
++				r.Compare = qual(types.NewPackage("reflect", "reflect")) + ".DeepEqual"
++			}
++		}
+ 	}
+ 
+ 	if sig.Recv() != nil {
+diff --git a/internal/golang/call_hierarchy.go b/internal/golang/call_hierarchy.go
+index adb17c8..d493a01 100644
+--- a/internal/golang/call_hierarchy.go
++++ b/internal/golang/call_hierarchy.go
+@@ -101,6 +101,10 @@ func enclosingNodeCallItem(ctx context.Context, snapshot *cache.Snapshot, pkgPat
+ 	if err != nil {
+ 		return protocol.CallHierarchyItem{}, err
+ 	}
++	// The path that references gives is that of the package it was asked for (semadex).
++	if mps, err := snapshot.MetadataForFile(ctx, loc.URI, true); err == nil && len(mps) > 0 {
++		pkgPath = mps[0].PkgPath
++	}
+ 	// TODO(adonovan): opt: before parsing, trim the bodies of functions
+ 	// that don't contain the reference, using either a scanner-based
+ 	// implementation such as https://go.dev/play/p/KUrObH1YkX8
 diff --git a/internal/golang/codeaction.go b/internal/golang/codeaction.go
-index 29217d2..131b1b0 100644
+index 29217d2..2c555d1 100644
 --- a/internal/golang/codeaction.go
 +++ b/internal/golang/codeaction.go
-@@ -511,7 +511,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
+@@ -323,6 +323,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+ 			continue
+ 		}
+ 
++		semadexFixes(ctx, req, typeError, start, end)
++
+ 		msg := typeError.Msg
+ 		switch {
+ 		// "cannot convert x (variable of type int) to type string:
+@@ -362,7 +364,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+ 			strings.HasPrefix(msg, "cannot convert"),
+ 			strings.Contains(msg, "not implement"):
+ 			si := stubmethods.GetIfaceStubInfo(req.pkg.FileSet(), info, req.pgf, start, end)
+-			if si != nil {
++			if si != nil && semadexOwn(req.snapshot, si.Concrete.Obj().Pkg()) && !strings.Contains(msg, "has pointer receiver") {
+ 				qual := typesinternal.FileQualifier(req.pgf.File, si.Concrete.Obj().Pkg())
+ 				iface := types.TypeString(si.Interface, qual)
+ 				msg := fmt.Sprintf("Declare missing methods of %s", iface)
+@@ -374,7 +376,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+ 		// See [stubMissingCalledFunctionFixer] for command implementation.
+ 		case strings.Contains(msg, "has no field or method"):
+ 			si := stubmethods.GetCallStubInfo(req.pkg.FileSet(), info, req.pgf, start, end)
+-			if si != nil {
++			if si != nil && semadexOwn(req.snapshot, si.Receiver.Obj().Pkg()) {
+ 				msg := fmt.Sprintf("Declare missing method %s.%s", si.Receiver.Obj().Name(), si.MethodName)
+ 				req.addApplyFixAction(msg, fixMissingCalledFunction, req.loc)
+ 			}
+@@ -511,7 +513,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
  // refactorExtractFunction produces "Extract function" code actions.
  // See [extractFunction] for command implementation.
  func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error {
@@ -465,7 +703,7 @@ index 29217d2..131b1b0 100644
  		req.addApplyFixAction("Extract function", fixExtractFunction, req.loc)
  	}
  	return nil
-@@ -520,7 +520,7 @@ func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error
+@@ -520,7 +522,7 @@ func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error
  // refactorExtractMethod produces "Extract method" code actions.
  // See [extractMethod] for command implementation.
  func refactorExtractMethod(ctx context.Context, req *codeActionsRequest) error {
@@ -584,6 +822,21 @@ index 1f2094b..11f78bc 100644
  			if len(pkg.ParseErrors()) > 0 || len(pkg.TypeErrors()) > 0 {
  				var filename string
  				if len(pkg.ParseErrors()) > 0 {
+diff --git a/internal/golang/stubmethods/stubcalledfunc.go b/internal/golang/stubmethods/stubcalledfunc.go
+index c996b83..bc7c481 100644
+--- a/internal/golang/stubmethods/stubcalledfunc.go
++++ b/internal/golang/stubmethods/stubcalledfunc.go
+@@ -59,6 +59,10 @@ func GetCallStubInfo(fset *token.FileSet, info *types.Info, pgf *parsego.File, s
+ 		return nil
+ 	}
+ 
++	if types.IsInterface(recvType) {
++		return nil
++	}
++
+ 	// A method of a function-local type cannot be stubbed
+ 	// since there's nowhere to put the methods.
+ 	recv := recvType.Obj()
 diff --git a/internal/golang/symbols.go b/internal/golang/symbols.go
 index b4bc7e2..0c0f39c 100644
 --- a/internal/golang/symbols.go
@@ -597,11 +850,40 @@ index b4bc7e2..0c0f39c 100644
  				}
  				symbols = append(symbols, fs)
  			}
+diff --git a/internal/golang/undeclared.go b/internal/golang/undeclared.go
+index ac98876..0161397 100644
+--- a/internal/golang/undeclared.go
++++ b/internal/golang/undeclared.go
+@@ -140,12 +140,16 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
+ 		return nil, nil, err
+ 	}
+ 	typ := typesutil.FromContext(info, curId)
++	unknown := typ == nil
+ 	if tuple, ok := typ.(*types.Tuple); ok {
+ 		typ = tuple.At(0).Type()
+ 	} else if typ == nil {
+ 		// Default to 0.
+ 		typ = types.Typ[types.Int]
+ 	}
++	if (types.IsInterface(typ) || unknown) && strings.HasPrefix(strings.ToLower(ident.Name), "err") {
++		typ = types.Universe.Lookup("error").Type() // as in `if err != nil`
++	}
+ 	qual := typesinternal.FileQualifier(file, pkg.Types())
+ 	decl := fmt.Sprintf("var %s %s\n%s", ident.Name, types.TypeString(typ, qual), indent)
+ 
 diff --git a/internal/golang/workspace_symbol.go b/internal/golang/workspace_symbol.go
-index 53216fd..883406a 100644
+index 53216fd..e95edb5 100644
 --- a/internal/golang/workspace_symbol.go
 +++ b/internal/golang/workspace_symbol.go
-@@ -26,7 +26,7 @@ import (
+@@ -14,6 +14,7 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"unicode"
++	"unicode/utf8"
+ 
+ 	"golang.org/x/tools/gopls/internal/cache"
+ 	"golang.org/x/tools/gopls/internal/cache/metadata"
+@@ -26,7 +27,7 @@ import (
  
  // maxSymbols defines the maximum number of symbol results that should ever be
  // sent in response to a client.
@@ -610,7 +892,20 @@ index 53216fd..883406a 100644
  
  // WorkspaceSymbolsOptions defines optional parameters of the [WorkspaceSymbols]
  // function.
-@@ -419,7 +419,7 @@ func collectSymbols(ctx context.Context, snapshots []*cache.Snapshot, query stri
+@@ -80,7 +81,11 @@ func WorkspaceSymbols(ctx context.Context, snapshots []*cache.Snapshot, query st
+ 		return nil, nil
+ 	}
+ 
+-	return collectSymbols(ctx, snapshots, query, opts)
++	found, err := collectSymbols(ctx, snapshots, query, opts)
++	if err == nil && len(snapshots) > 0 {
++		found = withBuiltin(ctx, snapshots[0], query, found)
++	}
++	return found, err
+ }
+ 
+ // A matcherFunc returns the index and score of a symbol match.
+@@ -419,7 +424,7 @@ func collectSymbols(ctx context.Context, snapshots []*cache.Snapshot, query stri
  	for i := range nmatchers {
  		go func(i int) {
  			matcher := buildMatcher(opts.Matcher, query)
@@ -619,7 +914,7 @@ index 53216fd..883406a 100644
  			// Assign files to workers in round-robin fashion.
  			for j := i; j < len(work); j += nmatchers {
  				matchFile(store, symbolizer, matcher, opts.Filter, work[j])
-@@ -454,11 +454,14 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+@@ -454,11 +459,17 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
  	space := make([]string, 0, 3)
  	for _, sym := range f.syms {
  		// Check if the symbol should be filtered out.
@@ -629,6 +924,9 @@ index 53216fd..883406a 100644
  		}
  
 -		symbolParts, score := symbolizer(space, sym.Name, f.mp, matcher)
++		if !namedLike(sym.Name, store.query) {
++			continue
++		}
 +		_, score := symbolizer(space, sym.Name, f.mp, matcher)
 +		if sym.Name[strings.LastIndexByte(sym.Name, '.')+1:] == store.query {
 +			score *= 2 // semadex: exact names always make it into the results
@@ -636,7 +934,7 @@ index 53216fd..883406a 100644
  
  		// Check if the score is too low before applying any downranking.
  		if store.tooLow(score) {
-@@ -531,7 +534,7 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+@@ -531,7 +542,7 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
  		si := &scoredSymbol{
  			score: score,
  			info: protocol.SymbolInformation{
@@ -645,9 +943,23 @@ index 53216fd..883406a 100644
  				Kind:          sym.Kind,
  				Location:      f.uri.Location(sym.Range),
  				ContainerName: string(f.mp.PkgPath),
-@@ -542,7 +545,8 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+@@ -541,8 +552,22 @@ func matchFile(store *symbolStore, symbolizer symbolizer, matcher matcherFunc, f
+ 	}
  }
  
++// namedLike reports whether a name has the letters of the last word of a query, in order. Otherwise
++// something would be found only for the path of its package (semadex).
++func namedLike(name, query string) bool {
++	word := strings.ToLower(strings.Trim(query, "$'^ "))
++	word = word[strings.LastIndexAny(word, "./# '^")+1:]
++	for _, r := range strings.ToLower(name) {
++		if first, n := utf8.DecodeRuneInString(word); n > 0 && r == first {
++			word = word[n:]
++		}
++	}
++	return word == ""
++}
++
  type symbolStore struct {
 -	res [maxSymbols]*scoredSymbol
 +	res   [maxSymbols]*scoredSymbol
@@ -671,6 +983,19 @@ index f5e7a27..e2ae30f 100644
  
  	if s.daemon {
  		log.Printf("Session %s: connected", session.ID())
+diff --git a/internal/mod/references.go b/internal/mod/references.go
+index 160e35a..ec6158c 100644
+--- a/internal/mod/references.go
++++ b/internal/mod/references.go
+@@ -87,7 +87,7 @@ func References(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, p
+ 	uris := make(map[protocol.DocumentURI]*metadata.Package)
+ 	for id := range ids {
+ 		for _, importer := range g.ImportedBy[id] {
+-			if importer.Module.GoMod != gomod.URI.Path() {
++			if importer.Module == nil || importer.Module.GoMod != gomod.URI.Path() {
+ 				continue
+ 			}
+ 			// files to be read.
 diff --git a/internal/server/code_action.go b/internal/server/code_action.go
 index d9e195f..83bb43a 100644
 --- a/internal/server/code_action.go
@@ -742,10 +1067,10 @@ index fe318ab..5cfa1b8 100644
  		Edit: *protocol.NewWorkspaceEdit(changes...),
  	})
 diff --git a/internal/server/definition.go b/internal/server/definition.go
-index bc02325..b8371ec 100644
+index bc02325..66eafe3 100644
 --- a/internal/server/definition.go
 +++ b/internal/server/definition.go
-@@ -35,8 +35,17 @@ func (s *server) Definition(ctx context.Context, params *protocol.DefinitionPara
+@@ -35,11 +35,26 @@ func (s *server) Definition(ctx context.Context, params *protocol.DefinitionPara
  	defer release()
  	switch kind := snapshot.FileKind(fh); kind {
  	case file.Tmpl:
@@ -763,7 +1088,16 @@ index bc02325..b8371ec 100644
  		return golang.Definition(ctx, snapshot, fh, params.Range)
  	case file.Asm:
  		return goasm.Definition(ctx, snapshot, fh, params.Range)
-@@ -58,7 +67,11 @@ func (s *server) TypeDefinition(ctx context.Context, params *protocol.TypeDefini
++	case file.Mod, file.Work: // semadex
++		locs, err := modDefinition(ctx, snapshot, fh, params.Range)
++		if err != nil && ctx.Err() == nil {
++			err = refusal(s, err)
++		}
++		return locs, err
+ 	default:
+ 		return nil, fmt.Errorf("can't find definitions for file type %s", kind)
+ 	}
+@@ -58,7 +73,11 @@ func (s *server) TypeDefinition(ctx context.Context, params *protocol.TypeDefini
  	defer release()
  	switch kind := snapshot.FileKind(fh); kind {
  	case file.Go:
@@ -812,7 +1146,7 @@ index 43217a9..d86b439 100644
  	defer done()
  
 diff --git a/internal/server/general.go b/internal/server/general.go
-index a50d700..0fa7a41 100644
+index a50d700..03bf3ae 100644
 --- a/internal/server/general.go
 +++ b/internal/server/general.go
 @@ -116,7 +116,7 @@ func (s *server) Initialize(ctx context.Context, params *protocol.ParamInitializ
@@ -832,6 +1166,14 @@ index a50d700..0fa7a41 100644
  					DidCreate: &protocol.FileOperationRegistrationOptions{
  						Filters: []protocol.FileOperationFilter{{
  							Scheme: "file",
+@@ -651,6 +652,7 @@ func (s *server) SetOptions(opts *settings.Options) {
+ }
+ 
+ func (s *server) newFolder(ctx context.Context, folder protocol.DocumentURI, name string, opts *settings.Options) (*cache.Folder, error) {
++	opts = withBazel(folder.Path(), opts) // semadex
+ 	env, err := cache.FetchGoEnv(ctx, folder, opts)
+ 	if err != nil {
+ 		return nil, err
 diff --git a/internal/server/hover.go b/internal/server/hover.go
 index 7c3284d..1221a00 100644
 --- a/internal/server/hover.go
@@ -891,10 +1233,10 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..6f1b2e3 100644
+index e12e915..fbd782e 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -26,14 +26,34 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -26,14 +26,37 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  	}
  	defer release()
  
@@ -908,8 +1250,11 @@ index e12e915..6f1b2e3 100644
  		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
  	}
  
-+	if err := noCRename(ctx, snapshot, fh, params.Range); err != nil {
-+		return nil, err
++	if changes, ok, err := cRename(ctx, snapshot, fh, params.Range, params.NewName); ok || err != nil {
++		if err != nil {
++			return nil, refusal(s, err)
++		}
++		return protocol.NewWorkspaceEdit(changes...), nil
 +	}
  	changes, err := golang.Rename(ctx, snapshot, fh, params.Range, params.NewName)
  	if err != nil {
@@ -929,7 +1274,7 @@ index e12e915..6f1b2e3 100644
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +73,22 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +76,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
@@ -946,8 +1291,11 @@ index e12e915..6f1b2e3 100644
  		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
  	}
  
-+	if err := noCRename(ctx, snapshot, fh, params.Range); err != nil {
-+		return nil, err
++	if name, err := cRenamable(ctx, snapshot, fh, params.Range); name != "" || err != nil {
++		if err != nil {
++			return nil, refusal(s, err)
++		}
++		return &protocol.PrepareRenamePlaceholder{Range: params.Range, Placeholder: name}, nil
 +	}
  	// Do not return errors here, as it adds clutter.
  	// Returning a nil result means there is not a valid rename.
@@ -976,7 +1324,7 @@ index 3109084..8d18368 100644
  	diagnostics   map[protocol.DocumentURI]*fileDiagnostics
  
 diff --git a/internal/server/symbols.go b/internal/server/symbols.go
-index 5806fa5..1579aaf 100644
+index 5806fa5..1f20319 100644
 --- a/internal/server/symbols.go
 +++ b/internal/server/symbols.go
 @@ -6,6 +6,7 @@ package server
@@ -987,7 +1335,7 @@ index 5806fa5..1579aaf 100644
  
  	"golang.org/x/tools/gopls/internal/file"
  	"golang.org/x/tools/gopls/internal/golang"
-@@ -29,6 +30,8 @@ func (s *server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
+@@ -29,8 +30,12 @@ func (s *server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
  	switch snapshot.FileKind(fh) {
  	case file.Tmpl:
  		docSymbols, err = template.DocumentSymbols(snapshot, fh)
@@ -995,7 +1343,11 @@ index 5806fa5..1579aaf 100644
 +		docSymbols = slices.DeleteFunc(docSymbols, func(s protocol.DocumentSymbol) bool { return s.Kind != protocol.Namespace })
  	case file.Go:
  		docSymbols, err = golang.DocumentSymbols(ctx, snapshot, fh)
++	case file.Mod, file.Work: // semadex
++		docSymbols, err = modSymbols(ctx, snapshot, fh)
  	default:
+ 		return nil, nil // empty result
+ 	}
 diff --git a/internal/server/text_synchronization.go b/internal/server/text_synchronization.go
 index 1ec1066..20db3f6 100644
 --- a/internal/server/text_synchronization.go
@@ -1066,6 +1418,37 @@ index 470239d..9c4c13c 100644
  		{analyzer: unusedparams.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedfunc.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedwrite.Analyzer, severity: protocol.SeverityInformation}, // uses go/ssa
+diff --git a/internal/settings/staticcheck.go b/internal/settings/staticcheck.go
+index c5cfc0a..0af15b1 100644
+--- a/internal/settings/staticcheck.go
++++ b/internal/settings/staticcheck.go
+@@ -205,6 +205,9 @@ func staticcheckAnalyzers() (res []*Analyzer) {
+ 		panic("sa1000.Requires[0] is not buildir")
+ 	}
+ 
++	// Those that are errors to Staticcheck but of which the program may run as it should.
++	doubtful := map[string]bool{"SA1011": true, "SA1023": true, "SA1032": true, "SA2002": true, "SA3001": true}
++
+ 	add := func(a *lint.Analyzer, dflt bool) {
+ 		// Assert that no analyzer that requires "buildir",
+ 		// even indirectly, is enabled by default.
+@@ -220,11 +223,15 @@ func staticcheckAnalyzers() (res []*Analyzer) {
+ 			}
+ 			visit(a.Analyzer)
+ 		}
++		severity := mapSeverity(a.Doc.Severity)
++		if doubtful[a.Analyzer.Name] {
++			severity = protocol.SeverityWarning
++		}
+ 		res = append(res, &Analyzer{
+ 			analyzer:    a.Analyzer,
+ 			staticcheck: a.Doc,
+ 			nonDefault:  !dflt,
+-			severity:    mapSeverity(a.Doc.Severity),
++			severity:    severity,
+ 		})
+ 	}
+ 
 diff --git a/internal/util/asm/parse.go b/internal/util/asm/parse.go
 index 8758f3f..e0e8abd 100644
 --- a/internal/util/asm/parse.go
@@ -1079,3 +1462,41 @@ index 8758f3f..e0e8abd 100644
  		pos := 0
  		for _, word := range words {
  			// Find actual position of word within line.
+diff --git a/internal/util/typesutil/typesutil.go b/internal/util/typesutil/typesutil.go
+index c8257e3..f781a97 100644
+--- a/internal/util/typesutil/typesutil.go
++++ b/internal/util/typesutil/typesutil.go
+@@ -56,6 +56,9 @@ func FromContext(info *types.Info, cur inspector.Cursor) types.Type {
+ 			// e.g. the nil tuple of a call to a void function
+ 			return anyType
+ 		}
++		if t == types.Typ[types.UntypedNil] {
++			return anyType // nil has no type to write
++		}
+ 		if t != nil && !containsInvalid(t) {
+ 			return types.Default(t)
+ 		} else {
+diff --git a/main.go b/main.go
+index 4343652..ed023cc 100644
+--- a/main.go
++++ b/main.go
+@@ -11,7 +11,6 @@
+ package main
+ 
+ import (
+-	"golang.org/x/telemetry"
+ 	"golang.org/x/tools/gopls/internal/cmd"
+ 	versionpkg "golang.org/x/tools/gopls/internal/version"
+ )
+@@ -21,10 +20,7 @@ var version = "" // if set by the linker, overrides the gopls version
+ func main() {
+ 	versionpkg.VersionOverride = version
+ 
+-	telemetry.Start(telemetry.Config{
+-		ReportCrashes: true,
+-		Upload:        true,
+-	})
++	// semadex: no telemetry. gopls starts a second process for it, with 30 MB of its own.
+ 
+ 	cmd.Main()
+ }

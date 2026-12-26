@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/fatih/gomodifytags/modifytags"
 	"golang.org/x/tools/go/ast/edge"
@@ -48,7 +49,8 @@ func (r SemadexRefactoring) Title() string { return r.title }
 
 // ChangesUses reports whether the refactoring changes the uses of a declaration wherever they are.
 func (r SemadexRefactoring) ChangesUses() bool {
-	return r.Op == opSignature || r.Op == opInlineAll || r.Op == opMove
+	return r.Op == opSignature || r.Op == opInlineAll || r.Op == opMove ||
+		r.Op == opToMethod || r.Op == opToFunction || r.Op == opParameters || r.Op == opEncapsulate
 }
 
 // Elsewhere returns the refactoring for a snapshot with another folder, from which it would read paths.
@@ -74,6 +76,13 @@ const (
 	opMove       = "refactor.move.moveDeclaration"
 	opAddTags    = "refactor.rewrite.addTags"
 	opRemoveTags = "refactor.rewrite.removeTags"
+
+	opAddTest     = "refactor.rewrite.addTest"
+	opToMethod    = "refactor.rewrite.toMethod"
+	opToFunction  = "refactor.rewrite.toFunction"
+	opParameters  = "refactor.rewrite.parameterStruct"
+	opParameter   = "refactor.extract.parameter"
+	opEncapsulate = "refactor.rewrite.encapsulate"
 )
 
 // declarationAt returns the name declared at a range. Whole lines count as the declaration that
@@ -146,6 +155,28 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 			add(opSignature, loc, d.signatureText(), "Change signature of %s; give new parameters and results a value for existing code, as in `(id int, ctx context.Context = context.TODO()) (string, error = nil)`", id.Name)
 			if cur.ParentEdgeKind() == edge.FuncDecl_Name && d.body != nil {
 				plain(opInlineAll, "Inline every call of %s and delete it")
+				if testable(f, d.obj) {
+					plain(opAddTest, "Write a test for %s, with a table for its cases")
+				}
+				if named, ok := firstOwn(f, d); ok {
+					out = append(out, SemadexRefactoring{opToMethod, loc, nil, fmt.Sprintf("Make %s a method of %s", id.Name, named.Obj().Name())})
+				}
+				if recv := d.obj.Signature().Recv(); recv != nil {
+					if _, ok := ownType(f, recv.Type()); ok {
+						plain(opToFunction, "Make %s a function, with the receiver as its first parameter")
+					}
+				}
+				if names := structured(d, oldSlots(f, d.typ.Params)); len(names) > 1 {
+					add(opParameters, loc, structName(d)+": "+strings.Join(names, ", "), "Put parameters of %s into a struct, as in `Options: price, count`", id.Name)
+				}
+			}
+		}
+		if _, _, ok := encapsulated(f, cur, id); ok && (!id.IsExported() || cur.Parent().Node().(*ast.Field).Tag == nil) {
+			get := withFirst(id.Name, unicode.ToUpper)
+			if id.IsExported() {
+				add(opEncapsulate, loc, get+", Set"+get, "Hide the field %s behind a getter and a setter, everywhere", id.Name)
+			} else {
+				add(opEncapsulate, loc, get+", Set"+get, "Generate a getter and a setter for %s; give one name for only a getter", id.Name)
 			}
 		}
 		if deletable(f, cur, obj) {
@@ -186,6 +217,13 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 		} else {
 			add(opFunction, loc, "newFunction", "Extract function")
 		}
+	}
+	if d, e, ok := f.value(start, end); ok {
+		name, _ := varNameForType(types.Default(f.pkg.TypesInfo().TypeOf(e)))
+		if name == "" || len(name) == 1 || name == "err" {
+			name = "param"
+		}
+		add(opParameter, protocol.Location{URI: fh.URI(), Range: rng}, name, "Make this value a parameter of %s; every call passes what is here now", d.name.Name)
 	}
 	f.statementRefactorings(start, end, func(op, param, title string) {
 		r := SemadexRefactoring{Op: op, Loc: protocol.Location{URI: fh.URI(), Range: rng}, title: title}
@@ -246,6 +284,16 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 			return c.extractType(f, cur, e, param)
 		}
 		return c.extractExpression(f, cur, e, param)
+	case opParameter:
+		f, err := c.file(fh.URI())
+		if err != nil {
+			return nil, err
+		}
+		start, end, err := f.pgf.RangePos(r.Loc.Range)
+		if err != nil {
+			return nil, err
+		}
+		return c.introduceParameter(f, start, end, param)
 	case opHandle, opSurround, opUnwrap:
 		f, err := c.file(fh.URI())
 		if err != nil {
@@ -266,6 +314,8 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 			return c.unwrap(f, cur)
 		}
 		return c.handleError(f, cur, param)
+	case opAddTest:
+		return c.addTest(fh, r.Loc)
 	case opSignature:
 		return SemadexChangeSignature(ctx, snapshot, r.Loc, param)
 	case opMove:
@@ -315,6 +365,24 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 		return c.delete(f, cur, id)
 	case opInlineAll:
 		return c.inlineAll(f, cur, id)
+	case opEncapsulate:
+		return c.encapsulate(f, cur, id, param)
+	case opToMethod, opToFunction, opParameters:
+		loc, err := f.pgf.NodeLocation(id)
+		if err != nil {
+			return nil, err
+		}
+		d, ok := funcDeclAt(f, loc.Range)
+		if !ok || d.body == nil {
+			return nil, fmt.Errorf("`%s` is not a function with a body", id.Name)
+		}
+		switch r.Op {
+		case opToMethod:
+			return c.toMethod(f, d)
+		case opToFunction:
+			return c.toFunction(f, cur, d)
+		}
+		return c.parameterStruct(f, cur, d, param)
 	case opInterface:
 		return c.extractInterface(f, cur, id, param)
 	case opNew:

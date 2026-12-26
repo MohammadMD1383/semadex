@@ -32,6 +32,14 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_dependencies.go`, `server/semadex_dependencies.go` | `run dependencies` |
 | `golang/semadex_template.go`, `server/semadex_template.go` | Templates. It follows `*template.Template` values through the program to learn which files make up a set and what type of data each gets. What it can't follow gives no error. |
 | `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. For those the compiler only looks for errors, and what it said is remembered until a file changes. |
+| `golang/semadex_c_rename.go` | Renames and uses of C names, word by word in C code and through the types that cgo writes in Go |
+| `golang/semadex_convert.go` | Function to method and back, parameters into a struct, a value to a parameter, getter and setter |
+| `golang/semadex_fixes.go` | More quick fixes for compile errors |
+| `golang/semadex_addtest.go` | A test for a function: picks types for type parameters, and the file |
+| `golang/semadex_builtin.go` | Lets `doc` and others name what the language has built in |
+| `server/semadex_profile.go` | `run profile`: builds with an extra file that writes the profiles, and reads them |
+| `server/semadex_modfile.go` | Outline and definitions in `go.mod` and `go.work` |
+| `server/semadex_bazel.go`, `cache/semadex_bazel.go` | Finds projects that only Bazel can list, and asks rules_go's driver for programs too, which `./...` leaves out |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
 | `golang/semadex_inline.go` | Inlining a variable takes the variable away with its only use, and refuses where that changes what happens |

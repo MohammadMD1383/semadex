@@ -260,6 +260,7 @@ type (
 		bound           map[string]expression // what the parameters of the functions around it are
 		test            bool                  // whether it may fail on purpose
 		works           bool                  // whether the test says that it must not fail
+		mixed           bool                  // whether another text may be the one that gets the data
 	}
 	templates struct {
 		ctx        context.Context
@@ -537,6 +538,24 @@ func parameter(x expression) (*types.Func, int, bool) {
 	return nil, 0, false
 }
 
+// enclosing returns the function that an expression is in.
+func enclosing(x expression) *types.Func {
+	if x.e == nil {
+		return nil
+	}
+	pgf, err := x.pkg.FileEnclosing(x.e.Pos())
+	if err != nil {
+		return nil
+	}
+	for _, d := range pgf.File.Decls {
+		if d, ok := d.(*ast.FuncDecl); ok && d.Pos() <= x.e.Pos() && x.e.Pos() < d.End() {
+			f, _ := x.pkg.TypesInfo().Defs[d.Name].(*types.Func)
+			return f
+		}
+	}
+	return nil
+}
+
 // wrappers returns the packages with functions that execute a template with their parameters, or
 // that take one.
 func (a *templates) wrappers() map[metadata.PackagePath]bool {
@@ -573,6 +592,10 @@ func (a *templates) expand() (out []execution) {
 			a.set(x.set)
 			if f = a.unbound; f != nil {
 				pkg = a.seenFrom
+				// Of several texts for a function that only makes the template, the one executed isn't known.
+				if len(a.calls[a.at(pkg, f)]) > 1 && enclosing(x.set) != f {
+					x.works, x.mixed = false, true
+				}
 			}
 			a.bound = nil
 		}
@@ -643,6 +666,7 @@ type (
 		allFuncs    bool // whether no function is missing
 		complete    bool // whether no template is missing
 		mixed       bool // whether these are several sets, one of which is used at a time
+		several     bool // whether not all texts may be parsed
 		left, right string
 		current     map[string]expression // names of the template itself, with where they are written
 	}
@@ -662,6 +686,7 @@ func (s *templateSet) add(o *templateSet) {
 	s.allFuncs = s.allFuncs && o.allFuncs
 	s.complete = s.complete && o.complete
 	s.mixed = s.mixed || o.mixed
+	s.several = s.several || o.several
 	if o.left != "" {
 		s.left = o.left
 	}
@@ -728,7 +753,9 @@ func (a *templates) set(x expression) *templateSet {
 			}
 			s.left, s.right = l, r
 		case "Parse":
-			for _, o := range a.options(arg(0)) {
+			texts := a.options(arg(0))
+			s.several = s.several || len(texts) > 1
+			for _, o := range texts {
 				src, ok := a.source(o)
 				if !ok {
 					s.complete = false
@@ -835,7 +862,7 @@ func (a *templates) union(k string, s *templateSet) *templateSet {
 	}
 	a.visited[k] = true
 	defer delete(a.visited, k)
-	known := false
+	known, with := false, 0
 	for i, xs := range [][]expression{a.values[k], a.changes[k]} {
 		for _, x := range xs {
 			if id, ok := ast.Unparen(x.e).(*ast.Ident); ok && id.Name == "nil" {
@@ -845,6 +872,9 @@ func (a *templates) union(k string, s *templateSet) *templateSet {
 			s.add(o)
 			if i == 0 {
 				known = true
+				if len(o.sources) > 0 {
+					with++
+				}
 				for n, x := range o.current {
 					s.current[n] = x
 				}
@@ -854,6 +884,7 @@ func (a *templates) union(k string, s *templateSet) *templateSet {
 	if !known {
 		s.allFuncs, s.complete = false, false
 	}
+	s.several = s.several || with > 1
 	return s
 }
 
@@ -1419,7 +1450,7 @@ func (a *templates) execute() {
 				names[n] = x.name
 			}
 		}
-		w := &walker{a: a, set: s, trees: trees, test: x.test, works: x.works, visited: make(map[string]bool)}
+		w := &walker{a: a, set: s, trees: trees, test: x.test, works: x.works, mixed: x.mixed, visited: make(map[string]bool)}
 		for n, e := range names {
 			for _, t := range trees[n] {
 				if e.e != nil && x.name.e != nil {
@@ -1480,7 +1511,8 @@ func (a *templates) parse(src *source, s *templateSet, x execution) ([]*tree, bo
 	p.Mode = parse.SkipFuncCheck
 	set := make(map[string]*parse.Tree)
 	if _, err := p.Parse(src.text, left, right, set); err != nil {
-		if x.test || isTest(src.uri) && !x.works {
+		// If it is one of several texts, which one has to work is not known.
+		if x.test || isTest(src.uri) && (!x.works || s.mixed || s.several) {
 			return nil, false
 		}
 		// template: name:12: message

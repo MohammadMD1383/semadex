@@ -68,12 +68,42 @@ func init() {
 // ReleaseWhenIdle gives free memory back to the system once no message came for a while.
 func ReleaseWhenIdle(next jsonrpc2.Handler) jsonrpc2.Handler {
 	idle := time.AfterFunc(idleAfter, debug.FreeOSMemory)
-	return func(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) error {
+	return func(ctx context.Context, reply jsonrpc2.Replier, req jsonrpc2.Request) (returned error) {
 		idle.Reset(idleAfter)
+		replied := false
+		if _, ok := req.(*jsonrpc2.Call); ok {
+			// A mistake here fails this question, not the engine with all it has loaded. Notifications change
+			// what it knows, so after a failure there it has to start again.
+			defer func() {
+				if r := recover(); r != nil {
+					if replied {
+						panic(r)
+					}
+					fmt.Fprintf(os.Stderr, "panic in %s: %v\n%s\n", req.Method(), r, debug.Stack())
+					returned = reply(ctx, nil, jsonrpc2.NewError(-32603, fmt.Sprintf("the Go engine has a bug that shows here: %v, at %s", r, failedAt())))
+				}
+			}()
+		}
 		return next(ctx, func(ctx context.Context, result any, err error) error {
 			idle.Reset(idleAfter)
+			replied = true
 			return reply(ctx, result, err)
 		}, req)
+	}
+}
+
+// failedAt returns the function and line that a panic comes from.
+func failedAt() string {
+	pcs := make([]uintptr, 50)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	for {
+		f, more := frames.Next()
+		if !strings.HasPrefix(f.Function, "runtime.") && f.Function != "" {
+			return fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+		}
+		if !more {
+			return "an unknown place"
+		}
 	}
 }
 
