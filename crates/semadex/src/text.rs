@@ -228,6 +228,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn of_a_very_long_line_only_a_part_is_shown() {
+        assert_eq!(around("  short line ", 3), "short line");
+        let long = format!("{}name{}", "a;".repeat(500), "b;".repeat(500));
+        let shown = around(&long, 1001);
+        assert!(shown.starts_with("… a;") && shown.contains("a;nameb;") && shown.ends_with(" …") && shown.chars().count() < 310, "{shown}");
+        assert_eq!(around(&long.replace('b', "é"), 1001).chars().count(), shown.chars().count());
+        assert!(around(&long, 1).starts_with("a;a;"));
+        assert_eq!(narrow(&format!("ab\n{}", "é".repeat(1001))), format!("ab\n{} … (1 more characters)", "é".repeat(1000)));
+    }
+
+    #[test]
     fn code_put_in_belongs_to_what_is_around_it() {
         let content = "def f():\n    a = 1\n\ndef g():\n    return 2\n";
         assert_eq!(super::indent_at(content, 9), "    ");

@@ -1076,10 +1076,13 @@ impl Workspace {
             let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
             let mut all = Vec::new();
             collect(&tree, "", &mut all);
+            let mut at: HashMap<(u64, u64), Vec<&_>> = HashMap::new();
+            for m in &all {
+                at.entry((m.at["line"].as_u64().unwrap_or(0), m.at["character"].as_u64().unwrap_or(0))).or_default().push(m);
+            }
             for h in hits.iter_mut().filter(|h| h.place.path == *path) {
-                let found = all.iter().find(|m| {
-                    last_part(&m.name) == h.name && m.at["line"] == json!(h.place.line) && m.at["character"] == json!(h.place.character)
-                });
+                let here = at.get(&(h.place.line as u64, h.place.character as u64)).into_iter().flatten();
+                let found = here.copied().find(|m| last_part(&m.name) == h.name);
                 let Some(m) = found else { continue };
                 h.kind = m.kind;
                 // The parameters are in the name or in the detail, by engine.
