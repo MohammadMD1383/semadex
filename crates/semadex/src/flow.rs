@@ -35,9 +35,21 @@ const SAME: &[&str] = &[
 ];
 /// What only wraps the value it is given.
 const WRAPS: &[&str] = &["Some", "Ok", "Err", "Box", "Arc", "Rc", "requireNotNull", "checkNotNull", "requireNonNull"];
+/// What gives the elements of a list one by one.
+const ITERATES: &[&str] = &["iter", "iter_mut", "into_iter"];
 const CONSTRUCTORS: &[&str] = &["constructor", "__init__", "__construct"];
 const FUNCTION: &[&str] = &["fun", "fn", "func", "function", "def"];
 const NONE: usize = usize::MAX;
+
+/// How a pattern gets from a value to a part of it.
+enum Taking {
+    /// `Some(x)`
+    Whole,
+    /// `(a, b)`
+    Nth(usize),
+    /// A field, or the content of an own type.
+    Part,
+}
 
 struct Source {
     path: PathBuf,
@@ -73,6 +85,8 @@ enum Fate {
     /// Result of the function with this name, or this one of several.
     Returned(usize, Option<usize>),
     End(&'static str),
+    /// Patterns take it apart, or its elements one by one, and these names stand for what they find.
+    Taken(&'static str, Vec<usize>),
     /// One of its members is used, or it is tested.
     Read,
 }
@@ -530,6 +544,9 @@ impl Source {
         }
         if self.w(a) == "(" && self.mate[a] != NONE {
             if self.mate[a] == b - 1 {
+                if self.ext == "rs" && self.list(a).len() > 1 {
+                    return out.push(Part::End(a..b, "several values"));
+                }
                 return self.split(a + 1..b - 1, out, depth + 1);
             }
             // `(Cart) x`
@@ -662,6 +679,9 @@ impl Source {
                 }
                 from = e + 1;
             }
+            if let Some(one) = which.and_then(|n| self.nth(all.first()?.clone(), n)).filter(|_| self.ext == "rs") {
+                return self.split(one, &mut out, 0);
+            }
             match which.filter(|_| all.len() > 1) {
                 Some(n) => all.get(n).cloned().into_iter().for_each(|r| self.split(r, &mut out, 0)),
                 None if all.len() > 1 => out.push(Part::End(r, "several values")),
@@ -699,7 +719,10 @@ impl Source {
             }
         }
         if self.ext == "rs" {
-            self.last(i, &mut out, 0);
+            match which.and_then(|n| self.nth(self.last_statement(i)?, n)) {
+                Some(one) => self.split(one, &mut out, 0),
+                None => self.last(i, &mut out, 0),
+            }
         }
         Some(out)
     }
@@ -707,6 +730,9 @@ impl Source {
     /// The value given to a name here: the range of it, and which of several it is.
     fn value(&self, name: usize) -> Option<std::result::Result<Given, &'static str>> {
         let mut i = name + 1;
+        if self.ext == "rs" && let Some(v) = self.taken(name) {
+            return Some(v);
+        }
         // `for (Item i : items)`, `for i in items`
         let start = self.begin(name);
         if matches!(self.w(start), "for" | "foreach") || (self.outer[name] != NONE && matches!(self.w(self.outer[name].wrapping_sub(1)), "for" | "foreach")) {
@@ -763,6 +789,192 @@ impl Source {
         }
     }
 
+    /// Rust: what a name in a pattern stands for, or a field that is written without its value.
+    fn taken(&self, name: usize) -> Option<std::result::Result<Given, &'static str>> {
+        if self.shorthand(name) {
+            return Some(Ok((name..name + 1, None)));
+        }
+        let (mut value, path) = self.pattern_value(name)?;
+        // `let x = 5` is the same in all languages.
+        if path.is_empty() && self.w(value.start - 1) == "=" {
+            return None;
+        }
+        let mut which = None;
+        for step in path {
+            match step {
+                Taking::Whole => {}
+                Taking::Part => return Some(Err("part of another value")),
+                Taking::Nth(n) => match self.nth(value.clone(), n) {
+                    Some(r) => value = r,
+                    None if which.is_none() => which = Some(n),
+                    None => return Some(Err("part of another value")),
+                },
+            }
+        }
+        Some(Ok((value, which)))
+    }
+
+    /// Rust: `Order { price }`
+    fn shorthand(&self, name: usize) -> bool {
+        let o = self.outer[name];
+        self.ext == "rs"
+            && o != NONE
+            && self.w(o) == "{"
+            && matches!(self.w(name - 1), "{" | ",")
+            && matches!(self.w(name + 1), "}" | ",")
+            && self.is_literal(o)
+            && self.pattern_value(name).is_none()
+    }
+
+    /// Rust: the variable or parameter that `Order { price }` takes, which engines answer with the field.
+    fn local(&self, name: usize) -> Option<usize> {
+        let word = self.w(name);
+        for i in (0..name).rev().filter(|i| self.outer[*i] == NONE || self.mate[self.outer[*i]] > name || self.w(self.outer[*i]) != "{") {
+            if self.w(i) == word && !self.member_sign(i.wrapping_sub(1)) && (self.pattern_value(i).is_some() || self.w(i - 1) == "|" || (self.outer[i] != NONE && self.called(self.outer[i]).is_some_and(|f| self.is_function(f)) && self.w(i + 1) == ":")) {
+                return Some(i);
+            }
+            if FUNCTION.contains(&self.w(i)) && self.outer[i] != self.outer[name] {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Of a name in a pattern, the value the pattern is held against, and the way from there to the name.
+    fn pattern_value(&self, name: usize) -> Option<(Range<usize>, Vec<Taking>)> {
+        if self.w(name.wrapping_sub(1)) == "::" || matches!(self.w(name + 1), "::" | "(" | "{" | "!" | ".") || !self.w(name).starts_with(|c: char| c.is_lowercase() || c == '_') {
+            return None;
+        }
+        let (mut p, mut path) = (name, Vec::new());
+        loop {
+            let o = self.outer[p];
+            let mut i = if self.mate[p] != NONE && self.mate[p] > p { self.mate[p] + 1 } else { p + 1 };
+            // Behind the pattern, at the same level.
+            while i < self.all.len() && !matches!(self.w(i), "=" | "=>" | "in" | "if" | "," | ";" | "}" | ")" | "]" | "." | "+" | "-" | "*" | "/" | "?") {
+                i = if matches!(self.w(i), "(" | "[" | "{") && self.mate[i] != NONE { self.mate[i] + 1 } else { i + 1 };
+            }
+            let before = |words: &[&str]| {
+                let mut b = p;
+                while b > 0 && !matches!(self.w(b - 1), ";" | "{" | "}" | "," | "(" | "=" | "=>") {
+                    b = if matches!(self.w(b - 1), ")" | "]") && self.mate[b - 1] != NONE { self.mate[b - 1] } else { b - 1 };
+                    if words.contains(&self.w(b)) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let value = match self.w(i) {
+                "=" if before(&["let"]) => {
+                    // `if let a = b {`, `let a = b else {`
+                    let open = (i + 1..self.end(i + 1)).find(|x| self.outer[*x] == self.outer[i] && (self.w(*x) == "else" || self.w(*x) == "&&" || (self.w(*x) == "{" && self.conditional(i))));
+                    Some(i + 1..open.unwrap_or_else(|| self.end(i + 1)))
+                }
+                "in" if before(&["for"]) => {
+                    let mut end = (i + 1..self.all.len()).find(|x| self.w(*x) == "{" && self.outer[*x] == self.outer[i])?;
+                    if end > i + 5 && self.w(end - 1) == ")" && ITERATES.contains(&self.w(end - 3)) && self.w(end - 4) == "." {
+                        end -= 4;
+                    }
+                    Some(i + 1..end)
+                }
+                "=>" | "if" if o != NONE && self.w(o) == "{" => {
+                    let word = self.match_of(o)?;
+                    Some(word + 1..o)
+                }
+                _ => None,
+            };
+            if let Some(v) = value {
+                path.reverse();
+                return Some((v, path));
+            }
+            if o == NONE || !matches!(self.w(o), "(" | "[" | "{") || self.mate[o] == NONE {
+                return None;
+            }
+            path.push(match self.w(o) {
+                "(" if matches!(self.w(o.wrapping_sub(1)), "Some" | "Ok") => Taking::Whole,
+                "(" if !self.name(o.wrapping_sub(1)) => match self.list(o) {
+                    all if all.len() > 1 => Taking::Nth(all.iter().position(|r| r.contains(&p))?),
+                    _ => Taking::Whole,
+                },
+                _ => Taking::Part,
+            });
+            p = o;
+        }
+    }
+
+    /// Whether the `=` belongs to `if let` or `while let`.
+    fn conditional(&self, is: usize) -> bool {
+        let mut b = is;
+        while b > 0 && !matches!(self.w(b - 1), ";" | "{" | "}" | "," | "=>") {
+            b = if matches!(self.w(b - 1), ")" | "]") && self.mate[b - 1] != NONE { self.mate[b - 1] } else { b - 1 };
+            if self.w(b) == "let" {
+                return matches!(self.w(b.wrapping_sub(1)), "if" | "while" | "&&");
+            }
+        }
+        false
+    }
+
+    /// The `match` whose arms a brace holds.
+    fn match_of(&self, brace: usize) -> Option<usize> {
+        let mut b = brace;
+        while b > 0 && !matches!(self.w(b - 1), ";" | "{" | "}" | "," | "=" | "=>" | "(" | "[") {
+            b = if matches!(self.w(b - 1), ")" | "]") && self.mate[b - 1] != NONE { self.mate[b - 1] } else { b - 1 };
+            if self.w(b) == "match" {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Of `(a, b)`, also in `Some` or `Ok`, one.
+    fn nth(&self, r: Range<usize>, n: usize) -> Option<Range<usize>> {
+        let mut r = r;
+        while r.start < r.end && (self.w(r.start) == "&" || (matches!(self.w(r.start), "Some" | "Ok") && self.w(r.start + 1) == "(")) {
+            r = if self.w(r.start) == "&" { r.start + 1..r.end } else if self.mate[r.start + 1] + 1 == r.end { r.start + 2..r.end - 1 } else { return None };
+        }
+        if r.start >= r.end || self.w(r.start) != "(" || self.mate[r.start] == NONE || self.mate[r.start] + 1 != r.end {
+            return None;
+        }
+        let all = self.list(r.start);
+        all.get(n).filter(|_| all.len() > 1).cloned()
+    }
+
+    /// Rust: the name that a pattern gives the value, or one of several.
+    fn bound(&self, r: Range<usize>, which: Option<usize>) -> Option<usize> {
+        let (mut a, b) = (r.start, r.end);
+        while a < b && matches!(self.w(a), "if" | "while" | "let" | "for" | "mut" | "ref" | "&" | "&&" | "|") {
+            a += 1;
+        }
+        let o = if matches!(self.w(a), "Some" | "Ok") { a + 1 } else { a };
+        if a >= b || self.w(o) != "(" || self.mate[o] == NONE {
+            let plain = self.name(a) && self.w(a).starts_with(char::is_lowercase) && (a + 1 == b || self.w(a + 1) == "if" || self.w(a + 1) == "@");
+            return plain.then_some(a);
+        }
+        let all = self.list(o);
+        match (&all[..], which) {
+            ([one], _) => self.bound(one.clone(), which),
+            (_, Some(n)) if o == a => self.bound(all.get(n)?.clone(), None),
+            _ => None,
+        }
+    }
+
+    /// Rust: the names that the arms of a `match` give the value.
+    fn bound_by_arms(&self, brace: usize, which: Option<usize>) -> Vec<usize> {
+        let (mut out, mut from, mut i) = (Vec::new(), brace + 1, brace + 1);
+        while i < self.mate[brace] {
+            if self.w(i) == "=>" {
+                out.extend(self.bound(from..i, which));
+                i = if self.w(i + 1) == "{" && self.mate[i + 1] != NONE { self.mate[i + 1] + 1 } else { self.end(i + 1) };
+                if self.w(i) == "," {
+                    i += 1;
+                }
+                from = i;
+            } else {
+                i = if matches!(self.w(i), "(" | "[" | "{") && self.mate[i] != NONE { self.mate[i] + 1 } else { i + 1 };
+            }
+        }
+        out
+    }
+
     /// Whether a `{` holds the fields of an object, and not statements.
     fn is_literal(&self, brace: usize) -> bool {
         let start = self.begin(brace);
@@ -778,6 +990,7 @@ impl Source {
 
     /// What happens to the value whose last token before `after` is a use of a name.
     fn fate(&self, name: usize, after: usize, which: Option<usize>) -> Fate {
+        let mut which = which;
         if self.kind(name) == Some(Kind::Constant) {
             return Fate::End("put into a text");
         }
@@ -800,6 +1013,8 @@ impl Source {
             if self.member_sign(b) {
                 match self.call_bracket(b + 1).filter(|_| SAME.contains(&self.w(b + 1))) {
                     Some(o) => b = self.mate[o] + 1,
+                    // `for x in list.iter() {`
+                    None if self.ext == "rs" && ITERATES.contains(&self.w(b + 1)) && self.w(b + 2) == "(" && self.w(b + 4) == "{" && self.begins_with(a, "in") => b += 4,
                     None => return Fate::Read,
                 }
                 continue;
@@ -829,7 +1044,15 @@ impl Source {
                 let several = (next == "," || index > 0).then_some(index);
                 return self.function_around(start).map_or(Fate::End("the result of a lambda"), |f| Fate::Returned(f, several.or(which)));
             }
-            let ends = matches!(next, "" | ";" | "," | ")" | "]" | "}") || (self.begins(b) && next != "{");
+            if self.ext == "rs" && next == "{" && self.outer[a] == self.outer[b] {
+                match prev {
+                    "match" => return Fate::Taken("matched as", self.bound_by_arms(b, which)),
+                    "in" => return Fate::Taken("each element is", self.pattern_before(a - 1, "for").and_then(|r| self.bound(r, None)).into_iter().collect()),
+                    "=" => return Fate::Taken("matched as", self.pattern_before(a - 1, "let").and_then(|r| self.bound(r, which)).into_iter().collect()),
+                    _ => {}
+                }
+            }
+            let ends = matches!(next, "" | ";" | "," | ")" | "]" | "}") || (self.begins(b) && next != "{") || (self.ext == "rs" && next == "else" && prev == "=");
             // The arm of a `match` or `when`.
             if ends && prev == if self.ext == "rs" { "=>" } else { "->" } && self.is(&["rs", "kt", "kts"]) && self.outer[a] != NONE {
                 match self.choice(self.outer[a]) {
@@ -847,7 +1070,7 @@ impl Source {
                 }
             }
             // Either way of a branch.
-            let either = matches!(prev, "??" | "?:" | "else") || (prev == "||" && self.js()) || matches!(next, "??" | "?:" | "else") || (next == "||" && self.js());
+            let either = matches!(prev, "??" | "?:" | "else") || (prev == "||" && self.js()) || (matches!(next, "??" | "?:" | "else") && !ends) || (next == "||" && self.js());
             let ternary = !self.is(&["kt", "kts", "rs", "go", "py"]) && (prev == "?" || (prev == ":" && self.has_question(a)));
             if either || ternary {
                 let from = self.value_start(a);
@@ -882,6 +1105,12 @@ impl Source {
                 let Some(callee) = self.called(o) else {
                     return match self.w(o.wrapping_sub(1)) {
                         ")" | "]" => Fate::End("passed to a function value"),
+                        // `(a, b)`
+                        _ if self.ext == "rs" && which.is_none() => {
+                            which = self.list(o).iter().position(|r| r.contains(&a));
+                            (a, b) = (o, self.mate[o] + 1);
+                            continue;
+                        }
                         _ if self.kind(o.wrapping_sub(1)) == Some(Kind::Keyword) => Fate::Read,
                         _ => Fate::End("part of another value"),
                     };
@@ -936,6 +1165,18 @@ impl Source {
         Fate::Read
     }
 
+    /// Whether this word stands before a value, behind signs like `&`.
+    fn begins_with(&self, a: usize, word: &str) -> bool {
+        (0..a).rev().map(|i| self.w(i)).find(|w| !matches!(*w, "&" | "mut" | "*")) == Some(word)
+    }
+
+    /// The pattern between a word and the sign behind it.
+    fn pattern_before(&self, sign: usize, word: &str) -> Option<Range<usize>> {
+        let from = (0..sign).rev().take_while(|i| !matches!(self.w(*i), ";" | "}")).find(|i| self.w(*i) == word)?;
+        let colon = (from..sign).find(|i| self.w(*i) == ":" && self.outer[*i] == self.outer[from]);
+        Some(from + 1..colon.unwrap_or(sign))
+    }
+
     /// The `if` or `match` around a block or a branch, as an expression.
     fn choice(&self, brace: usize) -> Option<(usize, usize)> {
         let start = self.value_start(brace);
@@ -963,6 +1204,9 @@ impl Source {
 
     /// What is on the left of an `=`.
     fn target(&self, is: usize, which: Option<usize>) -> Fate {
+        if self.ext == "rs" && let Some(r) = self.pattern_before(is, "let") && self.outer[r.start] == self.outer[is] && self.w(r.start) != "mut" && !self.name(r.start) | (self.w(r.start + 1) == "(") {
+            return self.bound(r, which).map_or(Fate::End("taken apart"), Fate::Assigned);
+        }
         let start = self.begin(is);
         let top = |i: &usize| self.outer[*i] == self.outer[is];
         if self.is(&["kt", "kts"]) && (start..is).filter(top).any(|i| self.w(i) == "fun") {
@@ -1202,6 +1446,8 @@ impl<'a> Flow<'a> {
         }
         if let Some((function, index)) = self.parameter_of(at) {
             self.arguments(under, at, function, index, todo)?;
+        } else if s.ext == "rs" && matches!(s.w(at.1.wrapping_sub(1)), "|" | ",") && (at.1..s.all.len()).find(|i| matches!(s.w(*i), "|" | "=" | ";" | "{" | "=>")).is_some_and(|i| s.w(i) == "|") && s.pattern_value(at.1).is_none() {
+            self.step(under, at, "a parameter of a closure", Some(s.w(at.1).to_owned()));
         } else if s.outer[at.1] != NONE && s.w(s.outer[at.1]) == "(" && s.mate[s.outer[at.1]] != NONE && s.w(s.mate[s.outer[at.1]] + 1) == "=>" {
             self.step(under, at, "a parameter of a lambda", Some(s.w(at.1).to_owned()));
         }
@@ -1213,6 +1459,19 @@ impl<'a> Flow<'a> {
             let o = there.outer[p.1];
             // `f(name = value)` was found with the calls.
             if parameter && p != at && o != NONE && there.w(o) == "(" && there.called(o).is_some_and(|f| !there.is_function(f)) {
+                continue;
+            }
+            if there.shorthand(p.1) {
+                let Some(local) = there.local(p.1) else { continue };
+                if (p.0, local) != at
+                    && let Some(n) = self.step(under, p, format!("assigned from {}", there.w(local)), None)
+                {
+                    if self.seen.insert((p.0, local, true)) {
+                        todo.push_back((n, Todo::Values(p.0, local, None)));
+                    } else if !self.steps[n].how.ends_with(ABOVE) {
+                        self.steps[n].how += ABOVE;
+                    }
+                }
                 continue;
             }
             match there.value(p.1) {
@@ -1232,7 +1491,12 @@ impl<'a> Flow<'a> {
                 }
                 Some(Ok((r, which))) => {
                     // The default of a parameter.
-                    let how = if p == at && parameter { "default" } else { "assigned" };
+                    let how = match there.w(r.start.wrapping_sub(1)) {
+                        _ if p == at && parameter => "default",
+                        "in" if there.ext == "rs" => "each element",
+                        "match" if there.ext == "rs" => "matched",
+                        _ => "assigned",
+                    };
                     // `a, b = 1, 2`
                     let mut parts = there.parts(r.clone());
                     if let Some(n) = which.filter(|_| there.w(r.end) == ",") {
@@ -1308,6 +1572,15 @@ impl<'a> Flow<'a> {
         for u in self.used(at)? {
             let s = self.files[u.0].clone();
             let mut after = u.1 + 1;
+            if s.shorthand(u.1) {
+                if (u.0, s.local(u.1).unwrap_or(NONE)) == at {
+                    match self.declared(u)?.filter(|f| *f != at) {
+                        Some(field) => self.go_on(under, u, format!("assigned to {}", s.w(u.1)), field, None, todo),
+                        None => _ = self.step(under, u, "part of a new object", None),
+                    }
+                }
+                continue;
+            }
             if function {
                 match s.call_bracket(u.1).filter(|_| !s.is_function(u.1)) {
                     Some(o) => after = s.mate[o] + 1,
@@ -1324,6 +1597,11 @@ impl<'a> Flow<'a> {
                 Fate::Assigned(t) => {
                     let to = self.declared((u.0, t))?.unwrap_or((u.0, t));
                     self.go_on(under, u, format!("assigned to {}", s.w(t)), to, None, todo);
+                }
+                Fate::Taken(how, names) => {
+                    for t in names {
+                        self.go_on(under, u, format!("{how} {}", s.w(t)), (u.0, t), None, todo);
+                    }
                 }
                 Fate::Returned(f, which) => self.go_on(under, u, format!("returned by {}()", s.w(f)), (u.0, f), which, todo),
                 Fate::Passed(callee, index, name) => {
@@ -1485,6 +1763,19 @@ mod tests {
         assert_eq!(way("go", text, "size", false), ["8 returned by load()", "  12 assigned to count", "    13 passed to libPrint() of a library"]);
         let text = "class Cart:\n    def __init__(self, total=0):\n        self.sum = total\n\n    def read(self):\n        def inner():\n            return 9\n        return self.sum\n\ndef main():\n    c = Cart(total=5)\n    seen = c.read() if c else None\n    libprint(seen)\n";
         assert_eq!(way("py", text, "seen", true), ["12 assigned from read()", "  8 returned from sum", "    3 assigned from total", "      11 passed to Cart: a constant `5`", "      2 default: a constant `0`", "12 assigned: a constant `None`"]);
+    }
+
+    #[test]
+    fn rust_patterns() {
+        let text = "fn pair(n: u32) -> (u32, u32) {\n    (n, 7)\n}\nfn main() {\n    let (a, b) = pair(3);\n    let (c, d): (u32, u32) = (b, a);\n    if let Some(e) = Some(&c) {\n        libprint(e);\n    }\n    let g = match d {\n        0 => 1,\n        big if big > 3 => big,\n        other => other,\n    };\n    let Some(h) = libread(g) else { return };\n    for item in h.iter() {\n        libprint(item);\n    }\n    libeach(|z: u32, y| z + y);\n}\n";
+        assert_eq!(way("rs", text, "e", true), ["7 assigned from c", "  6 assigned from b", "    5 assigned from pair()", "      2 returned: a constant `7`"]);
+        assert_eq!(way("rs", text, "other", true), ["10 matched from d", "  6 assigned from a", "    5 assigned from pair()", "      2 returned from n", "        5 passed to pair: a constant `3`"]);
+        assert_eq!(way("rs", text, "item", true), ["16 each element from h", "  15 assigned: what a library returns `libread`"]);
+        assert_eq!(way("rs", text, "h", false), ["16 each element is item", "  17 passed to libprint() of a library"]);
+        assert_eq!(way("rs", text, "d", false), ["10 matched as big", "  12 assigned to g", "    15 passed to libread() of a library", "10 matched as other", "  13 assigned to g, as above"]);
+        assert_eq!(way("rs", text, "a", false), ["6 assigned to d", "  10 matched as big", "    12 assigned to g", "      15 passed to libread() of a library", "  10 matched as other", "    13 assigned to g, as above"]);
+        assert_eq!(way("rs", text, "z", true), ["19 a parameter of a closure `z`"]);
+        assert_eq!(way("rs", text, "y", true), ["19 a parameter of a closure `y`"]);
     }
 
     #[test]
