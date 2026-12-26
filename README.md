@@ -227,6 +227,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   Composer; each script in `composer.json` is a task too.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
   changed since then. It needs PCOV or Xdebug.
+- `run profile bin/import.php` or `run profile vendor/bin/phpunit` runs it and tells which functions and
+  lines take the time. It needs Xdebug 3.
 - `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells
   what breaks callers and what breaks subclasses, and where your code uses it (`--used` for only
   that). Types that only a comment gives are not compared.
@@ -246,6 +248,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   moves it: a static member, constant or function to the class that `--name` gives, an instance
   method to the class of one of its parameters. "Introduce parameter" on a selected constant value
   makes it the default of a new parameter.
+- "Encapsulate" on a public property makes it private and turns every use into a call of a new getter or
+  setter. What reads all public properties at once, such as `json_encode`, no longer sees it.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
   reach the method too. Extracting a call can change the order of calls inside one statement.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
