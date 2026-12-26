@@ -43,6 +43,8 @@ func launch(ctx context.Context, dir string, arguments []byte) (map[string]any, 
 	name, args := filepath.Base(r.Command[0]), r.Command[1:]
 	var err error
 	switch {
+	case strings.TrimSuffix(name, ".exe") == "dlv":
+		return b.core(args)
 	case strings.TrimSuffix(name, ".exe") != "go":
 		err = b.program(r.Command[0], args)
 	case len(args) > 0 && args[0] == "test":
@@ -58,6 +60,28 @@ func launch(ctx context.Context, dir string, arguments []byte) (map[string]any, 
 	return map[string]any{
 		"mode": "exec", "program": b.out, "args": b.args, "cwd": b.cwd, "substitutePath": b.sources,
 		"outputMode": "remote", "hideSystemGoroutines": true, "stackTraceDepth": 200,
+	}, nil
+}
+
+// core looks into the memory that a program left when it crashed. The command is the one of Delve, which
+// need not be installed.
+func (b *build) core(args []string) (map[string]any, error) {
+	if len(args) != 3 || args[0] != "core" {
+		return nil, errors.New("write `dlv core PROGRAM CORE_FILE` to look at a crash; others are debugged as `go test`, `go run` or the program itself")
+	}
+	if err := b.program(args[1], nil); err != nil {
+		return nil, err
+	}
+	file, err := filepath.Abs(args[2])
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(file); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"mode": "core", "program": b.out, "coreFilePath": file, "cwd": b.cwd, "substitutePath": b.sources,
+		"stopOnEntry": true, "hideSystemGoroutines": true, "stackTraceDepth": 200,
 	}, nil
 }
 

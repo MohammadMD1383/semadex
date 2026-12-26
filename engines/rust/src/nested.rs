@@ -365,7 +365,7 @@ impl Engine {
     }
 
     /// The functions that hold these places, or the types that they are.
-    fn holders(&self, ridx: &Server, workspace: &Path, places: &Value, calls: bool) -> Value {
+    pub fn holders(&self, ridx: &Server, workspace: &Path, places: &Value, calls: bool) -> Value {
         let mut out: Vec<Value> = Vec::new();
         let mut lines = Default::default();
         for l in places.as_array().into_iter().flatten() {

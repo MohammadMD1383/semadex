@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,7 +47,7 @@ func main() {
 		os.Exit(1)
 	}
 	p := &proxy{out: out, delve: near, dir: dir, asked: make(map[int]*dap.EvaluateRequest), pauses: make(map[int]bool),
-		setting: make(map[int][]string), conditions: make(map[int]*condition)}
+		questions: make(map[int]chan []byte), setting: make(map[int][]string), conditions: make(map[int]*condition)}
 	done := make(chan struct{})
 	go func() {
 		p.answers()
@@ -70,8 +71,10 @@ type proxy struct {
 	delve     net.Conn
 	dir       string // for what it builds
 
-	setting    map[int][]string   // conditions of breakpoints that Delve has not confirmed yet, by request
-	conditions map[int]*condition // of breakpoints, by their number
+	core       bool                // it looks at a crash
+	questions  map[int]chan []byte // of ours, by request
+	setting    map[int][]string    // conditions of breakpoints that Delve has not confirmed yet, by request
+	conditions map[int]*condition  // of breakpoints, by their number
 }
 
 type condition struct {
@@ -122,6 +125,9 @@ func (p *proxy) requests(in *os.File) {
 				p.refuse(request.Request, err)
 				continue
 			}
+			p.mu.Lock()
+			p.core = config["mode"] == "core"
+			p.mu.Unlock()
 			request.Arguments, _ = json.Marshal(config)
 			m, _ = json.Marshal(request)
 		}
@@ -186,6 +192,67 @@ func (p *proxy) insist(seq int, m []byte) {
 
 // ours is the number of requests that the client knows nothing of.
 const ours = -1
+
+// query asks Delve something, and must not be called by answers.
+func (p *proxy) query(command string, arguments, body any) bool {
+	p.mu.Lock()
+	seq := ours - 1 - len(p.questions)
+	answer := make(chan []byte, 1)
+	p.questions[seq] = answer
+	p.mu.Unlock()
+	m, err := json.Marshal(map[string]any{"seq": seq, "type": "request", "command": command, "arguments": arguments})
+	if err != nil || p.pass(m) != nil {
+		return false
+	}
+	select {
+	case m = <-answer:
+	case <-time.After(20 * time.Second):
+		return false
+	}
+	r := struct {
+		Success bool `json:"success"`
+		Body    any  `json:"body"`
+	}{Body: body}
+	return json.Unmarshal(m, &r) == nil && r.Success
+}
+
+// crashed passes on that Delve has read a core file, with the goroutine that crashed. Delve takes that of
+// any thread, and at the end of a program each of them is stopped in turn.
+func (p *proxy) crashed(m []byte) {
+	var stop dap.StoppedEvent
+	var threads dap.ThreadsResponseBody
+	if json.Unmarshal(m, &stop) == nil && p.query("threads", nil, &threads) {
+		for i, t := range threads.Threads {
+			var stack dap.StackTraceResponseBody
+			if i == 1000 {
+				break
+			}
+			if !p.query("stackTrace", map[string]any{"threadId": t.Id, "levels": 60}, &stack) {
+				continue
+			}
+			at := slices.IndexFunc(stack.StackFrames, func(f dap.StackFrame) bool {
+				return f.Name == "runtime.gopanic" || f.Name == "runtime.throw" || f.Name == "runtime.fatal"
+			})
+			if at < 0 || !slices.ContainsFunc(stack.StackFrames[:at], func(f dap.StackFrame) bool { return strings.HasPrefix(f.Name, "runtime.fatal") }) {
+				continue // it recovered, or still ran deferred calls
+			}
+			stop.Body.ThreadId, stop.Body.Reason, stop.Body.Text = t.Id, "exception", "a panic, of which the value is not in the file"
+			var value dap.EvaluateResponseBody
+			name := map[bool]string{true: "e", false: "s"}[stack.StackFrames[at].Name == "runtime.gopanic"]
+			if p.query("evaluate", map[string]any{"expression": name, "frameId": stack.StackFrames[at].Id, "context": "variables"}, &value) && !strings.Contains(value.Result, "unreadable") {
+				stop.Body.Text = value.Result
+			}
+			break
+		}
+		if changed, err := json.Marshal(stop); err == nil {
+			m = changed
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.core = false
+	dap.WriteBaseMessage(p.out, m)
+}
 
 func event(name string) dap.Event {
 	return dap.Event{ProtocolMessage: dap.ProtocolMessage{Type: "event"}, Event: name}
@@ -438,11 +505,27 @@ func (p *proxy) answers() {
 				continue
 			}
 		}
-		if event.Event.Event == "stopped" && p.stopped(m) {
-			continue
+		if event.Event.Event == "stopped" {
+			p.mu.Lock()
+			core := p.core
+			p.mu.Unlock()
+			if core {
+				go p.crashed(m)
+				continue
+			}
+			if p.stopped(m) {
+				continue
+			}
 		}
 		var head dap.Response
 		if json.Unmarshal(m, &head) == nil && head.Type == "response" {
+			p.mu.Lock()
+			answer := p.questions[head.RequestSeq]
+			p.mu.Unlock()
+			if answer != nil {
+				answer <- m
+				continue
+			}
 			if m = p.response(head, m); m == nil {
 				continue
 			}

@@ -228,7 +228,15 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         .collect();
     let Some(first) = programs.first() else { return Err(failure("there are no tests to run")) };
     let mut c = cargo_test();
-    c.arg("--no-fail-fast").args(&asked.tests);
+    c.arg("--no-fail-fast");
+    // Of a change, the tests that can get there.
+    match &asked.since {
+        Some(since) if asked.build.is_empty() && asked.tests.is_empty() => {
+            let names = crate::graph::tests_since(e, root, since).ok().flatten().unwrap_or_default();
+            c.args(if names.is_empty() { None } else { Some("--") }).args(names);
+        }
+        _ => drop(c.args(&asked.tests)),
+    }
     let (passed, out, errors) = finish(c, end)?;
 
     let raw: Vec<PathBuf> = std::fs::read_dir(counts.path())

@@ -109,7 +109,12 @@ pub fn range(toml: &str, at: &Range<usize>) -> Value {
 struct Said<'a> {
     error: bool,
     lines: Vec<&'a str>,
+    /// Lines in front of it that belong to no message.
+    before: Vec<&'a str>,
 }
+
+/// How many lines of a compiler's last words are shown.
+const TOLD: usize = 12;
 
 /// `   Compiling serde v1.0.0`: the first word ends in column 12.
 fn is_progress(l: &str) -> bool {
@@ -119,16 +124,23 @@ fn is_progress(l: &str) -> bool {
 
 fn messages(stderr: &str) -> Vec<Said<'_>> {
     let mut out: Vec<Said> = Vec::new();
+    // Text of the compiler or a macro that is no message: what comes after an empty line.
+    let mut loose: Vec<&str> = Vec::new();
     for l in stderr.lines().filter(|l| !is_progress(l)) {
-        match (l.strip_prefix("error: "), l.strip_prefix("warning: ")) {
-            (Some(rest), _) => out.push(Said { error: true, lines: vec![rest] }),
-            (_, Some(rest)) => out.push(Said { error: false, lines: vec![rest] }),
+        let (error, rest) = match (l.strip_prefix("error: "), l.strip_prefix("warning: ")) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
             _ => {
+                if !loose.is_empty() || l.trim().is_empty() || out.is_empty() {
+                    loose.push(l);
+                }
                 if let Some(s) = out.last_mut() {
                     s.lines.push(l);
                 }
+                continue;
             }
-        }
+        };
+        out.push(Said { error, lines: vec![rest], before: std::mem::take(&mut loose) });
     }
     out
 }
@@ -167,12 +179,12 @@ fn meant<'e>(all: &'e [Entry], words: &[&str]) -> Option<&'e Entry> {
     })
 }
 
-fn problem(range: Value, error: bool, message: String, fixes: Vec<Fix>) -> Problem {
+pub fn problem(range: Value, error: bool, message: String, fixes: Vec<Fix>) -> Problem {
     let severity = if error { 1 } else { 2 };
     Problem::new(json!({"range": range, "severity": severity, "source": "cargo", "message": message}), message, fixes)
 }
 
-fn top() -> Value {
+pub fn top() -> Value {
     json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})
 }
 
@@ -190,6 +202,11 @@ pub fn said(stderr: &str, root: &Path, meta: &Value) -> BTreeMap<PathBuf, Vec<Pr
         let head = s.lines[0];
         // `a` (manifest) generated 2 warnings
         let counts = head.contains(" generated ") && head.contains(" warning");
+        if let Some((f, p)) = given_up(&s, meta) {
+            placed = true;
+            add(f, p);
+            continue;
+        }
         // The compiler has said why.
         if counts || head.starts_with("could not compile ") || head.starts_with("build failed, waiting") {
             continue;
@@ -219,6 +236,43 @@ pub fn said(stderr: &str, root: &Path, meta: &Value) -> BTreeMap<PathBuf, Vec<Pr
         }
     }
     out
+}
+
+/// The main files of targets whose compiler ended without an error message.
+pub fn all_given_up(stderr: &str, meta: &Value) -> Vec<PathBuf> {
+    messages(stderr).iter().filter_map(|s| Some(given_up(s, meta)?.0)).collect()
+}
+
+/// A target whose compiler ended without an error message: memory ran out, it broke down, or a macro ended it. Only then
+/// Cargo tells how it was called.
+fn given_up(s: &Said, meta: &Value) -> Option<(PathBuf, Problem)> {
+    // could not compile `a` (test "b")
+    let rest = s.lines[0].strip_prefix("could not compile `")?;
+    let how = s.lines.iter().find(|l| l.contains("process didn't exit successfully"))?;
+    let (name, target) = rest.split_once('`')?;
+    let mut target = target.trim().trim_start_matches('(').split(')').next().unwrap_or("").split(['"', ' ']).filter(|w| !w.is_empty());
+    let (kind, called) = (target.next().unwrap_or("lib"), target.next());
+    let status = how.rsplit_once(" (").map_or("", |(_, st)| st.trim_end_matches(')'));
+    let mut message = format!("the compiler ended without an error message ({status})");
+    if status.contains("SIGKILL") {
+        message.push_str(". Most likely memory ran out; `CARGO_BUILD_JOBS=1` needs less");
+    }
+    let told: Vec<&str> = s.before.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    for l in &told[told.len().saturating_sub(TOLD)..] {
+        message.push_str(&format!("\n{l}"));
+    }
+    let ours = |p: &&Value| p["name"] == name && meta["workspace_members"].as_array().is_none_or(|m| m.contains(&p["id"]));
+    let Some(package) = meta["packages"].as_array()?.iter().find(ours) else {
+        let root = Path::new(meta["workspace_root"].as_str()?).join(NAME);
+        return Some((root, problem(top(), true, format!("`{name}`: {message}"), Vec::new())));
+    };
+    let targets = package["targets"].as_array()?;
+    let is = |t: &&Value| match kind {
+        "lib" => !["bin", "test", "example", "bench", "custom-build"].iter().any(|k| t["kind"][0] == *k),
+        k => t["kind"][0] == k && called.is_none_or(|n| t["name"] == n),
+    };
+    let src = targets.iter().find(is).or(targets.first())?["src_path"].as_str()?;
+    Some((src.into(), problem(top(), true, message, Vec::new())))
 }
 
 /// What a build script of the workspace said or broke on.
@@ -271,9 +325,14 @@ fn drawn(s: &Said, root: &Path) -> Option<(PathBuf, Problem)> {
     let older = s.lines.iter().position(|l| l.trim_start().starts_with("TOML parse error at line "));
     let (file, line, col, from) = match (arrow, older) {
         (Some(i), _) => {
-            let mut parts = s.lines[i].trim_start().strip_prefix("--> ")?.rsplitn(3, ':');
-            let (col, line) = (parts.next()?.parse::<usize>().ok()?, parts.next()?.parse::<usize>().ok()?);
-            (root.join(parts.next()?), line, col, i)
+            let place = s.lines[i].trim_start().strip_prefix("--> ")?;
+            let mut parts = place.rsplitn(3, ':');
+            let mut number = || parts.next().and_then(|n| n.trim().parse::<usize>().ok());
+            match (number(), number()) {
+                (Some(col), Some(line)) => (root.join(parts.next()?), line, col, i),
+                // Something is missing in the whole file.
+                _ => (Some(root.join(place.trim())).filter(|f| f.is_file())?, 1, 1, i),
+            }
         }
         (_, Some(i)) => {
             let mut numbers = s.lines[i].split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok());
@@ -287,13 +346,23 @@ fn drawn(s: &Said, root: &Path) -> Option<(PathBuf, Problem)> {
     let at = toml.get(start..)?.char_indices().nth(col.max(1) - 1).map_or(toml.len(), |(i, _)| start + i);
     let is_drawing = |l: &str| {
         let l = l.trim_start();
-        l.starts_with(['|', '^', '-']) || l.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start().starts_with('|')
+        let code = l.trim_start_matches(|c: char| c.is_ascii_digit());
+        l.starts_with(['|', '^', '-']) || code.len() < l.len() && code.trim_start().starts_with(['|', '~', '+', '-'])
     };
     let wide = s.lines[from..].iter().find_map(|l| l.contains('^').then(|| l.matches('^').count())).unwrap_or(0);
     let end = toml[at..].char_indices().nth(wide).map_or(toml.len(), |(i, _)| at + i);
     let mut code = None;
     let mut message = if arrow.is_some() { s.lines[0].to_owned() } else { String::new() };
-    for l in s.lines[from + 1..].iter().filter(|l| !is_drawing(l)) {
+    for l in &s.lines[from + 1..] {
+        // `31 + [lints]`: a line to write.
+        if let Some((n, new)) = l.trim_start().split_once(" + ")
+            && n.parse::<usize>().is_ok()
+        {
+            message.push_str(&format!(" `{}`", new.trim()));
+        }
+        if is_drawing(l) {
+            continue;
+        }
         let l = l.trim().trim_start_matches("= ");
         if let Some(c) = quoted(l).next().filter(|c| c.starts_with("cargo::"))
             && l.ends_with("by default")
@@ -730,6 +799,23 @@ name = "q"
 fast = []
 all = ["fast", "dep:itoa"]
 "#;
+
+    #[test]
+    fn a_compiler_that_gives_up_is_an_error_of_its_target() {
+        let meta = json!({"workspace_root": "/w", "packages": [{"name": "a", "id": "a", "targets": [
+            {"name": "a", "kind": ["lib"], "src_path": "/w/src/lib.rs"},
+            {"name": "b", "kind": ["test"], "src_path": "/w/tests/b.rs"}
+        ]}]});
+        let killed = "    Checking a v0.1.0 (/w)\nwarning: unused manifest key: x\n\nLast words\n  of it\n\n\
+            error: could not compile `a` (test \"b\")\n\nCaused by:\n  process didn't exit successfully: `rustc --x (y)` (signal: 9, SIGKILL: kill)\n";
+        let (f, l) = said(killed, Path::new("/w"), &meta).pop_last().unwrap();
+        assert_eq!(f, Path::new("/w/tests/b.rs"));
+        let m = l[0].lsp["message"].as_str().unwrap();
+        assert!(m.starts_with("the compiler ended without an error message (signal: 9, SIGKILL: kill)"), "{m}");
+        assert!(m.contains("memory") && m.ends_with("\nLast words\nof it"), "{m}");
+        let plain = "error: could not compile `a` (lib) due to 1 previous error\n";
+        assert!(said(plain, Path::new("/w"), &meta).is_empty());
+    }
 
     #[test]
     fn entries_know_their_place() {

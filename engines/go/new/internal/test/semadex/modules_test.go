@@ -97,3 +97,129 @@ func TestRefactorAcrossModules(t *testing.T) {
 		}
 	})
 }
+
+// A library can use what is declared here, where a module builds it with this code.
+func TestLibraryUsesIt(t *testing.T) {
+	const proxy = `
+-- example.com/widgets@v1.0.0/go.mod --
+module example.com/widgets
+
+go 1.26
+
+require example.com/ui v1.0.0
+-- example.com/widgets@v1.0.0/widgets.go --
+package widgets
+
+import "example.com/ui"
+
+func Blink() ui.Msg { return nil }
+-- example.com/ui@v1.0.0/go.mod --
+module example.com/ui
+
+go 1.26
+-- example.com/ui@v1.0.0/ui.go --
+package ui
+
+type Msg any
+`
+	const files = `
+-- go.mod --
+module example.com/ui
+
+go 1.26
+-- ui.go --
+package ui
+
+type Msg any
+
+type Other any
+-- examples/go.mod --
+module example.com/ui/examples
+
+go 1.26
+
+require (
+	example.com/ui v1.0.0
+	example.com/widgets v1.0.0
+)
+
+replace example.com/ui => ../
+-- examples/main.go --
+package main
+
+import (
+	"example.com/ui"
+	"example.com/widgets"
+)
+
+func main() {
+	var m ui.Msg = widgets.Blink()
+	_ = m
+	var _ ui.Other
+}
+`
+	WithOptions(options(), ProxyFiles(proxy), WriteGoSum("examples")).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("ui.go")
+		const why = "example.com/widgets@v1.0.0/widgets.go uses it too"
+		if _, refused := refactor(t, env, "ui.go", `type (Msg)`, "refactor.move.moveDeclaration", "msg/msg.go"); !strings.Contains(refused, why) {
+			t.Errorf("move: %q", refused)
+		}
+		if err := env.Editor.Rename(env.Ctx, env.RegexpSearch("ui.go", `type (Msg)`), "Message"); err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("rename: %v", err)
+		}
+		env.Rename(env.RegexpSearch("ui.go", `type (Other)`), "Another")
+	})
+}
+
+// Where nothing names a method, a type can still need it.
+func TestMethodNeededElsewhere(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/log
+
+go 1.26
+-- log.go --
+package log
+
+type Logger struct{ on bool }
+
+func New() *Logger { return &Logger{true} }
+
+func (l *Logger) Less(i, j int) bool { return l.on }
+
+func (l *Logger) Len() int { return 0 }
+
+func (l *Logger) Swap(i, j int) {}
+
+func (l *Logger) Free() bool { return l.on }
+-- test/go.mod --
+module example.com/log/test
+
+go 1.26
+
+require example.com/log v1.0.0
+
+replace example.com/log => ../
+-- test/main.go --
+package main
+
+import (
+	"sort"
+
+	"example.com/log"
+)
+
+func main() { sort.Sort(log.New()) }
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("log.go")
+		const why = "missing method Less"
+		if _, refused := refactor(t, env, "log.go", `\) (Less)\(`, "refactor.rewrite.invertBoolean", ""); !strings.Contains(refused, why) {
+			t.Errorf("turning it around: %q", refused)
+		}
+		if err := env.Editor.Rename(env.Ctx, env.RegexpSearch("log.go", `\) (Less)\(`), "W"); err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("rename: %v", err)
+		}
+		env.Rename(env.RegexpSearch("log.go", `\) (Free)\(`), "Open")
+	})
+}
