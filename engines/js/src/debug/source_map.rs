@@ -25,25 +25,44 @@ impl SourceMap {
         let folder = script.parent()?;
         if let Some(data) = url.strip_prefix("data:") {
             let (kind, data) = data.split_once(',')?;
-            let text = if kind.ends_with(";base64") { String::from_utf8(base64(data)?).ok()? } else { percent(data) };
-            return SourceMap::parse(&text, folder);
+            let text = inline(kind, data)?;
+            return SourceMap::in_folder(&text, folder);
         }
         let file = normal(&folder.join(percent(url.strip_prefix("file://").unwrap_or(url))));
-        SourceMap::parse(&std::fs::read_to_string(&file).ok()?, file.parent()?)
+        SourceMap::in_folder(&std::fs::read_to_string(&file).ok()?, file.parent()?)
     }
 
-    fn parse(text: &str, folder: &Path) -> Option<SourceMap> {
-        let map: Value = serde_json::from_str(text).ok()?;
-        let base = folder.join(map["sourceRoot"].as_str().unwrap_or(""));
-        let source = |s: &Value| {
-            let s = s.as_str().unwrap_or("");
-            normal(&base.join(percent(s.strip_prefix("file://").unwrap_or(s))))
-        };
-        let sources = map["sources"].as_array()?.iter().map(source).collect();
-        let mut mappings = Vec::new();
-        let (mut source, mut source_line, mut source_column) = (0i64, 0i64, 0i64);
+    fn in_folder(text: &str, folder: &Path) -> Option<SourceMap> {
+        SourceMap::parse(text, |root, s, _| normal(&folder.join(root).join(percent(s.strip_prefix("file://").unwrap_or(s)))))
+    }
+
+    /// `file` finds a source by the map's `sourceRoot`, the name the map gives it, and its text.
+    pub fn parse(text: &str, file: impl Fn(&str, &str, Option<&str>) -> PathBuf) -> Option<SourceMap> {
+        // Some servers begin it with `)]}'`, so that it can't be loaded as a script.
+        let map: Value = serde_json::from_str(text.strip_prefix(")]}'").unwrap_or(text)).ok()?;
+        let mut all = SourceMap { sources: Vec::new(), mappings: Vec::new() };
+        match map["sections"].as_array() {
+            // One map for each part of a bundle.
+            Some(parts) => {
+                for p in parts {
+                    let at = |k: &str| p["offset"][k].as_u64().and_then(|n| u32::try_from(n).ok());
+                    all.add(&p["map"], at("line")?, at("column")?, &file)?;
+                }
+            }
+            None => all.add(&map, 0, 0, &file)?,
+        }
+        all.mappings.sort_by_key(|m| (m.line, m.column));
+        Some(all)
+    }
+
+    fn add(&mut self, map: &Value, first_line: u32, first_column: u32, file: &impl Fn(&str, &str, Option<&str>) -> PathBuf) -> Option<()> {
+        let before = self.sources.len() as i64;
+        let root = map["sourceRoot"].as_str().unwrap_or("");
+        let source = |(i, s): (usize, &Value)| file(root, s.as_str().unwrap_or(""), map["sourcesContent"][i].as_str());
+        self.sources.extend(map["sources"].as_array()?.iter().enumerate().map(source));
+        let (mut source, mut source_line, mut source_column) = (before, 0i64, 0i64);
         for (line, l) in map["mappings"].as_str()?.split(';').enumerate() {
-            let mut column = 0;
+            let mut column = if line == 0 { i64::from(first_column) } else { 0 };
             for segment in l.split(',').filter(|s| !s.is_empty()) {
                 let n = numbers(segment)?;
                 column += n.first()?;
@@ -52,12 +71,11 @@ impl SourceMap {
                     source_line += b;
                     source_column += c;
                     let at = |n: i64| u32::try_from(n).ok();
-                    mappings.push(Mapping { line: line as u32, column: at(column)?, source: at(source)?, source_line: at(source_line)?, source_column: at(source_column)? });
+                    self.mappings.push(Mapping { line: first_line + line as u32, column: at(column)?, source: at(source)?, source_line: at(source_line)?, source_column: at(source_column)? });
                 }
             }
         }
-        mappings.sort_by_key(|m| (m.line, m.column));
-        Some(SourceMap { sources, mappings })
+        Some(())
     }
 
     /// Where code comes from: the file and the line and column in it.
@@ -74,6 +92,11 @@ impl SourceMap {
         let of = |m: &&Mapping| m.source == source && m.source_line >= line;
         self.mappings.iter().filter(of).min_by_key(|m| (m.source_line, m.line, m.column)).map(|m| (m.line, m.column))
     }
+}
+
+/// The text of a `data:` URL.
+pub fn inline(kind: &str, data: &str) -> Option<String> {
+    if kind.ends_with(";base64") { String::from_utf8(base64(data)?).ok() } else { Some(percent(data)) }
 }
 
 /// The numbers of one segment, in base 64 with the sign in the last bit.
@@ -103,7 +126,7 @@ fn digit(c: u8) -> Option<u8> {
     })
 }
 
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub fn base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut bits, mut n) = (0u32, 0);
     for c in text.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()) {
@@ -129,7 +152,7 @@ pub fn percent(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn normal(p: &Path) -> PathBuf {
+pub fn normal(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -151,12 +174,22 @@ mod tests {
     fn positions_go_both_ways() {
         // `const a = 1;` on line 0, and `f(a);` on line 2 of the source, moved to line 1.
         let text = r#"{"version":3,"sources":["../src/a.ts"],"mappings":"AAAA,MAAM;AAEN,EAAE"}"#;
-        let m = SourceMap::parse(text, Path::new("/p/dist")).unwrap();
+        let m = SourceMap::in_folder(text, Path::new("/p/dist")).unwrap();
         let a = Path::new("/p/src/a.ts");
         assert_eq!(m.original(1, 0).map(|o| (o.0, o.1)), Some((a, 2)));
         assert_eq!(m.original(0, 7).map(|o| (o.1, o.2)), Some((0, 6)));
         assert_eq!(m.generated(a, 1), Some((1, 0)));
         assert_eq!(m.generated(a, 3), None);
+    }
+
+    #[test]
+    fn a_bundle_has_a_map_for_each_part() {
+        let part = |s: &str| format!(r#"{{"version":3,"sources":["{s}"],"mappings":"AAAA;AACA"}}"#);
+        let text = format!(r#"{{"version":3,"sections":[{{"offset":{{"line":0,"column":0}},"map":{}}},{{"offset":{{"line":5,"column":4}},"map":{}}}]}}"#, part("a.ts"), part("b.ts"));
+        let m = SourceMap::in_folder(&text, Path::new("/p")).unwrap();
+        assert_eq!(m.original(1, 0), Some((Path::new("/p/a.ts"), 1, 0)));
+        assert_eq!(m.original(5, 9), Some((Path::new("/p/b.ts"), 0, 0)));
+        assert_eq!(m.generated(Path::new("/p/b.ts"), 1), Some((6, 0)));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 struct Adapter {
@@ -242,4 +242,78 @@ fn a_running_program_is_attached_to_and_let_go() {
     assert!(other.try_wait().unwrap().is_none());
     other.kill().unwrap();
     other.wait().unwrap();
+}
+
+/// Whether a program can be tried here. CI has them all.
+fn has(program: &str) -> bool {
+    let there = Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    assert!(there || std::env::var_os("CI").is_none(), "no {program}");
+    there
+}
+
+const CART: &str = "export interface Item {\n  price: number;\n}\nexport function total(items: Item[]): number {\n  let sum = 0;\n  for (const i of items) {\n    sum += i.price;\n  }\n  return sum;\n}\n";
+const SHOP: &str = "import { total } from './cart.ts';\nconst items = [{ price: 2 }, { price: 3 }];\nconsole.log('total', total(items));\n";
+
+fn shop(command: &[&str]) {
+    let mut a = Adapter::on(&[("cart.ts", CART), ("shop.ts", SHOP)]);
+    a.run(command, "cart.ts", json!([{"line": 7, "logMessage": "{i.price}"}, {"line": 9, "condition": "sum > 4"}]));
+    let (stop, said) = a.next();
+    assert_eq!(said, ["2", "3"]);
+    assert_eq!(a.place(&stop), ("total cart.ts:9".into(), json!({"sum": "5", "items": "[ { price: 2 }, { price: 3 } ]"})));
+    a.ask("stepOut", json!({"threadId": stop["threadId"]}));
+    let (stop, _) = a.next();
+    assert!(a.place(&stop).0.ends_with("shop.ts:3"));
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    let (end, said) = a.next();
+    assert_eq!((end["exitCode"].clone(), said), (json!(0), vec!["total 5".to_owned()]));
+}
+
+#[test]
+fn deno_is_debugged() {
+    if has("deno") {
+        shop(&["deno", "run", "shop.ts"]);
+    }
+}
+
+#[test]
+fn bun_is_debugged() {
+    if has("bun") {
+        shop(&["bun", "shop.ts"]);
+    }
+}
+
+#[test]
+fn a_page_is_debugged() {
+    if !has("google-chrome") && !Path::new("/opt/pw-browsers/chromium").exists() {
+        return;
+    }
+    let page = "<button id=b>More</button>\n<script src=built/app.js></script>\n<script>\n  add(2);\n</script>\n";
+    // As a compiler would make it, one line further down.
+    let built = "'use strict';\nlet count = 0;\nfunction add(n) {\n  count += n;\n  console.log('now', { count });\n}\ndocument.querySelector('#b').onclick = () => add(1);\n//# sourceMappingURL=app.js.map\n";
+    let source = "let count: number = 0;\nfunction add(n: number) {\n  count += n;\n  console.log('now', { count });\n}\ndocument.querySelector('#b').onclick = () => add(1);\n";
+    let map = json!({"version": 3, "sources": ["../app.ts"], "sourcesContent": [source], "names": [], "mappings": ";AAAA;AACA;EACE;EACA;AACF;AACA"});
+    let mut a = Adapter::on(&[("index.html", page), ("built/app.js", built), ("built/app.js.map", &map.to_string()), ("app.ts", source)]);
+    let browser = if Path::new("/opt/pw-browsers/chromium").exists() { "/opt/pw-browsers/chromium" } else { "google-chrome" };
+    a.run(&[browser, "index.html"], "app.ts", json!([{"line": 3}]));
+    let (stop, _) = a.next();
+    assert_eq!(a.place(&stop), ("add app.ts:3".into(), json!({"n": "2"})));
+    let stack = a.ask("stackTrace", json!({"threadId": stop["threadId"]}));
+    assert!(stack["stackFrames"][1]["source"]["path"].as_str().unwrap().ends_with("/index.html"), "{stack}");
+    assert_eq!(stack["stackFrames"][1]["line"], 4);
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    let mut said = Vec::new();
+    loop {
+        let e = if a.events.is_empty() { a.read() } else { a.events.remove(0) };
+        match e["event"].as_str().unwrap() {
+            "output" => said.push(e["body"]["output"].as_str().unwrap().trim_end().to_owned()),
+            "semadex/waiting" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(said, ["now { count: 2 }"]);
+    assert_eq!(a.ask("evaluate", json!({"expression": "document.querySelector('#b')"}))["result"], "<button id=\"b\">More</button>");
+    // A click stops in its handler, and the question does not hang.
+    a.ask("evaluate", json!({"expression": "document.querySelector('#b').click()"}));
+    let (stop, _) = a.next();
+    assert_eq!(a.place(&stop), ("add app.ts:3".into(), json!({"n": "1"})));
 }
