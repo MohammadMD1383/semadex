@@ -17,6 +17,7 @@ mod moving;
 pub use moving::package;
 mod project;
 pub mod prototype;
+mod repairs;
 mod requires;
 mod rewrite;
 mod rules;
@@ -262,10 +263,19 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
     let wanted = |kind: &str| only.is_none_or(|w| w.iter().filter_map(Value::as_str).any(|k| k.starts_with(kind)));
     let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
     if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
+        // The name is there. It is what is done with it that is wrong.
+        let known = |d: &Value| matches!(d["code"].as_i64(), Some(2689 | 2693));
+        if p["context"]["diagnostics"].as_array().is_some_and(|d| d.iter().all(known)) {
+            out.retain(|a| !a["title"].as_str().is_some_and(|t| t.contains(" import from ") || t.contains(" missing imports")));
+        }
         let more = with_file(e, uri, |f| {
             imports::first(f, uri, &p["context"]["diagnostics"], &mut out);
             let found = fixes::offered(f, e.root(), &p["context"]["diagnostics"]);
-            found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": changes(f, uri, x.edits)})).collect::<Vec<_>>()
+            let edit = |f: &File, edits, other: Option<(String, &str)>| match other {
+                Some((path, text)) => json!({"changes": {text::uri(std::path::Path::new(&path)): text_edits(text, edits)}}),
+                None => changes(f, uri, edits),
+            };
+            found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": edit(f, x.edits, x.other)})).collect::<Vec<_>>()
         })?;
         out.extend(more);
     }
@@ -332,10 +342,13 @@ pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
 }
 
 fn changes(f: &File, uri: &str, edits: Vec<Edit>) -> Value {
-    let crlf = f.text.contains("\r\n");
+    json!({"changes": {uri: text_edits(f.text, edits)}})
+}
+
+fn text_edits(source: &str, edits: Vec<Edit>) -> Vec<Value> {
+    let crlf = source.contains("\r\n");
     let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
-    let edits: Vec<Value> = edits.into_iter().map(|e| json!({"range": text::range(f.text, e.at.start, e.at.end), "newText": lines(e.text)})).collect();
-    json!({"changes": {uri: edits}})
+    edits.into_iter().map(|e| json!({"range": text::range(source, e.at.start, e.at.end), "newText": lines(e.text)})).collect()
 }
 
 fn bytes(source: &str, range: &Value) -> Range<usize> {

@@ -777,6 +777,120 @@ fn quick_fixes_follow_the_settings_of_the_project() {
     }
 }
 
+/// Each case: the title of a fix, code with an error, and the code once it is repaired.
+fn repairs(e: &mut Engine, ending: &str, cases: &[(&str, String, String)]) {
+    let mut wrong = String::new();
+    for (i, (title, source, expected)) in cases.iter().enumerate() {
+        let file = format!("case{i}.{ending}");
+        std::fs::write(e.root.join(&file), source).unwrap();
+        e.open(&file);
+        let uri = e.uri(&file);
+        let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
+        let mut titles = Vec::new();
+        let mut out = None;
+        for d in problems.as_array().unwrap() {
+            let actions = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+            for a in actions.as_array().into_iter().flatten() {
+                let t = a["title"].as_str().unwrap();
+                titles.push(t.to_owned());
+                if t.starts_with(title) && out.is_none() {
+                    let changes = a["edit"]["changes"].as_object().unwrap();
+                    let (file, edits) = changes.iter().next().unwrap();
+                    let before = if *file == uri { source.clone() } else { std::fs::read_to_string(e.root.join(file.rsplit('/').next().unwrap())).unwrap() };
+                    out = Some(applied(&before, edits));
+                }
+            }
+        }
+        if out.as_ref() != Some(expected) {
+            wrong += &format!("{title}\n  offered {titles:?} for {problems}\n  got  {out:?}\n  want {expected:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn quick_fixes_that_only_typescript_6_had() {
+    let base = r#""strict": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "experimentalDecorators": true, "jsx": "preserve", "types": [], "exactOptionalPropertyTypes": true"#;
+    let config = format!(r#"{{"compilerOptions": {{{base}}}}}"#);
+    let mut e = Engine::on(&[
+        ("tsconfig.json", &config),
+        ("jsx.d.ts", "declare namespace JSX { interface IntrinsicElements { [k: string]: any } interface Element {} }\n"),
+        ("own.ts", "import \"./jsx\";\n\n/** Goes. */\nfunction go() {}\nconst a = 1, b = 2;\nexport const x = [go, a, b];\n"),
+        ("star.ts", "export default function star() {}\n"),
+    ]);
+    let cases = [
+        ("Make the file a module", "const zero = await 1;\nconsole.log(zero);\n", "const zero = await 1;\nconsole.log(zero);\n\nexport {};\n"),
+        ("Call the decorator", "const d = () => (a: Function) => {};\n@d\nexport class A {}\n", "const d = () => (a: Function) => {};\n@d()\nexport class A {}\n"),
+        ("Write `string | undefined`", "export let a: string? = undefined;\n", "export let a: string | undefined = undefined;\n"),
+        ("Write `P in K`", "type K = \"a\" | \"b\";\nexport type M = { [K]: 1 };\n", "type K = \"a\" | \"b\";\nexport type M = { [P in K]: 1 };\n"),
+        ("Write `arg0: string`", "export type F = (string) => void;\n", "export type F = (arg0: string) => void;\n"),
+        ("Read the type with", "interface A { b: { c: 1 } }\nexport type T = A.b.c;\n", "interface A { b: { c: 1 } }\nexport type T = A[\"b\"][\"c\"];\n"),
+        ("Make it a mapped type", "type K = \"a\" | \"b\";\nexport type M = { [k: K]: 1 };\n", "type K = \"a\" | \"b\";\nexport type M = { [k in K]: 1 };\n"),
+        ("Let `T` extend `string`", "type S<A extends string> = A;\nexport type M<T> = S<T>;\n", "type S<A extends string> = A;\nexport type M<T extends string> = S<T>;\n"),
+        ("Convert to arrow function", "export class A {\n  n = 1;\n  m() {\n    [1].forEach(function (x) { this.n = x; });\n  }\n}\n", "export class A {\n  n = 1;\n  m() {\n    [1].forEach((x) => { this.n = x; });\n  }\n}\n"),
+        ("Put the mark at", "export type T = [a: string?];\n", "export type T = [a?: string];\n"),
+        ("Put the mark at", "export type T = [a: ...string[]];\n", "export type T = [...a: string[]];\n"),
+        ("Return the last value", "export function f(): number {\n  1 + 1;\n}\n", "export function f(): number {\n  return 1 + 1;\n}\n"),
+        ("Return the last value", "export const f: () => number = () => {\n  Math.random();\n};\n", "export const f: () => number = () => {\n  return Math.random();\n};\n"),
+        ("Add `new`", "class A {}\nexport const a = A();\n", "class A {}\nexport const a = new A();\n"),
+        ("Add the parameter `n: number`", "function f() {}\nexport const n = 1;\nf(n);\n", "function f(n: number) {}\nexport const n = 1;\nf(n);\n"),
+        ("Add the parameter `arg1?: string`", "export function f(a: number) {}\nf(1, \"\");\n", "export function f(a: number, arg1?: string) {}\nf(1, \"\");\n"),
+        ("Say that the promise", "export const p = new Promise(r => r());\n", "export const p = new Promise<void>(r => r());\n"),
+        ("Call `super()` first", "class A {}\nexport class B extends A {\n  n: number;\n  constructor() {\n    this.n = 1;\n    super();\n  }\n}\n", "class A {}\nexport class B extends A {\n  n: number;\n  constructor() {\n    super();\n    this.n = 1;\n  }\n}\n"),
+        ("Use `Number.isNaN`", "export const f = (a: number) => a !== NaN;\n", "export const f = (a: number) => !Number.isNaN(a);\n"),
+        ("Write `:`", "export const a = { b = 1 };\n", "export const a = { b: 1 };\n"),
+        ("Change `extends` to", "interface I {}\nexport class A extends I {}\n", "interface I {}\nexport class A implements I {}\n"),
+        ("Change `extends` to", "interface I {}\ninterface J {}\nexport class A extends I implements J {}\n", "interface I {}\ninterface J {}\nexport class A implements I, J {}\n"),
+        ("Change `implements` to", "class I { a = 1 }\nexport class A implements I {}\n", "class I { a = 1 }\nexport class A extends I {}\n"),
+        ("Add `this.`", "export class A {\n  #a = 1;\n  m() { return #a; }\n}\n", "export class A {\n  #a = 1;\n  m() { return this.#a; }\n}\n"),
+        ("Add `typeof`", "export type T = import(\"./own\");\n", "export type T = typeof import(\"./own\");\n"),
+        ("Leave out the", "class A { get b() { return 1; } }\nexport const b = new A().b();\n", "class A { get b() { return 1; } }\nexport const b = new A().b;\n"),
+        ("Write two imports", "import type own, { x } from \"./own\";\nexport type T = [typeof own, typeof x];\n", "import type own from \"./own\";\nimport type { x } from \"./own\";\nexport type T = [typeof own, typeof x];\n"),
+        ("Write `,`", "export const a = {\n  b: 1\n  c: 2\n};\n", "export const a = {\n  b: 1,\n  c: 2\n};\n"),
+        ("Write `,`", "export const a = {\n  b: 1;\n  c: 2\n};\n", "export const a = {\n  b: 1,\n  c: 2\n};\n"),
+        ("Declare `a` with `const`", "a = 1;\nexport const b = [a];\n", "const a = 1;\nexport const b = [a];\n"),
+        ("Declare `a` with `let`", "a = 1;\na++;\nexport {};\n", "let a = 1;\na++;\nexport {};\n"),
+        ("Declare `a` with `const`", "for (a of [1]) console.log(a);\nexport {};\n", "for (const a of [1]) console.log(a);\nexport {};\n"),
+        ("Give `a` the type `string | number`", "let a;\nexport const f = () => a;\na = 1;\na = \"\";\n", "let a: string | number;\nexport const f = () => a;\na = 1;\na = \"\";\n"),
+        ("Give `a` the type `number`", "export class A {\n  a;\n  m() { this.a = 1; }\n}\n", "export class A {\n  a: number;\n  m() { this.a = 1; }\n}\n"),
+        ("Let the property be", "interface A { b?: string }\nexport const f = (a: A) => { a.b = undefined; };\n", "interface A { b?: string | undefined }\nexport const f = (a: A) => { a.b = undefined; };\n"),
+        ("Import what the module exports", "import * as star from \"./star\";\nstar();\n", "import star from \"./star\";\nstar();\n"),
+        ("Add `await`", "declare const p: Promise<{ a: number }>;\nexport const f = async () => p.a;\n", "declare const p: Promise<{ a: number }>;\nexport const f = async () => (await p).a;\n"),
+        ("Add `await`", "declare const p: Promise<number>;\nexport async function f() {\n  const n: number = p;\n  return n;\n}\n", "declare const p: Promise<number>;\nexport async function f() {\n  const n: number = await p;\n  return n;\n}\n"),
+        ("Add `await`", "declare const p: Promise<number>;\nexport const f = async () => Math.abs(p);\n", "declare const p: Promise<number>;\nexport const f = async () => Math.abs(await p);\n"),
+        ("Add `await`", "declare const p: Promise<number>;\nexport const f = async () => p * 2;\n", "declare const p: Promise<number>;\nexport const f = async () => await p * 2;\n"),
+        ("Add `await`", "declare const p: Promise<number>;\nexport const f = async () => 1 < p;\n", "declare const p: Promise<number>;\nexport const f = async () => 1 < await p;\n"),
+        ("Add `await`", "declare const p: Promise<number[]>;\nexport async function f() {\n  for (const a of p) console.log(a);\n}\n", "declare const p: Promise<number[]>;\nexport async function f() {\n  for (const a of await p) console.log(a);\n}\n"),
+        ("Make the function async", "export const f: () => Promise<number> = () => 1;\n", "export const f: () => Promise<number> = async () => 1;\n"),
+        ("Export `go` from own.ts", "import { go } from \"./own\";\ngo();\n", "import \"./jsx\";\n\n/** Goes. */\nexport function go() {}\nconst a = 1, b = 2;\nexport const x = [go, a, b];\n"),
+        ("Export `b` from own.ts", "import { b } from \"./own\";\nb;\n", "import \"./jsx\";\n\n/** Goes. */\nfunction go() {}\nconst a = 1, b = 2;\nexport const x = [go, a, b];\n\nexport { b };\n"),
+        ("Change to `getSize`", "class A { getSize() {} }\nexport class B extends A {\n  override getSise() {}\n}\n", "class A { getSize() {} }\nexport class B extends A {\n  override getSize() {}\n}\n"),
+    ];
+    let cases = cases.map(|(t, a, b)| (t, a.to_owned(), b.to_owned()));
+    repairs(&mut e, "ts", &cases);
+    let cases = [
+        ("Put the elements in", "export const a = <a /><b />;\n", "export const a = <><a /><b /></>;\n"),
+        ("Put the elements in", "export const a = (\n  <a>1</a>\n  <b />\n);\n", "export const a = (\n  <>\n    <a>1</a>\n    <b />\n  </>\n);\n"),
+        ("Write it as a string", "export const a = <a>1 > 2</a>;\n", "export const a = <a>1 {\">\"} 2</a>;\n"),
+    ];
+    repairs(&mut e, "tsx", &cases.map(|(t, a, b)| (t, a.to_owned(), b.to_owned())));
+
+    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "allowJs": true, "checkJs": true, "noUnusedParameters": true, "noUnusedLocals": true}}"#;
+    let mut e = Engine::on(&[("tsconfig.json", config)]);
+    let cases = [
+        ("Remove", "export function f<T>(): void {}\n", "export function f(): void {}\n"),
+        ("Remove", "export function f<T, U>(): void {}\n", "export function f(): void {}\n"),
+    ];
+    repairs(&mut e, "ts", &cases.map(|(t, a, b)| (t, a.to_owned(), b.to_owned())));
+    let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "allowJs": true, "checkJs": true}}"#;
+    let mut e = Engine::on(&[("tsconfig.json", config)]);
+    let cases = [
+        ("Rename `a` to `b`", "/**\n * @param {number} a The one.\n */\nexport function f(b) {}\n", "/**\n * @param {number} b The one.\n */\nexport function f(b) {}\n"),
+        ("Remove the comment for `a`", "/**\n * @param {number} a The one.\n *   And more.\n * @param {number} b\n */\nexport const f = (b) => {};\n", "/**\n * @param {number} b\n */\nexport const f = (b) => {};\n"),
+    ];
+    repairs(&mut e, "js", &cases.map(|(t, a, b)| (t, a.to_owned(), b.to_owned())));
+}
+
 #[test]
 fn quick_fixes_repair_the_error_they_belong_to() {
     let config = r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "esnext", "verbatimModuleSyntax": true, "noImplicitOverride": true, "allowUnusedLabels": false, "noUnusedLocals": true, "noUnusedParameters": true}}"#;
@@ -817,30 +931,7 @@ fn quick_fixes_repair_the_error_they_belong_to() {
     .iter()
     .map(|(t, a, b)| (*t, a.to_string(), b.to_string()))
     .collect();
-    let mut wrong = String::new();
-    for (i, (title, source, expected)) in cases.iter().enumerate() {
-        let file = format!("case{i}.ts");
-        std::fs::write(e.root.join(&file), source).unwrap();
-        e.open(&file);
-        let uri = e.uri(&file);
-        let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
-        let mut titles = Vec::new();
-        let mut out = None;
-        for d in problems.as_array().unwrap() {
-            let actions = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
-            for a in actions.as_array().into_iter().flatten() {
-                let t = a["title"].as_str().unwrap();
-                titles.push(t.to_owned());
-                if t.starts_with(title) && out.is_none() {
-                    out = Some(applied(source, &a["edit"]["changes"][&uri]));
-                }
-            }
-        }
-        if out.as_ref() != Some(expected) {
-            wrong += &format!("{title}\n  offered {titles:?} for {problems}\n  got  {out:?}\n  want {expected:?}\n");
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong}");
+    repairs(&mut e, "ts", &cases);
 }
 
 #[test]

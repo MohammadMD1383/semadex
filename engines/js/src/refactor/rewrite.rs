@@ -120,12 +120,24 @@ fn is_async(function: P<Node>) -> bool {
 
 /// `(a: number): string => {…}` from `function (a: number): string {…}`.
 fn arrow_text(f: &File, function: P<Node>) -> Result<String, Refusal> {
+    match own_context(function) {
+        Some(what) => Err(format!("it uses its own `{what}`")),
+        None => as_arrow(f, function),
+    }
+}
+
+/// The same for a function whose `this` was meant to be the one around it.
+pub fn method_to_arrow(f: &File, function: P<Node>) -> Result<String, Refusal> {
+    match own_context(function) {
+        Some(what) if what != "this" => Err(format!("it uses its own `{what}`")),
+        _ => as_arrow(f, function),
+    }
+}
+
+fn as_arrow(f: &File, function: P<Node>) -> Result<String, Refusal> {
     let what = if function.kind() == Kind::FunctionDeclaration { function.as_function_declaration().asterisk_token() } else { function.as_function_expression().asterisk_token() };
     if what.is_some() {
         return Err("a generator can't be an arrow function".into());
-    }
-    if let Some(what) = own_context(function) {
-        return Err(format!("it uses its own `{what}`"));
     }
     let head = head(f, function)?;
     let mut parts = f.text[head.clone()].trim().to_owned();
