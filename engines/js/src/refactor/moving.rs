@@ -4,7 +4,7 @@
 
 use super::extract::{above, begins_line, first_overload, gives_property};
 use super::scope::{self, Facts, Picked, Selection};
-use super::{Edit, File, Refactoring, Refusal, bytes, changes, with_file};
+use super::{Edit, File, Refactoring, Refusal, bytes, changes, requires, with_file};
 use crate::{Answer, Engine, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -38,6 +38,9 @@ struct Moved {
 
 /// Offered for declarations at the top of a file: whole ones, or one whose name is at the place.
 pub fn offered(f: &mut File, range: &Range<usize>) -> Option<Refactoring> {
+    if !is_module(f.file) && requires::is_commonjs(Path::new(f.file.file_name()), f.text) {
+        return requires::offered(Path::new(f.file.file_name()), f.text, range);
+    }
     let moved = selected(f, range)?;
     let first = moved.first().and_then(|s| declared_names(*s).first().map(|n| n.text())).unwrap_or("moved");
     let old = PathBuf::from(f.file.file_name());
@@ -237,7 +240,7 @@ pub fn canonical(folder: &Path, module: &str) -> PathBuf {
 }
 
 /// `a/b/../c` without the detour.
-fn normal(p: &Path) -> PathBuf {
+pub fn normal(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -712,7 +715,7 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
 }
 
 /// `./a` as seen from another folder.
-fn moved_specifier(old: &Path, new: &Path, module: &str) -> String {
+pub fn moved_specifier(old: &Path, new: &Path, module: &str) -> String {
     let target = normal(&old.parent().unwrap_or(old).join(module));
     let keep = target.to_string_lossy().into_owned();
     // The text after the last `/` stays as it was written.
@@ -816,7 +819,11 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     let uri = data["uri"].as_str().unwrap_or("");
     let old = text::path_of(uri).ok_or_else(|| failure("not a file"))?;
     let given = data["newName"].as_str().unwrap_or("");
-    let mut new = normal(&old.parent().unwrap_or(&old).join(given));
+    let beside = old.parent().unwrap_or(&old);
+    // `src/a.ts` is usually meant from the top of the project, `./a.ts` and `a.ts` never.
+    let folder = given.split_once('/').map(|(first, _)| first).filter(|first| !first.is_empty() && !first.starts_with('.'));
+    let from_top = folder.is_some_and(|d| !beside.join(d).is_dir() && e.root().join(d).is_dir());
+    let mut new = normal(&if from_top { e.root() } else { beside }.join(given));
     let known = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
     if given.is_empty() || given.ends_with('/') {
         return Err(failure("give the name of a file"));
@@ -827,6 +834,9 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     }
     if new == old {
         return Err(failure("the code is in that file already"));
+    }
+    if e.text(uri).is_some_and(|t| requires::is_commonjs(&old, &t)) {
+        return requires::resolve(e, action, &old, &new);
     }
     let exists = new.exists();
     let gone = || failure("the code has changed since this was offered");

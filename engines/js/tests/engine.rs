@@ -990,6 +990,52 @@ fn a_name_is_imported_as_other_files_import_it() {
 }
 
 #[test]
+fn commonjs_code_takes_its_requires_along_and_users_follow() {
+    let files = [
+        ("a.js", "'use strict'\n\nconst path = require('node:path')\nconst { one, two: second } = require('./lib/n')\n\n// Adds.\nfunction add (a) {\n  return path.join(a, second)\n}\nadd.twice = true\n\nfunction rest () {\n  return one\n}\n\nmodule.exports = {\n  add,\n  rest\n}\n"),
+        ("lib/n.js", "'use strict'\nexports.one = '1'\nexports.two = '2'\n"),
+        ("b.js", "const { add, rest } = require('./a')\nmodule.exports = { x: add('') + rest(), y: 1 }\n"),
+        ("c.js", "const a = require('./a')\nexports.z = a.add('')\n"),
+        ("d.js", "const all = require('./a').add\nexports.w = all\n"),
+    ];
+    let out = move_to(&files, "a.js", "add", "lib/add").unwrap();
+    assert_eq!(out["lib/add.js"], "'use strict'\n\nconst path = require('node:path')\nconst { two: second } = require('./n')\n\n// Adds.\nfunction add (a) {\n  return path.join(a, second)\n}\nadd.twice = true\n\nmodule.exports = { add }\n");
+    assert_eq!(out["a.js"], "'use strict'\n\nconst { one } = require('./lib/n')\n\nfunction rest () {\n  return one\n}\n\nmodule.exports = {\n  rest\n}\n");
+    assert_eq!(out["b.js"], "const { rest } = require('./a')\nconst { add } = require('./lib/add')\nmodule.exports = { x: add('') + rest(), y: 1 }\n");
+    assert_eq!(out["c.js"], "const { add } = require('./lib/add')\nexports.z = add('')\n");
+    assert_eq!(out["d.js"], "const all = require('./lib/add').add\nexports.w = all\n");
+    // Into a file that is there, and that used it.
+    let out = move_to(&files, "a.js", "add", "b").unwrap();
+    assert!(out["b.js"].starts_with("const { rest } = require('./a')\nconst path = require('node:path')\nconst { two: second } = require('./lib/n')\n\n// Adds.\nfunction add"), "{}", out["b.js"]);
+    assert!(out["b.js"].ends_with("module.exports = { x: add('') + rest(), y: 1, add }\n"), "{}", out["b.js"]);
+    // A file that passes the whole module on still finds everything there.
+    let mut more = files.to_vec();
+    more.push(("e.js", "const a = require('./a')\nmodule.exports = Object.keys(a)\n"));
+    let out = move_to(&more, "a.js", "add", "add").unwrap();
+    assert!(out["a.js"].contains("const { add } = require('./add')\n") && out["a.js"].contains("  add,\n"), "{}", out["a.js"]);
+    assert_eq!(out["c.js"], files[3].1);
+}
+
+#[test]
+fn commonjs_code_stays_where_files_would_load_each_other() {
+    let files = [
+        ("a.js", "const n = 1;\nfunction f() { return n; }\nfunction g() { return f() + n; }\nlet count = 0;\nfunction up() { count++; }\nexports.g = g;\nexports.h = function () { return exports.g(); };\nmodule.exports.k = f;\n"),
+        ("b.js", "const { g } = require('./a');\nconst k = g();\nmodule.exports = { k };\n"),
+        ("c.js", "const { k } = require('./b');\nmodule.exports = k;\n"),
+        ("e.mjs", "export const e = 1;\n"),
+    ];
+    let refused = |name: &str, to: &str| move_to(&files, "a.js", name, to).unwrap_err();
+    assert!(refused("f()", "f").contains("it uses `n`, and the old file still uses `f`"));
+    assert!(refused("up", "up").contains("assigns `count`"));
+    assert!(refused("h =", "h").contains("uses `exports`"));
+    assert!(refused("n =", "b").contains("load"), "a needs b, which needs a");
+    assert!(refused("n =", "e.mjs").contains("CommonJS"));
+    let out = move_to(&files, "a.js", "n =", "n").unwrap();
+    assert!(out["a.js"].starts_with("const { n } = require('./n');\n\nfunction f()"), "{}", out["a.js"]);
+    assert_eq!(out["n.js"], "const n = 1;\n\nexports.n = n;\n");
+}
+
+#[test]
 fn a_moved_component_takes_its_properties_along() {
     let files = [
         ("types.d.ts", "declare module 'react' { const React: { memo<T>(f: T): T }; export default React; export const useState: () => void; }\n\
