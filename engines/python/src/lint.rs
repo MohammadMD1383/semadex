@@ -152,6 +152,23 @@ pub fn check(db: &dyn ruff_db::Db, file: File) -> Vec<Diagnostic> {
     }
 }
 
+/// Why Ruff can't use a file with settings that can be read.
+pub fn refused(path: &Path) -> Option<String> {
+    let folder = path.parent()?;
+    if find_settings_toml(folder).ok().flatten()? != path {
+        return None;
+    }
+    resolve_root_settings(path, &AsIs, ConfigurationOrigin::Ancestor).err().map(|e| if e.root_cause().is::<std::io::Error>() { format!("{e:#}") } else { e.root_cause().to_string() })
+}
+
+/// What is wrong with `pyproject.toml` by the rules for packages.
+pub fn check_settings(path: &Path, code: &str) -> Vec<Diagnostic> {
+    let mut linter = rules_for(path).settings.linter.clone();
+    linter.rules = RuleTable::empty();
+    linter.rules.enable(Rule::InvalidPyprojectToml, true);
+    ruff_linter::toml::lint_toml(path, code, &linter, ruff_python_ast::TomlSourceType::Pyproject)
+}
+
 fn source_kind(db: &dyn ruff_db::Db, file: File) -> SourceKind {
     let source = source_text(db, file);
     match source.as_notebook() {

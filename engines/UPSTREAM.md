@@ -353,6 +353,7 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   annotation has the type of the fixture that pytest passes, and plugins of installed packages are searched for fixtures.
 - `ruff_db/src/notebook_file.rs` is new, and `ty_server/src/document/range.rs` uses it: positions in a notebook that no editor has
   open are those in the `.ipynb` file. `ty_server/src/session.rs` answers questions about such notebooks.
+  It leaves telling of settings that can't be read to `src/settings.rs`.
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
 - `ty_ide`: some functions are public, and a symbol tells where its name is.
 

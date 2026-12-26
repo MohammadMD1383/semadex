@@ -14,7 +14,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::HasType;
-use ty_python_semantic::types::Type;
+use ty_python_semantic::types::{Type, certainty, written};
 
 pub const WHAT: &str = "signature";
 
@@ -948,11 +948,17 @@ pub fn unknown_receivers(db: &ProjectDatabase, name: &str, known: &FxHashSet<(Fi
         name: &'a str,
         found: Vec<TextRange>,
     }
+    impl Finder<'_, '_, '_> {
+        /// `import_module(name)`, which gives a module but doesn't tell which.
+        fn is_some_module(&self, e: &Expr) -> bool {
+            certainty::module(&self.s.model, e).is_none() && written::of_expression(&self.s.model, e).is_some_and(|t| t == ["\u{1}types\u{2}ModuleType\u{3}"])
+        }
+    }
     impl<'n> SourceOrderVisitor<'n> for Finder<'_, '_, '_> {
         fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
             if let AnyNodeRef::ExprAttribute(a) = node
                 && a.attr.as_str() == self.name
-                && [a.value.inferred_type(&self.s.model), a.inferred_type(&self.s.model)].iter().any(|t| t.is_none_or(|t| matches!(t, Type::Dynamic(_) | Type::Never)))
+                && ([a.value.inferred_type(&self.s.model), a.inferred_type(&self.s.model)].iter().any(|t| t.is_none_or(|t| matches!(t, Type::Dynamic(_) | Type::Never))) || self.is_some_module(&a.value))
             {
                 self.found.push(a.attr.range());
             }

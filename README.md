@@ -646,6 +646,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
   applies Ruff's fixes and adds missing imports.
+- Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
+  that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
   `requirements.txt` lists are warnings.

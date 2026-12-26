@@ -34,6 +34,7 @@ mod package_api;
 mod profile;
 mod property;
 mod relocate;
+mod settings;
 mod rename;
 mod run;
 mod scopes;
@@ -113,7 +114,10 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
     let projects = context.projects;
     lint::refresh();
     match method {
-        "workspace/diagnostic" => return Ok(everything(projects, &params)),
+        "workspace/diagnostic" => {
+            settings::tell(context);
+            return Ok(everything(projects, &params));
+        }
         "workspace/symbol" => return Ok(symbols::search(projects, params["query"].as_str().unwrap_or(""))),
         "workspace/willRenameFiles" => return moving::files(projects, &params).map_err(refuse),
         "semadex/task" => return graph::task(projects, &params).map_err(refuse),
@@ -122,6 +126,12 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         _ => {}
     }
     let uri = params["textDocument"]["uri"].as_str().or(params["item"]["uri"].as_str()).unwrap_or("");
+    if method == "textDocument/diagnostic" {
+        settings::tell(context);
+        if uri.ends_with(".toml") {
+            return Ok(json!({"kind": "full", "items": settings::check(projects, uri)}));
+        }
+    }
     let (db, file) = text::find(projects, uri).ok_or_else(|| refuse(format!("{uri} can't be read")))?;
     let at = || text::offset(db, file, &params["position"]);
     Ok(match method {
@@ -154,14 +164,17 @@ fn everything(projects: &[ProjectDatabase], params: &Value) -> Value {
     let previous: FxHashMap<String, String> = params["previousResultIds"].as_array().into_iter().flatten().filter_map(known).collect();
     let uris: Vec<&str> = params["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let mut by_project: Vec<(&ProjectDatabase, Vec<(&str, ruff_db::files::File)>)> = projects.iter().map(|p| (p, vec![])).collect();
+    let mut settings = Vec::new();
     for uri in uris {
-        if let Some((db, file)) = text::find(projects, uri)
+        if uri.ends_with(".toml") {
+            settings.push(json!({"kind": "full", "uri": uri, "version": null, "items": settings::check(projects, uri)}));
+        } else if let Some((db, file)) = text::find(projects, uri)
             && let Some(p) = by_project.iter_mut().find(|(p, _)| std::ptr::eq(*p, db))
         {
             p.1.push((uri, file));
         }
     }
-    let out = Mutex::new(Vec::new());
+    let out = Mutex::new(settings);
     for (db, files) in by_project {
         // Trees of files that nobody works on take half of the memory, and are read again when needed. So all
         // that needs the tree of a file comes first, before others ask what it defines.

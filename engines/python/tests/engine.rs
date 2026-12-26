@@ -1949,3 +1949,24 @@ fn writes_types_that_python_can_read() {
     ];
     assert_eq!(all, wanted, "{now:#}");
 }
+
+#[test]
+fn names_mistakes_in_settings() {
+    let e = Engine::new("settings", &[("pyproject.toml", PROJECT), ("a.py", "import os\n")]);
+    let mut e = e;
+    let uri = e.uri("pyproject.toml");
+    for (text, line, level, message) in [
+        ("[project]\nname = \"a\"\nversion =\n", 2, 1, "string values must be quoted"),
+        ("[project]\nname = \"a\"\n[tool.ruff]\nline-length = \"x\"\n", 3, 1, "invalid type"),
+        ("[project]\nname = \"a\"\nrequires-python = \"abc\"\n", 2, 1, "Failed to parse version"),
+        ("[tool.ruff.lint]\nselect = [\"E\", \"ZZZ9\"]\n", 1, 2, "`ZZZ9`"),
+        ("[tool.ty.rules]\nnothing = \"error\"\n", 1, 2, "`nothing`"),
+    ] {
+        std::fs::write(e.root.join("pyproject.toml"), text).unwrap();
+        e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 2}]}}));
+        let all = e.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": [uri]}));
+        let found = &all["items"][0]["items"][0];
+        assert_eq!((found["range"]["start"]["line"].as_u64(), found["severity"].as_u64()), (Some(line), Some(level)), "{text}: {all}");
+        assert!(found["message"].as_str().unwrap().contains(message), "{all}");
+    }
+}
