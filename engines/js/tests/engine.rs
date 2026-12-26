@@ -1218,9 +1218,58 @@ fn a_function_is_inlined_where_that_changes_nothing() {
     assert_eq!(out, "export const n = (x: number) => ((x + 1) * 2) ** 2;\n");
     let out = one("function zed(s: string) {\n  return console.log(s);\n}\nzed(String(1));\n").unwrap();
     assert_eq!(out, "console.log(String(1));\n");
-    assert!(one("const zed = (a: number) => a + a;\nexport const n = zed(Math.random());\n").unwrap_err().contains("computed once"));
+    let out = one("const zed = (a: number) => a + a;\nexport const n = zed(Math.random());\n").unwrap();
+    assert_eq!(out, "const a = Math.random();\nexport const n = a + a;\n");
+    assert!(one("const zed = (a: number) => a + a;\nexport const n = Math.random() + zed(Math.random());\n").unwrap_err().contains("computed once"));
     assert!(one("const zed = (a: number) => a;\nexport const n = [1].map(zed);\n").unwrap_err().contains("without calling"));
     assert!(one("const k = 1;\nconst zed = () => k;\nexport const n = (k: string) => k + zed();\n").unwrap_err().contains("`k` means something else"));
+}
+
+#[test]
+fn a_function_of_several_statements_is_inlined() {
+    let one = |code: &str| across(&[("a.ts", code)], "a.ts", "zed", "Inline function", "").map(|mut o| o.remove("a.ts").unwrap());
+    // As a value: the last `return` gives it, names that clash get others.
+    let sum = "function zed(list: number[], start = 0) {\n  // Adds up.\n  let sum = start;\n  for (const n of list) sum += n; // one\n\n  return sum;\n}\n";
+    let out = one(&format!("{sum}export function f(sum: number, all: number[]) {{\n  const total = zed(all) + sum;\n  return total;\n}}\n")).unwrap();
+    assert_eq!(out, "export function f(sum: number, all: number[]) {\n  // Adds up.\n  let sum1 = 0;\n  for (const n of all) sum1 += n; // one\n\n  const total = sum1 + sum;\n  return total;\n}\n");
+    let out = one(&format!("{sum}export function f(all: number[]) {{\n  const total = zed(all.slice(1), 5);\n  return total;\n}}\n")).unwrap();
+    assert_eq!(out, "export function f(all: number[]) {\n  const list = all.slice(1);\n  // Adds up.\n  let total = 5;\n  for (const n of list) total += n; // one\n\n  return total;\n}\n");
+    // Early returns stay where the caller returns the result.
+    let early = "const zed = (n?: number) => {\n  if (!n) return 'none';\n  return `${n}`;\n};\n";
+    let out = one(&format!("{early}export const f = (n: number) => zed(n);\n")).unwrap();
+    assert_eq!(out, "export const f = (n: number) => {\n  if (!n) return 'none';\n  return `${n}`;\n};\n");
+    assert!(one(&format!("{early}export const f = (n: number) => zed(n) + 1;\n")).unwrap_err().contains("no statements can stand"));
+    assert!(one(&format!("{early}export function f(n: number) {{\n  const s = zed(n);\n  return s;\n}}\n")).unwrap_err().contains("returns early"));
+    // Braces where there were none, and a function that does nothing.
+    let out = one("function zed(s: string) {\n  console.log(s);\n  console.log(s);\n}\nexport function f(b: boolean) {\n  if (b) zed('a');\n  else zed('b');\n}\n").unwrap();
+    assert_eq!(out, "export function f(b: boolean) {\n  if (b) {\n    console.log('a');\n    console.log('a');\n  }\n  else {\n    console.log('b');\n    console.log('b');\n  }\n}\n");
+    let out = one("function zed() {}\nexport function f() {\n  zed();\n  return 1;\n}\n").unwrap();
+    assert_eq!(out, "export function f() {\n  return 1;\n}\n");
+    // Async functions, patterns and rest parameters.
+    let out = one("async function zed({ url, tries = 1 }: { url: string; tries?: number }, ...more: string[]) {\n  const r = await fetch(url + tries + more);\n  return r.text();\n}\nexport async function f(url: string) {\n  const text = await zed({ url }, 'a', url);\n  return text;\n}\n").unwrap();
+    assert_eq!(out, "export async function f(url: string) {\n  const { url: url1, tries = 1 }: { url: string; tries?: number } = { url };\n  const more: string[] = ['a', url];\n  const r = await fetch(url1 + tries + more);\n  const text = await r.text();\n  return text;\n}\n");
+    // An object that is taken apart at once.
+    let out = one("function zed() {\n  const a = Math.random();\n  const b = [a];\n  return { a, b, c: a + 1, d: 4 };\n}\nexport function f(a: number) {\n  const { a: x, c, b } = zed();\n  return [a, x, c, b];\n}\n").unwrap();
+    assert_eq!(out, "export function f(a: number) {\n  const x = Math.random();\n  const b = [x];\n  const c = x + 1;\n  return [a, x, c, b];\n}\n");
+    // What happens before the call has to stay before it.
+    let pop = "let left = 3;\nfunction zed() {\n  left -= 1;\n  return left;\n}\n";
+    assert!(one(&format!("{pop}export const n = left + zed();\n")).unwrap_err().contains("no statements can stand"));
+    assert!(one(&format!("{pop}export const n = () => {{\n  while (zed()) console.log(1);\n}};\n")).unwrap_err().contains("no statements can stand"));
+    let out = one(&format!("{pop}export const n = Math.max(1, zed(), left);\n")).unwrap();
+    assert_eq!(out, "let left = 3;\nleft -= 1;\nexport const n = Math.max(1, left, left);\n");
+}
+
+#[test]
+fn a_method_is_inlined() {
+    let one = |code: &str| across(&[("a.ts", code)], "a.ts", "zed", "Inline function", "").map(|mut o| o.remove("a.ts").unwrap());
+    let out = one("export class A {\n  private n = 0;\n  private zed(by: number) {\n    this.n += by;\n    return this.n;\n  }\n  up() {\n    return this.zed(1);\n  }\n  both(o: A) {\n    const by = o.zed(2);\n    this.zed(by);\n  }\n}\n").unwrap();
+    assert_eq!(out, "export class A {\n  private n = 0;\n  up() {\n    this.n += 1;\n    return this.n;\n  }\n  both(o: A) {\n    o.n += 2;\n    const by = o.n;\n    this.n += by;\n  }\n}\n");
+    let out = one("class A {\n  n = 1;\n  zed() {\n    return () => this.n;\n  }\n}\nconst a = new A();\nexport const n = a.zed()();\n").unwrap();
+    assert_eq!(out, "class A {\n  n = 1;\n}\nconst a = new A();\nexport const n = (() => a.n)();\n");
+    assert!(one("export class A {\n  zed() {\n    return 1;\n  }\n  n = this.zed();\n}\n").unwrap_err().contains("exported"));
+    assert!(one("class A {\n  zed() {\n    return 1;\n  }\n}\nclass B extends A {\n  zed() {\n    return 2;\n  }\n}\nexport const n = new B().zed();\n").unwrap_err().contains("other ways than `new`"));
+    assert!(one("interface I {\n  zed(): number;\n}\nclass A implements I {\n  zed() {\n    return 1;\n  }\n}\nexport const n = new A();\n").is_err());
+    assert!(one("class A {\n  #n = 1;\n  zed() {\n    return this.#n;\n  }\n}\nconst a = new A();\nexport const n = a.zed();\n").unwrap_err().contains("outside the class"));
 }
 
 const SHOP: &[(&str, &str)] = &[

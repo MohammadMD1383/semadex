@@ -1,16 +1,15 @@
 //! Refactorings of a declaration and all its usages, in every file: safe delete, change signature
-//! and inline function. TypeScript has none of them. What needs the usages is checked when one is
-//! picked, because finding them can load more projects.
+//! and inline function (in `inline_function`). TypeScript has none of them. What needs the usages is
+//! checked when one is picked, because finding them can load more projects.
 
 use super::extract::{above, begins_line};
 use super::fixes::at;
-use super::inline::{parentheses, reads};
-use super::scope::{self, Facts, visible};
-use super::{Edit, File, Refactoring, Refusal, bytes, changes, offset, with_file};
+use super::scope::{self, Facts};
+use super::{Edit, File, Refactoring, inline_function, Refusal, bytes, changes, offset, with_file};
 use crate::{Answer, Engine, commonjs, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
-use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SymbolFlags};
+use tsrs_ast::{self as ast, Kind, Node};
 use tsrs_core::P;
 
 pub const DELETE: &str = "delete";
@@ -25,7 +24,7 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
     let add = |title: String, kind, id: &str, new_name, outcome: Result<(), Refusal>| Refactoring { title, kind, id: id.into(), new_name, outcome: outcome.map(|()| Vec::new()) };
     if let Some(function) = function_of(n) {
         if n.kind() != Kind::ConstructorKeyword {
-            out.push(add(format!("Inline function '{what}'"), "refactor.inline.function", INLINE, None, body_of(f, n, function).map(|_| ())));
+            out.push(add(format!("Inline function '{what}'"), "refactor.inline.function", INLINE, None, inline_function::offer(f, n, function)));
         }
         let parameters = own_parameters(function);
         let now = parameters.iter().map(|p| tidy(f.slice(*p))).collect::<Vec<_>>().join(", ");
@@ -134,7 +133,7 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     let usages = usages(e, uri, &start)?;
     let edits = match id {
         DELETE => delete(e, uri, &start, &usages)?,
-        INLINE => inline(e, uri, &start, &usages)?,
+        INLINE => inline_function::inline(e, uri, &start, &usages)?,
         OBJECT => to_object(e, uri, &start, &usages)?,
         _ => signature(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
     };
@@ -144,16 +143,16 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
     Ok(action)
 }
 
-type Changed = Vec<(String, Value)>;
+pub type Changed = Vec<(String, Value)>;
 
-fn edited(f: &File, uri: &str, edits: Vec<Edit>) -> (String, Value) {
+pub fn edited(f: &File, uri: &str, edits: Vec<Edit>) -> (String, Value) {
     (uri.to_owned(), changes(f, uri, edits)["changes"][uri].take())
 }
 
 // Safe delete
 
 /// What to take out with a declaration. `None` where deleting makes no sense.
-fn deletion(f: &mut File, n: P<Node>) -> Option<Result<Vec<Edit>, Refusal>> {
+pub fn deletion(f: &mut File, n: P<Node>) -> Option<Result<Vec<Edit>, Refusal>> {
     let d = n.parent().filter(|_| n.kind() != Kind::Constructor)?;
     let decorated = d.modifiers().is_some_and(|m| m.nodes().iter().any(|m| m.kind() == Kind::Decorator));
     if decorated {
@@ -193,7 +192,7 @@ fn element(f: &File, all: &[P<Node>], n: P<Node>) -> Option<Edit> {
 }
 
 /// Whole lines, with one of the empty lines around them.
-fn removal(f: &File, n: P<Node>) -> Edit {
+pub fn removal(f: &File, n: P<Node>) -> Edit {
     let (start, end) = (f.start(n), f.end(n));
     let after = f.text[end..f.line_end(end)].trim();
     if !begins_line(f, start) || !matches!(after, "" | "," | ";") {
@@ -262,187 +261,6 @@ pub fn call_of(n: P<Node>) -> Option<P<Node>> {
 pub fn is_neutral(n: P<Node>) -> bool {
     let specifier = n.parent().is_some_and(|p| matches!(p.kind(), Kind::ImportSpecifier | Kind::ExportSpecifier | Kind::ImportClause | Kind::ExportAssignment));
     specifier || ast::is_part_of_type_query(n) || ast::is_part_of_type_node(n)
-}
-
-// Inline function
-
-/// The expression a call stands for.
-fn body_of(f: &mut File, n: P<Node>, function: P<Node>) -> Result<P<Node>, Refusal> {
-    let body = function.body().ok_or("it has no body here")?;
-    let value = match body.kind() {
-        Kind::Block => match body.statements() {
-            [s] if s.kind() == Kind::ReturnStatement => s.expression(),
-            [s] if s.kind() == Kind::ExpressionStatement => s.expression(),
-            _ => None,
-        },
-        _ => Some(body),
-    };
-    let value = value.ok_or("only functions that consist of one expression can be inlined")?;
-    if function.modifier_flags().intersects(ModifierFlags::Async) || ast::get_function_flags(Some(function)).intersects(ast::FunctionFlags::Generator) {
-        return Err("it is async or a generator".into());
-    }
-    let d = n.parent().ok_or("it is not declared here")?;
-    if !matches!(d.kind(), Kind::FunctionDeclaration | Kind::VariableDeclaration) {
-        return Err("only functions can be inlined, not methods".into());
-    }
-    if ast::get_combined_modifier_flags(d).intersects(ModifierFlags::Export) {
-        return Err("it is exported".into());
-    }
-    if d.kind() == Kind::VariableDeclaration && !ast::is_var_const(d) {
-        return Err("another function can be assigned to it".into());
-    }
-    if function.type_node().is_some_and(|t| t.kind() == Kind::TypePredicate) {
-        return Err("TypeScript relies on what it says about the type".into());
-    }
-    let plain = |p: &P<Node>| p.initializer().is_none() && p.name().is_some_and(|n| n.kind() == Kind::Identifier) && p.as_parameter_declaration().dot_dot_dot_token().is_none();
-    if function.parameters().len() != own_parameters(function).len() || !function.parameters().iter().all(plain) {
-        return Err("only plain parameters can be replaced".into());
-    }
-    let facts = Facts::of(f, &[value]);
-    if facts.this.is_some() || facts.arguments || facts.super_ || facts.new_target {
-        return Err("it uses `this` or `arguments`".into());
-    }
-    if d.symbol().is_some_and(|s| scope::declarations(f, s).count() > 1) {
-        return Err("it has overloads".into());
-    }
-    Ok(value)
-}
-
-fn inline(e: &Engine, uri: &str, start: &Value, usages: &Usages) -> Result<Changed, Value> {
-    if let Some((other, _)) = usages.files.iter().find(|(f, _)| f != uri) {
-        return Err(failure(format!("it is also used in {other}")));
-    }
-    let gone = || failure("the code has changed since this was offered");
-    let edits = with_file(e, uri, |f| {
-        let start = text::offset(f.text, start);
-        let n = name_at(f, &(start..start)).ok_or_else(gone)?;
-        let function = function_of(n).ok_or_else(gone)?;
-        let value = body_of(f, n, function).map_err(failure)?;
-        inlined(f, n, function, value, usages).map(|edits| edited(f, uri, edits)).map_err(failure)
-    })??;
-    Ok(vec![edits])
-}
-
-fn inlined(f: &mut File, n: P<Node>, function: P<Node>, value: P<Node>, usages: &Usages) -> Result<Vec<Edit>, Refusal> {
-    let facts = Facts::of(f, &[value]);
-    let d = n.parent().ok_or("it is not declared here")?;
-    // Where each parameter stands in the value.
-    let mut parameters = Vec::new();
-    for p in function.parameters() {
-        let symbol = p.name().and_then(|n| f.checker.get_symbol_at_location_exported(n)).ok_or("a parameter has no name")?;
-        let uses: Vec<(P<Node>, bool)> = facts.of_symbol(symbol).map(|u| (u.node, u.nested)).collect();
-        if facts.of_symbol(symbol).any(|u| u.write) {
-            return Err(format!("it changes its parameter `{}`", symbol.name()));
-        }
-        parameters.push((symbol, uses));
-    }
-    let returns = !function.body().is_some_and(|b| b.kind() == Kind::Block && b.statements().first().is_some_and(|s| s.kind() == Kind::ExpressionStatement));
-    // `x => g(x)`: the arguments happen in the same order, right before `g`.
-    let order: Vec<P<Node>> = parameters.iter().flat_map(|(_, u)| u.iter().map(|u| u.0)).collect();
-    let forwards = value.kind() == Kind::CallExpression
-        && value.expression().is_some_and(reads)
-        && value.arguments().iter().all(|a| scope::is_plain(*a))
-        && parameters.iter().all(|(_, u)| u.len() == 1 && !u[0].1)
-        && order.windows(2).all(|w| w[0].pos() < w[1].pos())
-        && order.iter().all(|u| value.arguments().contains(u));
-    let mut edits = Vec::new();
-    let mut calls = 0;
-    for r in usages.files.iter().flat_map(|(_, r)| r) {
-        let range = bytes(f.text, r);
-        let Some(u) = at(f, &range).filter(|u| *u != n) else { continue };
-        let line = f.line(f.start(u));
-        let call = call_of(u).filter(|c| c.kind() == Kind::CallExpression && c.expression() == Some(u));
-        let call = call.ok_or_else(|| format!("line {line} uses it without calling it"))?;
-        if d.pos() <= u.pos() && u.end() <= d.end() {
-            return Err("it calls itself".into());
-        }
-        if !returns && call.parent().is_none_or(|p| p.kind() != Kind::ExpressionStatement) {
-            return Err(format!("line {line} uses its result, which is always `undefined`"));
-        }
-        for x in &facts.uses {
-            let inside = scope::declarations(f, x.symbol).any(|d| function.pos() <= d.pos() && d.end() <= function.end());
-            let parameter = parameters.iter().any(|(p, _)| scope::same(*p, x.symbol));
-            if x.symbol.flags().intersects(SymbolFlags::TypeParameter) && inside {
-                return Err("it uses its type parameters".into());
-            }
-            if !inside && !parameter && !visible(f, x.symbol, x.node.text(), u) {
-                return Err(format!("`{}` means something else on line {line}", x.node.text()));
-            }
-        }
-        let arguments = call.arguments();
-        if arguments.iter().any(|a| a.kind() == Kind::SpreadElement) || arguments.len() > parameters.len() {
-            return Err(format!("the arguments on line {line} don't match the parameters"));
-        }
-        let from = f.start(value);
-        let mut code = f.text[from..f.end(value)].to_owned();
-        let mut inner = Vec::new();
-        for (i, (symbol, uses)) in parameters.iter().enumerate() {
-            let a = arguments.get(i).copied();
-            let once = uses.len() == 1 && !uses[0].1 && scope::is_pure(value) && always(uses[0].0, value);
-            let pure = a.is_none_or(scope::is_pure);
-            if !pure && !once && !forwards {
-                return Err(format!("the argument for `{}` on line {line} has to be computed once, and first", symbol.name()));
-            }
-            if let Some(a) = a.filter(|a| uses.len() > 1 && !scope::is_plain(*a)) {
-                return Err(format!("`{}` on line {line} would be made {} times", f.slice(a), uses.len()));
-            }
-            let literal = a.is_none_or(|a| matches!(a.kind(), Kind::StringLiteral | Kind::NumericLiteral | Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword));
-            if uses.iter().any(|u| u.1) && !literal {
-                return Err(format!("`{}` is used by a function inside it, which can run later", symbol.name()));
-            }
-            for (u, _) in uses {
-                let mut text = a.map_or("undefined", |a| f.slice(a)).to_owned();
-                let p = u.parent().unwrap_or(*u);
-                if a.is_some_and(|a| parentheses(f, *u, p, a)) {
-                    text = format!("({text})");
-                }
-                if p.kind() == Kind::ShorthandPropertyAssignment {
-                    text = format!("{}: {text}", f.slice(*u));
-                }
-                inner.push((f.start(*u) - from..f.end(*u) - from, text));
-            }
-        }
-        // At most one argument that does something, unless they keep their order.
-        if !forwards && arguments.iter().filter(|a| !scope::is_pure(**a)).count() > 1 {
-            return Err(format!("the arguments on line {line} would be computed in another order"));
-        }
-        inner.sort_by_key(|i| i.0.start);
-        for (r, t) in inner.into_iter().rev() {
-            code.replace_range(r, &t);
-        }
-        let code = f.reindent(&code, &[], f.indent(from), f.indent(f.start(call)));
-        let p = call.parent().unwrap_or(call);
-        let code = if parentheses(f, call, p, value) { format!("({code})") } else { code };
-        let code = format!("{}{code}", f.semicolon_before(call, &code));
-        let range = f.start(call)..f.end(call);
-        if edits.iter().any(|e: &Edit| e.at.start < range.end && range.start < e.at.end) {
-            return Err(format!("line {line} calls it inside its own arguments; inline the variable or call first"));
-        }
-        edits.push(Edit { at: range, text: code });
-        calls += 1;
-    }
-    if calls == 0 {
-        return Err("it is never called; delete it instead".into());
-    }
-    edits.extend(deletion(f, n).and_then(Result::ok).ok_or("its declaration can't be removed")?);
-    Ok(edits)
-}
-
-/// Whether evaluating the whole always evaluates this part.
-fn always(n: P<Node>, whole: P<Node>) -> bool {
-    let sometimes = |p: P<Node>| {
-        let logical = p.kind() == Kind::BinaryExpression && matches!(p.as_binary_expression().operator_token.kind(), Kind::AmpersandAmpersandToken | Kind::BarBarToken | Kind::QuestionQuestionToken);
-        logical || p.kind() == Kind::ConditionalExpression || ast::is_optional_chain(p)
-    };
-    let mut p = n;
-    while p != whole {
-        let Some(up) = p.parent() else { return false };
-        if sometimes(up) {
-            return false;
-        }
-        p = up;
-    }
-    true
 }
 
 // Change signature

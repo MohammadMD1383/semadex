@@ -202,7 +202,7 @@ uses the whole object. It also lists the packages in each
   become classes by hand, and Flow types are not read. It is one file at a time; untyped parameters stay untyped.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable or function, move declarations to another file (`import` and `export`, or CommonJS with
+  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
   `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),

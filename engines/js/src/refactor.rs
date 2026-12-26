@@ -9,6 +9,7 @@ mod fixes;
 mod hierarchy;
 mod imports;
 mod inline;
+mod inline_function;
 mod lint;
 mod members;
 mod modules;
