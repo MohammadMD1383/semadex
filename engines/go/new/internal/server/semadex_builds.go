@@ -98,6 +98,9 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 	if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
 		return err
 	}
+	if err := golang.SemadexKeepsExamples(ctx, snapshot, changes); err != nil {
+		return err
+	}
 	wanted, err := golang.SemadexAffected(ctx, snapshot, changes)
 	if err != nil || wanted == nil {
 		return err

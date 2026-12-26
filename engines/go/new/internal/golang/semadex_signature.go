@@ -11,6 +11,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"go/types"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -516,6 +517,9 @@ func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc p
 	return newChangeSet(ctx, snapshot).changeSignature(loc, text, nil)
 }
 
+// calledByGoTest matches the names of functions that go test looks for.
+var calledByGoTest = regexp.MustCompile(`^(Test|Benchmark|Fuzz|Example)($|\P{Ll})`)
+
 // SemadexReorder changes the function around rng to have only those of its parameters, in that order.
 func SemadexReorder(ctx context.Context, snapshot *cache.Snapshot, pgf *parsego.File, rng protocol.Range, order []int) ([]protocol.DocumentChange, error) {
 	info := findParam(pgf, rng)
@@ -593,6 +597,9 @@ func (c *changeSet) changeSignature(loc protocol.Location, text string, order []
 	}
 	if d.obj.Signature().Recv() == nil && (d.name.Name == "main" && f.pkg.Metadata().Name == "main" || d.name.Name == "init") {
 		return nil, fmt.Errorf("the signature of `%s` is given by Go", d.name.Name)
+	}
+	if d.obj.Signature().Recv() == nil && isTest(f.pgf.URI) && calledByGoTest.MatchString(d.name.Name) {
+		return nil, fmt.Errorf("the signature of `%s` is given by go test", d.name.Name)
 	}
 	ds, err := c.family(d)
 	if err != nil {

@@ -1515,7 +1515,7 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..861251c 100644
+index e12e915..b2a523d 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
 @@ -8,6 +8,7 @@ import (
@@ -1526,7 +1526,7 @@ index e12e915..861251c 100644
  	"golang.org/x/tools/gopls/internal/file"
  	"golang.org/x/tools/gopls/internal/golang"
  	"golang.org/x/tools/gopls/internal/label"
-@@ -25,15 +26,43 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -25,15 +26,48 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  		return nil, err
  	}
  	defer release()
@@ -1564,13 +1564,18 @@ index e12e915..861251c 100644
 +		return nil, err
 +	}
 +	changes = mergeChanges(changes, outside)
++	examples, err := golang.SemadexRenameExamples(ctx, snapshot, params.NewName, changes)
++	if err != nil {
++		return nil, err
++	}
++	changes = mergeChanges(changes, examples)
 +	if changes, err = s.renameInTemplates(ctx, snapshot, params, changes); err != nil {
 +		return nil, err
 +	}
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +82,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +87,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
