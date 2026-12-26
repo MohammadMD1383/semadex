@@ -21,7 +21,7 @@ use syntax::{
     Parse, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
 };
 
-use super::{is_type_decl, prev_non_whitespace, terminates};
+use super::{is_type_decl, prev_non_whitespace, terminates, KeepOptions};
 
 /// 要插入的换行：每个是把两个 token 之间的空白（可能为空）换成换行。有 `range` 时只拆完全落在
 /// 选区里的空白。
@@ -32,8 +32,17 @@ pub(super) fn joined_line_breaks(
     parse: &Parse<ast::CompilationUnit>,
     text: &str,
     range: Option<TextRange>,
+    keep: &KeepOptions,
 ) -> Vec<TextEdit> {
     use SyntaxKind::*;
+    // semadex: nothing is opened up that is on one line, where such lines are left alone.
+    let on_one_line = |node: &SyntaxNode| !text[node.text_range()].contains('\n');
+    let shares_line = |node: &SyntaxNode| {
+        let previous = node.prev_sibling();
+        previous.is_some_and(|p| {
+            !text[TextRange::new(p.text_range().end(), node.text_range().start())].contains('\n')
+        })
+    };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     // 单独的 `\r` 也是换行，下面按 `\n` 分行就对不上：不拆
     if text
@@ -71,7 +80,7 @@ pub(super) fn joined_line_breaks(
                 && constants.is_empty()
                 && members.len() == 1
                 && members[0].kind() == INITIALIZER_BLOCK;
-            if double_brace {
+            if double_brace || keep.keep_simple_classes_in_one_line && on_one_line(&node) {
                 continue;
             }
             // 只有常量的枚举体、枚举常量的类体：里面有别的换行（方法体被拆开）时才拆
@@ -98,9 +107,19 @@ pub(super) fn joined_line_breaks(
             );
             add(&mut closing_brace(&node).into_iter(), only_if);
         } else if let Some(block) = ast::Block::cast(node.clone()) {
+            let is_kept = match node.parent().map(|p| p.kind()) {
+                Some(METHOD_DECL | CONSTRUCTOR_DECL) => keep.keep_simple_methods_in_one_line,
+                Some(LAMBDA_EXPR) => keep.keep_simple_lambdas_in_one_line,
+                _ => keep.keep_simple_blocks_in_one_line,
+            };
+            if is_kept && block.statements().count() == 1 && on_one_line(&node) {
+                continue;
+            }
+            let joined = keep.keep_multiple_expressions_in_one_line;
             add(
                 &mut block
                     .statements()
+                    .filter(|stmt| !joined || !shares_line(stmt.syntax()))
                     .filter_map(|stmt| first_token_in_subtree(stmt.syntax())),
                 None,
             );
@@ -144,6 +163,7 @@ pub(super) fn joined_line_breaks(
             add(
                 &mut case
                     .statements()
+                    .filter(|_| !keep.keep_multiple_expressions_in_one_line)
                     .filter_map(|stmt| first_token_in_subtree(stmt.syntax()))
                     .filter(|t| {
                         t.kind() != L_CURLY
@@ -152,7 +172,7 @@ pub(super) fn joined_line_breaks(
                 label_gap,
             );
         } else if let Some(modifiers) = ast::ModifierList::cast(node.clone()) {
-            if !wraps_annotations(&modifiers) {
+            if keep.keep_annotations_in_one_line || !wraps_annotations(&modifiers) {
                 continue;
             }
             for element in node.children_with_tokens() {

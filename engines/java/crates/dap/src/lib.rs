@@ -14,6 +14,7 @@ mod breakpoints;
 mod class_patch;
 mod command;
 mod compiled;
+mod compiled_kotlin;
 mod completions;
 mod decompiled;
 mod eval;

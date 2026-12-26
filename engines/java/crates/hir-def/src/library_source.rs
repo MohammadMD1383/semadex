@@ -4,7 +4,10 @@
 //! 只有带方法体的方法才有）。有源码包（`src.zip`、sources jar）时从源码里补上。
 //! 按最外层的类惰性解析，只在展示签名、文档时才用到，不影响类型检查。
 
-use std::sync::Arc;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use base_db::{workspace, Db, Workspace};
 use rustc_hash::FxHashMap;
@@ -152,8 +155,32 @@ fn library_source_file(
     let container = class_paths.container_path_at(container)?;
     let archive = class_paths.sources_of(project, container)?;
     let text = classfile::read_source(&archive, &format!("{outermost}.java"))?;
-    let unit = ast::CompilationUnit::parse(&text).tree();
-    let simple = outermost.rsplit('/').next().unwrap_or(&outermost);
+    Some(Arc::new(classes_in(&text, &outermost)))
+}
+
+/// semadex: the same for a JDK without `src.zip`. No query, as a file appears once it was
+/// asked for (see `classfile::fetching`).
+fn jdk_source_file(db: &dyn Db, container: u32, outermost: &SmolStr) -> Option<Arc<SourceFile>> {
+    type Parsed = FxHashMap<(PathBuf, SmolStr), Arc<SourceFile>>;
+    static PARSED: OnceLock<Mutex<Parsed>> = OnceLock::new();
+    let ws = workspace(db);
+    let class_paths = ws.class_paths(db);
+    let container = class_paths.container_path_at(container)?;
+    let home = class_paths.jdk_without_sources(ws.project(db), container)?;
+    let parsed = PARSED.get_or_init(Default::default);
+    let key = (home, outermost.clone());
+    if let Some(known) = parsed.lock().ok()?.get(&key) {
+        return Some(known.clone());
+    }
+    let text = classfile::jdk_source(&key.0, outermost)?;
+    let classes = Arc::new(classes_in(&text, outermost));
+    parsed.lock().ok()?.insert(key, classes.clone());
+    Some(classes)
+}
+
+fn classes_in(text: &str, outermost: &str) -> SourceFile {
+    let unit = ast::CompilationUnit::parse(text).tree();
+    let simple = outermost.rsplit('/').next().unwrap_or(outermost);
     let mut classes = SourceFile::default();
     for decl in unit.type_decls() {
         let Some(name) = decl.name() else { continue };
@@ -168,7 +195,7 @@ fn library_source_file(
         };
         collect_class(&decl, &binary_name, &mut classes);
     }
-    Some(Arc::new(classes))
+    classes
 }
 
 /// 依赖库里的类在源码包里的声明。源码里的类（或没有源码包的库）返回 `None`。
@@ -186,7 +213,8 @@ pub fn library_class_source(db: &dyn Db, class: ClassId) -> Option<Arc<LibraryCl
             .containers_of(Platform::of_class(db, class).index(), &outermost)
             .next()?,
     };
-    library_source_file(db, workspace(db), container, outermost)?
+    library_source_file(db, workspace(db), container, outermost.clone())
+        .or_else(|| jdk_source_file(db, container, &outermost))?
         .get(&data.binary_name)
         .cloned()
 }
@@ -234,7 +262,17 @@ pub fn method_param_names(db: &dyn Db, method: MethodId) -> Vec<Option<Name>> {
     let Some(method_data) = data.methods.get(method.idx as usize) else {
         return Vec::new();
     };
-    let names: Vec<Option<Name>> = method_data.params.iter().map(|p| p.name.clone()).collect();
+    // semadex: `arg0` is what a decompiled class calls a parameter that lost its name.
+    let is_made_up = |name: &Name| {
+        let number = name.as_str().strip_prefix("arg");
+        !data.is_source
+            && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let names: Vec<Option<Name>> = method_data
+        .params
+        .iter()
+        .map(|p| p.name.clone().filter(|name| !is_made_up(name)))
+        .collect();
     if data.is_source || names.iter().all(Option::is_some) {
         return names;
     }
