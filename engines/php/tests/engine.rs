@@ -1032,7 +1032,7 @@ if (defined('MAYBE')) { echo MAYBE; }
     let other = "<?php\nnamespace App\\Other;\nconst DEEP = 1;\ndefine('ELSEWHERE', 1);\n";
     let dynamic = "<?php\nforeach (['A_B'] as $n) { define($n, 1); }\necho A_B;\n";
     let mut e = Engine::new("constants", &[COMPOSER, ("src/a.php", text), ("src/b.php", other), ("src/c.php", dynamic)]);
-    for (file, told) in [("src/a.php", &["7: Constant HER not found", "7: Constant App\\NOPE not found"][..]), ("src/c.php", &[])] {
+    for (file, told) in [("src/a.php", &["7: Constant HER not found, did you mean `HERE`?", "7: Constant App\\NOPE not found"][..]), ("src/c.php", &[])] {
         e.open(file);
         let uri = e.uri(file);
         let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
@@ -2206,6 +2206,32 @@ fn coverage_tells_what_no_test_runs() {
     assert_eq!(data["files"][0]["file"], "src/Cart.php", "{told:#}");
     assert_eq!(data["files"][0]["never_ran"], json!([[9, 9]]), "{told:#}");
     assert!(told["ok"] == true && data["tests_passed"] == true && data["files"].as_array().unwrap().len() == 1, "{told:#}");
+    // Only the tests that can get there.
+    let told = e.ask("semadex/task", json!({"task": "coverage", "args": ["src/Cart.php"], "cwd": root}));
+    assert_eq!(told["data"]["files"][0]["never_ran"], json!([[9, 9]]), "{told:#}");
+    assert!(told["text"].as_str().unwrap().contains("only the 1 tests"), "{told:#}");
+}
+
+/// The versions that CI tries are in its workflow.
+#[test]
+fn some_tests_can_be_run() {
+    let mut e = Engine::new("some-tests", &[COMPOSER]);
+    if runner::install(&e.root).is_none() {
+        return;
+    }
+    let root = e.root.clone();
+    let mut run = |args: &[&str]| e.try_ask("semadex/task", json!({"task": "tests", "args": args, "cwd": root}));
+    let told = run(&["tests/CartTest.php"]).unwrap();
+    assert!(told["ok"] == true && told["data"]["ran"] == 1, "{told:#}");
+    let cart = root.join("src/Cart.php");
+    std::fs::write(&cart, runner::CART.replace("array_sum($this->prices)", "4")).unwrap();
+    e.change("src/Cart.php", &runner::CART.replace("array_sum($this->prices)", "4"));
+    let mut run = |args: &[&str]| e.try_ask("semadex/task", json!({"task": "tests", "args": args, "cwd": root}));
+    let told = run(&["--affected", "src/Cart.php:15"]).unwrap();
+    let failed = &told["data"]["failed"][0];
+    assert!(told["ok"] == false && failed["at"].as_str().unwrap().starts_with("tests/CartTest.php:"), "{told:#}");
+    assert!(failed["message"].as_str().unwrap().contains("4 is identical to 3"), "{told:#}");
+    assert!(run(&["NoSuchTest"]).unwrap_err().contains("no such test"));
 }
 
 const SHOP: &[(&str, &str)] = &[
@@ -2434,6 +2460,93 @@ fn dependencies_and_cycles_are_told() {
     }
     let told = e.try_ask("semadex/task", json!({"task": "dependencies", "args": ["App\\Nope"], "cwd": root})).unwrap_err();
     assert!(told.contains("no namespace, file or folder"), "{told}");
+}
+
+#[test]
+fn the_name_that_was_meant_is_offered() {
+    let code = "<?php
+namespace App;
+class Item { public int $price = 1; private int $secret = 1; }
+class Cart {
+    const MAX_ITEMS = 5;
+    private static int $made = 0;
+    public function total(): int { return 1; }
+    public function run(array $items): void {
+        array_colum($items, 'x');
+        $this->totl();
+        echo self::MAX_ITEM, self::$mad, $itmes;
+        $i = new Itme();
+        echo (new Item)->pric, (new Item)->secre;
+        new \\DateTim();
+        implode(seperator: ',', array: []);
+        echo PHP_INT_MXA;
+        nothing_like_it();
+    }
+}
+";
+    let mut e = Engine::new("meant", &[COMPOSER, ("src/Cart.php", code)]);
+    e.open("src/Cart.php");
+    let uri = e.uri("src/Cart.php");
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let mut all = Vec::new();
+    for d in found["items"].as_array().unwrap().iter().filter(|d| d["code"].as_str().unwrap().starts_with("unknown_")) {
+        let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+        let first = offered.as_array().into_iter().flatten().next();
+        let new = first.and_then(|a| a["edit"]["changes"][&uri][0]["newText"].as_str()).filter(|_| first.unwrap()["title"].as_str().unwrap().starts_with("Change to"));
+        all.push(format!("{} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, new.unwrap_or("-")));
+    }
+    let want = [
+        "9 array_column", "10 total", "11 MAX_ITEMS", "11 $made", "11 $items", "12 Item", "13 price", "13 -", "14 \\DateTime", "15 separator", "16 PHP_INT_MAX", "17 -",
+    ];
+    assert_eq!(all, want, "{found:#}");
+    let told = lines(&found["items"], 1);
+    assert!(told.contains(&"9: Function array_colum() not found, did you mean `array_column()`?".to_owned()), "{told:#?}");
+}
+
+#[test]
+fn what_is_written_for_a_parent_fits_it() {
+    let parent = "<?php
+namespace App;
+use App\\Deep\\Thing as Other;
+class P {
+    private const Q = 5;
+    protected $code = 1;
+    public function __construct(private self|null $a, \\Countable&\\Traversable $b, array $c = [Other::A]) {}
+    protected function same(self $x, \\Throwable $t, int $q = self::Q): self|bool { return true; }
+    public function &ref(array &$list): array { return $list; }
+}
+interface I { public function take(self $x, ?Other $o, array $z = [Other::A, \\PHP_INT_MAX]): static; }
+";
+    let child = "<?php
+namespace App\\Deep;
+use App\\{I, P};
+class Thing extends P implements I {
+    const A = 1;
+}
+class More extends P {
+    protected $code = 2;
+    private string $name;
+    /** @var ?\\Countable */
+    private $list = null;
+}
+";
+    let mut e = Engine::new("fits", &[COMPOSER, ("src/P.php", parent), ("src/Deep/Thing.php", child)]);
+    e.open("src/P.php");
+    e.open("src/Deep/Thing.php");
+    let mut take = |line: u32, title: &str| refactor(&mut e, "src/Deep/Thing.php", (line, 8), title, None).unwrap().join("\n");
+    let same = take(3, "Override 'same'");
+    assert!(same.contains("protected function same(P $x, \\Throwable $t, int $q = 5): P|bool"), "{same}");
+    let by_ref = take(3, "Override 'ref'");
+    assert!(by_ref.contains("public function &ref(array &$list): array"), "{by_ref}");
+    let take_it = take(3, "Implement");
+    assert!(take_it.contains("public function take(I $x, ?Thing $o, array $z = [Thing::A, \\PHP_INT_MAX]): static"), "{take_it}");
+    let made = take(8, "Generate constructor");
+    assert!(
+        made.contains("__construct(P|null $a, \\Countable&\\Traversable $b, string $name, array $c = [Thing::A], ?\\Countable $list = null)") && made.contains("parent::__construct($a, $b, $c);"),
+        "{made}"
+    );
+    // Property hooks came with PHP 8.4.
+    assert!(!offers(&mut e, "src/Deep/Thing.php", (8, 24), (8, 24), "Generate get hook"));
 }
 
 #[test]

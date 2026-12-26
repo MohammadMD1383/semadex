@@ -6,6 +6,7 @@ mod dependencies;
 mod read;
 mod unused;
 
+use crate::testing::Test;
 use phpantom_lsp::Backend;
 use phpantom_lsp::uses::{MemberUse, Used};
 use read::{Decl, Kind, Seen, Source, What};
@@ -575,6 +576,50 @@ impl Graph {
     }
 
     /// `App\Cart::add`
+    fn as_tests(&self, nodes: impl Iterator<Item = usize>) -> Vec<Test> {
+        let test = |n: usize| {
+            let d = &self.nodes[n].decl;
+            let class = d.parent.map(|p| self.nodes[p].decl.name.clone());
+            let inherited = |c: &String| self.below.get(&c.to_ascii_lowercase()).is_some_and(|b| !b.is_empty());
+            let in_trait = d.parent.is_some_and(|p| self.nodes[p].decl.what == What::Trait);
+            Test {
+                file: self.files[self.nodes[n].file].clone(),
+                class: class.filter(|c| !in_trait && !inherited(c)),
+                name: d.name.clone(),
+                is_pest: d.what == What::PestTest,
+            }
+        };
+        nodes.map(test).collect()
+    }
+
+    /// Whether a test has this name, or is of a class that has it.
+    fn is_called(&self, n: usize, name: &str) -> bool {
+        let d = &self.nodes[n].decl;
+        let is = |full: &str, name: &str| {
+            let name = name.trim_start_matches('\\').to_lowercase();
+            let full = full.to_lowercase();
+            full == name || full.ends_with(&format!("\\{name}"))
+        };
+        let class = d.parent.map(|p| self.nodes[p].decl.name.as_str());
+        match name.rsplit_once("::") {
+            Some((c, m)) => class.is_some_and(|x| is(x, c)) && d.name.eq_ignore_ascii_case(m),
+            None => d.name.eq_ignore_ascii_case(name) || class.is_some_and(|x| is(x, name)),
+        }
+    }
+
+    /// Whether a test is in the files, or on the lines, that are asked for.
+    fn is_in(&self, n: usize, asked: &Asked) -> bool {
+        let x = &self.nodes[n];
+        asked.paths.iter().zip(&asked.lines).any(|(p, lines)| {
+            self.files[x.file].starts_with(p)
+                && lines.is_none_or(|(from, to)| {
+                    // On the line of the class, all of it is meant.
+                    let of_class = |n: &usize| self.nodes[*n].line >= from && self.nodes[*n].line <= to;
+                    x.first_line <= to && from <= x.end_line || x.decl.parent.as_ref().is_some_and(of_class)
+                })
+        })
+    }
+
     fn full_name(&self, n: usize) -> String {
         let d = &self.nodes[n].decl;
         let dollar = if d.what == What::Property { "$" } else { "" };
@@ -628,20 +673,63 @@ pub async fn run(b: &Backend, unused: bool, args: Vec<String>, cwd: PathBuf) -> 
     }
     tokio::task::block_in_place(|| {
         let mut asked = Asked::read(&args, unused)?;
-        for (p, lines) in asked.paths.iter_mut().zip(&mut asked.lines) {
-            let mut full = cwd.join(&*p);
-            if !unused
-                && !full.exists()
-                && let Some((file, at)) = with_line(p)
-            {
-                (full, *lines) = (cwd.join(file), Some(at));
-            }
-            *p = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
-        }
+        asked.find_files(&cwd, !unused)?;
         let near = asked.paths.first().map_or(cwd.as_path(), PathBuf::as_path);
         let root = project_of(b, near);
         let g = Graph::of(b, &root);
         if unused { g.unused(&asked) } else { g.affected(&asked) }
+    })
+}
+
+/// The tests that can get to these files, or to what changed `since` a commit.
+pub fn tests_for(b: &Backend, near: &Path, paths: &[PathBuf], since: Option<&str>) -> Result<Vec<Test>, String> {
+    let g = Graph::of(b, &project_of(b, near));
+    let asked = Asked { paths: paths.to_vec(), lines: vec![None; paths.len()], since: since.map(str::to_owned), public: false };
+    let found = g.noticing(&asked)?;
+    Ok(g.as_tests(found.tests()))
+}
+
+/// `run tests`: `[FILE[:LINE]|FOLDER|NAME..] [--affected] [--since COMMIT] [-- ARGS]`.
+pub async fn run_tests(b: &Backend, args: Vec<String>, cwd: PathBuf) -> Result<Value, String> {
+    if !b.project_ready().await {
+        return Err("the engine is stopping".into());
+    }
+    tokio::task::block_in_place(|| {
+        let (own, rest) = match args.iter().position(|a| a == "--") {
+            Some(i) => (&args[..i], &args[i + 1..]),
+            None => (&args[..], &[][..]),
+        };
+        let affected = own.iter().any(|a| a == "--affected" || a == "--since");
+        let own: Vec<String> = own.iter().filter(|a| *a != "--affected").cloned().collect();
+        let mut asked = Asked::read(&own, false)?;
+        let mut names = Vec::new();
+        if !affected {
+            // What is no file is a name.
+            asked.paths.retain(|p| {
+                let is_file = cwd.join(p).exists() || with_line(p).is_some();
+                if !is_file {
+                    names.push(p.to_string_lossy().replace("()", ""));
+                }
+                is_file
+            });
+            asked.lines.resize(asked.paths.len(), None);
+        }
+        asked.find_files(&cwd, true)?;
+        if !affected && names.is_empty() && asked.paths.is_empty() {
+            return Err("name tests: a file, `FILE:LINE`, a folder, a class or a method, or take `--affected`; `semadex run test` runs all".into());
+        }
+        let near = asked.paths.first().cloned().unwrap_or_else(|| cwd.clone());
+        let g = Graph::of(b, &project_of(b, &near));
+        let chosen: Vec<usize> = if affected {
+            g.noticing(&asked)?.tests().collect()
+        } else {
+            let all = (0..g.nodes.len()).filter(|n| g.tests[*n]);
+            all.filter(|n| names.iter().any(|name| g.is_called(*n, name)) || g.is_in(*n, &asked)).collect()
+        };
+        if chosen.is_empty() && !affected {
+            return Err("there is no such test".into());
+        }
+        crate::testing::run(&near, &g.as_tests(chosen.into_iter()), rest)
     })
 }
 
@@ -665,6 +753,21 @@ struct Asked {
 }
 
 impl Asked {
+    /// Makes the paths whole, and takes the lines from them.
+    fn find_files(&mut self, cwd: &Path, with_lines: bool) -> Result<(), String> {
+        for (p, lines) in self.paths.iter_mut().zip(&mut self.lines) {
+            let mut full = cwd.join(&*p);
+            if with_lines
+                && !full.exists()
+                && let Some((file, at)) = with_line(p)
+            {
+                (full, *lines) = (cwd.join(file), Some(at));
+            }
+            *p = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
+        }
+        Ok(())
+    }
+
     fn read(args: &[String], unused: bool) -> Result<Asked, String> {
         let mut asked = Asked::default();
         let mut all = args.iter();
