@@ -1,3 +1,32 @@
+diff --git a/crates/ridx-driver/src/build_index/workspace.rs b/crates/ridx-driver/src/build_index/workspace.rs
+index 9a8fa84..baf1b9b 100644
+--- a/crates/ridx-driver/src/build_index/workspace.rs
++++ b/crates/ridx-driver/src/build_index/workspace.rs
+@@ -22,7 +22,7 @@ impl CrateIndexBuildContext<'_> {
+             "unit_key": self.unit_key,
+             "inputs": self.inputs,
+             "generation": generation,
+-            "source_root": manifest_dir.map(|p| p.display().to_string()),
++            "source_root": self.source_root().map(|p| p.display().to_string()),
+             "target_kind": determine_target_kind(self.compiler_args).as_str(),
+             "is_dependency": false,
+             "dependencies": self.dep_keys_or_names,
+@@ -40,6 +40,15 @@ impl CrateIndexBuildContext<'_> {
+         })
+     }
+ 
++    /// The folder that relative names of the crate's files start in. Cargo runs the compiler in the workspace, and names in there that
++    /// begin with the package's own folder are understood from both. With `path = "../../tool.rs"` a target is outside of it.
++    fn source_root(&self) -> Option<std::path::PathBuf> {
++        let package = self.manifest_dir.as_deref()?;
++        let main = self.compiler_args.iter().skip(1).find(|a| a.ends_with(".rs") && !a.starts_with('-'));
++        let away = std::env::current_dir().ok().filter(|cwd| main.is_some_and(|m| !cwd.join(m).starts_with(package)));
++        Some(away.unwrap_or_else(|| package.to_path_buf()))
++    }
++
+     /// Publishes `record`, of the crate whose index is at `index`.
+     fn publish(&self, tcx: TyCtxt<'_>, mut record: serde_json::Value, index: &Path) {
+         // The index of an installed one is made alone (`sysroot::alone`): it names types as the crate sees them that is
 diff --git a/crates/ridx-driver/src/hir_visitor.rs b/crates/ridx-driver/src/hir_visitor.rs
 index b2c1c65..7b29901 100644
 --- a/crates/ridx-driver/src/hir_visitor.rs
