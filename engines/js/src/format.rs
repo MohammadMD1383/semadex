@@ -13,6 +13,16 @@ struct Tool {
     arguments: fn(&str) -> Vec<String>,
 }
 
+/// For a project with a deno.json that says nothing else.
+const DENO: Tool = Tool {
+    name: "deno",
+    configs: &[],
+    arguments: |f| {
+        let ending = Path::new(f).extension().and_then(|x| x.to_str()).unwrap_or("ts");
+        ["fmt", "--quiet", "--ext", ending, "-"].map(str::to_owned).into()
+    },
+};
+
 const TOOLS: [Tool; 3] = [
     Tool {
         name: "biome",
@@ -43,7 +53,7 @@ fn configured(file: &Path, root: &Path) -> Option<&'static Tool> {
             let package: Value = serde_json::from_str(&std::fs::read_to_string(d.join("package.json")).ok()?).ok()?;
             let listed = |k: &str| package[k].get("prettier").is_some();
             (package.get("prettier").is_some() || listed("devDependencies") || listed("dependencies")).then_some(&TOOLS[2])
-        })
+        }).or_else(|| (crate::deno::config_in(d).is_some() && !crate::pnp::lacks_deno()).then_some(&DENO))
     })
 }
 
@@ -59,7 +69,8 @@ pub fn with_project_tool(e: &Engine, uri: &str) -> Option<Result<Value, Value>> 
 fn run(tool: &Tool, root: &Path, file: &Path, content: &str) -> Result<String, String> {
     let name = tool.name;
     let dir = file.parent().unwrap_or(Path::new("/"));
-    let mut program = crate::pnp::program(root, dir, name)
+    let own = || (name == "deno").then(|| std::process::Command::new(name));
+    let mut program = own().or_else(|| crate::pnp::program(root, dir, name))
         .ok_or_else(|| format!("this project formats with {name}, which is not installed; install its packages first"))?;
     let mut child = program
         .args((tool.arguments)(&file.to_string_lossy()))

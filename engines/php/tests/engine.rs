@@ -382,6 +382,250 @@ fn a_missing_package_is_a_warning() {
 }
 
 #[test]
+fn before_composer_install_a_file_tells_once() {
+    let text = "<?php\nnamespace App;\nnew \\Zend_Db();\nnew \\Zend_Log();\n\\zend_go();\nnew Typo();\n";
+    let asks = r#"{"require": {"php": ">=8.3", "zend/all": "1.*"}, "autoload": {"psr-4": {"App\\": "src/"}}}"#;
+    let mut e = Engine::new("uninstalled", &[("composer.json", asks), ("src/A.php", text)]);
+    assert_eq!(e.errors("src/A.php"), ["6: Class App\\Typo not found"]);
+    let uri = e.uri("src/A.php");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    assert_eq!(lines(&r["items"], 2), ["3: Class Zend_Db not found; the packages of composer.json aren't installed, so run `composer install`"]);
+}
+
+/// Each of these was an error once, and each is right, or right with the class that isn't there.
+#[test]
+fn what_a_missing_class_or_a_guess_explains_is_no_error() {
+    let text = r#"<?php
+namespace App;
+abstract class Half extends \Gone\Base implements \Countable {}
+class Whole extends Half {}
+class Magic { function __call($n, $a) { return 1; } }
+class Below extends Magic { function name() { return parent::name() . self::other(); } }
+interface Told {}
+class Tells extends Magic implements Told {}
+class Uses {
+    /** @var \stdClass[] */
+    private $all;
+    /** @return \stdClass[] */
+    function listed() { return $this->all; }
+    /** @param string[]|null $parts @param array $file @param \stdClass|null $one */
+    function run(Whole $w, Told $t, \Throwable $e, $parts, $file, $one, \ArrayObject|\SplStack $either) {
+        $w->anything();
+        $t->anything();
+        $e->getProcess();
+        if (empty($parts)) { return; }
+        explode(',', $parts);
+        strlen(current($this->all));
+        strlen(str_replace('a', 'b', $file));
+        foreach ($this->listed() as $l) { strlen($l); }
+        if ($one) { $one = $this->text(new \ArrayObject); } else { strlen($one); }
+        $either->push(1);
+        try { return 1; } catch (Whole $x) {}
+    }
+    private function text(\ArrayObject $o): \ArrayObject { return $o; }
+    /** @covers ::nothing @covers \App\Uses::nothing */
+    function ends(): int { return 1; }
+}
+class Failing extends \Gone\TestCase { function f(): int { $this->fail(); } }
+"#;
+    let mut e = Engine::new("explained", &[COMPOSER, ("src/Uses.php", text)]);
+    let errors: Vec<_> = e.errors("src/Uses.php").into_iter().filter(|m| !m.contains("Gone")).collect();
+    assert_eq!(errors, [""; 0]);
+}
+
+/// Compared with what `ReflectionFunction` says about everything built in.
+#[test]
+fn built_in_functions_take_what_php_says() {
+    let text = r#"<?php
+namespace App;
+class Own { function f() {} }
+class Mine extends \Exception {}
+function calls($a, \IntlCalendar $i, \Generator $g, \ReflectionProperty $p, \Redis $r, \ArrayObject $o) {
+    strlen($a, $a);
+    new Mine($a, $a, $a, $a);
+    $o->count($a);
+    (new Own)->f($a);
+    $i->isSet($a);
+    $g->throw($a);
+    \IntlCalendar::fromDateTime($a);
+    $p->setValue($a);
+    session_set_cookie_params($a, $a, $a);
+    $r->lSize($a);
+    $r->get();
+}
+"#;
+    let mut e = Engine::new("builtin", &[COMPOSER, ("src/a.php", text)]);
+    let told = ["6: Expected 1 argument, got 2", "7: Expected at most 3 arguments, got 4", "8: Expected 0 arguments, got 1"];
+    assert_eq!(e.errors("src/a.php"), told);
+}
+
+#[test]
+fn constants_that_nothing_defines_are_told() {
+    let text = r#"<?php
+namespace App;
+use const App\Other\DEEP;
+const HERE = 1;
+define('App\LATER', 2);
+echo HERE, LATER, DEEP, ELSEWHERE, \PHP_EOL, E_ALL, namespace\HERE;
+echo HER, \App\NOPE;
+if (defined('MAYBE')) { echo MAYBE; }
+"#;
+    let other = "<?php\nnamespace App\\Other;\nconst DEEP = 1;\ndefine('ELSEWHERE', 1);\n";
+    let dynamic = "<?php\nforeach (['A_B'] as $n) { define($n, 1); }\necho A_B;\n";
+    let mut e = Engine::new("constants", &[COMPOSER, ("src/a.php", text), ("src/b.php", other), ("src/c.php", dynamic)]);
+    for (file, told) in [("src/a.php", &["7: Constant HER not found", "7: Constant App\\NOPE not found"][..]), ("src/c.php", &[])] {
+        e.open(file);
+        let uri = e.uri(file);
+        let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+        assert_eq!(lines(&r["items"], 2), told);
+    }
+}
+
+/// Marked lines are told; the others look alike and are right, or not certain.
+#[test]
+fn comparisons_that_types_settle_are_told() {
+    let text = r#"<?php
+namespace App;
+class Box { public ?Box $in = null; public Box $set; function self(): self { return $this; } function maybe(): ?Box { return null; }
+    /** @return Box */ function told() {} function fill(array &$a, $b) {} }
+trait Has { function has(): bool { return $this->own() === null; } function own(): int { return 1; } }
+function f(string $s, Box $b, ?Box $n, $any, int $i = null, array ...$rest) {
+    if (preg_match('/a/', $s) === true) {} // told
+    if (strpos($s, 'a') === null) {} // told
+    if (strpos($s, 'a') === false) {}
+    $b?->self(); // told
+    $b->self()?->self(); // told
+    $b->maybe()?->self();
+    $b->told()?->self();
+    $b->in?->self();
+    $b->set?->self(); // told
+    $n?->self();
+    $x = $b->self() ?? 1; // told
+    $x = $b->set ?? 1;
+    $i === null;
+    is_null($s); // told
+    is_null($any);
+    $s === 1; // told
+    $s == 1;
+    $rest === null; // told
+    (string) $any === 5; // told
+    $any . 'a' === null; // told
+}
+function g(array $list, Box $b, bool $c) {
+    if ($c) { $late = 1; }
+    $late === null;
+    $r = count($list);
+    $r === '1'; // told
+    foreach ($list as $r2) { $r2 = 1; $r2 === null; }
+    $m = 1;
+    preg_match('/a/', 'a', $m);
+    $m === null;
+    $k = 1;
+    $b->fill($k, $r);
+    $k === null;
+    $q = 1;
+    $use = function () use (&$q) { $q = null; };
+    $q === null;
+    $w = null;
+    while ($c) { if ($w === null) { $w = 1; } }
+    $v = 1; $v2 = &$v;
+    $v === null;
+    $u = 1; unset($u);
+    is_null($u);
+    ($y = count($list)) === null; // told
+    if ($c && ($z = count($list))) {}
+    $z === null;
+    $t = $c ? 1 : 2.5;
+    $t === 'a'; // told
+    $t === 1;
+}
+"#;
+    let mut e = Engine::new("settled", &[COMPOSER, ("src/a.php", text)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let items = r["items"].as_array().unwrap();
+    let told: std::collections::BTreeSet<u64> = items.iter().filter(|d| ["never_identical", "needless_null_check"].contains(&d["code"].as_str().unwrap_or(""))).map(|d| d["range"]["start"]["line"].as_u64().unwrap() + 1).collect();
+    let wanted: std::collections::BTreeSet<u64> = text.lines().zip(1..).filter(|(l, _)| l.ends_with("// told")).map(|(_, i)| i).collect();
+    assert_eq!(told, wanted, "{items:#?}");
+}
+
+#[test]
+fn phpstorm_metadata_says_what_a_container_gives() {
+    let text = r#"<?php
+namespace App;
+interface Container { function get(string $id); }
+class Box implements Container, \ArrayAccess {
+    const ONE = 1;
+    function get(string $id) {}
+    static function same($x) {}
+    function first(array $list) {}
+    static function stop() { exit; }
+    function mode(int $mode) {}
+    function offsetExists(mixed $o): bool { return true; }
+    function offsetGet(mixed $o): mixed { return null; }
+    function offsetSet(mixed $o, mixed $v): void {}
+    function offsetUnset(mixed $o): void {}
+}
+class Mailer {}
+class Logger {}
+function run(Box $b, Container $c, string $any) {
+    $b->get('mail')->a();
+    $c->get('mail')->b();
+    $c->get(Logger::class)->c();
+    $c->get($any)->fine();
+    $c->get('other')->fine();
+    $b['mail']->d();
+    $b[Logger::class]->e();
+    $b['other']->fine();
+    Box::same(new Mailer)->f();
+    $b->first([new Logger])->g();
+    service('mail')->h();
+}
+/** @return mixed */
+function service(string $id) {}
+function ends(): int { Box::stop(); }
+"#;
+    let meta = r#"<?php
+namespace PHPSTORM_META {
+    override(\App\Container::get(0), map(['' => '@', 'mail' => \App\Mailer::class]));
+    override(new \App\Box, map(['' => '@', 'mail' => \App\Mailer::class]));
+    override(\App\Box::same(0), type(0));
+    override(\App\Box::first(0), elementType(0));
+    override(\App\service(0), map(['mail' => \App\Mailer::class]));
+    exitPoint(\App\Box::stop());
+    expectedArguments(\App\Box::mode(), 0, \App\Box::ONE);
+}
+"#;
+    let mut e = Engine::new("meta", &[COMPOSER, ("src/a.php", text), (".phpstorm.meta.php", meta)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let report = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let found: Vec<_> = report["items"].as_array().unwrap().iter()
+        .filter(|d| ["unknown_member", "missing_return"].contains(&d["code"].as_str().unwrap_or("")))
+        .map(|d| d["message"].as_str().unwrap().split_whitespace().nth(1).unwrap().to_owned())
+        .collect();
+    assert_eq!(found, [
+        "App\\Mailer::a()", "App\\Mailer::b()", "App\\Logger::c()", "App\\Mailer::d()", "App\\Logger::e()",
+        "App\\Mailer::f()", "App\\Logger::g()", "App\\Mailer::h()",
+    ]);
+}
+
+#[test]
+fn a_member_leads_to_its_type() {
+    let text = "<?php\nnamespace App;\nclass Place {}\nclass Own {\n    /** @var Place|null */\n    private $loose;\n    private ?Place $typed;\n    /** @return Place */\n    function told() {}\n    function got(): Place {}\n    private int $number;\n}\n";
+    let mut e = Engine::new("typedef", &[COMPOSER, ("src/a.php", text)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    for (name, leads) in [("$loose", true), ("$typed", true), ("told", true), ("got", true), ("$number", false)] {
+        let (line, at) = text.lines().enumerate().find_map(|(i, l)| Some((i, l.find(name)?))).unwrap();
+        let r = e.ask("textDocument/typeDefinition", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": at + 1}}));
+        let first = if r.is_array() { &r[0] } else { &r };
+        assert_eq!(first["range"]["start"]["line"] == 2, leads, "{name}: {r}");
+    }
+}
+
+#[test]
 fn hover_works_on_declarations_too() {
     let mut e = Engine::new("hover", &[COMPOSER, ("src/Fine.php", FINE)]);
     e.open("src/Fine.php");
@@ -742,6 +986,25 @@ call_user_func('App\Mail\Mailer::send');
     assert!(!edit.contains("Nope"));
 }
 
+#[test]
+fn a_property_gets_accessors_and_every_use_calls_them() {
+    let class = "<?php\nnamespace App;\nclass P {\n    public int $x = 1;\n    public array $list = [];\n    function own(): int { return $this->x; }\n}\n";
+    let user = "<?php\nnamespace App;\nfunction f(P $p, ?P $q) {\n    $p->x = $q?->x;\n    $p->x += 1 + 2;\n    return \"$p->x {$p->x}\";\n}\n";
+    let other = "<?php\nnamespace App;\nfunction g(P $p) {\n    $p->list[] = 1;\n}\n";
+    let mut e = Engine::new("encapsulate", &[COMPOSER, ("src/P.php", class), ("src/f.php", user), ("src/g.php", other)]);
+    e.open("src/P.php");
+    e.check_all();
+    let x = refactor_range(&mut e, "src/P.php", (3, 16), (3, 16), "Encapsulate '$x'", None).unwrap().join("\n");
+    for expected in [
+        "P.php:4: private", "function getX(): int", "->setX(", "?->getX()", "->setX($p->getX() + (", "->getX()}",
+    ] {
+        assert!(x.contains(expected), "{expected} in {x}");
+    }
+    assert!(!x.contains("P.php:6:"), "{x}");
+    let list = refactor_range(&mut e, "src/P.php", (4, 18), (4, 18), "Encapsulate '$list'", None).unwrap_err();
+    assert!(list.contains("an element of it is written at src/g.php:4"), "{list}");
+}
+
 const MEMBERS: &str = "<?php
 namespace App;
 abstract class Base {
@@ -883,4 +1146,78 @@ fn files_and_folders_move_with_what_names_them() {
     assert_eq!(all.len(), 2);
 
     assert!(moved("src/Page.php", "src/no-name/Page.php").unwrap_err().contains("is no namespace"));
+}
+
+#[test]
+fn code_that_can_not_do_what_it_was_written_for_is_told() {
+    // Each line has the code that is reported for it, or none.
+    let list = [
+        ("$x = ['a' => 1, 'b' => 2, 'a' => 3];", "duplicate_array_key"),
+        ("$x = [1 => 1, '1' => 2];", "duplicate_array_key"),
+        ("$x = [1 => 1, '01' => 2, '1.5' => 3, $a => 4, f() => 5, f() => 6];", ""),
+        (r#"$x = ["\xFE" => 1, "\xFF" => 2, "\xFE\xFF" => 3];"#, ""),
+        ("if ($a === 'a b') {} elseif ($a === 'a b') {}", "duplicate_condition"),
+        ("if ($a === ' ') {} elseif ($a === '') {} elseif (f($a)) {} elseif (f($a)) {}", ""),
+        ("if ($a === 1) {} elseif ($a = f()) {} elseif ($a === 1) {}", ""),
+        ("switch ($a) { case 'x': break; case 'y': break; case 'x': break; }", "duplicate_case"),
+        ("$x = match ($a) { 1, 2 => 1, 2 => 2, default => 3 };", "duplicate_case"),
+        ("$x = $a - $a;", "same_operands"),
+        ("$x = $a !== $a || f() === f() || $a + $a;", ""),
+        ("if ($a = 5) {}", "assignment_in_condition"),
+        ("if ($b && $a = null) {}", "assignment_in_condition"),
+        ("if (($a = 5) && $b) {} if ($a = f()) {} f() || $a = 5;", ""),
+        ("$a = $a;", "self_assignment"),
+        ("$x = 5 / 0;", "division_by_zero"),
+        ("$a + 1;", "no_effect"),
+        ("trim($a);", "no_effect"),
+        ("f() or die(); $a and f(); $a ?: f(); $x = f() or die();", ""),
+        ("$x = $a and $b;", "weak_operator"),
+        ("if ($a); f();", "empty_if"),
+        ("foreach ($p as &$v) {} foreach ($p as $v) {}", "reference_after_loop"),
+        ("foreach ($p as &$v) {} unset($v); foreach ($p as $v) {}", ""),
+        ("$x = sprintf('%s %s', 'a');", "format_argument_count"),
+        ("$x = sprintf('%s', 'a', 'b');", "format_argument_count"),
+        ("$x = sprintf('50% off');", "format_argument_count"),
+        ("$x = sprintf('50% y');", "invalid_format"),
+        ("$x = sprintf('%s %s', ...$p) . sprintf($a) . sprintf('%2$s', 1, 2);", ""),
+        ("$x = preg_match('/(a/', $a);", "invalid_regex"),
+        ("$x = preg_match('/[(]a\\/b/i', $a);", ""),
+        ("try { f(); } finally { return; }", "return_in_finally"),
+        ("$x = $a ? 1 : 1;", "same_branches"),
+        ("$x = $a ? ' ' : '';", ""),
+        ("$x = $a == 'x' || 'y';", "constant_condition"),
+        ("$x = count($p) >= 0;", "constant_condition"),
+        ("$x = !$a == 3;", "negated_operand"),
+        ("$a =- 1;", "mistyped_operator"),
+        ("$a = -1; $a = - 1; $a =-1;", ""),
+        ("new \\RuntimeException('x');", "exception_not_thrown"),
+        ("new \\ArrayObject([]);", ""),
+        ("$x = date('Y-m-d H:m:s');", "month_as_minutes"),
+        ("$x = explode('', $a);", "empty_separator"),
+        ("for ($i = 0; $i < 3; $i++) { for ($i = 0; $i < 3; $i++) {} }", "loop_variable_reused"),
+        ("for ($i = 0; $i < 3; $i++) { $g = function () { for ($i = 0; $i < 3; $i++) {} }; }", ""),
+        ("$x = $this;", "this_without_object"),
+        ("$x = strpos($a, 'b') ? 1 : 2;", "position_as_condition"),
+        ("#[OnMethod] function g1() {}", "invalid_attribute"),
+        ("#[Plain] function g2() {}", "invalid_attribute"),
+        ("$x = new class { #[OnMethod] #[Anywhere] function m() { return $this; } };", ""),
+    ];
+    let mut text = "<?php\n#[Attribute(Attribute::TARGET_METHOD)] class OnMethod {}\n#[Attribute] class Anywhere {}\nclass Plain {}\nfunction f() { return rand(); }\n".to_owned();
+    let first = text.lines().count();
+    for (i, (code, _)) in list.iter().enumerate() {
+        text += &format!("function t{i}($a, $b, array $p) {{ {code} }}\n");
+    }
+    let mut e = Engine::new("bugs", &[("composer.json", r#"{"require": {"php": ">=8.2"}}"#), ("a.php", &text)]);
+    e.open("a.php");
+    let uri = e.uri("a.php");
+    let report = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    for (i, (code, expected)) in list.iter().enumerate() {
+        let found: Vec<_> = report["items"].as_array().unwrap().iter()
+            .filter(|d| d["range"]["start"]["line"] == json!(first + i))
+            .filter_map(|d| d["code"].as_str())
+            .filter(|c| !["unused_variable", "unused_parameter", "unreachable_code"].contains(c))
+            .collect();
+        let expected: Vec<_> = Some(*expected).into_iter().filter(|c| !c.is_empty()).collect();
+        assert_eq!(found, expected, "{code}");
+    }
 }

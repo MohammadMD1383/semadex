@@ -27,6 +27,7 @@ impl Engine {
         let mut child = Command::new(env!("CARGO_BIN_EXE_js-engine"))
             .current_dir(&root)
             .env("XDG_CACHE_HOME", root.join(".cache"))
+            .env_remove("DENO_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -600,6 +601,11 @@ fn a_function_gets_what_it_needs_and_gives_back_what_is_needed() {
     let expected = "export function f<T>(items: T[], limit: number) {\n  let n = 0;\n  const { n: newN, first } = fresh<T>(n, items);\n  n = newN;\n  return [first, n < limit];\n}\n\nfunction fresh<T>(n: number, items: T[]) {\n  const first = items[0];\n  // Count.\n  for (const _ of items) n++;\n  return { n, first };\n}\n";
     // Which of the two comes first is of no matter.
     assert_eq!(out.unwrap().replace("(items, n)", "(n, items)").replace("items: T[], n: number)", "n: number, items: T[])"), expected);
+    // The function around says what these promises give.
+    let out = refactor("a.ts", "export async function f(a: number): Promise<number> {\n«  return new Promise((ok) => ok(a));»\n}\n", module).unwrap();
+    assert!(out.contains("function fresh(a: number): Promise<number> {"), "{out}");
+    let out = refactor("a.ts", "export async function f(a: number): Promise<number> {\n«  if (a) return a;\n  return new Promise((ok) => ok(1));»\n}\n", module).unwrap();
+    assert!(out.contains("function fresh(a: number): number | Promise<number> {"), "{out}");
     let out = refactor("a.js", "async function f(u) {\n«    const r = await u();\n    return r.x;»\n}\nf(null);\n", module).unwrap();
     assert_eq!(out, "async function f(u) {\n    return await fresh(u);\n}\n\nasync function fresh(u) {\n    const r = await u();\n    return r.x;\n}\nf(null);\n");
     let out = refactor("a.js", "function f(u) {\n  if (u) {\n«    var r = u();»\n  }\n  return r;\n}\nf(null);\n", module).unwrap();
@@ -1517,6 +1523,106 @@ fn packages_of_yarn_plug_n_play() {
     // `yarn add late` in `a`.
     std::fs::write(e.root.join(".pnp.cjs"), plug_n_play(r#", ["late", "npm:1"]"#)).unwrap();
     assert_eq!(errors(&mut e).len(), 2);
+}
+
+/// What Deno has in its cache for an address.
+fn fetched(url: &str, headers: &str, body: &str) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let (host, path) = url.strip_prefix("https://").unwrap().split_once('/').unwrap();
+    let name = format!(".cache/deno/remote/https/{host}/{:x}", Sha256::digest(format!("/{path}")));
+    (name, format!("{body}\n// denoCacheMetadata={{\"headers\":{{{headers}}},\"url\":\"{url}\"}}"))
+}
+
+#[test]
+fn deno_finds_its_modules_in_its_own_places() {
+    let cached = [
+        fetched("https://jsr.io/@s/path/1.2.0_meta.json", "", r#"{"exports": {".": "./mod.ts", "./join": "./src/join.ts"}}"#),
+        fetched("https://jsr.io/@s/path/1.2.0/mod.ts", "", "export * from './src/join.ts';\n"),
+        fetched("https://jsr.io/@s/path/1.2.0/src/join.ts", "", "import { n } from 'npm:plain@^2';\nexport const join = (a: string): string => a + n;\n"),
+        fetched("https://x.io/lib", r#""location":"/lib@3.js""#, ""),
+        fetched("https://x.io/lib@3.js", r#""x-typescript-types":"./lib.d.ts""#, "export const lib = 1"),
+        fetched("https://x.io/lib.d.ts", "", "export const lib: number;\n"),
+        fetched("https://x.io/std/a.ts", "", "export * from './b.ts';\n"),
+        fetched("https://x.io/std/b.ts", "", "export const b = 1;\n"),
+    ];
+    let mut files = vec![
+        ("deno.json", r#"{
+            // The names in this project.
+            "workspace": ["./member"],
+            "imports": {"@s/path": "jsr:@s/path@1", "$std/": "https://x.io/std/", "~/": "./src/", "plain": "npm:plain@2", "gone": "jsr:@s/gone@1"},
+        }"#),
+        ("deno.lock", r#"{"version": "5", "specifiers": {"jsr:@s/path@1": "1.2.0", "npm:plain@2": "2.1.0", "npm:@o/p@1": "1.0.0"},
+            "npm": {"plain@2.1.0": {"dependencies": ["inner@1.0.0"]}, "inner@1.0.0": {}, "inner@0.9.0": {}, "@o/p@1.0.0": {}}}"#),
+        ("member/deno.json", r#"{"name": "@me/member", "exports": {".": "./mod.ts", "./more": "./more.ts"}}"#),
+        ("member/mod.ts", "export const m = 'm';\n"),
+        ("member/more.ts", "import { join } from '@s/path/join';\nexport const more = join('a');\n"),
+        ("src/own.ts", "export const own = true;\n"),
+        ("src/a.ts", "import { join } from '@s/path';
+import { join as same } from 'jsr:@s/path@^1.0.0/join';
+import { n } from 'plain';
+import { p } from 'npm:@o/p@1';
+import { sub } from 'npm:@o/p@1/sub';
+import { b } from '$std/a.ts';
+import { lib } from 'https://x.io/lib';
+import { own } from '~/own.ts';
+import { more } from '@me/member/more';
+export const all: [0, 0, 0, 0, 0, 0, 0, 0, 0] = [join('a'), same('a'), n, p, sub, b, lib, own, more];
+"),
+        ("src/untyped.ts", "import { a } from 'npm:untyped@1';\na.b.c();\n"),
+        (".cache/deno/npm/registry.npmjs.org/untyped/1.0.0/package.json", "{}"),
+        ("src/unknown.ts", "import 'npm:unknown@1';\nimport 'gone';\n"),
+        (".cache/deno/npm/registry.npmjs.org/plain/2.1.0/package.json", r#"{"types": "i.d.ts"}"#),
+        (".cache/deno/npm/registry.npmjs.org/plain/2.1.0/i.d.ts", "export { n } from 'inner';\n"),
+        // A newer one that nobody asked for.
+        (".cache/deno/npm/registry.npmjs.org/plain/2.2.0/package.json", "{}"),
+        (".cache/deno/npm/registry.npmjs.org/inner/1.0.0/index.d.ts", "export const n: 7;\n"),
+        (".cache/deno/npm/registry.npmjs.org/@o/p/1.0.0/package.json", r#"{"exports": {".": {"types": "./p.d.ts"}, "./sub": {"import": {"types": "./s.d.ts"}}}}"#),
+        (".cache/deno/npm/registry.npmjs.org/@o/p/1.0.0/p.d.ts", "export const p: 8;\n"),
+        (".cache/deno/npm/registry.npmjs.org/@o/p/1.0.0/s.d.ts", "export const sub: 9;\n"),
+        (".cache/deno/npm/registry.npmjs.org/inner/1.0.0/package.json", "{}"),
+    ];
+    files.extend(cached.iter().map(|(f, t)| (f.as_str(), t.as_str())));
+    let mut e = Engine::on(&files);
+    let r = e.ask("workspace/diagnostic", json!({}));
+    let mut found: Vec<&str> = r["items"].as_array().unwrap().iter().flat_map(|f| f["items"].as_array().unwrap()).filter(|d| d["severity"] == 1).map(|d| d["message"].as_str().unwrap()).collect();
+    found.sort();
+    let is_not = |t: &str| format!("Type '{t}' is not assignable to type '0'.");
+    let mut wanted: Vec<String> = ["string", "string", "7", "8", "9", "1", "number", "true", "string"].map(is_not).into();
+    for name in ["npm:unknown@1", "gone"] {
+        wanted.push(format!("Cannot find module or type declarations for side-effect import of '{name}'. `deno cache src/unknown.ts` fetches what is missing."));
+    }
+    wanted.sort();
+    assert_eq!(found, wanted);
+    // To a file that a person can open, too.
+    let r = e.at("textDocument/definition", "src/a.ts", "join('a'), same", json!({}));
+    let file = r[0]["uri"].as_str().or(r[0]["targetUri"].as_str()).unwrap().trim_start_matches("file://").replace("%40", "@");
+    assert!(file.ends_with("/https/jsr.io/@s/path/1.2.0/src/join.ts") && std::path::Path::new(&file).is_file(), "{file}");
+    // Who uses the package goes on using its name, and what has the path gets the new one with its ending.
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": [{"oldUri": e.uri("member/more.ts"), "newUri": e.uri("member/less.ts")}]}));
+    let mut texts: Vec<(&str, &str)> = edit["documentChanges"].as_array().unwrap().iter().flat_map(|d| d["edits"].as_array().unwrap().iter().map(|x| (d["textDocument"]["uri"].as_str().unwrap().rsplit('/').next().unwrap(), x["newText"].as_str().unwrap()))).collect();
+    texts.sort();
+    assert_eq!(texts, [("deno.json", "./less.ts")]);
+}
+
+#[test]
+fn deno_brings_its_own_names_and_runs_its_own_tests() {
+    if Command::new("deno").arg("--version").output().is_err() {
+        return;
+    }
+    let mut e = Engine::on(&[
+        ("deno.json", r#"{"tasks": {"test": "deno test --allow-read"}, "exclude": [".cache"]}"#),
+        ("a.ts", "import { readFileSync } from 'node:fs';\nexport const a: number = Deno.readTextFileSync('x');\nexport const b: number = readFileSync('x', 'utf8');\n"),
+        ("a_test.ts", "Deno.test('good', () => {});\nDeno.test('bad', () => {\n  throw new Error('no <way>');\n});\n"),
+    ]);
+    let r = e.ask("workspace/diagnostic", json!({}));
+    let found: Vec<&Value> = r["items"].as_array().unwrap().iter().flat_map(|f| f["items"].as_array().unwrap()).filter(|d| d["severity"] == 1).map(|d| &d["message"]).collect();
+    assert_eq!(found, ["Type 'string' is not assignable to type 'number'."; 2]);
+    let cwd = e.root.clone();
+    let mut run = |name: &str| e.ask("semadex/task", json!({"task": name, "args": [], "cwd": cwd}));
+    let r = run("verify");
+    assert!(r["ok"] == false && r["data"]["problems"].as_array().unwrap().len() == 2, "{}", r["text"]);
+    let r = run("tests");
+    assert_eq!((&r["data"]["passed"], &r["data"]["failed"][0]["at"], &r["data"]["failed"][0]["message"]), (&json!(1), &json!("a_test.ts:3"), &json!("Error: no <way>")), "{}", r["text"]);
 }
 
 /// The text of a file after it moved.

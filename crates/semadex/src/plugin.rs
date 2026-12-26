@@ -113,7 +113,8 @@ pub struct TaskSpec {
     /// How many lines after a problem belong to it, unless an empty line or another problem comes first.
     #[serde(default)]
     pub details: usize,
-    /// A JSON file in the project root with an object `scripts`. The task stands for one task for
+    /// A JSON file in the project root with an object `scripts`, or `x.json#tasks` for one with
+    /// another name. The task stands for one task for
     /// each of them, and `{script}` in `name` and `command` for its name.
     #[serde(default)]
     pub scripts: Option<String>,
@@ -188,6 +189,35 @@ fn holds(dir: &Path, when: &str) -> bool {
     files.map(|f| f.file_name()).any(|name| name.to_string_lossy().ends_with(ending))
 }
 
+/// JSON without comments and without commas after the last element.
+fn without_comments(text: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        if c == '"' {
+            let mut escaped = false;
+            let ends = |c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            };
+            len = rest[1..].find(ends).map_or(rest.len(), |i| i + 2);
+            out.push_str(&rest[..len]);
+        } else if rest.starts_with("//") {
+            len = rest.find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            len = rest.find("*/").map_or(rest.len(), |i| i + 2);
+        } else {
+            if matches!(c, '}' | ']') && out.trim_end().ends_with(',') {
+                out.truncate(out.trim_end().len() - 1);
+            }
+            out.push(c);
+        }
+        rest = &rest[len..];
+    }
+    out
+}
+
 impl TaskSpec {
     /// The tasks this one stands for in a folder of a project. What says which build tool the
     /// project has, such as a lock file, can also be in the root.
@@ -196,9 +226,11 @@ impl TaskSpec {
             return Vec::new();
         }
         let Some(file) = &self.scripts else { return vec![self.clone()] };
+        let (file, key) = file.split_once('#').unwrap_or((file, "scripts"));
         let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-        let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
-        let names = json["scripts"].as_object().into_iter().flatten().map(|(name, _)| name);
+        let text = without_comments(text.trim_start_matches('\u{feff}'));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let names = json[key].as_object().into_iter().flatten().map(|(name, _)| name);
         let fill = |s: &String, name: &str| s.replace("{script}", name);
         names.map(|n| TaskSpec { name: fill(&self.name, n), command: self.command.iter().map(|c| fill(c, n)).collect(), ..self.clone() }).collect()
     }
