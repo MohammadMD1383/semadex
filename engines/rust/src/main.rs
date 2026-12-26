@@ -582,6 +582,7 @@ impl Engine {
         }
         if only.is_empty() || only.iter().any(|o| MOVE.starts_with(o)) {
             out.extend(move_item(&self.content(&file)?, &file, self.root(), p));
+            out.extend(self.pull_up(&file, p));
         }
         if only == [SIGNATURE] || only == [MOVE] {
             return Ok(json!(out));
@@ -715,13 +716,42 @@ impl Engine {
         Ok(action)
     }
 
+    /// "Pull up" where a method is declared, for the traits of its type that are part of the project.
+    fn pull_up(&self, file: &Path, p: &Value) -> Option<Value> {
+        let content = self.content(file).ok()?;
+        let start = name_start(&content, &p["range"]["start"]);
+        let o = moving::up::offer(&content, start)?;
+        let view = View { engine: self, targets: Default::default() };
+        let is_ours = |at: usize| {
+            moving::Project::definition(&view, file, at).is_some_and(|(f, _)| f.starts_with(self.root()) && self.workspace(&f).is_some())
+        };
+        let (title, name) = match o.of {
+            Some((of, at)) => {
+                is_ours(at).then_some(())?;
+                (format!("Pull the body of `{}` up into `{of}`, for every implementor", o.name), None)
+            }
+            None => {
+                let all: Vec<String> = o.traits.into_iter().filter(|t| is_ours(t.1)).map(|t| t.0).collect();
+                let list = all.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" or ");
+                (format!("Pull `{}` up into the trait {list}", o.name), Some(all.first()?.clone()))
+            }
+        };
+        let mut data = json!({"move": {"textDocument": p["textDocument"], "position": text::position(&content, start), "up": true}});
+        if let Some(n) = name {
+            data["newName"] = json!(n);
+        }
+        Some(json!({"title": title, "kind": PULL_UP, "data": data}))
+    }
+
     /// The edits that move an item to the module in `newName`.
     fn move_item(&self, mut action: Value) -> Answer {
         let data = action["data"]["move"].clone();
         let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let at = text::offset(&self.content(&file)?, &data["position"]);
         let to = action["data"]["newName"].as_str().unwrap_or("");
-        let moved = moving::plan(&View { engine: self, targets: Default::default() }, &file, at, self.root(), to);
+        let view = View { engine: self, targets: Default::default() };
+        let moved =
+            if data["up"] == true { moving::up::plan(&view, &file, at, to) } else { moving::plan(&view, &file, at, self.root(), to) };
         let moved = moved.map_err(|e| failure(format!("nothing was moved: {e}")))?;
         let mut changes = Vec::new();
         let mut write =
@@ -853,6 +883,7 @@ impl moving::Project for View<'_> {
 }
 
 const MOVE: &str = "refactor.move";
+const PULL_UP: &str = "refactor.move.up";
 
 /// "Move to another module" where an item is declared.
 fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value> {

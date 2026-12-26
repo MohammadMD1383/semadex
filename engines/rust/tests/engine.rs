@@ -524,6 +524,56 @@ fn lines_that_no_test_runs_are_told() {
     assert_eq!(run(&mut e, &["--", "odd"])["result"]["data"]["failed"], json!(["test odd ... FAILED"]));
 }
 
+#[test]
+fn methods_are_pulled_up() {
+    let shapes = "use crate::area::Area;\n\npub struct Square {\n    side: u32,\n}\npub struct Dot;\n\nimpl Square {\n    \
+                  /// Twice as wide.\n    #[inline]\n    pub fn grow(&mut self, mut by: Area) -> u32 {\n        by.0 += 1;\n        \
+                  self.side *= by.0;\n        self.side\n    }\n}\n\nimpl crate::shape::Shape for Square {\n    \
+                  fn area(&self) -> Area {\n        Area(self.side * self.side)\n    }\n    fn twice(&self) -> Area {\n        \
+                  Area(self.area().0 * 2)\n    }\n}\n";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"up\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n"),
+        (
+            "src/lib.rs",
+            "mod area;\nmod shape;\nmod shapes;\npub fn go(s: &mut shapes::Square) -> u32 {\n    s.grow(area::Area(1))\n}\npub fn dot() -> shapes::Dot {\n    shapes::Dot\n}\n",
+        ),
+        ("src/area.rs", "pub struct Area(pub u32);\n"),
+        ("src/shape.rs", "pub trait Shape {\n    fn area(&self) -> crate::area::Area;\n    fn twice(&self) -> crate::area::Area;\n}\n"),
+        ("src/shapes.rs", shapes),
+    ]);
+    let pull = |e: &mut Engine, name: &str, files: &[&str]| {
+        let at = e.at("src/shapes.rs", name, 0);
+        let all = e.actions("src/shapes.rs", at.clone(), at, &["refactor.move"]);
+        let one = all.iter().find(|a| a["title"].as_str().unwrap().starts_with("Pull ")).unwrap_or_else(|| panic!("{all:?}")).clone();
+        let a = e.answer("codeAction/resolve", one);
+        let new: Vec<String> = files.iter().map(|f| e.edited(&a["result"]["edit"], f)).collect();
+        files.iter().zip(new).for_each(|(f, t)| e.write(f, &t));
+        a["error"]["message"].as_str().unwrap_or("").to_owned()
+    };
+    pull(&mut e, "twice(&self) -> Area {", &["src/shapes.rs", "src/shape.rs"]);
+    assert_eq!(
+        e.text("src/shape.rs"),
+        "use crate::area::Area;\n\npub trait Shape {\n    fn area(&self) -> crate::area::Area;\n    fn twice(&self) -> crate::area::Area {\n        \
+         Area(self.area().0 * 2)\n    }\n}\n"
+    );
+    pull(&mut e, "grow(&mut self", &["src/shapes.rs", "src/shape.rs", "src/lib.rs"]);
+    assert!(
+        e.text("src/shape.rs").ends_with("    }\n\n    /// Twice as wide.\n    fn grow(&mut self, by: Area) -> u32;\n}\n"),
+        "{}",
+        e.text("src/shape.rs")
+    );
+    let now = e.text("src/shapes.rs");
+    assert!(
+        now.contains("    #[inline]\n    fn grow(&mut self, mut by: Area) -> u32 {\n        by.0 += 1;") && !now.contains("impl Square {"),
+        "{now}"
+    );
+    assert!(e.text("src/lib.rs").contains("use crate::shape::Shape;\n"), "it is called there: {}", e.text("src/lib.rs"));
+    // Another implementor has no `side`.
+    e.write("src/shapes.rs", &(now + "impl crate::shape::Shape for Dot {\n    fn area(&self) -> Area {\n        Area(0)\n    }\n    fn grow(&mut self, _: Area) -> u32 {\n        0\n    }\n}\nimpl Square {\n    pub fn wide(&self) -> bool {\n        self.side > 9\n    }\n}\n"));
+    let why = pull(&mut e, "wide(&self)", &[]);
+    assert!(why.contains("uses `side`, which not every implementor of `Shape` has"), "{why}");
+}
+
 /// The kernel has to allow it: `sysctl kernel.perf_event_paranoid=2`.
 #[cfg(target_os = "linux")]
 #[test]

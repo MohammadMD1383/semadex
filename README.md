@@ -292,6 +292,10 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- `fixes` on a method pulls it up. From `impl Type` it goes into a trait that the type implements in the same file: the
+  trait declares it, its code goes to `impl Trait for Type`, and the trait is imported where the method is called. From
+  `impl Trait for Type` its body goes into the trait, for every implementor. It refuses and names the place when another
+  implementor would lack something, or `dyn Trait` would no longer work.
 - When `semadex rename` moves the file or folder of a module, its `mod` line, all paths and imports, the `super` paths
   in it and `include_str!` follow, `net/` goes along with `net.rs`, and what it could see only because of its place
   becomes `pub(crate)`. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
