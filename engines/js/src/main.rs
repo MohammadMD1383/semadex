@@ -518,7 +518,7 @@ impl Engine {
             let is_own = |uri: &str| self.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}})).is_ok_and(|i| i["configFilePath"].as_str().is_some_and(|c| Path::new(c) == config));
             // Asked of the right project, none needs to be open. One that this has under another name does.
             // Another project can have the first file, too, because it imports that.
-            let some = files.iter().step_by(files.len() / 32 | 1).map(|f| text::uri(f)).find(|uri| is_own(uri));
+            let some = files.iter().step_by((files.len() / 32) | 1).map(|f| text::uri(f)).find(|uri| is_own(uri));
             let project = some.and_then(|uri| checks::service_of(self, &uri).ok());
             let has = |f: &Path| project.as_ref().is_some_and(|p| p.get_program().get_source_file(&f.to_string_lossy()).is_some());
             let foreign: Vec<(String, &PathBuf)> = files.iter().filter(|f| !has(f)).map(|f| (text::uri(f), f)).filter(|(uri, _)| !is_own(uri)).collect();

@@ -2618,3 +2618,31 @@ class C { m() {} static m() {} m() {} }
     ]);
     assert_eq!(of("b.ts"), ["1 no-identical-expressions"]);
 }
+
+#[test]
+fn a_fresh_clone_has_no_errors_of_its_own_making() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"devDependencies": {"zx": "8", "@types/chrome": "1", "presets": "1"}, "dependencies": {"a": "1", "b": "1", "c": "1"}}"#),
+        ("node_modules/a/package.json", "{}"),
+        ("node_modules/b/package.json", "{}"),
+        ("node_modules/c/package.json", "{}"),
+        ("tsconfig.json", r#"{"extends": "presets/base.json", "include": ["src"]}"#),
+        (".gitignore", "*.d.ts\nschema.ts\n"),
+        ("src/names.ts", "import 'zx/globals';\nawait fs.remove('a');\nchrome.runtime;\nmatchMedia('a');\nexport {};\n"),
+        ("src/made.ts", "import { a } from './schema.js';\nimport { b } from './gone.js';\nexport const c = [a, b];\n"),
+        ("run.mjs", "await import(import.meta.url);\n"),
+        // `no-misused-promises` of tsrs fails on it.
+        ("src/key.tsx", "declare const k: string;\nexport const o: { [n: string]: () => void } = { [k]: async () => {} };\nexport const p: number = '';\n"),
+        ("test/node_modules/broken/index.js", "module.exports = {;\n"),
+    ]);
+    let files = ["src/names.ts", "src/made.ts", "run.mjs", "src/key.tsx", "test/node_modules/broken/index.js"].map(|f| e.uri(f));
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": files}));
+    let mut found = Vec::new();
+    for i in r["items"].as_array().unwrap() {
+        let name = i["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+        found.extend(i["items"].as_array().into_iter().flatten().filter(|d| d["severity"] == 1).map(|d| format!("{name} {}", d["code"])));
+        assert!(name != "index.js" || i["kind"] == "unchanged");
+    }
+    found.sort();
+    assert_eq!(found, ["key.tsx 2322", "made.ts 2307"]);
+}
