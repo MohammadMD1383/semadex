@@ -646,8 +646,9 @@ impl Source {
         }
     }
 
-    /// The values a function returns; of `return a, b` one or all.
-    fn results(&self, name: usize, which: Option<usize>) -> Option<Vec<Part>> {
+    /// The values a function returns; of `return a, b` one or all. Each comes with which of several
+    /// values it is to be asked for, as in `return f()`.
+    fn results(&self, name: usize, which: Option<usize>) -> Option<Vec<(Part, Option<usize>)>> {
         let open = self.parameter_bracket(name)?;
         let mut out = Vec::new();
         let close = self.mate[open];
@@ -662,11 +663,15 @@ impl Source {
                 }
                 from = e + 1;
             }
-            match which.filter(|_| all.len() > 1) {
-                Some(n) => all.get(n).cloned().into_iter().for_each(|r| self.split(r, &mut out, 0)),
-                None if all.len() > 1 => out.push(Part::End(r, "several values")),
-                None => all.into_iter().for_each(|r| self.split(r, &mut out, 0)),
+            let mut parts = Vec::new();
+            match (which, &all[..]) {
+                (_, []) => {}
+                (_, [one]) => self.split(one.clone(), &mut parts, 0),
+                (Some(n), _) => all.get(n).cloned().into_iter().for_each(|r| self.split(r, &mut parts, 0)),
+                (None, [first, .., last]) => parts.push(Part::End(first.start..last.end, "several values")),
             }
+            let which = which.filter(|_| all.len() == 1);
+            out.extend(parts.into_iter().map(|p| (p, which)));
         };
         if self.is(&["py", "pyi"]) {
             for i in (close..self.all.len()).filter(|i| self.w(*i) == "return" && self.function_around(*i) == Some(name)) {
@@ -682,7 +687,9 @@ impl Source {
         }
         match self.w(i) {
             "=" | "=>" if self.w(i + 1) != "{" || self.is(&["kt", "kts"]) => {
-                self.split(i + 1..self.end(i + 1), &mut out, 0);
+                let mut parts = Vec::new();
+                self.split(i + 1..self.end(i + 1), &mut parts, 0);
+                out.extend(parts.into_iter().map(|p| (p, which)));
                 return Some(out);
             }
             "=>" => i += 1,
@@ -699,7 +706,9 @@ impl Source {
             }
         }
         if self.ext == "rs" {
-            self.last(i, &mut out, 0);
+            let mut parts = Vec::new();
+            self.last(i, &mut parts, 0);
+            out.extend(parts.into_iter().map(|p| (p, which)));
         }
         Some(out)
     }
@@ -1196,8 +1205,9 @@ impl<'a> Flow<'a> {
             }
             for b in bodies {
                 let there = self.files[b.0].clone();
-                let results = there.results(b.1, which).unwrap_or_default();
-                self.parts(under, b.0, results, "returned", None, todo)?;
+                for (part, which) in there.results(b.1, which).unwrap_or_default() {
+                    self.parts(under, b.0, vec![part], "returned", which, todo)?;
+                }
             }
             return Ok(());
         }
@@ -1482,6 +1492,8 @@ mod tests {
     fn go_and_python() {
         let text = "package a\n\nfunc load(name string) (int, error) {\n\tif name == \"\" {\n\t\treturn 0, libErr\n\t}\n\tsize := libLen(name)\n\treturn size, nil\n}\n\nfunc main() {\n\tcount, fault := load(\"x\")\n\tlibPrint(count, fault)\n}\n";
         assert_eq!(way("go", text, "count", true), ["12 assigned from load()", "  5 returned: a constant `0`", "  8 returned from size", "    7 assigned: what a library returns `libLen`"]);
+        let through = text.replace("load(\"x\")", "outer()").replace("func main", "func outer() (int, error) {\n\treturn load(\"y\")\n}\n\nfunc main");
+        assert_eq!(way("go", &through, "fault", true), ["16 assigned from outer()", "  12 returned from load()", "    5 returned: from a library `libErr`", "    8 returned: a constant `nil`"]);
         assert_eq!(way("go", text, "fault", true), ["12 assigned from load()", "  5 returned: from a library `libErr`", "  8 returned: a constant `nil`"]);
         assert_eq!(way("go", text, "size", false), ["8 returned by load()", "  12 assigned to count", "    13 passed to libPrint() of a library"]);
         let text = "class Cart:\n    def __init__(self, total=0):\n        self.sum = total\n\n    def read(self):\n        def inner():\n            return 9\n        return self.sum\n\ndef main():\n    c = Cart(total=5)\n    seen = c.read() if c else None\n    libprint(seen)\n";

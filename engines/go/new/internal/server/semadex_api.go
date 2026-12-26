@@ -14,12 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"golang.org/x/exp/apidiff"
 	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/golang"
 )
 
@@ -443,4 +445,103 @@ func checkout(ctx context.Context, dir, commit, to string) error {
 			return err
 		}
 	}
+}
+
+// packageTask shows what a package offers, or a declaration of it with its comment. `go doc` does
+// that, except for what a type gets from those it embeds.
+func (s *server) packageTask(ctx context.Context, cwd string, args []string) (*taskAnswer, error) {
+	if len(args) == 0 || len(args) > 2 || strings.HasPrefix(args[0], "-") {
+		return nil, errors.New("which package? `package-api net/http`, `package-api net/http.Client`, `package-api ./store.Cart.Add`")
+	}
+	what := []string{"doc"}
+	if len(args) == 1 {
+		if _, err := output(ctx, cwd, "go", "list", args[0]); err == nil {
+			what = append(what, "-short")
+		}
+	}
+	out, err := output(ctx, cwd, "go", append(what, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimRight(string(out), "\n")
+	if len(what) == 1 {
+		if more := s.embeddedMethods(ctx, cwd, text, args[len(args)-1]); len(more) > 0 {
+			text += "\n\nFrom what it embeds:\n" + strings.Join(more, "\n")
+		}
+	}
+	return &taskAnswer{true, text, map[string]any{"text": text}}, nil
+}
+
+var importLine = regexp.MustCompile(`^package \S+ // import "([^"]+)"`)
+
+// embeddedMethods returns the methods that a type has from others, given what `go doc` says about it.
+func (s *server) embeddedMethods(ctx context.Context, cwd, doc, what string) (out []string) {
+	m := importLine.FindStringSubmatch(doc)
+	if m == nil {
+		return nil
+	}
+	pkg := s.typesOf(ctx, cwd, m[1])
+	if pkg == nil {
+		return nil
+	}
+	name, ok := pkg.Scope().Lookup(what[strings.LastIndex(what, ".")+1:]).(*types.TypeName)
+	if !ok {
+		return nil
+	}
+	qual := types.RelativeTo(pkg)
+	add := func(f *types.Func) {
+		if f.Exported() {
+			from := ""
+			if r := f.Signature().Recv(); r != nil {
+				from = "  from " + strings.TrimLeft(types.TypeString(r.Type(), qual), "*")
+			}
+			out = append(out, "    "+f.Name()+strings.TrimPrefix(types.TypeString(f.Signature(), qual), "func")+from)
+		}
+	}
+	if i, ok := name.Type().Underlying().(*types.Interface); ok {
+		own := make(map[string]bool)
+		for f := range i.ExplicitMethods() {
+			own[f.Name()] = true
+		}
+		for f := range i.Methods() {
+			if !own[f.Name()] {
+				add(f)
+			}
+		}
+		return out
+	}
+	for sel := range types.NewMethodSet(types.NewPointer(name.Type())).Methods() {
+		if len(sel.Index()) > 1 {
+			add(sel.Obj().(*types.Func))
+		}
+	}
+	return out
+}
+
+// typesOf returns a package that the project uses, or that it could.
+func (s *server) typesOf(ctx context.Context, cwd, path string) *types.Package {
+	for _, v := range s.usualViews() {
+		snapshot, release, err := v.Snapshot()
+		if err != nil {
+			continue
+		}
+		defer release()
+		for _, mp := range snapshot.MetadataGraph().ForPackagePath[metadata.PackagePath(path)] {
+			if mp.ForTest == "" {
+				if pkgs, err := snapshot.TypeCheck(ctx, mp.ID); err == nil {
+					return pkgs[0].Types()
+				}
+			}
+		}
+	}
+	list, err := packages.Load(&packages.Config{
+		Context: ctx,
+		Dir:     cwd,
+		Env:     append(os.Environ(), "PWD="+cwd),
+		Mode:    packages.NeedName | packages.NeedTypes | packages.NeedImports | packages.NeedDeps | packages.NeedExportFile,
+	}, path)
+	if err != nil || len(list) != 1 {
+		return nil
+	}
+	return list[0].Types
 }

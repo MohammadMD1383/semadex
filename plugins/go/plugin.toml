@@ -366,10 +366,8 @@ about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default w
 
 [[task]]
 name = "package-api"
-when = ["go.work", "go.mod"]
-about = "PACKAGE[.NAME]: what a package offers, or one of its types with its methods: `run package-api net/http.Client`"
-command = ["go", "doc", "-short"]
-show = true
+engine = "go"
+about = "PACKAGE[.NAME]: what a package offers, or one of its declarations with its comment and methods: `run package-api net/http.Client`"
 
 [[task]]
 name = "tests"

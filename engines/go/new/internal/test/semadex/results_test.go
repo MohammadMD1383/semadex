@@ -228,6 +228,11 @@ Breaks callers, used here (1):
 		if got := shapeText(t, env, "api-diff", "example.com/lib", "v1.1.0", "--used"); got != want {
 			t.Errorf("got\n%s\nwant\n%s", got, want)
 		}
+		for what, want := range map[string]string{"io.ReadCloser": "Read(p []byte) (n int, err error)  from Reader", "example.com/lib.T": "func (T) Do(n int)", "example.com/lib": "type T struct{}"} {
+			if got := shapeText(t, env, "package-api", what); !strings.Contains(got, want) {
+				t.Errorf("no %q in\n%s", want, got)
+			}
+		}
 		if got := shapeText(t, env, "api-diff", "example.com/lib"); got != want+`
 Breaks callers, not used here (1):
   lib.Gone: removed
