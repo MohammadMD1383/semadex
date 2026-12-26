@@ -186,9 +186,9 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
 ## Known gaps in JavaScript and TypeScript
 
 - `rename OLD_PATH NEW_PATH` corrects imports, `require`, `vi.mock` and the like, `new URL(.., import.meta.url)`,
-  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. Other settings that name the old
-  path, such as `package.json`, stay as they are; a note says where they are. A file that leaves its SvelteKit
-  app keeps its `$lib` imports.
+  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. In `package.json`, CI files and other
+  settings it corrects paths that lead to the file from there; a note says where else the old path is named.
+  A file that leaves its SvelteKit app keeps its `$lib` imports.
 - `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
   `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
@@ -212,8 +212,11 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
   ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
-  count; their configuration files do not. All other rules come from the project's own `lint` task.
-- A file that no `tsconfig.json` includes gets syntax errors only.
+  count. So do their configuration files: a rule that is off there is off here, and any of the 62 rules of
+  typescript-eslint that need types can be switched on there. The files are read, not run, so presets and
+  what they work out are not followed. All other rules come from the project's own `lint` task.
+- A file that no `tsconfig.json` includes is checked with the options of the nearest one. What depends on
+  options is left out, and errors in types are warnings marked as a guess.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
@@ -225,7 +228,7 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
   workspaces and `vendor` are followed into what Deno has fetched, and `Deno` and `node:` have the types of
   the Deno that is installed. Copies with readable names are in `~/.cache/semadex/deno`. `verify` runs
   `deno check`, `tests` runs `deno test`, and the `tasks` of deno.json are tasks here too. `// @ts-types`
-  comments are not read yet.
+  above an import counts for every import of that name.
 - With Yarn Plug'n'Play, the packages that are looked at are unpacked to `~/.cache/semadex/yarn`, where
   their files can be read. Imports that a package does not list are errors, as Yarn has it.
 
