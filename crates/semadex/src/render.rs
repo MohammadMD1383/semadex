@@ -196,6 +196,14 @@ pub fn text(op: &str, v: &Value) -> String {
         "fixes" | "rename" | "format" | "imports" => {
             let n = v["files"].as_array().map_or(0, Vec::len);
             let moved = v["moved"].as_array();
+            if let Some(refused) = v["refused"].as_array() {
+                for why in refused {
+                    let _ = writeln!(o, "not formatted: {}", why.as_str().unwrap_or(""));
+                }
+                if n == 0 {
+                    return o;
+                }
+            }
             if n == 0 && moved.is_none() {
                 return "nothing to change\n".into();
             }

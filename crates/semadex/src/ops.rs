@@ -1513,16 +1513,32 @@ impl Call<'_> {
     fn format(&self) -> Result<Value> {
         let mut synced = Vec::new();
         let mut plan = Plan::default();
-        for f in self.chosen_files(Workspace::source_files)? {
-            let s = self.ws.session_for_known(&f, &mut synced)?;
+        let mut refused = Vec::new();
+        let files = self.chosen_files(Workspace::source_files)?;
+        for f in &files {
+            let s = self.ws.formatter_for(f, &mut synced)?;
             self.require(&s, "documentFormattingProvider")?;
-            let content = s.open(&f)?;
+            let content = s.open(f)?;
             let options = indentation(&content);
-            let e = s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(&f)}, "options": options}))?;
-            plan.edit(&f, e.as_array().map_or(&[], Vec::as_slice))?;
+            match s.query("textDocument/formatting", json!({"textDocument": {"uri": text::uri(f)}, "options": options})) {
+                Ok(e) => plan.edit(f, e.as_array().map_or(&[], Vec::as_slice))?,
+                // Often a syntax error. The other files don't have to wait until it is gone.
+                Err(e) if matches!(e.kind, Kind::Usage) => {
+                    let message = format!("{}: {}", self.ws.shown(f), e.message);
+                    if files.len() == 1 {
+                        return Err(Error::usage(message));
+                    }
+                    refused.push(message);
+                }
+                Err(e) => return Err(e),
+            }
         }
         plan.drop_unchanged();
-        self.finish(plan)
+        let mut v = self.finish(plan)?;
+        if !refused.is_empty() {
+            v["refused"] = json!(refused);
+        }
+        Ok(v)
     }
 
     fn imports(&self) -> Result<Value> {

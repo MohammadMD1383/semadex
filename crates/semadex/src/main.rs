@@ -494,6 +494,7 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
     let failed = match op {
         "check" => fail_on.is_some_and(|f| v["worst"].as_u64().is_some_and(|w| w as usize <= f)),
         "run" => v["ok"] != json!(true),
+        "format" => v["refused"].is_array(),
         "debug" => v["exit"].as_i64().is_some_and(|c| c != 0),
         _ => false,
     };

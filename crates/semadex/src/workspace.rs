@@ -200,6 +200,17 @@ impl Workspace {
         Ok(s)
     }
 
+    /// Like `session_for_known`, but an engine that can format while it loads the project is not waited for.
+    pub fn formatter_for(&self, file: &Path, synced: &mut Vec<Arc<Session>>) -> Result<Arc<Session>> {
+        if let Some(spec) = self.spec_for(file) {
+            let s = self.started(spec, &self.engine_root(spec, file))?;
+            if s.client.capabilities["experimental"]["formatsWhileLoading"] == json!(true) {
+                return Ok(s);
+            }
+        }
+        self.session_for_known(file, synced)
+    }
+
     /// Like `session_for_known`, for an engine that finds the errors in a file.
     pub fn checker_for(&self, file: &Path, synced: &mut Vec<Arc<Session>>) -> Result<Arc<Session>> {
         if self.spec_for(file).is_some() {

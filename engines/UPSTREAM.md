@@ -242,6 +242,8 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/ide/src/hierarchy_refactor.rs`: abstract methods and generic classes when pushing down, generic classes when pulling
   up; what a subclass couldn't see or the class still needs is refused. `move_refactoring.rs`: methods that call themselves,
   members of generic classes, generic destinations.
+- `kotlin/crates/kotlin-analyzer/src/server/{included_formatter,formatting,settings}.rs`: Kotlin is formatted by the
+  ktrs library as the project's build says; an external formatter only if the settings name one.
 - `java/crates/dap/src/running.rs`: `attach` takes the `pid` of a JVM and finds the port of its debug agent.
 - `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
   imported, the sources and Kotlin classes of its modules are found by their folders.

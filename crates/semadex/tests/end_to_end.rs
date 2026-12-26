@@ -423,6 +423,19 @@ roots = ["other.toml"]"#;
 }
 
 #[test]
+fn a_file_that_cannot_be_formatted_does_not_stop_the_others() {
+    let p = Project::new();
+    p.write("a.toy", "def   one\n");
+    p.write("b.toy", "def  broken\n");
+    p.write("c.toy", "def   two\n");
+    let (code, out, _) = p.run(&["format", "a.toy", "b.toy", "c.toy", "--apply"]);
+    assert_eq!((code, out.as_str()), (1, "not formatted: b.toy: it is broken\nchanged a.toy\nchanged c.toy\n"));
+    assert_eq!((p.read("a.toy"), p.read("c.toy")), ("def one\n".into(), "def two\n".into()));
+    let (code, _, err) = p.run(&["format", "b.toy"]);
+    assert_eq!((code, err.contains("b.toy: it is broken")), (3, true), "{err}");
+}
+
+#[test]
 fn a_task_of_a_language_that_is_not_here_is_refused() {
     let p = Project::new();
     for file in ["toy.root", "a.toy", "b.toy"] {

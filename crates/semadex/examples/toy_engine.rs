@@ -149,7 +149,7 @@ fn main() {
                 }
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
-                    "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true,
+                    "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true, "documentFormattingProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true},
                     "workspace": {"fileOperations": {"willRename": {"filters": []}}},
                     "experimental": {"expandMacro": true, "newErrors": true}}})
@@ -273,10 +273,21 @@ fn main() {
                 }
                 json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}})
             }
+            // One space after the first line's words, unless the file is broken.
+            "textDocument/formatting" if files.0[&uri].contains("broken") => json!("refused"),
+            "textDocument/formatting" => {
+                let line = files.0[&uri].lines().next().unwrap_or("").to_owned();
+                let neat = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": line.len()}}, "newText": neat}])
+            }
             "exit" => return,
             _ => Value::Null,
         };
         if let Some(id) = m.get("id") {
+            if result == "refused" {
+                send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32803, "message": "it is broken"}}));
+                continue;
+            }
             send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         }
     }

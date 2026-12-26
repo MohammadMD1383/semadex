@@ -16,6 +16,7 @@ mod formatting;
 mod gradle_export;
 mod handlers;
 mod hierarchy;
+mod included_formatter;
 mod invalidate;
 mod java_stubs;
 mod jdk_download;
@@ -364,6 +365,8 @@ fn capabilities() -> ServerCapabilities {
             ],
             ..lsp_types::ExecuteCommandOptions::default()
         }),
+        // semadex: a formatting request needs the document and nothing else.
+        experimental: Some(serde_json::json!({ "formatsWhileLoading": true })),
         ..ServerCapabilities::default()
     }
 }

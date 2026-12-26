@@ -1262,6 +1262,59 @@ fn formatting_runs_the_configured_formatter_and_shows_its_complaints_only_to_the
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// semadex: without settings a document is formatted as the project's build
+/// says, and that needs no loaded project.
+#[test]
+fn formatting_follows_the_build_and_does_not_wait_for_it() {
+    let root = workspace("own-formatter");
+    std::fs::write(root.join("settings.gradle.kts"), "").unwrap();
+    std::fs::write(
+        root.join("build.gradle.kts"),
+        "plugins { id(\"com.ncorti.ktfmt.gradle\") version \"0.25.0\" }\nktfmt { googleStyle() }\n",
+    )
+    .unwrap();
+    let file = root.join("src/main/kotlin/app/Main.kt");
+    let text = "package app\n\nfun main() {\n    val answer=42\n}\n";
+    std::fs::write(&file, text).unwrap();
+    let mut client = Client::start_with(&root, json!({ "gradleExport": false }));
+    client.open(&file, text);
+    let asked = json!({
+        "textDocument": { "uri": uri(&file) },
+        "options": { "tabSize": 4, "insertSpaces": true },
+    });
+    let edits = client
+        .request_result("textDocument/formatting", asked.clone())
+        .unwrap();
+    assert_eq!(
+        edits,
+        json!([{
+            "range": {
+                "start": { "line": 3, "character": 2 },
+                "end": { "line": 3, "character": 15 },
+            },
+            "newText": "val answer = ",
+        }])
+    );
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri(&file), "version": 2 },
+            "contentChanges": [{ "text": "package app\n\nfun main( {\n" }],
+        }),
+    );
+    let refused = client
+        .request_result("textDocument/formatting", asked)
+        .unwrap_err();
+    assert_eq!(refused.code, lsp_server::ErrorCode::RequestFailed as i32);
+    assert!(
+        refused.message.contains(": 3:10: Expecting"),
+        "{}",
+        refused.message
+    );
+    client.shut_down();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 // The formatter is a shell script.
 #[cfg(unix)]
 #[test]
