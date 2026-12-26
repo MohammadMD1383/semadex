@@ -5,12 +5,15 @@
 //! findings are errors.
 
 mod actions;
+mod annotate;
+mod annotation;
 mod api;
 mod api_diff;
 mod asks;
 mod certain;
 mod check;
 mod coverage;
+mod create;
 mod cycles;
 mod debug;
 mod dependencies;
@@ -20,13 +23,16 @@ mod extract;
 mod flow;
 mod git;
 mod graph;
+mod implement;
 mod imports;
 mod inline;
 mod lint;
 mod members;
 mod moving;
 mod names;
+mod package_api;
 mod profile;
+mod property;
 mod relocate;
 mod rename;
 mod run;

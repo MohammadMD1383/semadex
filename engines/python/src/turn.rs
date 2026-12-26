@@ -91,7 +91,7 @@ fn first_of(f: &ast::StmtFunctionDef) -> Option<&ast::ParameterWithDefault> {
 }
 
 /// Everything around a place, the innermost first.
-fn nodes<'a>(s: &'a Source, at: TextRange) -> Vec<AnyNodeRef<'a>> {
+pub fn nodes<'a>(s: &'a Source, at: TextRange) -> Vec<AnyNodeRef<'a>> {
     covering_node(s.parsed.syntax().into(), at).ancestors().collect()
 }
 
@@ -104,7 +104,7 @@ fn read_at<'a>(all: &[AnyNodeRef<'a>], at: TextRange) -> Option<(usize, ExprRef<
     }
 }
 
-fn call_of<'a>(s: &'a Source, at: TextRange) -> Option<(&'a ast::ExprCall, Vec<AnyNodeRef<'a>>)> {
+pub fn call_of<'a>(s: &'a Source, at: TextRange) -> Option<(&'a ast::ExprCall, Vec<AnyNodeRef<'a>>)> {
     let all = nodes(s, at);
     let (i, read) = read_at(&all, at)?;
     let Some(AnyNodeRef::ExprCall(c)) = all.get(i + 1) else { return None };
@@ -121,7 +121,7 @@ fn outer(s: &Source, e: &Expr, parent: AnyNodeRef) -> TextRange {
 }
 
 /// Insertions at one place become one, since the same one twice would count once.
-fn merged(edits: Edits) -> Edits {
+pub fn merged(edits: Edits) -> Edits {
     let mut out: Edits = Vec::new();
     for (r, t) in edits {
         match out.iter_mut().find(|(o, _)| *o == r && r.is_empty()) {
@@ -132,10 +132,10 @@ fn merged(edits: Edits) -> Edits {
     relocate::sorted(out)
 }
 
-type ByFile = FxHashMap<File, Vec<TextRange>>;
+pub type ByFile = FxHashMap<File, Vec<TextRange>>;
 
 /// Where a function is used, by file, without its definition.
-fn uses_of(db: &ProjectDatabase, at: &Place) -> (ByFile, FxHashSet<(File, TextRange)>) {
+pub fn uses_of(db: &ProjectDatabase, at: &Place) -> (ByFile, FxHashSet<(File, TextRange)>) {
     let mut by_file: FxHashMap<File, Vec<TextRange>> = FxHashMap::default();
     let mut known = FxHashSet::default();
     for r in ty_ide::find_references(db, db.program_file(at.file), at.name.start(), true).into_iter().flatten() {
@@ -950,7 +950,7 @@ fn is_from(s: &Source, module: &str, name: &str) -> bool {
     s.body().iter().any(|b| matches!(b, Stmt::ImportFrom(i) if i.module.as_ref().is_some_and(|m| m == module) && i.names.iter().any(|a| a.name.as_str() == name && a.asname.is_none())))
 }
 
-fn pascal(name: &str) -> String {
+pub fn pascal(name: &str) -> String {
     name.split('_').filter(|p| !p.is_empty()).map(|p| p[..1].to_uppercase() + &p[1..]).collect()
 }
 

@@ -329,6 +329,7 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   the project is checked, not only open files.
 - `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
   what is certain to fail (`python/src/certain.rs`), and the classes of an object (`--where` in `python/src/shape.rs`).
+- `ty_python_semantic/src/types/written.rs`: types as names that can be written into another file, for `python/src/annotation.rs`.
 - `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
   exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
 - `ty_python_semantic/src/types/definition_resolution.rs` and `bound_super.rs`: `super().name` leads to the member of the class that follows,
@@ -341,6 +342,9 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   open are those in the `.ipynb` file. `ty_server/src/session.rs` answers questions about such notebooks.
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
 - `ty_ide`: some functions are public, and a symbol tells where its name is.
+
+[Salsa](https://github.com/salsa-rs/salsa) 0.29.0, which ty keeps its results in, Apache-2.0 or MIT, is changed by `salsa.patch`:
+what a result depends on is kept once and not again in each result above it, which saves sympy 60% of its memory.
 
 The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, change the pin in `fetch.sh`, apply the patch by hand
 in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.

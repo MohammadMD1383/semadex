@@ -1,6 +1,6 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, extract, inline, lint, members, relocate, signature, text, turn};
+use crate::{annotate, check, create, extract, implement, inline, lint, members, property, relocate, signature, text, turn};
 use ruff_db::files::File;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
@@ -17,11 +17,10 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
             quick_fixes(db, file, uri, d, &mut out);
         }
     }
-    if only.is_none() {
-        // Last, because the problem stays.
-        for d in params["context"]["diagnostics"].as_array().into_iter().flatten() {
-            ignores(db, file, uri, d, &mut out);
-        }
+    if wants("quickfix") {
+        let range = text::offsets(db, file, &params["range"]);
+        let offers = salsa::attach(db, || create::offers(db, file, range));
+        out.extend(offers.into_iter().map(|o| o.action(uri, &params["range"])));
     }
     if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
         let range = text::offsets(db, file, &params["range"]);
@@ -36,9 +35,23 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
             all.extend(members::offers(db, file, range));
             all.extend(relocate::offer(db, file, range));
             all.extend(turn::offers(db, file, range));
+            all.extend(property::offers(db, file, range));
+            all.extend(implement::offers(db, file, range));
+            all.extend(annotate::offers(db, file, range));
             all
         });
         out.extend(offers.into_iter().map(|o| o.action(uri, &params["range"])));
+        for d in lint::rewrites(db, file, range).iter().filter_map(|d| check::of_ruff(db, file, d)["data"].get("fix").cloned()).take(12) {
+            let title = d["title"].as_str().unwrap_or("Rewrite");
+            let title = if d["safe"] == true { title.to_string() } else { format!("{title} (may change what the code does)") };
+            out.push(json!({"title": title, "kind": "refactor.rewrite.ruff", "edit": edit(uri, d["edits"].clone())}));
+        }
+    }
+    if only.is_none() {
+        // Last, because the problem stays.
+        for d in params["context"]["diagnostics"].as_array().into_iter().flatten() {
+            ignores(db, file, uri, d, &mut out);
+        }
     }
     // Asked for by name only: the core has a command for it.
     if only.is_some()
@@ -93,6 +106,10 @@ pub fn resolved(context: &Context, mut action: Value) -> Result<Value, String> {
         Some(what @ (inline::VARIABLE | inline::FUNCTION)) => Ok((inline::done(db, file, range, what)?, None)),
         Some(what @ (members::UP | members::DOWN | members::SUPERCLASS | members::PROTOCOL | members::DELETE)) => Ok((members::done(db, file, range, what, name)?, None)),
         Some(what @ (turn::FUNCTION | turn::METHOD | turn::INVERT | turn::DATACLASS | turn::OBJECT | turn::ALIAS)) => turn::done(db, file, range, what, name),
+        Some(what @ (implement::IMPLEMENT | implement::OVERRIDE)) => implement::done(db, file, range, what, name),
+        Some(annotate::WHAT) => annotate::done(db, file, range),
+        Some(what @ (property::PROPERTY | property::METHOD | property::HIDE)) => property::done(db, file, range, what, name),
+        Some(what) if create::ALL.contains(&what) => create::done(db, file, range, what, name),
         _ => Err("this is not offered here any more".to_string()),
     })?;
     if let Some(note) = note {

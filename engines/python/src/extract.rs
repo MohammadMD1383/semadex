@@ -311,7 +311,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
 }
 
 /// A name for a value, after what it is.
-fn suggested(e: &Expr) -> String {
+pub fn suggested(e: &Expr) -> String {
     let name = match e {
         Expr::Attribute(a) => a.attr.to_string(),
         Expr::Call(c) => match &*c.func {

@@ -640,9 +640,19 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
   overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
   them down, extract a superclass or a protocol, turn a method into a function or a function into a method, invert a
-  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, and
-  delete what nothing uses. Each does all of it, or refuses and names the place
+  function that answers yes or no, put parameters into one object, turn a class into a dataclass, give a type a name, turn
+  a method into a property or back, hide an attribute behind a property, and delete what nothing uses. Each does all of it, or refuses and names the place
   in the way. Where the type before a call is unknown, it tells which calls it left alone.
+- `fixes` on a name that isn't there yet writes it where it belongs: a function, class, method, attribute, property, constant,
+  field, enum member or parameter, in the file or class that the code names, with the parameters and types that its use shows.
+  On a class it writes the abstract members that are missing, or overrides an inherited method (`--name METHOD`), with its
+  types and the imports they need.
+- `fixes` also offers other ways to write a place that the project's rules don't ask for, such as f-strings, `with` for `open`,
+  `pathlib` or comprehensions, and says when one may change what the code does.
+- `run annotate` writes types to functions that have none, from what they return, their defaults and the calls to them. It writes only what is
+  known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
+- `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
+  description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
 - `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and

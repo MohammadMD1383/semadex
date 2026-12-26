@@ -284,7 +284,7 @@ pub fn annotations_wait(db: &ProjectDatabase, file: File) -> bool {
 }
 
 /// Names of packages that differ from what is imported.
-const PACKAGES: &[(&str, &str)] = &[
+pub const PACKAGES: &[(&str, &str)] = &[
     ("PIL", "pillow"), ("yaml", "pyyaml"), ("bs4", "beautifulsoup4"), ("cv2", "opencv"), ("sklearn", "scikit-learn"), ("skimage", "scikit-image"),
     ("dateutil", "python-dateutil"), ("dotenv", "python-dotenv"), ("jwt", "pyjwt"), ("git", "gitpython"), ("attr", "attrs"), ("OpenSSL", "pyopenssl"),
     ("Crypto", "pycryptodome"), ("serial", "pyserial"), ("usb", "pyusb"), ("magic", "python-magic"), ("docx", "python-docx"), ("pptx", "python-pptx"),

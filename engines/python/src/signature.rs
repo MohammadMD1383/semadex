@@ -760,6 +760,10 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
         }
     }
     if let Some(name) = others.iter().filter_map(|a| a.name.as_ref()).find(|n| plan.new.iter().any(|p| p.was.is_none() && p.now.name == **n)) {
+        // It was wrong so far, and is right with the new parameter.
+        if is_compatible(&plan.old, &plan.new) && !plan.old.iter().any(|o| o.kind == Kind::Keywords) {
+            return Ok(vec![]);
+        }
         return Err(format!("{}: it passes a `{name}` already", place()));
     }
     let has_keywords = others.iter().any(|a| a.is_starred);

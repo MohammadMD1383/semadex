@@ -588,18 +588,19 @@ index 468d46c..74ddc68 100644
  }
  
 diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
-index 6435c9c..e133a29 100644
+index 6435c9c..41fd389 100644
 --- a/crates/ty_python_semantic/src/types.rs
 +++ b/crates/ty_python_semantic/src/types.rs
-@@ -142,6 +142,7 @@ mod bool;
+@@ -142,6 +142,8 @@ mod bool;
  mod bound_super;
  mod call;
  mod callable;
 +pub mod certainty;
++pub mod written;
  mod class;
  mod class_base;
  mod constraints;
-@@ -10523,9 +10524,9 @@ impl<'db> Type<'db> {
+@@ -10523,9 +10525,9 @@ impl<'db> Type<'db> {
  
          let map = || self.map_type(db, type_mapping, tcx, visitor);
          // Inferred types can share entire unions across multiple alternatives.
@@ -635,15 +636,17 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..2c4252b
+index 0000000..b73ebe9
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,451 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
++use ruff_db::parsed::parsed_module;
 +use ruff_db::source::source_text;
 +use ruff_python_ast as ast;
++use ruff_text_size::{Ranged, TextRange};
 +use ty_module_resolver::{Module, ResolverFile, SearchPath, file_to_module, stub_file_to_real_module};
 +use ty_python_core::{ProgramFile, place_table};
 +
@@ -907,6 +910,42 @@ index 0000000..2c4252b
 +    };
 +    let is_own = !function.file(db).is_stub(db) && !is_standard(db, function.program_file(db));
 +    is_own && function.body_gives_anything(db)
++}
++
++/// The class of the project or a library that has, or would have, the members of an expression: its
++/// file, the place of its name, and whether the expression stands for the class itself.
++pub fn owner(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<(File, TextRange, bool)> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let class = match expr.inferred_type(model)?.resolve_type_alias(db) {
++        Type::TypeVar(var) => class_of(db, env, var.typevar(db).upper_bound(db, env)?)?,
++        ty => class_of(db, env, ty)?,
++    };
++    let class = class.as_static()?;
++    Some((class.file(db), class.focus_range(db), is_class(model, expr)))
++}
++
++/// Where the function, method or class is defined that a call goes to, and whether the call leaves
++/// out the first parameter.
++pub fn definition(model: &SemanticModel<'_>, func: &ast::Expr) -> Option<(File, TextRange, bool)> {
++    let db = model.db();
++    let (function, is_bound) = match func.inferred_type(model)? {
++        Type::FunctionLiteral(function) => (function, false),
++        Type::BoundMethod(method) => (method.function(db)?, true),
++        Type::ClassLiteral(class) => {
++            let class = class.as_static()?;
++            return Some((class.file(db), class.focus_range(db), true));
++        }
++        _ => return None,
++    };
++    let module = parsed_module(db, function.python_file(db)).load(db);
++    let name = function.definition(db).focus_range(db, &module);
++    Some((name.file(), name.range(), is_bound))
++}
++
++/// Whether nothing is known of an expression.
++pub fn is_unknown(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
++    expr.inferred_type(model).is_none_or(|ty| ty.is_dynamic())
 +}
 +
 +/// For each type that an expression can have, the classes that its objects are of, by file and
@@ -1512,6 +1551,434 @@ index 3d78d1d..2b4628f 100644
              };
  
              self.add_binding(parameter.into(), definition)
+diff --git a/crates/ty_python_semantic/src/types/written.rs b/crates/ty_python_semantic/src/types/written.rs
+new file mode 100644
+index 0000000..e39bb2d
+--- /dev/null
++++ b/crates/ty_python_semantic/src/types/written.rs
+@@ -0,0 +1,422 @@
++//! Types as one writes them in an annotation.
++
++use ruff_python_ast as ast;
++use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
++use ty_python_core::{SemanticIndex, semantic_index};
++
++use crate::reachability::is_range_reachable;
++use crate::types::function::FunctionDecorators;
++use crate::types::infer::infer_complete_scope_types;
++use crate::types::subclass_of::SubclassOfInner;
++use crate::types::tuple::Tuple;
++use crate::types::{ClassBase, ClassLiteral, ClassType, KnownClass, Type};
++use crate::{Db, HasType, ProgramEnvironment, SemanticModel};
++
++/// How deep a type is written: `dict[str, list[tuple[int, str]]]` has four levels.
++const DEPTH: usize = 4;
++
++/// The types that are joined by `|`. Each name of a class stands in it as
++/// `\u{1}module\u{2}Outer.Inner\u{3}`, for the caller to write it as the place needs. The module is
++/// empty for a class of a file that is no module, as seen from there. Names without a module are
++/// `Callable`, `NoReturn` and `Self`, which have `typing` as theirs.
++pub type Written = Vec<String>;
++
++fn name(module: &str, path: &str) -> String {
++    format!("\u{1}{module}\u{2}{path}\u{3}")
++}
++
++struct Writer<'a, 'db> {
++    db: &'db dyn Db,
++    env: &'a ProgramEnvironment<'db>,
++    own: ruff_db::files::File,
++}
++
++impl<'db> Writer<'_, 'db> {
++    fn class(&self, class: ClassLiteral<'db>) -> Option<String> {
++        let mut path = class.qualified_name(self.db).components_excluding_self();
++        path.push(class.name(self.db).to_string());
++        if path.iter().any(|part| part.contains('<')) {
++            return None;
++        }
++        // Without a module, nothing comes before the outermost class.
++        let file = class.file(self.db);
++        let resolver_file = class.program_file(self.db).resolver_file(self.db);
++        if ty_module_resolver::file_to_module(self.db, resolver_file).is_some() {
++            let module = path.remove(0);
++            return Some(name(&module, &path.join(".")));
++        }
++        (file == self.own).then(|| name("", &path.join(".")))
++    }
++
++    fn with_arguments(&self, class: ClassType<'db>, depth: usize) -> Option<String> {
++        let (literal, specialization) = class.class_literal_and_specialization(self.db);
++        let name = self.class(literal)?;
++        let Some(specialization) = specialization.filter(|_| depth < DEPTH) else {
++            return Some(name);
++        };
++        let arguments: Option<Vec<String>> = specialization
++            .types(self.db)
++            .iter()
++            .map(|ty| Some(self.one(*ty, depth + 1)?.join(" | ")))
++            .collect();
++        Some(match arguments {
++            Some(arguments) if !arguments.is_empty() => format!("{name}[{}]", arguments.join(", ")),
++            _ => name,
++        })
++    }
++
++    fn callable(&self, ty: Type<'db>, depth: usize) -> Option<String> {
++        let bare = name("typing", "Callable");
++        let Some(callables) = ty.try_upcast_to_callable(self.db, self.env) else {
++            return Some(bare);
++        };
++        let signatures: Vec<_> = callables
++            .iter()
++            .flat_map(|callable| callable.signatures(self.db).iter())
++            .collect();
++        let [signature] = signatures.as_slice() else {
++            return Some(bare);
++        };
++        if depth >= DEPTH {
++            return Some(bare);
++        }
++        let Some(returns) = self.one(signature.return_ty, depth + 1) else {
++            return Some(bare);
++        };
++        let returns = returns.join(" | ");
++        let parameters = signature.parameters();
++        let list: Option<Vec<String>> = parameters
++            .iter()
++            .map(|parameter| {
++                let is_plain = parameter.is_positional() && !parameter.has_default();
++                let ty = is_plain.then(|| parameter.annotated_type())?;
++                Some(self.one(ty, depth + 1)?.join(" | "))
++            })
++            .collect();
++        Some(match list {
++            Some(list) if parameters.is_standard() => {
++                format!("{bare}[[{}], {returns}]", list.join(", "))
++            }
++            _ => format!("{bare}[..., {returns}]"),
++        })
++    }
++
++    fn one(&self, ty: Type<'db>, depth: usize) -> Option<Written> {
++        let db = self.db;
++        let only = |text: Option<String>| text.map(|text| vec![text]);
++        match ty.resolve_type_alias(db) {
++            Type::Never => Some(vec![name("typing", "NoReturn")]),
++            Type::Union(all) => {
++                let mut out: Written = Vec::new();
++                for ty in all.elements(db) {
++                    for part in self.one(*ty, depth)? {
++                        if !out.contains(&part) {
++                            out.push(part);
++                        }
++                    }
++                }
++                Some(joined(out))
++            }
++            Type::Intersection(all) => {
++                let mut parts = all.positive(db).iter().filter_map(|ty| self.one(*ty, depth));
++                let first = parts.next()?;
++                parts.all(|part| part == first).then_some(first)
++            }
++            Type::LiteralValue(value) => self.one(value.fallback_instance(db, self.env), depth),
++            Type::EnumComplement(all) => only(self.class(all.enum_class(db))),
++            Type::NominalInstance(instance) => {
++                let class = instance.class(db, self.env);
++                match class.class_literal(db).known(db) {
++                    Some(KnownClass::NoneType) => return Some(vec!["None".to_string()]),
++                    // A function that was wrapped, say.
++                    Some(KnownClass::FunctionType | KnownClass::MethodType) => {
++                        return Some(vec![name("typing", "Callable")]);
++                    }
++                    _ => {}
++                }
++                if let Some(items) = instance.own_tuple_spec(db) {
++                    let tuple = name("builtins", "tuple");
++                    if depth >= DEPTH {
++                        return Some(vec![tuple]);
++                    }
++                    let write = |ty: Type<'db>| Some(self.one(ty, depth + 1)?.join(" | "));
++                    let inside = match &*items {
++                        Tuple::Fixed(items) if items.len() == 0 => Some("()".to_string()),
++                        Tuple::Fixed(items) if items.len() < 7 => items
++                            .elements_slice()
++                            .iter()
++                            .map(|ty| write(*ty))
++                            .collect::<Option<Vec<_>>>()
++                            .map(|all| all.join(", ")),
++                        _ => items
++                            .homogeneous_element_type(db, self.env)
++                            .pipe(write)
++                            .map(|item| format!("{item}, ...")),
++                    };
++                    return Some(vec![match inside {
++                        Some(inside) => format!("{tuple}[{inside}]"),
++                        None => tuple,
++                    }]);
++                }
++                only(self.with_arguments(class, depth))
++            }
++            Type::ProtocolInstance(protocol) => {
++                only(self.with_arguments(*protocol.class_origin(db)?, depth))
++            }
++            Type::ClassLiteral(class) => {
++                only(Some(format!("{}[{}]", name("builtins", "type"), self.class(class)?)))
++            }
++            Type::SubclassOf(class) => match class.subclass_of() {
++                SubclassOfInner::Class(class) => {
++                    let class = self.with_arguments(class, depth + 1)?;
++                    only(Some(format!("{}[{class}]", name("builtins", "type"))))
++                }
++                _ => None,
++            },
++            Type::FunctionLiteral(_) | Type::BoundMethod(_) | Type::Callable(_) => {
++                only(self.callable(ty, depth))
++            }
++            Type::ModuleLiteral(_) => Some(vec![name("types", "ModuleType")]),
++            Type::TypedDict(dict) => only(self.with_arguments(dict.defining_class()?, depth)),
++            Type::TypeVar(var) if var.typevar(db).is_self(db) => {
++                Some(vec![name("typing", "Self")])
++            }
++            Type::TypeIs(_) | Type::TypeGuard(_) => Some(vec![name("builtins", "bool")]),
++            _ => None,
++        }
++    }
++}
++
++trait Pipe: Sized {
++    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
++        f(self)
++    }
++}
++
++impl Pipe for Type<'_> {}
++
++/// Without what another part includes, and `None` last.
++fn joined(mut all: Written) -> Written {
++    let builtin = |path| name("builtins", path);
++    if all.contains(&builtin("object")) {
++        return vec![builtin("object")];
++    }
++    if all.contains(&builtin("complex")) {
++        all.retain(|part| *part != builtin("float"));
++    }
++    if all.contains(&builtin("float")) || all.contains(&builtin("complex")) {
++        all.retain(|part| *part != builtin("int") && *part != builtin("bool"));
++    }
++    if all.contains(&builtin("int")) {
++        all.retain(|part| *part != builtin("bool"));
++    }
++    // An empty list among full ones: `list | list[int]`.
++    let bare: Vec<String> = all.iter().filter(|part| part.ends_with('\u{3}')).cloned().collect();
++    all.retain(|part| !bare.iter().any(|bare| part.starts_with(&format!("{bare}["))));
++    let never = name("typing", "NoReturn");
++    if all.len() > 1 {
++        all.retain(|part| *part != never);
++    }
++    if let Some(at) = all.iter().position(|part| part == "None") {
++        let none = all.remove(at);
++        all.push(none);
++    }
++    all
++}
++
++/// Joins what several places tell.
++pub fn union(all: impl IntoIterator<Item = Written>) -> Written {
++    let mut out = Vec::new();
++    for part in all.into_iter().flatten() {
++        if !out.contains(&part) {
++            out.push(part);
++        }
++    }
++    joined(out)
++}
++
++/// The type of a value. None where it isn't known, or has no name.
++pub fn of_expression(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<Written> {
++    let env = &model.program_environment();
++    let writer = Writer { db: model.db(), env, own: model.file() };
++    writer.one(expr.inferred_type(model)?.promote(model.db(), env), 1)
++}
++
++fn scope_of<'db>(
++    db: &'db dyn Db,
++    index: &SemanticIndex<'db>,
++    file: ty_python_core::ProgramFile<'db>,
++    function: &ast::StmtFunctionDef,
++) -> Option<ScopeId<'db>> {
++    let scope = index.try_node_scope(NodeWithScopeRef::Function(function))?;
++    Some(scope.to_scope_id(db, file))
++}
++
++/// What the code of a function returns, for a generator what calling it gives, whatever its
++/// annotation says.
++pub fn of_function(model: &SemanticModel<'_>, function: &ast::StmtFunctionDef) -> Option<Written> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let file = model.program_file();
++    let index = semantic_index(db, file);
++    let scope = scope_of(db, index, file, function)?;
++    let inference = infer_complete_scope_types(db, scope);
++    let writer = Writer { db, env, own: model.file() };
++    let write = |ty: Type<'_>| -> Option<Written> { writer.one(ty.promote(db, env), 1) };
++    let returned = inference.return_type();
++    let id = scope.file_scope_id(db);
++    if !id.is_generator_function(index) {
++        return write(returned);
++    }
++    let module = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
++    let mut given = Vec::new();
++    for node in index.yield_expressions(id) {
++        let node = node.node(&module);
++        if !is_range_reachable(db, index, id, ruff_text_size::Ranged::range(node)) {
++            continue;
++        }
++        given.push(match node {
++            ast::Expr::Yield(ast::ExprYield { value: Some(value), .. }) => {
++                write(inference.expression_type(&**value))?
++            }
++            ast::Expr::YieldFrom(from) => {
++                let items = inference.expression_type(&*from.value).iterate(db, env);
++                write(items.homogeneous_element_type(db, env))?
++            }
++            _ => vec!["None".to_string()],
++        });
++    }
++    let given = union(given).join(" | ");
++    let given = if given.is_empty() { name("typing", "NoReturn") } else { given };
++    if function.is_async {
++        return Some(vec![format!("{}[{given}]", name("typing", "AsyncIterator"))]);
++    }
++    let returned = write(returned)?.join(" | ");
++    // `yield` that is read can be sent something.
++    if returned == "None" || returned.contains("NoReturn") {
++        return Some(vec![format!("{}[{given}]", name("typing", "Iterator"))]);
++    }
++    Some(vec![format!("{}[{given}, None, {returned}]", name("typing", "Generator"))])
++}
++
++/// A parameter of a method that a class inherits.
++pub struct Parameter {
++    /// With its stars.
++    pub name: String,
++    pub ty: Option<Written>,
++    pub has_default: bool,
++    pub is_keyword_only: bool,
++}
++
++/// A method, as a class would have to write it itself, with the types that its bases fix.
++pub struct Method {
++    /// The class that it is from.
++    pub class: String,
++    pub file: ruff_db::files::File,
++    /// Its name in the definition.
++    pub at: ruff_text_size::TextRange,
++    pub is_property: bool,
++    pub is_static: bool,
++    pub is_class_method: bool,
++    pub is_async: bool,
++    pub parameters: Vec<Parameter>,
++    pub returns: Option<Written>,
++    /// Whether it promises types at all.
++    pub has_types: bool,
++}
++
++/// The names of the abstract members that a class doesn't have an implementation for.
++pub fn abstract_members(model: &SemanticModel<'_>, class: &ast::StmtClassDef) -> Vec<String> {
++    let db = model.db();
++    let Some(Type::ClassLiteral(class)) = class.inferred_type(model) else { return Vec::new() };
++    let all = class.identity_specialization(db).abstract_methods(db);
++    all.keys().map(ToString::to_string).collect()
++}
++
++/// The method of this name that a class gets from its bases.
++pub fn inherited(
++    model: &SemanticModel<'_>,
++    class: &ast::StmtClassDef,
++    name: &str,
++) -> Option<Method> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let Some(Type::ClassLiteral(class)) = class.inferred_type(model) else { return None };
++    let class = class.identity_specialization(db);
++    let (base, member) = class.iter_mro(db).skip(1).filter_map(ClassBase::into_class).find_map(|base| {
++        let member = base.own_class_member(db, env, None, name).ignore_possibly_undefined()?;
++        Some((base, member))
++    })?;
++    let (function, is_property) = match member {
++        Type::FunctionLiteral(function) => (function, false),
++        Type::BoundMethod(method) => (method.function(db)?, false),
++        Type::PropertyInstance(property) => match property.getter(db)? {
++            Type::FunctionLiteral(function) => (function, true),
++            _ => return None,
++        },
++        _ => return None,
++    };
++    let is_static = function.has_known_decorator(db, FunctionDecorators::STATICMETHOD);
++    let is_class_method = function.has_known_decorator(db, FunctionDecorators::CLASSMETHOD);
++    // Of overloads, the one that takes the most.
++    let overloads: Vec<_> = function.signature(db).iter().collect();
++    let signature = overloads.iter().max_by_key(|signature| signature.parameters().len())?;
++    let is_only = overloads.len() == 1;
++    let writer = Writer { db, env, own: model.file() };
++    let module = ruff_db::parsed::parsed_module(db, function.python_file(db)).load(db);
++    let definition = function.definition(db);
++    let ty_python_core::definition::DefinitionKind::Function(node) = definition.kind(db) else {
++        return None;
++    };
++    let node = node.node(&module);
++    let write = |ty: Type<'_>| -> Option<Written> { writer.one(ty, 1) };
++    let mut returns = signature.return_ty;
++    // `async def` promises what the coroutine gives.
++    if node.is_async
++        && let Type::NominalInstance(instance) = returns
++        && instance.known_class(db) == Some(KnownClass::CoroutineType)
++        && let Some(specialization) = instance.class(db, env).specialization(db)
++        && let [_, _, result] = specialization.types(db)
++    {
++        returns = *result;
++    }
++    let parameters = signature.parameters().iter().skip(usize::from(!is_static));
++    let parameters = parameters
++        .map(|parameter| {
++            let name = parameter.name().map_or("value", |name| name.as_str());
++            // A stub writes `__key` for one that callers can't name.
++            let stars = if parameter.is_variadic() {
++                "*"
++            } else if parameter.is_keyword_variadic() {
++                "**"
++            } else {
++                ""
++            };
++            Parameter {
++                name: format!("{stars}{}", name.trim_start_matches("__")),
++                ty: is_only.then(|| write(parameter.annotated_type())).flatten(),
++                // What another overload does without can be left out.
++                has_default: parameter.has_default()
++                    || !parameter.is_variadic()
++                        && !parameter.is_keyword_variadic()
++                        && overloads.iter().any(|other| {
++                            other.parameters().iter().all(|p| p.name() != parameter.name())
++                        }),
++                is_keyword_only: parameter.is_keyword_only(),
++            }
++        })
++        .collect();
++    Some(Method {
++        class: base.name(db).to_string(),
++        file: function.file(db),
++        at: node.name.range,
++        is_property,
++        is_static,
++        is_class_method,
++        is_async: node.is_async,
++        parameters,
++        returns: node.returns.as_ref().filter(|_| is_only).and_then(|_| write(returns)),
++        has_types: node.returns.is_some()
++            || node.parameters.iter().any(|parameter| parameter.annotation().is_some()),
++    })
++}
 diff --git a/crates/ty_server/src/document/range.rs b/crates/ty_server/src/document/range.rs
 index e082a66..dd75658 100644
 --- a/crates/ty_server/src/document/range.rs

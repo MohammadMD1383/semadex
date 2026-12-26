@@ -524,6 +524,10 @@ fn changed(e: &Engine, edit: &Value) -> std::collections::BTreeMap<String, Strin
         };
         out.insert(path.to_owned(), text);
     }
+    for uri in edit["changes"].as_object().into_iter().flat_map(|c| c.keys()) {
+        let path = uri.trim_start_matches(&root);
+        out.insert(path.to_owned(), applied(e, path, edit));
+    }
     out
 }
 
@@ -1599,4 +1603,299 @@ fn compares_a_package_with_a_commit() {
     }
     let now = e.ask("semadex/task", json!({"task": "api-diff", "args": ["--fail-on", "breaking"], "cwd": cwd}));
     assert_eq!(now["ok"], false);
+}
+
+/// What each case gives: the files, the offer, its answer, and the lines that are new or gone.
+fn becomes(name: &str, files: &[(&str, &str)], cases: &[(&str, &str, &str, &[&str])]) {
+    for (n, (place, offer, given, expected)) in cases.iter().enumerate() {
+        let (path, word) = place.split_once(':').unwrap();
+        let marked: Vec<(&str, String)> = files.iter().map(|(p, t)| {
+            let (before, word) = word.rsplit_once('|').unwrap_or(("", word));
+            (*p, if *p == path { t.replacen(&format!("{before}{word}"), &format!("{before}|{word}"), 1) } else { t.to_string() })
+        }).collect();
+        let mut all: Vec<(&str, &str)> = vec![("pyproject.toml", PROJECT)];
+        all.extend(marked.iter().map(|(p, t)| (*p, t.as_str())));
+        let now = refactored(&format!("{name}{n}"), &all, offer, given).unwrap_or_else(|e| panic!("{place} {offer}: {e}"));
+        let mut lines: Vec<String> = Vec::new();
+        for (p, t) in files {
+            let Some(new) = now.get(*p) else { continue };
+            let count = |text: &str, line: &str| text.lines().filter(|l| *l == line).count();
+            let mut seen: Vec<&str> = Vec::new();
+            for l in t.lines().chain(new.lines()).filter(|l| !l.is_empty()) {
+                let (a, b) = (count(t, l), count(new, l));
+                if a != b && !seen.contains(&l) {
+                    seen.push(l);
+                    lines.push(format!("{}{l}", if a > b { "-" } else { "+" }));
+                }
+            }
+        }
+        assert_eq!(lines, *expected, "{place} {offer}\n{now:#?}");
+    }
+}
+
+#[test]
+fn creates_what_the_code_uses() {
+    let shop = "\
+\"\"\"A shop.\"\"\"
+from dataclasses import dataclass
+from enum import Enum
+
+
+class Color(Enum):
+    RED = \"red\"
+
+
+@dataclass
+class Item:
+    name: str
+
+
+class Cart:
+    def __init__(self, items: list[Item]) -> None:
+        self.items = items
+
+    def total(self, rate: float) -> int:
+        self.log(\"total\", rate)
+        if self.is_empty():
+            return 0
+        return self.extra
+
+
+def discount(cart: Cart, percent: int) -> int:
+    return cart.total(1.0) * percent
+";
+    let main = "\
+import datetime
+import shop
+from shop import Cart, Item, load_all, Shelf, MAX_ITEMS
+
+
+def run(day: datetime.date) -> bool:
+    cart = Cart([Item(\"pen\", weight=2)])
+    for i in load_all(day, \"x\"):
+        print(i)
+    Shelf(cart, 3)
+    if len(cart.items) > MAX_ITEMS:
+        raise TooMany(cart)
+    cart.clear(force=True)
+    print(shop.Color.GREEN)
+    shop.discount(cart, 3, round_up=True)
+    print(offset)
+    return compute(cart.items, *[1], key=lambda i: i.name, **{})
+
+
+async def other():
+    await fetch(shelf=3)
+    return LIMIT
+
+
+if __name__ == \"__main__\":
+    start_all()
+";
+    let files = [("shop.py", shop), ("main.py", main)];
+    becomes("create", &files, &[
+        ("shop.py:self.|log", "Create the method", "", &["+    def log(self, text: str, rate: float) -> None:", "+        raise NotImplementedError"]),
+        ("shop.py:is_empty", "Create the method", "", &["+    def is_empty(self) -> bool:", "+        raise NotImplementedError"]),
+        ("shop.py:extra", "Create the attribute", "3", &["+        self.extra = 3"]),
+        ("shop.py:extra", "Create the property", "", &["+    @property", "+    def extra(self) -> int:", "+        raise NotImplementedError"]),
+        ("main.py:weight", "Create the field", "int = 0", &["+    weight: int = 0"]),
+        ("main.py:load_all", "Create the function", "", &["+from datetime import date", "+def load_all(day: date, text: str):", "+    raise NotImplementedError"]),
+        ("main.py:Shelf", "Create the class", "", &["+class Shelf:", "+    def __init__(self, cart: Cart, number: int) -> None:", "+        self.cart = cart", "+        self.number = number"]),
+        ("main.py:MAX_ITEMS", "Create the constant", "5", &["+MAX_ITEMS = 5"]),
+        ("main.py:TooMany", "Create the class", "", &["+class TooMany(Exception):", "+    pass"]),
+        ("main.py:clear", "Create the method", "", &["+    def clear(self, force: bool) -> None:", "+        raise NotImplementedError"]),
+        ("main.py:GREEN", "Create the member", "\"green\"", &["+    GREEN = \"green\""]),
+        ("main.py:round_up", "Add the parameter", "round_up: bool = False", &["-def discount(cart: Cart, percent: int) -> int:", "+def discount(cart: Cart, percent: int, round_up: bool = False) -> int:"]),
+        ("main.py:offset", "Create the variable", "1", &["+    offset = 1"]),
+        ("main.py:offset", "a parameter of the function", "offset: int = 1", &["-def run(day: datetime.date) -> bool:", "+def run(day: datetime.date, offset: int = 1) -> bool:"]),
+        ("main.py:compute", "Create the function", "", &["+from collections.abc import Callable", "+def compute(items: list[Item], *args, key: Callable, **kwargs) -> bool:", "+    raise NotImplementedError"]),
+        ("main.py:fetch", "Create the function", "", &["+async def fetch(shelf):", "+    raise NotImplementedError"]),
+        ("main.py:LIMIT", "Create the constant", "3", &["+LIMIT = 3"]),
+        ("main.py:start_all", "Create the function", "", &["+def start_all():", "+    raise NotImplementedError"]),
+    ]);
+    // What there is, is not created.
+    let nothing = |name: &str, code: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "Create", "").unwrap_err();
+    for (n, code) in ["def f():\n    return |len([])\n", "x = [y for y in range(3) if |y]\n", "import os\n|os.zzz()\n", "class A:\n    x = 1\n\n\nA().|x\n", "def f(a):\n    return a.|b\n"].iter().enumerate() {
+        nothing(&format!("create_no{n}"), code);
+    }
+}
+
+#[test]
+fn writes_what_a_class_inherits() {
+    let store = "\
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+
+LIMIT = 10
+
+
+class Store(ABC):
+    def __init__(self, path: str, *, limit: int = LIMIT) -> None:
+        self.path = path
+
+    @abstractmethod
+    def load(self, key: str, *, limit: int = 3) -> list[int]: ...
+
+    @property
+    @abstractmethod
+    def size(self) -> int: ...
+
+    @abstractmethod
+    async def close(self) -> None: ...
+
+    @classmethod
+    def make(cls, *args: str, near=LIMIT, **more) -> \"Store\":
+        return cls(*args)
+";
+    let main = "\
+from collections.abc import Mapping
+from store import Store
+
+
+class Memory(Store):
+    pass
+
+
+class Table(Mapping[str, int]):
+    \"\"\"Rows.\"\"\"
+";
+    let files = [("store.py", store), ("main.py", main)];
+    becomes("inherit", &files, &[
+        ("main.py:Memory", "Implement", "", &["-    pass", "+    def load(self, key: str, *, limit: int = 3) -> list[int]:", "+        raise NotImplementedError", "+    @property", "+    def size(self) -> int:", "+    async def close(self) -> None:"]),
+        ("main.py:Memory", "Override", "__init__", &["-from store import Store", "-    pass", "+from store import Store, LIMIT", "+    def __init__(self, path: str, *, limit: int = LIMIT) -> None:", "+        super().__init__(path, limit=limit)"]),
+        ("main.py:Memory", "Override", "make", &["-from store import Store", "-    pass", "+from store import Store, LIMIT", "+    @classmethod", "+    def make(cls, *args: str, near=LIMIT, **more) -> Store:", "+        return super().make(*args, near=near, **more)"]),
+        ("main.py:Table", "Implement", "", &["-from collections.abc import Mapping", "+from collections.abc import Mapping, Iterator", "+    def __iter__(self) -> Iterator[str]:", "+        raise NotImplementedError", "+    def __len__(self) -> int:", "+    def __getitem__(self, key: str) -> int:"]),
+        ("main.py:Table", "Override", "get", &["+    def get(self, key, default=None):", "+        return super().get(key, default)"]),
+    ]);
+}
+
+#[test]
+fn turns_methods_into_properties() {
+    let shop = "\
+class Shop:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.carts = []
+
+    def title(self) -> str:
+        return self.name.upper()
+
+    @property
+    def busy(self) -> bool:
+        return len(self.carts) > 3
+
+    def clean(self) -> None:
+        self.carts = []
+
+
+class Big(Shop):
+    def title(self) -> str:
+        return super().title() + \"!\"
+";
+    let main = "from shop import Shop\n\n\ndef use(s: Shop) -> str:\n    s.clean()\n    s.name = \"b\"\n    return f\"{s.title()} {s.busy}\"\n";
+    let files = [("shop.py", shop), ("main.py", main)];
+    becomes("property", &files, &[
+        ("shop.py:title", "into a property", "", &["+    @property", "-        return super().title() + \"!\"", "+        return super().title + \"!\"", "-    return f\"{s.title()} {s.busy}\"", "+    return f\"{s.title} {s.busy}\""]),
+        ("shop.py:busy", "into a method", "", &["-    @property", "-    return f\"{s.title()} {s.busy}\"", "+    return f\"{s.title()} {s.busy()}\""]),
+        ("shop.py:self.|name", "behind a property", "_name", &[
+            "-        self.name = name", "-        return self.name.upper()", "+    @property", "+        self._name = name", "+    def name(self) -> str:", "+        return self._name", "+    @name.setter",
+            "+    def name(self, value: str) -> None:", "+        self._name = value", "+        return self._name.upper()",
+        ]),
+    ]);
+    let marked = shop.replace("def clean", "def |clean");
+    let why = refactored("property_no", &[("pyproject.toml", PROJECT), ("shop.py", &marked), ("main.py", main)], "into a property", "").unwrap_err();
+    assert!(why.contains("main.py:5") && why.contains("what it does"), "{why}");
+}
+
+#[test]
+fn writes_out_types() {
+    let shop = "\
+from contextlib import contextmanager
+
+
+class Cart:
+    def __init__(self, items, open=True):
+        self.items = items
+        self.open = open
+
+    def busy(self):
+        return len(self.items) > 3
+
+    def me(self):
+        return self
+
+    def each(self):
+        for i in range(3):
+            yield str(i)
+
+    def later(self):
+        raise NotImplementedError
+
+    async def load(self, path=None):
+        return {\"a\": 1.5} if path else None
+
+
+@contextmanager
+def shop(name):
+    yield Cart([1])
+
+
+def odd(what):
+    return what.zzz
+
+
+def read(path):
+    return open(path)
+";
+    let main = "import shop\n\n\ndef test():\n    c = shop.Cart([2], open=False)\n    c.load(\"x\")\n    with shop.shop(\"a\"):\n        pass\n    shop.read(\"a\")\n    shop.odd(zzz())\n";
+    let mut e = Engine::new("annotate", &[("pyproject.toml", PROJECT), ("shop.py", shop), ("test_main.py", main)]);
+    let cwd = e.root.to_str().unwrap().to_string();
+    let now = e.ask("semadex/task", json!({"task": "annotate", "args": ["--apply"], "cwd": cwd}));
+    let text = &changed(&e, &now["edit"])["shop.py"];
+    let expected = shop
+        .replace("from contextlib import contextmanager\n", "from collections.abc import Iterator\nfrom contextlib import contextmanager\nfrom io import TextIOWrapper\nfrom typing import Self\n")
+        .replace("(self, items, open=True)", "(self, items: list[int], open: bool = True) -> None")
+        .replace("busy(self)", "busy(self) -> bool")
+        .replace("me(self)", "me(self) -> Self")
+        .replace("each(self)", "each(self) -> Iterator[str]")
+        .replace("path=None)", "path: str | None = None) -> dict[str, float] | None")
+        .replace("shop(name)", "shop(name) -> Iterator[Cart]")
+        .replace("read(path)", "read(path: str) -> TextIOWrapper");
+    assert_eq!(*text, expected, "{text}\n{}", now["text"]);
+    let said = now["text"].as_str().unwrap();
+    assert!(said.contains("`what`, the result of `odd`") && said.contains("the result of `later`"), "{said}");
+    // An older Python has other names for them.
+    let old = PROJECT.replace("3.11", "3.8");
+    let files = [("pyproject.toml", old.as_str()), ("a.py", "def |f(a=1):\n    return [1] if a else None\n")];
+    let now = refactored("annotate_old", &files, "Write out", "").unwrap();
+    assert_eq!(now["a.py"], "from typing import List, Optional\n\n\ndef f(a: int = 1) -> Optional[List[int]]:\n    return [1] if a else None\n", "{}", now["a.py"]);
+}
+
+#[test]
+fn offers_other_ways_to_write_code() {
+    let files = [("a.py", "def f(a, b):\n    if a:\n        x = 1\n    else:\n        x = 2\n    return \"%s-%s\" % (a, b), x\n")];
+    becomes("rewrite", &files, &[
+        ("a.py:if a", "`else`-block", "", &["-    if a:", "-        x = 1", "-    else:", "-        x = 2", "+    x = 1 if a else 2"]),
+        ("a.py:\"%s", "format specifiers", "", &["-    return \"%s-%s\" % (a, b), x", "+    return \"{}-{}\".format(a, b), x"]),
+    ]);
+}
+
+#[test]
+fn lists_what_a_package_offers() {
+    let mut e = Engine::new("offers", &[
+        ("pyproject.toml", PROJECT),
+        ("shop/__init__.py", "from shop.cart import Cart, total\n\n__all__ = [\"Cart\", \"total\"]\n"),
+        ("shop/cart.py", "class Cart:\n    \"\"\"What is bought.\"\"\"\n\n    size: int = 0\n\n    def add(self, item: str) -> None:\n        \"\"\"Put it in.\"\"\"\n\n    def _hide(self): ...\n\n\ndef total(cart: Cart, *, rate: float = 1.0) -> float:\n    return rate\n"),
+    ]);
+    let cwd = e.root.clone();
+    let mut run = |args: Value| {
+        let now = e.ask("semadex/task", json!({"task": "package-api", "args": args, "cwd": cwd}));
+        now["text"].as_str().or(now["output"].as_str()).unwrap_or_else(|| panic!("{now}")).to_string()
+    };
+    let all = run(json!(["shop"]));
+    assert!(all.contains("class Cart") && all.contains("What is bought.") && all.contains("def total(cart: Cart, *, rate: float = 1.0) -> float"), "{all}");
+    let one = run(json!(["shop", "Cart"]));
+    assert!(one.contains("def add(self, item: str) -> None") && one.contains("size: int") && !one.contains("_hide"), "{one}");
+    let one = run(json!(["shop", "Cart.add"]));
+    assert!(one.contains("Put it in."), "{one}");
 }
