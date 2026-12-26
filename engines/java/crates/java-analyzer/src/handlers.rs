@@ -2278,6 +2278,8 @@ pub fn will_rename_files(
 ) -> anyhow::Result<Option<lsp::WorkspaceEdit>> {
     let mut moves: Vec<(FileId, String)> = Vec::new();
     let mut renames: Vec<(FileId, String, String)> = Vec::new();
+    // semadex: where each file goes that gets another folder.
+    let mut places: Vec<(FileId, std::path::PathBuf)> = Vec::new();
     // semadex: files that become Kotlin, with their new text.
     let mut converted: Vec<(FileId, String)> = Vec::new();
     for rename in &params.files {
@@ -2327,9 +2329,20 @@ pub fn will_rename_files(
         for (file_id, old_file, new_file) in files {
             if old_file.parent() != new_file.parent() {
                 let old_package = snap.analysis.package_name(file_id)?.unwrap_or_default();
-                if let Some(new_package) = package_for_new_path(&old_file, &old_package, &new_file)
-                {
-                    moves.push((file_id, new_package));
+                places.push((file_id, new_file.clone()));
+                let new_package = package_for_new_path(&old_file, &old_package, &new_file);
+                // semadex: another source root, such as that of the tests.
+                let new_package = match new_package {
+                    Some(it) => Some(it),
+                    None if snap.analysis.package_at(&old_file)?.as_ref() == Some(&old_package) => {
+                        snap.analysis.package_at(&new_file)?
+                    }
+                    None => None,
+                };
+                if let Some(new_package) = new_package {
+                    if new_package != old_package {
+                        moves.push((file_id, new_package));
+                    }
                 }
             }
             let stem = |path: &std::path::Path| {
@@ -2345,12 +2358,21 @@ pub fn will_rename_files(
     }
 
     let mut changes_list = Vec::new();
+    // semadex: main code can't use what is among the tests.
+    if snap.config.symbol_resolve && !places.is_empty() {
+        let lost = snap.analysis.out_of_sight(&places)?;
+        if !lost.is_empty() {
+            let head = "these could not be seen after the move, as main code doesn't see tests, and a module only those it depends on:";
+            return Err(UserError(lost_places(&snap, head, &lost)?).into());
+        }
+    }
     if !moves.is_empty() {
         // semadex: an agent can still change its mind.
         if snap.config.symbol_resolve {
             let lost = snap.analysis.lost_visibility(&moves)?;
             if !lost.is_empty() {
-                return Err(UserError(lost_places(&snap, &lost)?).into());
+                let head = "these could not be seen after the move; make them public first:";
+                return Err(UserError(lost_places(&snap, head, &lost)?).into());
             }
         }
         // The client moves the file regardless of the result, so return the best-effort
@@ -2433,23 +2455,27 @@ pub fn will_rename_files(
 }
 
 /// semadex: one line for each place that keeps files where they are.
-fn lost_places(snap: &Snapshot, lost: &[ide::LostVisibility]) -> anyhow::Result<String> {
+fn lost_places(
+    snap: &Snapshot,
+    head: &str,
+    lost: &[ide::LostVisibility],
+) -> anyhow::Result<String> {
     const SHOWN: usize = 20;
-    let mut text = "these could not be seen after the move; make them public first:".to_owned();
+    let mut text = head.to_owned();
     for one in lost.iter().take(SHOWN) {
         let path = snap.url(one.file).and_then(|url| url.to_file_path().ok());
         let path = path.unwrap_or_default();
         let position = snap.doc(one.file)?.position(one.offset);
+        let from = match &one.package {
+            None => String::new(),
+            Some(it) if it.is_empty() => " from no package".to_owned(),
+            Some(it) => format!(" from package `{it}`"),
+        };
         let line = format!(
-            "\n{}:{} uses `{}` from {}",
+            "\n{}:{} uses `{}`{from}",
             path.display(),
             position.line + 1,
             one.name,
-            if one.package.is_empty() {
-                "no package".to_owned()
-            } else {
-                format!("package `{}`", one.package)
-            }
         );
         if !text.ends_with(&line) {
             text.push_str(&line);

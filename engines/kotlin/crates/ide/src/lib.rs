@@ -50,7 +50,7 @@ pub use diagnostics::{Check, Diagnostic, DiagnosticsConfig, Fix, Severity, Stabi
 pub use document_links::{DocumentLink, LinkTarget};
 pub use document_symbols::DocumentSymbol;
 pub use file_interface::FileInterface;
-pub use file_rename::FileMove;
+pub use file_rename::{FileMove, OutOfSight};
 pub use folding::{Fold, FoldKind};
 pub use hierarchy::{HierarchyCall, HierarchyItem, HierarchyKey};
 pub use hir::salsa::Cancelled;
@@ -241,6 +241,11 @@ impl Analysis {
     /// The range of the name at `offset` when it can be renamed.
     /// What renaming or moving `moves`' files changes in the code (see
     /// `file_rename`), as edits to the files before they move.
+    /// semadex: the uses that the move takes out of sight.
+    pub fn out_of_sight(&self, moves: &[FileMove]) -> Cancellable<Vec<OutOfSight>> {
+        self.with_db(|db| file_rename::out_of_sight(db, moves))
+    }
+
     pub fn will_rename_files(&self, moves: &[FileMove]) -> Cancellable<SourceChange> {
         self.with_db(|db| file_rename::will_rename_files(db, moves))
     }

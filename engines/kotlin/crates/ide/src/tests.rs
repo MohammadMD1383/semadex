@@ -538,6 +538,7 @@ fn files_after_rename(fixture: &str, moves: &[(&str, &str, &str)]) -> String {
                 old_stem,
                 new_stem: (*new_stem).to_owned(),
                 new_directory_package: Some(intern::Path::parse(new_package)),
+                new_source_set: None,
             }
         })
         .collect();
@@ -700,6 +701,46 @@ import a.*
 fun star(order: Order) = order
 "#,
         &[("/app/a/Order.kt", "Order", "b")],
+    ));
+}
+
+#[test]
+fn a_moved_file_imports_extensions_and_classes_it_makes_and_names_itself_anew() {
+    let fixture = r#"
+//- /app/a/Main.kt root=/app
+package a
+class Reader { constructor(text: String) }
+fun Reader.first(): Int = 1
+//- /app/a/Tree.kt root=/app
+package a
+import a.Tree.Node
+class Tree { class Node }
+fun Tree.size(): Int = Reader("").first()
+val node = Node()
+//- /app/a/Use.kt root=/app
+package a
+fun use(tree: Tree) = tree.size()
+"#;
+    expect![[r#"
+        /app/a/Tree.kt:
+        package b
+        import b.Tree.Node
+        import a.Reader
+        import a.first
+        class Tree { class Node }
+        fun Tree.size(): Int = Reader("").first()
+        val node = Node()
+
+        /app/a/Use.kt:
+        package a
+
+        import b.Tree
+        import b.size
+        fun use(tree: Tree) = tree.size()
+    "#]]
+    .assert_eq(&files_after_rename(
+        fixture,
+        &[("/app/a/Tree.kt", "Tree", "b")],
     ));
 }
 

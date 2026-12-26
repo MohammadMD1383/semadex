@@ -407,6 +407,40 @@ const MAX_IMPORTS: usize = 8;
 /// 连同后面接着列的顶层类，最多这么多。
 const MAX_ALL_IMPORTS: usize = 50;
 
+/// semadex: the types with this very name that the file can import, with what an import says.
+pub(crate) fn types_named(
+    db: &dyn Db,
+    file: SourceFile,
+    name: &str,
+    annotation_position: bool,
+) -> Vec<(String, Option<ClassId>)> {
+    let platform = hir::Platform::of_file(db, file);
+    let source = source_type_index(db, platform);
+    let binary = binary_class_index(db, platform);
+    // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
+    // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
+    source
+        .exact(name)
+        .into_iter()
+        .chain(binary.exact(db, name))
+        .filter_map(|entry| {
+            let Definition::Class(class) = &entry.def else {
+                return None;
+            };
+            // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
+            let visible = hir::lookup_class_from(db, Some(file), &class.binary_name(db))?;
+            // 注解位置只提供注解类型：同名的嵌套类（Jackson 的 `*.Value`）不能当注解用，
+            // 还会把真正的注解挤出候选上限
+            if annotation_position
+                && !class_data(db, visible).is_some_and(|data| data.kind == ClassKind::Annotation)
+            {
+                return None;
+            }
+            Some((ide_db::imports::importable_name(db, *class)?, Some(visible)))
+        })
+        .collect()
+}
+
 /// 光标在一个无法解析的简单类型名上：为每个同名的类提供"导入"。
 fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
@@ -458,36 +492,7 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         (*receiver.syntax() == parent).then(|| (member.text(), is_call))
     });
 
-    let platform = hir::Platform::of_file(ctx.db, ctx.file);
-    let source = source_type_index(ctx.db, platform);
-    let binary = binary_class_index(ctx.db, platform);
-    // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
-    // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
-    let mut candidates: Vec<(String, Option<ClassId>)> = source
-        .exact(&name)
-        .into_iter()
-        .chain(binary.exact(ctx.db, &name))
-        .filter_map(|entry| {
-            let Definition::Class(class) = &entry.def else {
-                return None;
-            };
-            // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
-            let visible =
-                hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))?;
-            // 注解位置只提供注解类型：同名的嵌套类（Jackson 的 `*.Value`）不能当注解用，
-            // 还会把真正的注解挤出候选上限
-            if annotation_position
-                && !class_data(ctx.db, visible)
-                    .is_some_and(|data| data.kind == ClassKind::Annotation)
-            {
-                return None;
-            }
-            Some((
-                ide_db::imports::importable_name(ctx.db, *class)?,
-                Some(visible),
-            ))
-        })
-        .collect();
+    let mut candidates = types_named(ctx.db, ctx.file, &name, annotation_position);
     // 标准库排在前面，JDK 内部包（`com.sun.*`、`sun.*`、`jdk.*`）排在最后
     fn rank(qualified: &str) -> u8 {
         if qualified.starts_with("java.util.") || qualified.starts_with("java.lang.") {

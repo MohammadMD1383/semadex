@@ -22,6 +22,14 @@ pub(crate) fn tell(db: &dyn Db, file: SourceFile, diagnostics: &mut [Diagnostic]
     let unknown = diagnostics.iter_mut().filter(|it| is_unknown(it.code));
     for diagnostic in unknown.take(MOST) {
         db.unwind_if_revision_cancelled();
+        let names = not_imported(db, file, diagnostic);
+        if !names.is_empty() {
+            let names = names.iter().take(3).map(|it| format!("`{it}`"));
+            let names = names.collect::<Vec<_>>().join(", ");
+            let hint = base_db::tr!("，没有导入：{names}", ", which isn't imported: {names}");
+            diagnostic.message.push_str(&hint);
+            continue;
+        }
         if let Some(meant) = meant(db, file, diagnostic) {
             let name = meant.name;
             let hint = base_db::tr!("，是不是 `{name}`？", ", did you mean `{name}`?");
@@ -40,6 +48,30 @@ pub(crate) fn is_unknown(code: DiagnosticCode) -> bool {
     )
 }
 
+/// Types with the very name, which only need an import.
+fn not_imported(db: &dyn Db, file: SourceFile, diagnostic: &Diagnostic) -> Vec<String> {
+    let is_type = matches!(
+        diagnostic.code,
+        DiagnosticCode::UnresolvedType | DiagnosticCode::UnresolvedName
+    );
+    let word = file.text(db)[diagnostic.range].to_owned();
+    // A name with its package, or one that is no class by custom.
+    if !is_type || !word.starts_with(char::is_uppercase) || word.contains(['.', ' ', '<']) {
+        return Vec::new();
+    }
+    let found = crate::assists::types_named(db, file, &word, false);
+    let mut names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
+    let order = |it: &String| {
+        let is_internal = ["com.sun.", "sun.", "jdk."]
+            .iter()
+            .any(|start| it.starts_with(start));
+        (is_internal, !it.starts_with("java"), it.clone())
+    };
+    names.sort_by_key(order);
+    names.dedup();
+    names
+}
+
 pub(crate) fn meant(db: &dyn Db, file: SourceFile, diagnostic: &Diagnostic) -> Option<Meant> {
     let root = base_db::parse(db, file).syntax_node();
     let covered = root.covering_element(diagnostic.range);
@@ -55,6 +87,9 @@ pub(crate) fn meant(db: &dyn Db, file: SourceFile, diagnostic: &Diagnostic) -> O
     };
     let word = token.text();
     if token.kind() != SyntaxKind::IDENT || word.len() < 3 {
+        return None;
+    }
+    if !not_imported(db, file, diagnostic).is_empty() {
         return None;
     }
     let range = token.text_range();
@@ -172,6 +207,7 @@ class A {
         cart.prize = 1;
         text.lenght();
         Baskt b = null;
+        Basket c = null;
         cart.price();
         return amuont + nothing;
     }
@@ -192,6 +228,7 @@ class A {
             "A prize price",
             "String lenght length",
             "Baskt Basket",
+            "Basket util.Basket",
             "A price",
             "amuont amount",
             "nothing",

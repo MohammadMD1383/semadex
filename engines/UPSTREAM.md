@@ -343,6 +343,12 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/ide/src/to_kotlin/` is new: a Java file written in Kotlin (issue 112). `java-analyzer/src/handlers.rs` (`will_rename_files`)
   asks it for a file that moves to a name with `.kt`; `ide-diagnostics/src/nullness.rs` (`method_nullness`, `is_null_marked`) tells it
   what can be `null`.
+- `java/crates/ide/src/out_of_sight.rs` is new, and `out_of_sight` in `kotlin/crates/ide/src/file_rename.rs`: a move between tests, main
+  code and modules that takes a use out of sight is refused for clients that can still change their mind; the package line follows
+  into another source root (issue 258).
+- `java/crates/ide/src/did_you_mean.rs`: a class that only needs an import is told with its full name.
+- `kotlin/crates/hir-ty/src/infer/{declarations,expressions}.rs`: a variable with a written type has that type after its first value, and
+  a `val` without a value gets the type of its first one.
 - `java/crates/hir-ty/src/infer.rs`: a class that never fits is told although its type arguments aren't known (`ArrayList<String> a =
   Collections.emptyList()`). `java/crates/project-model/src/maven.rs`: each execution of the compiler plugin has its own Java version.
 

@@ -46,6 +46,7 @@ mod named_refactorings;
 #[cfg(test)]
 mod named_refactorings_tests;
 mod navigation;
+mod out_of_sight;
 mod references;
 mod rename;
 mod shape;
@@ -1327,6 +1328,19 @@ impl Analysis {
     /// semadex: the uses that `move_files` would break because they can't see each other any more.
     pub fn lost_visibility(&self, moves: &[(FileId, String)]) -> Cancellable<Vec<LostVisibility>> {
         self.with_db(|db| lost_visibility::lost_visibility(db, moves))
+    }
+
+    /// semadex: the uses that break because tests and modules that can't see each other come between.
+    pub fn out_of_sight(
+        &self,
+        moves: &[(FileId, std::path::PathBuf)],
+    ) -> Cancellable<Vec<LostVisibility>> {
+        self.with_db(|db| out_of_sight::out_of_sight(db, moves))
+    }
+
+    /// semadex: the package that a file has at a path.
+    pub fn package_at(&self, path: &std::path::Path) -> Cancellable<Option<String>> {
+        self.with_db(|db| out_of_sight::package_at(db, path))
     }
 
     /// 和 `move_files` 相同，但先检查全限定引用、包私有类型和默认包等无法安全改写的用法。
