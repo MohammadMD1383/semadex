@@ -445,8 +445,7 @@ pub fn definition_at(
     root: &SyntaxNode,
     offset: TextSize,
 ) -> Option<(TextRange, Definition)> {
-    let token = root
-        .token_at_offset(offset)
+    let token = syntax::algo::token_at_offset(root, offset)
         .find(|t| t.kind() == SyntaxKind::DOC_COMMENT)?;
     let segment = doc_segments(&token)
         .into_iter()
@@ -457,7 +456,7 @@ pub fn definition_at(
 
 /// 光标是否在文档注释里（在注释里时代码里的名字查找不适用）。
 pub fn in_doc_comment(root: &SyntaxNode, offset: TextSize) -> bool {
-    root.token_at_offset(offset).any(|t| {
+    syntax::algo::token_at_offset(root, offset).any(|t| {
         let range = t.text_range();
         t.kind() == SyntaxKind::DOC_COMMENT && range.start() < offset && offset < range.end()
     })

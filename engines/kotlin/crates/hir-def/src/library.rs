@@ -19,7 +19,7 @@ use crate::item_tree::{
 use crate::library_tree_store::KeptTree;
 
 /// semadex: goes up when the same archive gives other declarations.
-pub const INDEX_REVISION: u32 = 2;
+pub const INDEX_REVISION: u32 = 3;
 
 /// Where an archive entry's declarations belong (their package is the one
 /// they declare).
@@ -30,7 +30,7 @@ struct EntryPlace {
 
 /// The package (and JDK module) of an archive entry that holds
 /// declarations; `None` for anything else.
-fn place_of(kind: &ArchiveKind, name: &str) -> Option<EntryPlace> {
+fn place_of(kind: &ArchiveKind, is_runtime_image: bool, name: &str) -> Option<EntryPlace> {
     let is_declarations =
         name.ends_with(".class") || name.ends_with(".sig") || name.ends_with(".kotlin_builtins");
     if !is_declarations
@@ -44,6 +44,10 @@ fn place_of(kind: &ArchiveKind, name: &str) -> Option<EntryPlace> {
     }
     match kind {
         ArchiveKind::Jar => Some(EntryPlace { module: None }),
+        // semadex: `<module>/<package path>/<Class>.class`
+        ArchiveKind::JdkSymbols { .. } if is_runtime_image => Some(EntryPlace {
+            module: Some(Name::new(name.split('/').next()?)),
+        }),
         ArchiveKind::JdkSymbols { release, .. } => {
             // `<releases>/<module>/<package path>/<Class>.sig`
             let mut parts = name.splitn(3, '/');
@@ -64,8 +68,9 @@ fn place_of(kind: &ArchiveKind, name: &str) -> Option<EntryPlace> {
 pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
     let mut archive =
         classfile::Archive::open(&source.archive).map_err(|error| error.to_string())?;
-    let kind = match source.kind {
-        ArchiveKind::JdkSymbols { release, known } => {
+    let is_runtime_image = archive.is_runtime_image();
+    let kind = match source.kind.clone() {
+        ArchiveKind::JdkSymbols { release, known } if !is_runtime_image => {
             let listed = (0..archive.len()).filter_map(|index| {
                 let name = archive.name(index)?;
                 name.split('/').next().map(str::to_owned)
@@ -77,7 +82,7 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
                 known,
             }
         }
-        ArchiveKind::Jar => ArchiveKind::Jar,
+        kind => kind,
     };
     let mut packages: FxHashMap<Path, IndexedPackage> = FxHashMap::default();
     let mut hidden: Vec<(ClassName, u32)> = Vec::new();
@@ -86,7 +91,7 @@ pub fn index_library(source: &LibrarySource) -> Result<IndexedLibrary, String> {
         let Some(name) = archive.name(index).map(str::to_owned) else {
             continue;
         };
-        let Some(place) = place_of(&kind, &name) else {
+        let Some(place) = place_of(&kind, is_runtime_image, &name) else {
             continue;
         };
         let Some(bytes) = archive.read(index) else {
@@ -211,11 +216,24 @@ fn read_package(
     let Ok(mut archive) = classfile::Archive::open(&source.archive) else {
         return None;
     };
+    Some(read_entries(
+        &mut archive,
+        package.entries(db),
+        package.package(db),
+    ))
+}
+
+/// The declarations that the entries of an archive have in `own_package`.
+pub(crate) fn read_entries(
+    archive: &mut classfile::Archive,
+    entries: &[u32],
+    own_package: &Path,
+) -> ItemTree {
     let mut classes: Vec<LibraryClass> = Vec::new();
     let mut builtins: Vec<LibraryClass> = Vec::new();
     let mut hidden: Vec<LibraryClass> = Vec::new();
     let mut members: Vec<PackageMembers> = Vec::new();
-    for index in package.entries(db).iter() {
+    for index in entries {
         let index = *index as usize;
         let Some(name) = archive.name(index).map(str::to_owned) else {
             continue;
@@ -224,7 +242,6 @@ fn read_package(
             continue;
         };
         let is_builtins = name.ends_with(".kotlin_builtins");
-        let own_package = package.package(db);
         for contents in classfile::read_entry(&name, &bytes) {
             match contents {
                 ClassContents::Class(class) if class.name.package != *own_package => {}
@@ -245,7 +262,19 @@ fn read_package(
             classes.push(class);
         }
     }
-    Some(lower(package.package(db).clone(), classes, members))
+    lower(own_package.clone(), classes, members)
+}
+
+/// semadex: the directory of the package (`java/util`) that an entry of `ct.sym` has a class of,
+/// when it is about `release`.
+pub(crate) fn class_at(entry: &str, release: char) -> Option<&str> {
+    let kind = ArchiveKind::JdkSymbols {
+        release,
+        known: base_db::JdkRelease::Declared,
+    };
+    place_of(&kind, false, entry)?;
+    let path = entry.splitn(3, '/').nth(2)?;
+    Some(path.rsplit_once('/').map_or("", |(directory, _)| directory))
 }
 
 /// The classes and top-level members of one package as an item tree.
@@ -655,6 +684,11 @@ pub fn newest_release_at_most<'name>(
         .filter(|(release, entries)| *release <= requested && entries * 2 >= most)
         .map(|(release, _)| release)
         .max()
+}
+
+/// semadex: whether the file is a JDK's runtime image that can be read.
+pub fn is_runtime_image(path: &std::path::Path) -> bool {
+    classfile::Archive::open(path).is_ok_and(|archive| archive.is_runtime_image())
 }
 
 /// The release letter `ct.sym` uses for a Java version: `8`, `9`, then

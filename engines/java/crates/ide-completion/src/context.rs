@@ -335,7 +335,7 @@ impl<'a> CompletionContext<'a> {
 
         // 注释和字符串里不补全；文档注释里只补全 Javadoc 标签
         let mut doc_comment = None;
-        if let Some(token) = original_root.token_at_offset(offset).left_biased() {
+        if let Some(token) = syntax::algo::token_at_offset(&original_root, offset).left_biased() {
             let range = token.text_range();
             let kind = token.kind();
             let inside = range.start() < offset && offset < range.end();
@@ -414,8 +414,7 @@ impl<'a> CompletionContext<'a> {
         let decl_header = decl_header_keywords(&original_root, source_range.start());
 
         // 原树里光标处的锚点节点，用来取作用域和所在的体
-        let anchor = original_root
-            .token_at_offset(offset)
+        let anchor = syntax::algo::token_at_offset(&original_root, offset)
             .left_biased()
             .and_then(|t| t.parent())
             .unwrap_or_else(|| original_root.clone());
@@ -528,8 +527,7 @@ impl<'a> CompletionContext<'a> {
         }
         fake_text.push_str(&text[pos..]);
         let fake_root = fake_tree(&original, offset, &fake_text);
-        let fake_token = fake_root
-            .token_at_offset(offset)
+        let fake_token = syntax::algo::token_at_offset(&fake_root, offset)
             .find(|t| t.kind() == SyntaxKind::IDENT && t.text().contains(MARKER))?;
 
         // 光标外层的 lambda 的形参：写到一半的 lambda 在原树里往往解析不出来，推断里没有它们

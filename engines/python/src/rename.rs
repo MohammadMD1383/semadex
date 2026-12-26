@@ -262,12 +262,12 @@ impl Rename<'_> {
             all.push((r.file(), r.range()));
         }
         let Some(definition) = all.iter().copied().find(|(f, r)| is_fixture(&Source::new(self.db, *f), *r)) else { return Ok(()) };
-        if !self.db.project_files().any(|f| f == definition.0) {
+        if !members::is_ours(self.db, definition.0) {
             return Err(format!("`{}` is a fixture that is not part of the project", self.old));
         }
         self.requests(definition.0);
         for (f, r) in all {
-            if self.found.contains(&(f, r)) || !self.db.project_files().any(|x| x == f) {
+            if self.found.contains(&(f, r)) || !members::is_ours(self.db, f) {
                 continue;
             }
             let s = Source::new(self.db, f);
@@ -581,6 +581,9 @@ impl Rename<'_> {
                 notes.push(format!("not changed, because the type before `.{}` is unknown there: {}", self.old, listed(&unsure)));
             }
         }
+        if let Some(place) = self.only_for_types() {
+            notes.push(format!("{place} is only there for type checkers: what runs in its place may need the new name too"));
+        }
         if !quoted.is_empty() {
             notes.push(format!("not changed, strings that may mean it: {}", listed(&quoted)));
         }
@@ -588,6 +591,24 @@ impl Rename<'_> {
             notes.push(format!("not changed, documentation that may mean it: {}", listed(&told)));
         }
         Ok((change, (!notes.is_empty()).then(|| notes.join("\n"))))
+    }
+
+    /// A function in `if TYPE_CHECKING:` that has the name, or a parameter of it.
+    fn only_for_types(&self) -> Option<String> {
+        self.places().into_iter().find_map(|(f, r)| {
+            if !source_text(self.db, f).as_str().contains("TYPE_CHECKING") {
+                return None;
+            }
+            let s = Source::new(self.db, f);
+            let is_function = match kind_at(&s, r) {
+                Kind::Parameter(_) => true,
+                Kind::Name => signature::function_at(s.body(), r).is_some_and(|f| f.function.name.range() == r),
+                _ => false,
+            };
+            let node = covering_node(s.parsed.syntax().into(), r);
+            let is_unseen = |n: AnyNodeRef| matches!(n, AnyNodeRef::StmtIf(i) if crate::cycles::is_for_types_only(&i.test) && i.body.iter().any(|b| b.range().contains_range(r)));
+            (is_function && node.ancestors().any(is_unseen)).then(|| s.place(r.start()))
+        })
     }
 
     /// Changes the documentation of the project. Returns the places that may mean it as well.
@@ -725,19 +746,21 @@ struct Line {
 /// All classes above and below that have something, starting at some that do.
 fn relatives(db: &ProjectDatabase, mut work: Vec<Place>, has: impl Fn(&Place) -> bool) -> Line {
     let mut line = Line { classes: vec![], heirs: vec![], bases: vec![], outside: None };
-    let mut seen: Vec<Place> = Vec::new();
-    let knows = |all: &[Place], p: &Place| all.iter().any(|x| is_same(x, p));
+    let key = |p: &Place| (p.file, p.name);
+    // The classes, their heirs, and what is above them: a base class can have ten thousand heirs.
+    let (mut own, mut heirs, mut seen) = (FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
     while let Some(c) = work.pop() {
-        if knows(&line.classes, &c) {
+        if !own.insert(key(&c)) {
             continue;
         }
         line.classes.push(c.clone());
         let mut above = members::above(db, &c);
         let mut below = members::below(db, &c);
         while let Some((_, b)) = below.pop() {
-            if knows(&line.heirs, &b) || knows(&line.classes, &b) || !members::is_ours(db, b.file) {
+            if own.contains(&key(&b)) || heirs.contains(&key(&b)) || !members::is_ours(db, b.file) {
                 continue;
             }
+            heirs.insert(key(&b));
             line.heirs.push(b.clone());
             if has(&b) {
                 work.push(b.clone());
@@ -747,10 +770,9 @@ fn relatives(db: &ProjectDatabase, mut work: Vec<Place>, has: impl Fn(&Place) ->
             below.extend(members::below(db, &b));
         }
         while let Some((title, up)) = above.pop() {
-            if knows(&seen, &up) || knows(&line.classes, &up) || knows(&line.heirs, &up) {
+            if own.contains(&key(&up)) || heirs.contains(&key(&up)) || !seen.insert(key(&up)) {
                 continue;
             }
-            seen.push(up.clone());
             line.bases.push(title.clone());
             if has(&up) {
                 if members::is_ours(db, up.file) {

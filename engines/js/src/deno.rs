@@ -42,6 +42,12 @@ pub fn config_in(dir: &Path) -> Option<PathBuf> {
     CONFIGS.iter().map(|c| dir.join(c)).find(|c| c.is_file())
 }
 
+/// Whether Deno runs a file. Packages for Node have a `deno.json` far above, too, to be published
+/// or tried with Deno, and a tsconfig.json of their own.
+pub fn runs(file: &Path) -> bool {
+    file.ancestors().skip(1).find_map(|d| if d.join("tsconfig.json").is_file() && d.join("package.json").is_file() { Some(false) } else { config_in(d).map(|_| true) }).unwrap_or(false)
+}
+
 pub fn is_config(file: &Path) -> bool {
     CONFIGS.iter().any(|c| file.ends_with(c))
 }

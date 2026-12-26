@@ -1470,3 +1470,160 @@ val both = open(missing())
     check(area, "delete", None, "it overrides another");
     check(area, "signature", Some("n: Int = 1"), "it overrides");
 }
+
+/// Which refactorings are offered on the text `selected`.
+fn offered(code: &str, selected: &str) -> Vec<&'static str> {
+    let fixture = Fixture::with_mini_stdlib(&format!("//- /app/a/Main.kt\npackage a\n{code}"));
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let text = fixture.vfs.contents(file).unwrap();
+    let start = text.find(selected).unwrap();
+    let range = TextRange::new(start, start + selected.len());
+    let all = analysis.assists(file, range, false).unwrap();
+    all.into_iter().map(|a| a.id).collect()
+}
+
+#[test]
+fn only_what_a_class_may_override_is_offered() {
+    let code = "\
+interface Plain
+interface Named { fun name(): String }
+interface Both : Named
+data object Only
+annotation class Mark
+class Usual
+";
+    let overrides = |class: &str| offered(code, class).contains(&"override");
+    assert!(!overrides("Plain"));
+    assert!(overrides("Both"));
+    assert!(!overrides("Mark"));
+    assert!(overrides("Usual"));
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let refused = after(&files, "Only", "override", Some("equals"));
+    assert!(refused.contains("no `equals`"), "{refused}");
+}
+
+#[test]
+fn a_new_function_takes_an_array_as_it_was_declared() {
+    let code =
+        "fun f(a: Array<out String>): Int { return g(a) + 1 }\nfun g(a: Array<out String>) = 1\n";
+    let text = one(code, "g(a)", "extract.function");
+    assert!(text.contains("(a: Array<out String>): Int"), "{text}");
+    let code = code.replace("a: Array<out String>): Int", "vararg a: String): Int");
+    let text = one(&code, "g(a)", "extract.function");
+    assert!(text.contains("(a: Array<out String>): Int"), "{text}");
+}
+
+#[test]
+fn a_property_cant_have_the_object_of_an_extension() {
+    let code = "\
+class Text { val size = 1; fun each(use: () -> Int) = use() }
+class Other { fun own() = 2; fun f() = own() + 1 }
+fun Text.twice() = each({ size }) * 2
+";
+    let refused = one(code, "each({ size })", "extract.property");
+    assert!(
+        refused.starts_with("refused: it uses `each` of the object"),
+        "{refused}"
+    );
+    let text = one(code, "own() + 1", "extract.property");
+    assert!(text.contains("= own() + 1\n"), "{text}");
+}
+
+#[test]
+fn a_property_named_as_a_word_of_the_language_isnt_inlined_when_it_changes() {
+    let code = "class A {\n    private var value: Int = 1\n    fun set(new: Int) { this.value = new }\n}\n";
+    assert_eq!(
+        one(code, "value", "inline"),
+        "refused: it is assigned again"
+    );
+}
+
+#[test]
+fn a_lambda_that_an_inlined_function_calls_becomes_its_code() {
+    let code = "\
+fun show(x: Int, text: (Int) -> String, last: () -> Int) = pass(x, { text(it) }) + last()
+fun pass(x: Int, text: (Int) -> String) = x
+fun use(m: String) = show(1, { m }) { 5 }
+fun other(m: String) = show(1, { \"$m $it\" }, { 6 })
+";
+    let text = one(code, "show", "inline");
+    assert!(
+        text.contains("fun use(m: String) = pass(1, { m }) + 5\n"),
+        "{text}"
+    );
+    assert!(text.contains("= pass(1, { \"$m ${it}\" }) + 6\n"), "{text}");
+    let kept = "fun show(text: (Int) -> String) = text(1 + 1)\nfun use(m: String) = show { it.toString() }\n";
+    let refused = one(kept, "show", "inline");
+    assert!(
+        refused.contains("a lambda that is called with something else"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_public_type_stays_written_in_a_library() {
+    let offers = |words: &str, line: &str| {
+        let files = format!("//- /app/a/Main.kt{words}\npackage a\n{line}\n");
+        let fixture = Fixture::with_mini_stdlib(&files);
+        let analysis = Analysis {
+            db: fixture.database.clone(),
+        };
+        let start = files.find("size").unwrap() - files.find("package").unwrap();
+        let range = TextRange::new(start, start + 4);
+        let offered = analysis.assists(fixture.file("/app/a/Main.kt"), range, false);
+        offered.unwrap().iter().any(|a| a.id == "type.remove")
+    };
+    let public = "class Box { public fun size(): Int = 1 }";
+    assert!(offers("", public));
+    assert!(!offers(" explicit-api", public));
+    assert!(offers(
+        " explicit-api",
+        "class Box { private fun size(): Int = 1 }"
+    ));
+}
+
+#[test]
+fn a_property_goes_into_no_function_that_sees_or_does_something_else() {
+    let code = "\
+fun make(): Int = 1
+class Box(size: Int, val end: Int) {
+    val twice = size + size
+    val made = make()
+    val last = end + 1
+    fun use(): Int {
+        print(twice)
+        print(made)
+        return last
+    }
+}
+";
+    let refused = one(code, "twice", "inline");
+    assert!(refused.contains("`size`, which isn't known"), "{refused}");
+    let refused = one(code, "made", "inline");
+    assert!(refused.contains("happen at another time"), "{refused}");
+    assert!(one(code, "last", "inline").contains("return end + 1"));
+}
+
+#[test]
+fn what_is_added_to_a_library_is_public_in_words() {
+    let code = "\
+package a
+public class Box { public fun put(width: Int, height: Int): Int = width * height }
+public fun use(box: Box): Int = box.put(1, 2)
+";
+    let of = |words: &str| {
+        let files = format!("//- /app/a/Main.kt{words}\n{code}");
+        after(
+            &files,
+            "put",
+            "parameter.object",
+            Some("Size(width, height)"),
+        )
+    };
+    let added = of(" explicit-api");
+    assert!(added.contains("public data class Size("), "{added}");
+    assert!(!of("").contains("public data class"));
+}

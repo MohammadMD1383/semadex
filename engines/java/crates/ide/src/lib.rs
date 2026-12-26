@@ -15,6 +15,7 @@ mod change_signature;
 mod change_signature_tests;
 mod code_lens;
 mod config_file;
+mod did_you_mean;
 mod doc_comment;
 mod endpoints;
 mod event_markers;
@@ -741,7 +742,11 @@ impl Analysis {
         config: &DiagnosticsConfig,
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
-            Some(file) => ide_diagnostics::diagnostics(db, file, config),
+            Some(file) => {
+                let mut diagnostics = ide_diagnostics::diagnostics(db, file, config);
+                did_you_mean::tell(db, file, &mut diagnostics);
+                diagnostics
+            }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
                 .map(|r| ide_diagnostics::config_file_diagnostics(db, &r))

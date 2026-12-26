@@ -19,15 +19,9 @@ pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declarati
     let program = db.program_file(file);
     let mut all: Vec<(File, TextRange)> = salsa::attach(db, || ty_ide::find_references(db, program, at, with_declaration)).into_iter().flatten().map(|r| (r.file(), r.range())).collect();
     let Some(method) = method_at(db, file, at) else { return (all, None) };
-    let places = db.project_files().count();
-    let mut files: Vec<File> = db.project_files().collect();
-    let is_large = large::is_large(places);
-    if is_large {
-        // Types take more memory than a small machine has. Most code that has such an object names its class.
-        let mut names: Vec<String> = below(db, &method.class).into_iter().map(|(n, _)| n).collect();
-        names.push(method.class_name.clone());
-        files.retain(|f| names.iter().any(|n| text::has_word(source_text(db, *f).as_str(), n)));
-    }
+    let near = named(db, &method);
+    let is_large = near.is_some();
+    let files: Vec<File> = db.project_files().filter(|f| near.as_ref().is_none_or(|n| n.contains(f))).collect();
     let is_known = is_seen(&method.name);
     let found = if is_known { in_each(db, files, |db, file| Search::through(db, file, &method)) } else { vec![] };
     let mut unsure: Vec<(File, TextRange)> = Vec::new();
@@ -35,17 +29,15 @@ pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declarati
         all.extend(f.sure);
         unsure.extend(f.unsure);
     }
-    if !is_large {
-        // Calls of the class, and of its objects.
-        for c in salsa::attach(db, || ty_ide::incoming_calls(db, program, at)) {
-            all.extend(c.from_ranges.iter().map(|r| (c.from.file, *r)));
-        }
+    // Calls of the class, and of its objects.
+    for c in salsa::attach(db, || ty_ide::incoming_calls_among(db, program, at, near.as_ref())) {
+        all.extend(c.from_ranges.iter().map(|r| (c.from.file, *r)));
     }
     let mut seen = FxHashSet::default();
     all.retain(|p| seen.insert(*p));
     let name = &method.name;
     let note = match unsure.as_slice() {
-        [] if is_known && is_large => Some(format!("Only files that name `{}` or a class made from it were searched for what calls `{name}`: the project is too large to read it all.", method.class_name)),
+        [] if is_known && is_large => Some(only_near(&method)),
         [] if is_known || is_called(name) => None,
         [] => Some(format!("Python calls `{name}` by itself. Only the places that name it are listed.")),
         [(file, r), ..] => {
@@ -56,6 +48,40 @@ pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declarati
         }
     };
     (all, note)
+}
+
+/// The files that name the class or one made from it, where the project is large. Types take more memory
+/// than a small machine has, and most code that has such an object names its class.
+fn named(db: &ProjectDatabase, method: &Method) -> Option<FxHashSet<File>> {
+    if !large::is_large(db.project_files().count()) {
+        return None;
+    }
+    let mut names: FxHashSet<String> = FxHashSet::from_iter([method.class_name.clone()]);
+    let mut seen: FxHashSet<(File, TextRange)> = FxHashSet::default();
+    let mut next = vec![method.class.clone()];
+    while let Some(class) = next.pop() {
+        for (name, heir) in below(db, &class) {
+            if seen.insert((heir.file, heir.name)) {
+                names.insert(name);
+                next.push(heir);
+            }
+        }
+    }
+    let is_word = |c: char| c == '_' || c.is_alphanumeric();
+    let is_near = |f: &File| source_text(db, *f).as_str().split(|c| !is_word(c)).any(|w| names.contains(w));
+    Some(db.project_files().filter(is_near).collect())
+}
+
+fn only_near(m: &Method) -> String {
+    format!("Only files that name `{}` or a class made from it were searched for what calls `{}`: the project is too large to read it all.", m.class_name, m.name)
+}
+
+/// The files that may call a special method, and what to say of the others.
+pub fn may_call(db: &ProjectDatabase, file: File, at: TextSize) -> (Option<FxHashSet<File>>, Option<String>) {
+    let Some(method) = method_at(db, file, at) else { return (None, None) };
+    let near = named(db, &method);
+    let note = near.is_some().then(|| only_near(&method));
+    (near, note)
 }
 
 fn root(db: &ProjectDatabase) -> &ruff_db::system::SystemPath {

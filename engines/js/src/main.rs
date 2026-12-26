@@ -4,8 +4,11 @@
 //! Messages from the core pass through `Engine::core_says`. Most go on to tsrs unchanged; a few
 //! are answered here, or held back until the projects they concern are loaded.
 
+mod absent;
 mod api;
+mod api_diff;
 mod calls;
+mod checks;
 mod commonjs;
 mod components;
 mod compat;
@@ -13,12 +16,16 @@ mod configs;
 mod coverage;
 mod debug;
 mod deno;
+mod dependencies;
 mod docs;
 mod format;
 mod graph;
 mod heritage;
+mod implementations;
 mod libraries;
+mod manifests;
 mod moves;
+mod node_types;
 mod outline;
 mod packages;
 mod pnp;
@@ -26,18 +33,24 @@ mod profile;
 mod projects;
 mod refactor;
 mod renamed;
+mod search;
 mod siblings;
+mod sources;
 mod syntax;
 mod tasks;
 mod testing;
 mod text;
+mod through;
 mod to_typescript;
+mod tsd;
 mod uncovered;
 mod untyped;
 mod v8;
+mod verify;
 
 use docs::Docs;
 use projects::Projects;
+use tsrs_ls::LanguageService;
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{HashMap, HashSet};
@@ -52,6 +65,9 @@ use std::time::Duration;
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 /// The most that check a whole project.
+/// How many files without a config are looked at together.
+const LOOSE: usize = 1500;
+const ONLY_SYNTAX: &str = "only their syntax was checked";
 const THREADS: usize = 4;
 /// More than so many are not kept loaded after all files were checked.
 const PROJECTS: usize = 8;
@@ -86,6 +102,8 @@ pub struct Engine {
     projects: Mutex<Projects>,
     /// Whether `projects` knows what is on the disk.
     looked: AtomicBool,
+    /// Forgotten when files change.
+    words: Mutex<Option<Arc<refactor::Words>>>,
 }
 
 fn write(w: &mut impl Write, m: &Value) -> std::io::Result<()> {
@@ -199,6 +217,7 @@ impl Engine {
         match method {
             "initialize" => {
                 let _ = self.initialize.set(m["id"].clone());
+                checks::client_can(&p["capabilities"]);
                 if let Some(root) = p["rootUri"].as_str().and_then(text::path_of) {
                     let _ = self.root.set(root);
                 }
@@ -217,7 +236,9 @@ impl Engine {
                 self.look_at_projects();
                 // Sent under the lock, so tsrs sees versions in order.
                 let mut docs = self.docs.lock().unwrap();
-                if let Some(m) = docs.translate(m) {
+                // tsrs would take it for a script.
+                let ours = m["params"]["textDocument"]["uri"].as_str().and_then(text::path_of).is_some_and(|p| manifests::is_manifest(&p));
+                if let Some(m) = docs.translate(m).filter(|_| !ours) {
                     self.to_server(&m);
                 }
             }
@@ -270,16 +291,21 @@ impl Engine {
                 };
                 std::thread::Builder::new().stack_size(STACK).spawn(run).expect("a thread can start");
             }
-            _ => self.to_server(&m),
+            _ => match m.get("id").and_then(|_| manifests::ask::answer(self, method, p)) {
+                Some(a) => self.to_core(&json!({"jsonrpc": "2.0", "id": m["id"], "result": a.unwrap_or(Value::Null)})),
+                None => self.to_server(&m),
+            },
         }
     }
 
     /// Prepares or answers a request. `None` leaves the answer to tsrs.
     fn answer(&self, method: &str, p: &Value) -> Option<Answer> {
+        if let Some(a) = manifests::ask::answer(self, method, p) {
+            return Some(a);
+        }
         match method {
             "workspace/symbol" => {
-                self.load_projects_with(p["query"].as_str().unwrap_or(""), false);
-                Some(outline::search(self, p))
+                Some(search::answer(self, p))
             }
             "textDocument/definition" => {
                 let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
@@ -290,14 +316,14 @@ impl Engine {
                 js.then(|| untyped::hover(self, p))
             }
             "textDocument/prepareCallHierarchy" => Some(calls::prepare(self, p)),
-            "callHierarchy/outgoingCalls" => calls::is_ours(&p["item"]).then(|| calls::callees(self, &p["item"])),
+            "callHierarchy/outgoingCalls" => Some(if calls::is_ours(&p["item"]) { calls::callees(self, &p["item"]) } else { calls::known_callees(self, p) }),
             "callHierarchy/incomingCalls" => {
                 self.load_projects_with(p["item"]["name"].as_str().unwrap_or(""), true);
                 Some(self.callers(p))
             }
             "textDocument/implementation" => {
                 self.load_projects_around(p);
-                None
+                implementations::answer(self, p)
             }
             "textDocument/references" => {
                 self.load_projects_around(p);
@@ -313,12 +339,13 @@ impl Engine {
             "typeHierarchy/subtypes" => Some(heritage::subtypes(self, &p["item"])),
             "textDocument/codeAction" => Some(refactor::offer(self, p)),
             "codeAction/resolve" => refactor::resolve(self, p),
-            "textDocument/diagnostic" => Some(self.diagnostics(p).map(|mut r| {
+            "textDocument/diagnostic" => Some(self.diagnostics(p, None).map(|mut r| {
                 let mut configs = configs::Problems::default();
                 if let Some(file) = p["textDocument"]["uri"].as_str().and_then(text::path_of) {
                     configs.of(self, &file);
                 }
-                r["relatedDocuments"] = configs.related();
+                r["relatedDocuments"] = configs.related(self);
+                absent::tell(self);
                 r
             })),
             "semadex/task" => Some(tasks::run(self, p)),
@@ -344,6 +371,7 @@ impl Engine {
 
     /// Takes note of files that are new, other or gone on the disk.
     pub fn files_changed(&self, changes: &[Value]) {
+        *self.words.lock().unwrap() = None;
         let mut docs = self.docs.lock().unwrap();
         for update in docs.refresh(changes) {
             self.to_server(&update);
@@ -416,11 +444,20 @@ impl Engine {
         self.projects.lock().unwrap().all_mentioning(self.root(), word)
     }
 
+    /// Those of them that can have the name from another file.
+    pub fn files_connected(&self, word: &str) -> Vec<PathBuf> {
+        self.projects.lock().unwrap().connected(self.root(), word)
+    }
+
     /// Loads the projects that mention the name at a position.
     pub fn load_projects_around(&self, p: &Value) {
         let Some(t) = p["textDocument"]["uri"].as_str().and_then(|u| self.text(u)) else { return };
         let word = text::word_at(&t, text::offset(&t, &p["position"]));
-        self.load_projects_with(word, true);
+        // What a script declares is there for all other scripts.
+        let is_script = !["import", "export", "require"].iter().any(|w| t.contains(w));
+        if !word.is_empty() {
+            self.load(|projects| projects.mentioning(self.root(), word, true, is_script));
+        }
         // Another project may know it by another name only.
         self.load(|projects| projects.by_other_names(self.root(), word));
     }
@@ -431,7 +468,17 @@ impl Engine {
         if word.is_empty() {
             return;
         }
-        self.load(|projects| projects.mentioning(self.root(), word, whole));
+        self.load(|projects| projects.mentioning(self.root(), word, whole, true));
+    }
+
+    /// Loads a project if none is.
+    pub fn load_any(&self) {
+        self.load(|projects| projects.largest(self.root()).into_iter().collect());
+    }
+
+    /// Names in the files here that have these words in this order.
+    pub fn names_like(&self, words: &[String]) -> Vec<String> {
+        self.projects.lock().unwrap().names_like(self.root(), words)
     }
 
     /// Loads the projects of some files.
@@ -458,14 +505,29 @@ impl Engine {
 
     /// Checks many files without opening each, which takes longer than the check.
     fn all_diagnostics(&self, p: &Value) -> Value {
-        let mut projects = self.projects.lock().unwrap().covered(self.root());
+        let mut projects = self.projects.lock().unwrap().everything(self.root());
         if let Some(wanted) = p["files"].as_array() {
             let wanted: HashSet<PathBuf> = wanted.iter().filter_map(|u| text::path_of(u.as_str()?)).collect();
             projects.values_mut().for_each(|files| files.retain(|f| wanted.contains(f)));
             projects.retain(|_, files| !files.is_empty());
         }
+        // Some tests have packages of their own, which are in no project.
+        let foreign = |f: &PathBuf| f.strip_prefix(self.root()).unwrap_or(f).components().any(|c| c.as_os_str() == "node_modules");
+        let mut ignored: Vec<PathBuf> = p["files"].as_array().into_iter().flatten().filter_map(|u| text::path_of(u.as_str()?)).filter(foreign).collect();
+        projects.retain(|_, files| !files.is_empty());
+        let loose = projects.remove(self.root()).unwrap_or_default();
+        let mut loose = loose;
+        // The core asks for a whole folder here. A file that is named is asked for on its own.
+        let dirs = manifests::Repository::new(self.root()).files().into_iter().filter_map(|f| f.parent().map(Path::to_owned));
+        let left_out = refactor::rules::LeftOut::new(dirs.chain([self.root().to_owned()]));
+        for files in projects.iter_mut().filter(|(c, _)| uncovered::is_guessed(c) || !c.exists()).map(|(_, f)| f).chain([&mut loose]) {
+            let (out, kept) = std::mem::take(files).into_iter().partition(|f| left_out.has(f));
+            *files = kept;
+            ignored.extend::<Vec<PathBuf>>(out);
+        }
+        projects.retain(|_, files| !files.is_empty());
         let few = projects.len() <= PROJECTS;
-        let mut items = Vec::new();
+        let mut items = self.manifests_checked(p["files"].as_array());
         let mut configs = configs::Problems::default();
         for (config, files) in &projects {
             // With a file open tsrs has the project of these files, and does not take them for a
@@ -475,7 +537,12 @@ impl Engine {
             // Once several projects that have a file are loaded, tsrs takes any of them, unless the
             // file is open. All are opened before any is checked: each change makes tsrs start anew.
             let is_own = |uri: &str| self.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}})).is_ok_and(|i| i["configFilePath"].as_str().is_some_and(|c| Path::new(c) == config));
-            let foreign: Vec<(String, &PathBuf)> = files.iter().map(|f| (text::uri(f), f)).filter(|(uri, _)| !is_own(uri)).collect();
+            // Asked of the right project, none needs to be open. One that this has under another name does.
+            // Another project can have the first file, too, because it imports that.
+            let some = files.iter().step_by((files.len() / 32) | 1).map(|f| text::uri(f)).find(|uri| is_own(uri));
+            let project = some.and_then(|uri| checks::service_of(self, &uri).ok());
+            let has = |f: &Path| project.as_ref().is_some_and(|p| p.get_program().get_source_file(&f.to_string_lossy()).is_some());
+            let foreign: Vec<(String, &PathBuf)> = files.iter().filter(|f| !has(f)).map(|f| (text::uri(f), f)).filter(|(uri, _)| !is_own(uri)).collect();
             let mut more = Vec::new();
             for (uri, f) in foreign {
                 if let Some(open) = self.docs.lock().unwrap().keep_open(&uri, f) {
@@ -483,7 +550,7 @@ impl Engine {
                     more.push(uri);
                 }
             }
-            items.extend(self.diagnostics_of(files));
+            items.extend(self.diagnostics_of(files, project.as_ref().filter(|_| more.is_empty()).map(|p| (p, config.as_path()))));
             configs.of(self, &files[0]);
             for uri in more {
                 if let Some(close) = self.docs.lock().unwrap().release(&uri) {
@@ -494,17 +561,76 @@ impl Engine {
                 self.to_server(&close);
             }
         }
-        json!({"items": items, "relatedDocuments": configs.related()})
+        items.extend(self.loose_checked(loose));
+        items.extend(ignored.iter().map(|f| json!({"uri": text::uri(f), "kind": "unchanged"})));
+        let related = configs.related(self);
+        absent::tell(self);
+        json!({"items": items, "relatedDocuments": related})
     }
 
-    fn diagnostics_of(&self, files: &[PathBuf]) -> Vec<Value> {
-        let next = AtomicUsize::new(0);
+    /// Those that no config includes. tsrs takes each open one for a part of one project, and would
+    /// start that anew for every file if they were opened one by one.
+    fn loose_checked(&self, files: Vec<PathBuf>) -> Vec<Value> {
+        let (left_out, own): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| projects::has_config_above(f, self.root()));
+        let mut out = Vec::new();
+        // Of these little more than the syntax is certain.
+        if !left_out.is_empty() {
+            let next = AtomicUsize::new(0);
+            let work = || {
+                let mut found = Vec::new();
+                while let Some(f) = left_out.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let read = catch_unwind(AssertUnwindSafe(|| {
+                        let text = self.text(&text::uri(f)).unwrap_or_default();
+                        if commonjs::is_js(&f.to_string_lossy()) && refactor::plain::is_flow(&text) {
+                            absent::leave_out_flow();
+                            return Vec::new();
+                        }
+                        syntax::errors(f, &text)
+                    }));
+                    found.extend(read.ok().map(|items| report(f, items.into())));
+                }
+                found
+            };
+            out.extend(in_parallel(std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS)), work));
+            self.say_what_was_checked(ONLY_SYNTAX);
+        }
+        for files in own.chunks(LOOSE) {
+            let mut opened = Vec::new();
+            for f in files {
+                let uri = text::uri(f);
+                if let Some(open) = self.docs.lock().unwrap().keep_open(&uri, f) {
+                    self.to_server(&open);
+                    opened.push(uri);
+                }
+            }
+            out.extend(self.diagnostics_of(files, None));
+            for uri in opened {
+                if let Some(close) = self.docs.lock().unwrap().release(&uri) {
+                    self.to_server(&close);
+                }
+            }
+        }
+        out
+    }
+
+    fn manifests_checked(&self, wanted: Option<&Vec<Value>>) -> Vec<Value> {
+        let r = manifests::Repository::new(self.root());
+        let files: Vec<PathBuf> = match wanted {
+            Some(all) => all.iter().filter_map(|u| text::path_of(u.as_str()?)).filter(|f| manifests::is_manifest(f)).collect(),
+            None => r.files(),
+        };
+        files.iter().filter_map(|f| Some(report(f, r.problems(f, &self.text(&text::uri(f))?).into()))).collect()
+    }
+
+    fn diagnostics_of(&self, files: &[PathBuf], project: Option<Known>) -> Vec<Value> {
+        let (next, thread) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let work = || {
+            let checks = checks::Checks::new(thread.fetch_add(1, Ordering::Relaxed));
             let mut found = Vec::new();
             while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let uri = text::uri(f);
                 // One that fails is missing from the answer, so it counts as not checked.
-                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}))));
+                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}), Some((&checks, project)))));
                 if let Ok(Ok(mut r)) = r {
                     found.push(report(f, r["items"].take()));
                 }
@@ -512,21 +638,32 @@ impl Engine {
             found
         };
         // Each has a type checker of its own, with its own memory.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
-        std::thread::scope(|s| {
-            let all: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work).expect("a thread can start")).collect();
-            all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
-        })
+        in_parallel(checks::threads(), work)
     }
 
-    fn diagnostics(&self, p: &Value) -> Answer {
-        let mut r = self.ask("textDocument/diagnostic", p.clone())?;
-        if let Some(items) = r["items"].as_array_mut() {
-            items.extend(refactor::warnings(self, p));
+    fn diagnostics(&self, p: &Value, checks: Option<(&checks::Checks, Option<Known>)>) -> Answer {
+        let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+        let mut r = match checks {
+            Some((c, project)) => c.check(self, uri, project.map(|(p, _)| p), |f| refactor::warnings(self, f))?,
+            None => self.ask("textDocument/diagnostic", p.clone())?,
+        };
+        if checks.is_none() && let Some(items) = r["items"].as_array_mut() {
+            items.extend(refactor::warnings_of(self, uri));
+        }
+        if commonjs::is_js(uri) && let Some(items) = r["items"].as_array_mut() {
+            // "Could not find name 'global'. Did you mean 'globals'?" was told as an error where it is one.
+            items.retain(|d| !matches!(d["code"].as_i64(), Some(2568 | 2570)));
+            refactor::plain::leave_out_used(self, uri, items);
+        }
+        // What Flow means by it, tsrs can't say. A slip in the syntax would be no different from a type.
+        let slips = |d: &Value| d["severity"] == 1 && d["code"].as_i64().is_some_and(|c| matches!(c, 1000..2000 | 8000..9000));
+        let marked = || self.text(uri).is_some_and(|t| refactor::plain::is_flow(&t));
+        if commonjs::is_js(uri) && (marked() || r["items"].as_array().is_some_and(|a| a.iter().any(slips)) && refactor::plain::has_flow(self.root())) {
+            r["items"] = json!([]);
+            absent::leave_out_flow();
         }
         let serious = |d: &Value| d["severity"].as_i64().unwrap_or(1) <= 2;
         let Some(items) = r["items"].as_array_mut().filter(|a| a.iter().any(serious)) else { return Ok(r) };
-        let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
         let file = text::path_of(uri).unwrap_or_default();
         items.retain_mut(|d| match d["code"].as_i64() {
             Some(2306) => match pnp::refused(d["message"].as_str().unwrap_or("")) {
@@ -551,8 +688,17 @@ impl Engine {
                 }
                 true
             }
+            // A script without `"use strict"`, for which TypeScript 7 has no option any more.
+            Some(1100 | 1101 | 1102 | 1121 | 1487 | 1210..=1215) => {
+                let is_strict = |t: &str| t.contains("use strict") || t.lines().any(|l| l.starts_with("import ") || l.starts_with("export "));
+                !commonjs::is_js(uri) || uri.ends_with(".mjs") || self.text(uri).is_none_or(|t| is_strict(&t))
+            }
             // A package without types. Deno lets it be.
-            Some(7016) => !file.ancestors().any(|d| deno::config_in(d).is_some()),
+            Some(7016) => !deno::runs(&file),
+            // For Node these are modules, whatever the options say.
+            Some(1309 | 1343 | 1378 | 1432) => !uri.ends_with(".mjs"),
+            // `import a = require("a")` is for CommonJS, which nobody has said this file isn't.
+            Some(1202 | 1203) => projects::has_config_above(&file, self.root()),
             // A type that a declaration file could not name. With Yarn every package can be named.
             Some(2883) => !pnp::is_used(),
             // Not said before TypeScript 7: about declarations for CommonJS files, and
@@ -560,24 +706,31 @@ impl Engine {
             Some(6424 | 1340) => !commonjs::is_js(uri) || compat::version(&file).is_none_or(|v| v >= 7),
             _ => true,
         });
+        items.retain(|d| !compat::is_of_a_newer_library(d, &file));
+        tsd::leave_out_expected(&file, self.text(uri), items);
+        tsd::join_expected_calls(&file, self.text(uri), items);
+        absent::forgive(self, &file, items);
         if !projects::has_config_above(&file, self.root()) {
             return Ok(r);
         }
         // A file that every config leaves out is checked with options that the project never asked
         // for, so only some errors are certain.
-        let info = self.ask("custom/projectInfo", json!({"textDocument": p["textDocument"]}))?;
-        let config = info["configFilePath"].as_str().unwrap_or("");
-        let guessed = uncovered::is_guessed(Path::new(config));
-        if config.is_empty() || guessed {
+        let known = checks.and_then(|(_, project)| project).filter(|(p, _)| p.get_program().get_source_file(&file.to_string_lossy()).is_some());
+        let config = match known {
+            Some((_, config)) => config.to_owned(),
+            None => PathBuf::from(self.ask("custom/projectInfo", json!({"textDocument": p["textDocument"]}))?["configFilePath"].as_str().unwrap_or("")),
+        };
+        let guessed = uncovered::is_guessed(&config);
+        if config.as_os_str().is_empty() || guessed {
             // Those of JavaScript with types in it start at 8000.
             let typed = |d: &Value| d["code"].as_i64().is_some_and(|c| (8000..9000).contains(&c));
             if guessed {
-                uncovered::mark_guesses(&file, items);
+                uncovered::mark_guesses(self.root(), &file, items);
             } else {
                 items.retain(|d| !serious(d) || typed(d));
             }
             items.extend(self.text(uri).map_or_else(Vec::new, |t| syntax::errors(&file, &t)));
-            self.say_what_was_checked(if guessed { "they were checked with the options of the nearest one" } else { "only their syntax was checked" });
+            self.say_what_was_checked(if guessed { "they were checked with the options of the nearest one" } else { ONLY_SYNTAX });
         }
         Ok(r)
     }
@@ -594,6 +747,16 @@ impl Engine {
         }
         self.to_core(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
+}
+
+/// A project and its config.
+type Known<'a> = (&'a Arc<LanguageService>, &'a Path);
+
+fn in_parallel(threads: usize, work: impl Fn() -> Vec<Value> + Sync) -> Vec<Value> {
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, &work).expect("a thread can start")).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    })
 }
 
 /// The answer to `workspace/diagnostic` for one file.
@@ -621,6 +784,7 @@ fn main() {
         tsrs: OnceLock::new(),
         docs: Default::default(),
         projects: Default::default(),
+        words: Default::default(),
         looked: Default::default(),
     });
     let (e, for_server) = (engine.clone(), engine.clone());

@@ -515,10 +515,12 @@ dependencies = [
  "tsrs_compiler",
  "tsrs_core",
  "tsrs_lint",
+ "tsrs_ls",
  "tsrs_lsp",
  "tsrs_lsproto",
  "tsrs_module",
  "tsrs_parser",
+ "tsrs_project",
  "tsrs_scanner",
  "tsrs_tsoptions",
  "tsrs_vfs",
@@ -1667,8 +1669,6 @@ dependencies = [
 [[package]]
 name = "tsrs_project"
 version = "7.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14d9470096bf568e250f1c161f1fbcb54ff0ffb15fb298bd0c2eccdf71642753"
 dependencies = [
  "rustc-hash",
  "tsrs_ast",

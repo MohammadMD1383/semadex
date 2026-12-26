@@ -64,7 +64,7 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 /// Source files that a built file can come from: `dist/esm/a.d.ts` from `src/a.ts` or `a.ts`.
-fn sources(dir: &Path, built: &str) -> Vec<PathBuf> {
+pub fn sources(dir: &Path, built: &str) -> Vec<PathBuf> {
     let built = plain(Path::new(built.trim_start_matches('/')));
     let parts: Vec<_> = built.components().collect();
     let tail = |n: usize| parts[n..].iter().collect::<PathBuf>();

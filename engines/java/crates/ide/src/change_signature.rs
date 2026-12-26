@@ -2060,9 +2060,9 @@ impl<'a> Refactoring<'a> {
             let root = base_db::parse(db, file).syntax_node();
             self.rewrite_doc_references(file, &root);
             for (offset, _) in text.match_indices(name.as_str()) {
-                let Some(token) = root
-                    .token_at_offset(TextSize::from(offset as u32))
-                    .right_biased()
+                let Some(token) =
+                    syntax::algo::token_at_offset(&root, TextSize::from(offset as u32))
+                        .right_biased()
                 else {
                     continue;
                 };

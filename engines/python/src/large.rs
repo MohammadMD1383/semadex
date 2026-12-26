@@ -67,6 +67,11 @@ pub fn is_large(files: usize) -> bool {
     files as u64 * OF_A_FILE > budget()
 }
 
+/// Whether what was found out so far takes so much that the next request had better start anew.
+pub fn is_full() -> bool {
+    used() > budget()
+}
+
 /// The report on a file, for one that knows what `previous` names.
 pub fn report(uri: &str, items: &[Value], previous: Option<&String>) -> (String, Value) {
     let mut h = rustc_hash::FxHasher::default();

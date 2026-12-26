@@ -4,7 +4,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use base_db::{Db, SourceFile};
 use hir_def::{
-    class_at_decl, class_data, class_decl_file, file_scope, lookup_class, lower_type, member_type,
+    class_at_decl, class_decl_file, file_scope, lookup_class, lower_type, member_type,
     methods_named, package_exists, resolve_qualified_class, resolve_qualified_class_visible,
     resolve_type_path, source_map, ClassId, FieldId, GenericOwner, MethodId, Name, TypeNs,
     TypeParamId, TypeScope,
@@ -226,14 +226,8 @@ impl<'db> Semantics<'db> {
             return (method.class == class).then_some(method);
         }
         let decl = self.find_decl(file, node)?;
-        let idx = class_data(self.db, class)?
-            .methods
-            .iter()
-            .position(|m| m.decl == Some(decl))?;
-        Some(MethodId {
-            class,
-            idx: idx as u32,
-        })
+        let idx = hir_def::method_at_decl(self.db, class, decl)?;
+        Some(MethodId { class, idx })
     }
 
     /// 局部类 / 匿名类里声明的字段（含枚举常量、记录组件）。
@@ -253,14 +247,8 @@ impl<'db> Semantics<'db> {
             _ => return None,
         };
         let decl = self.find_decl(file, node)?;
-        let idx = class_data(self.db, class)?
-            .fields
-            .iter()
-            .position(|f| f.decl == Some(decl))?;
-        Some(FieldId {
-            class,
-            idx: idx as u32,
-        })
+        let idx = hir_def::field_at_decl(self.db, class, decl)?;
+        Some(FieldId { class, idx })
     }
 
     /// 包含 `node` 的局部类和匿名类（`node` 在它们的类体里），由内到外，到第一个具名类为止。
@@ -313,12 +301,8 @@ impl<'db> Semantics<'db> {
             return None;
         }
         let decl = self.find_decl(file, node)?;
-        let data = class_data(self.db, class)?;
-        let idx = data.methods.iter().position(|m| m.decl == Some(decl))?;
-        Some(MethodId {
-            class,
-            idx: idx as u32,
-        })
+        let idx = hir_def::method_at_decl(self.db, class, decl)?;
+        Some(MethodId { class, idx })
     }
 
     /// 字段的声明节点：`VARIABLE_DECLARATOR`、`ENUM_CONSTANT` 或记录组件的 `PARAM`。
@@ -347,12 +331,8 @@ impl<'db> Semantics<'db> {
             return None;
         }
         let decl = self.find_decl(file, node)?;
-        let data = class_data(self.db, class)?;
-        let idx = data.fields.iter().position(|f| f.decl == Some(decl))?;
-        Some(FieldId {
-            class,
-            idx: idx as u32,
-        })
+        let idx = hir_def::field_at_decl(self.db, class, decl)?;
+        Some(FieldId { class, idx })
     }
 
     /// 包含 `node` 的可推断的"体"。

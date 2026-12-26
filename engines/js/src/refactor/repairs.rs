@@ -489,6 +489,8 @@ fn assigned(f: &mut File, n: P<Node>) -> Found {
         let block = statement.parent()?;
         let mut outside = false;
         scope::walk(f.file.as_node(), &mut |u| {
+            // It is a type whose keyword has a slip in it.
+            outside |= u.kind() == Kind::TypeReference && f.slice(u.as_type_reference_node().type_name) == name;
             if u.kind() == Kind::Identifier && u.text() == name && u != n && !u.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && p.name() == Some(u)) {
                 before |= f.start(u) < f.start(n);
                 outside |= !(f.start(block) <= f.start(u) && f.end(u) <= f.end(block));

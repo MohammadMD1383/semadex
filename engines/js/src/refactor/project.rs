@@ -5,7 +5,8 @@
 use super::extract::{above, begins_line};
 use super::fixes::at;
 use super::scope::{self, Facts};
-use super::{Edit, File, Refactoring, inline_function, prototype, Refusal, bytes, changes, offset, with_file};
+use super::statics;
+use super::{Edit, File, Refactoring, inline_function, invert, prototype, Refusal, bytes, changes, offset, with_file};
 use crate::{Answer, Engine, commonjs, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -19,8 +20,8 @@ pub const INLINE: &str = "inline-function";
 pub const OBJECT: &str = "one-object";
 pub const CLASS: &str = "to-class";
 
-pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
-    let mut out = Vec::new();
+pub fn offered(f: &mut File, range: &Range<usize>, name: Option<&str>) -> Vec<Refactoring> {
+    let mut out: Vec<Refactoring> = invert::offered(f, range, name).into_iter().chain(statics::offered(f, range)).collect();
     let Some(n) = name_at(f, range) else { return out };
     let what = f.slice(n);
     let add = |title: String, kind, id: &str, new_name, outcome: Result<(), Refusal>| Refactoring { title, kind, id: id.into(), new_name, outcome: outcome.map(|()| Vec::new()) };
@@ -140,6 +141,8 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
         DELETE => delete(e, uri, &start, &usages)?,
         INLINE => inline_function::inline(e, uri, &start, &usages)?,
         CLASS => prototype::convert(e, uri, &start, &usages)?,
+        invert::ID => invert::invert(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
+        statics::STATIC | statics::FUNCTION => statics::convert(e, uri, &start, &usages, id)?,
         OBJECT => to_object(e, uri, &start, &usages)?,
         _ => signature(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
     };
@@ -335,13 +338,23 @@ fn wanted(list: &str, now: &[(String, String)]) -> Result<Vec<Wanted>, Refusal> 
     Ok(out)
 }
 
+/// Plain JavaScript takes no `a: number` and no `a?`.
+fn untyped(mut w: Wanted) -> Wanted {
+    let halves = cut(&w.text, '=');
+    let head = halves[0].trim();
+    if head.trim_end_matches('?') != w.name && cut(head, ':')[0].trim().trim_end_matches('?') == w.name || head.ends_with('?') {
+        w.text = if halves.len() > 1 { format!("{} = {}", w.name, halves[1..].join("=").trim()) } else { w.name.clone() };
+    }
+    w
+}
+
 fn signature(e: &Engine, uri: &str, start: &Value, usages: &Usages, list: &str) -> Result<Changed, Value> {
     let gone = || failure("the code has changed since this was offered");
     let (now, wanted) = with_file(e, uri, |f| {
         let start = text::offset(f.text, start);
         let function = name_at(f, &(start..start)).and_then(function_of)?;
         let now: Vec<(String, String)> = own_parameters(function).iter().map(|p| (parameter_name(f, *p), tidy(f.slice(*p)))).collect();
-        let wanted = wanted(list, &now);
+        let wanted = wanted(list, &now).map(|w| if f.js { w.into_iter().map(untyped).collect() } else { w });
         Some((now, wanted))
     })?
     .ok_or_else(gone)?;

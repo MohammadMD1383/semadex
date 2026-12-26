@@ -1,8 +1,9 @@
 //! Members, documentation and implementations: ty's answers, laid out for a reader without an editor.
 
+use crate::imports::Source;
 use crate::text;
 use ruff_db::files::File;
-use ruff_text_size::TextSize;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use serde_json::{Value, json};
 use ty_ide::{CompletionCapabilities, CompletionKind as Kind, CompletionSettings, MarkupKind, NavigationTarget};
 use ty_project::{ProjectDatabase, SemanticDb as _};
@@ -143,6 +144,29 @@ pub fn supertypes(db: &ProjectDatabase, file: File, at: TextSize) -> Value {
         };
         Some(json!({"name": t.name, "kind": 5, "detail": t.detail, "uri": text::uri_of(&path),
             "range": text::range(db, file, full), "selectionRange": text::range(db, file, name)}))
+    });
+    json!(items.collect::<Vec<_>>())
+}
+
+/// `typeHierarchy/subtypes`. ty reads all packages for it, and they have no class from here: seconds in a large project.
+pub fn subtypes(db: &ProjectDatabase, file: File, at: TextSize) -> Value {
+    let file = text::vendored(db, file);
+    let found: Vec<(String, File, TextRange, TextRange)> = if crate::members::is_ours(db, file) {
+        let s = Source::new(db, file);
+        let Some(class) = crate::members::class_at(&s, TextRange::empty(at)) else { return json!([]) };
+        let below = crate::members::below(db, &crate::signature::Place { file, name: class.name.range() });
+        below.into_iter().filter_map(|(name, p)| Some((name, p.file, crate::members::class_at(&Source::new(db, p.file), p.name)?.range(), p.name))).collect()
+    } else {
+        let all = salsa::attach(db, || ty_ide::type_hierarchy_subtypes(db, db.program_file(file), at));
+        all.into_iter().map(|t| (t.name.to_string(), t.file, t.full_range, t.selection_range)).collect()
+    };
+    let items = found.into_iter().filter_map(|(name, file, full, at)| {
+        let path = match file.path(db) {
+            ruff_db::files::FilePath::Vendored(p) => ty_ide::cached_vendored_path(db, p)?,
+            _ => text::disk_path(db, file)?.to_path_buf(),
+        };
+        let module = crate::members::module(db, &Source::new(db, file)).0;
+        Some(json!({"name": name, "kind": 5, "detail": module, "uri": text::uri_of(&path), "range": text::range(db, file, full), "selectionRange": text::range(db, file, at)}))
     });
     json!(items.collect::<Vec<_>>())
 }

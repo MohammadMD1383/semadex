@@ -746,9 +746,7 @@ pub(super) fn initialize_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
 /// `a == b` 两边都是字符串：换成 `a.equals(b)`。
 pub(super) fn replace_with_equals(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(token) = ctx
-        .root
-        .token_at_offset(ctx.range.start())
+    let Some(token) = syntax::algo::token_at_offset(&ctx.root, ctx.range.start())
         .find(|t| matches!(t.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ))
     else {
         return;

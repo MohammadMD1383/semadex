@@ -24,8 +24,9 @@ pub use hir_def::item_tree::{
 };
 pub use hir_def::item_tree::{Deprecation, DeprecationLevel};
 pub use hir_def::library::{
-    INDEX_REVISION, LibrarySourceLocation, SourceOrigin, index_library, library_archives,
-    library_declaration_archive, library_declaration_source, library_entry_text, release_letter,
+    INDEX_REVISION, LibrarySourceLocation, SourceOrigin, index_library, is_runtime_image,
+    library_archives, library_declaration_archive, library_declaration_source, library_entry_text,
+    release_letter,
 };
 pub use hir_def::library_tree_store::archive_directory as library_tree_directory;
 pub use hir_def::resolver::{

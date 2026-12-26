@@ -175,7 +175,8 @@ fn member_removals(text: &str, members: &[SyntaxNode]) -> Vec<TextRange> {
 }
 
 pub(super) fn convert_to_record(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(token) = ctx.root.token_at_offset(ctx.range.start()).right_biased() else {
+    let Some(token) = syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased()
+    else {
         return;
     };
     let Some(decl) = token.parent_ancestors().find_map(ast::TypeDecl::cast) else {

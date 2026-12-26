@@ -26,6 +26,10 @@ Kept: everything needed to build and test, plus the Kotlin engine's Gradle expor
 Each folder is its own Cargo workspace, because the two use different versions of `salsa`
 and share crate names.
 
+`js/` uses tsrs (https://github.com/oxc-project/tsrs, Apache-2.0) 7.1.0 from crates.io. One of its
+crates, `tsrs_project`, is a changed copy in `js/vendor/`. With a new version, copy that crate again
+and look for `semadex:` in the old one.
+
 ## Changes made here
 
 List every change to engine code here, so upstream fixes can still be merged.
@@ -34,6 +38,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   so a second checkout or a worktree next door is not loaded.
 - `java/crates/java-analyzer/src/handlers.rs`: `workspace/diagnostic` lists clean files and hints too,
   so that a file that was not checked can be told from one without problems.
+- `js/vendor/tsrs_project/src/overlayfs.rs`, `snapshotfs.rs`: an open file keeps its place in the
+  project's list, because what TypeScript makes of merged interfaces depends on the order.
+- `js/vendor/tsrs_project/src/configfileregistrybuilder.rs`: a config that another one extends learns
+  of new files, too.
 - `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
   native types from those with docblocks, a cache for the calls of a long method, and a project's
   own function winning over one of an extension that is not part of PHP (`defer` of Swoole),
@@ -335,6 +343,21 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/hir-ty/src/infer/fit.rs`: a function that is overridden further down doesn't count for a functional
   interface.
 - `kotlin/crates/ide/src/document_symbols.rs`: a property's range has its accessors on lines of their own.
+- `kotlin/crates/classfile/src/jimage.rs` is new, `hir-def/src/library.rs` and `kotlin-analyzer/src/load.rs` use it: the JDK's own
+  release is read from its runtime image, and Java 8 from `rt.jar`. `hir-def/src/jdk_release.rs` tells what an older release
+  had, so a module for Java 11 doesn't see what came later (`def_map.rs`, `hir-ty/src/members.rs`).
+- `java/crates/base-db/src/jdk_release.rs`, `ide-diagnostics/src/newer_api.rs`: classes and members of the JDK that came after the
+  release that a module is for. `project-model/src/gradle.rs`: main and test code can be for different releases.
+- `kotlin/crates/ide/src/diagnostics/explicit_api.rs` is new: explicit API mode, which the Gradle model tells
+  (`kotlin-analyzer.init.gradle`, `project-model/src/lib.rs`). What refactorings add is `public` there (`assists/mod.rs`, `said_public`).
+- `kotlin/crates/ide/src/assists/{members,extract,inline,convert}.rs`, `references.rs`: refactorings that left code which didn't compile
+  (issue 241, and others that random refactorings of real projects found).
+- `kotlin/crates/hir-ty/src/infer/call.rs` (`is_for_other_arguments`): an extension of `Option<Boolean>` isn't one of an `Option<T>`.
+- `java/crates/syntax/src/algo.rs` (`token_at_offset`), `hir-def/src/signatures.rs` (`member_places`,
+  `member_names`), `ide-diagnostics/src/typeck.rs` (`by_name`), `ide-db/src/search.rs` (`local_scope`): nothing walks over all members of a
+  class for each of its members (issue 239). The same in `kotlin/crates/hir-def/src/item_tree.rs` (`companions`).
+- `java/crates/ide/src/did_you_mean.rs`, `kotlin/crates/ide/src/near_names.rs` are new: an unknown name is told with the one that was
+  probably meant, and a fix puts it there (issue 236).
 
 ## Not a fork: `js/`
 
@@ -413,7 +436,11 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
 - `ty_module_resolver/src/packages.rs` is new, and `resolve.rs` uses it: a repository can hold several projects, each with modules and
   installed packages of its own, which it sees before those of the others. `python/src/packages.rs` finds them.
-- `ty_ide`: some functions are public, and a symbol tells where its name is.
+- `ty_ide`: some functions are public, and a symbol tells where its name is. The search for references lets go of the trees of
+  files in projects of more than 4,000, incoming calls can be looked for in some files only, and the fix `import httpx.URL` changes
+  the use too, where it only adds `import httpx`.
+- `ty_server`: `Session::forget` starts the projects with a new database, as nothing else gives back the memory. The extension says when.
+- `ruff_workspace`: `required-version` is not checked, as it is about the project's own Ruff.
 
 [Salsa](https://github.com/salsa-rs/salsa) 0.29.0, which ty keeps its results in, Apache-2.0 or MIT, is changed by `salsa.patch`:
 what a result depends on is kept once and not again in each result above it, which saves sympy 60% of its memory.
