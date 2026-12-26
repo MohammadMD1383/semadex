@@ -208,6 +208,9 @@ pub(super) fn handle(snapshot: Snapshot, request: Request) -> Response {
             super::uses::METHOD => serde_json::from_value(request.params)
                 .map_err(|error| error.to_string())
                 .map(|params| super::uses::handle(&snapshot, params)),
+            super::shape::METHOD => serde_json::from_value(request.params)
+                .map_err(|error| error.to_string())
+                .map(|params| super::shape::handle(&snapshot, params)),
             method if super::code_lens::METHODS.contains(&method) => {
                 Ok(super::code_lens::handle(&snapshot, method, &request.params))
             }

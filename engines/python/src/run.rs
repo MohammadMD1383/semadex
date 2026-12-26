@@ -325,7 +325,12 @@ impl Project {
                     }
                 }
                 if self.pyproject.contains_key("project") || self.has("setup.py") {
-                    wanted.extend(["-e".into(), ".".into()]);
+                    let extras = self.for_developers(self.pyproject.get("project").and_then(|p| p.get("optional-dependencies")));
+                    wanted.extend(["-e".into(), if extras.is_empty() { ".".into() } else { format!(".[{}]", extras.join(",")) }]);
+                }
+                // Written out, because pip knows groups only from 25.1.
+                for group in self.for_developers(self.pyproject.get("dependency-groups")) {
+                    wanted.extend(self.group(group, &mut Vec::new()));
                 }
                 if wanted.is_empty() && args.is_empty() {
                     return Err("nothing here says what to install: no pyproject.toml with a project, no setup.py, no requirements.txt".into());
@@ -348,6 +353,47 @@ impl Project {
         }
     }
 
+    /// Of the extras or groups of a project, those that whoever works on it needs.
+    fn for_developers<'a>(&self, groups: Option<&'a toml::Value>) -> Vec<&'a str> {
+        let is_one = |name: &&str| ["dev", "develop", "development", "test", "tests", "testing"].contains(&name.to_lowercase().as_str());
+        groups.and_then(toml::Value::as_table).into_iter().flat_map(toml::Table::keys).map(String::as_str).filter(is_one).collect()
+    }
+
+    /// What a dependency group (PEP 735) needs, with the groups that it includes.
+    fn group(&self, name: &str, seen: &mut Vec<String>) -> Vec<String> {
+        let plain = |n: &str| n.to_lowercase().replace(['_', '.'], "-");
+        if seen.contains(&plain(name)) {
+            return Vec::new();
+        }
+        seen.push(plain(name));
+        let groups = self.pyproject.get("dependency-groups").and_then(toml::Value::as_table);
+        let entries = groups.into_iter().flatten().find(|(n, _)| plain(n) == plain(name)).and_then(|(_, v)| v.as_array());
+        let one = |entry: &toml::Value| match entry.get("include-group").and_then(toml::Value::as_str) {
+            Some(other) => self.group(other, seen),
+            None => entry.as_str().map(str::to_string).into_iter().collect(),
+        };
+        entries.into_iter().flatten().flat_map(one).collect()
+    }
+
+    /// The group that a tool for tests or for the code belongs in, where the project has one.
+    fn group_for(&self, packages: &[String]) -> Option<&str> {
+        let is_tool = |p: &String| {
+            let name = p.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').next().unwrap_or("").replace('_', "-");
+            ["pytest", "coverage", "hypothesis", "tox", "nox", "ruff", "mypy", "black", "isort", "flake8", "pylint", "pyright", "basedpyright", "ty", "pyrefly", "pre-commit", "ipython", "debugpy"].contains(&name.as_str())
+                || ["pytest-", "types-", "flake8-"].iter().any(|start| name.starts_with(start))
+        };
+        if packages.iter().any(|p| p.starts_with('-')) || !packages.iter().all(is_tool) {
+            return None;
+        }
+        let groups = match self.manager() {
+            "poetry" => self.tool("poetry").and_then(|t| t.get("group")).or(self.pyproject.get("dependency-groups")),
+            _ => self.pyproject.get("dependency-groups"),
+        };
+        let names = self.for_developers(groups);
+        let is_test = packages.iter().all(|p| p.starts_with("pytest") || p.starts_with("coverage") || p.starts_with("hypothesis"));
+        names.iter().find(|n| is_test && n.starts_with("test")).or(names.iter().find(|n| n.starts_with("dev"))).or(names.first()).copied()
+    }
+
     /// Makes `.venv` where the project has no environment, so that nothing is installed for the whole machine.
     fn own_environment(&self) -> Result<PathBuf, String> {
         if env::chosen(&self.root).is_some() {
@@ -364,6 +410,13 @@ impl Project {
         if args.is_empty() {
             return Err(format!("which package? `semadex run {task} NAME`"));
         }
+        let mut args = args.to_vec();
+        if task == "add"
+            && let Some(group) = self.group_for(&args)
+        {
+            args.extend([if self.manager() == "pdm" { "-dG" } else { "--group" }.to_string(), group.to_string()]);
+        }
+        let args = args.as_slice();
         match self.manager() {
             "pipenv" => plain(self.need("pipenv")?.arg(if task == "add" { "install" } else { "uninstall" }).args(args)),
             "pip" if self.pyproject.contains_key("project") && on_path("uv").is_some() => plain(self.need("uv")?.arg(task).args(args)),

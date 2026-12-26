@@ -68,4 +68,7 @@ opt-level = 1
 debug = "line-tables-only"
 
 [workspace]
-exclude = ["ruff"]
+exclude = ["ruff", "salsa"]
+
+[patch.crates-io]
+salsa = { path = "salsa" }

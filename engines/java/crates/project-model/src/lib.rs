@@ -814,17 +814,6 @@ fn load_root(
         );
     }
 
-    if !ungenerated.is_empty() {
-        let missing = ungenerated.iter().map(|module| {
-            let module = &graph.modules[module.0 as usize];
-            module.name.clone()
-        });
-        let missing = missing.collect::<Vec<_>>().join(", ");
-        messages.push(base_db::tr!(
-            "{missing}：构建生成的源码还不存在，找不到的类不报错。运行一次构建即可补全",
-            "{missing}: sources the build generates aren't there yet, so classes that can't be found are not reported. Run the build once to get them"
-        ));
-    }
     build_files.sort();
     build_files.dedup();
     LoadedProject {

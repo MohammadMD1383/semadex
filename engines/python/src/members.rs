@@ -25,9 +25,9 @@ pub const PROTOCOL: &str = "extract protocol";
 pub const DELETE: &str = "safe delete";
 
 /// Members of one class whose names are selected.
-struct Members<'a> {
-    class: &'a ast::StmtClassDef,
-    all: Vec<&'a Stmt>,
+pub struct Members<'a> {
+    pub class: &'a ast::StmtClassDef,
+    pub all: Vec<&'a Stmt>,
 }
 
 fn name_of(s: &Stmt) -> Option<(&str, TextRange)> {
@@ -54,7 +54,7 @@ impl<'a> Members<'a> {
     }
 }
 
-fn members<'a>(s: &'a Source, range: TextRange) -> Option<Members<'a>> {
+pub fn members<'a>(s: &'a Source, range: TextRange) -> Option<Members<'a>> {
     let node = covering_node(s.parsed.syntax().into(), TextRange::empty(range.start()));
     let class = node.ancestors().find_map(|n| match n {
         AnyNodeRef::StmtClassDef(c) if c.body.first().is_some_and(|b| s.line_start(b.start()) <= range.start()) => Some(c),
@@ -112,7 +112,7 @@ pub fn below(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
 }
 
 pub fn is_ours(db: &ProjectDatabase, file: File) -> bool {
-    text::disk_path(db, file).is_some_and(|p| p.extension() == Some("py")) && db.project_files().any(|f| f == file)
+    text::disk_path(db, file).is_some_and(text::is_code) && db.project_files().any(|f| f == file)
 }
 
 /// Every name that the class itself gives its objects.
@@ -134,7 +134,7 @@ pub fn given(c: &ast::StmtClassDef) -> FxHashSet<String> {
     f.0
 }
 
-fn given_with_bases(db: &ProjectDatabase, start: &Place) -> FxHashSet<String> {
+pub fn given_with_bases(db: &ProjectDatabase, start: &Place) -> FxHashSet<String> {
     let (mut out, mut work, mut seen) = (FxHashSet::default(), vec![start.clone()], vec![]);
     while let Some(c) = work.pop() {
         if seen.contains(&(c.file, c.name)) {
@@ -239,7 +239,7 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name
 }
 
 /// Code that only works in the class where it stands.
-fn refuse_bound(s: &Source, b: &Stmt, changes_super: bool) -> Result<(), String> {
+pub fn refuse_bound(s: &Source, b: &Stmt, changes_super: bool) -> Result<(), String> {
     let Stmt::FunctionDef(f) = b else { return Ok(()) };
     if changes_super && (does(&Selected::Statements(&f.body)).needs_class || s.str(f.range()).contains("super(")) {
         return Err(format!("{}: it calls `super()`, which would mean another class", s.place(f.name.start())));
@@ -254,13 +254,13 @@ fn refuse_bound(s: &Source, b: &Stmt, changes_super: bool) -> Result<(), String>
 }
 
 /// The lines of each member, the text of all with one depth of indentation taken off, and what is left to delete.
-struct Cut {
+pub struct Cut {
     /// Without the indentation of the class body.
     code: String,
-    regions: Vec<TextRange>,
+    pub regions: Vec<TextRange>,
 }
 
-fn cut(s: &Source, m: &Members) -> Result<Cut, String> {
+pub fn cut(s: &Source, m: &Members) -> Result<Cut, String> {
     // What the class reads itself while it is made, such as `tag = to_json`.
     let names = m.names();
     let stays: Vec<Stmt> = m.class.body.iter().filter(|b| !m.all.iter().any(|x| x.range() == b.range())).cloned().collect();
@@ -288,7 +288,7 @@ fn cut(s: &Source, m: &Members) -> Result<Cut, String> {
 }
 
 /// Takes the members out of their class.
-fn without(s: &Source, m: &Members, regions: &[TextRange]) -> Edits {
+pub fn without(s: &Source, m: &Members, regions: &[TextRange]) -> Edits {
     let stays = m.class.body.iter().filter(|b| !m.all.iter().any(|x| x.range() == b.range())).count();
     let mut out: Edits = Vec::new();
     let last = m.class.body.last().map(|b| b.range());
@@ -331,7 +331,7 @@ fn indented(code: &str, indent: &str) -> String {
 }
 
 /// Puts members at the end of a class, in place of members that only stood for them.
-fn put_in(t: &Source, class: &ast::StmtClassDef, code: &str, names: &[&str]) -> Result<Edits, String> {
+pub fn put_in(t: &Source, class: &ast::StmtClassDef, code: &str, names: &[&str]) -> Result<Edits, String> {
     let mut edits: Edits = Vec::new();
     let last = class.body.last().ok_or("the class has no body")?;
     let Some(indent) = indent_of(t, class.body[0].start()) else {
@@ -410,7 +410,7 @@ fn for_module(db: &ProjectDatabase, s: &Source, m: &Members, t: &Source, code: &
 }
 
 /// The imports that the members need in another file.
-fn needed(db: &ProjectDatabase, s: &Source, m: &Members, t: &Source) -> Result<Edits, String> {
+pub fn needed(db: &ProjectDatabase, s: &Source, m: &Members, t: &Source) -> Result<Edits, String> {
     if s.file == t.file {
         return Ok(vec![]);
     }
@@ -444,7 +444,7 @@ fn refuse_early(s: &Source, m: &Members, t: &Source, class: &ast::StmtClassDef) 
     }
 }
 
-fn checked(db: &ProjectDatabase, file: File, change: Change) -> Result<Change, String> {
+pub fn checked(db: &ProjectDatabase, file: File, change: Change) -> Result<Change, String> {
     let roots = moving::roots(db, file);
     let name = |p: &ruff_db::system::SystemPath| module_at(&roots, p);
     match cycles::new_failure(db, &change, &name, &name) {

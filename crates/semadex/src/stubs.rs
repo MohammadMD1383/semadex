@@ -248,7 +248,10 @@ impl Workspace {
     pub(crate) fn refresh_stubs(&self, s: &Session) {
         let (Some(spec), Some(dir), Some(writer)) = (&s.spec.stubs, &s.stubs_dir, self.stub_writer(&s.spec)) else { return };
         let mut state = s.stubs.lock().unwrap();
-        let files = session::walk(&s.root, |p| writer.watches(p) || s.spec.watches(p));
+        let mut files = session::followed(&s.root, writer);
+        files.extend(session::followed(&s.root, &s.spec));
+        files.sort();
+        files.dedup();
         let now = hash_files(&files, |_| true);
         if state.files == Some(now) && state.problem.is_none() {
             return;
