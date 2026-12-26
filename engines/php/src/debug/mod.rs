@@ -2,23 +2,29 @@
 //! stdout, and DBGp to the Xdebug inside each PHP process.
 //!
 //! A folder of settings, given through PHP_INI_SCAN_DIR, makes every PHP process the command starts
-//! connect to a socket here. So PHPUnit, Composer scripts and `php -S` work too.
+//! connect to a socket here. So PHPUnit, Composer scripts and `php -S` work too. `join` is for
+//! programs that run already.
 
 mod catch;
 mod dbgp;
+mod join;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use catch::{Body, Tries};
 use dbgp::Node;
+use join::{Door, Joined, Stream};
 use serde_json::{Value, json};
 
 /// How long PHP may take to answer, which includes code it was asked to run.
@@ -28,6 +34,7 @@ const MAX_STEPS: usize = 100;
 /// Frame numbers are the process times this, plus the depth.
 const FRAMES: usize = 1_000_000;
 const CONTEXTS: [&str; 3] = ["Locals", "Superglobals", "User constants"];
+const NO_PAUSE: &str = "PHP can be interrupted only on Linux, with Xdebug 3.5 or later; set a breakpoint instead";
 /// Xdebug looks for these by the class or its parents, and for the last by the kind of error.
 const THROWN: [&str; 3] = ["Exception", "Error", "Fatal error"];
 
@@ -35,7 +42,7 @@ enum Event {
     Core(Value),
     CoreGone,
     /// A PHP process has connected and waits.
-    Process(usize, UnixStream, Node),
+    Process(usize, Stream, Node),
     Php(usize, Node),
     PhpGone(usize),
     Output(&'static str, String),
@@ -79,9 +86,10 @@ enum Pause {
 /// One PHP process.
 struct Process {
     name: String,
+    pid: u32,
     /// The name of the socket that takes commands while it runs, if it has one.
     control: String,
-    socket: UnixStream,
+    socket: Stream,
     next: i64,
     /// Our breakpoints and Xdebug's ids for them.
     set: HashMap<u64, String>,
@@ -104,6 +112,10 @@ struct Adapter {
     seq: i64,
     launch: Value,
     child: Option<u32>,
+    /// The program that ran before us.
+    joined: Option<Joined>,
+    /// Why that is not possible.
+    refused: Option<String>,
     dir: PathBuf,
     breakpoints: Vec<Breakpoint>,
     next_breakpoint: u64,
@@ -132,6 +144,8 @@ pub fn serve() {
         seq: 0,
         launch: Value::Null,
         child: None,
+        joined: None,
+        refused: None,
         dir: PathBuf::new(),
         breakpoints: Vec::new(),
         next_breakpoint: 1,
@@ -186,9 +200,10 @@ fn forward(mut from: impl Read + Send + 'static, category: &'static str, to: Sen
 }
 
 /// Takes in PHP processes as they connect.
-fn listen(listener: UnixListener, to: Sender<Event>) {
-    for (n, socket) in listener.incoming().enumerate() {
-        let (Ok(socket), to) = (socket, to.clone()) else { return };
+fn listen(door: &Door, to: &Sender<Event>) {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    while let Ok(socket) = door.next() {
+        let (n, to) = (COUNT.fetch_add(1, Ordering::Relaxed), to.clone());
         std::thread::spawn(move || {
             let Ok(writer) = socket.try_clone() else { return };
             let mut r = BufReader::new(socket);
@@ -246,7 +261,10 @@ impl Adapter {
             Event::Process(i, socket, init) => self.attach(i, socket, &init),
             Event::Php(i, m) => self.php_says(i, &m),
             Event::PhpGone(i) => {
-                self.processes.remove(&i);
+                let Some(p) = self.processes.remove(&i) else { return };
+                if let Some(mut c) = self.joined.as_ref().and_then(|j| j.connected.lock().ok()) {
+                    c.remove(&p.pid);
+                }
                 self.event("thread", json!({"reason": "exited", "threadId": i}));
             }
             Event::Output(category, text) => self.event("output", json!({"category": category, "output": text})),
@@ -288,6 +306,11 @@ impl Adapter {
                     return Err("`command` must be a list of words".into());
                 }
                 self.launch = p.clone();
+                Ok(Value::Null)
+            }
+            "attach" => {
+                let pid = p["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).ok_or("`pid` must be a number")?;
+                self.joined = Some(Joined::new(pid).inspect_err(|why| self.refused = Some(why.clone()))?);
                 Ok(Value::Null)
             }
             "setBreakpoints" => Ok(self.set_breakpoints(p)),
@@ -381,6 +404,17 @@ impl Adapter {
 
     /// Starts the command.
     fn start(&mut self) -> Result<(), String> {
+        if let Some(why) = self.refused.take() {
+            return Err(why);
+        }
+        if let Some(j) = &mut self.joined {
+            for door in std::mem::take(&mut j.doors) {
+                let to = self.sender.clone();
+                std::thread::spawn(move || listen(&door, &to));
+            }
+            j.watch(self.sender.clone());
+            return Ok(());
+        }
         let words: Vec<String> = self.launch["command"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         let name = Path::new(&words[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
         let is_php = name.strip_prefix("php").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
@@ -410,7 +444,7 @@ impl Adapter {
         let mut child = c.process_group(0).spawn().map_err(failed)?;
         self.child = Some(child.id());
         let to = self.sender.clone();
-        std::thread::spawn(move || listen(listener, to));
+        std::thread::spawn(move || listen(&Door::Unix(listener), &to));
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let readers = [out.map(|o| forward(o, "stdout", self.sender.clone())), err.map(|e| forward(e, "stderr", self.sender.clone()))];
         let sender = self.sender.clone();
@@ -426,7 +460,44 @@ impl Adapter {
         Ok(())
     }
 
+    /// Lets go of a program that ran before us.
+    fn leave(&mut self) {
+        let all: Vec<usize> = self.processes.keys().copied().collect();
+        let runs = |a: &Self| a.processes.iter().filter(|(_, p)| p.frames.is_empty()).map(|(i, _)| *i).collect::<Vec<_>>();
+        // PHP listens only where it has stopped. Otherwise it finds out at its next breakpoint.
+        for i in runs(self) {
+            let _ = self.pause(i, Pause::Asked);
+        }
+        let end = Instant::now() + Duration::from_millis(500);
+        while !runs(self).is_empty() {
+            match self.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(Event::Php(i, m)) if m.get("status") == "break" => {
+                    if let Some(p) = self.processes.get_mut(&i) {
+                        p.frames.push(Frame::default());
+                    }
+                }
+                Ok(Event::PhpGone(i)) => {
+                    self.processes.remove(&i);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        for i in all {
+            let _ = self.send(i, "detach", None);
+            if let Some(p) = self.processes.get(&i) {
+                p.socket.close();
+            }
+        }
+        if let Some(p) = self.joined.as_ref().and_then(|j| j.path.as_ref()) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     fn kill(&mut self) {
+        if self.joined.is_some() {
+            self.leave();
+        }
         if let Some(pid) = self.child.take() {
             // SAFETY: a signal to a process group we made; if it is gone, nothing happens.
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
@@ -558,11 +629,22 @@ impl Adapter {
         }
     }
 
-    fn attach(&mut self, i: usize, socket: UnixStream, init: &Node) {
-        let (file, pid) = (init.get("fileuri"), init.get("appid"));
+    fn attach(&mut self, i: usize, mut socket: Stream, init: &Node) {
+        let (file, pid) = (init.get("fileuri"), init.get("appid").parse().unwrap_or(0));
+        if let Some(j) = &self.joined {
+            if !join::belongs(pid, j.pid) {
+                // Another program with the same settings.
+                let _ = socket.write_all(b"detach -i 1\0");
+                return;
+            }
+            if let Ok(mut c) = j.connected.lock() {
+                c.insert(pid);
+            }
+        }
         let file = dbgp::path(file).unwrap_or_else(|| file.to_owned());
         self.processes.insert(i, Process {
             name: format!("{} ({pid})", file.rsplit('/').next().unwrap_or("")),
+            pid,
             control: init.get("ctrl_socket").to_owned(),
             socket,
             next: 0,
@@ -778,7 +860,12 @@ impl Adapter {
             return Ok(());
         }
         if p.pause == Pause::No {
-            control(&p.control, "pause").map_err(|_| "PHP can be interrupted only on Linux, with Xdebug 3.5 or later; set a breakpoint instead")?;
+            let name = p.control.clone();
+            if name.is_empty() {
+                return Err(NO_PAUSE.into());
+            }
+            // It answers when it gets there.
+            std::thread::spawn(move || control(&name, "pause"));
         }
         if how == Pause::Asked || p.pause == Pause::No {
             p.pause = how;
@@ -820,18 +907,19 @@ fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// Sends a command to the socket Xdebug has on Linux for a process that is running.
+/// Sends a command to the socket Xdebug has on Linux for a process that is running, and gives the answer.
 #[cfg(target_os = "linux")]
-fn control(name: &str, command: &str) -> std::io::Result<()> {
+fn control(name: &str, command: &str) -> std::io::Result<String> {
     use std::os::linux::net::SocketAddrExt;
     let mut s = UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(name)?)?;
     s.write_all(format!("{command}\0").as_bytes())?;
-    // It answers when it gets there. Without a reader that could end it.
-    std::thread::spawn(move || s.read_to_end(&mut Vec::new()));
-    Ok(())
+    let mut said = Vec::new();
+    // Closed without an answer where the program has ended.
+    let _ = s.read_to_end(&mut said);
+    Ok(String::from_utf8_lossy(&said).into_owned())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn control(_: &str, _: &str) -> std::io::Result<()> {
+fn control(_: &str, _: &str) -> std::io::Result<String> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

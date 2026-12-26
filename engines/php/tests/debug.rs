@@ -47,6 +47,12 @@ impl Debugger {
     }
 
     fn start(root: PathBuf, command: &[&str], breakpoints: &[(&str, u64, Value)]) -> Self {
+        let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, json!(v))).collect();
+        let launch = json!({"command": command, "cwd": root, "env": env});
+        Self::open(root, "launch", launch, breakpoints).unwrap()
+    }
+
+    fn open(root: PathBuf, how: &str, arguments: Value, breakpoints: &[(&str, u64, Value)]) -> Result<Self, String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_semadex-php")).arg("debug").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (to, mut r) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let (sender, from) = channel();
@@ -65,14 +71,13 @@ impl Debugger {
         });
         let mut d = Self { child, to, from, root, seq: 0, output: String::new(), logs: Vec::new() };
         d.ask("initialize", json!({}));
-        let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, json!(v))).collect();
-        d.ask("launch", json!({"command": command, "cwd": d.root, "env": env}));
+        d.try_ask(how, arguments)?;
         for (file, line, more) in breakpoints {
             d.set(file, *line, more);
         }
         d.ask("setExceptionBreakpoints", json!({"filters": ["uncaught"]}));
         d.ask("configurationDone", json!({}));
-        d
+        Ok(d)
     }
 
     fn set(&mut self, file: &str, line: u64, more: &Value) {
@@ -132,6 +137,10 @@ impl Debugger {
     fn go(&mut self, how: &str, thread: u64) -> String {
         self.ask(how, json!({"threadId": thread}));
         self.stop().1
+    }
+
+    fn thread(&mut self) -> u64 {
+        self.ask("threads", json!({}))["threads"][0]["id"].as_u64().unwrap()
     }
 
     fn eval(&mut self, thread: u64, frame: usize, code: &str) -> Result<String, String> {
@@ -298,4 +307,177 @@ fn stops_in_what_a_test_calls() {
     assert_eq!(at, format!("breakpoint App\\Cart->add:{line}"));
     assert_eq!(d.eval(t, 0, "$price"), Ok("3".into()));
     assert_eq!(d.go("continue", t), "ended");
+}
+
+/// A program that was started without a debugger, and its folder.
+struct Running(Child, PathBuf);
+
+impl Running {
+    /// `words` go before the script, or in place of it.
+    fn new(name: &str, files: &[(&str, &str)], words: &[&str], mode: &str) -> (Running, u16) {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (path, text) in files {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut c = Command::new("php");
+        c.env_remove("XDEBUG_MODE").env_remove("XDEBUG_CONFIG").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null());
+        c.args(["-d", &format!("xdebug.client_port={port}"), "-d", &format!("xdebug.mode={mode}"), "-d", "xdebug.log_level=0"]).args(words);
+        let program = Running(c.spawn().unwrap(), root);
+        let maps = format!("/proc/{}/maps", program.0.id());
+        let is_ready = || std::fs::read_to_string(&maps).map_or(!cfg!(target_os = "linux"), |m| m.contains("xdebug"));
+        assert!((0..500).any(|_| {
+            let ready = is_ready();
+            if !ready {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ready
+        }));
+        (program, port)
+    }
+
+    fn join(&self, breakpoints: &[(&str, u64, Value)]) -> Result<Debugger, String> {
+        Debugger::open(self.1.clone(), "attach", json!({"pid": self.0.id()}), breakpoints)
+    }
+
+    fn output(mut self) -> String {
+        let mut text = String::new();
+        self.0.stdout.take().unwrap().read_to_string(&mut text).unwrap();
+        assert!(self.0.wait().unwrap().success());
+        text
+    }
+
+    fn end(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Whether Xdebug can be told to connect.
+fn can_be_told() -> bool {
+    let ask = "echo PHP_OS_FAMILY === 'Linux' && version_compare(phpversion('xdebug'), '3.5.0alpha1', '>=') ? 1 : 0;";
+    Command::new("php").env("XDEBUG_MODE", "off").args(["-r", ask]).output().is_ok_and(|o| o.stdout == b"1")
+}
+
+const LOOP: &str = "<?php
+function step(int $n): int {
+    return $n + 1;
+}
+$n = 0;
+while (!file_exists(__DIR__ . '/end')) {
+    $n = step($n);
+    usleep(1000);
+}
+echo \"over\\n\";
+";
+
+#[test]
+fn joins_a_program_that_runs() {
+    if !has_xdebug() || !can_be_told() {
+        return;
+    }
+    let (program, _) = Running::new("join", &[("loop.php", LOOP)], &["loop.php"], "debug");
+    let mut d = program.join(&[("loop.php", 3, json!({"condition": "$n % 10 === 0"}))]).unwrap();
+    let (t, at) = d.stop();
+    assert_eq!(at, "breakpoint step:3");
+    assert_eq!(d.eval(t, 0, "$n % 10"), Ok("0".into()));
+    assert_eq!(d.go("continue", t), "breakpoint step:3");
+    // It runs on when the debugger goes, stopped or not, past breakpoints too.
+    d.ask("disconnect", json!({"terminateDebuggee": false}));
+    d.child.wait().unwrap();
+    let mut d = program.join(&[("loop.php", 3, json!({"condition": "false"}))]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let t = d.thread();
+    d.ask("pause", json!({"threadId": t}));
+    assert!(d.stop().1.starts_with("pause "));
+    d.ask("continue", json!({"threadId": t}));
+    d.set("loop.php", 7, &json!({}));
+    d.ask("disconnect", json!({"terminateDebuggee": false}));
+    d.child.wait().unwrap();
+    std::fs::write(program.1.join("end"), "").unwrap();
+    assert_eq!(program.output(), "over\n");
+}
+
+#[test]
+fn joins_a_program_that_connects_by_itself() {
+    if !has_xdebug() {
+        return;
+    }
+    let code = "<?php\nwhile (!file_exists(__DIR__ . '/go')) {\n    usleep(1000);\n    clearstatcache();\n}\nxdebug_connect_to_client();\n$a = 1;\necho $a;\n";
+    let (program, _) = Running::new("connects", &[("a.php", code)], &["-d", "xdebug.control_socket=no", "a.php"], "debug");
+    // Where it can't be seen what it was started with, PHP's usual port is taken.
+    if !cfg!(target_os = "linux") {
+        return drop(std::fs::write(program.1.join("go"), ""));
+    }
+    let mut d = program.join(&[("a.php", 8, json!({}))]).unwrap();
+    std::fs::write(program.1.join("go"), "").unwrap();
+    let (t, at) = d.stop();
+    assert_eq!(at, "breakpoint {main}:8");
+    assert_eq!(d.eval(t, 0, "$a"), Ok("1".into()));
+    assert_eq!(d.go("continue", t), "ended");
+    assert_eq!(program.output(), "1");
+}
+
+#[test]
+fn joins_a_server_at_its_next_request() {
+    if !has_xdebug() || !can_be_told() {
+        return;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let page = "<?php\n$a = (int) $_GET['a'];\nfor ($i = 0; $i < 100; $i++) {\n    usleep(1000);\n}\necho $a * 2;\n";
+    let (mut program, _) = Running::new("server", &[("index.php", page)], &["-S", &format!("127.0.0.1:{port}")], "debug");
+    let mut d = program.join(&[("index.php", 6, json!({}))]).unwrap();
+    for a in [4, 5] {
+        let request = std::thread::spawn(move || {
+            let mut s = (0..200).find_map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).ok().or_else(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                None
+            }));
+            let s = s.as_mut().unwrap();
+            write!(s, "GET /?a={a} HTTP/1.0\r\n\r\n").unwrap();
+            let mut text = String::new();
+            s.read_to_string(&mut text).unwrap();
+            text
+        });
+        let (t, at) = d.stop();
+        assert_eq!(at, "breakpoint {main}:6");
+        assert_eq!(d.eval(t, 0, "$a"), Ok(a.to_string()));
+        d.ask("continue", json!({"threadId": t}));
+        assert!(request.join().unwrap().ends_with(&format!("\r\n\r\n{}", a * 2)));
+    }
+    program.end();
+    assert_eq!(d.stop().1, "ended");
+}
+
+#[test]
+fn says_why_it_can_not_join() {
+    if !has_xdebug() || !can_be_told() {
+        return;
+    }
+    let (mut program, port) = Running::new("not_joined", &[("loop.php", LOOP)], &["loop.php"], "develop");
+    let mut d = program.join(&[]).unwrap();
+    let told = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        d.ask("threads", json!({}));
+        d.logs.iter().any(|l| l.contains("xdebug.mode=debug"))
+    });
+    assert!(told, "{:?}", d.logs);
+    let why = program.join(&[]).err().unwrap();
+    assert!(why.contains(&format!("localhost:{port}, where another program listens already")), "{why}");
+    program.end();
+    let why = program.join(&[]).err().unwrap();
+    assert!(why.contains("there is no process"), "{why}");
+    let mut other = Command::new("sleep").arg("5").spawn().unwrap();
+    let why = Debugger::open(program.1.clone(), "attach", json!({"pid": other.id()}), &[]).err().unwrap();
+    assert!(why.contains("doesn't run PHP with Xdebug"), "{why}");
+    other.kill().unwrap();
+    other.wait().unwrap();
 }

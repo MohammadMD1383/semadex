@@ -384,6 +384,19 @@ fn a_program_that_runs_already_is_debugged_and_let_go() {
     assert!(stop.starts_with("| ran one of 42\nstopped at c.toy:2 in main (breakpoint)\n"), "{stop}");
     assert_eq!(p.ok(&["debug", "stop"]), "let go; the program runs on\n");
     assert!(p.root.join("c.toy.runs-on").exists());
+    // Another language could join as well, so without a breakpoint the program's name tells.
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let manifest = |programs: &str| format!("schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[debugger]]\nid = \"other\"\ncommand = [\"false\"]\nprograms = [{programs}]\nfiles = [\"other\"]\nlaunch = {{}}\nattach = {{}}\n");
+    let mut runs = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = runs.id().to_string();
+    std::fs::write(other.join("plugin.toml"), manifest("")).unwrap();
+    assert!(p.run(&["debug", "attach", &pid]).2.contains("give a breakpoint"));
+    std::fs::write(other.join("plugin.toml"), manifest("\"sleep\"")).unwrap();
+    let why = p.run(&["debug", "attach", &pid]).2;
+    assert!(!why.contains("give a breakpoint"), "{why}");
+    runs.kill().unwrap();
+    runs.wait().unwrap();
     assert!(p.ok(&["debug", "start", "--at", "c.toy:2", "--", "toy", "c.toy"]).contains("c.toy:2"));
     p.write("c.toy.runs-on", "still there");
     p.ok(&["debug", "stop"]);

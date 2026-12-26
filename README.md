@@ -73,7 +73,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Go, PHP, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -299,6 +299,10 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.
+- `debug attach PID` joins a running script, worker or server that has Xdebug loaded with
+  `xdebug.mode=debug`. On Linux with Xdebug 3.5 it connects at the next line that PHP runs, and in each
+  request of a server. With an older Xdebug, or on macOS, the program has to connect by itself, with
+  `xdebug_connect_to_client()` or in a request with `XDEBUG_SESSION=1`.
 
 Known gaps:
 

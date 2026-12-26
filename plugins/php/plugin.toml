@@ -10,7 +10,7 @@ notes = [
   '''`semadex rename src/Cart.php src/Shop/Cart.php` changes the namespace, the class and every use. Names that a program puts together at run time are not found.''',
   '''`fixes` on a name that nothing declares creates the class, method, property or function, with types taken from its use.''',
   '''`semadex run affected-tests` names the tests that a change can break. `semadex run unused` leaves out what only a string or a computed name may use; before you delete something that a framework could find by its name or folder, look for it there.''',
-  '''The debugger needs Xdebug 3 in the PHP that runs.''',
+  '''The debugger needs Xdebug 3 in the PHP that runs. `semadex debug attach 1234 --at src/Job.php:12` also needs that program to have been started with `XDEBUG_MODE=debug`.''',
 ]
 
 [[engine]]
@@ -29,6 +29,7 @@ command = ["{plugin}/bin/semadex-php", "debug"]
 programs = ["php", "php7.4", "php8.0", "php8.1", "php8.2", "php8.3", "php8.4", "php8.5", "php8.6", "composer", "phpunit", "pest", "paratest", "codecept", "behat", "phpspec", "artisan", "console", "wp", "drush"]
 files = ["php", "phtml", "inc", "phpt"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
+attach = { pid = "{pid}" }
 
 # Every task runs the project's own tools, so versions and rules are the project's.
 # Of several with one name, the first whose file exists wins.
