@@ -304,6 +304,9 @@ fn main() {
                 if words == ["slowly"] {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
+                if words == ["for", "ever"] {
+                    std::thread::sleep(std::time::Duration::from_secs(600));
+                }
                 let mut answer = json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}});
                 // `write FILE TEXT` puts the text at the start of the file.
                 if let ["write", file, text] = words[..] {

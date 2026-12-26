@@ -76,8 +76,12 @@ impl Workspace {
         self.sessions.lock().unwrap().clone()
     }
 
-    /// Stops engines unused for `idle`, which gives their memory back.
+    /// Stops engines that are stuck, and those unused for `idle`, which gives their memory back.
     pub fn stop_idle(&self, idle: Duration) {
+        for s in self.sessions().iter().filter(|s| s.client.stuck()) {
+            eprintln!("stopped the engine `{}`: it does not come back from a question that nobody waits for any more", s.spec.id);
+            s.client.kill();
+        }
         let mut all = self.sessions.lock().unwrap();
         let (keep, stop): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|s| {
             // More than one owner means a query is running on it.

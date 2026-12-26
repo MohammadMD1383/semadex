@@ -1143,3 +1143,23 @@ fn an_outline_of_very_many_declarations_stops() {
     assert!(short.ends_with("not all of the 400 declarations; `a.toy#NAME` shows what is in one, --limit 0 all\n"), "{short}");
     assert_eq!(p.ok(&["outline", "a.toy", "--limit", "0"]).lines().count(), 400);
 }
+
+#[test]
+fn an_engine_at_work_ends_with_the_background_process() {
+    let p = Project::new();
+    p.ok(&["refs", "one"]);
+    let status: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let engine = status["engines"][0]["pid"].to_string();
+    let mut asked = p.command(&["run", "ask", "--", "for", "ever"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let alive = || Command::new("kill").args(["-0", &engine]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(alive() && asked.try_wait().unwrap().is_none());
+    assert!(Command::new("kill").arg(status["pid"].to_string()).status().unwrap().success());
+    let ended = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        !alive()
+    });
+    let _ = asked.kill();
+    let _ = asked.wait();
+    assert!(ended);
+}
