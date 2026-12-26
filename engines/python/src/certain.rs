@@ -487,6 +487,10 @@ fn is_defined_again(db: &ProjectDatabase, name: &str) -> bool {
     *is_defined_more_than_once(db, Word::new(db, name.to_string(), false))
 }
 
+pub fn prepare(db: &ProjectDatabase, file: File) {
+    names(db, db.program_file(file));
+}
+
 /// Names of a file that say whether something is missing.
 #[derive(Default, PartialEq, Eq)]
 struct Names {

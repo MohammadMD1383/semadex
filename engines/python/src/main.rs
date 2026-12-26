@@ -35,13 +35,19 @@ use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
-use ty_project::ProjectDatabase;
+use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_project::parallel::ParallelIteratorExt;
 use ty_server::extension::{Context, Extension, install};
 
 #[cfg(not(target_os = "macos"))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Gives memory back soon, also while nobody asks anything. By itself it would keep some 200 MB after a check of Django.
+#[cfg(not(target_os = "macos"))]
+// SAFETY: jemalloc reads a pointer to text that ends with a zero under this name, and nothing else has it.
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static ALLOCATOR_SETTINGS: &[u8] = b"background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0\0";
 
 const HANDLED: &[&str] = &[
     "textDocument/diagnostic",
@@ -135,6 +141,13 @@ fn everything(projects: &[ProjectDatabase], params: &Value) -> Value {
     }
     let out = Mutex::new(Vec::new());
     for (db, files) in by_project {
+        // Trees of files that nobody works on take half of the memory, and are read again when needed. So all
+        // that needs the tree of a file comes first, before others ask what it defines.
+        let forget = |db: &ProjectDatabase, file| ruff_db::parsed::parsed_module(db, db.program_file(file).python_file(db)).clear_if_closed(db);
+        files.par_iter().for_each_with_project_db(db, |db, (_, file)| {
+            check::prepare(db, *file);
+            forget(db, *file);
+        });
         files.into_par_iter().for_each_with_project_db(db, |db, (uri, file)| {
             let items = check::file(db, file);
             let mut h = rustc_hash::FxHasher::default();
@@ -146,6 +159,7 @@ fn everything(projects: &[ProjectDatabase], params: &Value) -> Value {
                 json!({"kind": "full", "uri": uri, "resultId": id, "version": null, "items": items})
             };
             out.lock().unwrap().push(report);
+            forget(db, file);
         });
     }
     json!({"items": out.into_inner().unwrap()})

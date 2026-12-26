@@ -513,7 +513,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `verify` runs the type checker that the project is set up for: mypy, Pyright, basedpyright, Pyrefly or ty. Without one, it
   compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
 - `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
-- Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 1.1 GB, a repeated one about a second.
+- Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 0.9 GB, of which 0.7 stay, and a repeated one about a second.
 - `debug start -- pytest -k total` stops where a test fails, or at `--at src/shop/cart.py:12`. It works for scripts, `python -m`,
   pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
   processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a

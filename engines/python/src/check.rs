@@ -33,6 +33,12 @@ pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     out
 }
 
+/// Has ready what `file` needs of this file, for itself and for others.
+pub fn prepare(db: &ProjectDatabase, file: File) {
+    salsa::attach(db, || db.check_file(file));
+    certain::prepare(db, file);
+}
+
 fn number(s: Severity) -> u8 {
     match s {
         Severity::Fatal | Severity::Error => 1,
