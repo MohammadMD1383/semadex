@@ -45,7 +45,12 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
     let mut answer = c.answer(op);
-    let notes: Vec<String> = ws.sessions().iter().flat_map(|s| s.client.take_notes()).collect();
+    let mut notes: Vec<String> = Vec::new();
+    for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
     match &mut answer {
         _ if notes.is_empty() => {}
         Ok(Value::Object(o)) => {

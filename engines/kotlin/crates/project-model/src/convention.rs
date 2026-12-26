@@ -69,6 +69,7 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
                 libraries: Vec::new(),
                 // Libraries are unknown: names from them can't be judged.
                 classpath: Classpath::Partial,
+                unresolved: Vec::new(),
                 compiler: CompilerOptions::default(),
             });
         }

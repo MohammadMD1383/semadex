@@ -46,6 +46,8 @@ struct SourceSetEntry {
     platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     classpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unresolved: Vec<String>,
     source_directories: Vec<PathBuf>,
     #[serde(default)]
     module_dependencies: Vec<ModuleDependencyEntry>,
@@ -182,6 +184,7 @@ fn source_set_entry(model: &ProjectModel, source_set: &SourceSet) -> SourceSetEn
         kind: Some(kind.to_owned()),
         platform: Some(platform.to_owned()),
         classpath: Some(classpath.to_owned()),
+        unresolved: source_set.unresolved.clone(),
         source_directories: source_set.directories.clone(),
         module_dependencies: source_set
             .dependencies
@@ -257,6 +260,7 @@ pub(crate) fn parse(root: &Path, text: &str) -> Result<ProjectModel, LoadError> 
                     Some("partial") => Classpath::Partial,
                     _ => Classpath::Complete,
                 },
+                unresolved: source_set.unresolved.clone(),
                 directories: source_set
                     .source_directories
                     .iter()

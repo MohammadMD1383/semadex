@@ -1246,6 +1246,19 @@ impl GlobalState {
 
     fn on_request(&mut self, request: Request) {
         let client = self.current_client.unwrap_or(ClientId(0));
+        let asks_for_problems = [
+            lsp_types::request::DocumentDiagnosticRequest::METHOD,
+            lsp_types::request::WorkspaceDiagnosticRequest::METHOD,
+        ]
+        .contains(&request.method.as_str());
+        if let Some(message) = asks_for_problems.then(|| self.gaps.note()).flatten() {
+            // semadex: what these problems leave out.
+            let note = Notification::new(
+                "semadex/note".to_owned(),
+                serde_json::json!({ "message": message }),
+            );
+            self.send_to(client, Message::Notification(note));
+        }
         self.req_queue()
             .incoming
             .register(request.id.clone(), (request.method.clone(), Instant::now()));

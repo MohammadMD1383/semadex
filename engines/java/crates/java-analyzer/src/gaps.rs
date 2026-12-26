@@ -19,6 +19,8 @@ pub struct Gaps {
     /// The build says which files are compiled.
     has_build: bool,
     modules: FxHashSet<ModuleId>,
+    /// `group:artifact` of the dependencies that were not found anywhere.
+    missing: Vec<String>,
 }
 
 impl Gaps {
@@ -28,7 +30,25 @@ impl Gaps {
             guessed: project.guessed,
             has_build: project.kind != ProjectKind::Plain,
             modules: project.incomplete_modules(),
+            missing: project.missing_dependencies(),
         }
+    }
+
+    /// What the reader of a file's or the project's problems has to know: what wasn't checked.
+    /// The Kotlin engine says it in the same words, so a project with both is told once.
+    pub fn note(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        if self.missing.is_empty() {
+            return None;
+        }
+        let named = self.missing[..self.missing.len().min(NAMED)].join(", ");
+        let more = match self.missing.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Some(format!(
+            "these dependencies could not be found, so names that may come from them are not checked: {named}{more}"
+        ))
     }
 
     /// Takes out of a file's diagnostics what isn't certain.

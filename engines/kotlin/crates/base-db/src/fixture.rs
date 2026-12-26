@@ -220,6 +220,7 @@ fn model_of(files: &[FixtureFile]) -> ProjectModel {
             None => {
                 let id = SourceSetId(source_sets.len() as u32);
                 source_sets.push(ModelSourceSet {
+                    unresolved: Vec::new(),
                     id,
                     module: ModuleId(module_index as u32),
                     name: file.set.clone(),
