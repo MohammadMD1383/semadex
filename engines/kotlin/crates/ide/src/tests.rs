@@ -3661,6 +3661,34 @@ fun use() { val total = 1; total + $0 }
     ));
 }
 
+/// semadex: of extensions with one name, the one for what the list holds.
+#[test]
+fn completion_offers_the_overload_for_the_elements() {
+    let fixture = Fixture::with_mini_stdlib(
+        r#"
+//- /app/b/Use.kt
+package b
+fun Iterable<Byte>.total(): Byte = TODO()
+fun Iterable<Int>.total(): Int = TODO()
+fun Iterable<Number>.mean(): Double = TODO()
+fun use(all: List<Int>) { all.$0 }
+"#,
+    );
+    let (file, offset) = fixture.cursor();
+    let completions = analysis(&fixture).completions(file, offset).unwrap();
+    let detail = |label: &str| {
+        let item = completions.items.iter().find(|item| item.label == label);
+        item.and_then(|item| item.detail.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        detail("total").contains("Iterable<Int>"),
+        "{}",
+        detail("total")
+    );
+    assert!(detail("mean").contains("Iterable<Number>"));
+}
+
 #[test]
 fn completion_in_an_argument_offers_the_parameters_by_name_and_resolves_documentation() {
     // `name = ` first for each parameter not passed by name yet; then what

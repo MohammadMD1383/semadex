@@ -117,10 +117,9 @@ pub(super) fn check(pattern: &str) -> Result<(), String> {
                 if let (Ok(low), Some(Ok(high))) = (
                     low.parse::<u32>(),
                     high.filter(|it| !it.is_empty()).map(str::parse::<u32>),
-                ) {
-                    if high < low {
-                        return Err(format!("`{{{inside}}}` ends below its start"));
-                    }
+                ) && high < low
+                {
+                    return Err(format!("`{{{inside}}}` ends below its start"));
                 }
                 i = end + 1;
                 if matches!(chars.get(i), Some('?' | '+')) {

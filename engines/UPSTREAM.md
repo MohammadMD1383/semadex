@@ -265,6 +265,8 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/ide/src/diagnostics/mistakes/` is new: 36 inspections (issue 110), the list is in `docs/spec/diagnostics.md`.
 - `kotlin/crates/hir-ty/src/infer/call.rs`: `f(*all)` isn't a call of an overload without `vararg`.
   `members/overrides.rs`: what a superclass delegates (`: Connection by connection`) is implemented for its subclasses too.
+- `kotlin/crates/hir/src/lib.rs`: completion offers `Iterable<Int>.sum()` for a `List<Int>`, not the first `sum` there is.
+  `kotlin/editors/gradle/kotlin-analyzer.init.gradle`: a build without repositories or offline says which libraries it lacks.
 - `kotlin/crates/syntax/src/lib.rs`: a block below `val a = b` is a lambda of its own, not an argument of `b`.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
 - `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a

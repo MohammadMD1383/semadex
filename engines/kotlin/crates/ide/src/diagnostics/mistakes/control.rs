@@ -117,7 +117,7 @@ fn unused_value<'a>(context: &mut Context<'a>, statement: Node<'a>) {
             let text = context.text(statement);
             let sign = text.chars().next().filter(|sign| "+-".contains(*sign));
             let operand = named_children(statement).last();
-            let is_sign = sign.is_some_and(|sign| text[1..].chars().next() != Some(sign))
+            let is_sign = sign.is_some_and(|sign| !text[1..].starts_with(sign))
                 && operand.is_some_and(|operand| {
                     // `+"text"` is an operator of somebody's.
                     let class = context.class_of(operand);
