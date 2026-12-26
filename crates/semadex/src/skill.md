@@ -16,7 +16,7 @@ comments, configuration and plain words.
 2. **Read only what matters.** `semadex body 'Cart#total'` prints one function, `semadex doc 'Cart#total'` its
    signature and documentation. Both work for libraries too.
 3. **See what a change touches** before you make it: `semadex refs 'Cart#total'`, `semadex callers 'Cart#total'`,
-   `semadex impl Cart`.
+   `semadex impl Cart`. `semadex history 'Cart#total' --patch` tells why it is as it is.
 4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
    line, without touching the file.
 5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
@@ -29,7 +29,9 @@ comments, configuration and plain words.
    it finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
 7. **Before you are done:** `semadex verify` asks the real compiler, `semadex tasks` lists what else the project has,
    and `semadex run test` runs its tests and prints what failed.
-8. **When a value is not what you expect,** look at it instead of adding print statements:
+8. **When something fails with a stack trace,** `npm test 2>&1 | semadex trace` shows which of its lines are in this
+   project, with their code. It reads traces of every language, also from another machine.
+9. **When a value is not what you expect,** look at it instead of adding print statements:
    `semadex debug start --at 'src/cart.ts:12 if n > 3' -- npm test`, then `semadex debug eval 'cart.items'`,
    `semadex debug next`, and `semadex debug stop`.
 
@@ -42,6 +44,8 @@ comments, configuration and plain words.
 - The first question in a project loads it, which can take from seconds to minutes. `--within 60` limits the wait;
   the loading goes on, so ask again. Later answers take milliseconds.
 - Lists stop at 50 and say so. `--limit 0` shows all.
+- `semadex.toml` in the root turns a check off, changes its severity or limits it to folders, for every language:
+  `[checks]` with `unused-import = "off"`, under the code that `check` prints in brackets.
 - If a file's language has no plugin, the message names the command that installs it.
 
 ## Languages

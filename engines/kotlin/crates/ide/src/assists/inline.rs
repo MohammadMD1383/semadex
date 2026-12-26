@@ -25,6 +25,7 @@ pub(super) fn inline(context: &Context<'_>) -> Option<Offer> {
         true => None,
         false => Some(Context {
             chosen: context.chosen,
+            java: context.java.clone(),
             ..Context::new(context.db, file, declared, None)?
         }),
     };
@@ -271,6 +272,7 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
         if !same_this(context, value, &there, node) {
             return Err("its value uses `this`, which is another object at a use".to_owned());
         }
+        seen_from(context, [value], &there, node)?;
         let edit = put(node, code, is_atom(value));
         // `x.name` goes as a whole: the value doesn't need the object any more.
         let edit = match is_unqualified(node) {
@@ -326,7 +328,10 @@ fn same_this(
 pub(super) fn removed(context: &Context<'_>, declaration: SyntaxNode<'_>) -> TextEdit {
     let text = context.parse.text();
     let start = first_byte(context, declaration);
-    let mut range = whole_lines(text, TextRange::new(start, declaration.end_byte()));
+    let mut range = whole_lines(
+        text,
+        TextRange::new(start, super::whole_range(declaration).end as usize),
+    );
     let before = &text[..range.start as usize];
     let after = &text[range.end as usize..];
     let is_first = before.trim_end().ends_with('{') || before.trim().is_empty();
@@ -391,8 +396,7 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
             Modifiers::OPERATOR,
             Modifiers::INFIX,
         ];
-        let family = hir::override_family(context.db, location).len();
-        if family > 1 || bound.iter().any(|m| modifiers.contains(*m)) {
+        if super::is_overridden(context, location) || bound.iter().any(|m| modifiers.contains(*m)) {
             return Err(
                 "it is more than one function: overridden, `expect`, `operator` or `infix`"
                     .to_owned(),
@@ -442,11 +446,14 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
             }
             continue;
         }
+        super::is_settled(&there, node)?;
         for part in body.statements.iter().copied().chain(body.value) {
             if used.file != own {
                 changes.import_for(context, part, used.file)?;
             }
         }
+        let parts = body.statements.iter().copied().chain(body.value);
+        seen_from(context, parts, &there, node)?;
         let outside = beside_object(context, &body, &there, node, &mut changes)?;
         let edits = call(context, &there, &body, parameters, node, outside)?;
         edits
@@ -455,6 +462,39 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
     }
     changes.edit(own, removed(context, declaration));
     Ok(changes.finish())
+}
+
+/// Fails when the code names something private that can't be used at `place`.
+fn seen_from<'a>(
+    context: &Context<'_>,
+    parts: impl IntoIterator<Item = SyntaxNode<'a>>,
+    there: &Context<'_>,
+    place: SyntaxNode<'_>,
+) -> Result<(), String> {
+    let map = hir::file_item_source_map(context.db, context.source);
+    let tree = hir::file_item_tree(context.db, context.source);
+    let is_own = there.file() == context.file();
+    for name in parts.into_iter().flat_map(names) {
+        let own = |d: &ItemLocation| d.file() == Some(context.source);
+        let Some(declaration) = context.declaration(name).filter(own) else {
+            continue;
+        };
+        let item = tree.item(declaration.item);
+        if item.visibility != hir::Visibility::Private {
+            continue;
+        }
+        let is_seen = item.parent.is_none_or(|class| {
+            let range = map.ranges(class).range;
+            range.contains_range(TextRange::of(place))
+        });
+        if !is_own || !is_seen {
+            let name = item.name;
+            return Err(format!(
+                "it uses `{name}`, which is private, and is used where that can't be seen"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What the body names of an object it is in, with the name of the object where the call is

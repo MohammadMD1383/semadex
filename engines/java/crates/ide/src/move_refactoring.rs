@@ -159,7 +159,7 @@ pub(crate) fn package_of(db: &dyn Db, class: ClassId) -> String {
         .unwrap_or_default()
 }
 
-fn accessible(db: &dyn Db, def: &Definition, from: ClassId) -> bool {
+pub(crate) fn accessible(db: &dyn Db, def: &Definition, from: ClassId) -> bool {
     let flags = definition_flags(db, def);
     let container = match def {
         Definition::Class(class) => Some(*class),
@@ -556,9 +556,32 @@ fn movable_at(db: &dyn Db, position: FilePosition) -> Option<Movable> {
 }
 
 fn is_source_destination(db: &dyn Db, class: ClassId) -> bool {
-    class_data(db, class).is_some_and(|data| {
-        data.is_source && data.type_params.is_empty() && !is_local_or_anonymous(db, class)
-    })
+    class_data(db, class).is_some_and(|data| data.is_source && !is_local_or_anonymous(db, class))
+}
+
+/// semadex: a type variable of the destination would hide a class of its name.
+fn check_type_variable_names(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    moved: &SyntaxNode,
+    target: &hir::ClassData,
+) -> Result<(), String> {
+    for name in moved.descendants().filter_map(ast::NameRef::cast) {
+        let hidden = target.type_params.iter().any(|p| p.name == name.text());
+        if hidden
+            && matches!(
+                sema.classify_name_ref(file, &name),
+                Some(Definition::Class(_))
+            )
+        {
+            return Err(base_db::tr!(
+                "`{}` 在目标类里是类型变量",
+                "`{}` is a type variable in the destination",
+                name.text()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// semadex: whether `name` is a class whose source is known.
@@ -611,9 +634,6 @@ fn instance_destinations(
     let Some(source_data) = class_data(db, source.class) else {
         return result;
     };
-    if !source_data.type_params.is_empty() {
-        return result;
-    }
     let Some(body) = source.decl.body() else {
         return result;
     };
@@ -1922,12 +1942,7 @@ fn static_member_edit(
             "The destination class was not found"
         ))
     })?;
-    if !target_data.type_params.is_empty() {
-        return Err(fail(base_db::trs!(
-            "泛型目标类暂不支持",
-            "Generic destination classes are not supported yet"
-        )));
-    }
+    check_type_variable_names(&sema, source.file, &decl_syntax, &target_data).map_err(fail)?;
     if matches!(target_data.kind, ClassKind::Annotation) {
         return Err(fail(base_db::trs!(
             "成员不能移到注解类型里",
@@ -2529,12 +2544,7 @@ fn type_to_class_edit(
             "A type cannot move into an enum or annotation"
         )));
     }
-    if !target_data.type_params.is_empty() {
-        return Err(fail(base_db::trs!(
-            "泛型目标类暂不支持",
-            "Generic destination classes are not supported yet"
-        )));
-    }
+    check_type_variable_names(&sema, at.file, at.decl.syntax(), &target_data).map_err(fail)?;
     if !is_source_destination(db, target_class) {
         return Err(fail(base_db::trs!(
             "目标类没有源文件",
@@ -3375,10 +3385,20 @@ fn instance_method_edit(
             "A synchronized method cannot be moved (the lock object would change)"
         )));
     }
-    if !source_data.type_params.is_empty() {
-        return Err(fail(base_db::trs!(
-            "泛型类中的实例方法暂不支持移动",
-            "Instance methods of generic classes are not supported yet"
+    // semadex: what a type variable of the class stands for is unknown elsewhere.
+    let of_class = hir::GenericOwner::Class(source.class);
+    let sema = Semantics::new(db);
+    let mut names = decl.syntax().descendants().filter_map(ast::NameRef::cast);
+    if let Some(name) = names.find(|name| {
+        matches!(
+            sema.classify_name_ref(source.file, name),
+            Some(Definition::TypeParam(param)) if param.owner == of_class
+        )
+    }) {
+        return Err(fail(base_db::tr!(
+            "方法用到了类的类型变量 `{}`",
+            "The method uses the type variable `{}` of its class",
+            name.text()
         )));
     }
     // `super` of the declaring class (or a qualified `Outer.super`) would change
@@ -3559,19 +3579,17 @@ fn instance_method_edit(
             return Err(fail(overriding));
         }
     }
-    // Recursive calls keep this from being a plain move.
     let def = Definition::Method(method);
-    let refs = ide_db::search::find_references(db, &def);
-    if refs.iter().any(|reference| {
-        reference.range.start() >= body.syntax().text_range().start()
-            && reference.range.end() <= body.syntax().text_range().end()
-            && reference.file_id == source.file.file_id(db)
-    }) {
-        return Err(fail(base_db::trs!(
-            "递归调用的方法不能移动",
-            "A method that calls itself cannot be moved"
-        )));
-    }
+    let mut refs = ide_db::search::find_references(db, &def);
+    // semadex: calls of itself are changed with the rest of the body.
+    let own_file = source.file.file_id(db);
+    let is_inside = |range: TextRange| body.syntax().text_range().contains_range(range);
+    let recursive: Vec<TextRange> = refs
+        .iter()
+        .filter(|reference| reference.file_id == own_file && is_inside(reference.range))
+        .map(|reference| reference.range)
+        .collect();
+    refs.retain(|reference| reference.file_id != own_file || !is_inside(reference.range));
     check_refs_can_access_target(
         db,
         &def,
@@ -3616,6 +3634,14 @@ fn instance_method_edit(
         if inside_nested_type(&node, decl.syntax(), source.decl.syntax())
             || inside_anonymous_class(&node, decl.syntax())
         {
+            continue;
+        }
+        let calls_itself = node
+            .parent()
+            .and_then(ast::MethodCall::cast)
+            .and_then(|call| call.name_ref())
+            .is_some_and(|name| recursive.contains(&name.syntax().text_range()));
+        if calls_itself {
             continue;
         }
         if static_owner_of_this(db, &sema, source.file, &node).is_none() {
@@ -3698,6 +3724,12 @@ fn instance_method_edit(
             }
             continue;
         }
+        // semadex: a call of itself needs the origin only where the rest does.
+        if found == def
+            && !inside_nested_type(name_ref.syntax(), decl.syntax(), source.decl.syntax())
+        {
+            continue;
+        }
         // In a local class declared in the body this reaches out to the enclosing instance.
         if inside_nested_type(name_ref.syntax(), decl.syntax(), source.decl.syntax()) {
             return Err(fail(base_db::trs!(
@@ -3722,6 +3754,13 @@ fn instance_method_edit(
             return Err(not_accessible(&name_ref));
         }
         origin_used = true;
+    }
+
+    if origin_used && !source_data.type_params.is_empty() {
+        return Err(fail(base_db::trs!(
+            "方法用到了泛型类的实例，新位置上不知道它的类型实参",
+            "The method uses its object, which is of a generic class: its type arguments aren't known there"
+        )));
     }
 
     // Visibility widening for rewritten call sites.
@@ -3919,6 +3958,9 @@ fn instance_method_edit(
             continue;
         };
         let range = name_ref.syntax().text_range();
+        if found == def {
+            continue;
+        }
         if is_dest_ref(&found) {
             // `b.foo` / `b.m()` -> `foo` / `m()`; a bare `b` -> `this`.
             let anonymous = inside_anonymous_class(name_ref.syntax(), decl.syntax());
@@ -4039,6 +4081,91 @@ fn instance_method_edit(
             None => origin_name.clone(),
         };
         replacements.push((node_range, this_text));
+    }
+    // semadex: calls of itself, the inner ones first.
+    let mut own_calls = Vec::new();
+    for range in recursive {
+        let call = body
+            .syntax()
+            .covering_element(range)
+            .ancestors()
+            .find_map(ast::MethodCall::cast)
+            .filter(|call| {
+                call.name_ref()
+                    .is_some_and(|n| n.syntax().text_range() == range)
+            });
+        let call = call.ok_or_else(|| {
+            fail(base_db::trs!(
+                "方法体里对它自己的引用不能改写",
+                "The method refers to itself in a way that cannot be rewritten"
+            ))
+        })?;
+        own_calls.push(call);
+    }
+    own_calls.sort_by_key(|call| call.syntax().text_range().len());
+    for call in own_calls {
+        let unknown = || {
+            fail(base_db::tr!(
+                "递归调用 `{}` 不能改写",
+                "The call `{}` of the method itself cannot be rewritten",
+                call.syntax().text()
+            ))
+        };
+        let args: Vec<ast::Expr> = call.arg_list().into_iter().flat_map(|l| l.args()).collect();
+        let mut texts: Vec<String> = args
+            .iter()
+            .map(|arg| replaced(&source.text, arg.syntax().text_range(), &replacements))
+            .collect();
+        let receiver = call.receiver();
+        let is_implicit = uses_implicit_this(receiver.as_ref());
+        let origin = match &receiver {
+            Some(expr) if !is_implicit => {
+                if has_side_effects(expr.syntax()) {
+                    return Err(unknown());
+                }
+                replaced(&source.text, expr.syntax().text_range(), &replacements)
+            }
+            _ => origin_name.clone(),
+        };
+        let object = match dest_index {
+            Some(index) => {
+                let arg = args.get(index).ok_or_else(unknown)?;
+                if matches!(arg, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_)) {
+                    return Err(unknown());
+                }
+                let text = texts.remove(index);
+                match receiver_text(arg).starts_with('(') && !text.starts_with('(') {
+                    true => format!("({text})"),
+                    false => text,
+                }
+            }
+            None if is_implicit => match inside_anonymous_class(call.syntax(), decl.syntax()) {
+                true => target_this.clone(),
+                false => "this".to_owned(),
+            },
+            None => {
+                let field = dest_field.map(Definition::Field);
+                if !field.is_some_and(|field| accessible(db, &field, target_class)) {
+                    return Err(unknown());
+                }
+                format!("{origin}.{field_name}")
+            }
+        };
+        if origin_used {
+            texts.insert(dest_index.unwrap_or(0), origin);
+        }
+        let type_args = call
+            .type_arg_list()
+            .map(|list| list.syntax().text().to_string())
+            .unwrap_or_default();
+        let range = call.syntax().text_range();
+        let text = format!(
+            "{object}.{type_args}{}({})",
+            method_data.name,
+            texts.join(", ")
+        );
+        replacements.retain(|(inner, _)| !range.contains_range(*inner));
+        replacements.push((range, text));
     }
     // Javadoc @param tags follow the new list.
     {
@@ -4443,6 +4570,24 @@ fn instance_method_edit(
         }
     }
     Ok((builder.finish(), warnings))
+}
+
+/// semadex: the text of `range` with the replacements in it.
+fn replaced(text: &str, range: TextRange, replacements: &[(TextRange, String)]) -> String {
+    let mut inner: Vec<_> = replacements
+        .iter()
+        .filter(|(r, _)| range.contains_range(*r))
+        .collect();
+    inner.sort_by_key(|(r, _)| (r.start(), r.end()));
+    let mut out = String::new();
+    let mut at = usize::from(range.start());
+    for (r, new) in inner {
+        out.push_str(&text[at..usize::from(r.start())]);
+        out.push_str(new);
+        at = usize::from(r.end());
+    }
+    out.push_str(&text[at..usize::from(range.end())]);
+    out.trim().to_owned()
 }
 
 fn paren_inner(list: &SyntaxNode) -> Option<TextRange> {

@@ -145,7 +145,10 @@ pub(crate) fn name_at(db: &RootDatabase, file: FileId, offset: usize) -> Option<
     if source.language(db) == Language::Kotlin
         && let Some(in_body) = body_name(db, source, range)
     {
-        return Some(in_body);
+        return Some(
+            labelled_parameter(db, identifier, parse.text_of(identifier), &in_body)
+                .unwrap_or(in_body),
+        );
     }
     let mut declarations = match source.language(db) {
         Language::Kotlin => kotlin_declarations(db, source, &parse, identifier),
@@ -158,6 +161,62 @@ pub(crate) fn name_at(db: &RootDatabase, file: FileId, offset: usize) -> Option<
         range,
         target: NameTarget::Declarations(declarations),
         ty: None,
+    })
+}
+
+/// semadex: `open` of `find(open = true)`, resolved to the function, as its parameter.
+fn labelled_parameter(
+    db: &RootDatabase,
+    identifier: SyntaxNode<'_>,
+    written: &str,
+    label: &NameAt,
+) -> Option<NameAt> {
+    let argument = identifier
+        .parent()
+        .filter(|parent| parent.kind() == "value_argument" && syntax::has_token(*parent, "="))?;
+    if syntax::named_children(argument).next() != Some(identifier) {
+        return None;
+    }
+    let NameTarget::Declarations(declarations) = &label.target else {
+        return None;
+    };
+    let [declaration] = &declarations[..] else {
+        return None;
+    };
+    let file = declaration.file()?;
+    if file.language(db) != Language::Kotlin {
+        return None;
+    }
+    let range = hir::file_item_source_map(db, file)
+        .ranges(declaration.item)
+        .name_range;
+    let parse = hir::parse(db, file);
+    let named = parse
+        .root()
+        .named_descendant_for_byte_range(range.start as usize, range.end as usize)?;
+    // The name of a constructor is the class's, or its keyword.
+    let around = std::iter::successors(Some(named), |node| node.parent());
+    let owner = around.take(3).find(|node| {
+        node.kind().ends_with("_declaration") || node.kind() == "secondary_constructor"
+    })?;
+    let lists = syntax::named_children(owner).filter(|child| {
+        matches!(
+            child.kind(),
+            "function_value_parameters" | "primary_constructor"
+        )
+    });
+    let mut names = lists
+        .flat_map(syntax::named_children)
+        .filter(|child| matches!(child.kind(), "parameter" | "class_parameter"))
+        .filter_map(|parameter| {
+            syntax::named_children(parameter).find(|child| child.kind() == "simple_identifier")
+        });
+    let name = names.find(|name| parse.text_of(*name) == written)?;
+    let parameter = body_name(db, file, TextRange::of(name))?;
+    matches!(parameter.target, NameTarget::Local { .. }).then(|| NameAt {
+        range: label.range,
+        target: parameter.target,
+        ty: label.ty.clone(),
     })
 }
 

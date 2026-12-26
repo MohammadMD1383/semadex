@@ -1,0 +1,45 @@
+schema = 1
+# Not `cpp`: that is for the official plugin.
+id = "cpp-sample"
+name = "C and C++ (sample)"
+version = "0.1.0"
+notes = [
+  '''clangd reads how files are compiled from `compile_commands.json`, in the root or in `build/`. `semadex run configure` writes it with CMake. Without it, only files that were opened are known, and headers are not found.''',
+  '''A file that the build doesn't compile is checked with the options of a similar one, so errors there can be wrong: `semadex run verify` decides.''',
+]
+
+[[engine]]
+id = "clangd"
+command = ["{plugin}/bin/clangd", "--log=error", "--header-insertion=never", "--fallback-style=none", "--completion-parse=always"]
+languages = { c = "c", h = "cpp", cc = "cpp", cpp = "cpp", cxx = "cpp", hh = "cpp", hpp = "cpp", hxx = "cpp", ipp = "cpp" }
+roots = ["compile_commands.json", "CMakeLists.txt", "compile_flags.txt", ".clangd"]
+# clangd looks for these when it starts to read the project, which it does when it gets a first file.
+restart = ["compile_commands.json", "build/compile_commands.json", "compile_flags.txt"]
+open-first = true
+# It looks for changes only in files that are open.
+open-changed = true
+
+[[task]]
+name = "configure"
+when = "CMakeLists.txt"
+about = "configures the build, and tells clangd how files are compiled"
+command = ["cmake", "-S", ".", "-B", "build", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+
+[[task]]
+name = "build"
+when = "CMakeLists.txt"
+# file.cpp:3:7: error: message
+command = ["cmake", "--build", "build", "--parallel"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?:fatal )?(?P<severity>error|warning): (?P<message>.*)$']
+
+# The compiler decides, and the build has to know all files anyway.
+[[task]]
+name = "verify"
+when = "CMakeLists.txt"
+command = ["cmake", "--build", "build", "--parallel"]
+problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?:fatal )?(?P<severity>error|warning): (?P<message>.*)$']
+
+[[task]]
+name = "test"
+when = "CMakeLists.txt"
+command = ["ctest", "--test-dir", "build", "--output-on-failure"]

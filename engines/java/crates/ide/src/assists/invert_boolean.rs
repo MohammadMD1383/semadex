@@ -62,7 +62,7 @@ pub(crate) fn invert_boolean_edit(
     position: FilePosition,
     new_name: &str,
 ) -> Result<SourceChange, Vec<RefactorProblem>> {
-    let (def, kind) = target(db, position).ok_or_else(|| {
+    let (def, _) = target(db, position).ok_or_else(|| {
         vec![error(base_db::tr!(
             "光标处不是布尔局部变量、形参、字段或返回布尔的方法",
             "No boolean variable, parameter, field or method at the cursor"
@@ -75,57 +75,67 @@ pub(crate) fn invert_boolean_edit(
             "The new name must differ from `{old_name}`"
         ))]);
     }
-    if let Some(problem) = unsupported(db, &def, kind) {
+    // semadex: the parameter of a record's constructor goes with its component, and one of
+    // a method with those of the methods that override each other.
+    let def = rename::rename_target(db, def);
+    if let Some(problem) = unsupported(db, &def) {
         return Err(vec![problem]);
     }
-    let renamed = rename::rename(db, position, new_name).map_err(|m| vec![error(m)])?;
-
+    let boxed = declared_type(db, &def) != Some(Ty::BOOLEAN);
     let mut inv = Inverter {
         db,
-        new_name,
+        new_name: String::new(),
+        boxed,
         files: FxHashMap::default(),
         values: Vec::new(),
+        uses: Vec::new(),
         problems: Vec::new(),
     };
-    for (file_id, edits) in &renamed.edits {
-        for edit in edits {
-            if edit
-                .new_text
-                .strip_suffix(new_name)
-                .is_some_and(|qualifier| qualifier.ends_with('.'))
-            {
-                inv.problems.push(error(base_db::tr!(
-                    "已有的 `{new_name}` 会和新名字混淆，换一个名字",
-                    "`{new_name}` already names something else where the symbol is used; choose another name"
-                )));
-                continue;
-            }
-            if edit.new_text != new_name {
-                // Lombok 访问器的调用点改成了别的访问器名
-                inv.problems.push(error(base_db::tr!(
-                    "暂不支持带有 Lombok 访问器的字段",
-                    "Fields with Lombok accessors are not supported"
-                )));
-                continue;
-            }
-            inv.file(*file_id).insert(edit.range, new_name.to_owned());
-            inv.classify(*file_id, edit.range);
-        }
-    }
-    match (kind, &def) {
-        (InvertBooleanKind::Method, Definition::Method(method)) => {
+    match &def {
+        Definition::Method(method) => {
             for member in rename::method_family(db, *method) {
                 inv.collect_returns(member);
             }
+            inv.collect_function_results(&rename::method_family(db, *method));
         }
-        (InvertBooleanKind::Parameter, Definition::Local(local)) => inv.collect_arguments(*local),
+        Definition::Local(local) => {
+            let parameters = parameter_family(db, *local).map_err(|problem| vec![problem])?;
+            for (method, index, parameter) in &parameters {
+                inv.collect_arguments(*method, *index);
+                if parameter == local {
+                    continue;
+                }
+                let parameter = Definition::Local(*parameter);
+                let name = parameter.name(db).map(|n| n.to_string());
+                let name = name.unwrap_or_default();
+                let new_name = match name == old_name {
+                    true => new_name.to_owned(),
+                    false => suggest_name(&name),
+                };
+                let Some(source) = parameter.source(db) else {
+                    continue;
+                };
+                let position = FilePosition {
+                    file_id: source.file.file_id(db),
+                    offset: source.focus_range.start(),
+                };
+                inv.rename(position, &new_name)?;
+            }
+            if !parameters.is_empty() {
+                let methods: Vec<_> = parameters.iter().map(|(method, ..)| *method).collect();
+                inv.refuse_functions(&methods);
+            }
+        }
+        Definition::Field(field) => inv.collect_record(*field),
         _ => {}
     }
+    inv.rename(position, new_name)?;
     if !inv.problems.is_empty() {
         inv.problems.dedup();
         return Err(inv.problems);
     }
-    Ok(inv.finish())
+    let change = inv.finish();
+    change.map_err(|problem| vec![problem])
 }
 
 fn error(message: String) -> RefactorProblem {
@@ -143,18 +153,18 @@ pub(crate) fn target(
     let (_, def) = definition_at(db, file, position.offset)?;
     let kind = match &def {
         Definition::Field(field) => {
-            (hir::field_ty(db, *field) == Ty::BOOLEAN).then_some(InvertBooleanKind::Field)?
+            is_boolean(db, &hir::field_ty(db, *field)).then_some(InvertBooleanKind::Field)?
         }
         Definition::Method(method) => {
             let synthetic = hir::method_flags(db, *method)
                 .is_some_and(|flags| flags.contains(Modifiers::SYNTHETIC));
-            (!synthetic && hir::method_sig(db, *method).ret == Ty::BOOLEAN)
+            (!synthetic && is_boolean(db, &hir::method_sig(db, *method).ret))
                 .then_some(InvertBooleanKind::Method)?
         }
         Definition::Local(local) => {
             let result = hir::infer(db, local.body);
             let data = result.local(local.id);
-            if data.ty != Ty::BOOLEAN {
+            if !is_boolean(db, &data.ty) {
                 return None;
             }
             match data.kind {
@@ -168,65 +178,101 @@ pub(crate) fn target(
     Some((def, kind))
 }
 
-/// 记录的组件和规范构造器的形参跟访问器、构造器绑在一起；有覆写关系或可变参数的方法的形参，
-/// 调用点的实参对应不上。这些都不改写。
-fn unsupported(db: &dyn Db, def: &Definition, kind: InvertBooleanKind) -> Option<RefactorProblem> {
-    let in_record = |class| class_data(db, class).is_some_and(|d| d.kind == ClassKind::Record);
-    match (kind, def) {
-        (InvertBooleanKind::Field, Definition::Field(field)) if in_record(field.class) => {
-            Some(error(base_db::tr!(
-                "暂不支持记录的组件",
-                "Record components are not supported"
-            )))
-        }
-        (InvertBooleanKind::Parameter, Definition::Local(local)) => {
-            let hir::BodyId::Method(method) = local.body else {
-                return Some(error(base_db::tr!(
-                    "找不到形参所属的方法",
-                    "Cannot find the method of this parameter"
-                )));
-            };
-            if in_record(method.class) {
-                return Some(error(base_db::tr!(
-                    "暂不支持记录的构造器形参",
-                    "Record constructor parameters are not supported"
-                )));
-            }
-            if rename::method_family(db, method).len() > 1 {
-                return Some(error(base_db::tr!(
-                    "暂不支持覆写了别的方法或被覆写的方法的形参",
-                    "Parameters of overriding or overridden methods are not supported"
-                )));
-            }
-            if hir::method_sig(db, method).varargs {
-                return Some(error(base_db::tr!(
-                    "暂不支持可变参数方法的形参",
-                    "Parameters of varargs methods are not supported"
-                )));
-            }
-            None
-        }
-        (InvertBooleanKind::Method, Definition::Method(method)) => {
-            // lambda 和方法引用实现的函数式接口方法：它们的返回值改写不到
-            let functional = rename::method_family(db, *method)
-                .into_iter()
-                .any(|member| {
-                    hir::functional_method(
-                        db,
-                        hir::Platform::of_class(db, member.class),
-                        &hir::this_ty(db, member.class),
-                    )
-                    .is_some_and(|candidate| candidate.id == member)
-                });
-            functional.then(|| {
+fn is_boolean(db: &dyn Db, ty: &Ty) -> bool {
+    *ty == Ty::BOOLEAN || ty.unboxed(db) == Some(hir::PrimitiveType::Boolean)
+}
+
+fn declared_type(db: &dyn Db, def: &Definition) -> Option<Ty> {
+    Some(match def {
+        Definition::Field(field) => hir::field_ty(db, *field),
+        Definition::Method(method) => hir::method_sig(db, *method).ret.clone(),
+        Definition::Local(local) => hir::infer(db, local.body).local(local.id).ty.clone(),
+        _ => return None,
+    })
+}
+
+/// 有覆写关系的方法返回类型不同（`T get()`）时，别的实现返回的不是布尔值。
+fn unsupported(db: &dyn Db, def: &Definition) -> Option<RefactorProblem> {
+    let ty = declared_type(db, def)?;
+    match def {
+        Definition::Method(method) => rename::method_family(db, *method)
+            .into_iter()
+            .any(|member| hir::method_sig(db, member).ret != ty)
+            .then(|| {
                 error(base_db::tr!(
-                    "暂不支持函数式接口的方法：实现它的 lambda 和方法引用改写不了",
-                    "Methods of functional interfaces are not supported: lambdas and method references implementing them cannot be rewritten"
+                    "它覆写的方法返回的不是布尔值",
+                    "A method that it overrides, or that overrides it, returns another type"
+                ))
+            }),
+        // semadex: nothing is `null` before the first assignment.
+        Definition::Field(field) if ty != Ty::BOOLEAN => {
+            let source = def.source(db)?;
+            let root = base_db::parse(db, source.file).syntax_node();
+            let name = root.covering_element(source.focus_range);
+            let declarator = name.ancestors().find_map(ast::VariableDeclarator::cast)?;
+            let is_final = hir::field_flags(db, *field).is_some_and(|flags| flags.is_final());
+            (declarator.initializer().is_none() && !is_final).then(|| {
+                error(base_db::tr!(
+                    "字段在赋值之前是 `null`",
+                    "The field is `null` before it gets a value"
                 ))
             })
         }
         _ => None,
     }
+}
+
+/// 形参所属的方法、它的位置，以及与它有覆写关系的方法里同一位置的形参。
+fn parameter_family(
+    db: &dyn Db,
+    local: hir::LocalDef,
+) -> Result<Vec<(hir::MethodId, usize, hir::LocalDef)>, RefactorProblem> {
+    if hir::infer(db, local.body).local(local.id).kind != LocalKind::Param {
+        return Ok(Vec::new());
+    }
+    let hir::BodyId::Method(method) = local.body else {
+        return Err(error(base_db::tr!(
+            "找不到形参所属的方法",
+            "Cannot find the method of this parameter"
+        )));
+    };
+    let parameters = |method| -> Option<Vec<hir::LocalDef>> {
+        let body = hir::BodyId::Method(method);
+        let (_, node) = hir::body_syntax(db, body)?;
+        let list = node.children().find_map(ast::ParamList::cast)?;
+        let result = hir::infer(db, body);
+        list.params()
+            .map(|p| {
+                let id = result.local_at_decl(p.name()?.syntax().text_range())?;
+                Some(hir::LocalDef { body, id })
+            })
+            .collect()
+    };
+    let index = parameters(method)
+        .and_then(|all| all.iter().position(|p| *p == local))
+        .ok_or_else(|| {
+            // 匿名类、局部类里的方法的形参：调用点找不到
+            error(base_db::tr!(
+                "暂不支持匿名类或局部类里的方法的形参",
+                "Parameters of methods in anonymous or local classes are not supported"
+            ))
+        })?;
+    let mut family = Vec::new();
+    for member in rename::method_family(db, method) {
+        let parameter = parameters(member).and_then(|all| all.get(index).copied());
+        let same_type = parameter.is_some_and(|p| {
+            let declared = |p: hir::LocalDef| hir::infer(db, p.body).local(p.id).ty.clone();
+            declared(p) == declared(local)
+        });
+        let Some(parameter) = parameter.filter(|_| same_type) else {
+            return Err(error(base_db::tr!(
+                "有覆写关系的方法的形参不能改写",
+                "The parameter of a method that it overrides, or that overrides it, cannot be rewritten"
+            )));
+        };
+        family.push((member, index, parameter));
+    }
+    Ok(family)
 }
 
 /// 建议的新名字：`enabled` → `notEnabled`，`isReady` → `isNotReady`，反过来也一样。
@@ -304,6 +350,11 @@ impl FileEdits {
             // 读到的地方已经变成了 `!y`，取反正好抵消
             return read.clone();
         }
+        match expr.syntax().text().to_string().as_str() {
+            "Boolean.TRUE" => return "Boolean.FALSE".to_owned(),
+            "Boolean.FALSE" => return "Boolean.TRUE".to_owned(),
+            _ => {}
+        }
         match expr {
             ast::Expr::ParenExpr(paren) => {
                 if let Some(inner) = paren.expr() {
@@ -370,16 +421,227 @@ fn method_ref_problem(node: &SyntaxNode) -> RefactorProblem {
     ))
 }
 
+/// 属于 `owner` 自己（不在 lambda、匿名类、局部类里）的 `return` 的值。
+fn returned(body: &SyntaxNode, owner: &SyntaxNode) -> impl Iterator<Item = TextRange> {
+    let owner = owner.clone();
+    body.descendants()
+        .filter_map(ast::ReturnStmt::cast)
+        .filter(move |ret| {
+            let nearest = ret.syntax().ancestors().find(|n| {
+                matches!(
+                    n.kind(),
+                    SyntaxKind::METHOD_DECL | SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
+                )
+            });
+            nearest.as_ref() == Some(&owner)
+        })
+        .filter_map(|ret| Some(ret.expr()?.syntax().text_range()))
+}
+
 struct Inverter<'a> {
     db: &'a dyn Db,
-    new_name: &'a str,
+    new_name: String,
+    /// semadex: a `Boolean`, which must never be `null`
+    boxed: bool,
     files: FxHashMap<FileId, FileEdits>,
     /// 要取反的值：赋给符号的值、初始化式、返回值、实参
     values: Vec<(FileId, TextRange)>,
+    /// 读到符号的表达式
+    uses: Vec<(FileId, ast::Expr)>,
     problems: Vec<RefactorProblem>,
 }
 
 impl Inverter<'_> {
+    /// semadex: renames what is declared at `position` and turns its uses around.
+    fn rename(
+        &mut self,
+        position: FilePosition,
+        new_name: &str,
+    ) -> Result<(), Vec<RefactorProblem>> {
+        let renamed = rename::rename(self.db, position, new_name).map_err(|m| vec![error(m)])?;
+        self.new_name = new_name.to_owned();
+        for (file_id, edits) in &renamed.edits {
+            for edit in edits {
+                if edit
+                    .new_text
+                    .strip_suffix(new_name)
+                    .is_some_and(|qualifier| qualifier.ends_with('.'))
+                {
+                    self.problems.push(error(base_db::tr!(
+                        "已有的 `{new_name}` 会和新名字混淆，换一个名字",
+                        "`{new_name}` already names something else where the symbol is used; choose another name"
+                    )));
+                    continue;
+                }
+                if edit.new_text != new_name {
+                    // Lombok 访问器的调用点改成了别的访问器名
+                    self.problems.push(error(base_db::tr!(
+                        "暂不支持带有 Lombok 访问器的字段",
+                        "Fields with Lombok accessors are not supported"
+                    )));
+                    continue;
+                }
+                self.file(*file_id).insert(edit.range, new_name.to_owned());
+                self.classify(*file_id, edit.range);
+            }
+        }
+        Ok(())
+    }
+
+    /// semadex: what a record's constructor gets for a component, and what an accessor returns
+    /// that is written out.
+    fn collect_record(&mut self, field: hir::FieldId) {
+        let db = self.db;
+        let is_static = hir::field_flags(db, field).is_some_and(|flags| flags.is_static());
+        let Some(data) = class_data(db, field.class).filter(|d| d.kind == ClassKind::Record) else {
+            return;
+        };
+        if is_static {
+            return;
+        }
+        let components: Vec<hir::FieldId> = (0..data.fields.len() as u32)
+            .filter(|&idx| !data.fields[idx as usize].flags.is_static())
+            .map(|idx| hir::FieldId {
+                class: field.class,
+                idx,
+            })
+            .collect();
+        let types: Vec<Ty> = components.iter().map(|&f| hir::field_ty(db, f)).collect();
+        let Some(index) = components.iter().position(|f| *f == field) else {
+            return;
+        };
+        let name = Definition::Field(field).name(db);
+        for (idx, method) in data.methods.iter().enumerate() {
+            let id = hir::MethodId {
+                class: field.class,
+                idx: idx as u32,
+            };
+            if method.is_constructor && hir::method_sig(db, id).params == types {
+                self.collect_arguments(id, index);
+            }
+            let is_accessor = !method.is_constructor && method.params.is_empty();
+            if is_accessor && Some(method.name.to_string()) == name.as_ref().map(|n| n.to_string())
+            {
+                self.collect_returns(id);
+            }
+        }
+        for reference in find_references(db, &Definition::Class(field.class)) {
+            let root = &self.file(reference.file_id).root;
+            let element = root.covering_element(reference.range);
+            let pattern = element
+                .ancestors()
+                .find(|n| n.kind() == SyntaxKind::RECORD_PATTERN);
+            if let Some(pattern) = pattern {
+                self.problems.push(error(base_db::tr!(
+                    "记录模式 `{}` 不能改写",
+                    "The record pattern `{}` cannot be rewritten",
+                    pattern.text()
+                )));
+            }
+        }
+    }
+
+    /// semadex: the lambdas and method references that implement one of `family`.
+    fn functions(&self, family: &[hir::MethodId]) -> Vec<(FileId, ast::Expr)> {
+        let db = self.db;
+        let in_interface =
+            |m: &hir::MethodId| class_data(db, m.class).is_some_and(|data| data.is_interface());
+        let mut functions = Vec::new();
+        if !family.iter().any(in_interface) {
+            return functions;
+        }
+        let sema = Semantics::new(db);
+        for (_, source) in base_db::workspace(db).files(db).workspace_files() {
+            db.unwind_if_revision_cancelled();
+            let text = source.text(db);
+            if !text.contains("->") && !text.contains("::") {
+                continue;
+            }
+            let platform = hir::Platform::of_file(db, source);
+            let root = base_db::parse(db, source).syntax_node();
+            for expr in root.descendants().filter_map(ast::Expr::cast) {
+                if !matches!(expr, ast::Expr::LambdaExpr(_) | ast::Expr::MethodRef(_)) {
+                    continue;
+                }
+                let method = sema
+                    .type_of_expr(source, &expr)
+                    .and_then(|ty| hir::functional_method(db, platform, &ty));
+                if method.is_some_and(|method| family.contains(&method.id)) {
+                    functions.push((source.file_id(db), expr));
+                }
+            }
+        }
+        functions
+    }
+
+    fn refuse_functions(&mut self, family: &[hir::MethodId]) {
+        for (_, function) in self.functions(family) {
+            self.problems.push(error(base_db::tr!(
+                "实现这个方法的 `{}` 不能改写",
+                "`{}` implements the method and cannot be rewritten",
+                function.syntax().text()
+            )));
+        }
+    }
+
+    /// semadex: what the lambdas return that implement one of `family`.
+    fn collect_function_results(&mut self, family: &[hir::MethodId]) {
+        for (file_id, function) in self.functions(family) {
+            let ast::Expr::LambdaExpr(lambda) = &function else {
+                self.problems.push(method_ref_problem(function.syntax()));
+                continue;
+            };
+            let value = lambda
+                .syntax()
+                .children()
+                .filter_map(ast::Expr::cast)
+                .last();
+            let block = lambda.syntax().children().find_map(ast::Block::cast);
+            match (value, block) {
+                (_, Some(block)) => {
+                    let values = returned(block.syntax(), lambda.syntax());
+                    self.values.extend(values.map(|range| (file_id, range)));
+                }
+                (Some(value), None) => {
+                    self.values.push((file_id, value.syntax().text_range()));
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    /// semadex: a use of a `Boolean` that `!x` can't stand for.
+    fn needs_object(&self, file_id: FileId, usage: &ast::Expr) -> bool {
+        let mut outer = usage.syntax().clone();
+        let parent = loop {
+            match outer.parent() {
+                Some(parent) if parent.kind() == SyntaxKind::PAREN_EXPR => outer = parent,
+                Some(parent) => break parent,
+                None => return false,
+            }
+        };
+        match parent.kind() {
+            SyntaxKind::FIELD_ACCESS | SyntaxKind::METHOD_CALL | SyntaxKind::METHOD_REF => true,
+            SyntaxKind::SYNCHRONIZED_STMT | SyntaxKind::INSTANCEOF_EXPR => true,
+            SyntaxKind::BINARY_EXPR => {
+                let Some(source) = base_db::source_file(self.db, file_id) else {
+                    return true;
+                };
+                let sema = Semantics::new(self.db);
+                parent
+                    .children()
+                    .filter_map(ast::Expr::cast)
+                    .filter(|operand| *operand.syntax() != outer)
+                    .any(|operand| sema.type_of_expr(source, &operand) != Some(Ty::BOOLEAN))
+                    && ast::BinaryExpr::cast(parent).is_some_and(|binary| {
+                        let op = binary.op_token().map(|t| t.kind());
+                        matches!(op, Some(SyntaxKind::EQ_EQ | SyntaxKind::NEQ))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn file(&mut self, file_id: FileId) -> &mut FileEdits {
         let db = self.db;
         self.files.entry(file_id).or_insert_with(|| {
@@ -447,7 +709,19 @@ impl Inverter<'_> {
         if self.is_dropped(file_id, &usage) {
             return;
         }
-        self.read(file_id, &usage);
+        if self.boxed && self.needs_object(file_id, &usage) {
+            self.problems.push(error(base_db::tr!(
+                "`{}` 要用到 `Boolean` 对象，不能改写",
+                "`{}` needs the `Boolean` and cannot be rewritten",
+                usage
+                    .syntax()
+                    .parent()
+                    .unwrap_or(usage.syntax().clone())
+                    .text()
+            )));
+            return;
+        }
+        self.uses.push((file_id, usage));
     }
 
     fn is_dropped(&self, file_id: FileId, usage: &ast::Expr) -> bool {
@@ -539,47 +813,12 @@ impl Inverter<'_> {
         let Some(body) = decl.body() else {
             return;
         };
-        let owner = |ret: &ast::ReturnStmt| {
-            ret.syntax().ancestors().find(|n| {
-                matches!(
-                    n.kind(),
-                    SyntaxKind::METHOD_DECL | SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
-                )
-            })
-        };
-        let values: Vec<TextRange> = body
-            .syntax()
-            .descendants()
-            .filter_map(ast::ReturnStmt::cast)
-            .filter(|ret| owner(ret).is_some_and(|n| &n == decl.syntax()))
-            .filter_map(|ret| Some(ret.expr()?.syntax().text_range()))
-            .collect();
-        self.values
-            .extend(values.into_iter().map(|range| (file_id, range)));
+        let values = returned(body.syntax(), decl.syntax());
+        self.values.extend(values.map(|range| (file_id, range)));
     }
 
     /// 形参：每个调用点上对应位置的实参取反。
-    fn collect_arguments(&mut self, local: hir::LocalDef) {
-        let hir::BodyId::Method(method) = local.body else {
-            return;
-        };
-        let decl_range = hir::infer(self.db, local.body).local(local.id).decl_range;
-        let Some(index) = hir::body_syntax(self.db, local.body)
-            .and_then(|(_, node)| node.children().find_map(ast::ParamList::cast))
-            .and_then(|list| {
-                list.params().position(|p| {
-                    p.name()
-                        .is_some_and(|n| n.syntax().text_range() == decl_range)
-                })
-            })
-        else {
-            // 匿名类、局部类里的方法的形参：调用点找不到
-            self.problems.push(error(base_db::tr!(
-                "暂不支持匿名类或局部类里的方法的形参",
-                "Parameters of methods in anonymous or local classes are not supported"
-            )));
-            return;
-        };
+    fn collect_arguments(&mut self, method: hir::MethodId, index: usize) {
         for reference in find_references(self.db, &Definition::Method(method)) {
             let call = self
                 .file(reference.file_id)
@@ -613,14 +852,23 @@ impl Inverter<'_> {
         }
     }
 
-    fn finish(mut self) -> SourceChange {
+    fn finish(mut self) -> Result<SourceChange, RefactorProblem> {
         // 里面的值先算：外面的值取反时要用到里面已经改好的文本
         self.values
             .sort_by_key(|(file_id, range)| (range.len(), *file_id, range.start()));
         self.values.dedup();
-        let db = self.db;
+        let (db, boxed) = (self.db, self.boxed);
         let sema = Semantics::new(db);
+        // semadex: `new Door(true).open()` is read around a value.
+        let mut uses = std::mem::take(&mut self.uses);
+        uses.sort_by_key(|(_, usage)| usage.syntax().text_range().len());
+        let mut uses = uses.into_iter().peekable();
         for (file_id, range) in std::mem::take(&mut self.values) {
+            while let Some((file, usage)) =
+                uses.next_if(|(_, usage)| usage.syntax().text_range().len() <= range.len())
+            {
+                self.read(file, &usage);
+            }
             let source = base_db::source_file(db, file_id).expect("edited file exists");
             let file = self.file(file_id);
             // 单个名字的表达式和它的 `NameRef` 范围相同，要找的是表达式
@@ -633,8 +881,27 @@ impl Inverter<'_> {
             let Some(expr) = expr else {
                 continue;
             };
+            // semadex: `!x` fails for a `Boolean` that is `null`.
+            let is_constant = matches!(
+                expr.syntax().text().to_string().as_str(),
+                "Boolean.TRUE" | "Boolean.FALSE"
+            );
+            let is_own = file.reads.contains_key(&range);
+            if boxed && !is_constant && !is_own {
+                let ty = sema.type_of_expr(source, &expr);
+                if ty != Some(Ty::BOOLEAN) {
+                    return Err(error(base_db::tr!(
+                        "`{}` 可能是 `null`，不能取反",
+                        "`{}` can be `null`, which has no opposite",
+                        expr.syntax().text()
+                    )));
+                }
+            }
             let text = file.negated(&sema, source, &expr);
             file.insert(range, text);
+        }
+        for (file, usage) in uses {
+            self.read(file, &usage);
         }
         let mut edits: Vec<(FileId, Vec<TextEdit>)> = self
             .files
@@ -651,10 +918,10 @@ impl Inverter<'_> {
             })
             .collect();
         edits.sort_by_key(|(file_id, _)| *file_id);
-        SourceChange {
+        Ok(SourceChange {
             edits,
             file_renames: Vec::new(),
             file_creates: Vec::new(),
-        }
+        })
     }
 }
