@@ -7,6 +7,7 @@ mod api;
 mod api_diff;
 mod bugs;
 mod certainty;
+mod compare;
 mod compile;
 mod coverage;
 mod debug;

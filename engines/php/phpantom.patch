@@ -6998,6 +6998,22 @@ index 4bbb319..5a0c15a 100644
          let loader = self.resolved_class_loader(file_ctx);
          let Some(class) = loader(crate::class_lookup::Fqn::new(owner)) else {
              return false;
+diff --git a/src/diagnostics/collect.rs b/src/diagnostics/collect.rs
+index 369e276..be2fa6b 100644
+--- a/src/diagnostics/collect.rs
++++ b/src/diagnostics/collect.rs
+@@ -657,6 +657,11 @@ impl Backend {
+                 Framework::Laravel => is_laravel,
+                 Framework::StringKeys => has_string_keys,
+             };
++            // That pass is for the mismatches alone.
++            if crate::semadex::native_types_only() && !collector.name.starts_with("type_mismatch_")
++            {
++                continue;
++            }
+             // A partial pass runs these over the whole file separately.
+             if !runs || (collector.reads_every_body && targets.is_some()) {
+                 continue;
 diff --git a/src/diagnostics/delivery.rs b/src/diagnostics/delivery.rs
 index e02382a..a2f26e5 100644
 --- a/src/diagnostics/delivery.rs
@@ -7044,6 +7060,19 @@ index e02382a..a2f26e5 100644
                  let version_after = self.diag.version.load(Ordering::Acquire);
                  if version_before == version_after {
                      // No new edits during the sleep — proceed.
+diff --git a/src/diagnostics/incremental/mod.rs b/src/diagnostics/incremental/mod.rs
+index a5a68b8..14186bb 100644
+--- a/src/diagnostics/incremental/mod.rs
++++ b/src/diagnostics/incremental/mod.rs
+@@ -49,7 +49,7 @@
+ pub(crate) mod epoch;
+ pub(crate) mod region;
+ mod shift;
+-mod units;
++pub(crate) mod units;
+ 
+ #[cfg(test)]
+ mod tests;
 diff --git a/src/diagnostics/invalid_class_kind.rs b/src/diagnostics/invalid_class_kind.rs
 index a824dae..e1a80d2 100644
 --- a/src/diagnostics/invalid_class_kind.rs
@@ -9690,10 +9719,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..f4058ca
+index 0000000..bb7863c
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,226 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -9744,7 +9773,7 @@ index 0000000..f4058ca
 +    }
 +
 +    /// The class, trait or interface that declares the method which an object of `owner` has.
-+    pub(crate) fn declaring_class(
++    pub fn declaring_class(
 +        &self,
 +        owner: &str,
 +        method: &str,
@@ -9876,7 +9905,12 @@ index 0000000..f4058ca
 +    ) -> Vec<Diagnostic> {
 +        let mismatch =
 +            |d: &Diagnostic| matches!(&d.code, Some(Code::String(c)) if c.starts_with("type_mismatch_"));
-+        if !found.iter().any(|d| mismatch(d) && matters(d)) {
++        let at: Vec<u32> = found
++            .iter()
++            .filter(|d| mismatch(d) && matters(d))
++            .map(|d| crate::text_position::position_to_offset(content, d.range.start))
++            .collect();
++        if at.is_empty() {
 +            return Vec::new();
 +        }
 +        crate::util::catch_panic_unwind_safe("native_types", uri, None, || {
@@ -9894,7 +9928,21 @@ index 0000000..f4058ca
 +            NATIVE_TYPES_ONLY.set(true);
 +            let _reset = Reset;
 +            let mut out = Vec::new();
-+            self.collect_slow_diagnostics(uri, content, &mut out);
++            // The bodies that hold them are enough, if each is in one.
++            let mut units = crate::parser::with_parsed_program(content, "native_types", |p, _| {
++                crate::diagnostics::incremental::units::collect(p)
++            });
++            let holds = |u: &crate::diagnostics::incremental::units::DiagnosticUnit, at: u32| {
++                u.span.0 <= at && at < u.span.1
++            };
++            units.retain(|u| at.iter().any(|&at| holds(u, at)));
++            if at.iter().all(|&at| units.iter().any(|u| holds(u, at))) {
++                let spans: Vec<_> = units.iter().map(|u| u.span).collect();
++                let bodies: Vec<_> = units.iter().map(|u| u.body.0).collect();
++                self.collect_slow_diagnostics_in_region(uri, content, &spans, &bodies, &mut out);
++            } else {
++                self.collect_slow_diagnostics(uri, content, &mut out);
++            }
 +            out.retain(mismatch);
 +            out
 +        })

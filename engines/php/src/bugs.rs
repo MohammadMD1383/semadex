@@ -67,12 +67,12 @@ struct Finder<'a, 'arena> {
     this: Vec<This>,
 }
 
-fn text_of(b: &[u8]) -> Cow<'_, str> {
+pub fn text_of(b: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(b)
 }
 
 /// Without the parentheses around it.
-fn bare<'x, 'arena>(mut e: &'x Expression<'arena>) -> &'x Expression<'arena> {
+pub fn bare<'x, 'arena>(mut e: &'x Expression<'arena>) -> &'x Expression<'arena> {
     while let Expression::Parenthesized(p) = e {
         e = p.expression;
     }

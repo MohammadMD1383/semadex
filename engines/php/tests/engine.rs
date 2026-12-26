@@ -481,6 +481,75 @@ if (defined('MAYBE')) { echo MAYBE; }
     }
 }
 
+/// Marked lines are told; the others look alike and are right, or not certain.
+#[test]
+fn comparisons_that_types_settle_are_told() {
+    let text = r#"<?php
+namespace App;
+class Box { public ?Box $in = null; public Box $set; function self(): self { return $this; } function maybe(): ?Box { return null; }
+    /** @return Box */ function told() {} function fill(array &$a, $b) {} }
+trait Has { function has(): bool { return $this->own() === null; } function own(): int { return 1; } }
+function f(string $s, Box $b, ?Box $n, $any, int $i = null, array ...$rest) {
+    if (preg_match('/a/', $s) === true) {} // told
+    if (strpos($s, 'a') === null) {} // told
+    if (strpos($s, 'a') === false) {}
+    $b?->self(); // told
+    $b->self()?->self(); // told
+    $b->maybe()?->self();
+    $b->told()?->self();
+    $b->in?->self();
+    $b->set?->self(); // told
+    $n?->self();
+    $x = $b->self() ?? 1; // told
+    $x = $b->set ?? 1;
+    $i === null;
+    is_null($s); // told
+    is_null($any);
+    $s === 1; // told
+    $s == 1;
+    $rest === null; // told
+    (string) $any === 5; // told
+    $any . 'a' === null; // told
+}
+function g(array $list, Box $b, bool $c) {
+    if ($c) { $late = 1; }
+    $late === null;
+    $r = count($list);
+    $r === '1'; // told
+    foreach ($list as $r2) { $r2 = 1; $r2 === null; }
+    $m = 1;
+    preg_match('/a/', 'a', $m);
+    $m === null;
+    $k = 1;
+    $b->fill($k, $r);
+    $k === null;
+    $q = 1;
+    $use = function () use (&$q) { $q = null; };
+    $q === null;
+    $w = null;
+    while ($c) { if ($w === null) { $w = 1; } }
+    $v = 1; $v2 = &$v;
+    $v === null;
+    $u = 1; unset($u);
+    is_null($u);
+    ($y = count($list)) === null; // told
+    if ($c && ($z = count($list))) {}
+    $z === null;
+    $t = $c ? 1 : 2.5;
+    $t === 'a'; // told
+    $t === 1;
+}
+"#;
+    let mut e = Engine::new("settled", &[COMPOSER, ("src/a.php", text)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let items = r["items"].as_array().unwrap();
+    let told: std::collections::BTreeSet<u64> = items.iter().filter(|d| ["never_identical", "needless_null_check"].contains(&d["code"].as_str().unwrap_or(""))).map(|d| d["range"]["start"]["line"].as_u64().unwrap() + 1).collect();
+    let wanted: std::collections::BTreeSet<u64> = text.lines().zip(1..).filter(|(l, _)| l.ends_with("// told")).map(|(_, i)| i).collect();
+    assert_eq!(told, wanted, "{items:#?}");
+}
+
 #[test]
 fn a_member_leads_to_its_type() {
     let text = "<?php\nnamespace App;\nclass Place {}\nclass Own {\n    /** @var Place|null */\n    private $loose;\n    private ?Place $typed;\n    /** @return Place */\n    function told() {}\n    function got(): Place {}\n    private int $number;\n}\n";
