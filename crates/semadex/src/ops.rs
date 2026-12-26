@@ -72,11 +72,16 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
+    // Once it is renamed, the name is gone.
+    let before = (op == "rename").then(|| c.elsewhere()).flatten();
     let mut answer = c.answer(op);
     if let Ok(v) = &mut answer {
         name_projects(ws, v);
     }
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = before.into_iter().collect();
+    if matches!(op, "refs" | "impl" | "callers" | "subs") {
+        notes.extend(c.elsewhere());
+    }
     for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
         if !notes.contains(&note) {
             notes.push(note);
@@ -304,6 +309,26 @@ impl Call<'_> {
         s.open(&place.path)?;
         let p = json!({"textDocument": {"uri": text::uri(&place.path)}, "position": text::position(place.line, place.character)});
         Ok((s, place, p))
+    }
+
+    /// Where else the name may be used that is asked about: in projects of this repository with an engine of their own.
+    fn elsewhere(&self) -> Option<String> {
+        const MOST: usize = 5;
+        let (s, place, _) = self.at().ok().filter(|(_, p, _)| p.path.starts_with(&self.ws.root))?;
+        let content = session::read(&place.path).ok()?;
+        let name = text::word_at(&content, place.line, place.character).filter(|n| !n.is_empty())?;
+        // Nobody else sees what is local to a function.
+        let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&place.path)}})).ok()?;
+        fn has(tree: &Value, name: &str) -> bool {
+            tree.as_array().into_iter().flatten().any(|t| last_part(workspace::name_of(t)) == name || has(&t["children"], name))
+        }
+        if !has(&tree, name) {
+            return None;
+        }
+        let files = self.ws.in_dependents(&place.path, name);
+        let shown: Vec<String> = files.iter().take(MOST).map(|f| self.ws.shown(f)).collect();
+        let more = if files.len() > MOST { format!(" and {} more", files.len() - MOST) } else { String::new() };
+        (!files.is_empty()).then(|| format!("`{name}` also stands in {} of other projects here that use this one, which this doesn't cover: {}{more}", if files.len() == 1 { "a file".to_owned() } else { format!("{} files", files.len()) }, shown.join(", ")))
     }
 
     fn require(&self, s: &Session, provider: &str) -> Result<()> {

@@ -159,6 +159,36 @@ impl Workspace {
             .last()
     }
 
+    /// Files with a name in projects that another engine of the same kind has loaded or would load, and that depend on
+    /// the project of `file`. What is asked about that one doesn't cover them.
+    pub fn in_dependents(&self, file: &Path, name: &str) -> Vec<PathBuf> {
+        let Some(spec) = self.spec_for(file) else { return Vec::new() };
+        let own = self.engine_root(spec, file);
+        if own == self.root || !own.starts_with(&self.root) {
+            return Vec::new();
+        }
+        let of_root = |f: &Path| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| spec.roots.iter().any(|r| r == n));
+        let read = |f: &Path| std::fs::read_to_string(f).unwrap_or_default();
+        // It is known by its folder, as in `path = "../core"`, or by its name.
+        let named = regex_lite::Regex::new(r#"(?m)^\s*"?name"?\s*[:=]\s*["']([^"'\s]+)["']"#).expect("valid");
+        let mut names: Vec<String> = own.file_name().and_then(|n| n.to_str()).map(str::to_owned).into_iter().collect();
+        names.extend(spec.roots.iter().filter_map(|r| Some(named.captures(&read(&own.join(r)))?[1].to_owned())));
+        let mut dependents: Vec<PathBuf> = Vec::new();
+        for f in session::walk(&self.root, of_root) {
+            let root = self.engine_root(spec, &f);
+            if root != own && !dependents.contains(&root) && names.iter().any(|n| read(&f).lines().any(|l| text::find_word(l, n).is_some())) {
+                dependents.push(root);
+            }
+        }
+        if dependents.is_empty() {
+            return Vec::new();
+        }
+        let code = |f: &Path| self.handles(spec, f) && !of_root(f) && dependents.iter().any(|d| f.starts_with(d));
+        let mut found = self.files_where(code);
+        found.retain(|f| read(f).lines().any(|l| text::find_word(l, name).is_some()));
+        found
+    }
+
     /// The folder of the innermost project that a file of this workspace belongs to, such as a package of a
     /// monorepo or a module of Gradle; `.` for the root.
     pub fn project_of(&self, file: &Path) -> Option<String> {

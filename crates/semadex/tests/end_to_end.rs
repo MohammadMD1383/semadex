@@ -1093,3 +1093,24 @@ fn a_task_that_hangs_can_be_stopped_and_shows_what_it_printed() {
     assert!(code == 1 && out.starts_with("test one\nhang was stopped, since its time was over, in "), "{out}");
     assert!(begin.elapsed().as_secs() < 20);
 }
+
+#[test]
+fn an_answer_names_the_files_of_other_projects_that_it_does_not_cover() {
+    let p = Project::new();
+    std::fs::remove_file(p.root.join("toy.root")).unwrap();
+    for dir in ["core", "app", "alone"] {
+        std::fs::create_dir(p.root.join(dir)).unwrap();
+        p.write(&format!("{dir}/u.toy"), "use thing\n");
+    }
+    p.write("core/toy.root", "name = \"the-core\"\n");
+    p.write("core/a.toy", "def thing\n");
+    p.write("app/toy.root", "needs ../core\n");
+    p.write("alone/toy.root", "");
+    let note = "note: `thing` also stands in a file of other projects here that use this one, which this doesn't cover: app/u.toy\n";
+    let refs = p.ok(&["refs", "core/a.toy:1:thing"]);
+    assert!(refs.starts_with("core/u.toy\n  1:5  use thing\n") && refs.ends_with(note), "{refs}");
+    let renamed = p.ok(&["rename", "core/a.toy:1:thing", "other", "--apply"]);
+    assert!(renamed.contains("changed core/u.toy") && renamed.ends_with(note), "{renamed}");
+    // What nobody uses, and what has no such project beside it, needs no word.
+    assert!(!p.ok(&["refs", "core/a.toy:1:other"]).contains("note"));
+}
