@@ -5,9 +5,10 @@ use super::source_map::{normal, percent};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-/// Commands that mean a browser. `browser` is any of them.
-const NAMES: [&str; 11] =
-    ["browser", "google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "chrome-headless-shell", "msedge", "microsoft-edge", "brave-browser", "brave"];
+/// Commands that mean a browser. `browser` is any of them. The last four are inside applications of macOS.
+const NAMES: [&str; 15] =
+    ["browser", "google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "chrome-headless-shell", "msedge", "microsoft-edge", "brave-browser", "brave",
+     "Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"];
 
 /// In folders of their own: Playwright's, Puppeteer's, and those of macOS.
 const IN_CACHE: [&str; 5] = ["chrome-linux64/chrome", "chrome-linux/chrome", "Chromium.app/Contents/MacOS/Chromium", "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome"];

@@ -81,7 +81,8 @@ attach = {{ process = "{{pid}}", folder = "{{cwd}}" }}
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_semadex"));
-        let base = self.dir.path();
+        // On macOS the folder for temporary files is behind a link.
+        let base = self.dir.path().canonicalize().unwrap();
         c.args(args).current_dir(&self.root);
         c.env("SEMADEX_PLUGIN_PATH", base.join("plugins")).env("XDG_RUNTIME_DIR", base.join("run"));
         c.env("XDG_DATA_HOME", base.join("none")).env("XDG_CACHE_HOME", base.join("cache"));
@@ -571,7 +572,7 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
     let (_, list) = run(&["plugin", "list"]);
     assert!(list.contains(&format!("go 2  Go: go  {}\n", to.display())), "{list}");
     // A folder replaces it, and what doesn't work leaves it alone.
-    sh("sed -i 's/version=\"2\"/version=\"3\"/' new/go/plugin.toml");
+    sh("sed 's/version=\"2\"/version=\"3\"/' new/go/plugin.toml > changed; mv changed new/go/plugin.toml");
     assert!(run(&["plugin", "install", "../new/go"]).1.starts_with("installed go 3, was 2 in "));
     sh(&format!("echo more >> release/{archive}; rm new/go/bin/e"));
     let (code, out) = run(&["plugin", "install", "go"]);
