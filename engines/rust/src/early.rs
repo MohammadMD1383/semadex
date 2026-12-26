@@ -114,7 +114,7 @@ fn built(line: &str) -> Option<String> {
 }
 
 /// `shop::cart` of `src/cart.rs`, as far as the file's place tells.
-fn module_of(file: &Path, targets: &[cargo::Target]) -> String {
+pub fn module_of(file: &Path, targets: &[cargo::Target]) -> String {
     let near = |t: &&cargo::Target| t.root == file || t.kind != "custom-build" && t.root.parent().is_some_and(|d| file.starts_with(d));
     let depth = |t: &&cargo::Target| (t.root == file, t.root.components().count(), t.kind == "lib");
     let Some(t) = targets.iter().filter(near).max_by_key(depth) else { return String::new() };

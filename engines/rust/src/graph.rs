@@ -1,6 +1,8 @@
 //! What uses what in a project, for questions about all of it: code that nothing uses, and tests that a change
 //! can affect. The items come from the files, and what a name means from ridx's index.
 
+mod modules;
+
 use crate::{Engine, LIMIT, cargo, child::Answer, coverage, failure, moving, text};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -80,6 +82,8 @@ pub struct Graph {
     uses: Vec<BTreeSet<usize>>,
     /// The same by name only, where the index has no answer.
     perhaps: Vec<BTreeSet<usize>>,
+    /// How often an item names another as the index knows it, and the first line.
+    words: BTreeMap<(usize, usize), (usize, u32)>,
     targets: Vec<cargo::Target>,
     unread: Vec<PathBuf>,
 }
@@ -381,6 +385,7 @@ impl Graph {
         let mut g = Graph {
             uses: vec![BTreeSet::new(); nodes.len()],
             perhaps: vec![BTreeSet::new(); nodes.len()],
+            words: BTreeMap::new(),
             files,
             nodes,
             targets: cargo::targets(root),
@@ -452,6 +457,10 @@ impl Graph {
                 };
                 for to in to.into_iter().filter(|to| *to != from) {
                     self.uses[from].insert(to);
+                    if d.is_array() {
+                        let seen = self.words.entry((from, to)).or_insert((0, w.at.0));
+                        *seen = (seen.0 + 1, seen.1.min(w.at.0));
+                    }
                     if self.nodes[from].kind == Kind::Impl && self.nodes[to].kind != Kind::Impl {
                         // Named in the head of an `impl`: that belongs to the type and to the trait.
                         self.uses[to].insert(from);
@@ -589,7 +598,9 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     while let Some(a) = all.next() {
         match *a {
             "--public" if unused => public = true,
-            "--since" if !unused => since = Some(all.next().ok_or_else(|| failure("`--since` needs a commit, such as HEAD"))?.to_string()),
+            "--since" if p["task"] == "affected-tests" => {
+                since = Some(all.next().ok_or_else(|| failure("`--since` needs a commit, such as HEAD"))?.to_string())
+            }
             "--json" | "--yaml" => return Err(failure(format!("`{a}` goes before the task: `semadex {a} run ..`"))),
             a if a.starts_with("--") => return Err(failure(format!("no option `{a}`"))),
             a => {
@@ -609,6 +620,9 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     let g = Graph::of(e, &w.root)?;
     for f in &g.unread {
         e.left_out(&format!("{} could not be read", shown(e, f)));
+    }
+    if p["task"] == "dependencies" {
+        return Ok(g.dependencies(e, &w.root, &paths));
     }
     if unused { Ok(g.unused(e, &w.root, &paths, public)) } else { g.affected(e, &w.root, &paths, since.as_deref()) }
 }

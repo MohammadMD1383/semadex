@@ -667,6 +667,41 @@ fn a_profile_names_what_takes_the_time() {
 }
 
 #[test]
+fn packages_and_modules_that_use_each_other_are_listed() {
+    let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{more}");
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"base\"]\nresolver = \"3\"\n"),
+        ("app/Cargo.toml", &package("app", "[dependencies]\nbase = { path = \"../base\" }\n")),
+        ("app/src/main.rs", "fn main() {\n    println!(\"{}\", base::order::total());\n}\n"),
+        ("base/Cargo.toml", &package("base", "")),
+        ("base/src/lib.rs", "pub mod order;\npub mod price;\npub mod tax;\n"),
+        (
+            "base/src/order.rs",
+            "mod line;\npub fn total() -> u32 {\n    line::one() + crate::price::of(1)\n}\npub fn count() -> u32 {\n    1\n}\n",
+        ),
+        ("base/src/order/line.rs", "pub fn one() -> u32 {\n    super::count()\n}\n"),
+        ("base/src/price.rs", "pub fn of(n: u32) -> u32 {\n    n * crate::order::count() + crate::tax::RATE\n}\n"),
+        ("base/src/tax.rs", "pub const RATE: u32 = 2;\n#[test]\nfn rate() {\n    assert!(crate::price::of(1) > RATE);\n}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let mut run =
+        |args: &[&str]| e.answer("semadex/task", json!({"task": "dependencies", "args": args, "cwd": cwd}))["result"]["data"].take();
+    let a = run(&[]);
+    assert_eq!(
+        a["packages"],
+        json!([{"from": "app", "to": "base", "uses": 1, "file": "app/src/main.rs", "line": 2, "only_tests": false}]),
+        "{a}"
+    );
+    // Neither a module with one inside of it, nor what only a test does.
+    let circle =
+        json!([{"in": "base", "members": ["base::order", "base::price"], "places": ["base/src/order.rs:3", "base/src/price.rs:2"]}]);
+    assert_eq!(a["circles"], circle, "{a}");
+    let a = run(&["base/src/tax.rs"]);
+    assert_eq!((&a["uses"][0]["to"], &a["uses"][0]["only_tests"]), (&json!("base::price"), &json!(true)), "{a}");
+    assert_eq!((&a["used_by"][0]["to"], &a["circles"]), (&json!("base::price"), &json!([])), "{a}");
+}
+
+#[test]
 fn unused_code_and_affected_tests_are_found() {
     let mut e = Engine::on(&[
         (

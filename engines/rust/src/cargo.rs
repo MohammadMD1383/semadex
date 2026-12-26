@@ -539,6 +539,27 @@ pub fn targets(root: &Path) -> Vec<Target> {
     out
 }
 
+/// The packages of a workspace, by name, that each of them can use: directly, or through what others hand on.
+/// First those of its program and library, then with those of its tests.
+pub fn within_reach(root: &Path) -> HashMap<String, [HashSet<String>; 2]> {
+    let all = packages(root);
+    let next = |name: &str, tests: bool| -> Vec<String> {
+        let of = all.iter().filter(|p| p["name"] == name).flat_map(|p| p["dependencies"].as_array().into_iter().flatten());
+        of.filter(|d| tests || d["kind"] != "dev").filter_map(|d| Some(d["name"].as_str()?.to_owned())).collect()
+    };
+    let reach = |name: &str, tests: bool| {
+        let (mut seen, mut open) = (HashSet::new(), next(name, tests));
+        while let Some(n) = open.pop() {
+            if seen.insert(n.clone()) {
+                // The tests of others are not part of them.
+                open.extend(next(&n, false));
+            }
+        }
+        seen
+    };
+    all.iter().filter_map(|p| p["name"].as_str()).map(|n| (n.to_owned(), [reach(n, false), reach(n, true)])).collect()
+}
+
 pub struct Workspace {
     pub root: PathBuf,
     last: Mutex<Option<(u64, Instant, Arc<Report>)>>,

@@ -160,6 +160,11 @@ engine = "rust"
 about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
 
 [[task]]
+name = "dependencies"
+engine = "rust"
+about = "[PATH..]: which packages use which and modules that need each other; for a file or folder what it uses and what uses it"
+
+[[task]]
 name = "unused"
 engine = "rust"
 about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what libraries offer too"

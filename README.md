@@ -413,6 +413,10 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
   use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
   and through programs that a test starts.
+- `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
+  each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
+  inside of it may use each other, and what only tests use makes no circle. Code of the bodies of `macro_rules!` counts
+  only where the index can tell what a name means.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`

@@ -421,7 +421,9 @@ impl Engine {
             "semadex/expandMacro" => return self.expand(&p),
             "semadex/newErrors" => return self.new_errors(&p),
             "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
-            "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests")) => return graph::run(self, &p),
+            "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests" | "dependencies")) => {
+                return graph::run(self, &p);
+            }
             "semadex/task" if p["task"] == "audit" => return audit::run(self, &p),
             "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
