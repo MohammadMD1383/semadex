@@ -214,6 +214,9 @@ fn moved(db: &ProjectDatabase, file: File, range: TextRange, to: &str, types_apa
     let to_path = target(db, &roots, from_path, to)?;
     let from = module_at(&roots, from_path).ok_or_else(|| format!("Python can't import {from_path} by a name"))?;
     let into = module_at(&roots, &to_path).ok_or_else(|| format!("Python can't import {to_path} by a name"))?;
+    if to_path.file_name() == Some("__main__.py") {
+        return Err(format!("{to_path} runs when something is imported from it"));
+    }
     if from == into {
         return Err(format!("it is in {from} already"));
     }
@@ -274,7 +277,8 @@ fn moved(db: &ProjectDatabase, file: File, range: TextRange, to: &str, types_apa
                 return Err(format!("{}: `{n}` gets other values while the program runs, and a copy in {into} would not follow", s.place(f.range.start())));
             }
             let is_relative = own_style_is_relative;
-            vec![Import { module: from.clone(), name: Some(n.to_string()), alias: None, is_relative, for_types: false, range: TextRange::default(), n: 0 }]
+            let for_types = body.iter().filter(|b| scopes::bound(std::slice::from_ref(b)).iter().any(|(x, _)| x == n)).all(|b| is_type_checking(b).is_some());
+            vec![Import { module: from.clone(), name: Some(n.to_string()), alias: None, is_relative, for_types, range: TextRange::default(), n: 0 }]
         };
         for mut w in wanted {
             // `from basket import f`, on the way into `basket`.

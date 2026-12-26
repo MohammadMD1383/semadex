@@ -1,9 +1,10 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, lint, relocate, text};
+use crate::{check, lint, relocate, signature, text};
 use ruff_db::files::File;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
+use ty_server::extension::Context;
 
 /// `textDocument/codeAction`.
 pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
@@ -24,7 +25,7 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
     }
     if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
         let range = text::offsets(db, file, &params["range"]);
-        let offers = [relocate::offer(db, file, range)];
+        let offers = [signature::offer(db, file, range), relocate::offer(db, file, range)];
         out.extend(offers.into_iter().flatten().map(|o| o.action(uri, &params["range"])));
     }
     // Asked for by name only: the core has a command for it.
@@ -57,19 +58,23 @@ impl Offer {
 }
 
 /// `codeAction/resolve`: does what an offer promised.
-pub fn resolved(projects: &[ProjectDatabase], mut action: Value) -> Result<Value, String> {
+pub fn resolved(context: &Context, mut action: Value) -> Result<Value, String> {
     if action.get("edit").is_some() {
         return Ok(action);
     }
     let data = action["data"].clone();
     let uri = data["uri"].as_str().unwrap_or("");
-    let (db, file) = text::find(projects, uri).ok_or_else(|| format!("{uri} can't be read"))?;
+    let (db, file) = text::find(context.projects, uri).ok_or_else(|| format!("{uri} can't be read"))?;
     let range = text::offsets(db, file, &data["range"]);
     let name = data["newName"].as_str().unwrap_or("").trim();
-    let change = salsa::attach(db, || match data["what"].as_str() {
-        Some(relocate::WHAT) => relocate::done(db, file, range, name),
+    let (change, note) = salsa::attach(db, || match data["what"].as_str() {
+        Some(relocate::WHAT) => Ok((relocate::done(db, file, range, name)?, None)),
+        Some(signature::WHAT) => signature::done(db, file, range, name),
         _ => Err("this is not offered here any more".to_string()),
     })?;
+    if let Some(note) = note {
+        context.notify("semadex/note", json!({"message": note}));
+    }
     action["edit"] = change.into_edit(db);
     Ok(action)
 }

@@ -37,7 +37,7 @@ pub struct Module {
     name: String,
     place: String,
     steps: Vec<Step>,
-    /// Has `__getattr__`, or fills itself in ways that can't be followed.
+    /// Fills itself in ways that can't be followed.
     is_dynamic: bool,
 }
 
@@ -56,7 +56,6 @@ pub fn read(name: &str, place: &str, is_init: bool, text: &str) -> Module {
     let mut r = Reader { package: package_of(name, is_init), text, steps: vec![], soft: 0, reads_annotations: true, calls_globals: false };
     r.visit_body(body);
     let fills_itself = |s: &Step| match &s.what {
-        Do::Bind(n) => n == "__getattr__",
         Do::Read(parts) => parts.len() == 2 && parts[0] == "sys" && parts[1] == "modules",
         _ => false,
     };
@@ -308,7 +307,7 @@ impl Run<'_> {
     }
 
     fn is_unfinished(&self, m: usize) -> bool {
-        self.loading.contains(&m) && !self.p.modules[m].is_dynamic
+        self.loading.contains(&m) && !self.p.modules[m].is_dynamic && !self.names.get(&m).is_some_and(|n| n.contains_key("__getattr__"))
     }
 
     fn step(&mut self, m: usize, s: &Step) -> Result<(), String> {

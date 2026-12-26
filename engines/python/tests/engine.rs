@@ -499,6 +499,48 @@ fn a_move_that_would_break_code_is_refused() {
     assert!(why.contains("can't import"), "{why}");
 }
 
+/// The one file of a project after its signature changed.
+fn signed(name: &str, code: &str, to: &str) -> Result<String, String> {
+    refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "signature", to).map(|m| m["a.py"].clone())
+}
+
+#[test]
+fn a_signature_changes_with_its_calls() {
+    let now = signed("s1", "def |f(a, b=2, *, c=3): return a, b, c\n\nf(1)\nf(1, 5)\nf(f(1, 2), b=f(3))\nf(b=1, a=2, c=4)\nf(\n    1,\n    2,\n    c=(yield),\n)\n", "b, a, new: int = 7, *, c=3");
+    assert_eq!(now.unwrap(), "def f(b, a, new: int = 7, *, c=3): return a, b, c\n\nf(2, 1)\nf(5, 1)\nf(f(2, 3), f(2, 1))\nf(b=1, a=2, c=4)\nf(\n    2,\n    1,\n    c=(yield),\n)\n".replace("f(f(2, 3), f(2, 1))", "f(a=f(2, 1), b=f(2, 3))"));
+    let now = signed("s2", "def |f(a, b): return b\n\nf(1, 2)\nf(*[1], b=2)\n", "n=0, b");
+    assert!(now.unwrap_err().contains("a.py:4: `*[1]` gives several"));
+    let now = signed("s3", "def |f(a, b, *more, k, **kw): return b, more, kw\n\nf(1, 2, 3, k=1, z=2)\nf(1, 2, *[4], k=1, **{})\n", "n=0, b, *more, k, **kw -> int");
+    assert!(now.unwrap_err().contains("`**` may give"));
+    let now = signed("s4", "def |f(a, b, *more, k): return b, more\n\nf(1, 2, 3, k=1)\nf((x for x in []), 2, *[4], k=1)\n", "b, a: int, *more, k -> int");
+    assert_eq!(now.unwrap_err().contains("used"), false);
+}
+
+#[test]
+fn a_signature_changes_in_overrides_and_constructors() {
+    let code = "class A:\n    def |go(self, x, y): return x\n\nclass B(A):\n    def go(self, first, y, z=1): return super().go(first, y)\n\nclass C(A):\n    def go(self, *args): return super().go(*args)\n\ndef use(b: B, c: C, u):\n    b.go(1, 2)\n    c.go(1, y=2)\n    A.go(b, 1, 2)\n    u.go(1, 2)\n";
+    let now = signed("o1", code, "y, x").unwrap_err();
+    assert!(now.contains("a.py:8: `*args` gives several"), "{now}");
+    let code = code.replace("super().go(*args)", "None");
+    assert_eq!(signed("o2", &code, "y, x").unwrap(), "class A:\n    def go(self, y, x): return x\n\nclass B(A):\n    def go(self, y, first, z=1): return super().go(y, first)\n\nclass C(A):\n    def go(self, *args): return None\n\ndef use(b: B, c: C, u):\n    b.go(2, 1)\n    c.go(2, 1)\n    A.go(b, 2, 1)\n    u.go(1, 2)\n".replace("c.go(2, 1)", "c.go(x=1, y=2)"));
+    let code = "class A:\n    def |__init__(self, x, y=1): self.x = x\n\n    @classmethod\n    def make(cls): return cls(1)\n\nclass B(A): ...\n\nclass C(A):\n    def __init__(self): super().__init__(1, 2)\n\nA(1), B(1, 2), C(), isinstance(1, A)\n";
+    assert_eq!(signed("o3", code, "size=0, x").unwrap(), "class A:\n    def __init__(self, size, x): self.x = x\n\n    @classmethod\n    def make(cls): return cls(0, 1)\n\nclass B(A): ...\n\nclass C(A):\n    def __init__(self): super().__init__(0, 1)\n\nA(0, 1), B(0, 1), C(), isinstance(1, A)\n");
+}
+
+#[test]
+fn a_signature_that_others_rely_on_is_refused() {
+    let refused = |name: &str, code: &str, to: &str| signed(name, code, to).unwrap_err();
+    let why = refused("r1", "def |f(a): return a\n\nmap(f, [1])\n", "a, b");
+    assert!(why.contains("a.py:3: `f` is not called there but handed on"), "{why}");
+    assert!(signed("r2", "def |f(a): return a\n\nmap(f, [1])\n", "a, b=1").is_ok());
+    let why = refused("r3", "import json\nclass E(json.JSONEncoder):\n    def |default(self, o): return 1\n", "o, more");
+    assert!(why.contains("is not part of the project"), "{why}");
+    let why = refused("r4", "def |f(a, b): return a\n", "b");
+    assert!(why.contains("a.py:1: `a` is still used"), "{why}");
+    let why = refused("r5", "def |f(a): return a\n\nf(1)\n", "a, b");
+    assert!(why.contains("what should be passed for `b`"), "{why}");
+}
+
 fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
     let uri = e.uri(path);
     let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));

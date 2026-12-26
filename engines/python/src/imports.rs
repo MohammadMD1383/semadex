@@ -204,6 +204,8 @@ struct Rewriter<'a, 'db> {
     needed: BTreeSet<String>,
     /// Modules that code still reaches through a plain import.
     used: BTreeSet<String>,
+    /// What plain imports named before the change and don't any more.
+    lost: Vec<String>,
     /// Imported names that change: old to new.
     renamed: FxHashMap<String, String>,
     /// Plain imports that keep their name with `as`.
@@ -230,6 +232,7 @@ pub fn rewrite(s: &Source, moved: &Moved, before: &str, after: &str, was_init: b
         plain: BTreeSet::new(),
         needed: BTreeSet::new(),
         used: BTreeSet::new(),
+        lost: vec![],
         renamed: FxHashMap::default(),
         kept: FxHashSet::default(),
         bindings: bindings(s.body()),
@@ -295,6 +298,7 @@ impl Rewriter<'_, '_> {
             }
             self.edits.push((a.name.range(), new.clone()));
             self.plain.insert(new.clone());
+            self.lost.push(name.to_string());
         }
         Ok(())
     }
@@ -392,7 +396,8 @@ impl Rewriter<'_, '_> {
     fn missing_imports(&mut self) -> Result<(), String> {
         let gives = |plain: &BTreeSet<String>, name: &str| plain.iter().any(|p| p == name || p.starts_with(&format!("{name}.")));
         let mut lines: Vec<String> = Vec::new();
-        for m in self.needed.iter().chain(&self.used) {
+        let was_given = |m: &&String| self.lost.iter().any(|l| l == *m || l.starts_with(&format!("{m}.")));
+        for m in self.needed.iter().chain(self.used.iter().filter(was_given)) {
             if !gives(&self.plain, m) {
                 if self.bindings.made.contains(top(m)) {
                     return Err(format!("{}: `import {m}` would take the name `{}`, which means something else there", self.s.place(TextSize::new(0)), top(m)));

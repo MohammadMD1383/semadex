@@ -16,6 +16,7 @@ mod moving;
 mod relocate;
 mod run;
 mod scopes;
+mod signature;
 mod symbols;
 mod text;
 
@@ -81,7 +82,7 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         "workspace/diagnostic" => return Ok(everything(projects, &params)),
         "workspace/symbol" => return Ok(symbols::search(projects, params["query"].as_str().unwrap_or(""))),
         "workspace/willRenameFiles" => return moving::files(projects, &params).map_err(refuse),
-        "codeAction/resolve" => return actions::resolved(projects, params).map_err(refuse),
+        "codeAction/resolve" => return actions::resolved(context, params).map_err(refuse),
         "workspaceSymbol/resolve" => return Ok(symbols::resolve(projects, params)),
         _ => {}
     }
