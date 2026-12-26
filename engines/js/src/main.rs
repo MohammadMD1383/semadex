@@ -17,6 +17,7 @@ mod heritage;
 mod libraries;
 mod moves;
 mod outline;
+mod packages;
 mod pnp;
 mod projects;
 mod refactor;
