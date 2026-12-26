@@ -52,6 +52,9 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}", s(v, "path"));
             }
             outline(&v["symbols"], 0, &mut o);
+            if let Some(total) = v["declarations"].as_u64() {
+                let _ = writeln!(o, "not all of the {total} declarations; `{}#NAME` shows what is in one, --limit 0 all", s(v, "path"));
+            }
             for t in v["inherited"].as_array().into_iter().flatten() {
                 let _ = writeln!(o, "{}", s(t, "path"));
                 outline(&t["symbols"], 0, &mut o);

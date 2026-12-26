@@ -189,6 +189,12 @@ fn line_of(pos: &Value) -> u64 {
 /// From here on an outline leaves out what functions have inside.
 const OUTLINE_LIMIT: usize = 100;
 
+/// More than this is only shown when asked for.
+const OUTLINE_MOST: usize = 300;
+
+/// Members are left out as long as this many declarations stay.
+const OUTLINE_LEAST: usize = 20;
+
 const KINDS: [&str; 26] = [
     "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum",
     "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key",
@@ -417,6 +423,44 @@ impl Call<'_> {
         fn count(v: &[Value]) -> usize {
             v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| count(c))).sum()
         }
+        fn depth(v: &[Value]) -> usize {
+            v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| depth(c))).max().unwrap_or(0)
+        }
+        /// How many there are down to a depth.
+        fn at_depth(v: &[Value], to: usize) -> usize {
+            if to == 0 { 0 } else { v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| at_depth(c, to - 1))).sum() }
+        }
+        /// Leaves only the number of what is deeper.
+        fn close(v: &mut [Value], to: usize) {
+            for s in v {
+                let Some(inner) = s.get_mut("children").and_then(Value::as_array_mut) else { continue };
+                if to > 1 {
+                    close(inner, to - 1);
+                } else {
+                    s["inside"] = json!(count(inner));
+                    s.as_object_mut().map(|o| o.remove("children"));
+                }
+            }
+        }
+        /// Keeps the first `left`.
+        fn cut(v: &mut Vec<Value>, left: &mut usize) {
+            let mut kept = 0;
+            for s in v.iter_mut() {
+                if *left == 0 {
+                    break;
+                }
+                (*left, kept) = (*left - 1, kept + 1);
+                if let Some(inner) = s.get_mut("children").and_then(Value::as_array_mut) {
+                    let all = count(inner);
+                    cut(inner, left);
+                    let gone = all - count(inner);
+                    if gone > 0 {
+                        s["inside"] = json!(gone);
+                    }
+                }
+            }
+            v.truncate(kept);
+        }
         fn fold(v: &mut Value) {
             let holds_members =
                 ["class", "interface", "enum", "struct", "object", "module", "namespace", "package", "type", "file"];
@@ -437,7 +481,24 @@ impl Call<'_> {
                 (_, all) => all.iter_mut().for_each(fold),
             }
         }
-        Ok(json!({"path": self.ws.shown(path), "symbols": symbols}))
+        // Of a file as long as a book, members go too.
+        let most = self.limit().max(OUTLINE_MOST);
+        let total = count(&symbols);
+        while count(&symbols) > most {
+            let deepest = depth(&symbols);
+            if deepest < 2 || at_depth(&symbols, deepest - 1) < OUTLINE_LEAST {
+                break;
+            }
+            close(&mut symbols, deepest - 1);
+        }
+        // Or one type has nearly all of them.
+        let mut left = most;
+        cut(&mut symbols, &mut left);
+        let mut answer = json!({"path": self.ws.shown(path), "symbols": symbols});
+        if count(answer["symbols"].as_array().map_or(&[], Vec::as_slice)) < total {
+            answer["declarations"] = json!(total);
+        }
+        Ok(answer)
     }
 
     fn search(&self) -> Result<Value> {
@@ -689,6 +750,10 @@ impl Call<'_> {
     /// What to say of a symbol with an empty answer, or that there is no symbol: a place that is off by a line would
     /// else look like code that nobody uses.
     fn nothing(&self, about: String) -> String {
+        // A name that was found is one.
+        if self.str("at").and_then(|a| a.rsplit(':').next()).is_none_or(|last| last.parse::<usize>().is_err()) {
+            return about;
+        }
         let Ok((s, place, p)) = self.at() else { return about };
         let asked = |provider: &str, method: &str| s.client.supports(provider) && s.query(method, p.clone()).is_ok_and(|v| !empty(&v));
         if !s.client.supports("definitionProvider") || asked("definitionProvider", "textDocument/definition") || asked("hoverProvider", "textDocument/hover") {

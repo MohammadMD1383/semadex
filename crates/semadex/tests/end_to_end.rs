@@ -1133,3 +1133,13 @@ fn a_place_without_a_symbol_is_no_unused_symbol() {
     assert_eq!(p.run(&["refs", "a.toy:1:lonely"]).2, "`a.toy:1:lonely` is not used\n");
     assert_eq!(p.run(&["refs", "a.toy:2:1"]).2, "the engine knows no symbol at `a.toy:2:1`, an empty line\n");
 }
+
+#[test]
+fn an_outline_of_very_many_declarations_stops() {
+    let p = Project::new();
+    p.write("a.toy", &(0..400).map(|i| format!("def f{i}\n")).collect::<String>());
+    let short = p.ok(&["outline", "a.toy"]);
+    assert_eq!(short.lines().count(), 301);
+    assert!(short.ends_with("not all of the 400 declarations; `a.toy#NAME` shows what is in one, --limit 0 all\n"), "{short}");
+    assert_eq!(p.ok(&["outline", "a.toy", "--limit", "0"]).lines().count(), 400);
+}
