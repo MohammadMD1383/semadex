@@ -2057,8 +2057,9 @@ impl GlobalState {
                 let Ok(rest) = path.strip_prefix(&old) else {
                     continue;
                 };
-                let is_kotlin = syntax::Language::of_path(path) == Some(syntax::Language::Kotlin);
-                let Some(file) = self.vfs.file_id(path).filter(|_| is_kotlin) else {
+                // semadex: Java files too, for the Kotlin code that uses them.
+                let is_source = syntax::Language::of_path(path).is_some();
+                let Some(file) = self.vfs.file_id(path).filter(|_| is_source) else {
                     continue;
                 };
                 let new_path = if rest.as_os_str().is_empty() {

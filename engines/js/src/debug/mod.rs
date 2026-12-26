@@ -1,10 +1,12 @@
-//! `js-engine debug`: a debug adapter for Node.js. It speaks the Debug Adapter Protocol on stdin
-//! and stdout, and the Chrome DevTools Protocol to the inspector inside each Node process.
+//! `js-engine debug`: a debug adapter for Node.js, Deno and browsers. It speaks the Debug Adapter
+//! Protocol on stdin and stdout, and the Chrome DevTools Protocol to the inspector inside each
+//! process, or to the browser.
 //!
 //! `boot.cjs`, loaded through NODE_OPTIONS, opens the inspector in every process the command
 //! starts and says where it listens. So test runners and scripts that start Node work too. In a
-//! process that runs already, a signal opens it.
+//! process that runs already, a signal opens it. Deno opens its own.
 
+mod browser;
 mod running;
 mod source_map;
 mod websocket;
@@ -18,15 +20,25 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
 
 const BOOT: &str = include_str!("boot.cjs");
 /// What the debugger needs inside a process: a function that takes `require`.
 const SETUP: &str = include_str!("setup.cjs");
+/// The same for a page.
+const SHOW: &str = include_str!("show.js");
 
 /// What Node's inspector says on stderr about itself.
-const NOISE: [&str; 5] = ["Debugger listening on ws://", "For help, see: https://nodejs.org/", "Debugger attached.", "Waiting for the debugger to disconnect...", "Debugger ending on ws://"];
+const NOISE: [&str; 8] = [LISTENING, "Visit chrome://inspect to connect", "Deno is waiting for debugger", "Debugger session ", "For help, see: https://nodejs.org/", "Debugger attached.", "Waiting for the debugger to disconnect...", "Debugger ending on ws://"];
+
+const LISTENING: &str = "Debugger listening on ";
+/// The same of a browser.
+const DEVTOOLS: &str = "DevTools listening on ";
+/// When nothing has happened in a page for so long, it waits for its user.
+const QUIET: Duration = Duration::from_millis(500);
+
+const ENDED: &str = "the process has ended";
 
 /// A step that ends on the line it began on goes on, but not forever.
 const MAX_STEPS: usize = 100;
@@ -36,9 +48,13 @@ enum Event {
     CoreGone,
     /// A Node process has started and waits.
     Process(Value),
+    /// From the connection with this number.
     Node(usize, Value),
+    /// The connection with this number is closed.
     NodeGone(usize),
     Output(&'static str, String),
+    /// There is more in the file that Bun's breakpoints log to.
+    Logged,
     Exited(Option<i32>),
 }
 
@@ -58,6 +74,10 @@ struct Script {
     url: String,
     path: Option<PathBuf>,
     map: Option<SourceMap>,
+    /// Where the map is, for a page's script until it is about to run.
+    map_url: String,
+    /// The lines of its file that it takes up: a page has several in one.
+    lines: (u32, u32),
 }
 
 struct Frame {
@@ -71,9 +91,23 @@ struct Frame {
     this: Value,
 }
 
-/// One Node process.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Node,
+    /// The browser itself, which runs no code.
+    Browser,
+    Page,
+    /// A frame, or a worker of a page.
+    Part,
+}
+
+/// One Node process, or a page in a browser.
 struct Process {
+    kind: Kind,
     name: String,
+    /// The number of the connection, and which of those that share it this is.
+    link: usize,
+    session: Option<String>,
     socket: Option<TcpStream>,
     next: i64,
     scripts: HashMap<String, Script>,
@@ -87,6 +121,16 @@ struct Process {
     step: Option<(&'static str, String, u32, usize, usize)>,
     /// Asked to pause, and not in the program's own code yet.
     pausing: bool,
+    /// It stops at its first line because it was started so.
+    waits: bool,
+    /// It is Bun, which tells of its scripts, but does not stop before they run.
+    bun: bool,
+    /// Where it stops all the same, at the first line of a file, so that breakpoints can be set.
+    firsts: HashSet<String>,
+    /// A page that has not come to its end yet.
+    loading: bool,
+    /// The browser's name for the page or frame.
+    frame_id: Option<String>,
 }
 
 struct Adapter {
@@ -100,10 +144,19 @@ struct Adapter {
     /// The process attached to, and whether its inspector was opened for us.
     guest: Option<(i32, bool)>,
     dir: PathBuf,
+    /// How much of the file of logs is read.
+    logs: usize,
     breakpoints: Vec<Breakpoint>,
     next_breakpoint: u64,
     exceptions: &'static str,
     processes: Vec<Process>,
+    links: usize,
+    /// The command is a browser, and what it shall open.
+    browsing: bool,
+    pages: Vec<String>,
+    files: browser::Files,
+    /// Something happened in a page since it was said to wait.
+    active: bool,
     done: bool,
 }
 
@@ -126,14 +179,31 @@ pub fn serve() {
         child: None,
         guest: None,
         dir: PathBuf::new(),
+        logs: 0,
         breakpoints: Vec::new(),
         next_breakpoint: 1,
         exceptions: "none",
         processes: Vec::new(),
+        links: 0,
+        browsing: false,
+        pages: Vec::new(),
+        files: browser::Files::default(),
+        active: false,
         done: false,
     };
     while !a.done {
-        let Some(e) = a.later.pop_front().or_else(|| a.events.recv().ok()) else { break };
+        let e = match a.later.pop_front() {
+            None if a.active => match a.events.recv_timeout(QUIET) {
+                Err(RecvTimeoutError::Timeout) => {
+                    a.rest();
+                    continue;
+                }
+                e => e.ok(),
+            },
+            None => a.events.recv().ok(),
+            e => e,
+        };
+        let Some(e) = e else { break };
         a.handle(e);
     }
     a.kill();
@@ -190,10 +260,22 @@ impl Adapter {
             Event::Core(m) => self.request(&m),
             Event::CoreGone => self.done = true,
             Event::Process(p) => self.attach(&p),
-            Event::Node(i, m) => self.node_says(i, &m),
-            Event::NodeGone(i) => self.node_gone(i),
+            Event::Node(link, m) => {
+                if let Some(i) = self.of(link, &m) {
+                    self.node_says(i, &m);
+                }
+            }
+            Event::NodeGone(link) => {
+                for i in 0..self.processes.len() {
+                    if self.processes[i].link == link && self.processes[i].socket.is_some() {
+                        self.node_gone(i);
+                    }
+                }
+            }
             Event::Output(category, text) => self.event("output", json!({"category": category, "output": text})),
+            Event::Logged => self.read_logs(),
             Event::Exited(code) => {
+                self.read_logs();
                 self.event("exited", json!({"exitCode": code}));
                 self.event("terminated", json!({}));
             }
@@ -224,7 +306,7 @@ impl Adapter {
         match command {
             "initialize" => Ok(json!({
                 "supportsConfigurationDoneRequest": true, "supportsConditionalBreakpoints": true, "supportsLogPoints": true,
-                "supportsTerminateRequest": true, "supportsEvaluateForHovers": true,
+                "supportsTerminateRequest": true, "supportsEvaluateForHovers": true, "semadexEvaluatesWhileRunning": true,
                 "exceptionBreakpointFilters": [{"filter": "uncaught", "label": "Uncaught exceptions", "default": true}, {"filter": "all", "label": "All exceptions"}],
             })),
             "launch" => {
@@ -251,7 +333,7 @@ impl Adapter {
             "configurationDone" if self.guest.is_some() => self.join().map(|()| Value::Null),
             "configurationDone" => self.start().map(|()| Value::Null).map_err(|e| format!("{}: {e}", self.launch["command"][0].as_str().unwrap_or(""))),
             "threads" => {
-                let open = self.processes.iter().enumerate().filter(|(_, p)| p.socket.is_some());
+                let open = self.processes.iter().enumerate().filter(|(_, p)| p.socket.is_some() && p.kind != Kind::Browser);
                 Ok(json!({"threads": open.map(|(i, p)| json!({"id": i + 1, "name": p.name})).collect::<Vec<_>>()}))
             }
             "stackTrace" => {
@@ -281,9 +363,14 @@ impl Adapter {
             "variables" => self.variables(p["variablesReference"].as_u64().unwrap_or(0) as usize),
             "evaluate" => {
                 let code = p["expression"].as_str().unwrap_or("");
-                let (i, n) = self.frame(&p["frameId"])?;
-                let frame = self.processes[i].frames[n].id.clone();
-                let r = self.ask(i, "Debugger.evaluateOnCallFrame", json!({"callFrameId": frame, "expression": code, "objectGroup": "semadex"}))?;
+                let (i, r) = if p["frameId"].is_null() {
+                    let Some(done) = self.evaluate(code)? else { return Ok(json!({"result": "", "variablesReference": 0})) };
+                    done
+                } else {
+                    let (i, n) = self.frame(&p["frameId"])?;
+                    let frame = self.processes[i].frames[n].id.clone();
+                    (i, self.ask(i, "Debugger.evaluateOnCallFrame", json!({"callFrameId": frame, "expression": code, "objectGroup": "semadex"}))?)
+                };
                 if let Some(e) = r["exceptionDetails"].as_object() {
                     let text = e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or("failed");
                     return Err(text.lines().next().unwrap_or("").to_owned());
@@ -312,8 +399,21 @@ impl Adapter {
         let boot = self.dir.join("boot.cjs");
         std::fs::write(&boot, BOOT.replace("SETUP", SETUP.trim_end()))?;
         let words: Vec<&str> = self.launch["command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let mut c = Command::new(words[0]);
-        c.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let env = |n: &str| self.launch["env"][n].as_str().map(str::to_owned).or_else(|| std::env::var(n).ok());
+        let folder = PathBuf::from(self.launch["cwd"].as_str().unwrap_or("."));
+        self.browsing = browser::is_browser(words[0]);
+        let mut c = if self.browsing {
+            let b = browser::command(&words, &folder, env, &self.dir.join("profile")).map_err(std::io::Error::other)?;
+            self.pages = b.pages;
+            let mut c = Command::new(b.program);
+            c.args(b.args);
+            c
+        } else {
+            let mut c = Command::new(words[0]);
+            c.args(&words[1..]);
+            c
+        };
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(d) = self.launch["cwd"].as_str() {
             c.current_dir(d);
         }
@@ -324,26 +424,37 @@ impl Adapter {
         if !before.contains(".pnp.cjs") && let Some(o) = self.launch["cwd"].as_str().and_then(|d| crate::pnp::node_options(Path::new(d))) {
             before = format!("{o} {before}");
         }
-        c.env("NODE_OPTIONS", format!("{before} --require \"{}\"", boot.display()).trim());
+        // Deno may not read our file, nor write where it listens. It knows Node's option, and says it.
+        let deno = Path::new(words[0]).file_name().is_some_and(|n| n == "deno");
+        let ours = if deno { "--inspect-brk=127.0.0.1:0".to_owned() } else { format!("--require \"{}\"", boot.display()) };
+        c.env("NODE_OPTIONS", format!("{before} {ours}").trim());
+        // Bun's own way to load something first.
+        c.env("BUN_INSPECT_PRELOAD", &boot);
         c.env("SEMADEX_DEBUG", &self.dir);
         // Its own group, so that all it started can be ended with it.
         let mut child = c.process_group(0).spawn()?;
         self.child = Some(child.id());
         let (out, err) = (child.stdout.take(), child.stderr.take());
-        let readers = [out.map(|o| forward(o, "stdout", self.sender.clone())), err.map(|e| forward(e, "stderr", self.sender.clone()))];
+        let readers = [out.map(|o| forward(o, "stdout", None, self.sender.clone())), err.map(|e| forward(e, "stderr", if self.browsing { Some(DEVTOOLS) } else { deno.then_some(LISTENING) }, self.sender.clone()))];
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let status = child.wait().ok();
             // What it wrote last is still on its way, unless a child of it goes on writing.
-            let end = std::time::Instant::now() + Duration::from_millis(500);
-            while readers.iter().flatten().any(|r| !r.is_finished()) && std::time::Instant::now() < end {
+            let end = Instant::now() + Duration::from_millis(500);
+            while readers.iter().flatten().any(|r| !r.is_finished()) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let _ = sender.send(Event::Exited(status.and_then(|s| s.code())));
         });
         let (dir, sender) = (self.dir.clone(), self.sender.clone());
         std::thread::spawn(move || {
+            let mut logs = 0;
             while let Ok(entries) = std::fs::read_dir(&dir) {
+                let now = dir.join("logs").metadata().map_or(0, |m| m.len());
+                if now != logs {
+                    logs = now;
+                    let _ = sender.send(Event::Logged);
+                }
                 for f in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
                     let said = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str(&t).ok());
                     let _ = std::fs::remove_file(&f);
@@ -364,19 +475,22 @@ impl Adapter {
         self.guest = Some((pid, opened));
         let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let argv: Vec<String> = words.split(|b| *b == 0).skip(1).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
-        self.attach(&json!({"url": url, "pid": pid, "argv": argv}));
+        self.attach(&json!({"url": url, "browser": url.contains("/devtools/browser/"), "pid": pid, "argv": argv}));
         if self.processes.is_empty() { Err(format!("the inspector of process {pid} does not answer")) } else { Ok(()) }
     }
 
     /// Lets a process that was attached to go on as it was before.
     fn let_go(&mut self) {
-        if let Some((_, opened)) = self.guest
-            && self.processes.first().is_some_and(|p| p.socket.is_some())
-        {
-            // Without its breakpoints first, or the cleaning up could stop at one.
-            let _ = self.ask(0, "Debugger.disable", json!({}));
-            let _ = self.ask(0, "Runtime.evaluate", json!({"expression": format!("globalThis.__semadex?.leave({opened})"), "silent": true}));
-            self.leave(0);
+        let Some((_, opened)) = self.guest else { return };
+        for i in 0..self.processes.len() {
+            if self.processes[i].socket.is_some() && self.processes[i].kind != Kind::Browser {
+                // Without its breakpoints first, or the cleaning up could stop at one.
+                let _ = self.ask(i, "Debugger.disable", json!({}));
+                let _ = self.ask(i, "Runtime.evaluate", json!({"expression": format!("globalThis.__semadex?.leave({opened})"), "silent": true}));
+            }
+        }
+        for i in 0..self.processes.len() {
+            self.leave(i);
         }
     }
 
@@ -387,7 +501,13 @@ impl Adapter {
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         }
         if !self.dir.as_os_str().is_empty() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // A browser that is just ending may still write to its profile.
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
@@ -431,13 +551,20 @@ impl Adapter {
     /// one of them.
     fn place(&mut self, i: usize, b: &Breakpoint, only: Option<&str>) {
         let mut found: Vec<(String, u32, u32)> = Vec::new();
+        let (page, bun) = (self.processes[i].kind != Kind::Node, self.processes[i].bun);
         for (id, s) in &self.processes[i].scripts {
             if only.is_some_and(|o| o != id) {
                 continue;
             }
+            if page && s.map.is_none() && s.path.as_ref() == Some(&b.file) && (s.lines.0..=s.lines.1).contains(&b.line) {
+                found.push((id.clone(), b.line, 0));
+            }
             if let Some((line, column)) = s.map.as_ref().and_then(|m| m.generated(&b.file, b.line)) {
                 found.push((id.clone(), line, column));
             }
+        }
+        if bun && only.is_none() && found.is_empty() {
+            self.first(i, &url_regex(&b.file));
         }
         for (script, line, column) in found {
             let at = json!({"location": {"scriptId": script, "lineNumber": line, "columnNumber": column}, "condition": b.condition});
@@ -445,7 +572,12 @@ impl Adapter {
                 self.placed(i, b.id, &r["breakpointId"], &r["actualLocation"]);
             }
         }
+        // Deno compiles in memory, under the name of the source: its lines are others.
+        let compiled = self.processes[i].scripts.values().any(|s| s.map.is_some() && s.path.as_ref() == Some(&b.file));
         if only.is_none()
+            && !compiled
+            && !page
+            && !bun
             && let Ok(r) = self.ask(i, "Debugger.setBreakpointByUrl", json!({"urlRegex": url_regex(&b.file), "lineNumber": b.line, "condition": b.condition}))
         {
             let id = r["breakpointId"].clone();
@@ -453,6 +585,13 @@ impl Adapter {
             for l in r["locations"].as_array().into_iter().flatten() {
                 self.placed(i, b.id, &id, l);
             }
+        }
+    }
+
+    fn first(&mut self, i: usize, url: &str) {
+        let r = self.ask(i, "Debugger.setBreakpointByUrl", json!({"urlRegex": url, "lineNumber": 0, "columnNumber": 0, "condition": ""}));
+        if let Some(id) = r.ok().and_then(|r| r["breakpointId"].as_str().map(str::to_owned)) {
+            self.processes[i].firsts.insert(id);
         }
     }
 
@@ -468,24 +607,87 @@ impl Adapter {
 
     // The Node processes
 
-    fn attach(&mut self, p: &Value) {
-        let Ok(socket) = websocket::connect(p["url"].as_str().unwrap_or("")) else { return };
-        let Ok(mut reader) = socket.try_clone() else { return };
-        let i = self.processes.len();
-        let sender = self.sender.clone();
+    /// The one that a message on a connection comes from.
+    fn of(&self, link: usize, m: &Value) -> Option<usize> {
+        self.processes.iter().position(|p| p.link == link && p.session.as_deref() == m["sessionId"].as_str())
+    }
+
+    /// Connects to an inspector, and gives the number of the connection.
+    fn connect(&mut self, url: &str) -> Option<(usize, TcpStream)> {
+        let socket = websocket::connect(url).ok()?;
+        let mut reader = socket.try_clone().ok()?;
+        self.links += 1;
+        let (link, sender) = (self.links, self.sender.clone());
         std::thread::spawn(move || {
             let mut r = BufReader::new(&mut reader);
             while let Some(m) = websocket::receive(&mut r) {
                 if let Ok(m) = serde_json::from_str(&m) {
-                    let _ = sender.send(Event::Node(i, m));
+                    let _ = sender.send(Event::Node(link, m));
                 }
             }
-            let _ = sender.send(Event::NodeGone(i));
+            let _ = sender.send(Event::NodeGone(link));
         });
+        Some((link, socket))
+    }
+
+    fn add(&mut self, kind: Kind, name: String, link: usize, session: Option<String>, socket: TcpStream) -> usize {
+        self.processes.push(Process {
+            kind,
+            name,
+            link,
+            session,
+            socket: Some(socket),
+            next: 1,
+            scripts: HashMap::new(),
+            set: HashMap::new(),
+            early: HashSet::new(),
+            frames: Vec::new(),
+            step: None,
+            pausing: false,
+            waits: false,
+            bun: false,
+            firsts: HashSet::new(),
+            loading: false,
+            frame_id: None,
+        });
+        self.processes.len() - 1
+    }
+
+    fn attach(&mut self, p: &Value) {
+        if let Some(profile) = p["profile"].as_str() {
+            // A browser says there where it listens.
+            let (port, ready, sender) = (Path::new(profile).join("DevToolsActivePort"), p["ready"].clone(), self.sender.clone());
+            std::thread::spawn(move || {
+                for _ in 0..1000 {
+                    if let Some((port, path)) = std::fs::read_to_string(&port).ok().as_deref().and_then(|t| t.split_once('\n')).filter(|(_, p)| !p.is_empty()) {
+                        let _ = sender.send(Event::Process(json!({"url": format!("ws://127.0.0.1:{port}{}", path.trim()), "browser": true, "ready": ready})));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            return;
+        }
+        let Some((link, socket)) = self.connect(p["url"].as_str().unwrap_or("")) else { return };
+        if p["browser"] == true {
+            let root = self.launch["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+            self.files = browser::Files::new(&root);
+            let i = self.add(Kind::Browser, "browser".into(), link, None, socket);
+            // It tells of each page there is and will be, and new ones wait for us.
+            let _ = self.ask(i, "Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}));
+            if let Some(f) = p["ready"].as_str() {
+                let _ = std::fs::write(f, "");
+            }
+            return;
+        }
         let argv: Vec<&str> = p["argv"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let worker = p["worker"].as_u64().filter(|n| *n > 0).map_or_else(String::new, |n| format!(", worker {n}"));
-        let name = format!("node {} (process {}{worker})", argv.join(" "), p["pid"]);
-        self.processes.push(Process { name, socket: Some(socket), next: 1, scripts: HashMap::new(), set: HashMap::new(), early: HashSet::new(), frames: Vec::new(), step: None, pausing: false });
+        let deno = p["pid"].is_null();
+        let bun = p["bun"].is_string();
+        let name = if deno { "deno".into() } else { format!("{} {} (process {}{worker})", if bun { "bun" } else { "node" }, argv.join(" "), p["pid"]) };
+        let i = self.add(Kind::Node, name, link, None, socket);
+        self.processes[i].waits = deno;
+        self.processes[i].bun = bun;
         self.event("thread", json!({"reason": "started", "threadId": i + 1}));
         let first = [
             ("Runtime.enable", json!({})),
@@ -500,9 +702,13 @@ impl Adapter {
         for (method, params) in first {
             let _ = self.ask(i, method, params);
         }
-        if self.guest.is_some() {
-            let code = format!("{}(require)\n//# sourceURL=/semadex/boot.cjs", SETUP.trim_end());
+        if self.guest.is_some() || deno {
+            let code = format!("{}(globalThis.process.getBuiltinModule ?? require)\n//# sourceURL=/semadex/boot.cjs", SETUP.trim_end());
             let _ = self.ask(i, "Runtime.evaluate", json!({"expression": code, "includeCommandLineAPI": true, "silent": true}));
+        }
+        if bun && !self.breakpoints.is_empty() {
+            // The first line of the program runs when all it imports is there.
+            self.first(i, r"^(file:\/\/)?\/(?!.*\/node_modules\/).*$");
         }
         for b in self.breakpoints.clone() {
             self.place(i, &b, None);
@@ -510,28 +716,52 @@ impl Adapter {
         let _ = self.ask(i, "Runtime.runIfWaitingForDebugger", json!({}));
     }
 
+    /// Sends a request, and gives its number.
+    fn send(&mut self, i: usize, method: &str, params: Value) -> Result<i64, String> {
+        let gone = || ENDED.to_owned();
+        let p = self.processes.get_mut(i).ok_or_else(gone)?;
+        let mut m = json!({"id": p.next, "method": method, "params": params});
+        if let Some(s) = &p.session {
+            m["sessionId"] = json!(s);
+        }
+        p.next += 1;
+        websocket::send(p.socket.as_mut().ok_or_else(gone)?, &m.to_string()).map_err(|_| gone())?;
+        Ok(p.next - 1)
+    }
+
     /// Asks the inspector and waits; what else happens meanwhile is dealt with afterwards.
     fn ask(&mut self, i: usize, method: &str, params: Value) -> Result<Value, String> {
-        let gone = || "the process has ended".to_owned();
-        let p = self.processes.get_mut(i).ok_or_else(gone)?;
-        let id = p.next;
-        p.next += 1;
-        let text = json!({"id": id, "method": method, "params": params}).to_string();
-        websocket::send(p.socket.as_mut().ok_or_else(gone)?, &text).map_err(|_| gone())?;
+        let gone = || ENDED.to_owned();
+        let id = self.send(i, method, params)?;
+        let (link, session) = (self.processes[i].link, self.processes[i].session.clone());
         loop {
-            let e = self.events.recv_timeout(Duration::from_secs(30)).map_err(|_| format!("Node does not answer {method}"))?;
+            let e = self.events.recv_timeout(Duration::from_secs(30)).map_err(|_| format!("no answer to {method}"))?;
             match e {
-                Event::Node(j, m) if j == i && m["id"] == id => {
+                Event::Node(l, m) if l == link && m["id"] == id && m["sessionId"].as_str() == session.as_deref() => {
                     return match m["error"]["message"].as_str() {
                         Some(e) => Err(e.to_owned()),
                         None => Ok(m["result"].clone()),
                     };
                 }
                 // Known at once, because the answers can speak of it.
-                Event::Node(j, m) if m["method"] == "Debugger.scriptParsed" => self.parsed(j, &m["params"]),
-                Event::NodeGone(j) if j == i => {
-                    self.later.push_back(Event::NodeGone(j));
-                    self.processes[i].socket = None;
+                Event::Node(l, m) if m["method"] == "Debugger.scriptParsed" => {
+                    if let Some(j) = self.of(l, &m) {
+                        self.parsed(j, &m["params"]);
+                    }
+                }
+                Event::NodeGone(l) if l == link => {
+                    self.later.push_back(Event::NodeGone(l));
+                    return Err(gone());
+                }
+                // A page stops before every script, also before the one we ask it to run.
+                Event::Node(l, m) if m["method"] == "Debugger.paused" && m["params"]["reason"] == "instrumentation" && m["params"]["data"]["url"].as_str().is_none_or(str::is_empty) => {
+                    if let Some(j) = self.of(l, &m) {
+                        let _ = self.send(j, "Debugger.resume", json!({}));
+                    }
+                }
+                // A page that is closed answers nothing more.
+                Event::Node(l, m) if l == link && m["method"] == "Target.detachedFromTarget" && session.is_some() && m["params"]["sessionId"].as_str() == session.as_deref() => {
+                    self.later.push_back(Event::Node(l, m));
                     return Err(gone());
                 }
                 e => self.later.push_back(e),
@@ -541,19 +771,43 @@ impl Adapter {
 
     fn parsed(&mut self, i: usize, p: &Value) {
         let url = p["url"].as_str().unwrap_or("");
-        if url.is_empty() || url.starts_with("node:") {
+        if url.is_empty() || url.starts_with("node:") || url.starts_with("bun:") {
+            return;
+        }
+        let lines = (number(&p["startLine"]), number(&p["endLine"]));
+        let id = p["scriptId"].as_str().unwrap_or("").to_owned();
+        if self.processes[i].kind != Kind::Node {
+            self.active = true;
+            let package = url.contains("/node_modules/") || url.starts_with("chrome-extension:");
+            let path = if package { None } else { self.files.find(&browser::path_in(url), None) };
+            let map_url = if package { "" } else { p["sourceMapURL"].as_str().unwrap_or("") }.to_owned();
+            self.processes[i].scripts.insert(id, Script { url: url.to_owned(), path, map: None, map_url, lines });
             return;
         }
         let path = path_of(url);
         let package = url.contains("/node_modules/");
         let map = p["sourceMapURL"].as_str().filter(|m| !m.is_empty() && !package).zip(path.as_ref()).and_then(|(m, p)| SourceMap::load(p, m));
-        self.processes[i].scripts.insert(p["scriptId"].as_str().unwrap_or("").to_owned(), Script { url: url.to_owned(), path, map });
+        let map = map.map(|mut m| {
+            // Bun names the file from its own root.
+            if self.processes[i].bun && let ([source], Some(p)) = (&mut m.sources[..], &path) {
+                source.clone_from(p);
+            }
+            m
+        });
+        self.processes[i].scripts.insert(id, Script { url: url.to_owned(), path, map, map_url: String::new(), lines });
     }
 
     fn node_says(&mut self, i: usize, m: &Value) {
         let p = &m["params"];
         match m["method"].as_str().unwrap_or("") {
-            "Debugger.scriptParsed" => self.parsed(i, p),
+            "Debugger.scriptParsed" => {
+                self.parsed(i, p);
+                if self.processes[i].bun && let Some(script) = p["scriptId"].as_str() {
+                    for b in self.breakpoints.clone() {
+                        self.place(i, &b, Some(script));
+                    }
+                }
+            }
             "Debugger.breakpointResolved" => {
                 let id = p["breakpointId"].as_str().and_then(|b| self.processes[i].set.get(b)).copied();
                 let own = self.processes[i].scripts.get(p["location"]["scriptId"].as_str().unwrap_or("")).is_none_or(|s| s.map.is_none());
@@ -564,20 +818,39 @@ impl Adapter {
             }
             "Debugger.paused" => self.paused(i, p),
             "Runtime.bindingCalled" if p["name"] == "__semadexLog" => {
-                let said: Value = p["payload"].as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
-                let b = said[0].as_u64().and_then(|id| self.breakpoints.iter().find(|b| b.id == id));
-                let Some((file, line)) = b.map(|b| (b.file.clone(), b.bound.unwrap_or(b.line))) else { return };
-                self.event("output", json!({"category": "console", "output": format!("{}\n", said[1].as_str().unwrap_or("")), "source": {"path": file}, "line": line + 1, "data": {"breakpoint": said[0]}}));
+                self.logged(p["payload"].as_str().unwrap_or(""));
             }
             // At its end a process waits for us to leave.
-            "Runtime.executionContextDestroyed" | "NodeRuntime.waitingForDisconnect" => self.leave(i),
+            "Runtime.executionContextDestroyed" | "NodeRuntime.waitingForDisconnect" if self.processes[i].kind == Kind::Node => self.leave(i),
+            _ if self.processes[i].kind != Kind::Node => self.browser_says(i, m),
             _ => {}
+        }
+    }
+
+    /// What a breakpoint logs: its number, and the text.
+    fn logged(&mut self, said: &str) {
+        let said: Value = serde_json::from_str(said).unwrap_or_default();
+        let b = said[0].as_u64().and_then(|id| self.breakpoints.iter().find(|b| b.id == id));
+        let Some((file, line)) = b.map(|b| (b.file.clone(), b.bound.unwrap_or(b.line))) else { return };
+        self.event("output", json!({"category": "console", "output": format!("{}\n", said[1].as_str().unwrap_or("")), "source": {"path": file}, "line": line + 1, "data": {"breakpoint": said[0]}}));
+    }
+
+    fn read_logs(&mut self) {
+        let Ok(all) = std::fs::read(self.dir.join("logs")) else { return };
+        let new = all.get(self.logs..).unwrap_or_default();
+        let Some(end) = new.iter().rposition(|b| *b == b'\n') else { return };
+        self.logs += end + 1;
+        for l in String::from_utf8_lossy(&new[..end]).lines() {
+            self.logged(l);
         }
     }
 
     fn leave(&mut self, i: usize) {
         if let Some(s) = self.processes[i].socket.take() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            // Pages share theirs with the browser.
+            if self.processes[i].session.is_none() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
@@ -585,8 +858,236 @@ impl Adapter {
         self.leave(i);
         self.processes[i].frames.clear();
         self.event("thread", json!({"reason": "exited", "threadId": i + 1}));
-        if self.guest.is_some() {
+        if self.guest.is_some() && self.processes.iter().all(|p| p.socket.is_none()) {
             self.event("terminated", json!({}));
+        }
+    }
+
+    // Browsers
+
+    /// Another page, frame or worker.
+    fn page(&mut self, i: usize, p: &Value) {
+        let (kind, url) = (p["targetInfo"]["type"].as_str().unwrap_or(""), p["targetInfo"]["url"].as_str().unwrap_or(""));
+        let Some(socket) = self.processes[i].socket.as_ref().and_then(|s| s.try_clone().ok()) else { return };
+        let session = p["sessionId"].as_str().map(str::to_owned);
+        let link = self.processes[i].link;
+        let ours = matches!(kind, "page" | "iframe" | "worker" | "shared_worker" | "service_worker") && !url.starts_with("chrome-extension:");
+        let is = match (ours, kind) {
+            (true, "page") => Kind::Page,
+            (true, _) => Kind::Part,
+            _ => Kind::Browser,
+        };
+        let j = self.add(is, format!("{kind} {url}"), link, session, socket);
+        if !ours {
+            let _ = self.ask(j, "Runtime.runIfWaitingForDebugger", json!({}));
+            return;
+        }
+        if matches!(kind, "page" | "iframe") {
+            self.processes[j].frame_id = p["targetInfo"]["targetId"].as_str().map(str::to_owned);
+        }
+        self.event("thread", json!({"reason": "started", "threadId": j + 1}));
+        let first = [
+            ("Runtime.enable", json!({})),
+            ("Runtime.addBinding", json!({"name": "__semadexLog"})),
+            ("Page.enable", json!({})),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({"source": SHOW})),
+            ("Runtime.evaluate", json!({"expression": SHOW, "silent": true})),
+            ("Debugger.enable", json!({})),
+            ("Debugger.setAsyncCallStackDepth", json!({"maxDepth": 8})),
+            ("Debugger.setPauseOnExceptions", json!({"state": self.exceptions})),
+            ("Debugger.setBlackboxPatterns", json!({"patterns": ["/node_modules/", "/@vite/", "/@react-refresh", "^chrome-extension:"]})),
+            ("Debugger.setInstrumentationBreakpoint", json!({"instrumentation": "beforeScriptExecution"})),
+            ("Log.enable", json!({})),
+            ("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})),
+        ];
+        for (method, params) in first {
+            let _ = self.ask(j, method, params);
+        }
+        // What a page that was open before has loaded.
+        let scripts: Vec<String> = self.processes[j].scripts.keys().cloned().collect();
+        for s in scripts {
+            self.load_map(j, &s);
+        }
+        for b in self.breakpoints.clone() {
+            self.place(j, &b, None);
+        }
+        let _ = self.ask(j, "Runtime.runIfWaitingForDebugger", json!({}));
+        self.active = true;
+        if kind == "page" && self.browsing {
+            let pages = std::mem::take(&mut self.pages);
+            let mut pages = pages.iter();
+            if let Some(url) = pages.next() {
+                self.processes[j].loading = true;
+                match self.ask(j, "Page.navigate", json!({"url": url})) {
+                    Ok(r) if r["errorText"].is_string() => self.told(&format!("{url}: {}", r["errorText"].as_str().unwrap_or(""))),
+                    Ok(_) => return self.others(i, pages),
+                    Err(e) => self.told(&e),
+                }
+                self.processes[j].loading = false;
+            }
+        }
+    }
+
+    fn others<'a>(&mut self, browser: usize, pages: impl Iterator<Item = &'a String>) {
+        for url in pages {
+            let _ = self.ask(browser, "Target.createTarget", json!({"url": url}));
+        }
+    }
+
+    fn told(&mut self, text: &str) {
+        self.event("output", json!({"category": "stdout", "output": format!("{text}\n")}));
+    }
+
+    fn browser_says(&mut self, i: usize, m: &Value) {
+        let p = &m["params"];
+        match m["method"].as_str().unwrap_or("") {
+            "Target.attachedToTarget" => self.page(i, p),
+            "Target.detachedFromTarget" => {
+                if let Some(j) = self.processes.iter().position(|x| x.session.is_some() && x.session.as_deref() == p["sessionId"].as_str() && x.socket.is_some()) {
+                    self.node_gone(j);
+                }
+            }
+            "Page.frameStartedNavigating" => self.processes[i].loading = true,
+            "Page.loadEventFired" => {
+                self.processes[i].loading = false;
+                self.active = true;
+            }
+            // Another document. What it was stopped in is gone.
+            "Runtime.executionContextsCleared" => {
+                self.processes[i].scripts.clear();
+                if !std::mem::take(&mut self.processes[i].frames).is_empty() {
+                    self.event("continued", json!({"threadId": i + 1, "allThreadsContinued": false}));
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                self.active = true;
+                let kind = p["type"].as_str().unwrap_or("log");
+                let mut words = Vec::new();
+                let mut args = p["args"].as_array().into_iter().flatten();
+                while let Some(a) = args.next() {
+                    match a["value"].as_str() {
+                        // Styles say nothing here.
+                        Some(t) if words.is_empty() && t.contains("%c") => {
+                            args.by_ref().take(t.matches("%c").count()).for_each(drop);
+                            words.push(t.replace("%c", ""));
+                        }
+                        Some(t) => words.push(t.to_owned()),
+                        None => words.push(self.shown(i, a)),
+                    }
+                }
+                if !matches!(kind, "debug" | "startGroup" | "startGroupCollapsed" | "endGroup" | "clear") {
+                    let before = if kind == "log" { String::new() } else { format!("console.{kind}: ") };
+                    self.told(&format!("{before}{}", words.join(" ")));
+                }
+            }
+            "Runtime.exceptionThrown" => {
+                let e = &p["exceptionDetails"];
+                let text = e["exception"]["description"].as_str().map_or_else(|| self.shown(i, &e["exception"]), |d| d.lines().take_while(|l| !l.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n"));
+                let frames = e["stackTrace"]["callFrames"].as_array().cloned().unwrap_or_default();
+                let at = frames.iter().map(|f| self.original(i, f)).find(|(file, ..)| file.starts_with('/') && !file.contains("/node_modules/"));
+                let at = at.map_or_else(String::new, |(file, line, _)| format!(" at {file}:{}", line + 1));
+                self.told(&format!("{} {text}{at}", e["text"].as_str().filter(|t| !t.is_empty()).unwrap_or("Uncaught")));
+            }
+            "Log.entryAdded" if p["entry"]["level"] == "error" => {
+                let (text, url) = (p["entry"]["text"].as_str().unwrap_or(""), p["entry"]["url"].as_str().unwrap_or(""));
+                // Browsers ask for it on their own.
+                if !url.ends_with("/favicon.ico") {
+                    self.told(&format!("{text} {url}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing happens any more: whoever waits for a stop can do something with the page.
+    fn rest(&mut self) {
+        self.active = false;
+        let pages = || self.processes.iter().filter(|p| p.kind == Kind::Page && p.socket.is_some());
+        if self.browsing && pages().next().is_some() && pages().all(|p| !p.loading && p.frames.is_empty()) {
+            self.event("semadex/waiting", json!({}));
+        }
+    }
+
+    /// Reads the source map of a page's script, from the project if it is there, else as the page would.
+    fn load_map(&mut self, i: usize, script: &str) {
+        let Some(s) = self.processes[i].scripts.get_mut(script) else { return };
+        let (url, map_url, path) = (s.url.clone(), std::mem::take(&mut s.map_url), s.path.clone());
+        if map_url.is_empty() {
+            return;
+        }
+        let (text, base) = if let Some((kind, data)) = map_url.strip_prefix("data:").and_then(|d| d.split_once(',')) {
+            (source_map::inline(kind, data), url)
+        } else {
+            let base = if map_url.contains("://") {
+                map_url
+            } else {
+                let origin = url.find("://").and_then(|n| url[n + 3..].find('/').map(|m| &url[..n + 3 + m])).unwrap_or("");
+                format!("{origin}{}", browser::beside(&url, "", &map_url))
+            };
+            let near = path.and_then(|p| std::fs::read_to_string(p.with_file_name(Path::new(&browser::path_in(&base)).file_name()?)).ok());
+            (near.or_else(|| self.fetch(i, &base)), base)
+        };
+        let Some(text) = text else { return };
+        let files = std::cell::RefCell::new(&mut self.files);
+        let map = SourceMap::parse(&text, |root, source, text| {
+            let path = browser::beside(&base, root, source);
+            files.borrow_mut().find(&path, text).unwrap_or_else(|| PathBuf::from(source))
+        });
+        if let Some(s) = self.processes[i].scripts.get_mut(script) {
+            s.map = map;
+        }
+    }
+
+    fn fetch(&mut self, i: usize, url: &str) -> Option<String> {
+        let mut ask = json!({"url": url, "options": {"disableCache": false, "includeCredentials": true}});
+        if let Some(f) = &self.processes[i].frame_id {
+            ask["frameId"] = json!(f);
+        }
+        let r = self.ask(i, "Network.loadNetworkResource", ask).ok()?;
+        let stream = r["resource"]["stream"].as_str().filter(|_| r["resource"]["success"] == true)?.to_owned();
+        let mut out = Vec::new();
+        loop {
+            let part = self.ask(i, "IO.read", json!({"handle": stream, "size": 1 << 20})).ok()?;
+            let data = part["data"].as_str().unwrap_or("");
+            if part["base64Encoded"] == true { out.extend(source_map::base64(data)?) } else { out.extend(data.as_bytes()) }
+            if part["eof"] == true || data.is_empty() {
+                let _ = self.ask(i, "IO.close", json!({"handle": stream}));
+                return String::from_utf8(out).ok();
+            }
+        }
+    }
+
+    /// Runs code while the program runs. `None` if that made it stop somewhere, before it was done.
+    fn evaluate(&mut self, code: &str) -> Result<Option<(usize, Value)>, String> {
+        let last = |k: Kind| self.processes.iter().rposition(|p| p.kind == k && p.socket.is_some());
+        let i = last(Kind::Page).or_else(|| last(Kind::Node)).ok_or("nothing that could run it is there yet")?;
+        self.active |= self.processes[i].kind == Kind::Page;
+        let id = self.send(i, "Runtime.evaluate", json!({"expression": code, "objectGroup": "semadex", "awaitPromise": true, "replMode": code.contains("await "), "userGesture": true, "includeCommandLineAPI": true}))?;
+        let (link, session) = (self.processes[i].link, self.processes[i].session.clone());
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let known = self.later.iter().position(|e| !matches!(e, Event::Core(_) | Event::CoreGone));
+            let e = match known.and_then(|n| self.later.remove(n)) {
+                Some(e) => e,
+                None => self.events.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| "it takes longer than 20 seconds; it goes on".to_owned())?,
+            };
+            match e {
+                Event::Node(l, m) if l == link && m["id"] == id && m["sessionId"].as_str() == session.as_deref() => {
+                    return match m["error"]["message"].as_str() {
+                        Some(e) => Err(e.to_owned()),
+                        None => Ok(Some((i, m["result"].clone()))),
+                    };
+                }
+                Event::CoreGone => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Event::Core(m) => self.later.push_back(Event::Core(m)),
+                e => self.handle(e),
+            }
+            if !self.processes[i].frames.is_empty() {
+                return Ok(None);
+            }
         }
     }
 
@@ -604,7 +1105,13 @@ impl Adapter {
         let reason = p["reason"].as_str().unwrap_or("");
         if reason == "instrumentation" {
             let script = p["data"]["scriptId"].as_str().unwrap_or("").to_owned();
-            if self.processes[i].scripts.get(&script).is_some_and(|s| s.map.is_some()) {
+            if self.processes[i].kind != Kind::Node {
+                self.load_map(i, &script);
+                for b in self.breakpoints.clone() {
+                    self.place(i, &b, Some(&script));
+                }
+                self.active = true;
+            } else if self.processes[i].scripts.get(&script).is_some_and(|s| s.map.is_some()) {
                 let own = self.processes[i].scripts[&script].path.clone();
                 for b in self.breakpoints.clone() {
                     // Compiled in memory, under the name of its source: the lines are others.
@@ -627,18 +1134,35 @@ impl Adapter {
             let _ = self.ask(i, "Debugger.resume", json!({}));
             return;
         }
+        let firsts: Vec<String> = p["hitBreakpoints"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|b| self.processes[i].firsts.contains(*b)).map(str::to_owned).collect();
+        if !firsts.is_empty() {
+            for f in firsts {
+                self.processes[i].firsts.remove(&f);
+                let _ = self.ask(i, "Debugger.removeBreakpoint", json!({"breakpointId": f}));
+            }
+            let _ = self.ask(i, "Debugger.resume", json!({}));
+            return;
+        }
         let hit: Vec<u64> = p["hitBreakpoints"].as_array().into_iter().flatten().filter_map(|b| self.processes[i].set.get(b.as_str()?).copied()).collect();
+        if std::mem::take(&mut self.processes[i].waits) && hit.is_empty() {
+            let _ = self.ask(i, "Debugger.resume", json!({}));
+            return;
+        }
         let mut frames = Vec::new();
         for f in p["callFrames"].as_array().into_iter().flatten() {
             let (source, line, column) = self.original(i, &f["location"]);
             let name = f["functionName"].as_str().filter(|n| !n.is_empty()).unwrap_or("(anonymous)");
+            let mut scopes = f["scopeChain"].as_array().cloned().unwrap_or_default();
+            if self.processes[i].bun {
+                bun_scopes(&mut scopes, f["functionName"].as_str().unwrap_or(""));
+            }
             frames.push(Frame {
                 id: f["callFrameId"].as_str().unwrap_or("").to_owned(),
                 name: name.to_owned(),
                 source,
                 line,
                 column,
-                scopes: f["scopeChain"].as_array().cloned().unwrap_or_default(),
+                scopes,
                 this: f["this"].clone(),
             });
         }
@@ -683,6 +1207,10 @@ impl Adapter {
             }
             parent = &parent["parent"];
         }
+        if self.processes[i].bun {
+            self.read_logs();
+        }
+        self.active = false;
         let asked = std::mem::take(&mut self.processes[i].pausing);
         self.processes[i].frames = frames;
         let mut body = json!({"reason": if asked { "pause" } else { "step" }, "threadId": i + 1, "allThreadsStopped": false});
@@ -726,7 +1254,12 @@ impl Adapter {
             s.3 = depth;
         }
         self.processes[i].frames.clear();
-        self.ask(i, method, json!({})).map(|_| ())
+        self.active |= self.processes[i].kind != Kind::Node;
+        match self.ask(i, method, json!({})) {
+            // It went on, to its end, faster than it could say so.
+            Err(e) if self.processes[i].socket.is_some() && e == ENDED => Ok(()),
+            r => r.map(|_| ()),
+        }
     }
 
     fn depth(&self, i: usize) -> usize {
@@ -782,10 +1315,13 @@ impl Adapter {
                 }
             }
         }
-        let plain = matches!(this["className"].as_str(), Some("Object" | "global")) || this["type"] == "undefined" || this.is_null();
+        let plain = matches!(this["className"].as_str(), Some("Object" | "global" | "Window")) || this["type"] == "undefined" || this.is_null();
         if kind == 0 && !plain {
             let value = self.shown(i, &this);
-            out.insert(0, json!({"name": "this", "value": value, "variablesReference": 0}));
+            // For Bun a function of a module is called on it.
+            if !value.starts_with("Module <") {
+                out.insert(0, json!({"name": "this", "value": value, "variablesReference": 0}));
+            }
         }
         Ok(json!({"variables": out}))
     }
@@ -794,10 +1330,19 @@ impl Adapter {
 /// How V8's scopes are shown.
 const SCOPES: [&str; 3] = ["Locals", "Closure", "Module"];
 
+/// Bun has several scopes for a function, all called closures. Their name tells whose they are.
+fn bun_scopes(scopes: &mut [Value], function: &str) {
+    let outer = scopes.iter().position(|s| s["type"] == "script").unwrap_or(scopes.len());
+    let own = scopes.iter().take_while(|s| s["name"].as_str().unwrap_or("") == function && !function.is_empty()).count();
+    for (i, s) in scopes.iter_mut().enumerate().filter(|(_, s)| s["type"] == "closure") {
+        s["type"] = json!(if i < own { "local" } else if i + 1 == outer { "module" } else { "closure" });
+    }
+}
+
 /// V8 lists the scopes from the inside out: blocks, the function, then what is around it.
 fn in_scope(all: &[Value], kind: usize) -> impl Iterator<Item = &Value> {
     let is = |s: &Value, k: &[&str]| k.contains(&s["type"].as_str().unwrap_or(""));
-    let own = all.iter().position(|s| is(s, &["local"])).map_or_else(|| all.iter().take_while(|s| is(s, &["block", "catch", "with", "eval"])).count(), |i| i + 1);
+    let own = all.iter().rposition(|s| is(s, &["local"])).map_or_else(|| all.iter().take_while(|s| is(s, &["block", "catch", "with", "eval"])).count(), |i| i + 1);
     all.iter().enumerate().filter(move |(i, s)| match kind {
         _ if is(s, &["global"]) => false,
         0 => *i < own,
@@ -807,13 +1352,20 @@ fn in_scope(all: &[Value], kind: usize) -> impl Iterator<Item = &Value> {
     }).map(|(_, s)| s)
 }
 
-fn forward(r: impl std::io::Read + Send + 'static, category: &'static str, sender: Sender<Event>) -> std::thread::JoinHandle<()> {
+/// Passes on what the program writes. What follows `says` is where a process listens.
+fn forward(r: impl std::io::Read + Send + 'static, category: &'static str, says: Option<&'static str>, sender: Sender<Event>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut r = BufReader::new(r);
         let mut line = Vec::new();
         while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
             let text = String::from_utf8_lossy(&line).into_owned();
-            if !(category == "stderr" && NOISE.iter().any(|n| text.starts_with(n))) {
+            // `[1234:5678:1226/010135.05:ERROR:dbus/bus.cc:405] …`
+            let of_chrome = says == Some(DEVTOOLS) && text.starts_with('[') && text[1..].starts_with(|c: char| c.is_ascii_digit());
+            if let Some(url) = says.and_then(|s| text.strip_prefix(s)) {
+                let _ = sender.send(Event::Process(json!({"url": url.trim(), "browser": says == Some(DEVTOOLS)})));
+            } else if says == Some(DEVTOOLS) && text.trim().is_empty() {
+                // Chrome begins with an empty line.
+            } else if !(category == "stderr" && NOISE.iter().any(|n| text.starts_with(n)) || of_chrome) {
                 let _ = sender.send(Event::Output(category, text));
             }
             line.clear();
@@ -823,7 +1375,9 @@ fn forward(r: impl std::io::Read + Send + 'static, category: &'static str, sende
 
 /// `require` names files by their path, `import` by a URL with maybe a query.
 fn url_regex(p: &Path) -> String {
-    format!("^({}|{}(\\?.*)?)$", escaped(&p.display().to_string()), escaped(&crate::text::uri(p)))
+    let path = escaped(&p.display().to_string());
+    // Node leaves some signs in a URL as they are that others write as `%5B`.
+    format!("^((file:\\/\\/)?{path}|{}(\\?.*)?)$", escaped(&crate::text::uri(p)))
 }
 
 fn escaped(s: &str) -> String {

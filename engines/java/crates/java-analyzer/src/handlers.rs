@@ -2002,11 +2002,15 @@ pub fn will_rename_files(
                 {
                     moves.push((file_id, new_package));
                 }
-            } else if let (Some(old_stem), Some(new_stem)) = (
-                old_file.file_stem().and_then(|s| s.to_str()),
-                new_file.file_stem().and_then(|s| s.to_str()),
-            ) {
-                renames.push((file_id, old_stem.to_owned(), new_stem.to_owned()));
+            }
+            let stem = |path: &std::path::Path| {
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                stem.map(str::to_owned)
+            };
+            if let (Some(old_stem), Some(new_stem)) = (stem(&old_file), stem(&new_file)) {
+                if old_stem != new_stem {
+                    renames.push((file_id, old_stem, new_stem));
+                }
             }
         }
     }
@@ -2015,7 +2019,11 @@ pub fn will_rename_files(
     if !moves.is_empty() {
         // The client moves the file regardless of the result, so return the best-effort
         // edits even when the dialog checks would refuse the move.
-        let change = snap.analysis.move_files(&moves)?;
+        let renamed = renames
+            .iter()
+            .map(|(file, old, new)| (*file, (old.clone(), new.clone())))
+            .collect();
+        let change = snap.analysis.move_and_rename_files(&moves, &renamed)?;
         changes_list.push(change);
     }
     // 移到默认包的文件里，package 声明整个被删掉或换掉，改名不能再改它里面的引用
@@ -2038,6 +2046,14 @@ pub fn will_rename_files(
                 if let Some(removed) = removed_packages.get(edited) {
                     edits.retain(|edit| !removed.contains_range(edit.range));
                 }
+                // semadex: an import that moves has the new name already.
+                let moved = changes_list.iter().take(1).filter(|_| !moves.is_empty());
+                let moved: Vec<_> = moved
+                    .flat_map(|change: &ide::SourceChange| &change.edits)
+                    .filter(|(file, _)| file == edited)
+                    .flat_map(|(_, edits)| edits)
+                    .collect();
+                edits.retain(|edit| !moved.iter().any(|m| m.range.contains_range(edit.range)));
             }
             changes_list.push(change);
         }

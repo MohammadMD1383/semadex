@@ -2,7 +2,10 @@
 //! means the same declaration (or local) — found by searching the files
 //! that spell the name and asking, at each occurrence, what it means.
 
-use hir::{FileId, ItemContainer, ItemLocation, Language, LocalKind, RootDatabase, SourceDatabase};
+use hir::{
+    FileId, ItemContainer, ItemKind, ItemLocation, Language, LocalKind, RootDatabase,
+    SourceDatabase,
+};
 use rayon::prelude::*;
 use syntax::TextRange;
 
@@ -106,16 +109,38 @@ impl Target {
         }
     }
 
-    /// Whether an occurrence meaning `other` refers to this target.
-    fn includes(&self, other: &Target) -> bool {
+    /// The target with each constructor replaced by its class: what is
+    /// renamed where the name of a class calls one of its constructors.
+    fn with_constructed_classes(self, db: &RootDatabase) -> Target {
+        self.expanded(|declaration| vec![constructed_class(db, declaration).unwrap_or(declaration)])
+    }
+
+    /// Whether an occurrence meaning `other` refers to this target. The
+    /// call of a constructor refers to the class too, whose name it is.
+    fn includes(&self, db: &RootDatabase, other: &Target) -> bool {
         match (self, other) {
             (Target::Local { .. }, Target::Local { .. }) => self == other,
             (Target::Declarations(ours), Target::Declarations(theirs)) => {
-                theirs.iter().any(|declaration| ours.contains(declaration))
+                theirs.iter().any(|declaration| {
+                    ours.contains(declaration)
+                        || constructed_class(db, *declaration)
+                            .is_some_and(|class| ours.contains(&class))
+                })
             }
             _ => false,
         }
     }
+}
+
+/// The class whose constructor `declaration` is.
+fn constructed_class(db: &RootDatabase, declaration: ItemLocation) -> Option<ItemLocation> {
+    let tree = hir::item_tree(db, declaration.container);
+    let item = tree.item(declaration.item);
+    let class = item.parent.filter(|_| item.kind == ItemKind::Constructor)?;
+    Some(ItemLocation {
+        container: declaration.container,
+        item: class,
+    })
 }
 
 pub(crate) fn references(
@@ -146,6 +171,16 @@ fn searched_names(
     };
     let types = hir::Types::new(db, source);
     for declaration in declarations {
+        // `constructor(…)` is called by the name of its class.
+        if let Some(class) = constructed_class(db, *declaration) {
+            let class = hir::item_tree(db, class.container)
+                .item(class.item)
+                .name
+                .to_string();
+            if !names.contains(&class) {
+                names.push(class);
+            }
+        }
         let Some(property) = types.java_property_name(*declaration) else {
             continue;
         };
@@ -294,7 +329,7 @@ pub(crate) fn prepare_rename(
     offset: usize,
 ) -> Result<TextRange, RenameError> {
     let (target, range) = Target::at(db, file, offset).ok_or(RenameError::NothingToRename)?;
-    check_renameable(db, &target.with_overrides(db))?;
+    check_renameable(db, &target.with_constructed_classes(db).with_overrides(db))?;
     Ok(range)
 }
 
@@ -307,7 +342,7 @@ pub(crate) fn rename(
     let (target, range) = Target::at(db, file, offset).ok_or(RenameError::NothingToRename)?;
     // A member is renamed with what it overrides and what overrides it:
     // they are one member to the code that calls them.
-    let target = target.with_overrides(db);
+    let target = target.with_constructed_classes(db).with_overrides(db);
     check_renameable(db, &target)?;
     let new_name = new_name.trim();
     if !is_valid_name(new_name) {
@@ -434,7 +469,7 @@ fn occurrences_in(db: &RootDatabase, target: &Target, name: &str, file: FileId) 
     word_occurrences(&text, name)
         .into_iter()
         .filter_map(|start| Target::at(db, file, start))
-        .filter(|(meaning, _)| target.includes(meaning))
+        .filter(|(meaning, _)| target.includes(db, meaning))
         .map(|(_, range)| FileRange { file, range })
         .collect()
 }

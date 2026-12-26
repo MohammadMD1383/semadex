@@ -1232,6 +1232,15 @@ impl Analysis {
         self.with_db(|db| move_class::move_files(db, moves))
     }
 
+    /// semadex: the same for files that get other names too, each with the old and new one.
+    pub fn move_and_rename_files(
+        &self,
+        moves: &[(FileId, String)],
+        renamed: &rustc_hash::FxHashMap<FileId, (String, String)>,
+    ) -> Cancellable<SourceChange> {
+        self.with_db(|db| move_class::move_and_rename_files(db, moves, renamed))
+    }
+
     /// 和 `move_files` 相同，但先检查全限定引用、包私有类型和默认包等无法安全改写的用法。
     pub fn move_files_checked(
         &self,

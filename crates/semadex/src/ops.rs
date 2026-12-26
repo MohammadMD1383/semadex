@@ -973,43 +973,52 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
-        self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, &s, &path)
+        self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, std::slice::from_ref(&s), &path)
     }
 
     /// Like `finish`, and says what the change broke in the files it touched.
-    fn finish_checked(&self, plan: Plan, s: &Session, near: &Path) -> Result<Value> {
-        let itself = s.client.capabilities["experimental"]["newErrors"] == json!(true);
-        let known = |f: &PathBuf| s.spec.language_of(f).is_some();
-        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(known).collect();
+    fn finish_checked(&self, plan: Plan, engines: &[Arc<Session>], near: &Path) -> Result<Value> {
+        let of = |s: &Session, f: &Path| s.spec.language_of(f).is_some();
+        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(|f| engines.iter().any(|s| of(s, f))).collect();
         let later: Vec<PathBuf> = files.iter().map(|f| plan.after(f)).collect();
-        let errors = |f: &PathBuf| {
-            let all = if f.exists() { s.diagnostics(f).unwrap_or_default() } else { Vec::new() };
-            all.into_iter().filter(|d| matches!(d["severity"].as_u64(), None | Some(1))).collect::<Vec<Value>>()
+        let itself = |s: &Session| s.client.capabilities["experimental"]["newErrors"] == json!(true);
+        let errors = |s: &Session, files: &[PathBuf]| {
+            let there = files.iter().filter(|f| of(s, f) && f.exists());
+            let error = |d: &Value| matches!(d["severity"].as_u64(), None | Some(1));
+            there.map(|f| (f.clone(), s.diagnostics(f).unwrap_or_default().into_iter().filter(error).collect())).collect::<Vec<(PathBuf, Vec<Value>)>>()
         };
         // More files take longer than the answer is worth.
-        let compare = !itself && self.flag("apply") && files.len() <= 20;
-        let before: Vec<Value> = if compare { files.iter().flat_map(errors).collect() } else { Vec::new() };
+        let compare = self.flag("apply") && files.len() <= 20;
+        let before: Vec<Vec<(PathBuf, Vec<Value>)>> =
+            engines.iter().map(|s| if compare && !itself(s) { errors(s, &files) } else { Vec::new() }).collect();
         let mut v = self.finish(plan)?;
         if v["applied"] != json!(true) {
             return Ok(v);
         }
-        let new = if itself {
-            s.new_errors(near)
-        } else if compare && s.sync().is_ok() {
-            let mut known: Vec<&Value> = before.iter().map(|d| &d["message"]).collect();
-            let mut is_new = |d: &Value| match known.iter().position(|m| **m == d["message"]) {
-                Some(i) => {
-                    known.swap_remove(i);
-                    false
-                }
-                None => true,
+        let mut new: Option<Vec<Value>> = None;
+        // The first engine may read what another writes down of the changed files.
+        for (s, before) in engines.iter().zip(before) {
+            let found = if itself(s) {
+                s.new_errors(near)
+            } else if compare && self.ws.catch_up(s).is_ok() {
+                let mut known: Vec<&Value> = before.iter().flat_map(|(_, all)| all).map(|d| &d["message"]).collect();
+                let mut is_new = |d: &Value| match known.iter().position(|m| **m == d["message"]) {
+                    Some(i) => {
+                        known.swap_remove(i);
+                        false
+                    }
+                    None => true,
+                };
+                Some(errors(s, &later).into_iter().map(|(f, all)| (f, all.into_iter().filter(&mut is_new).collect())).collect())
+            } else {
+                None
             };
-            Some(later.iter().map(|f| (f.clone(), errors(f).into_iter().filter(&mut is_new).collect())).collect())
-        } else {
-            None
-        };
+            if let Some(found) = found {
+                new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(f, all)));
+            }
+        }
         if let Some(new) = new {
-            v["new_errors"] = json!(new.iter().flat_map(|(f, found)| self.problems(f, found)).collect::<Vec<_>>());
+            v["new_errors"] = json!(new);
         }
         Ok(v)
     }
@@ -1080,13 +1089,32 @@ impl Call<'_> {
         if let Some(s) = sessions.iter().find(|s| !can(s) && files.iter().any(|f| s.spec.language_of(f).is_some())) {
             return Err(Error::new(Kind::NoEngine, format!("the {} engine can't move files yet; `mv` moves it, and then `check` shows what no longer finds it", s.spec.id)));
         }
-        let ask = json!({"files": [{"oldUri": text::uri(from), "newUri": text::uri(&target)}]});
+        // Code of the other language uses what moves too. The writer of stubs is asked first: the
+        // reader can only be told where the stubs go once the new code is known.
+        for s in sessions.clone() {
+            if let Some((reader, writer)) = self.ws.pair(&s)? {
+                sessions.retain(|s| !Arc::ptr_eq(s, &reader) && !Arc::ptr_eq(s, &writer));
+                sessions.extend([writer, reader]);
+            }
+        }
+        let place = |old: &Path, new: &Path| json!({"oldUri": text::uri(old), "newUri": text::uri(new)});
         let mut edit = Merged::default();
         for s in sessions.iter().filter(|s| can(s)) {
-            edit.add(&s.query("workspace/willRenameFiles", ask.clone())?, |u| !self.ws.is_stub_uri(u))?;
+            let mut moves = vec![place(from, &target)];
+            if let Some(dir) = s.stubs_dir.as_deref().filter(|_| s.spec.stubs.is_some()) {
+                let soon = Plan::from_workspace_edit(&edit.clone().into_workspace_edit())?.moving(from, &target);
+                for f in files.iter().filter(|f| s.spec.language_of(f).is_none()) {
+                    let stubs = stubs::moved(dir, f, &soon.after(f), &soon.text_after(f).unwrap_or_default());
+                    moves.extend(stubs.iter().map(|(old, new)| place(old, new)));
+                }
+            }
+            let answer = s.query("workspace/willRenameFiles", json!({"files": moves}))?;
+            // Each engine speaks for its own language.
+            let foreign = |p: &Path| s.spec.language_of(p).is_none() && sessions.iter().any(|o| o.spec.language_of(p).is_some());
+            edit.add(&answer, |u| !self.ws.is_stub_uri(u) && !u.as_str().and_then(text::path_of).is_some_and(|p| foreign(&p)))?;
         }
         let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?.moving(from, &target);
-        self.finish_checked(plan, &sessions[0], &target)
+        self.finish_checked(plan, &sessions, &target)
     }
 
     fn rename(&self) -> Result<Value> {
@@ -1115,7 +1143,7 @@ impl Call<'_> {
         let others: Vec<View> = views.collect();
         if others.is_empty() {
             let near = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
-            return self.finish_checked(Plan::from_workspace_edit(&own)?, &s, &near);
+            return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &near);
         }
         let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
         let source = session::read(&path)?;

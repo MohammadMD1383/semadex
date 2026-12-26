@@ -92,6 +92,47 @@ pub fn names_for(dir: &Path, source: &Path, line: usize, character: usize) -> Ve
     out
 }
 
+/// Where the stubs of a source file go when it moves and holds `text` then: they follow its
+/// package, and those named after the file its name.
+pub fn moved(dir: &Path, source: &Path, target: &Path, text: &str) -> Vec<(PathBuf, PathBuf)> {
+    let head = format!("{MARK}{}", text::uri(source));
+    let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let (old_stem, new_stem) = (stem(source), stem(target));
+    let package = package_of(text);
+    let mut out = Vec::new();
+    for path in stubs_in(dir) {
+        let Ok(content) = session::read(&path) else { continue };
+        // One that is made of several files stays.
+        let mut heads = content.lines().filter(|l| l.starts_with(MARK));
+        if heads.next() != Some(&head) || heads.any(|l| l != head) {
+            continue;
+        }
+        let depth = package_of(&content).split('.').filter(|p| !p.is_empty()).count();
+        let Some(folder) = path.ancestors().nth(depth + 1) else { continue };
+        let name = stem(&path);
+        let name = if name == old_stem {
+            new_stem.clone()
+        } else if name == format!("{}Kt", capitalized(&old_stem)) {
+            format!("{}Kt", capitalized(&new_stem))
+        } else {
+            name
+        };
+        let mut new = folder.to_owned();
+        new.extend(package.split('.').filter(|p| !p.is_empty()));
+        new.push(name + ".java");
+        if new != path {
+            out.push((path, new));
+        }
+    }
+    out
+}
+
+/// The package a file of Java or Kotlin is in.
+fn package_of(text: &str) -> String {
+    let line = text.lines().find_map(|l| l.trim_start().strip_prefix("package "));
+    line.unwrap_or("").chars().take_while(|c| *c != ';' && *c != '/').filter(|c| !c.is_whitespace() && *c != '`').collect()
+}
+
 fn stubs_in(dir: &Path) -> Vec<PathBuf> {
     session::walk_all(dir, |p| p.file_name().is_some_and(|n| n != STATE))
 }
@@ -286,6 +327,25 @@ mod tests {
         assert_eq!(source_of(&stub, 1), None);
         let names = names_for(&dir, Path::new("/w/A.kt"), 1, 6);
         assert_eq!(names.iter().map(|n| (n.line, n.character, n.name.as_str())).collect::<Vec<_>>(), [(2, 13, "A"), (3, 7, "A")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stubs_follow_the_package_and_the_name_of_their_file() {
+        let dir = std::env::temp_dir().join(format!("semadex-moved-{}", std::process::id()));
+        let stubs = dir.join("w/src/main/a/b");
+        std::fs::create_dir_all(&stubs).unwrap();
+        for (name, source) in [("Shop", "shop"), ("ShopKt", "shop"), ("Till", "shop"), ("Other", "other")] {
+            std::fs::write(stubs.join(format!("{name}.java")), format!("//@ file:///w/{source}.kt\npackage a.b;\n")).unwrap();
+        }
+        std::fs::write(stubs.join("Joined.java"), "//@ file:///w/shop.kt\npackage a.b;\n//@ file:///w/other.kt\n").unwrap();
+        let mut found = moved(&dir, Path::new("/w/shop.kt"), Path::new("/w/c/store.kt"), "// new\npackage c.`in` // here\n");
+        found.sort();
+        let names = found.iter().map(|(old, new)| (old.file_stem().unwrap().to_str().unwrap(), new.strip_prefix(&dir).unwrap().to_str().unwrap()));
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [("Shop", "w/src/main/c/in/Shop.java"), ("ShopKt", "w/src/main/c/in/StoreKt.java"), ("Till", "w/src/main/c/in/Till.java")]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
