@@ -23,6 +23,7 @@ oxc_span = "=0.164.0"
 oxc_syntax = "=0.164.0"
 rustc-hash = "2"
 semver = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tsrs_ast = "=7.1.0"

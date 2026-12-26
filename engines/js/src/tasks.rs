@@ -14,6 +14,8 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         "unused" => unused(e, cwd, &args),
         "affected-tests" => affected(e, cwd, &args),
         "package-api" => crate::api::run(e, cwd, &args),
+        "coverage" => crate::coverage::run(e, cwd, &args),
+        "profile" => crate::profile::run(e, cwd, &args),
         "tests" => crate::testing::run(e, cwd, &args),
         "import-cycles" => cycles(e, cwd, &args),
         // Of a project with a deno.json.
@@ -223,7 +225,7 @@ fn unused(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     answer(text, data)
 }
 
-struct Git {
+pub struct Git {
     top: PathBuf,
 }
 
@@ -236,7 +238,7 @@ impl Git {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn at(dir: &Path) -> Result<Git, Value> {
+    pub fn at(dir: &Path) -> Result<Git, Value> {
         Ok(Git { top: PathBuf::from(Self::run(dir, &["rev-parse", "--show-toplevel"])?.trim_end()) })
     }
 
@@ -245,6 +247,28 @@ impl Git {
         let mut all = Self::run(dir, &["diff", "--name-only", "-z", "--no-renames", since, "--"])?;
         all += &Self::run(dir, &["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])?;
         Ok(all.split('\0').filter(|l| !l.is_empty()).map(|l| self.top.join(l)).collect())
+    }
+
+    /// The lines of each file that a commit doesn't have; none for a file that git doesn't know at all.
+    pub fn lines(&self, dir: &Path, since: &str) -> Result<BTreeMap<PathBuf, Option<BTreeSet<u32>>>, Value> {
+        let mut all: BTreeMap<PathBuf, Option<BTreeSet<u32>>> = BTreeMap::new();
+        let mut lines: Option<&mut BTreeSet<u32>> = None;
+        let options = ["-c", "core.quotePath=false", "diff", "-U0", "--no-ext-diff", "--no-color", "--no-renames", "--dst-prefix=b/", since, "--", "."];
+        let diff = Self::run(dir, &options)?;
+        for l in diff.lines() {
+            if let Some(f) = l.strip_prefix("+++ ") {
+                lines = f.strip_prefix("b/").and_then(|f| all.entry(self.top.join(f)).or_insert_with(|| Some(BTreeSet::new())).as_mut());
+            } else if let (Some(at), Some(lines)) = (l.strip_prefix("@@ -"), &mut lines) {
+                // @@ -10,2 +10,3 @@
+                let new = at.split(" +").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
+                let (from, n) = new.split_once(',').unwrap_or((new, "1"));
+                let (from, n): (u32, u32) = (from.parse().unwrap_or(0), n.parse().unwrap_or(0));
+                lines.extend(from..from + n);
+            }
+        }
+        let new = Self::run(dir, &["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])?;
+        all.extend(new.split('\0').filter(|f| !f.is_empty()).map(|f| (self.top.join(f), None)));
+        Ok(all)
     }
 
     /// A file as it was.
@@ -366,6 +390,13 @@ fn since_commit(e: &Engine, since: &str) -> Result<(Vec<PathBuf>, Graph, Vec<Nod
         changed.extend(old.map_or_else(|| every(&g, i), |old| differ(&g, i, &old)));
     }
     Ok((paths, g, changed))
+}
+
+/// The test files that can reach some files.
+pub fn reaching<'a>(g: &Graph, files: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let all: Vec<Node> = files.filter_map(|f| g.at(f)).flat_map(|i| every(g, i)).collect();
+    let found: BTreeSet<PathBuf> = reached_by(g, &all, false).keys().filter(|n| g.files[n.0].test).map(|n| g.files[n.0].path.clone()).collect();
+    found.into_iter().collect()
 }
 
 /// The test files that can notice what changed since a commit.
