@@ -148,8 +148,8 @@ const TOOLS: [Tool; 13] = [
             let list = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
             schema(
                 json!({"action": choice(&["start", "continue", "next", "into", "out", "pause", "wait", "show", "eval", "break", "clear", "stop"]),
-                    "command": list("Program and arguments"), "pid": {"type": "integer", "description": "Or attach to it"}, "at": list("file:12, file:12 if n > 3, or file:12 log n, m to print"),
-                    "expr": text("For eval"), "frame": {"type": "integer"}, "all": flag("Library variables and calls too"),
+                    "command": list("Program and arguments, or browser, URL"), "pid": {"type": "integer", "description": "Or attach to it"}, "at": list("file:12, file:12 if n > 3, or file:12 log n, m to print"),
+                    "expr": text("For eval"), "frame": {"type": "integer"}, "all": flag("Libraries too"),
                     "throws": flag("At caught exceptions too"), "timeout": {"type": "integer", "description": "Seconds, default 30"}}),
                 &["action"],
             )

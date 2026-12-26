@@ -20,6 +20,8 @@ jobs:
         working-directory: engines/js
     steps:
       - uses: actions/checkout@v4
+      # The debugger is tested with them, and with the Chrome that is there.
+      - run: npm install --global bun@1.4.5 deno@2.9.10
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

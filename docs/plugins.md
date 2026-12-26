@@ -124,6 +124,11 @@ The core sends `initialize`, `launch` or `attach`, `setBreakpoints` for each fil
 - `breakpoint` events say when a breakpoint finds its code later, and `stopped` has
   `hitBreakpointIds`. Otherwise the report at the end calls it not reached.
 
+Two additions of semadex, both optional. An adapter that answers `initialize` with
+`"semadexEvaluatesWhileRunning": true` gets `evaluate` without a `frameId` while the program runs; if that
+makes the program stop, it answers at once with an empty result. And the event `semadex/waiting` says that
+the program will do nothing until its user does, like a page that has loaded, so that nobody waits for a stop.
+
 `crates/semadex/examples/toy_debugger.rs` does it in 100 lines.
 
 ## What the core promises an engine

@@ -19,12 +19,16 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
     // The program's own servers are not to get a request from us.
     let asked = started_with_inspector(pid);
     let listening = || ports(pid).into_iter().filter(|p| asked || *p == PORT).find_map(address);
+    if has(&started(pid, "cmdline"), b"--remote-debugging-port") {
+        let url = ports(pid).into_iter().find_map(|p| ask(p, "/json/version").map(|v| (p, v))).and_then(|(p, v)| here(p, &v, 3));
+        return url.map(|u| (u, false)).ok_or_else(|| format!("browser {pid} does not answer at its debugging port; it is the first process of the browser that listens there"));
+    }
     if let Some(url) = listening() {
         return Ok((url, false));
     }
     // The signal ends a program that does not expect it.
     if !expects_signal(pid) {
-        return Err(format!("process {pid} is not Node.js, or was started with --disable-sigusr1"));
+        return Err(format!("process {pid} is not Node.js, or was started with --disable-sigusr1. Deno has to be started with --inspect, a browser with --remote-debugging-port=9222"));
     }
     if TcpStream::connect(("127.0.0.1", PORT)).is_ok() {
         return Err(format!("port {PORT}, where Node would listen, is in use by another process"));
@@ -60,9 +64,16 @@ fn expects_signal(pid: i32) -> bool {
 
 /// Whether `--inspect`, which can name any port, is among its arguments or in NODE_OPTIONS.
 fn started_with_inspector(pid: i32) -> bool {
-    let read = |f: &str| std::fs::read(format!("/proc/{pid}/{f}")).unwrap_or_default();
-    let has = |b: &[u8]| b.windows(9).any(|w| w == b"--inspect");
-    has(&read("cmdline")) || read("environ").split(|b| *b == 0).any(|v| v.starts_with(b"NODE_OPTIONS=") && has(v))
+    let asks = |b: &[u8]| has(b, b"--inspect");
+    asks(&started(pid, "cmdline")) || started(pid, "environ").split(|b| *b == 0).any(|v| v.starts_with(b"NODE_OPTIONS=") && asks(v))
+}
+
+fn started(pid: i32, with: &str) -> Vec<u8> {
+    std::fs::read(format!("/proc/{pid}/{with}")).unwrap_or_default()
+}
+
+fn has(all: &[u8], part: &[u8]) -> bool {
+    all.windows(part.len()).any(|w| w == part)
 }
 
 /// The TCP ports a process listens on.
@@ -89,15 +100,24 @@ fn ports(pid: i32) -> Vec<u16> {
 
 /// The WebSocket address of the inspector on a port, if that is what listens there.
 fn address(port: u16) -> Option<String> {
+    here(port, &ask(port, "/json/list")?[0], 1)
+}
+
+/// The address that an inspector names, as it is from here, with so many parts of its path.
+fn here(port: u16, said: &Value, parts: usize) -> Option<String> {
+    let url = said["webSocketDebuggerUrl"].as_str()?;
+    let start = url.rmatch_indices('/').nth(parts - 1)?.0;
+    Some(format!("ws://127.0.0.1:{port}{}", &url[start..]))
+}
+
+fn ask(port: u16, path: &str) -> Option<Value> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    write!(s, "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
     let mut text = Vec::new();
     // It may keep the connection open; what came so far is enough.
     let _ = s.take(1 << 20).read_to_end(&mut text);
     let text = String::from_utf8_lossy(&text);
-    let list = text.split_once("\r\n\r\n")?.1;
-    let list: Value = serde_json::Deserializer::from_str(list).into_iter().next()?.ok()?;
-    let url = list[0]["webSocketDebuggerUrl"].as_str()?;
-    Some(format!("ws://127.0.0.1:{port}/{}", url.rsplit('/').next()?))
+    let body = text.split_once("\r\n\r\n")?.1;
+    serde_json::Deserializer::from_str(body).into_iter().next()?.ok()
 }
