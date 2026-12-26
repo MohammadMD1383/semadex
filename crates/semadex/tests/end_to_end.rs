@@ -1174,6 +1174,17 @@ fn errors_are_told_in_files_that_still_say_the_old_name() {
 }
 
 #[test]
+fn a_folder_without_source_says_so() {
+    let p = Project::new();
+    let empty = p.dir.path().canonicalize().unwrap().join("empty");
+    std::fs::create_dir_all(empty.join(".git")).unwrap();
+    let at = empty.to_str().unwrap();
+    let (code, _, told) = p.run(&["search", "thing", "-C", at]);
+    assert!(code == 4 && told.starts_with("there is no source file here of Toy, ") && told.ends_with(&format!("; the folder is {at}\n")), "{told}");
+    p.run(&["stop", "-C", at]);
+}
+
+#[test]
 fn a_change_tells_the_warnings_it_brings() {
     let p = Project::new();
     let plugin = p.dir.path().join("plugins/toy/plugin.toml");

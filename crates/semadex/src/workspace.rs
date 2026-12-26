@@ -440,7 +440,9 @@ impl Workspace {
             }
         }
         if wanted.is_empty() {
-            return Err(Error::new(Kind::NoEngine, "no file here belongs to an installed plugin"));
+            let known: Vec<&str> = self.plugins.iter().filter(|p| !p.engines.is_empty()).map(|p| p.name.as_str()).collect();
+            let of = if known.is_empty() { "a language that is installed".to_owned() } else { known.join(", ") };
+            return Err(Error::new(Kind::NoEngine, format!("there is no source file here of {of}; the folder is {}", self.root.display())));
         }
         let mut failures = Vec::new();
         let mut out = Vec::new();
