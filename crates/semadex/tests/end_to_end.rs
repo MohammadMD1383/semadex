@@ -442,6 +442,26 @@ fn a_killed_engine_is_started_again() {
 }
 
 #[test]
+fn stop_ends_an_engine_that_is_at_work() {
+    let p = Project::new();
+    p.ok(&["def", "one"]);
+    let v: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let pid = v["engines"][0]["pid"].as_u64().unwrap().to_string();
+    let runs = || Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(runs());
+    // Sleeps for 2 seconds in the engine.
+    let asked = p.command(&["run", "ask", "--", "slowly"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    p.ok(&["stop"]);
+    assert!(!runs());
+    // It doesn't start everything again.
+    let asked = asked.wait_with_output().unwrap();
+    assert!(!asked.status.success());
+    assert!(String::from_utf8(asked.stderr).unwrap().contains("stopped by `semadex stop`"));
+    assert_eq!(p.ok(&["stop"]), "nothing was running\n");
+}
+
+#[test]
 fn an_engine_that_is_not_installed_leaves_the_others_working() {
     let p = Project::new();
     let dir = p.dir.path().join("plugins/absent");

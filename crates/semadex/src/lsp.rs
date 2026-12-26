@@ -370,6 +370,15 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Ends the engine at once, whatever it is doing.
+    pub fn kill(&self) {
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
         if self.alive() {

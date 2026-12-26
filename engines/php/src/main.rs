@@ -52,6 +52,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     phpantom_lsp::configure_allocator();
+    std::thread::spawn(end_with_the_client);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(phpantom_lsp::PARSE_WORKER_STACK_SIZE)
@@ -73,6 +74,20 @@ fn main() -> std::process::ExitCode {
     });
     // The thread that reads stdin would keep the process alive.
     std::process::exit(0)
+}
+
+/// Ends this program soon after the other side of stdin is gone. While a request is worked on,
+/// nothing else would notice, and a long one would go on for nobody.
+fn end_with_the_client() {
+    let mut stdin = libc::pollfd { fd: 0, events: 0, revents: 0 };
+    // SAFETY: one valid `pollfd`, which lives longer than the call.
+    while unsafe { libc::poll(&mut stdin, 1, -1) } >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        if stdin.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            // What was asked last may still be answered.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::process::exit(0);
+        }
+    }
 }
 
 /// Sends the requests of [`RENAMED`] to the methods here, and keeps a request that follows a change

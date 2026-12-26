@@ -272,7 +272,7 @@ impl Project {
             *plain.entry(f.path.parent().unwrap_or(root).to_owned()).or_default() += 1;
         }
         // Not where most have none.
-        beside.retain(|folder, all| plain.get(folder).is_none_or(|n| *n <= all.values().sum()));
+        beside.retain(|folder, all| plain.get(folder).is_none_or(|n| *n <= all.values().sum::<usize>()));
         for f in files.iter_mut().filter(|f| f.group[0].ends_with('/')) {
             if let Some((group, _)) = f.path.parent().and_then(|p| beside.get(p)).and_then(|all| all.iter().max_by_key(|(_, n)| **n)) {
                 f.group = group.clone();

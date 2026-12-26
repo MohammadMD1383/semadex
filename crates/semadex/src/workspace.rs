@@ -72,6 +72,15 @@ impl Workspace {
         drop(stop);
     }
 
+    /// Stops every engine, also one that is at work. It would go on alone when this process ends.
+    pub fn stop_all(&self) {
+        for s in std::mem::take(&mut *self.sessions.lock().unwrap()) {
+            if Arc::strong_count(&s) > 1 {
+                s.client.kill();
+            }
+        }
+    }
+
     /// Stops engines while all of them together use more than `limit` MB.
     pub fn save_memory(&self, limit: u64) {
         let mut all = self.sessions.lock().unwrap();
@@ -126,6 +135,11 @@ impl Workspace {
 
     fn spec_for(&self, file: &Path) -> Option<&EngineSpec> {
         self.specs().find(|e| self.handles(e, file))
+    }
+
+    /// Which engine a file belongs to: its id and its root.
+    pub fn engine_of(&self, file: &Path) -> Option<(String, PathBuf)> {
+        self.spec_for(file).map(|s| (s.id.clone(), self.engine_root(s, file)))
     }
 
     pub(crate) fn specs(&self) -> impl Iterator<Item = &EngineSpec> {

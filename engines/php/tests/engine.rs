@@ -1412,6 +1412,17 @@ fn a_change_in_one_file_reaches_the_others() {
 }
 
 #[test]
+fn only_the_files_asked_for_are_checked() {
+    let wrong = |name: &str| format!("<?php\nnamespace App;\nclass {name} {{ function go() {{ return new None; }} }}\n");
+    let mut e = Engine::new("asked", &[COMPOSER, ("src/One.php", &wrong("One")), ("src/a b/Two.php", &wrong("Two")), ("src/Three.php", &wrong("Three"))]);
+    assert_eq!(e.check_all().len(), 3);
+    let files = [e.uri("src/One.php"), e.uri("src/a b/Two.php").replace(' ', "%20")];
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": files}));
+    let found = r["items"].as_array().unwrap();
+    assert!(found.len() == 2 && found.iter().all(|f| f["items"].to_string().contains("None")), "{r}");
+}
+
+#[test]
 fn a_change_in_an_included_file_reaches_the_page() {
     let page = "<?php\nrequire_once __DIR__ . '/setup.php';\n$box->open();\nrequire_once __DIR__ . '/late.php';\n$lid->shut();\n";
     let classes = "<?php\nnamespace App;\nclass Box {}\nclass Lid { function open() {} }\n";

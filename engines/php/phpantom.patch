@@ -13045,16 +13045,16 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..2c9f04f
+index 0000000..b0d3c92
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,277 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
 +use std::sync::atomic::{AtomicUsize, Ordering};
 +
-+use tower_lsp_server::gen_lsp_types::{Code, Diagnostic};
++use tower_lsp_server::gen_lsp_types::{Code, Diagnostic, Uri};
 +
 +use crate::Backend;
 +use crate::type_engine::resolver::LendsLoaders;
@@ -13196,6 +13196,7 @@ index 0000000..2c9f04f
 +    /// whose check panics is left out.
 +    pub fn check_whole_project(
 +        &self,
++        only: Option<&std::collections::HashSet<std::path::PathBuf>>,
 +        matters: &(dyn Fn(&Diagnostic) -> bool + Sync),
 +        each: &(dyn Fn(CheckedFile<'_>) + Sync),
 +    ) {
@@ -13203,6 +13204,14 @@ index 0000000..2c9f04f
 +        self.retain_workspace_diagnostic_uris(&mut uris);
 +        // Configuration of frameworks is indexed for the classes it names, but its rules aren't PHP's.
 +        uris.retain(|uri| ![".xml", ".yaml", ".yml", ".neon"].iter().any(|e| uri.ends_with(e)));
++        if let Some(only) = only {
++            uris.retain(|uri| {
++                uri.parse::<Uri>()
++                    .ok()
++                    .and_then(|u| u.to_file_path().ok())
++                    .is_some_and(|p| only.contains(&p))
++            });
++        }
 +        uris.sort();
 +        let rules =
 +            crate::diagnostics::ignore_rules::compile_ignore_rules(&self.config().diagnostics.ignore);

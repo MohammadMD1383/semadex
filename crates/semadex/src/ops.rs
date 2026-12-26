@@ -755,18 +755,27 @@ impl Call<'_> {
         let mut synced = Vec::new();
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
+        let mut missing = Vec::new();
         let mut whole = Vec::new();
         let mut reports = HashMap::new();
         let (mut checked, mut ignored) = (0, 0);
         let mut complete = true;
         for f in &files {
-            let s = match self.ws.session_for_known(f, &mut synced) {
-                Ok(s) => s,
-                Err(e) if e.kind == Kind::NoEngine => {
+            // Trying again takes a walk through the whole project, for each file.
+            let engine = self.ws.engine_of(f);
+            let known = if missing.contains(&engine) { None } else { Some(self.ws.session_for_known(f, &mut synced)) };
+            let s = match known {
+                Some(Ok(s)) => s,
+                None => {
                     unchecked.push(json!(self.ws.shown(f)));
                     continue;
                 }
-                Err(e) => return Err(e),
+                Some(Err(e)) if e.kind == Kind::NoEngine => {
+                    missing.push(engine);
+                    unchecked.push(json!(self.ws.shown(f)));
+                    continue;
+                }
+                Some(Err(e)) => return Err(e),
             };
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
