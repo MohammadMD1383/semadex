@@ -6,7 +6,7 @@ version = "0.1.0"
 [[engine]]
 id = "rust"
 command = ["{plugin}/bin/rust-engine"]
-languages = { rs = "rust" }
+languages = { rs = "rust", "Cargo.toml" = "toml" }
 roots = ["Cargo.toml"]
 watch = ["Cargo.lock", "config.toml", "rust-toolchain.toml", "rust-toolchain"]
 # Problems come from `cargo check`, so nothing the compiler finds is missing.
@@ -100,6 +100,20 @@ when = "Cargo.toml"
 command = ["cargo", "tree"]
 show = true
 
+# semadex run why -- some-crate
+[[task]]
+name = "why"
+when = "Cargo.toml"
+command = ["cargo", "tree", "--invert"]
+show = true
+
+# Versions, features and links of any crate, used or not: semadex run info -- some-crate
+[[task]]
+name = "info"
+when = "Cargo.toml"
+command = ["cargo", "info"]
+show = true
+
 # Those with a newer version, also one that `Cargo.toml` doesn't allow.
 [[task]]
 name = "outdated"
@@ -111,6 +125,12 @@ show = true
 name = "clean"
 when = "Cargo.toml"
 command = ["cargo", "clean"]
+
+[[task]]
+name = "audit"
+engine = "rust"
+early = true
+about = "[--offline]: known vulnerabilities in the crates of Cargo.lock, who needs them and what mends them"
 
 [[task]]
 name = "coverage"

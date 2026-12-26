@@ -37,7 +37,7 @@ version = "0.1.0"
 [[engine]]              # any number
 id = "go"
 command = ["{plugin}/bin/gopls"]          # {plugin} is this folder
-languages = { go = "go" }                 # file extension = LSP language id
+languages = { go = "go" }                 # file extension, or a whole name such as "Cargo.toml" = LSP language id
 roots = ["go.work", "go.mod"]             # the outermost folder with one of these is the root
 
 # Optional:
@@ -68,6 +68,7 @@ command = ["npm", "run", "{script}"]
 name = "api-diff"
 engine = "go"                             # the id of an engine of this plugin, in place of `command`
 about = "OLD NEW: what changed between two versions of a library"   # shown in the list of tasks
+early = true                              # optional: the engine can do it while it still loads the project
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
@@ -236,7 +237,7 @@ several projects should be checked in each, with duplicates merged by the engine
 `window/showMessage` with type error or warning reaches the user as a note on `check` and
 `status`, from then on. Use it when the project could not be read completely. What concerns one answer
 only, such as that usages were matched by name, goes in a `semadex/note` notification (`{"message": text}`)
-before that answer.
+before that answer. `semadex/noticeOver` with the same text takes a `window/showMessage` back.
 
 ## Stubs
 

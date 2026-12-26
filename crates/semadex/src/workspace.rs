@@ -169,13 +169,20 @@ impl Workspace {
     }
 
     pub(crate) fn session(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
+        let s = self.started(spec, root)?;
+        self.catch_up(&s)?;
+        Ok(s)
+    }
+
+    /// The engine, which may still be loading.
+    pub(crate) fn started(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
         let running = || self.running(spec, root);
-        let s = match running() {
-            Some(s) => s,
+        match running() {
+            Some(s) => Ok(s),
             None => {
                 let _one = self.starting.lock().unwrap();
                 match running() {
-                    Some(s) => s,
+                    Some(s) => Ok(s),
                     None => {
                         let log = self
                             .log
@@ -186,13 +193,11 @@ impl Workspace {
                         let mut all = self.sessions.lock().unwrap();
                         all.retain(|s| s.client.alive());
                         all.push(s.clone());
-                        s
+                        Ok(s)
                     }
                 }
             }
-        };
-        self.catch_up(&s)?;
-        Ok(s)
+        }
     }
 
     /// Source files of the workspace that some plugin handles.

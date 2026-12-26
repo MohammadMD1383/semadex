@@ -131,6 +131,8 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String]) {
                     inc.notices.push(m);
                 }
             }
+            // What a warning spoke of has passed.
+            "semadex/noticeOver" => inc.notices.retain(|n| Some(n.as_str()) != p["message"].as_str().map(str::trim)),
             "semadex/note" => {
                 let m = p["message"].as_str().unwrap_or("").trim().to_owned();
                 if !m.is_empty() && !inc.notes.contains(&m) && inc.notes.len() < MAX_NOTICES {

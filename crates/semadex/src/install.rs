@@ -33,13 +33,13 @@ const OURS: &[(&str, &[&str])] = &[
     ("js", &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]),
     ("php", &["php"]),
     ("go", &["go"]),
-    ("rust", &["rs"]),
+    ("rust", &["rs", "Cargo.toml"]),
 ];
 
 /// The plugin of ours that would handle a file.
 pub fn plugin_for(file: &Path) -> Option<&'static str> {
-    let ext = file.extension()?.to_str()?;
-    OURS.iter().find(|(_, files)| files.contains(&ext)).map(|(id, _)| *id)
+    let part = |p: Option<&std::ffi::OsStr>| OURS.iter().find(|(_, files)| p.and_then(|p| p.to_str()).is_some_and(|p| files.contains(&p)));
+    part(file.file_name()).or_else(|| part(file.extension())).map(|(id, _)| *id)
 }
 
 pub fn list() -> Value {
