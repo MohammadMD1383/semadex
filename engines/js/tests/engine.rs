@@ -693,6 +693,33 @@ fn an_inlined_variable_keeps_the_order_of_what_is_done() {
     ok("  const a«» = [1, 2].map((x) => x * 2).join();\n  const s = \"x\".trim();\n  return c ? a : s;", "return c ? [1, 2].map((x) => x * 2).join() : s;");
 }
 
+/// Issue 286.
+#[test]
+fn callers_of_a_constructor_are_those_of_super_too() {
+    let mut e = Engine::on(&[("a.ts", "export class C {\n  constructor(n: number) {}\n}\nclass D extends C {\n  constructor() { super(1); }\n}\nclass E extends C {}\nexport const make = () => new C(2);\nexport const other = () => new E(3);\n")]);
+    for name in ["constructor(n", "C {"] {
+        let item = e.at("textDocument/prepareCallHierarchy", "a.ts", name, json!({}))[0].clone();
+        let found = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let mut names: Vec<&str> = found.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["constructor", "make", "other"], "{found}");
+    }
+}
+
+#[test]
+fn a_config_far_away_wins_over_a_guess() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"files": [], "references": [{"path": "./src/tsconfig.node.json"}]}"#),
+        ("src/tsconfig.node.json", r#"{"compilerOptions": {"composite": true}, "include": ["node"], "references": [{"path": "./tsconfig.src.json"}]}"#),
+        ("src/tsconfig.src.json", r#"{"compilerOptions": {"composite": true}, "include": ["core"]}"#),
+        ("src/node/n.ts", "export {};\n"),
+        ("src/core/a.ts", "export const a = { b: 1 };\na.c;\n"),
+        ("scripts/s.ts", "import { a } from \"../src/core/a\";\nconsole.log(a);\n"),
+    ]);
+    let found = e.at("textDocument/diagnostic", "src/core/a.ts", "a.c", json!({}));
+    assert!(found["items"][0]["message"].as_str().is_some_and(|m| !m.contains("a guess")), "{found}");
+}
+
 #[test]
 fn a_method_takes_a_mapped_type_along_without_its_key() {
     let code = "class C {\n  f<A extends string, N extends { a: 1 } & { [K in A]: number[] }>(n: N, a: A) {\n    return «n[a].map((x) => x + n.a)»;\n  }\n}\n";
