@@ -1,4 +1,4 @@
-//! `rust-engine debug` as the core uses it, with the real GDB and cargo.
+//! `rust-engine debug` as the core uses it, with the real GDB, LLDB and cargo.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,6 +45,10 @@ struct Adapter {
 
 impl Adapter {
     fn new(lib: &str) -> Adapter {
+        Adapter::with(lib, false)
+    }
+
+    fn with(lib: &str, lldb: bool) -> Adapter {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("src")).unwrap();
@@ -55,8 +59,17 @@ impl Adapter {
             "fn main() {\n    println!(\"{:?}\", std::env::args().nth(1));\n    std::process::exit(3);\n}\n",
         )
         .unwrap();
-        let mut child =
-            Command::new(env!("CARGO_BIN_EXE_rust-engine")).arg("debug").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rust-engine"));
+        if lldb && std::env::var_os("SEMADEX_LLDB").is_none() {
+            let found =
+                ["/usr/bin/lldb-dap", "/usr/bin/lldb-dap-18", "/usr/bin/lldb-dap-19", "/usr/bin/lldb-dap-20", "/usr/bin/lldb-dap-21"]
+                    .into_iter()
+                    .find(|p| std::path::Path::new(p).is_file());
+            c.env("SEMADEX_LLDB", found.expect("the tests need lldb-dap: apt install lldb"));
+        } else if !lldb {
+            c.env_remove("SEMADEX_LLDB");
+        }
+        let mut child = c.arg("debug").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         Adapter { child, stdin, stdout, events: Vec::new(), seq: 0, root, _dir: dir }
     }
@@ -154,7 +167,16 @@ impl Drop for Adapter {
 
 #[test]
 fn a_test_stops_where_asked_and_at_its_panic() {
-    let mut a = Adapter::new(LIB);
+    stops_and_panics(false);
+}
+
+#[test]
+fn lldb_stops_there_too() {
+    stops_and_panics(true);
+}
+
+fn stops_and_panics(lldb: bool) {
+    let mut a = Adapter::with(LIB, lldb);
     a.start(
         &["cargo", "test", "sums"],
         json!([{"line": 12, "condition": "items.len() == 2 && i == 1"}, {"line": 13, "logMessage": "sum = {sum}, {item.kind}"}]),
@@ -181,10 +203,124 @@ fn a_test_stops_where_asked_and_at_its_panic() {
 
 #[test]
 fn a_program_gets_its_arguments_and_gives_its_exit_code() {
-    let mut a = Adapter::new(LIB);
-    a.start(&["cargo", "run", "--", "one two"], json!([]));
-    assert_eq!(a.event("exited")["exitCode"], json!(3));
-    assert!(a.output("stdout").contains("Some(\"one two\")"));
+    for lldb in [false, true] {
+        let mut a = Adapter::with(LIB, lldb);
+        a.start(&["cargo", "run", "--", "one two"], json!([]));
+        assert_eq!(a.event("exited")["exitCode"], json!(3));
+        assert!(a.output("stdout").contains("Some(\"one two\")"));
+    }
+}
+
+const VALUES: &str = r#"
+use std::cell::{Cell, RefCell};
+use std::collections::*;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+#[derive(Clone)]
+pub enum Kind { Plain, Named { tag: String }, Pair(u8, char) }
+#[derive(Clone)]
+pub struct Item { pub price: u32, pub kind: Kind, pub next: Option<Box<Item>> }
+#[derive(Clone, Copy)]
+pub enum Level { Low, High = 7 }
+pub struct Wrap(pub i64);
+pub trait Shape { fn area(&self) -> f64; }
+impl Shape for Wrap { fn area(&self) -> f64 { self.0 as f64 } }
+pub fn look(items: &[Item], text: &str) -> usize {
+    let (small, minus, large, half, letter, yes, unit) = (200u8, -3i8, 1u128 << 100, 1.5f32, 'é', true, ());
+    let three = (1u8, 'x', "s");
+    let nested = vec![vec![1u8, 2], vec![]];
+    let quoted = String::from("a\"b\n");
+    let (some, none, no_text, first) = (Some(3u32), None::<u32>, None::<String>, items.first());
+    let bad: Result<u8, String> = Err("bad".into());
+    let kinds = [Kind::Plain, Kind::Named { tag: "t".into() }, Kind::Pair(1, 'z')];
+    let levels = [Level::Low, Level::High];
+    let map = HashMap::from([("k".to_string(), 1u32)]);
+    let set = HashSet::from([9u16]);
+    let tree: BTreeMap<u32, String> = (0..30).map(|i| (i, i.to_string())).collect();
+    let letters = BTreeSet::from(['a', 'b']);
+    let mut ring: VecDeque<i32> = (0..4).collect();
+    ring.pop_front();
+    ring.extend([9, 10]);
+    let count = Rc::new(Wrap(4));
+    let shared = Arc::new(Mutex::new(vec![1u8]));
+    let cell = (Cell::new(3u8), RefCell::new("r".to_string()));
+    let counted: Rc<str> = "rc".into();
+    let part = &three.2[..1];
+    let shape: Box<dyn Shape> = Box::new(Wrap(8));
+    let path = std::path::PathBuf::from("/tmp/x");
+    std::hint::black_box((&small, &minus, &large, &half, &letter, &yes, &unit, &three, &nested, &quoted, &some, &none));
+    std::hint::black_box((&no_text, &first, &bad, &kinds, &levels, &map, &set, &tree, &letters, &ring, &count, &shared));
+    std::hint::black_box((&cell, &counted, &part, &shape, &path));
+    text.len() // here
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn looks() {
+        let last = Item { price: 1, kind: Kind::Pair(4, 'q'), next: None };
+        let items = [Item { price: 2, kind: Kind::Plain, next: Some(Box::new(last)) }];
+        assert_eq!(look(&items, "text"), 4);
+    }
+}
+"#;
+
+#[test]
+fn lldb_shows_values_as_rust_writes_them() {
+    let mut a = Adapter::with(VALUES, true);
+    let line = VALUES.lines().position(|l| l.ends_with("// here")).unwrap() + 1;
+    a.start(&["cargo", "test", "looks"], json!([{"line": line}]));
+    let s = a.event("stopped");
+    let thread = &s["threadId"];
+    let (_, _, v) = a.place(thread);
+    for (name, value) in [
+        ("items", "&[Item { price: 2, kind: Plain, next: Some(&Item { price: 1, kind: Pair {…}, next: None }) }]"),
+        ("text", "\"text\""),
+        ("small", "200"),
+        ("minus", "-3"),
+        ("large", "1267650600228229401496703205376"),
+        ("half", "1.5"),
+        ("letter", "'é'"),
+        ("yes", "true"),
+        ("unit", "()"),
+        ("three", "(1, 'x', \"s\")"),
+        ("nested", "[[1, 2], []]"),
+        ("quoted", "\"a\\\"b\\n\""),
+        ("some", "Some(3)"),
+        ("none", "None"),
+        ("no_text", "None"),
+        ("bad", "Err(\"bad\")"),
+        ("kinds", "[Plain, Named { tag: \"t\" }, Pair(1, 'z')]"),
+        ("levels", "[Low, High]"),
+        ("map", "{\"k\": 1}"),
+        ("set", "{9}"),
+        ("letters", "{'a', 'b'}"),
+        ("ring", "[1, 2, 3, 9, 10]"),
+        ("count", "Rc(Wrap(4))"),
+        ("shared", "Arc(Mutex([1]))"),
+        ("cell", "(Cell(3), RefCell(\"r\"))"),
+        ("counted", "Rc(\"rc\")"),
+        ("part", "\"s\""),
+        ("shape", "Box(Wrap(8))"),
+        ("path", "\"/tmp/x\""),
+    ] {
+        assert_eq!(v[name], json!(value), "{name}");
+    }
+    let tree = v["tree"].as_str().unwrap();
+    assert!(tree.starts_with("{0: \"0\", 1: \"1\", ") && tree.ends_with("19: \"19\", … 10 more}"), "{tree}");
+    for (code, value) in [
+        ("items[0].next.unwrap().price", "1"),
+        ("items[0].price * 2 + 1", "5"),
+        ("kinds[1].tag == \"t\"", "true"),
+        ("nested[0].len() == 2 && small > 100", "true"),
+        ("no_text.is_none()", "true"),
+        ("shared.lock().unwrap()[0]", "1"),
+        ("cell.1", "RefCell(\"r\")"),
+        ("*first.unwrap()", "Item { price: 2, kind: Plain, next: Some(&Item { price: 1, kind: Pair(4, 'q'), next: None }) }"),
+        ("shape.0", "8"),
+    ] {
+        assert_eq!(a.eval(thread, code), value, "{code}");
+    }
 }
 
 #[test]

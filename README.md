@@ -345,7 +345,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   project with what they call, and all functions by their own time, with threads, inlined functions, time in the
   system and memory. `run profile test NAME`, `run profile bench NAME` and `run profile ./some-program` work too, and
   `--seconds 10` before them ends a program that doesn't end by itself. It is built apart, in
-  `target/semadex-profile`. It needs Linux with `kernel.perf_event_paranoid` at 2 or less, and no other tool.
+  `target/semadex-profile`. On Linux it needs `kernel.perf_event_paranoid` at 2 or less, and no other tool. On macOS
+  it uses [samply](https://github.com/mstange/samply) (`cargo install --locked samply`) and tells neither memory nor
+  the system's share.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
   use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
   and through programs that a test starts.
@@ -356,7 +358,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
-  panic. Values are shown as Rust writes them. It needs GDB 14 or newer.
+  panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
+  comes with Xcode's command line tools.
 - To index other features or another target, put this into `Cargo.toml`:
 
   ```toml
@@ -368,12 +371,14 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 
 Known gaps:
 
+- The debugger and the profiler have never run on a Mac. They compile for it, and what they use there, LLDB and
+  recordings of samply, was tested on Linux.
 - One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
   refuses when the name is mentioned there.
 - About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
   not import what it used, and extracting code can run into the borrow checker.
-- The debugger follows one program, doesn't step into closures that the standard library calls, and has
-  nothing for macOS, where GDB can't be used.
+- The debugger follows one program and doesn't step into closures that the standard library calls. With LLDB the
+  program writes to a terminal, so it may color its output.
 - Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
   1.100 knows the unstable features they use.
 

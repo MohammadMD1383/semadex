@@ -14,7 +14,7 @@ check = "complete"
 # The first index takes about as long as the first `cargo check` of the project.
 load-timeout = 1800
 
-# Cargo commands are built first, then their program runs under GDB.
+# Cargo commands are built first, then their program runs under GDB or LLDB.
 [[debugger]]
 id = "rust"
 command = ["{plugin}/bin/rust-engine", "debug"]
