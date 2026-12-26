@@ -286,6 +286,12 @@ fn broken_imports(db: &RootDatabase, file: SourceFile, parse: &Parse) -> Vec<Dia
             {
                 return None;
             }
+            if let [kotlin, .., name] = segments
+                && kotlin.as_str() == "kotlin"
+                && is_synthetic_function_type(name.as_str())
+            {
+                return None;
+            }
             let known = (1..segments.len()).rev().find(|count| {
                 let start = Path::new(segments[..*count].iter().copied());
                 hir::resolve_import_path(db, file, &start) != Resolution::Unresolved

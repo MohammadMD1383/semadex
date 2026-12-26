@@ -1185,6 +1185,31 @@ fn a_maven_build_is_read_from_its_poms_and_again_when_one_changes() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn what_a_build_generates_later_is_found() {
+    let root = workspace("generated");
+    std::fs::write(
+        root.join("pom.xml"),
+        "<project><groupId>org.example</groupId><artifactId>shop</artifactId></project>",
+    )
+    .unwrap();
+    let main = root.join("src/main/kotlin/app/Main.kt");
+    std::fs::write(&main, "package app\nclass Main\n").unwrap();
+    let mut client = Client::start(&root);
+    client.wait_for_load(1);
+    let generated = root.join("target/generated-sources/openapi/app/Api.kt");
+    std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
+    std::fs::write(&generated, "package app\nclass Api\n").unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": uri(&generated), "type": 1 }] }),
+    );
+    client.wait_for_load(2);
+    assert_eq!(client.workspace_symbols("Api"), vec!["Api"]);
+    client.shut_down();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// An executable script at `path` that runs `body` (`/bin/sh`).
 #[cfg(unix)]
 fn script(path: &Path, body: &str) {

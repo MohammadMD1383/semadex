@@ -323,6 +323,16 @@ def javaSourceSetExport = { project, sourceSet ->
     if (kotlinSources != null) {
         kotlinSources.srcDirs.each { directories << it.absolutePath }
     }
+    // semadex: where annotation processors write classes, also while they haven't.
+    try {
+        def processors = project.configurations.findByName(sourceSet.annotationProcessorConfigurationName)
+        def writesNone = ~/lombok.*|spring-.*|error_?prone.*|nullaway|auto-service|picocli-codegen|log4j-core|checker/
+        if (processors != null && processors.allDependencies.any { !(it.name ==~ writesNone) }) {
+            def directory = project.tasks.findByName(sourceSet.compileJavaTaskName)?.options?.generatedSourceOutputDirectory?.asFile?.getOrNull()
+            if (directory != null) directories << directory.absolutePath
+        }
+    } catch (ignored) {
+    }
     def resolved = resolveClasspath(project, sourceSet.compileClasspathConfigurationName, false)
     def moduleDependencies = []
     resolved.projects.each { dependency ->

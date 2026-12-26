@@ -1,0 +1,50 @@
+// Adds `semadexGenerate`, which depends on every task that writes source.
+gradle.projectsEvaluated { g ->
+    if (g.parent != null) return
+    def makers = []
+    def folders = [] as LinkedHashSet
+    def writesNone = ~/lombok.*|spring-.*|error_?prone.*|nullaway|auto-service|picocli-codegen|log4j-core|checker/
+    // Of the variants and platforms of a module one is enough, the JVM's.
+    def isOther = ~/.*(Release|Ios|Macos|Linux|Mingw|Watchos|Tvos|AndroidNative|Js(?![a-z])|Wasm).*/
+    g.rootProject.allprojects { p ->
+        def output = p.layout.buildDirectory.get().asFile
+        def add = { sources ->
+            makers << sources.sourceDirectories
+            sources.srcDirs.each { if (it.toPath().startsWith(output.toPath())) folders << it }
+        }
+        // Tests of a module that has none only cost: their processors need the compiled main code.
+        def hasFiles = { name, sources ->
+            def own = [new File(p.projectDir, "src/$name")] + sources.srcDirs.findAll { !it.toPath().startsWith(output.toPath()) }
+            own.any { it.isDirectory() }
+        }
+        def java = p.extensions.findByName('sourceSets')
+        java?.each { set ->
+            if (!hasFiles(set.name, set.java)) return
+            try {
+                add(set.java)
+                def processors = p.configurations.findByName(set.annotationProcessorConfigurationName)
+                if (processors != null && processors.allDependencies.any { !(it.name ==~ writesNone) }) {
+                    def compile = p.tasks.named(set.compileJavaTaskName)
+                    makers << compile
+                    def folder = compile.get().options.generatedSourceOutputDirectory.asFile.getOrNull()
+                    if (folder != null) folders << folder
+                }
+            } catch (ignored) {
+            }
+        }
+        try {
+            p.extensions.findByName('kotlin')?.sourceSets?.each { set -> if (!(set.name.capitalize() ==~ isOther) && hasFiles(set.name, set.kotlin)) add(set.kotlin) }
+        } catch (ignored) {
+        }
+        def testsHere = ['test', 'commonTest', 'jvmTest'].any { new File(p.projectDir, "src/$it").isDirectory() }
+        p.tasks.names.each { name ->
+            def isMaker = name ==~ /ksp\w*Kotlin\w*/ || name ==~ /kapt\w*Kotlin\w*/ || name == 'generateDebugSources'
+            if (isMaker && !name.startsWith('kaptGenerateStubs') && !(name ==~ isOther) && (testsHere || !name.contains('Test'))) makers << p.tasks.named(name)
+        }
+    }
+    g.rootProject.tasks.register('semadexGenerate') { t ->
+        t.dependsOn(makers)
+        // An empty folder says that nothing is written there.
+        t.doLast { folders.each { it.mkdirs() } }
+    }
+}

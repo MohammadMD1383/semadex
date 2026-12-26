@@ -8,6 +8,7 @@ pub mod duplicates;
 pub mod edits;
 pub mod error;
 pub mod flow;
+pub mod generate;
 pub mod graph;
 pub mod history;
 pub mod install;

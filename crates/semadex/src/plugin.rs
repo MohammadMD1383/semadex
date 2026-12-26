@@ -55,6 +55,10 @@ pub struct EngineSpec {
     /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
     #[serde(default)]
     pub watch: Vec<String>,
+    /// Folders below that of each of `roots` where a build writes source, such as `build/generated`. The engine hears of
+    /// changes there although git ignores them.
+    #[serde(default)]
+    pub generated: Vec<String>,
     /// Files that the engine reads only when it starts, as paths below the root. It is started again when
     /// one of them changes. Git may ignore them, as with what a build writes.
     #[serde(default)]
@@ -123,6 +127,8 @@ pub enum CoreTask {
     AffectedTests,
     Coverage,
     Profile,
+    /// Has the build write its sources.
+    Generate,
     /// Code by its shape.
     Find,
     Replace,
@@ -134,7 +140,7 @@ impl CoreTask {
     /// Whether it runs programs of the project, which see the caller's environment, or needs no engine. The
     /// others ask an engine that is loaded already.
     pub fn is_of_caller(self) -> bool {
-        matches!(self, CoreTask::Coverage | CoreTask::Profile | CoreTask::Duplicates)
+        matches!(self, CoreTask::Coverage | CoreTask::Profile | CoreTask::Generate | CoreTask::Duplicates)
     }
 }
 
@@ -354,6 +360,11 @@ impl EngineSpec {
             Some(suffix) => name.ends_with(suffix),
             None => name == w,
         })
+    }
+
+    /// Whether it marks the folder of a project or of a part of one.
+    pub fn is_marker(&self, path: &Path) -> bool {
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.roots.iter().any(|r| r == n))
     }
 }
 

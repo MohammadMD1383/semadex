@@ -7,6 +7,7 @@ use crate::dependencies;
 use crate::duplicates;
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
+use crate::generate;
 use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
@@ -1627,6 +1628,7 @@ impl Call<'_> {
                 CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Generate => generate::run(self.ws, &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Find => shape::run(self.ws, self.cwd(), false, &args)?.answer,
                 CoreTask::Replace => self.replace_shape(&args)?,
