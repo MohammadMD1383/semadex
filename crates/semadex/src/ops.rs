@@ -6,14 +6,14 @@ use crate::error::{Error, Kind, Result};
 use crate::history::{self, git};
 use crate::memory;
 use crate::plugin::Coverage;
-use crate::session::{self, Session};
+use crate::session::{self, Reports, Session};
 use crate::settings::{Level, Settings};
 use crate::stubs;
 use crate::text;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -826,11 +826,13 @@ impl Call<'_> {
         // Elsewhere a mistake in the settings only means that there are none.
         let _ = self.settings.set(Settings::of(&self.ws.root)?);
         let floor = severity_rank(self.str("severity").unwrap_or("warning"))?;
+        let at_least = |p: &Value| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor);
         let mut synced = Vec::new();
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
         let mut whole = Vec::new();
         let mut reports = HashMap::new();
+        let mut others: Vec<(Arc<Session>, Reports)> = Vec::new();
         let (mut checked, mut ignored, mut off) = (0, 0, 0);
         let mut complete = true;
         for f in &files {
@@ -844,8 +846,13 @@ impl Call<'_> {
             };
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
+            let at = others.iter().position(|(o, _)| Arc::ptr_eq(o, &s)).unwrap_or_else(|| {
+                others.push((s.clone(), Reports::new()));
+                others.len() - 1
+            });
+            let more = &mut others[at].1;
             if files.len() >= WHOLE_PROJECT && !whole.iter().any(|(w, _)| Arc::ptr_eq(w, &s)) {
-                whole.push((s.clone(), s.all_diagnostics(&files)?));
+                whole.push((s.clone(), s.all_diagnostics(&files, more)?));
             }
             let report = whole.iter_mut().find(|(w, _)| Arc::ptr_eq(w, &s)).and_then(|(_, all)| all.as_mut()?.remove(&text::uri(f)));
             // A file the report leaves out was not checked, which is not the same as clean.
@@ -856,12 +863,20 @@ impl Call<'_> {
                     ignored += 1;
                     continue;
                 }
-                None => s.diagnostics(f)?,
+                None => s.diagnostics_and_more(f, more)?,
             };
-            off += found.iter().filter(|d| self.level(&s, f, d) == Some(Level::Off)).count();
-            items.extend(self.problems(&s, f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+            off += self.switched_off(&s, f, &found);
+            items.extend(self.problems(&s, f, &found).into_iter().filter(at_least));
             if !found.is_empty() {
                 reports.insert(self.ws.shown(f), (s, found));
+            }
+        }
+        let ours: HashSet<&PathBuf> = files.iter().collect();
+        for (s, more) in &others {
+            for (f, found) in more.iter().filter(|(f, _)| !ours.contains(f)) {
+                off += self.switched_off(s, f, found);
+                // First, since much of the rest can come from it.
+                items.splice(0..0, self.problems(s, f, found).into_iter().filter(at_least));
             }
         }
         items.sort_by_key(|p| severity_rank(p["severity"].as_str().unwrap_or("")).unwrap_or(9));
@@ -896,6 +911,10 @@ impl Call<'_> {
     fn level(&self, s: &Session, f: &Path, d: &Value) -> Option<Level> {
         let settings = self.settings.get_or_init(|| Settings::of(&self.ws.root).unwrap_or_default());
         settings.level(f, &s.spec.id, &code_of(d))
+    }
+
+    fn switched_off(&self, s: &Session, f: &Path, found: &[Value]) -> usize {
+        found.iter().filter(|d| self.level(s, f, d) == Some(Level::Off)).count()
     }
 
     fn problems(&self, s: &Session, f: &Path, found: &[Value]) -> Vec<Value> {

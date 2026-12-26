@@ -278,6 +278,9 @@ title. These help an agent:
 `"certain"`, says that every error reported is real but some may be missing; `check` then points to
 `verify`. **A false error is worse than a missing one**: an agent will try to fix it.
 
+Problems of files that are not source files, such as the settings that a file is under, go into
+`relatedDocuments` of the answer, for one file as the standard has it and for `workspace/diagnostic` too.
+
 A `workspace/diagnostic` request has `files`, the URIs that matter, besides the standard's
 parameters; an engine can look at those only. The report should list every file it checked, clean ones
 with no items, and all severities. Files it leaves out are asked for one by one, which is slow but

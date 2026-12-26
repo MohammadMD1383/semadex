@@ -9,6 +9,7 @@ mod calls;
 mod commonjs;
 mod components;
 mod compat;
+mod configs;
 mod coverage;
 mod debug;
 mod deno;
@@ -312,7 +313,14 @@ impl Engine {
             "typeHierarchy/subtypes" => Some(heritage::subtypes(self, &p["item"])),
             "textDocument/codeAction" => Some(refactor::offer(self, p)),
             "codeAction/resolve" => refactor::resolve(self, p),
-            "textDocument/diagnostic" => Some(self.diagnostics(p)),
+            "textDocument/diagnostic" => Some(self.diagnostics(p).map(|mut r| {
+                let mut configs = configs::Problems::default();
+                if let Some(file) = p["textDocument"]["uri"].as_str().and_then(text::path_of) {
+                    configs.of(self, &file);
+                }
+                r["relatedDocuments"] = configs.related();
+                r
+            })),
             "semadex/task" => Some(tasks::run(self, p)),
             "workspace/diagnostic" => Some(Ok(self.all_diagnostics(p))),
             "textDocument/documentSymbol" => Some(outline::symbols(self, p)),
@@ -458,6 +466,7 @@ impl Engine {
         }
         let few = projects.len() <= PROJECTS;
         let mut items = Vec::new();
+        let mut configs = configs::Problems::default();
         for (config, files) in &projects {
             // With a file open tsrs has the project of these files, and does not take them for a
             // part of another one that imports them.
@@ -475,6 +484,7 @@ impl Engine {
                 }
             }
             items.extend(self.diagnostics_of(files));
+            configs.of(self, &files[0]);
             for uri in more {
                 if let Some(close) = self.docs.lock().unwrap().release(&uri) {
                     self.to_server(&close);
@@ -484,7 +494,7 @@ impl Engine {
                 self.to_server(&close);
             }
         }
-        json!({"items": items})
+        json!({"items": items, "relatedDocuments": configs.related()})
     }
 
     fn diagnostics_of(&self, files: &[PathBuf]) -> Vec<Value> {

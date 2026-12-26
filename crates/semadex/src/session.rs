@@ -93,6 +93,15 @@ pub fn read(p: &Path) -> Result<String> {
     std::fs::read_to_string(p).map_err(|e| Error::io(p.display(), e))
 }
 
+/// Problems by file.
+pub type Reports = HashMap<PathBuf, Vec<Value>>;
+
+/// What an answer tells of other files than the one asked for, such as the settings it is under.
+fn related(answer: &mut Value) -> Reports {
+    let Value::Object(all) = answer["relatedDocuments"].take() else { return Reports::new() };
+    all.into_iter().filter_map(|(uri, mut r)| Some((text::path_of(&uri)?, serde_json::from_value(r["items"].take()).ok()?))).collect()
+}
+
 impl Session {
     pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
         // Stamped first: a change made while the engine loads is then reported to it.
@@ -278,8 +287,8 @@ impl Session {
 
     /// Diagnostics of the whole project in one request, by URI. `None` if the engine can't.
     /// `files` are the ones that matter; an engine may tell about others as well. `None` stands for a
-    /// file that the language's own tools ignore.
-    pub fn all_diagnostics(&self, files: &[PathBuf]) -> Result<Option<HashMap<String, Option<Vec<Value>>>>> {
+    /// file that the language's own tools ignore. `more` gets what is said about other files.
+    pub fn all_diagnostics(&self, files: &[PathBuf], more: &mut Reports) -> Result<Option<HashMap<String, Option<Vec<Value>>>>> {
         if self.client.capabilities["diagnosticProvider"]["workspaceDiagnostics"] != json!(true) {
             return Ok(None);
         }
@@ -289,6 +298,7 @@ impl Session {
         let previous: Vec<Value> = reports.iter().map(|(uri, (id, _))| json!({"uri": uri, "value": id})).collect();
         let params = json!({"previousResultIds": previous, "files": files});
         let mut r = self.client.request_within("workspace/diagnostic", params, limit)?;
+        more.extend(related(&mut r));
         let mut kept = HashMap::new();
         let mut out: HashMap<String, Option<Vec<Value>>> = HashMap::new();
         for f in r["items"].as_array_mut().into_iter().flatten() {
@@ -327,12 +337,19 @@ impl Session {
     }
 
     pub fn diagnostics(&self, p: &Path) -> Result<Vec<Value>> {
+        self.diagnostics_and_more(p, &mut Reports::new())
+    }
+
+    /// `more` gets what is said about other files.
+    pub fn diagnostics_and_more(&self, p: &Path, more: &mut Reports) -> Result<Vec<Value>> {
         let uri = text::uri(p);
         let list = if self.client.supports("diagnosticProvider") {
             self.open(p)?;
             // A compiler may have to build the project first.
             let limit = Duration::from_secs(self.spec.load_timeout);
-            self.client.request_within("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}), limit)?["items"].take()
+            let mut r = self.client.request_within("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}), limit)?;
+            more.extend(related(&mut r));
+            r["items"].take()
         } else {
             // Close and open again: the push that follows is about the text we just sent.
             let seen = self.client.push_count(&uri);

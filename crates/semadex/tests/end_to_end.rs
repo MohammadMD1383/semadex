@@ -239,6 +239,20 @@ fn a_large_check_finds_what_single_checks_find() {
 }
 
 #[test]
+fn a_check_also_tells_of_the_settings_a_file_is_under() {
+    let p = Project::new();
+    p.write("toy.settings", "x\n");
+    let (code, out, _) = p.run(&["check", "a.toy"]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("1 errors in 1 files"), "{out}");
+    for i in 0..30 {
+        p.write(&format!("n{i}.toy"), "");
+    }
+    let (_, out, _) = p.run(&["check", "--all"]);
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("\n1 errors in 32 files"), "{out}");
+}
+
+#[test]
 fn a_rename_is_shown_first_and_written_on_request() {
     let p = Project::new();
     let out = p.ok(&["rename", "one", "uno"]);
