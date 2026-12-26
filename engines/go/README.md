@@ -36,6 +36,8 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_convert.go` | Function to method and back, parameters into a struct, a value to a parameter, getter and setter |
 | `golang/semadex_fixes.go` | More quick fixes for compile errors |
 | `golang/semadex_addtest.go` | A test for a function: picks types for type parameters, and the file |
+| `golang/semadex_logic.go` | A yes or no turned around, if to switch and back, one if and two |
+| `analysis/sqlargs` | Counts the placeholders and columns of SQL against the Go values |
 | `golang/semadex_builtin.go` | Lets `doc` and others name what the language has built in |
 | `server/semadex_profile.go` | `run profile`: builds with an extra file that writes the profiles, and reads them |
 | `server/semadex_modfile.go` | Outline and definitions in `go.mod` and `go.work` |

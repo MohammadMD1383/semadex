@@ -168,6 +168,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if cache.SemadexCFailed(mps[0]) {
 		types[uri] = withoutC(types[uri])
 	}
+	types[uri] = withoutGuesses(snapshot, mps[0], types[uri])
 	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
 	if err != nil {
 		return nil, err
@@ -564,6 +565,9 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 				}
 			}
 			files := mp.CompiledGoFiles
+			for _, uri := range files {
+				types[uri] = withoutGuesses(snapshot, mp, types[uri])
+			}
 			if cache.SemadexCFailed(mp) {
 				files = slices.Clone(files)
 				for uri := range types {
@@ -612,6 +616,27 @@ func syntaxErrors(mp *metadata.Package, types diagMap) bool {
 	return slices.ContainsFunc(mp.CompiledGoFiles, func(uri protocol.DocumentURI) bool {
 		return slices.ContainsFunc(types[uri], func(d *cache.Diagnostic) bool { return d.Source == cache.ParseError })
 	})
+}
+
+// withoutGuesses leaves out what the type checker concludes from constants that it doesn't know, as
+// the C compiler failed on the package that has them: that all of them are the same.
+func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	guess := func(d *cache.Diagnostic) bool {
+		return d.Code == "UnusedImport" || (d.Code == "DuplicateLitKey" || d.Code == "DuplicateCase") && strings.Contains(d.Message, " unknown ")
+	}
+	if !slices.ContainsFunc(ds, guess) {
+		return ds
+	}
+	failed := cache.SemadexCFailed(mp)
+	for _, id := range mp.DepsByPkgPath {
+		if dep := snapshot.Metadata(id); dep != nil {
+			failed = failed || cache.SemadexCFailed(dep)
+		}
+	}
+	if !failed {
+		return ds
+	}
+	return slices.DeleteFunc(slices.Clone(ds), guess)
 }
 
 // withoutC leaves out that C names are unknown, because the C code doesn't compile.

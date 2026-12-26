@@ -466,6 +466,9 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
   your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
   compares your own module with its last tag, or `--since COMMIT`, for the next version number.
+- It counts in SQL: a query for `database/sql`, sqlx or pgx that gets more or fewer values than it has placeholders, and a
+  `Scan` that reads another number of columns than the query gives, fail every time they run. Queries that are put
+  together at run time are left out.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
@@ -523,7 +526,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
   error, surround with or take out of `if`, `for` and functions, make a function a method and back, put parameters
   into a struct, make a value a parameter that callers pass, hide a field behind a getter and a setter, write a test with
-  a table for its cases. Inlining the only use of a variable removes the
+  a table for its cases, turn a yes/no function or variable around with its name and all uses, make a switch of an
+  if and back, join and split ifs. Inlining the only use of a variable removes the
   variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 

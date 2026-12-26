@@ -367,7 +367,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				}
 				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, analysis[uri]))
 				ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return onPurpose(d) || (!b.Named || incomplete) && missing(d) })
-				ds = withoutClashes(ctx, other, mp, ds)
+				ds = withoutClashes(ctx, other, mp, notMeant(ctx, snapshot, other, mp, ds))
 				report.own[uri] = withoutUnknownC(ctx, other, mp, ds)
 				if report.own[uri], err = noC(ctx, other, uri, report.own[uri]); err != nil {
 					return err
@@ -385,7 +385,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				if mps, err := other.MetadataForFile(ctx, uri, false); err == nil && len(mps) > 0 {
 					mp = mps[0]
 				}
-				ds = withoutUnknownC(ctx, other, mp, withoutClashes(ctx, other, mp, ds))
+				ds = withoutUnknownC(ctx, other, mp, withoutClashes(ctx, other, mp, notMeant(ctx, snapshot, other, mp, ds)))
 				for _, d := range ds {
 					if d.Severity != protocol.SeverityError || onPurpose(d) {
 						continue
@@ -551,6 +551,52 @@ func withoutClashes(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.
 	}
 	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
 		return d.Code == "DuplicateDecl" || programs && d.Severity == protocol.SeverityError && d.Source == cache.TypeError
+	})
+}
+
+// notMeant leaves out errors of what isn't there in a package that can't be meant for the build, as it
+// imports one that has no files for it, and names that such files of another package would declare.
+func notMeant(ctx context.Context, usual, other *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	if mp == nil || !slices.ContainsFunc(ds, missing) {
+		return ds
+	}
+	excluded := func(path metadata.ImportPath) bool {
+		mps := usual.MetadataGraph().ForPackagePath[metadata.PackagePath(path)]
+		if len(mps) > 0 && len(mps[0].GoFiles) > 0 {
+			return true
+		}
+		if mp.Module == nil {
+			return false
+		}
+		rel, ok := strings.CutPrefix(string(path), mp.Module.Path+"/")
+		return ok && countGo(filepath.Join(mp.Module.Dir, filepath.FromSlash(rel))) > 0
+	}
+	for path, id := range mp.DepsByImpPath {
+		if dep := other.Metadata(id); path != "unsafe" && (id == "" || dep == nil || len(dep.CompiledGoFiles) == 0) && excluded(path) {
+			return slices.DeleteFunc(slices.Clone(ds), missing)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		qualified, ok := strings.CutPrefix(d.Message, "undefined: ")
+		pkg, name, dot := strings.Cut(qualified, ".")
+		if d.Code != "UndeclaredImportedName" || !ok || !dot {
+			return false
+		}
+		word := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+		for _, id := range mp.DepsByImpPath {
+			dep := other.Metadata(id)
+			if dep == nil || string(dep.Name) != pkg && !strings.HasSuffix(string(dep.PkgPath), "/"+pkg) {
+				continue
+			}
+			for _, uri := range dep.IgnoredFiles {
+				if fh, err := other.ReadFile(ctx, uri); err == nil && strings.HasSuffix(string(uri), ".go") {
+					if src, err := fh.Content(); err == nil && word.Match(src) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	})
 }
 

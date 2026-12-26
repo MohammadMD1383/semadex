@@ -50,7 +50,7 @@ func (r SemadexRefactoring) Title() string { return r.title }
 // ChangesUses reports whether the refactoring changes the uses of a declaration wherever they are.
 func (r SemadexRefactoring) ChangesUses() bool {
 	return r.Op == opSignature || r.Op == opInlineAll || r.Op == opMove ||
-		r.Op == opToMethod || r.Op == opToFunction || r.Op == opParameters || r.Op == opEncapsulate
+		r.Op == opToMethod || r.Op == opToFunction || r.Op == opParameters || r.Op == opEncapsulate || r.Op == opInvert
 }
 
 // Elsewhere returns the refactoring for a snapshot with another folder, from which it would read paths.
@@ -179,6 +179,9 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 				add(opEncapsulate, loc, get+", Set"+get, "Generate a getter and a setter for %s; give one name for only a getter", id.Name)
 			}
 		}
+		if invertible(f, cur, obj) {
+			add(opInvert, loc, opposite(id.Name), "Turn %s around: the opposite name for the opposite value, everywhere", id.Name)
+		}
 		if deletable(f, cur, obj) {
 			plain(opDelete, "Delete %s, if nothing uses it")
 		}
@@ -294,7 +297,7 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 			return nil, err
 		}
 		return c.introduceParameter(f, start, end, param)
-	case opHandle, opSurround, opUnwrap:
+	case opHandle, opSurround, opUnwrap, opToSwitch, opToIf, opMergeIf, opSplitIf:
 		f, err := c.file(fh.URI())
 		if err != nil {
 			return nil, err
@@ -312,6 +315,19 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 		}
 		if r.Op == opUnwrap {
 			return c.unwrap(f, cur)
+		}
+		if s, ok := cur.Node().(*ast.SwitchStmt); ok && r.Op == opToIf {
+			return c.switchToIf(f, s)
+		}
+		if s, ok := cur.Node().(*ast.IfStmt); ok {
+			switch r.Op {
+			case opToSwitch:
+				return c.ifToSwitch(f, s)
+			case opMergeIf:
+				return c.mergeIf(f, s)
+			case opSplitIf:
+				return c.splitIf(f, s)
+			}
 		}
 		return c.handleError(f, cur, param)
 	case opAddTest:
@@ -365,6 +381,8 @@ func SemadexRefactor(ctx context.Context, snapshot *cache.Snapshot, fh file.Hand
 		return c.delete(f, cur, id)
 	case opInlineAll:
 		return c.inlineAll(f, cur, id)
+	case opInvert:
+		return c.invert(f, cur, id, param)
 	case opEncapsulate:
 		return c.encapsulate(f, cur, id, param)
 	case opToMethod, opToFunction, opParameters:

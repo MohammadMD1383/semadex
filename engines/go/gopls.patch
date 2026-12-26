@@ -248,7 +248,7 @@ index 380ebf6..27600dd 100644
  	if err != nil {
  		if s.indexErr != nil {
 diff --git a/internal/cache/load.go b/internal/cache/load.go
-index 351ffcd..80a775a 100644
+index 351ffcd..c3ac354 100644
 --- a/internal/cache/load.go
 +++ b/internal/cache/load.go
 @@ -107,6 +107,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
@@ -267,7 +267,7 @@ index 351ffcd..80a775a 100644
  			packages.NeedForTest,
 -		Fset:    nil, // we do our own parsing
 -		Overlay: s.buildOverlays(),
-+		Fset:    nil,                           // we do our own parsing
++		Fset:    nil,                                        // we do our own parsing
 +		Overlay: s.assumingC(s.withoutC(s.buildOverlays())), // semadex
  		Logf: func(format string, args ...any) {
  			if s.view.folder.Options.VerboseOutput {
@@ -1390,7 +1390,7 @@ index 24656ce..7902786 100644
  	return notImplemented("WillSave")
  }
 diff --git a/internal/settings/analysis.go b/internal/settings/analysis.go
-index 470239d..9c4c13c 100644
+index 470239d..60d1141 100644
 --- a/internal/settings/analysis.go
 +++ b/internal/settings/analysis.go
 @@ -22,6 +22,7 @@ import (
@@ -1401,20 +1401,22 @@ index 470239d..9c4c13c 100644
  	"golang.org/x/tools/gopls/internal/analysis/fillreturns"
  	"golang.org/x/tools/gopls/internal/analysis/infertypeargs"
  	"golang.org/x/tools/gopls/internal/analysis/maprange"
-@@ -32,6 +33,7 @@ import (
+@@ -32,6 +33,8 @@ import (
  	"golang.org/x/tools/gopls/internal/analysis/simplifycompositelit"
  	"golang.org/x/tools/gopls/internal/analysis/simplifyrange"
  	"golang.org/x/tools/gopls/internal/analysis/simplifyslice"
++	"golang.org/x/tools/gopls/internal/analysis/sqlargs"
 +	"golang.org/x/tools/gopls/internal/analysis/unclosed"
  	"golang.org/x/tools/gopls/internal/analysis/unusedfunc"
  	"golang.org/x/tools/gopls/internal/analysis/unusedparams"
  	"golang.org/x/tools/gopls/internal/analysis/unusedvariable"
-@@ -203,6 +205,8 @@ func initAnalyzers() (res []*Analyzer) {
+@@ -203,6 +206,9 @@ func initAnalyzers() (res []*Analyzer) {
  		// other simplifiers
  		{analyzer: infertypeargs.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: maprange.Analyzer, severity: protocol.SeverityHint},
 +		{analyzer: unclosed.Analyzer},
 +		{analyzer: failed.Analyzer},
++		{analyzer: sqlargs.Analyzer},
  		{analyzer: unusedparams.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedfunc.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedwrite.Analyzer, severity: protocol.SeverityInformation}, // uses go/ssa

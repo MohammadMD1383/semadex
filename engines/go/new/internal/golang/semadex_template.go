@@ -79,6 +79,7 @@ func SemadexTemplatesOf(ctx context.Context, snapshot *cache.Snapshot) (*Semadex
 		ctx: ctx, snapshot: snapshot,
 		loaded:   make(map[metadata.PackagePath]*cache.Package),
 		values:   make(map[string][]expression),
+		structs:  make(map[string]expression),
 		changes:  make(map[string][]expression),
 		calls:    make(map[string][]call),
 		contents: make(map[protocol.DocumentURI]*protocol.Mapper),
@@ -266,6 +267,7 @@ type (
 		ctx        context.Context
 		snapshot   *cache.Snapshot
 		loaded     map[metadata.PackagePath]*cache.Package
+		structs    map[string]expression   // the literal that a variable always holds, or none
 		values     map[string][]expression // what is assigned to a variable, field or result, by place
 		changes    map[string][]expression // calls that add to a template in a variable
 		calls      map[string][]call       // of a function, by place
@@ -379,6 +381,17 @@ func templateCall(info *types.Info, c *ast.CallExpr) (name string, receiver ast.
 func (a *templates) collect(pkg *cache.Package) {
 	info := pkg.TypesInfo()
 	assign := func(o types.Object, e ast.Expr, i int) {
+		if v, ok := o.(*types.Var); ok && !v.IsField() {
+			// The struct that a variable holds, if it never holds another.
+			x := expression{pkg: pkg}
+			k := a.at(pkg, o)
+			if _, again := a.structs[k]; !again {
+				if l := structLiteral(e); l != nil {
+					x.e = l
+				}
+			}
+			a.structs[k] = x
+		}
 		if o != nil && interesting(o.Type()) {
 			if k := a.at(pkg, o); k != "" {
 				a.values[k] = append(a.values[k], expression{pkg, e, i})
@@ -949,6 +962,27 @@ func (a *templates) functionsOf(k string, s *templateSet) {
 	}
 }
 
+func structLiteral(e ast.Expr) *ast.CompositeLit {
+	e = ast.Unparen(e)
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = ast.Unparen(u.X)
+	}
+	l, _ := e.(*ast.CompositeLit)
+	return l
+}
+
+// fieldOf returns what a literal gives a field by its name.
+func fieldOf(l *ast.CompositeLit, name string) ast.Expr {
+	for _, e := range l.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok && id.Name == name {
+				return kv.Value
+			}
+		}
+	}
+	return nil
+}
+
 // options returns the expressions that a text can come from: it follows variables, parameters,
 // results and conversions.
 func (a *templates) options(x expression) []expression {
@@ -978,6 +1012,13 @@ func (a *templates) options(x expression) []expression {
 			break
 		}
 		key = a.at(x.pkg, v)
+		if s, ok := e.(*ast.SelectorExpr); ok && v.IsField() {
+			if h := a.structs[a.at(x.pkg, object(info, s.X))]; h.e != nil {
+				if value := fieldOf(h.e.(*ast.CompositeLit), v.Name()); value != nil {
+					return a.options(expression{h.pkg, value, 0})
+				}
+			}
+		}
 		if b, ok := a.bound[key]; ok {
 			from = []expression{b}
 			break
