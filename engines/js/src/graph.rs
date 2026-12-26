@@ -66,6 +66,8 @@ pub struct Graph {
     pub files: Vec<File>,
     root: PathBuf,
     index: HashMap<PathBuf, usize>,
+    /// The files that a glob can mean, in order, so that a folder is one range.
+    sorted: Vec<(PathBuf, usize)>,
     packages: roots::Packages,
 }
 
@@ -242,7 +244,9 @@ impl Graph {
             outside: Vec::new(),
         };
         let files = paths.iter().zip(&parsed).map(|(f, p)| file(f, p)).collect();
-        let mut g = Graph { files, root: root.to_owned(), index, packages };
+        let mut sorted: Vec<(PathBuf, usize)> = paths.iter().cloned().enumerate().map(|(i, p)| (p, i)).collect();
+        sorted.sort();
+        let mut g = Graph { files, root: root.to_owned(), index, sorted, packages };
         let mut parsed = parsed.into_iter().enumerate();
         for (config, files) in &groups {
             g.link(config, parsed.by_ref().take(files.len()));
@@ -369,7 +373,8 @@ impl Graph {
             let Ok(p) = p.strip_prefix(&folder) else { return false };
             glob.is_match(p) || stem(p).is_some_and(|s| glob.is_match(format!("{}.js", s.display())))
         };
-        self.index.iter().filter(|(p, i)| self.files[**i].code && matches(p)).map(|(_, i)| *i).collect()
+        let first = self.sorted.partition_point(|(p, _)| *p < folder);
+        self.sorted[first..].iter().take_while(|(p, _)| p.starts_with(&folder)).filter(|(p, _)| matches(p)).map(|(_, i)| *i).collect()
     }
 
     pub fn root(&self) -> &Path {
