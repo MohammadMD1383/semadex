@@ -683,7 +683,9 @@ fn an_upgrade_ends_the_old_daemon_and_running_mcp_servers_go_on() {
     let p = Project::new();
     let exe = p.dir.path().join("semadex");
     let install = || {
-        std::fs::copy(env!("CARGO_BIN_EXE_semadex"), exe.with_extension("new")).unwrap();
+        // Not by this process: programs that other tests start meanwhile would hold the file open for writing, and it
+        // could not be run.
+        assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_semadex")).arg(exe.with_extension("new")).status().unwrap().success());
         std::fs::rename(exe.with_extension("new"), &exe).unwrap();
     };
     install();
