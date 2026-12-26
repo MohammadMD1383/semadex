@@ -380,6 +380,10 @@ fn an_engine_does_a_task_of_its_own() {
     let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "--json", "--", "a"])).unwrap();
     assert_eq!(answer["data"]["words"], serde_json::json!(["a"]));
     assert_eq!(p.run(&["run", "ask"]).0, 1);
+    // What it wants to have written is written, and checked.
+    let said = p.ok(&["run", "ask", "--", "write", "a.toy", "use nowhere"]);
+    assert!(said.starts_with("write a.toy use nowhere\n1 new errors:\na.toy:1:5: error: "), "{said}");
+    assert!(p.read("a.toy").starts_with("use nowhere\n"));
 }
 
 #[test]

@@ -64,7 +64,7 @@ pub fn read(name: &str, place: &str, is_init: bool, text: &str) -> Module {
     Module { name: name.to_string(), place: place.to_string(), steps: r.steps, is_dynamic }
 }
 
-fn is_for_types_only(test: &Expr) -> bool {
+pub fn is_for_types_only(test: &Expr) -> bool {
     match test {
         Expr::Name(n) => n.id == "TYPE_CHECKING",
         Expr::Attribute(a) => a.attr.as_str() == "TYPE_CHECKING",
@@ -370,7 +370,7 @@ impl Run<'_> {
 }
 
 /// Groups of modules that need each other, each after all that it needs (Tarjan's algorithm, without recursion).
-fn groups(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub fn groups(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let (mut index, mut low) = (vec![usize::MAX; next.len()], vec![0; next.len()]);
     let (mut open, mut is_open, mut out, mut count) = (vec![], vec![false; next.len()], vec![], 0);
     for start in 0..next.len() {
@@ -537,7 +537,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPath) -> Result<(boo
 }
 
 /// The shortest way from a module back to itself.
-fn way_round(next: &[Vec<usize>], start: usize, inside: &FxHashSet<usize>) -> Option<Vec<usize>> {
+pub fn way_round(next: &[Vec<usize>], start: usize, inside: &FxHashSet<usize>) -> Option<Vec<usize>> {
     let mut from: FxHashMap<usize, usize> = FxHashMap::default();
     let mut work = std::collections::VecDeque::from([start]);
     while let Some(m) = work.pop_front() {
