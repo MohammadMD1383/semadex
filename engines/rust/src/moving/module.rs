@@ -179,7 +179,7 @@ pub fn plan(p: &dyn Project, old: &Path, new: &Path, root: &Path, files: &[PathB
         along = w.along;
     } else if old.is_dir() && !is_package {
         for f in files.iter().filter(|f| f.starts_with(&old) && f.extension().is_some_and(|e| e == "rs")) {
-            if m.load(f).is_ok() && m.module(f).is_some_and(|x| !x.path.is_empty()) {
+            if m.load(f).is_ok() && m.module(f).is_some_and(|x| !x.krate.starts_with(&old)) {
                 return Err(format!("{} belongs to a module outside of the folder; move the modules one by one", p.shown(f)));
             }
         }
