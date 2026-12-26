@@ -133,7 +133,7 @@ fn needs(f: &mut File, c: &Chosen, new: &Path) -> Result<Needs, Refusal> {
     let old = PathBuf::from(f.file.file_name());
     let inside = Facts::of(f, &c.members);
     let within = |d: P<Node>| c.members.iter().any(|m| m.contains(Some(d)));
-    let statements: Vec<P<Node>> = f.file.statements().nodes().to_vec();
+    let statements: Vec<P<Node>> = f.statements().to_vec();
     let (mut ours, mut global): (Vec<(&str, bool)>, Vec<String>) = Default::default();
     for u in &inside.uses {
         let own: Vec<P<Node>> = scope::declarations(f, u.symbol).collect();

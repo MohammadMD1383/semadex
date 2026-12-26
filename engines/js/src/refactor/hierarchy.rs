@@ -550,7 +550,7 @@ fn arrival(f: &mut File, c: &Chosen, base: P<Node>) -> Result<Arrival, Refusal> 
     if has_jsx(&c.members) && out.file.extension().is_some_and(|e| matches!(e.to_str(), Some("ts" | "mts" | "cts"))) {
         return Err("it has JSX in it, which needs a `.tsx` file".into());
     }
-    let statements: Vec<P<Node>> = f.file.statements().nodes().to_vec();
+    let statements: Vec<P<Node>> = f.statements().to_vec();
     let mut types: Vec<&str> = Vec::new();
     for u in &inside.uses {
         let own: Vec<P<Node>> = scope::declarations(f, u.symbol).collect();

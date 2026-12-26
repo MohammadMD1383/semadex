@@ -2735,6 +2735,38 @@ fn moved_code_keeps_all_of_its_comment_and_the_braces_of_the_file() {
 }
 
 #[test]
+fn plain_javascript_takes_no_types_of_new_parameters() {
+    let files = [("a.js", "export function f(a) {\n  return a;\n}\nf(1);\n")];
+    let out = across(&files, "a.js", "f(a)", "Change signature", "a, b: number = 2, c?: string").unwrap();
+    assert_eq!(out["a.js"], "export function f(a, b, c) {\n  return a;\n}\nf(1, 2);\n");
+}
+
+#[test]
+fn a_file_can_give_away_all_it_has() {
+    let files = [("a.mjs", "// @ts-check\n\n/** Doubles. */\nexport function twice(n) {\n  return n * 2;\n}\n"), ("b.cjs", "const { twice } = require('./a.mjs');\ntwice(1);\n"), ("c.mjs", "import { twice } from './a.mjs';\nexport const x = twice(2);\n")];
+    let out = move_to(&files, "a.mjs", "twice", "c.mjs").map_err(|e| panic!("{e}"));
+    assert!(out.unwrap()["c.mjs"].contains("return n * 2;"));
+}
+
+#[test]
+fn moved_javascript_takes_the_types_of_its_comments_along() {
+    let files = [
+        ("a.js", "import { one } from './one.js';\n\n/**\n@import {\n  A,\n  B,\n} from './types.js'\n*/\n\n/** @param {A | import('./types.js').C} a */\nexport const f = (a) => one(a);\n\nexport const g = 1;\n"),
+        ("one.js", "export const one = (x) => x;\n"),
+        ("types.js", "/** @typedef {{ a: 1 }} A */\n/** @typedef {{ b: 1 }} B */\n/** @typedef {{ c: 1 }} C */\nexport {};\n"),
+        ("sub/b.js", "/**\n@import { B } from '../types.js'\n*/\n\n/** @type {B} */\nexport const b = { b: 1 };\n"),
+    ];
+    let out = move_to(&files, "a.js", "f =", "sub/c").unwrap();
+    assert_eq!(out["sub/c.js"], "import { one } from '../one.js';\n\n/** @import { A } from '../types.js' */\n\n/** @param {A | import('../types.js').C} a */\nexport const f = (a) => one(a);\n");
+    assert!(out["a.js"].contains("@import {\n  A,\n  B,\n} from './types.js'\n*/\n"), "{}", out["a.js"]);
+    let out = move_to(&files, "a.js", "f =", "sub/b.js").unwrap();
+    assert!(out["sub/b.js"].starts_with("/**\n@import { B } from '../types.js'\n*/\n\nimport { one } from '../one.js';\n") || out["sub/b.js"].starts_with("import { one } from '../one.js';\n"), "{}", out["sub/b.js"]);
+    let files = [("v.js", "function a() {}\n\nclass V {\n  b() { a(); }\n}\n\nmodule.exports = { V };\n"), ("u.js", "const { V } = require('./v');\nnew V();\n")];
+    let out = move_to(&files, "v.js", "V {", "w").unwrap();
+    assert_eq!(out["v.js"], "function a() {}\n\nmodule.exports = { a };\n");
+}
+
+#[test]
 fn an_inlined_parameter_keeps_a_type_that_allows_more() {
     let inline = |code: &str, name: &str| across(&[("a.ts", code)], "a.ts", name, "Inline function", "").map(|mut f| f.remove("a.ts").unwrap());
     let out = inline("interface D extends E {\n  data?: number;\n}\ninterface E {\n  e: 1;\n}\nfunction set(d: D) {\n  d.data = 1;\n}\nexport function f(e: E) {\n  set(e);\n}\n", "set").unwrap();
@@ -2743,6 +2775,16 @@ fn an_inlined_parameter_keeps_a_type_that_allows_more() {
     assert!(out.contains("  const e1 = e as { code?: string };\n  if (e1.code !== undefined && e1.code.length > 1) return 1;\n"), "{out}");
     let out = inline("function make(o?: { a: 1 }) {\n  o = { a: 1, ...o };\n  return o.a;\n}\nexport const n = make();\n", "make").unwrap();
     assert!(out.starts_with("let o = undefined as { a: 1 } | undefined;\no = { a: 1, ...o };\nexport const n = o.a;\n"), "{out}");
+}
+
+#[test]
+fn a_require_can_be_selected() {
+    // It means `require` for any name, so no name was ever free.
+    let mut e = Engine::on(&[("a.js", "const c = require('./b');\nmodule.exports = c;\n"), ("b.js", "module.exports = 1;\n")]);
+    e.open("a.js");
+    let range = json!({"start": {"line": 0, "character": 10}, "end": {"line": 0, "character": 17}});
+    let r = e.answer("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.js")}, "range": range, "context": {"diagnostics": []}}));
+    assert!(r["error"].is_null(), "{r}");
 }
 
 #[test]

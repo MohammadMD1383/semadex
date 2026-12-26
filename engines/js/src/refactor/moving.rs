@@ -57,7 +57,7 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Option<Refactoring> {
 }
 
 fn selected(f: &mut File, range: &Range<usize>) -> Option<Vec<P<Node>>> {
-    let all = f.file.statements().nodes();
+    let all = f.statements();
     let picked = match Selection::of(f, range.clone()) {
         Ok(Some(Selection { picked: Picked::Statements(s), .. })) => s,
         _ => {
@@ -75,7 +75,7 @@ fn selected(f: &mut File, range: &Range<usize>) -> Option<Vec<P<Node>>> {
         to += 1;
     }
     let mut out = all[from..=to].to_vec();
-    for &s in all {
+    for s in all {
         if !out.contains(&s) && gives_property(f, s).is_some_and(|(_, d, _)| out.iter().any(|o| o.contains(Some(d)))) {
             out.push(s);
         }
@@ -86,7 +86,7 @@ fn selected(f: &mut File, range: &Range<usize>) -> Option<Vec<P<Node>>> {
 
 /// The first and last of each group of statements that stand side by side.
 fn groups(f: &File, statements: &[P<Node>]) -> Vec<(P<Node>, P<Node>)> {
-    let all = f.file.statements().nodes();
+    let all = f.statements();
     let place = |s: P<Node>| all.iter().position(|o| *o == s);
     let mut out: Vec<(P<Node>, P<Node>)> = Vec::new();
     for &s in statements {
@@ -356,10 +356,7 @@ pub fn removal(f: &File, first: P<Node>, last: P<Node>) -> Edit {
     let gap = |t: &str| t.starts_with('\n') || t.starts_with("\r\n");
     let alone = from == 0 || f.text[..from].ends_with("\n\n") || f.text[..from].ends_with("\r\n\r\n");
     let to = if alone && gap(&f.text[next..]) { next + f.text[next..].find('\n').map_or(0, |i| i + 1) } else { next };
-    // Nothing follows: the empty lines before it go too.
-    let from = if to == f.text.len() && from > 0 { f.text[..from].trim_end().len() } else { from };
-    let end = if to == f.text.len() && from > 0 { if f.text.contains("\r\n") { "\r\n" } else { "\n" } } else { "" };
-    Edit { at: from..to, text: end.to_owned() }
+    Edit { at: from..to, text: String::new() }
 }
 
 // The other files
@@ -530,6 +527,28 @@ pub struct Taken {
     first: Option<P<Node>>,
 }
 
+/// `/** @import { A } from "./a" */` for the types that the comments of the moved code name.
+fn types_of_comments(f: &File, code: &str, old: &Path, new: &Path) -> Option<String> {
+    let there = std::fs::read_to_string(new).unwrap_or_default();
+    let mut lines = Vec::new();
+    for &s in f.file.statements().nodes().iter().filter(|s| f.js && s.flags().intersects(ast::NodeFlags::Reparsed) && matches!(s.kind(), Kind::ImportDeclaration | Kind::JSImportDeclaration)) {
+        let declaration = s.as_import_declaration();
+        let list = declaration.import_clause.and_then(|c| c.as_import_clause().named_bindings).filter(|b| b.kind() == Kind::NamedImports);
+        let names = list.map_or(&[][..], |l| l.elements()).iter().filter(|e| e.name().is_some_and(|n| text::mentions(code, n.text()).next().is_some() && text::mentions(&there, n.text()).next().is_none()));
+        let names: Vec<&str> = names.map(|e| f.slice(*e)).collect();
+        if !names.is_empty() {
+            let module = declaration.module_specifier.text();
+            let module = if module.starts_with('.') && old.parent() != new.parent() { moved_specifier(old, new, module) } else { module.to_owned() };
+            lines.push(format!("@import {} from {}", braces(f, &names.join(", ")), quoted(f, &module)));
+        }
+    }
+    match lines.len() {
+        0 => None,
+        1 => Some(format!("/** {} */", lines[0])),
+        _ => Some(format!("/**\n{}\n */", lines.iter().map(|l| format!(" * {l}")).collect::<Vec<_>>().join("\n"))),
+    }
+}
+
 pub fn take_imports(f: &mut File, statements: &[P<Node>], l: &Leaving) -> Result<Taken, Refusal> {
     let old = PathBuf::from(f.file.file_name());
     let elsewhere = old.parent() != l.new.parent();
@@ -611,7 +630,7 @@ pub fn take_imports(f: &mut File, statements: &[P<Node>], l: &Leaving) -> Result
 
 fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> Result<Files, Refusal> {
     let old = PathBuf::from(f.file.file_name());
-    let rest: Vec<P<Node>> = f.file.statements().nodes().iter().copied().filter(|s| !moved.statements.contains(s)).collect();
+    let rest: Vec<P<Node>> = f.statements().iter().copied().filter(|s| !moved.statements.contains(s)).collect();
     let (inside, _) = uses(f, &moved.statements);
     let code_rest: Vec<P<Node>> = rest.iter().copied().filter(|s| s.kind() != Kind::ImportDeclaration).collect();
     let (outside, listed) = uses(f, &code_rest);
@@ -687,17 +706,26 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
                 }
             }
             (None, None) => {
-                let first = f.file.statements().nodes().iter().copied().find(|s| !ast::is_prologue_directive(*s));
+                let first = f.statements().iter().copied().find(|s| !ast::is_prologue_directive(*s));
                 let at = first.map_or(0, |s| above(f, s));
                 // An `export` can go to the same place, after it.
                 match edits.iter_mut().find(|e| e.at == (at..at)) {
                     Some(e) => e.text.insert_str(0, &format!("{text}\n\n")),
-                    None => edits.push(Edit { at: at..at, text: format!("{text}\n\n") }),
+                    None => edits.push(Edit { at: at..at, text: format!("{text}\n{}", if code_rest.is_empty() { "" } else { "\n" }) }),
                 }
             }
         }
     }
-    edits.extend(groups.iter().map(|(first, last)| removal(f, *first, *last)));
+    for (first, last) in &groups {
+        let mut gone = removal(f, *first, *last);
+        // Nothing follows: the empty lines before it go too.
+        let before = f.text[..gone.at.start].trim_end().len();
+        let line = before + f.text[before..].find('\n').map_or(0, |i| i + 1);
+        if gone.at.end == f.text.len() && before > 0 && !edits.iter().any(|e| e.at.end >= line) {
+            gone.at.start = line;
+        }
+        edits.push(gone);
+    }
 
     // The code, exported as far as it is used from outside.
     let needed: Vec<&str> = to_old.iter().map(|n| n.name).collect();
@@ -706,6 +734,18 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
         let inside = moved.statements.iter().any(|s| s.contains(Some(module)));
         if inside && elsewhere && module.text().starts_with('.') {
             inner.push(Edit { at: f.start(module)..f.end(module), text: quoted(f, &moved_specifier(&old, new, module.text())) });
+        }
+    }
+    // `{import("./a").A}` in comments.
+    if elsewhere && f.js {
+        for (i, _) in f.text.match_indices("import(") {
+            let start = i + "import(".len();
+            let Some(quote) = f.text[start..].chars().next().filter(|c| matches!(c, '"' | '\'')) else { continue };
+            let Some(end) = f.text[start + 1..].find(quote).map(|e| start + 1 + e) else { continue };
+            let module = &f.text[start + 1..end];
+            if module.starts_with('.') && !module.contains('\n') && !inner.iter().any(|e| e.at.start <= start && start < e.at.end) {
+                inner.push(Edit { at: start + 1..end, text: moved_specifier(&old, new, module) });
+            }
         }
     }
     inner.sort_by_key(|e| e.at.start);
@@ -718,13 +758,16 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
         }
         pieces.push(piece);
     }
-    let code = pieces.join("\n\n");
+    let mut code = pieces.join("\n\n");
+    if let Some(types) = types_of_comments(f, &code, &old, new) {
+        code = format!("{types}\n\n{code}");
+    }
     if elsewhere && ["import.meta", "__dirname", "__filename"].iter().any(|w| code.contains(w)) {
         return Err("it uses the place of its own file".into());
     }
     let mut new_file = String::new();
     if !exists {
-        for d in f.file.statements().nodes().iter().copied().take_while(|s| ast::is_prologue_directive(*s)) {
+        for d in f.statements().iter().copied().take_while(|s| ast::is_prologue_directive(*s)) {
             new_file += &format!("{}\n\n", f.slice(d));
         }
         if !imports.is_empty() {
@@ -747,7 +790,7 @@ pub fn moved_specifier(old: &Path, new: &Path, module: &str) -> String {
 /// Adds the imports that the file does not have yet.
 pub fn add_imports(f: &mut File, imports: &[String], edits: &mut Vec<Edit>) -> Result<(), Refusal> {
     let file = f.file.as_node();
-    let own: Vec<P<Node>> = f.file.statements().nodes().to_vec();
+    let own: Vec<P<Node>> = f.statements().to_vec();
     let mut lines: Vec<String> = Vec::new();
     for l in imports {
         // What it imports already is not imported again.
@@ -834,7 +877,7 @@ fn receive(f: &mut File, names: &[(String, bool)], old: &Path, parts: &Files) ->
     let here = PathBuf::from(f.file.file_name());
     let (_, mut edits) = importer(f, names, old, &here, &[]);
     let file = f.file.as_node();
-    let own: Vec<P<Node>> = f.file.statements().nodes().to_vec();
+    let own: Vec<P<Node>> = f.statements().to_vec();
     for (n, _) in names {
         if own.iter().any(|s| declared_names(*s).iter().any(|d| d.text() == n)) {
             return Err(format!("that file already has a `{n}`"));

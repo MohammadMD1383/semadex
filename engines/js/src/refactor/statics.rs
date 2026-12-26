@@ -192,7 +192,7 @@ fn mentions(e: &Engine, f: &mut File, nodes: &[P<Node>], new: &str, whole: bool,
             let s = if s.flags().intersects(SymbolFlags::Alias) { f.checker.skip_alias(s) } else { s };
             s.declarations().iter().any(|d| ast::get_source_file_of_node(*d).is_some_and(|x| Path::new(x.file_name()) == import.from))
         });
-        let as_type = f.file.statements().nodes().iter().filter(|s| s.kind() == Kind::ImportDeclaration).flat_map(|s| super::moving::specifiers(*s)).any(|s| s.name().is_some_and(|n| n.text() == new) && ast::is_type_only_import_declaration(*s));
+        let as_type = f.statements().iter().filter(|s| s.kind() == Kind::ImportDeclaration).flat_map(|s| super::moving::specifiers(*s)).any(|s| s.name().is_some_and(|n| n.text() == new) && ast::is_type_only_import_declaration(*s));
         if !known || as_type {
             let line = import.line(f);
             add_imports(f, &[line], &mut edits)?;
@@ -203,7 +203,7 @@ fn mentions(e: &Engine, f: &mut File, nodes: &[P<Node>], new: &str, whole: bool,
 
 /// The import of a class of which nothing is asked any more.
 fn unneeded(f: &mut File, edits: &[Edit]) -> Option<Edit> {
-    let statements: Vec<P<Node>> = f.file.statements().nodes().to_vec();
+    let statements: Vec<P<Node>> = f.statements().to_vec();
     let rest: Vec<P<Node>> = statements.iter().copied().filter(|s| s.kind() != Kind::ImportDeclaration).collect();
     let facts = scope::Facts::of(f, &rest);
     let asked = facts.uses.iter().find(|u| edits.iter().any(|e| e.at.start == f.start(u.node)))?.symbol;

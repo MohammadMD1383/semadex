@@ -338,13 +338,23 @@ fn wanted(list: &str, now: &[(String, String)]) -> Result<Vec<Wanted>, Refusal> 
     Ok(out)
 }
 
+/// Plain JavaScript takes no `a: number` and no `a?`.
+fn untyped(mut w: Wanted) -> Wanted {
+    let halves = cut(&w.text, '=');
+    let head = halves[0].trim();
+    if head.trim_end_matches('?') != w.name && cut(head, ':')[0].trim().trim_end_matches('?') == w.name || head.ends_with('?') {
+        w.text = if halves.len() > 1 { format!("{} = {}", w.name, halves[1..].join("=").trim()) } else { w.name.clone() };
+    }
+    w
+}
+
 fn signature(e: &Engine, uri: &str, start: &Value, usages: &Usages, list: &str) -> Result<Changed, Value> {
     let gone = || failure("the code has changed since this was offered");
     let (now, wanted) = with_file(e, uri, |f| {
         let start = text::offset(f.text, start);
         let function = name_at(f, &(start..start)).and_then(function_of)?;
         let now: Vec<(String, String)> = own_parameters(function).iter().map(|p| (parameter_name(f, *p), tidy(f.slice(*p)))).collect();
-        let wanted = wanted(list, &now);
+        let wanted = wanted(list, &now).map(|w| if f.js { w.into_iter().map(untyped).collect() } else { w });
         Some((now, wanted))
     })?
     .ok_or_else(gone)?;

@@ -387,7 +387,7 @@ pub fn import_edit(f: &File, imports: &[(String, String)]) -> Option<Edit> {
     if imports.is_empty() {
         return None;
     }
-    let last = f.file.statements().nodes().iter().copied().take_while(|s| matches!(s.kind(), Kind::ImportDeclaration | Kind::ImportEqualsDeclaration)).last();
+    let last = f.statements().iter().copied().take_while(|s| matches!(s.kind(), Kind::ImportDeclaration | Kind::ImportEqualsDeclaration)).last();
     let quote = if f.text.matches('\'').count() > f.text.matches('"').count() { '\'' } else { '"' };
     let mut modules: Vec<(&str, Vec<&str>)> = Vec::new();
     for (name, module) in imports {
@@ -401,7 +401,7 @@ pub fn import_edit(f: &File, imports: &[(String, String)]) -> Option<Edit> {
     Some(match last {
         Some(l) => Edit { at: f.end(l)..f.end(l), text: format!("\n{lines}") },
         None => {
-            let first = f.file.statements().nodes().first().map_or(0, |s| f.line_start(f.start(*s)));
+            let first = f.statements().first().map_or(0, |s| f.line_start(f.start(*s)));
             Edit { at: first..first, text: format!("{lines}\n") }
         }
     })
@@ -496,7 +496,7 @@ pub fn above(f: &File, s: P<Node>) -> usize {
     let comments = blocks(&f.text[pos..f.start(s)]);
     while pos > 0 && at > pos {
         // A comment of several lines goes as a whole, with the empty lines in it.
-        let inside = comments.iter().find(|c| (c.start + 1..c.end).contains(&(at - 1 - pos)) || c.end + pos == f.text[..at].trim_end_matches(['\r', '\n']).len());
+        let inside = comments.iter().find(|c| (c.start + 1..c.end).contains(&(at - 1 - pos)) || Some(c.end + pos) == f.text[..at].strip_suffix('\n').map(|t| t.trim_end_matches('\r').len()));
         let previous = f.line_start(inside.map_or(at - 1, |c| c.start + pos));
         if previous < pos || f.text[previous..at].trim().is_empty() {
             break;

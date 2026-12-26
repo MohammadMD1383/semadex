@@ -84,6 +84,11 @@ impl File<'_> {
         self.js
     }
 
+    /// The statements of the file, without those that JSDoc comments such as `@import` stand for.
+    pub fn statements(&self) -> Vec<P<Node>> {
+        self.file.statements().nodes().iter().copied().filter(|s| !s.flags().intersects(tsrs_ast::NodeFlags::Reparsed)).collect()
+    }
+
     /// Where a node starts, after the space and comments before it.
     pub fn start(&self, n: P<Node>) -> usize {
         tsrs_astnav::get_start_of_node(n, self.file, false) as usize
@@ -168,12 +173,18 @@ impl File<'_> {
     }
 
     fn name_is_known(&mut self, name: &str, at: P<Node>) -> bool {
-        self.checker.resolve_name_exported(name, at, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace | SymbolFlags::Alias, false).is_some()
+        let found = self.checker.resolve_name_exported(name, at, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Namespace | SymbolFlags::Alias, false);
+        found.is_some_and(|s| is_named(s, name))
     }
 
     fn name_is_free(&mut self, name: &str, at: &[P<Node>]) -> bool {
-        at.iter().all(|&n| self.checker.resolve_name_exported(name, n, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Alias, true).is_none())
+        at.iter().all(|&n| self.checker.resolve_name_exported(name, n, SymbolFlags::Value | SymbolFlags::Type | SymbolFlags::Alias, true).is_none_or(|s| !is_named(s, name)))
     }
+}
+
+/// At the `require` of `require("a")` tsrs gives that for every name.
+fn is_named(s: P<tsrs_ast::Symbol>, name: &str) -> bool {
+    name == "require" || s.name() != "require"
 }
 
 pub fn offset(p: TextPos) -> usize {

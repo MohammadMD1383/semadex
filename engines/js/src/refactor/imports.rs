@@ -104,7 +104,7 @@ pub fn usual(f: &File, name: &str) -> Option<Way> {
 }
 
 pub fn edit(f: &File, name: &str, way: &Way, types: bool) -> Edit {
-    let statements = f.file.statements().nodes();
+    let statements = f.statements();
     let imports: Vec<P<Node>> = statements.iter().copied().filter(|s| clause_of(*s).is_some()).collect();
     let same = |s: &&P<Node>| module_of(**s).is_some_and(|m| m.text() == way.module);
     let only_types = |s: P<Node>| clause_of(s).is_some_and(ast::is_type_only_import_declaration);
