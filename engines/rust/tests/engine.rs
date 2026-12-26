@@ -563,6 +563,10 @@ fn code_is_found_and_replaced_by_its_shape() {
     // Also where this build doesn't go, as long as no name has to be looked up.
     assert_eq!(run(&mut e, "find", &["$a.trim()"])["result"]["data"]["matches"][0]["file"], "src/win.rs");
 
+    // By the type of a part, where a reference to it will do.
+    let typed = |e: &mut Engine, of: &str| run(e, "find", &["$a.len()", "--where", of])["result"]["data"]["count"].take();
+    assert_eq!((typed(&mut e, "a=[u32]"), typed(&mut e, "a=&[u32]"), typed(&mut e, "a=Vec")), (json!(1), json!(1), json!(0)));
+
     let before = e.text("src/lib.rs");
     let shown = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a"]);
     assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(4), before), "only shown");
@@ -736,6 +740,31 @@ fn packages_and_modules_that_use_each_other_are_listed() {
 }
 
 #[test]
+fn a_test_is_written_for_a_function() {
+    let code = "use std::rc::Rc;\npub struct Odd;\npub fn odd(all: &[u8], of: impl AsRef<str>) -> Rc<Odd> {\n    let _ = (all, of.as_ref());\n    Rc::new(Odd)\n}\n\
+                pub fn sum(a: u32, b: &u32) -> u32 {\n    a + b\n}\n#[cfg(test)]\nmod tests {\n    use super::odd;\n    #[test]\n    fn one() {\n        odd(&[], \"\");\n    }\n}\n";
+    let mut e = Engine::on(&[("Cargo.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"), ("src/lib.rs", code)]);
+    let mut written = |name: &str| {
+        let at = e.at("src/lib.rs", &format!("{name}("), 0);
+        let a = e.actions("src/lib.rs", at.clone(), at, &["refactor.rewrite.test"]);
+        let done = e.ask("codeAction/resolve", a[0].clone());
+        e.edited(&done["edit"], "src/lib.rs")
+    };
+    let end = |test: &str| code.strip_suffix("}\n").unwrap().to_owned() + test + "}\n";
+    assert_eq!(
+        written("sum"),
+        end("\n    #[test]\n    fn test_sum() {\n        use super::*;\n\n        let a = 0;\n        let b = 0;\n        \
+             assert_eq!(sum(a, &b), todo!(\"what `sum` gives here\"));\n    }\n")
+    );
+    // What can't be compared is only looked at.
+    assert_eq!(
+        written("odd"),
+        end("\n    #[test]\n    fn test_odd() {\n        use super::*;\n\n        let all = &[];\n        let of = \"\";\n        \
+             let _result = odd(all, of);\n        todo!(\"check what `odd` gives\");\n    }\n")
+    );
+}
+
+#[test]
 fn unused_code_and_affected_tests_are_found() {
     let mut e = Engine::on(&[
         (
@@ -788,6 +817,9 @@ fn unused_code_and_affected_tests_are_found() {
     assert_eq!(a["changed"], json!(["Square::area"]));
     assert_eq!(a["groups"][0]["command"], "cargo test -p used --test starts", "through a trait and a program that the test starts: {a}");
     assert_eq!((&a["count"], &a["tests"]), (&json!(1), &json!(3)), "{a}");
+    assert_eq!(a["groups"][0]["arguments"].as_array().unwrap()[5], "--", "only the tests that can notice it: {a}");
+    let ran = e.answer("semadex/task", json!({"task": "affected-tests", "args": ["--run"], "cwd": cwd}))["result"].take();
+    assert_eq!((&ran["ok"], &ran["data"]["passed"]), (&json!(true), &json!(1)), "{ran}");
 }
 
 #[test]

@@ -1253,7 +1253,7 @@ index fff2c89..5b7d361 100644
  }
  
 diff --git a/crates/ridx/src/lsp/editing/ssr/mod.rs b/crates/ridx/src/lsp/editing/ssr/mod.rs
-index 9a6a550..39acb67 100644
+index 9a6a550..4ff00f6 100644
 --- a/crates/ridx/src/lsp/editing/ssr/mod.rs
 +++ b/crates/ridx/src/lsp/editing/ssr/mod.rs
 @@ -12,8 +12,9 @@
@@ -1267,7 +1267,23 @@ index 9a6a550..39acb67 100644
  mod matcher;
  mod resolve;
  mod rule;
-@@ -65,9 +66,11 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -22,6 +23,7 @@ mod tests;
+ 
+ use super::safe_delete_fresh::{cached, resolve as resolve_path, text_of};
+ use crate::lsp::error::{LspError, LspResult};
++use crate::lsp::navigation::live_db_for;
+ use crate::lsp::protocol::{path_to_uri, uri_to_path};
+ use crate::overlay::OverlayManager;
+ use matcher::{matches, Bound};
+@@ -30,6 +32,7 @@ use ridx_syntax::{parse, NodeId, SyntaxKind as K, SyntaxTree, TokenKind as T};
+ use rule::{Reading, Rule, Shape};
+ use serde_json::{json, Value};
+ use std::collections::BTreeMap;
++use std::ops::Range;
+ use std::path::PathBuf;
+ 
+ /// A reading of the rule with its parsed sides.
+@@ -65,9 +68,11 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
      if !fresh(&context_path, &context_text) {
          return Err(LspError::invalid_params(format!("{context} changed since it was indexed: save it and let the index catch up, or give another context file")));
      }
@@ -1280,7 +1296,7 @@ index 9a6a550..39acb67 100644
      };
      let readings: Vec<Parsed> = rule.readings.iter().filter_map(Parsed::new).collect();
      if readings.is_empty() {
-@@ -90,6 +93,11 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -90,6 +95,11 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
      // A source names every identifier of the pattern a match must spell as the pattern does, or it holds no match: a
      // path's qualifiers may be spelled otherwise (`f` for `longmod::f`: review of f193e5be).
      let words: Vec<Vec<&str>> = readings.iter().map(|r| required_words(&r.pat, r.pat_root)).collect();
@@ -1292,7 +1308,7 @@ index 9a6a550..39acb67 100644
      let mut changes = Vec::new();
      for path in files {
          let Some(text) = text_of(&path, ov) else { continue };
-@@ -97,9 +105,26 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -97,9 +107,34 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
              continue;
          }
          let file = path.to_string_lossy().into_owned();
@@ -1301,7 +1317,7 @@ index 9a6a550..39acb67 100644
 +        let shown = if in_macros { macros::as_code(&text) } else { text.clone() };
 +        let tree = parse(&shown);
 +        let mut run =
-+            Run { readings: &readings, tree: &tree, text: &text, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0, depth: 0, found: Vec::new(), known: hashes.contains_key(&path), unsure: false };
++            Run { readings: &readings, tree: &tree, text: &text, ws, file: &file, fresh: fresh(&path, &text), targets: &mut targets, count: 0, depth: 0, found: Vec::new(), holes: Vec::new(), known: hashes.contains_key(&path), unsure: false };
          let new_text = run.rewrite(tree.root(), true)?;
 +        if run.unsure {
 +            unsure.push(path_to_uri(&file));
@@ -1310,10 +1326,18 @@ index 9a6a550..39acb67 100644
 +            run.found.sort_by_key(|(r, depth, _)| (r.start, *depth));
 +            let lines = Lines::new(&text);
 +            let known = run.known;
++            // `types: ["a"]`: with each match, the type of what `$a` stands for, null if it is not known.
++            let type_of = |name: &str, at: &Range<usize>| -> Value {
++                let holes = run.holes.iter().filter(|(r, n, _)| r == at && n == name);
++                let shown = holes.filter_map(|(_, _, expr)| live_db_for(ws).lock().unwrap_or_else(|e| e.into_inner()).expr_type(ws, &file, expr.clone(), Some(ov))).map(|t| json!(t.display)).next();
++                shown.unwrap_or(Value::Null)
++            };
++            let typed: Vec<&str> = p["types"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
 +            list.extend(run.found.iter().map(|(r, depth, new)| {
++                let types: serde_json::Map<String, Value> = typed.iter().map(|n| (n.to_string(), type_of(n, r))).collect();
 +                json!({
 +                    "uri": path_to_uri(&file), "range": { "start": lines.place(r.start), "end": lines.place(r.end) },
-+                    "text": &text[r.clone()], "newText": new, "inside": *depth > 0, "indexed": known,
++                    "text": &text[r.clone()], "newText": new, "inside": *depth > 0, "indexed": known, "types": types,
 +                })
 +            }));
 +            continue;
@@ -1321,7 +1345,7 @@ index 9a6a550..39acb67 100644
          if run.count > 0 && new_text != text {
              // The document's own end, its last line and that line's UTF-16 length, not a line past it (ocr review of
              // aae092ef).
-@@ -114,7 +139,15 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
+@@ -114,7 +149,15 @@ pub(crate) fn structural_replace(msg: &Value, ws: Option<&WorkspaceIndex>, ov: &
              }));
          }
      }
@@ -1338,7 +1362,7 @@ index 9a6a550..39acb67 100644
  }
  
  /// The names of a pattern that must resolve as written: each outermost path that is no placeholder, each method name.
-@@ -170,15 +203,42 @@ fn indexed_hashes(ws: &WorkspaceIndex) -> BTreeMap<PathBuf, u64> {
+@@ -170,15 +213,44 @@ fn indexed_hashes(ws: &WorkspaceIndex) -> BTreeMap<PathBuf, u64> {
      out
  }
  
@@ -1374,6 +1398,8 @@ index 9a6a550..39acb67 100644
 +    depth: usize,
 +    /// The matches: where, how deep in others, and the new text.
 +    found: Vec<(std::ops::Range<usize>, usize, String)>,
++    /// Of each match, by its place, what its placeholders stand for.
++    holes: Vec<(Range<usize>, String, Range<usize>)>,
 +    /// Whether the index knows the file.
 +    known: bool,
 +    /// It doesn't, and something there looks like the pattern.
@@ -1381,7 +1407,7 @@ index 9a6a550..39acb67 100644
  }
  
  impl Run<'_, '_, '_> {
-@@ -187,15 +247,19 @@ impl Run<'_, '_, '_> {
+@@ -187,15 +259,21 @@ impl Run<'_, '_, '_> {
          if !root {
              if let Some((reading, bound)) = self.matched(id)? {
                  self.count += 1;
@@ -1394,6 +1420,8 @@ index 9a6a550..39acb67 100644
 -                return Ok(if rule::precedence_of(&text, self.readings[reading].reading.shape) < needs { format!("({text})") } else { text });
 +                let text = if rule::precedence_of(&text, self.readings[reading].reading.shape) < needs { format!("({text})") } else { text };
 +                self.found.push((self.tree.range(id), self.depth, text.clone()));
++                let whole = self.tree.range(id);
++                self.holes.extend(bound.placeholders.iter().map(|(name, node)| (whole.clone(), name.clone(), self.tree.range(*node))));
 +                return Ok(text);
              }
          }
@@ -1403,7 +1431,7 @@ index 9a6a550..39acb67 100644
          let mut out = String::new();
          let mut at = range.start;
          for child in tree.children(id).collect::<Vec<_>>() {
-@@ -204,11 +268,11 @@ impl Run<'_, '_, '_> {
+@@ -204,11 +282,11 @@ impl Run<'_, '_, '_> {
              if r.start < at || r.is_empty() || tree.kind(child) == K::MacroCall {
                  continue;
              }
@@ -1417,7 +1445,7 @@ index 9a6a550..39acb67 100644
          Ok(out)
      }
  
-@@ -224,13 +288,17 @@ impl Run<'_, '_, '_> {
+@@ -224,13 +302,17 @@ impl Run<'_, '_, '_> {
              }
              for name in &bound.names {
                  let Some(target) = self.targets.of(&name.pattern, name.method).map_err(LspError::invalid_params)? else { continue };
@@ -1436,7 +1464,7 @@ index 9a6a550..39acb67 100644
                      continue 'readings;
                  }
              }
-@@ -247,7 +315,7 @@ impl Run<'_, '_, '_> {
+@@ -247,7 +329,7 @@ impl Run<'_, '_, '_> {
              let text = self.rewrite(*node, false)?;
              // Grouped as the text it becomes: a capture rewritten may bind less tightly than it did (review of
              // f193e5be: `0 - $a` of a `saturating_neg` of one).
@@ -1445,7 +1473,7 @@ index 9a6a550..39acb67 100644
              values.insert(name.clone(), (text, prec));
          }
          let r = &self.readings[reading];
-@@ -267,18 +335,23 @@ impl Run<'_, '_, '_> {
+@@ -267,18 +349,23 @@ impl Run<'_, '_, '_> {
                      if n.written != n.pattern {
                          edits.push((rep.range(id), n.written.clone()));
                      }

@@ -25,6 +25,7 @@ mod nested;
 mod profile;
 mod shape;
 mod signature;
+mod testing;
 mod text;
 mod trial;
 
@@ -859,7 +860,10 @@ impl Engine {
             out.extend(move_item(&self.content(&file)?, &file, self.root(), p));
             out.extend(self.pull_up(&file, p));
         }
-        if only == [SIGNATURE] || only == [MOVE] {
+        if only.is_empty() || only.iter().any(|o| NEW_TEST.starts_with(o)) {
+            out.extend(self.new_test(&file, p));
+        }
+        if only == [SIGNATURE] || only == [MOVE] || only == [NEW_TEST] {
             return Ok(json!(out));
         }
         // An error with a known fix is mended first; that needs no second analysis of the project.
@@ -1026,6 +1030,40 @@ impl Engine {
         Some(json!({"title": title, "kind": PULL_UP, "data": data}))
     }
 
+    /// The `Cargo.toml` that a file belongs to.
+    fn manifest_near(&self, file: &Path) -> String {
+        file.ancestors().skip(1).find_map(|d| std::fs::read_to_string(d.join("Cargo.toml")).ok()).unwrap_or_default()
+    }
+
+    /// "Write a test" where a function is declared.
+    fn new_test(&self, file: &Path, p: &Value) -> Option<Value> {
+        let content = self.content(file).ok()?;
+        let start = name_start(&content, &p["range"]["start"]);
+        let o = testing::offer(&content, start, &self.manifest_near(file))?;
+        let title = format!("Write a test for `{}`, with a gap for what it should give", o.name);
+        if let Some(reason) = o.reason {
+            return Some(json!({"title": title, "kind": NEW_TEST, "disabled": {"reason": reason}}));
+        }
+        let data = json!({"test": {"textDocument": p["textDocument"], "position": text::position(&content, start), "name": o.test}, "newName": o.test});
+        Some(json!({"title": title, "kind": NEW_TEST, "data": data}))
+    }
+
+    fn written_test(&self, mut action: Value, compares: bool) -> Answer {
+        let data = action["data"]["test"].clone();
+        let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
+        let content = self.content(&file)?;
+        // Its own name gives way to another test of that name, one that was asked for doesn't.
+        let asked = action["data"]["newName"].as_str().filter(|n| data["name"] != **n).unwrap_or("");
+        let at = text::offset(&content, &data["position"]);
+        let read = |f: &Path| self.content(f).ok();
+        let a = testing::plan(&content, at, &file, &self.manifest_near(&file), asked, compares, read).map_err(failure)?;
+        let of = a.file.unwrap_or(file);
+        let there = text::position(&self.content(&of)?, a.at);
+        let edits = json!([{"range": {"start": there, "end": there}, "newText": a.text}]);
+        action["edit"] = json!({"documentChanges": [{"textDocument": {"uri": text::uri(&of), "version": null}, "edits": edits}]});
+        Ok(action)
+    }
+
     /// The edits that move an item to the module in `newName`.
     fn move_item(self: &Arc<Self>, mut action: Value) -> Answer {
         let data = action["data"]["move"].clone();
@@ -1080,17 +1118,26 @@ impl Engine {
     /// The change behind an action. It is compiled first, and refused if that finds new errors.
     fn resolve(self: &Arc<Self>, action: Value) -> Answer {
         let ours = action["data"]["signature"]["textDocument"]["uri"].as_str().or(action["data"]["move"]["textDocument"]["uri"].as_str());
-        let near = ours.or(action["data"]["file"].as_str()).and_then(text::path_of);
+        let near =
+            ours.or(action["data"]["file"].as_str()).or(action["data"]["test"]["textDocument"]["uri"].as_str()).and_then(text::path_of);
+        // What can't be compared is only looked at.
+        let plainer = action["data"]["test"].is_object().then(|| self.written_test(action.clone(), false)).transpose()?;
         let mut a = self.resolve_only(action)?;
         let Some(w) = near.and_then(|f| self.workspace(&f)) else { return Ok(a) };
         let content = |f: &Path| self.content(f).ok();
-        let Some(texts) = trial::texts(&a["edit"], content) else { return Ok(a) };
+        let Some(mut texts) = trial::texts(&a["edit"], content) else { return Ok(a) };
         // Files of other workspaces are not compiled with this one.
         let of_w = |f: &PathBuf| self.workspace(f).is_none_or(|o| o.root == w.root);
         if texts.is_empty() || !texts.keys().all(of_w) {
             return Ok(a);
         }
         let before = self.report(&w)?;
+        if let Some(b) = plainer
+            && let trial::Outcome::Bad(_) = trial::compile(&w, &before, self.root(), texts.clone())
+        {
+            a = b;
+            texts = trial::texts(&a["edit"], content).unwrap_or_default();
+        }
         match trial::compile(&w, &before, self.root(), texts.clone()) {
             trial::Outcome::Good(more, report) => {
                 if more != texts {
@@ -1114,6 +1161,9 @@ impl Engine {
         }
         if action["data"]["move"].is_object() {
             return self.move_item(action);
+        }
+        if action["data"]["test"].is_object() {
+            return self.written_test(action, true);
         }
         if !action["data"]["analyzer"].is_object() {
             return self.ridx()?.request("codeAction/resolve", action, LIMIT);
@@ -1200,6 +1250,7 @@ impl moving::Project for View<'_> {
 }
 
 const MOVE: &str = "refactor.move";
+const NEW_TEST: &str = "refactor.rewrite.test";
 const PULL_UP: &str = "refactor.move.up";
 
 /// "Move to another module" where an item is declared.

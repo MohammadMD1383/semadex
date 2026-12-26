@@ -552,6 +552,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   new one is private. It refuses when a name would mean something else there.
 - `fixes` on the trait's name in `impl Trait for Type` overrides default members: `--name "size_hint, count"`. Without
   names it lists what there is.
+- `fixes` on the name of a function writes a test for it, where the module has its tests or in a new `mod tests`. The test
+  makes what the function takes, an object with `new` or `default` for a method, and leaves a `todo!` for what it should
+  give and for values that nobody can guess. It compiles, and `--name` gives it another name.
 - `fixes` on a method pulls it up. From `impl Type` it goes into a trait that the type implements in the same file: the
   trait declares it, its code goes to `impl Trait for Type`, and the trait is imported where the method is called. From
   `impl Trait for Type` its body goes into the trait, for every implementor. It refuses and names the place when another
@@ -564,8 +567,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
-  folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
-  code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
+  folder after the pattern limits it, `--where a=Vec` keeps places where `$a` is of that type or a reference to it,
+  and `--at FILE` settles a name that means several things. The code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
   this build leaves out, as long as the pattern has no names to look up.
 - `run api-diff` tells what the files here break for those who use the library, compared with its last tag or a commit that
   you name: functions, fields, variants, traits and what they need, features, the version of Rust. `--fail-on breaking`
@@ -573,7 +576,7 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   uses what changed; `--used` shows only that. It reads what rustdoc knows, so names that macros make or that come from
   another crate count, and takes as long as `cargo doc` for that crate.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
-  looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
+  looks only at the lines that changed, and runs only the tests that can get there. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
 - `run profile run -- ARGS` runs the program optimized and tells where its time goes: the lines and functions of the
   project with what they call, and all functions by their own time, with threads, inlined functions, time in the
@@ -583,13 +586,14 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   it uses [samply](https://github.com/mstange/samply) (`cargo install --locked samply`) and tells neither memory nor
   the system's share.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
-  use the files you give or a line of one (`src/size.rs:52`), with the `cargo test` command for each group and the way
-  from the test to the change. Calls are followed through traits and macros,
-  and through programs that a test starts.
+  use the files you give or a line of one (`src/size.rs:52`), nearest first, with the `cargo test` command for each group
+  and the way from the test to the change. Calls are followed through traits and macros, and through programs that a
+  test starts. With `--run` it runs just those and tells what fails; what follows `--` goes to `cargo test`.
 - `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
   each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
   inside of it may use each other, and what only tests use makes no circle. Code of the bodies of `macro_rules!` counts
-  only where the index can tell what a name means.
+  only where the index can tell what a name means. `run dependencies --cycles` shows only the circles and fails if
+  there are any, for CI.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`

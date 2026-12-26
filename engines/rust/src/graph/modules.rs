@@ -87,7 +87,7 @@ fn circles<'a>(uses: &Uses<'a>) -> Vec<Vec<&'a str>> {
 }
 
 impl Graph {
-    pub(super) fn dependencies(&self, e: &Engine, root: &Path, paths: &[PathBuf]) -> Value {
+    pub(super) fn dependencies(&self, e: &Engine, root: &Path, paths: &[PathBuf], only_circles: bool) -> Value {
         let modules: Vec<String> = self.files.iter().map(|f| early::module_of(f, &self.targets)).collect();
         let packages: Vec<&str> = (0..self.files.len()).map(|f| self.package(f).map_or("", |t| t.package_name.as_str())).collect();
         let reach = cargo::within_reach(root);
@@ -160,6 +160,9 @@ impl Graph {
             text.push(String::new());
         }
 
+        if only_circles {
+            text.clear();
+        }
         let mut tangled = Vec::new();
         // Cargo sees to it that packages have none.
         for (above, uses) in &inner {
@@ -191,8 +194,11 @@ impl Graph {
         } else {
             json!({"uses": data(&out), "used_by": data(&back)})
         };
+        if only_circles {
+            data = json!({});
+        }
         data["circles"] = json!(tangled);
-        json!({"ok": true, "text": text.join("\n").trim_end(), "data": data})
+        json!({"ok": !only_circles || tangled.is_empty(), "text": text.join("\n").trim_end(), "data": data})
     }
 }
 

@@ -101,6 +101,31 @@ command = ["cargo", "add"]
 show = true
 
 [[task]]
+name = "remove"
+when = "Cargo.toml"
+command = ["cargo", "remove"]
+
+# Downloads what Cargo.lock names, and makes it if there is none.
+[[task]]
+name = "install"
+when = "Cargo.toml"
+command = ["cargo", "fetch"]
+
+# The crates that each package asks for itself.
+[[task]]
+name = "packages"
+when = "Cargo.toml"
+command = ["cargo", "tree", "--workspace", "--depth", "1"]
+show = true
+
+# What `cargo publish` would upload, built once from that.
+[[task]]
+name = "package"
+when = "Cargo.toml"
+command = ["cargo", "package"]
+show = true
+
+[[task]]
 name = "update"
 when = "Cargo.toml"
 command = ["cargo", "update"]
@@ -162,12 +187,12 @@ about = "[--seconds N] run|test|bench [CARGO-OPTIONS] [NAME] [-- ARGS], or a pro
 [[task]]
 name = "affected-tests"
 engine = "rust"
-about = "[FILE[:LINE]..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
+about = "[FILE[:LINE]..] [--since COMMIT] [--run [-- CARGO-TEST-ARGS]]: tests that can notice a change, by default what git shows as changed, nearest first; --run runs them and tells what fails"
 
 [[task]]
 name = "dependencies"
 engine = "rust"
-about = "[PATH..]: which packages use which and modules that need each other; for a file or folder what it uses and what uses it"
+about = "[PATH..] [--cycles]: which packages use which and modules that need each other; for a file or folder what it uses and what uses it; --cycles tells only circles, and fails if there are any"
 
 [[task]]
 name = "unused"
@@ -178,9 +203,9 @@ about = "[PATH..] [--public]: code that nothing uses, or only tests; --public co
 [[task]]
 name = "find"
 engine = "rust"
-about = "'PATTERN' [PATH..] [--at FILE]: code of a shape, such as '$a.unwrap()' or 'Vec<$t>'"
+about = "'PATTERN' [PATH..] [--where a=TYPE] [--at FILE]: code of a shape, such as '$a.unwrap()' or 'Vec<$t>'"
 
 [[task]]
 name = "replace"
 engine = "rust"
-about = "'PATTERN' 'NEW' [PATH..] [--at FILE] [--apply]: rewrite code of a shape, such as '$a.wrapping_add($b)' '$a + $b'"
+about = "'PATTERN' 'NEW' [PATH..] [--where a=TYPE] [--at FILE] [--apply]: rewrite code of a shape, such as '$a.wrapping_add($b)' '$a + $b'"
