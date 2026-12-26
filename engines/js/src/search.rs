@@ -113,7 +113,11 @@ fn matching(e: &Engine, rank: &dyn Fn(&str) -> Option<usize>) -> Answer {
         for (list, most) in [(&mut own, MOST), (&mut other, MOST_OF_LIBRARIES)] {
             list.sort_by_cached_key(|(rank, h)| (*rank, h.name.len(), h.name.clone(), h.file.file_name().to_owned(), h.declaration.pos()));
             list.truncate(most);
-            out.extend(list.iter().filter_map(|(_, h)| symbol(h)));
+            let mut lines: HashMap<&str, text::Index> = HashMap::new();
+            for (_, h) in list {
+                let lines = lines.entry(h.file.file_name()).or_insert_with(|| text::Index::new(h.file.text()));
+                out.extend(symbol(h, lines));
+            }
         }
     });
     let mut out = Value::Array(out);
@@ -121,9 +125,8 @@ fn matching(e: &Engine, rank: &dyn Fn(&str) -> Option<usize>) -> Answer {
     Ok(out)
 }
 
-fn symbol(h: &Hit) -> Option<Value> {
+fn symbol(h: &Hit, lines: &text::Index) -> Option<Value> {
     let name = ast::get_name_of_declaration(h.declaration)?;
-    let source = h.file.text();
     let start = tsrs_astnav::get_start_of_node(name, h.file, false) as usize;
     let around = std::iter::successors(h.declaration.parent(), |p| p.parent()).find(|p| {
         use Kind::*;
@@ -132,7 +135,7 @@ fn symbol(h: &Hit) -> Option<Value> {
     let mut out = json!({
         "name": h.name,
         "kind": kind(h.declaration),
-        "location": {"uri": tsrs_ls::lsconv::file_name_to_document_uri(h.file.file_name()).0, "range": text::range(source, start, offset(name.end()))},
+        "location": {"uri": tsrs_ls::lsconv::file_name_to_document_uri(h.file.file_name()).0, "range": lines.range(start, offset(name.end()))},
     });
     if let Some(around) = around {
         out["containerName"] = json!(ast::get_declaration_name(around));

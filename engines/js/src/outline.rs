@@ -16,9 +16,9 @@ pub fn symbols(e: &Engine, p: &Value) -> Answer {
         if f.js() {
             by_member(&mut found, &assigned(f));
         }
-        let (heads, kinds) = (heads(f), kinds(f));
-        add(&mut found, &|start| heads.get(&text::offset(f.text, start)).cloned());
-        correct(&mut found, &|s| kinds.get(&text::offset(f.text, &s["selectionRange"]["start"])).copied());
+        let (heads, kinds, at) = (heads(f), kinds(f), text::Index::new(f.text));
+        add(&mut found, &|start| heads.get(&at.offset(start)).cloned());
+        correct(&mut found, &|s| kinds.get(&at.offset(&s["selectionRange"]["start"])).copied());
     });
     Ok(found)
 }
@@ -26,6 +26,7 @@ pub fn symbols(e: &Engine, p: &Value) -> Answer {
 /// Functions that are values of a member, as in `app.use = function use(fn) {}`: by the position
 /// tsrs gives them, that of the member's name, of the whole, and what is in the parentheses.
 fn assigned(f: &File) -> HashMap<String, (Value, Value, String)> {
+    let lines = text::Index::new(f.text);
     let mut out = HashMap::new();
     crate::refactor::walk(f.file.as_node(), &mut |n| {
         if ast::is_function_like(n)
@@ -37,7 +38,7 @@ fn assigned(f: &File) -> HashMap<String, (Value, Value, String)> {
             let start = f.text[f.start(n)..].find('(').map_or(f.start(n), |i| f.start(n) + i);
             let head = f.text[start..f.start(body)].trim_end().trim_end_matches("=>");
             let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
-            let place = |start: usize, end: usize| text::range(f.text, start, end);
+            let place = |start: usize, end: usize| lines.range(start, end);
             out.insert(place(f.start(at), 0)["start"].to_string(), (place(f.start(member), f.end(member)), place(f.start(whole), f.end(whole)), head));
         }
         true
@@ -66,8 +67,9 @@ pub fn one_of_two(e: &Engine, found: &mut Value) {
     files.dedup();
     for uri in files.iter().filter(|u| crate::commonjs::is_js(u)) {
         let source = e.text(uri).unwrap_or_default();
+        let lines = text::Index::new(&source);
         for (member, name) in crate::untyped::pairs(uri, &source, None) {
-            let is = |s: &Value, at: usize| s["location"]["uri"] == **uri && s["location"]["range"]["start"] == text::position(&source, at);
+            let is = |s: &Value, at: usize| s["location"]["uri"] == **uri && s["location"]["range"]["start"] == lines.position(at);
             if let Some(function) = all.iter().position(|s| is(s, name))
                 && let Some(other) = all.iter().position(|s| is(s, member))
             {

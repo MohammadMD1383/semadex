@@ -21,6 +21,7 @@ mod docs;
 mod format;
 mod graph;
 mod heritage;
+mod implementations;
 mod libraries;
 mod manifests;
 mod moves;
@@ -322,7 +323,7 @@ impl Engine {
             }
             "textDocument/implementation" => {
                 self.load_projects_around(p);
-                None
+                implementations::answer(self, p)
             }
             "textDocument/references" => {
                 self.load_projects_around(p);

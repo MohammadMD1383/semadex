@@ -425,7 +425,8 @@ fn changes(f: &File, uri: &str, edits: Vec<Edit>) -> Value {
 fn text_edits(source: &str, edits: Vec<Edit>) -> Vec<Value> {
     let crlf = source.contains("\r\n");
     let lines = |t: String| if crlf { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t };
-    edits.into_iter().map(|e| json!({"range": text::range(source, e.at.start, e.at.end), "newText": lines(e.text)})).collect()
+    let index = text::Index::new(source);
+    edits.into_iter().map(|e| json!({"range": index.range(e.at.start, e.at.end), "newText": lines(e.text)})).collect()
 }
 
 fn bytes(source: &str, range: &Value) -> Range<usize> {

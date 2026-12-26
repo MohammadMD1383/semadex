@@ -2183,6 +2183,17 @@ fn a_search_finds_own_names_first() {
 }
 
 #[test]
+fn implementations_of_a_property_give_it_a_value() {
+    let source = "export interface P { x: number }\nexport class A implements P { x = 1 }\nconst x = 2;\nexport const all: P[] = [{ x: 1 }, { x }, new A()];\nexport const sum = all.map(p => p.x);\nexport abstract class B implements P { abstract x: number }\n";
+    let mut e = Engine::on(&[("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#), ("a.ts", source)]);
+    e.open("a.ts");
+    let uri = e.uri("a.ts");
+    let found = e.ask("textDocument/implementation", json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 21}}));
+    let places: Vec<_> = found.as_array().unwrap().iter().map(|l| (l["range"]["start"]["line"].as_u64().unwrap(), l["range"]["start"]["character"].as_u64().unwrap())).collect();
+    assert_eq!(places, [(1, 30), (3, 27), (3, 37)]);
+}
+
+#[test]
 fn a_public_name_follows_a_move_only_where_a_pattern_makes_it() {
     let package = |exports: &str| format!(r#"{{"name": "@own/lib", "exports": {exports}}}"#);
     let config = r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "types": [], "paths": {"@own/lib/*": ["./src/*.ts"]}}}"#;
