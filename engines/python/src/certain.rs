@@ -250,7 +250,7 @@ fn has_class(db: &ProjectDatabase, file: File, range: TextRange, ask: impl Fn(&S
 /// Names that a program puts into modules: `gettext` its `_`, Salt `__opts__`, and
 /// `function.__globals__["device"] = …` any.
 fn is_given(db: &ProjectDatabase, name: &str) -> bool {
-    name == "_" || name.len() > 4 && name.starts_with("__") && name.ends_with("__") || *is_put_into_modules(db, Word::new(db, name.to_string(), false))
+    name == "_" || name.len() > 4 && name.starts_with("__") && name.ends_with("__") || together(db).globals.contains(name)
 }
 
 /// Below a condition that asks for the version of Python, or for the system.
@@ -710,8 +710,8 @@ fn is_missing_everywhere(db: &ProjectDatabase, file: File, range: TextRange) -> 
         let own = module.search_path(db).is_some_and(|p| p.is_first_party());
         // `monkeypatch.setattr(time, "freeze", …)`, or a class of the project that stands in for one of the module.
         let whole = format!("{}.{name}", module.name(db).as_str());
-        let is_put_there = |name: &str| *is_put_into_modules(db, Word::new(db, name.to_string(), true));
-        if is_put_there(name) || is_put_there(&whole) || !own && *is_class(db, Word::new(db, name.to_string(), false)) {
+        let is_put_there = |name: &str| together(db).given.contains(name);
+        if is_put_there(name) || is_put_there(&whole) || !own && together(db).classes.contains(name) {
             return false;
         }
         // A submodule that something else has to import, or a name that other code puts there.
@@ -836,7 +836,7 @@ fn may_be_of_a_subclass(db: &ProjectDatabase, model: &SemanticModel, attribute: 
         }
         let is_base = |l: &str| l.starts_with("class ") && l.split_once('(').is_some_and(|(_, bases)| is_among(bases, class));
         file.is_stub(db) && text::has_word(source.as_str(), name) && source.as_str().lines().any(is_base)
-            || !file.is_stub(db) && is_defined_again(db, name) && !subclasses(db, Word::new(db, class.to_string(), false)).is_empty()
+            || !file.is_stub(db) && is_defined_again(db, name) && !subclasses(db, class).is_empty()
     })
 }
 
@@ -891,7 +891,7 @@ fn is_plain_call(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnos
     let Some(callee) = certainty::callee(&model, &call.func) else { return false };
     // `super().__init__(*args)` in a mixin, and classes that a library builds.
     if is_of_object {
-        let is_put_there = *is_put_into_modules(db, Word::new(db, format!("{}.__init__", callee.name), true));
+        let is_put_there = together(db).given.contains(format!("{}.__init__", callee.name).as_str());
         if !callee.is_class || is_put_there || !certainty::takes_nothing(&model, &call.func) {
             return false;
         }
@@ -971,7 +971,7 @@ fn has_other_relatives(db: &ProjectDatabase, class: &str) -> bool {
     }
     let (mut seen, mut next) = (FxHashSet::default(), vec![Name::new(class)]);
     while let Some(name) = next.pop() {
-        for (sub, others) in subclasses(db, Word::new(db, name.to_string(), false)) {
+        for (sub, others) in subclasses(db, &name) {
             if others.iter().any(|o| !["object", "Generic", "Protocol", "ABC"].contains(&o.as_str())) {
                 return true;
             }
@@ -984,41 +984,58 @@ fn has_other_relatives(db: &ProjectDatabase, class: &str) -> bool {
 }
 
 /// Classes of the project with a base of this name, and their other bases.
-#[salsa::tracked(returns(ref))]
-fn subclasses<'db>(db: &'db dyn Db, word: Word<'db>) -> Vec<(Name, Vec<Name>)> {
-    let base = Name::new(word.text(db));
-    let mut out = Vec::new();
-    for f in &db.project().files(db) {
-        for (class, bases) in &names(db, db.program_file(f)).classes_with_bases {
-            if bases.contains(&base) {
-                out.push((class.clone(), bases.iter().filter(|b| **b != base).cloned().collect()));
-            }
-        }
-    }
-    out
+fn subclasses(db: &ProjectDatabase, base: &str) -> Vec<(Name, Vec<Name>)> {
+    let of = |(file, n, is_alias): &(File, usize, bool)| {
+        let (class, bases) = &names(db, db.program_file(*file)).classes_with_bases[*n];
+        (!is_alias).then(|| (class.clone(), bases.iter().filter(|b| *b != base).cloned().collect()))
+    };
+    together(db).by_base.get(base).into_iter().flatten().filter_map(of).collect()
 }
 
 /// Classes of the project that name this one as a base, whatever it is called there.
 pub fn named_as_base(db: &ProjectDatabase, base: &str) -> Vec<(File, String)> {
-    let mut out = Vec::new();
-    for f in &db.project().files(db) {
-        let names = names(db, db.program_file(f));
-        let is_it = |b: &Name| b == base || names.aliases.iter().any(|(alias, of)| alias == b && of == base);
-        out.extend(names.classes_with_bases.iter().filter(|(_, bases)| bases.iter().any(is_it)).map(|(class, _)| (f, class.to_string())));
-    }
+    let class = |file: File, n: usize| names(db, db.program_file(file)).classes_with_bases[n].0.to_string();
+    let mut out: Vec<(File, String)> = together(db).by_base.get(base).into_iter().flatten().map(|(f, n, _)| (*f, class(*f, *n))).collect();
+    out.dedup();
     out
 }
 
-/// Whether the project has more than one function of this name.
-#[salsa::tracked]
-fn is_defined_more_than_once<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
-    let name = Name::new(word.text(db));
-    let all = db.project().files(db);
-    all.iter().map(|f| names(db, db.program_file(f)).functions.iter().filter(|n| **n == name).count()).sum::<usize>() > 1
+/// What `names` says of all files. Projects have ten thousand classes, so nobody looks through all files for each.
+#[derive(Default, PartialEq, Eq)]
+struct Together {
+    /// By the name of a base: the file, the number of the class there, and whether the file calls the base something else.
+    by_base: FxHashMap<Name, Vec<(File, usize, bool)>>,
+    classes: FxHashSet<Name>,
+    /// Methods defined more than once.
+    repeated: FxHashSet<Name>,
+    given: FxHashSet<Name>,
+    globals: FxHashSet<Name>,
+}
+
+#[salsa::tracked(returns(ref))]
+fn together(db: &dyn Db) -> Together {
+    let mut all = Together::default();
+    let mut once: FxHashSet<&Name> = FxHashSet::default();
+    for f in &db.project().files(db) {
+        let names = names(db, db.program_file(f));
+        for (n, (class, bases)) in names.classes_with_bases.iter().enumerate() {
+            all.classes.insert(class.clone());
+            for b in bases {
+                all.by_base.entry(b.clone()).or_default().push((f, n, false));
+                for (_, of) in names.aliases.iter().filter(|(alias, of)| alias == b && of != b) {
+                    all.by_base.entry(of.clone()).or_default().push((f, n, true));
+                }
+            }
+        }
+        all.repeated.extend(names.functions.iter().filter(|n| !once.insert(n)).cloned());
+        all.given.extend(names.given.iter().cloned());
+        all.globals.extend(names.globals.iter().cloned());
+    }
+    all
 }
 
 fn is_defined_again(db: &ProjectDatabase, name: &str) -> bool {
-    *is_defined_more_than_once(db, Word::new(db, name.to_string(), false))
+    together(db).repeated.contains(name)
 }
 
 pub fn prepare(db: &ProjectDatabase, file: File) {
@@ -1174,22 +1191,6 @@ fn is_named_in_project<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
         let names = names(db, db.program_file(f));
         if *word.is_attribute(db) { names.attributes.contains(&name) } else { names.bases.contains(&name) }
     })
-}
-
-/// Whether code sets it from outside: `logging.TRACE = 5` for attributes, else `f.__globals__["proxy"] = …`.
-#[salsa::tracked]
-fn is_put_into_modules<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
-    db.project().files(db).iter().any(|f| {
-        let names = names(db, db.program_file(f));
-        let all = if *word.is_attribute(db) { &names.given } else { &names.globals };
-        all.contains(word.text(db).as_str())
-    })
-}
-
-/// Whether the project has a class of this name.
-#[salsa::tracked]
-fn is_class<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
-    db.project().files(db).iter().any(|f| names(db, db.program_file(f)).classes_with_bases.iter().any(|(c, _)| c == word.text(db).as_str()))
 }
 
 /// Whether an attribute of this name, or else a base class, is anywhere in the project.

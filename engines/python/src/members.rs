@@ -112,7 +112,7 @@ pub fn below(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
 }
 
 pub fn is_ours(db: &ProjectDatabase, file: File) -> bool {
-    text::disk_path(db, file).is_some_and(text::is_code) && db.project_files().any(|f| f == file)
+    text::disk_path(db, file).is_some_and(text::is_code) && ty_project::Db::project(db).files(db).contains(file)
 }
 
 /// Every name that the class itself gives its objects.
