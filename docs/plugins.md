@@ -9,6 +9,10 @@ LSP is the interface because most good engines already speak it, and what it lac
 (below). [`toy_engine.rs`](../crates/semadex/examples/toy_engine.rs) is a complete engine in
 150 lines, and [`plugins/jvm/plugin.toml`](../plugins/jvm/plugin.toml) a real manifest.
 
+**Start with [`examples/plugin-cpp`](../examples/plugin-cpp)**: C and C++ with clangd, an existing language server without
+any change, with tests and a release workflow. It is a sample, not the official C++ support, and is also published from
+[a repository of its own](https://github.com/MohammadMD1383/semadex-plugin-cpp-sample). Copy it and put your language server in.
+
 ## Where plugins are found
 
 First match for an `id` wins:
@@ -18,11 +22,43 @@ First match for an `id` wins:
 3. `plugins` next to the program, or up to three folders above it
 
 `semadex plugin list` shows what was found and what could not be read. `semadex plugin install`
-puts plugins into the second of these, from a folder, a `.tar.gz` with the plugin's folder or its
-content, the address of one, or the release of this semadex by id. An archive in a release is called
-`semadex-plugin-<id>-<arch>-<os>.tar.gz`, such as `semadex-plugin-go-x86_64-linux.tar.gz`, and is listed in the
-release's `SHA256SUMS`. `SEMADEX_PLUGINS_URL` names another place with such files, for a mirror or a
-machine without internet (`file:///...`). `scripts/package.sh` makes them.
+puts plugins into the second of these. It takes
+
+- `owner/repository`, or `owner/repository@v1.2.0`: the latest or that release on GitHub, see below
+- a folder, a `.tar.gz` with the plugin's folder or its content, or the address of one
+- the id of one of semadex's own, from the release of this semadex
+
+`SEMADEX_PLUGINS_URL` names another place with the files of that release, and `SEMADEX_GITHUB_URL` another
+GitHub: for a company's own, a mirror, or a machine without internet (`file:///...`).
+
+## Publishing a plugin
+
+Any public repository on GitHub will do. Its releases need these files, and nobody has to ask semadex:
+
+- `semadex-plugin-<id>-<arch>-<os>.tar.gz` for each system, such as `semadex-plugin-cpp-x86_64-linux.tar.gz`.
+  `<arch>` is `x86_64` or `aarch64`, `<os>` is `linux` or `macos`.
+- Or `semadex-plugin-<id>-any.tar.gz`, when the plugin only names programs that are installed already
+  or that run everywhere. An archive for the system goes before this one.
+- `SHA256SUMS`, as `sha256sum *.tar.gz` writes it. Without it semadex installs the plugin and says that the
+  download was not checked. It finds broken downloads; it doesn't show who made them.
+
+An archive holds the plugin's folder or its content. The latest release is the one that GitHub calls so, and not
+a pre-release. A plugin whose `id` is already taken by one from elsewhere, or by one of semadex's own, is
+installed only with `--replace`.
+
+### Getting listed
+
+[`community-plugins.toml`](../community-plugins.toml) is the list of plugins by others. It comes with semadex,
+which names a plugin from it for a file that nothing installed handles. It says that the plugin is from
+outside, and never installs one by itself. Add yours with a pull request. A plugin in the list
+
+- is in a public repository with an open source licence, and has a release that `semadex plugin install owner/repository` installs,
+  with `SHA256SUMS`
+- has an `id` and files that no plugin of semadex has
+- answers `outline`, `def`, `refs` and `check` in a small project that is in its repository, tested there
+- says in its README what has to be installed first, and whether anything leaves the machine
+
+The plugin leaves the list when it stops working and nobody repairs it.
 
 `semadex status` also shows running engines.
 
@@ -45,6 +81,9 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+restart = ["build/compile_commands.json"]  # paths below the root that the engine reads only when it starts: a change starts a new one
+open-first = true                         # the engine reads the project only when a file is opened, so open one first
+open-changed = true                       # the engine hears of changes only in open files, so open what changed; after many, or when a file is gone, a new one starts
 shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
@@ -176,7 +215,7 @@ An operation works when the engine announces its capability, else semadex exits 
 |---|---|
 | `outline`, `body` | `textDocument/documentSymbol` |
 | `search`, and every symbol name | `workspace/symbol` |
-| `def`, `typedef`, `impl` | `textDocument/definition`, `typeDefinition`, `implementation` |
+| `def`, `typedef`, `impl` | `textDocument/definition`, `typeDefinition`, `implementation`. A definition that leads to its declaration, and back, is its own answer |
 | `refs` | `textDocument/references` |
 | `doc`, `signature` | `textDocument/hover`, `signatureHelp` |
 | `complete` | `textDocument/completion` |
@@ -274,7 +313,5 @@ and callers, and renames in both languages. `crates/semadex/examples/toy_engine.
 
 ## Not there yet
 
-- A memory limit per engine. `status` shows what each one uses.
 - A `project` field on results, for files in several projects.
-- Fix ids on diagnostics. Until then `fixes file:line` lists what is offered.
 - Windows: the background process uses a Unix socket.

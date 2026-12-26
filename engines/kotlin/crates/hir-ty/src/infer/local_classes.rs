@@ -20,13 +20,17 @@ impl Inferrer<'_> {
             "object_literal" => syntax::token(node, "object"),
             _ => named_children(node).find(|child| child.kind() == "type_identifier"),
         };
-        let (true, Some(named)) = (is_judged, named) else {
-            return;
-        };
         let Some(supertypes) = self.written_supertypes(node) else {
             return;
         };
         let (members, places) = self.local_members(node);
+        let overridden = self.types.overridden_by_local(&supertypes, &members);
+        for (name, overridden) in places.iter().zip(overridden) {
+            self.record_local_override(*name, overridden);
+        }
+        let (true, Some(named)) = (is_judged, named) else {
+            return;
+        };
         let completeness = completeness(node);
         let findings = self
             .types

@@ -6587,6 +6587,15 @@ fn a_long_chain_of_calls_is_checked_in_time() {
 fn what_well_known_projects_write_is_right() {
     let cases = [
         (
+            "an index after a safe call is in its chain",
+            r#"
+//- /app/Use.kt
+package app
+class Holder(val tags: List<Int>)
+fun read(holder: Holder?) = holder?.tags[0]
+"#,
+        ),
+        (
             "a parameter in the superclass's arguments isn't the member of its name",
             r#"
 //- /app/Use.kt
@@ -7334,5 +7343,57 @@ fun setRight(worker: Worker) { worker.name = "a" }
             [argument-mismatch] 4: No `largest` takes these arguments
             [return-type-mismatch] 6: Return type mismatch: expected `String`, actual `String?`
             [type-mismatch] 8: Assignment type mismatch: expected `String!`, actual `Int`"#]],
+    );
+}
+
+#[test]
+fn a_comparison_with_the_compiler_found_these() {
+    let fixture = r#"
+//- /app/a/Elsewhere.kt
+package a
+class Elsewhere
+//- /app/b/Library.kt
+package b
+class Builder(val size: Int) { fun number(): Double = 1.0 }
+class Pair2(val first: Int) { operator fun component1(): Int = first }
+class Tagged(val tags: List<Int>?)
+fun <T, R> withIt(value: T, block: T.() -> R): R = value.block()
+fun <T, R> T.pass(block: (T) -> R): R = block(this)
+//- /app/b/Use.kt
+package b
+val List<*>.half: Int
+    get() = size / 2
+fun missing(value: Elsewhere) {}
+fun text(): String = withIt(Builder(1)) {
+    size
+    number()
+}
+fun calls(block: (() -> Int)?) = block.invoke()
+fun parts(pair: Pair2?) { pair.pass { (first) -> first } }
+fun rest(value: Any): Int = when (value) { is Int -> 1; is String -> 2 }
+fun all(value: Any): Int = when (value) { is Int -> 1; is Any -> 2 }
+fun index(holder: Tagged?) = holder?.tags[0]
+class Counter {
+    val count: Int = 1
+        private set
+}
+fun List<Int>?.many(): Int = size
+fun List<Int>?.manyRight(): Int { if (this == null) return 0; return size }
+fun number(value: Int): Int { when (value) { 1 -> return 2 } }
+fun numberRight(value: Int): Int { when (value) { 1 -> return 2; else -> return 3 } }
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+            [missing-operator] 3: `Int` has no `div()`, which this needs
+            [missing-import] 4: `Elsewhere` isn't imported: `import a.Elsewhere` | Import `a.Elsewhere`: "\nimport a.Elsewhere\n"
+            [return-type-mismatch] 7: Return type mismatch: expected `String`, actual `Double`
+            [unsafe-call] 9: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `(() -> Int)?`
+            [missing-operator] 10: `Pair2?` has no `component1()`, which this needs
+            [non-exhaustive-when] 11: A `when` whose value is used needs an `else` branch | Add an `else` branch: "; else -> TODO()"
+            [missing-operator] 13: `List<Int>?` has no `get()`, which this needs
+            [invalid-declaration] 16: `count` is a `val`: it can't have a setter
+            [unsafe-call] 18: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `List<Int>?`
+            [missing-return] 20: Missing `return` statement"#]],
     );
 }

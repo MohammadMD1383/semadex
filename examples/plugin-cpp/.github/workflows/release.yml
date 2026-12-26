@@ -1,0 +1,38 @@
+# Tests every push. A tag such as v0.1.0 also makes the release that `semadex plugin install` takes.
+name: Plugin
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # The released semadex, or while there is none, the one of today.
+      - run: |
+          if curl -fsSL -o install.sh https://github.com/MohammadMD1383/semadex/releases/latest/download/install.sh; then
+            sh install.sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          else
+            cargo install --git https://github.com/MohammadMD1383/semadex semadex
+          fi
+      - run: ./package.sh
+      - run: test/run.sh
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./package.sh x86_64-linux aarch64-linux x86_64-macos aarch64-macos
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

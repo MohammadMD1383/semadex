@@ -161,6 +161,38 @@ fn declared(code: &str) -> Option<(usize, &str)> {
     }
 }
 
+/// The parameters a method has in a stub when the ones its source calls `old` become `new`: each
+/// a name, and how a new one is declared. `None` when nothing changes. The stub can have more, such
+/// as a receiver, or leave out some that have a default value.
+pub fn parameters(line: &str, old: &[&str], new: &[(&str, Option<&str>)]) -> Option<String> {
+    let (code, ..) = mark(line)?;
+    let inside = code.split_once('(')?.1;
+    let mut depth = 1;
+    let end = inside.find(|c| {
+        depth += match c {
+            '(' | '<' => 1,
+            ')' | '>' => -1,
+            _ => 0,
+        };
+        depth == 0
+    })?;
+    let mut depth = 0;
+    let parts = inside[..end].split(|c| {
+        depth += match c {
+            '(' | '<' => 1,
+            ')' | '>' => -1,
+            _ => 0,
+        };
+        c == ',' && depth == 0
+    });
+    let have: Vec<&str> = parts.filter_map(|p| p.split_whitespace().last()).collect();
+    let (first, last): (Vec<&str>, Vec<&str>) = have.iter().filter(|n| !old.contains(n)).partition(|n| **n != "$completion");
+    let kept = new.iter().filter(|(name, declared)| have.contains(name) || !old.contains(name) && declared.is_some());
+    let all = first.into_iter().chain(kept.map(|(name, declared)| declared.unwrap_or(name))).chain(last);
+    let all: Vec<&str> = all.collect();
+    (all != have).then(|| all.join(", "))
+}
+
 /// What `old` is called in the other language after its symbol is renamed from `from` to `to`.
 /// `None` when the name does not follow the symbol's, as `component1` or `INSTANCE`.
 pub fn renamed(old: &str, from: &str, to: &str) -> Option<String> {
@@ -348,6 +380,18 @@ mod tests {
             [("Shop", "w/src/main/c/in/Shop.java"), ("ShopKt", "w/src/main/c/in/StoreKt.java"), ("Till", "w/src/main/c/in/Till.java")]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_method_of_a_stub_gets_the_parameters_of_its_source() {
+        let line = "public static java.lang.Object walk(java.lang.String $this$walk, java.util.Map<A, B> steps, int by, Continuation<? super X> $completion) { throw null; } //@ 2:8";
+        let new = [("by", None), ("name", Some("String name = \"\"")), ("steps", None)];
+        let after = parameters(line, &["steps", "by"], &new);
+        assert_eq!(after.as_deref(), Some("$this$walk, by, String name = \"\", steps, $completion"));
+        assert_eq!(parameters(line, &["steps", "by"], &[("steps", None), ("by", None)]), None);
+        let short = "public Box(int by) {} //@ 2:8";
+        assert_eq!(parameters(short, &["steps", "by"], &new[..2]).as_deref(), Some("by, String name = \"\""));
+        assert_eq!(parameters(short, &["by"], &[]).as_deref(), Some(""));
     }
 
     #[test]

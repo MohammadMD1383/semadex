@@ -639,6 +639,11 @@ impl InferenceResult {
                 .iter()
                 .map(|finding| finding.placed(range)),
         );
+        self.local_overrides.extend(
+            unit.local_overrides
+                .iter()
+                .map(|(name, overridden)| (range(*name), overridden.clone())),
+        );
         for missing in unit.missing_operators.values() {
             let placed = super::MissingOperator {
                 range: range(missing.range),

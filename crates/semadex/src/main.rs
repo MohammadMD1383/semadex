@@ -119,6 +119,14 @@ enum Cmd {
     /// Subtypes
     #[command(alias = "subtypes")]
     Subs(At),
+    /// Commits that changed a declaration, through renames and moves
+    #[command(alias = "log")]
+    History {
+        at: String,
+        /// What each of them changed in it
+        #[arg(long)]
+        patch: bool,
+    },
     /// Errors and warnings; exits with 1 when there are errors
     #[command(alias = "diagnostics", alias = "errors", alias = "lint")]
     Check {
@@ -146,6 +154,15 @@ enum Cmd {
         /// Write the change instead of showing it
         #[arg(long, requires = "pick")]
         apply: bool,
+    },
+    /// The places in this project that a stack trace names, with their code
+    ///
+    /// Reads any language's trace, also one from another machine or of built JavaScript with a source map:
+    /// npm test 2>&1 | semadex trace
+    #[command(alias = "stacktrace")]
+    Trace {
+        /// File with the trace; without it, or for -, standard input
+        file: Option<PathBuf>,
     },
     /// Rename a symbol everywhere, or move a file or folder and correct what names it
     Rename {
@@ -301,10 +318,14 @@ enum Debug {
 enum Plugin {
     /// What is installed, and what else there is
     List,
-    /// Install or update: jvm, js, php, go, rust; or the address or path of an archive or folder
+    /// Install or update: jvm, js, php, go, rust; OWNER/REPO or OWNER/REPO@TAG for a release on GitHub;
+    /// or the address or path of an archive or folder
     Install {
         #[arg(required = true)]
         sources: Vec<String>,
+        /// Also when a plugin from elsewhere has the same id
+        #[arg(long)]
+        replace: bool,
     },
     /// Delete an installed plugin
     Remove { id: String },
@@ -344,9 +365,22 @@ fn with(mut v: Value, more: Value) -> Value {
     v
 }
 
-fn request(c: Cmd) -> (&'static str, Value) {
+fn trace(file: Option<PathBuf>) -> Result<String> {
+    use std::io::{IsTerminal, Read};
+    let mut bytes = Vec::new();
+    match file.filter(|f| f.as_os_str() != "-") {
+        Some(f) => bytes = std::fs::read(&f).map_err(|e| Error::io(f.display(), e))?,
+        None if std::io::stdin().is_terminal() => return Err(Error::usage("name a file with the trace, or send it to standard input")),
+        None => {
+            std::io::stdin().read_to_end(&mut bytes).map_err(|e| Error::io("standard input", e))?;
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn request(c: Cmd) -> Result<(&'static str, Value)> {
     let at = |a: At| json!({"at": a.at});
-    match c {
+    Ok(match c {
         Cmd::Outline { path, inherited } => ("outline", json!({"path": path, "inherited": inherited})),
         Cmd::Search { query, kind, libraries } => ("search", json!({"query": query, "kind": kind, "libraries": libraries})),
         Cmd::Def(a) => ("def", at(a)),
@@ -364,6 +398,8 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Subs(a) => ("subs", at(a)),
         Cmd::Check { files, severity, .. } => ("check", with(files.json(), json!({"severity": severity}))),
         Cmd::Fixes { at, pick, name, apply } => ("fixes", json!({"at": at, "pick": pick, "name": name, "apply": apply})),
+        Cmd::History { at, patch } => ("history", json!({"at": at, "patch": patch})),
+        Cmd::Trace { file } => ("trace", json!({"text": trace(file)?})),
         Cmd::Rename { at, to, apply } => ("rename", json!({"at": at, "to": to, "apply": apply})),
         Cmd::Format { files, apply } => ("format", with(files.json(), json!({"apply": apply}))),
         Cmd::Imports { files, apply } => ("imports", with(files.json(), json!({"apply": apply}))),
@@ -374,7 +410,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Status => ("status", json!({})),
         Cmd::Stop => ("stop", json!({})),
         Cmd::Mcp | Cmd::Daemon { .. } | Cmd::Plugin(_) | Cmd::Setup { .. } | Cmd::Skill { .. } => unreachable!("handled before"),
-    }
+    })
 }
 
 fn print(s: &str) {
@@ -427,9 +463,9 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         let changes = !matches!(p, Plugin::List);
         match p {
             Plugin::List => show("plugins", &install::list()),
-            Plugin::Install { sources } => {
+            Plugin::Install { sources, replace } => {
                 for s in &sources {
-                    show("installed", &install::install(s, &cwd)?);
+                    show("installed", &install::install(s, replace, &cwd)?);
                 }
             }
             Plugin::Remove { id } => show("removed", &install::remove(&id)?),
@@ -439,7 +475,7 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         }
         return Ok(0);
     }
-    let (op, params) = request(cli.command);
+    let (op, params) = request(cli.command)?;
     let params = with(params, json!({"cwd": cwd, "limit": cli.limit, "within": cli.within}));
     let v = daemon::call(&daemon::root_for(&cwd)?, op, &params)?;
     show(op, &v);

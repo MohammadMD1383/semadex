@@ -216,7 +216,34 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/hir-ty/src/members.rs`: `MutableList.iterator()` is a `MutableIterator`, and the members of the Java class
   behind a Kotlin collection are used only where Kotlin has none of the name.
 - `kotlin/crates/hir-def/src/resolver.rs`: a class nested in an interface isn't in scope in what implements it.
+- `kotlin/crates/hir-ty/src/infer/`: more errors: calls that two functions take equally well, arguments outside a type
+  parameter's bound, `return` in a lambda with the wrong type, a Java setter given the wrong type, `f.invoke()` and
+  `val (a, b) = …` on what may be null, members of a `this` that may be null, a `when` that needs an `else`, and
+  a setter of a `val`. `a?.b[0]` isn't one: the index belongs to the safe call. A file with a top-level property that has its
+  accessor on a line of its own was taken for a script, where names aren't judged (`declarations.rs`, `is_script`).
+- `kotlin/crates/ide/src/diagnostics/`: a missing import is an error, as for the compiler, except where
+  generated sources are missing.
+- `kotlin/crates/ide/src/assists/{restructure,hierarchy}.rs`: invert a boolean, put parameters into a class, name a
+  type, extract a superclass. A property that moves or goes takes its accessors on their own lines along.
+- `kotlin/crates/ide/src/{references,goto_definition}.rs`: the name before `=` in a call is the parameter, not the function. A
+  rename follows it into other files, reaches what `object : Base { … }` and classes in functions override
+  (`InferenceResult::local_overrides`) and every platform's `actual`, and keeps an import that others of the name need.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
+- `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
+  resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at
+  the stubs. Refactorings refuse a use that can be of another overload, an overload that is there already, and code
+  that is private where it would go.
+- `java/crates/ide/src/facade.rs`: `facade`, a refactoring that isn't offered: what uses a static member finds it in a class
+  that another engine makes. `move_class.rs`: names written in full don't stop a move.
+- `java/crates/ide/src/assists/invert_boolean.rs`: also record components, parameters of methods that override each other,
+  what lambdas return, and `Boolean` that is never `null`. `rename.rs`: a written accessor goes with its component.
+- `java/crates/ide/src/change_signature/{parameter_object,exceptions}.rs`: parameter objects for methods that override each
+  other, lambdas, type variables, nested types and `...`; a new checked exception goes to the callers.
+- `java/crates/ide/src/hierarchy_refactor.rs`: abstract methods and generic classes when pushing down, generic classes when pulling
+  up; what a subclass couldn't see or the class still needs is refused. `move_refactoring.rs`: methods that call themselves,
+  members of generic classes, generic destinations.
+- `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
+  imported, the sources and Kotlin classes of its modules are found by their folders.
 
 ## Not a fork: `js/`
 

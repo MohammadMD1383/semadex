@@ -3,14 +3,18 @@
 
 use crate::edits::{Merged, Plan, text_edits};
 use crate::error::{Error, Kind, Result};
+use crate::history::{self, git};
 use crate::memory;
 use crate::plugin::Coverage;
 use crate::session::{self, Session};
+use crate::settings::{Level, Settings};
 use crate::stubs;
 use crate::text;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,15 +40,19 @@ type Fixable = (Value, Vec<Value>);
 pub struct Call<'a> {
     pub ws: &'a Workspace,
     pub params: &'a Value,
+    settings: OnceCell<Settings>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params };
+    let c = Call { ws, params, settings: OnceCell::new() };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
     let mut answer = c.answer(op);
+    if let Ok(v) = &mut answer {
+        name_projects(ws, v);
+    }
     let mut notes: Vec<String> = Vec::new();
     for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
         if !notes.contains(&note) {
@@ -65,12 +73,39 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
     answer
 }
 
+/// Says of every result which project it is in, if not all are in the root's.
+fn name_projects(ws: &Workspace, answer: &mut Value) {
+    let mut known: HashMap<(PathBuf, Option<OsString>), Option<String>> = HashMap::new();
+    let mut found = Vec::new();
+    let mut each = |v: &Value| {
+        let path = ws.root.join(v["path"].as_str().unwrap_or(""));
+        // Files side by side may still be of different languages.
+        let place = (path.with_file_name(""), path.extension().map(ToOwned::to_owned));
+        found.push(v["path"].is_string().then(|| known.entry(place).or_insert_with(|| ws.project_of(&path)).clone()).flatten());
+    };
+    let single = !answer["items"].is_array();
+    if single {
+        each(answer);
+    } else {
+        answer["items"].as_array().into_iter().flatten().for_each(each);
+    }
+    if found.iter().flatten().all(|p| p == ".") {
+        return;
+    }
+    let results = if single { std::slice::from_mut(answer) } else { answer["items"].as_array_mut().map_or(&mut [][..], Vec::as_mut_slice) };
+    for (v, project) in results.iter_mut().zip(found) {
+        if let (Some(p), Value::Object(o)) = (project, v) {
+            o.insert("project".into(), json!(p));
+        }
+    }
+}
+
 impl Call<'_> {
     fn answer(&self, op: &str) -> Result<Value> {
         match op {
             "outline" => self.outline(),
             "search" => self.search(),
-            "def" => self.locations("textDocument/definition", "definitionProvider"),
+            "def" => self.definition(),
             "typedef" => self.locations("textDocument/typeDefinition", "typeDefinitionProvider"),
             "impl" => self.implementations(),
             "refs" => self.refs(),
@@ -86,6 +121,8 @@ impl Call<'_> {
             "check" => self.check(),
             "fixes" => self.fixes(),
             "rename" => self.rename(),
+            "history" => self.history(),
+            "trace" => crate::trace::find(self.ws, self.need("text")?, self.cwd(), self.limit()),
             "format" => self.format(),
             "imports" => self.imports(),
             "tasks" => Ok(self.tasks()),
@@ -468,14 +505,43 @@ impl Call<'_> {
         some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
+    fn definition(&self) -> Result<Value> {
+        let (s, _, p) = self.at()?;
+        self.require(&s, "definitionProvider")?;
+        let items = self.location_list(&self.defined(&s, &p)?);
+        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+    }
+
+    /// The engine's answer to where the symbol at `p` is defined. Asked at the definition itself, engines of
+    /// languages with separate declarations lead back to the declaration, for people who jump between
+    /// the two. The definition is still the answer then.
+    fn defined(&self, s: &Session, p: &Value) -> Result<Value> {
+        let answer = s.query("textDocument/definition", p.clone())?;
+        let list = if answer.is_array() { answer.clone() } else { json!([answer]) };
+        let [one] = list.as_array().map_or(&[][..], Vec::as_slice) else { return Ok(answer) };
+        let (uri, range) = target(one);
+        let of_project = |uri: &Value| uri.as_str().and_then(text::path_of).is_some_and(|f| f.starts_with(&self.ws.root));
+        if !of_project(uri) || holds(uri, range, p) {
+            return Ok(answer);
+        }
+        let there = json!({"textDocument": {"uri": uri}, "position": range["start"]});
+        let back = s.query("textDocument/definition", there).unwrap_or_default();
+        let back = if back.is_array() { back } else { json!([back]) };
+        let own = back.as_array().into_iter().flatten().find(|b| {
+            let (uri, range) = target(b);
+            holds(uri, range, p)
+        });
+        Ok(own.map_or(answer, |own| json!([own])))
+    }
+
     /// Where the symbol at a place is declared, as its own engine sees it.
     fn declaration(&self, s: &Session, p: &Value) -> Result<Option<(PathBuf, Value)>> {
         if !s.client.supports("definitionProvider") {
             return Ok(None);
         }
-        let d = s.query("textDocument/definition", p.clone())?;
+        let d = self.defined(s, p)?;
         let first = if d.is_array() { d[0].clone() } else { d };
-        let (uri, range) = (first.get("targetUri").unwrap_or(&first["uri"]), first.get("targetSelectionRange").unwrap_or(&first["range"]));
+        let (uri, range) = target(&first);
         Ok(uri.as_str().and_then(text::path_of).map(|path| (path, range["start"].clone())))
     }
 
@@ -585,6 +651,19 @@ impl Call<'_> {
             }
         }
         Ok(own)
+    }
+
+    fn history(&self) -> Result<Value> {
+        let own = self.body()?;
+        let (Some(shown), Some(first), Some(last)) = (own["path"].as_str(), own["line"].as_u64(), own["end"].as_u64()) else {
+            return Err(Error::internal("a declaration without a place"));
+        };
+        let path = self.ws.root.join(shown);
+        if !path.starts_with(&self.ws.root) {
+            return Err(Error::usage(format!("{shown} is not part of this project")));
+        }
+        let v = history::of(&self.ws.root, &path, &session::read(&path)?, first as usize - 1..last as usize, self.limit(), self.flag("patch"))?;
+        history::or_none(v, self.need("at")?)
     }
 
     /// A file as its engine has it, with its symbols.
@@ -731,26 +810,21 @@ impl Call<'_> {
     }
 
     fn changed_files(&self) -> Result<Vec<PathBuf>> {
-        let git = |args: &[&str]| {
-            let o = std::process::Command::new("git").arg("-C").arg(&self.ws.root).args(args).output();
-            let o = o.map_err(|e| Error::io("git", e))?;
-            if !o.status.success() {
-                return Err(Error::usage(format!("git: {}", String::from_utf8_lossy(&o.stderr).trim())));
-            }
-            Ok(String::from_utf8_lossy(&o.stdout).split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>())
-        };
+        let names = |args: &[&str]| Ok(git(&self.ws.root, args)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>());
         let base = self.str("base").unwrap_or("HEAD");
         if base.starts_with('-') {
             return Err(Error::usage(format!("`{base}` is not a git revision")));
         }
-        let mut names = git(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
-        names.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        let mut changed = names(&["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
+        changed.extend(names(&["ls-files", "--others", "--exclude-standard", "-z"])?);
         let ours = self.ws.source_files();
-        Ok(names.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
+        Ok(changed.iter().map(|n| self.ws.root.join(n)).filter(|p| ours.contains(p)).collect())
     }
 
     fn check(&self) -> Result<Value> {
         let files = self.chosen_files()?;
+        // Elsewhere a mistake in the settings only means that there are none.
+        let _ = self.settings.set(Settings::of(&self.ws.root)?);
         let floor = severity_rank(self.str("severity").unwrap_or("warning"))?;
         let mut synced = Vec::new();
         let mut items = Vec::new();
@@ -758,7 +832,7 @@ impl Call<'_> {
         let mut missing = Vec::new();
         let mut whole = Vec::new();
         let mut reports = HashMap::new();
-        let (mut checked, mut ignored) = (0, 0);
+        let (mut checked, mut ignored, mut off) = (0, 0, 0);
         let mut complete = true;
         for f in &files {
             // Trying again takes a walk through the whole project, for each file.
@@ -793,7 +867,8 @@ impl Call<'_> {
                 }
                 None => s.diagnostics(f)?,
             };
-            items.extend(self.problems(f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
+            off += found.iter().filter(|d| self.level(&s, f, d) == Some(Level::Off)).count();
+            items.extend(self.problems(&s, f, &found).into_iter().filter(|p| severity_rank(p["severity"].as_str().unwrap_or("")).is_ok_and(|r| r <= floor)));
             if !found.is_empty() {
                 reports.insert(self.ws.shown(f), (s, found));
             }
@@ -810,6 +885,9 @@ impl Call<'_> {
         if ignored > 0 {
             v["ignored"] = json!(ignored);
         }
+        if off > 0 {
+            v["off"] = json!(off);
+        }
         v["complete"] = json!(complete);
         v["verify"] = json!(self.ws.tasks().iter().any(|t| t.name == "verify"));
         // A half-read project makes for wrong errors, so say it here.
@@ -823,23 +901,28 @@ impl Call<'_> {
         Ok(v)
     }
 
-    fn problems(&self, f: &Path, found: &[Value]) -> Vec<Value> {
+    /// What the project's settings say of a problem.
+    fn level(&self, s: &Session, f: &Path, d: &Value) -> Option<Level> {
+        let settings = self.settings.get_or_init(|| Settings::of(&self.ws.root).unwrap_or_default());
+        settings.level(f, &s.spec.id, &code_of(d))
+    }
+
+    fn problems(&self, s: &Session, f: &Path, found: &[Value]) -> Vec<Value> {
         let mut lines = Lines::default();
         let uri = json!(text::uri(f));
         let mut out: Vec<Value> = found
             .iter()
-            .map(|d| {
-                let mut o = self.location(&uri, &d["range"], &mut lines);
-                o["severity"] = json!(match d["severity"].as_u64() {
-                    Some(2) => "warning",
-                    Some(3) => "info",
-                    Some(4) => "hint",
-                    _ => "error",
-                });
-                o["code"] = match &d["code"] {
-                    Value::Number(n) => json!(n.to_string()),
-                    c => c.clone(),
+            .filter_map(|d| {
+                let own = match d["severity"].as_u64() {
+                    Some(2) => Level::Warning,
+                    Some(3) => Level::Info,
+                    Some(4) => Level::Hint,
+                    _ => Level::Error,
                 };
+                let severity = self.level(s, f, d).unwrap_or(own).name()?;
+                let mut o = self.location(&uri, &d["range"], &mut lines);
+                o["severity"] = json!(severity);
+                o["code"] = json!(code_of(d));
                 o["message"] = d["message"].clone();
                 o["source"] = d["source"].clone();
                 let related: Vec<Value> = d["relatedInformation"]
@@ -855,7 +938,7 @@ impl Call<'_> {
                 if !related.is_empty() {
                     o["related"] = json!(related);
                 }
-                tidy(o)
+                Some(tidy(o))
             })
             .collect();
         sort_locations(&mut out);
@@ -987,7 +1070,101 @@ impl Call<'_> {
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
         }
+        let parts = a["data"]["java"].as_array().cloned().unwrap_or_default();
+        if let (false, Some((reader, writer))) = (parts.is_empty(), self.ws.pair(&s)?) {
+            let mut edit = Merged::default();
+            edit.add(&a["edit"], |_| true)?;
+            for part in &parts {
+                self.change_reader(&reader, part, &mut edit)?;
+            }
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
+        }
         self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, std::slice::from_ref(&s), &path)
+    }
+
+    /// Changes the code of the language that reads the stubs along with a declaration that they are
+    /// made of. The engine of the declaration says how in `part`.
+    fn change_reader(&self, reader: &Arc<Session>, part: &Value, edit: &mut Merged) -> Result<()> {
+        // The first that finds code to change does it for all that override each other.
+        for place in part["places"].as_array().into_iter().flatten() {
+            if self.change_reader_at(reader, place, &part["change"], edit)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn change_reader_at(&self, reader: &Arc<Session>, place: &Value, change: &Value, edit: &mut Merged) -> Result<bool> {
+        let number = |k: &str| place["position"][k].as_u64().unwrap_or(0) as usize;
+        let source = place["uri"].as_str().and_then(text::path_of).ok_or_else(|| Error::internal("a part of the change has no file"))?;
+        let dir = reader.stubs_dir.as_deref().unwrap_or(Path::new("/"));
+        let mut changed = false;
+        for n in stubs::names_for(dir, &source, number("line"), number("character")) {
+            let uri = text::uri(&n.path);
+            let at = text::position(n.line, n.character);
+            let asked = json!({"textDocument": {"uri": uri}, "position": at, "context": {"includeDeclaration": false}});
+            let uses = reader.query("textDocument/references", asked)?;
+            let first = uses.as_array().into_iter().flatten().find(|u| !self.ws.is_stub_uri(&u["uri"]));
+            let refuse = |why: &str| match first {
+                None => Ok(()),
+                Some(u) => {
+                    let place = self.location(&u["uri"], &u["range"], &mut Lines::default());
+                    let (file, line) = (place["path"].as_str().unwrap_or(""), &place["line"]);
+                    Err(Error::usage(format!("{file}:{line} uses `{}`; {why}", n.name)))
+                }
+            };
+            let content = session::read(&n.path)?;
+            let line = content.lines().nth(n.line).unwrap_or("");
+            // A class is at the place of its constructor too.
+            let is_method = line.split_once(n.name.as_str()).is_some_and(|(_, rest)| rest.starts_with('('));
+            let (named, name) = if let Some(all) = change["parameters"].as_object() {
+                let list = |k: &str| all[k].as_array().cloned().unwrap_or_default();
+                let (old, new) = (list("old"), list("new"));
+                let old: Vec<&str> = old.iter().filter_map(Value::as_str).collect();
+                let new: Vec<_> = new.iter().map(|p| (p["name"].as_str().unwrap_or(""), p["declared"].as_str())).collect();
+                // Without parameters is what a constructor has whose parameters all have default values.
+                if all["overloads"] != json!(true) && !old.is_empty() && line.contains(&format!("{}()", n.name)) {
+                    refuse("the call leaves out what has a default value now, and has to give all of it then")?;
+                    continue;
+                }
+                match stubs::parameters(line, &old, &new) {
+                    Some(text) if is_method && (first.is_some() || all["overridden"] == json!(true)) => ("signature", text),
+                    _ => continue,
+                }
+            } else if let (Some(from), Some(to)) = (change["invert"]["from"].as_str(), change["invert"]["to"].as_str()) {
+                match stubs::renamed(&n.name, from, to) {
+                    // What it is set to would have to change as well.
+                    Some(new) if n.name == from || !n.name.starts_with("set") => ("invert_boolean", new),
+                    _ => {
+                        refuse("it can't be changed along")?;
+                        continue;
+                    }
+                }
+            } else if let Some(class) = change["class"].as_str() {
+                ("facade", class.to_owned())
+            } else if let Some(package) = change["package"].as_str() {
+                // An object has a field at its place, too.
+                if !line.contains(" {") || is_method {
+                    continue;
+                }
+                ("move", package.to_owned())
+            } else {
+                refuse(change["refused"].as_str().unwrap_or("it can't be changed along"))?;
+                continue;
+            };
+            if first.is_none() && matches!(named, "facade" | "move") {
+                continue;
+            }
+            let range = json!({"start": at, "end": at});
+            let action = json!({"title": named, "data": {"uri": uri, "range": range, "named": named, "newName": name}});
+            let found = reader.query("codeAction/resolve", action)?;
+            if let Some(why) = found["disabled"]["reason"].as_str() {
+                return Err(Error::usage(format!("code in another language that uses `{}` can't be changed along: {why}", n.name)));
+            }
+            edit.add(&found["edit"], |u| !self.ws.is_stub_uri(u))?;
+            changed |= text_edits(&found["edit"]).any(|(u, _)| !self.ws.is_stub_uri(&u));
+        }
+        Ok(changed)
     }
 
     /// The engine changes only its own language, so code of the other one must not use the declaration.
@@ -1044,7 +1221,7 @@ impl Call<'_> {
                 None
             };
             if let Some(found) = found {
-                new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(f, all)));
+                new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(s, f, all)));
             }
         }
         if let Some(new) = new {
@@ -1411,6 +1588,17 @@ impl Call<'_> {
     }
 }
 
+/// The file and the name in it that a `Location` or a `LocationLink` points to.
+fn target(v: &Value) -> (&Value, &Value) {
+    (v.get("targetUri").unwrap_or(&v["uri"]), v.get("targetSelectionRange").unwrap_or(&v["range"]))
+}
+
+/// Whether the position asked about in `p` is in the range.
+fn holds(uri: &Value, range: &Value, p: &Value) -> bool {
+    let at = |v: &Value| (v["line"].as_u64(), v["character"].as_u64());
+    *uri == p["textDocument"]["uri"] && at(&range["start"]) <= at(&p["position"]) && at(&p["position"]) <= at(&range["end"])
+}
+
 fn step_name(step: &str) -> &'static str {
     match step {
         "incomingCalls" => "callers",
@@ -1422,6 +1610,14 @@ fn step_name(step: &str) -> &'static str {
 
 fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {
     if items.is_empty() { Err(Error::not_found(none())) } else { Ok(items) }
+}
+
+/// The name of a check, which some engines give as a number.
+fn code_of(d: &Value) -> String {
+    match &d["code"] {
+        Value::Number(n) => n.to_string(),
+        c => c.as_str().unwrap_or("").to_owned(),
+    }
 }
 
 pub fn severity_rank(s: &str) -> Result<usize> {
