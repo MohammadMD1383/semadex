@@ -50,7 +50,7 @@ struct View {
 /// Some engines have an error for the callers of what is no function, or the subtypes of what is no
 /// type, where others find nothing.
 fn nothing_if_unfit(answer: Result<Value>) -> Result<Value> {
-    const UNFIT: [&str; 4] = ["is not a function", "not a type", "not a method", "not an interface"];
+    const UNFIT: [&str; 6] = ["is not a function", "not a type", "not a method", "not an interface", "no identifier found", "identifier not found"];
     match answer {
         Err(e) if UNFIT.iter().any(|u| e.message.contains(u)) => Ok(Value::Null),
         other => other,
@@ -686,10 +686,24 @@ impl Call<'_> {
         Ok(all)
     }
 
+    /// What to say of a symbol with an empty answer, or that there is no symbol: a place that is off by a line would
+    /// else look like code that nobody uses.
+    fn nothing(&self, about: String) -> String {
+        let Ok((s, place, p)) = self.at() else { return about };
+        let asked = |provider: &str, method: &str| s.client.supports(provider) && s.query(method, p.clone()).is_ok_and(|v| !empty(&v));
+        if !s.client.supports("definitionProvider") || asked("definitionProvider", "textDocument/definition") || asked("hoverProvider", "textDocument/hover") {
+            return about;
+        }
+        let content = session::read(&place.path).unwrap_or_default();
+        let line = text::line(&content, place.line).unwrap_or("").trim();
+        let line = if line.is_empty() { "an empty line".to_owned() } else { format!("where the line is `{line}`") };
+        format!("the engine knows no symbol at `{}`, {line}", self.str("at").unwrap_or(""))
+    }
+
     fn implementations(&self) -> Result<Value> {
         let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
         let items = self.location_list(&json!(all));
-        some(items, || format!("nothing implements or overrides `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || self.nothing(format!("nothing implements or overrides `{}`", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
 
     fn refs(&self) -> Result<Value> {
@@ -698,7 +712,7 @@ impl Call<'_> {
         // What the stubs mention, the engine that wrote them has found in the source.
         all.retain(|l| !self.ws.is_stub_uri(&l["uri"]));
         let items = self.location_list(&json!(all));
-        some(items, || format!("`{}` is not used", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || self.nothing(format!("`{}` is not used", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
 
     fn doc(&self) -> Result<Value> {
@@ -992,7 +1006,7 @@ impl Call<'_> {
         }
         sort_locations(&mut items);
         let hint = if step == "incomingCalls" { "; `refs` lists all usages" } else { "" };
-        some(items, || format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || self.nothing(format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
 
     /// Files named by the call, those git says changed, or all of them.
@@ -1637,7 +1651,15 @@ impl Call<'_> {
             if r.is_null() {
                 return Err(Error::usage("this can't be renamed"));
             }
-            from = Some(r.get("range").unwrap_or(&r).clone());
+            let range = r.get("range").unwrap_or(&r);
+            // Asked at `import`, some engines take the name after it.
+            if range["start"].is_object() && !holds(&p["textDocument"]["uri"], range, &p) {
+                let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
+                let name = text::between(&session::read(&path)?, range).unwrap_or_default();
+                let at = format!("{}:{}:{}", self.ws.shown(&path), line_of(&range["start"]), range["start"]["character"].as_u64().unwrap_or(0) + 1);
+                return Err(Error::usage(format!("there is no name at this place; if you mean `{name}`, that is {at}")));
+            }
+            from = Some(range.clone());
         }
         let ask = |s: &Session, p: &Value, to: &str| {
             let mut p = p.clone();
@@ -1983,6 +2005,15 @@ fn step_name(step: &str) -> &'static str {
 
 fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> {
     if items.is_empty() { Err(Error::not_found(none())) } else { Ok(items) }
+}
+
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.get("contents").is_some_and(|c| markup(c).trim().is_empty()),
+        _ => false,
+    }
 }
 
 /// The name of a check, which some engines give as a number.

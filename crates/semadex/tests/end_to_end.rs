@@ -1125,3 +1125,11 @@ fn projects_that_depend_on_the_one_asked_about_are_asked_too() {
     let refs = p.ok(&["refs", "core/a.toy:1:thing"]);
     assert!(refs.ends_with("note: the name also stands in a file of other projects here that depend on this one, which this doesn't cover: p6/u.toy\n"), "{refs}");
 }
+
+#[test]
+fn a_place_without_a_symbol_is_no_unused_symbol() {
+    let p = Project::new();
+    p.write("a.toy", "def lonely\n\n");
+    assert_eq!(p.run(&["refs", "a.toy:1:lonely"]).2, "`a.toy:1:lonely` is not used\n");
+    assert_eq!(p.run(&["refs", "a.toy:2:1"]).2, "the engine knows no symbol at `a.toy:2:1`, an empty line\n");
+}
