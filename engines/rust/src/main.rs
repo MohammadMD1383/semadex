@@ -1412,7 +1412,7 @@ fn items(root: &Path, r: &Report, file: &Path, floor: u8) -> Vec<Value> {
     match r.coverage(file) {
         Coverage::Checked => r.problems.get(file).into_iter().flatten().map(|p| p.lsp.clone()).collect(),
         Coverage::Blocked => vec![uncovered("not checked: a crate that this one needs has errors; mend those first", floor)],
-        Coverage::Nightly => vec![uncovered("not checked: this benchmark needs a nightly compiler", 3)],
+        Coverage::Nightly => vec![uncovered("not checked: this needs a nightly compiler", 3)],
         Coverage::Unlinked => vec![uncovered(
             "not checked: cargo does not compile this file. No `mod` includes it, or its module or target is switched off by `cfg`, features or the platform",
             floor,

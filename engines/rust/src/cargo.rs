@@ -6,7 +6,7 @@
 use crate::child::failure;
 use crate::{manifest, text};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -94,12 +94,14 @@ pub struct Problem {
     head: String,
     /// How many targets have it.
     pub times: usize,
+    /// For one in a macro of the project: the calls that bring it out.
+    calls: BTreeSet<(PathBuf, [u64; 4])>,
     pub fixes: Vec<Fix>,
 }
 
 impl Problem {
     pub fn new(lsp: Value, head: String, fixes: Vec<Fix>) -> Problem {
-        Problem { lsp, head, times: 1, fixes }
+        Problem { lsp, head, times: 1, fixes, calls: BTreeSet::new() }
     }
 
     /// Where a `use` is missing, by the compiler's opinion, and the `use`. Of several the first.
@@ -195,6 +197,39 @@ impl Report {
                 p.fixes.clear();
                 p.lsp["message"] = json!(m.split("\nhelp: ").next().unwrap_or("").to_owned() + &note);
             }
+        }
+    }
+
+    /// The compiler reports what is wrong in a macro of the project where the macro stands. The mistake
+    /// can be in a call of it as well, whose file must not look right then.
+    fn tell_callers(&mut self) {
+        const SHOWN: usize = 5;
+        let mut told: Vec<(PathBuf, Problem)> = Vec::new();
+        for (file, problems) in &mut self.problems {
+            for p in problems.iter_mut().filter(|p| !p.calls.is_empty()) {
+                let calls: Vec<_> = std::mem::take(&mut p.calls).into_iter().collect();
+                let related = |(at, r): &(PathBuf, [u64; 4]), m: &str| related_at(&(at.clone(), from_corners(*r)), m);
+                let mut of_macro = p.lsp["relatedInformation"].as_array().cloned().unwrap_or_default();
+                let left = calls.len().saturating_sub(SHOWN);
+                for (i, c) in calls.iter().take(SHOWN).enumerate() {
+                    let more = if i == SHOWN - 1 && left > 0 { format!(", and {left} more do") } else { String::new() };
+                    of_macro.push(related(c, &format!("this call of the macro brings it out{more}")));
+                }
+                if p.lsp["severity"] == json!(1) {
+                    let here = related_at(&(file.clone(), p.lsp["range"].clone()), "it stands in this macro");
+                    for of_file in calls.chunk_by(|a, b| a.0 == b.0).filter(|c| c[0].0 != *file) {
+                        let mut lsp = p.lsp.clone();
+                        lsp["range"] = from_corners(of_file[0].1);
+                        let others = of_file[1..].iter().map(|c| related(c, "the same from this call"));
+                        lsp["relatedInformation"] = std::iter::once(here.clone()).chain(others).collect();
+                        told.push((of_file[0].0.clone(), Problem::new(lsp, p.head.clone(), Vec::new())));
+                    }
+                }
+                p.lsp["relatedInformation"] = json!(of_macro);
+            }
+        }
+        for (file, p) in told {
+            self.problems.entry(file).or_default().push(p);
         }
     }
 
@@ -877,6 +912,8 @@ impl Collector<'_> {
         }
         let mut related = Vec::new();
         let mut fixes = Vec::new();
+        // The problem stands in a macro of the project, and which of its calls brings it out tells only this.
+        let call = primary.and_then(|s| self.call(s)).filter(|c| *c != (path.clone(), corners(&range)));
         for s in spans.iter().filter(|s| s["is_primary"] != json!(true)) {
             if let (Some(l), Some(p)) = (s["label"].as_str().filter(|l| !l.is_empty()), self.place(s)) {
                 related.push(related_at(&p, l));
@@ -917,13 +954,31 @@ impl Collector<'_> {
         match of_file.iter_mut().find(|p| p.lsp["range"] == lsp["range"] && p.lsp["code"] == lsp["code"] && same(&p.head, head)) {
             Some(p) => {
                 p.times += 1;
+                p.calls.extend(call);
                 // Cargo runs them at the same time, so the first one is a matter of luck.
                 if (head.len(), head) < (p.head.len(), &p.head) {
                     (p.lsp, p.head) = (lsp, head.to_owned());
                 }
             }
-            None => of_file.push(Problem::new(lsp, head.to_owned(), fixes)),
+            None => {
+                let calls = call.into_iter().collect();
+                of_file.push(Problem { calls, ..Problem::new(lsp, head.to_owned(), fixes) });
+            }
         }
+    }
+
+    /// Where the project calls the macro that made the code of a span.
+    fn call(&self, s: &Value) -> Option<(PathBuf, [u64; 4])> {
+        let mut last = None;
+        let mut s = &s["expansion"]["span"];
+        while !s.is_null() {
+            let p = normal(&self.root.join(s["file_name"].as_str()?));
+            if p.starts_with(self.root) && p.is_file() {
+                last = Some((p, corners(&range(s))));
+            }
+            s = &s["expansion"]["span"];
+        }
+        last
     }
 
     /// File and LSP range of a span. For code a macro of another crate made, the call of the macro.
@@ -969,7 +1024,17 @@ impl Collector<'_> {
             r.broken.remove(b);
             r.problems.remove(b);
         }
+        r.tell_callers();
         r.broken.extend(manifest::all_given_up(stderr, meta));
+        // Settings such as `rustflags = ["-Z.."]`. Of a workspace inside of another one, such as for a fuzzer, that says
+        // nothing about the project.
+        let inside = || self.root.ancestors().skip(1).any(|d| d.join("Cargo.toml").is_file());
+        if !success && stderr.contains("only accepted on the nightly compiler") && inside() {
+            let all = meta["packages"].as_array().into_iter().flatten().flat_map(|p| p["targets"].as_array().into_iter().flatten());
+            r.nightly.extend(all.filter_map(|t| t["src_path"].as_str()).map(PathBuf::from));
+            r.gaps.push(format!("not checked is {}: its settings need a nightly compiler", self.root.display()));
+            return Ok(self.report);
+        }
         if !success && r.broken.is_empty() && r.nightly.is_empty() {
             return self.report.stopped_by(stderr, self.root, meta);
         }
@@ -1009,6 +1074,15 @@ fn same(a: &str, b: &str) -> bool {
         out
     };
     a == b || bare(a) == bare(b)
+}
+
+/// A range as numbers, which have an order.
+fn corners(r: &Value) -> [u64; 4] {
+    ["/start/line", "/start/character", "/end/line", "/end/character"].map(|p| r.pointer(p).and_then(Value::as_u64).unwrap_or(0))
+}
+
+fn from_corners([a, b, c, d]: [u64; 4]) -> Value {
+    json!({"start": {"line": a, "character": b}, "end": {"line": c, "character": d}})
 }
 
 /// The compiler counts lines and characters from 1.

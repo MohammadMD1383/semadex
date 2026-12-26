@@ -327,6 +327,16 @@ fn the_compiler_reports_problems_of_every_target() {
     assert_eq!(e.edited(&a[0]["edit"], "src/cart.rs"), CART);
     e.write("src/cart.rs", CART);
     assert!(e.problems("src/cart.rs").is_empty());
+
+    // Wrong calls of the project's own macro, for which the compiler names a place in the macro.
+    let lib = LIB.replacen("mod cart", "macro_rules! len { ($a:expr) => { $a.len() } }\nmod cart", 1);
+    assert!(lib.contains("macro_rules! len"));
+    e.write("src/lib.rs", &lib);
+    e.write("src/cart.rs", &format!("{CART}\npub fn wrong() -> [usize; 3] {{\n    [len!(\"a\"), len!(1u8), len!(2u8)]\n}}\n"));
+    let p = e.problems("src/cart.rs");
+    assert!(p.len() == 1 && p[0].contains(" 1 no method named `len` found for type `u8`"), "{p:?}");
+    let p = e.problems("src/lib.rs");
+    assert!(p.iter().any(|p| p.contains("no method named `len`")), "{p:?}");
 }
 
 #[test]
