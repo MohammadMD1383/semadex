@@ -69,6 +69,21 @@ pub fn walk(root: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files whose changes an engine hears about: those that git would show, and what a build writes as source.
+pub fn followed(root: &Path, spec: &EngineSpec) -> Vec<PathBuf> {
+    let mut all = walk(root, |p| spec.watches(p));
+    if !spec.generated.is_empty() {
+        let written: std::collections::BTreeSet<PathBuf> = all.iter().filter(|p| spec.is_marker(p)).filter_map(|p| p.parent()).flat_map(|m| spec.generated.iter().map(|g| m.join(g))).collect();
+        for dir in written.iter().filter(|d| d.is_dir()) {
+            all.extend(walk_all(dir, |p| spec.watches(p)));
+        }
+        // Git may have it.
+        all.sort();
+        all.dedup();
+    }
+    all
+}
+
 /// `src/main/java/com/acme/build` is a package, not build output.
 fn is_source_dir(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == "src")
@@ -105,7 +120,7 @@ fn related(answer: &mut Value) -> Reports {
 impl Session {
     pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
         // Stamped first: a change made while the engine loads is then reported to it.
-        let seen = walk(root, |p| spec.watches(p)).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+        let seen = followed(root, spec).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
         let started_with = read_at_start(spec, root);
         let stubs_dir = spec.stubs.is_some().then(|| crate::stubs::folder(root));
         let spec = &stubs_dir.as_ref().map_or_else(|| spec.clone(), |d| spec.with_stubs(d));
@@ -170,7 +185,7 @@ impl Session {
         *self.used.lock().unwrap() = Instant::now();
         let mut f = self.files.lock().unwrap();
         let now: HashMap<PathBuf, Stamp> =
-            walk(&self.root, |p| self.spec.watches(p)).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+            followed(&self.root, &self.spec).into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
         let mut changes = Vec::new();
         for (p, s) in &now {
             match f.seen.get(p) {
@@ -378,3 +393,22 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_build_writes_is_followed() {
+        let manifest = "schema=1\nid='x'\nname='X'\nversion='1'\n[[engine]]\nid='e'\ncommand=['e']\nlanguages={ kt='kotlin' }\nroots=['pom.xml']\nwatch=['*.java']\ngenerated=['build/generated']\n";
+        let spec = crate::plugin::parse(manifest, Path::new("/p")).unwrap().engines.remove(0);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for f in [".gitignore", "a/pom.xml", "a/A.kt", "a/build/generated/x/B.java", "a/build/generated/x/C.kt", "a/build/generated/x/D.txt", "a/build/tmp/E.kt", "b/build/generated/F.kt"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "build\n").unwrap();
+        }
+        let shown: Vec<String> = followed(root, &spec).iter().map(|p| p.strip_prefix(root).unwrap().display().to_string()).collect();
+        assert_eq!(shown, ["a/A.kt", "a/build/generated/x/B.java", "a/build/generated/x/C.kt", "a/pom.xml"]);
+    }
+}

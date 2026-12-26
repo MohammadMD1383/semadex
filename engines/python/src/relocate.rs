@@ -438,6 +438,15 @@ pub fn sorted(mut edits: Edits) -> Edits {
     edits
 }
 
+/// Edits that bring in imports, with these in order where they were in order before.
+pub fn with_order(s: &Source, edits: Edits) -> Edits {
+    let old = s.text.as_str();
+    let Some(path) = text::disk_path(s.db, s.file).filter(|p| is_sorted(p, old)) else { return edits };
+    let new = cycles::apply(old, &sorted(edits.clone()));
+    let now = lint::sort_imports(path.as_std_path(), new.clone());
+    if now == new { edits } else { whole(s, now) }
+}
+
 fn whole(s: &Source, now: String) -> Edits {
     vec![(TextRange::new(TextSize::new(0), text::size(s.text.as_str().len())), now)]
 }

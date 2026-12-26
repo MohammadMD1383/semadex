@@ -13,6 +13,7 @@ mod cycles;
 mod debug;
 mod dependencies;
 mod env;
+mod docs;
 mod extract;
 mod flow;
 mod git;
@@ -32,6 +33,7 @@ mod shape;
 mod signature;
 mod symbols;
 mod text;
+mod turn;
 
 use lsp_server::{ErrorCode, ResponseError};
 use rayon::prelude::*;
@@ -129,7 +131,7 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
             }
             change.into_edit(db)
         }
-        "textDocument/formatting" => text::replace_all(db, file, &lint::format(db, file).map_err(refuse)?),
+        "textDocument/formatting" => lint::format(db, file).map_err(refuse)?,
         _ => return Err(refuse(format!("{method} is not known"))),
     })
 }

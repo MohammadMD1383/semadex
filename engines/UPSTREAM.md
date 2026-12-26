@@ -257,6 +257,13 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `semadex/uses` (`uses.rs` in both `ide` crates, `server/uses.rs`, `handlers.rs`): for a list of files every name with
   the declaration of the project it means, and which members override what. The core finds unused code and affected
   tests with it.
+- `semadex/shape` (`shape/` in both `ide` crates, `server/shape.rs`, `handlers.rs`): code with gaps such as `$a.size() == 0`, where
+  files have code like it, and what they would be with other code there, for `run find` and `run replace`.
+- Generated sources: the models (`gradle.rs` and its script, `maven.rs`, `kotlin-analyzer.init.gradle`, `project-model/src/lib.rs`) have
+  the folders of annotation processors and of all Maven plugins, also before the build wrote them. A module that was compiled
+  lacks nothing. `gaps.rs` and `say_what_is_not_checked` tell what is missing, and the first or last generated file of a folder that
+  `didChangeWatchedFiles` names loads the project again.
+- `kotlin/crates/syntax/src/lib.rs`: `(name) ?: …` and the like at the start of a statement or lambda is an expression.
 - `kotlin/crates/hir-ty/src/infer/fit.rs`: a function that is overridden further down doesn't count for a functional
   interface.
 - `kotlin/crates/ide/src/document_symbols.rs`: a property's range has its accessors on lines of their own.
@@ -330,6 +337,8 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   `types/infer/builder/class.rs` keeps a class whose decorator returns something that is only partly known.
 - `ty_python_semantic/src/types/dedicated/pytest/fixtures.rs` and `types/infer/builder/function.rs`: a parameter without an
   annotation has the type of the fixture that pytest passes, and plugins of installed packages are searched for fixtures.
+- `ruff_db/src/notebook_file.rs` is new, and `ty_server/src/document/range.rs` uses it: positions in a notebook that no editor has
+  open are those in the `.ipynb` file. `ty_server/src/session.rs` answers questions about such notebooks.
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
 - `ty_ide`: some functions are public, and a symbol tells where its name is.
 

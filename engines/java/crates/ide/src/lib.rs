@@ -46,6 +46,7 @@ mod named_refactorings_tests;
 mod navigation;
 mod references;
 mod rename;
+mod shape;
 mod signature_help;
 mod signature_tracker;
 mod spring_config;
@@ -78,6 +79,7 @@ pub use ide_completion::{
     CompletionResolve as DefKey,
 };
 pub use lost_visibility::LostVisibility;
+pub use shape::{check as check_shape, Shape, ShapeChange, ShapeHit};
 pub use uses::{Declared, FileUses};
 pub use views::{ViewCandidate, ViewReference};
 
@@ -697,6 +699,28 @@ impl Analysis {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => ide_diagnostics::whole_file_diagnostics(db, file, config),
             None => Vec::new(),
+        })
+    }
+
+    /// semadex: the code of a file that has a shape.
+    pub fn shape_hits(&self, file_id: FileId, shape: &Shape) -> Cancellable<Vec<ShapeHit>> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| shape::find(db, file, shape))
+                .unwrap_or_default()
+        })
+    }
+
+    /// semadex: what replacing code of a shape changes in a file, or why it can't be done.
+    pub fn shape_change(
+        &self,
+        file_id: FileId,
+        shape: &Shape,
+        new: &str,
+    ) -> Cancellable<Result<ShapeChange, String>> {
+        self.with_db(|db| match Self::file(db, file_id) {
+            Some(file) => shape::replace(db, file, shape, new),
+            None => Ok(ShapeChange::default()),
         })
     }
 
