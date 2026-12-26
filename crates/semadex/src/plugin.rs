@@ -129,6 +129,11 @@ pub enum CoreTask {
     Profile,
     /// Has the build write its sources.
     Generate,
+    /// Of the build's libraries: which there are, who needs one, newer versions, known vulnerabilities.
+    Packages,
+    Why,
+    Outdated,
+    Audit,
     /// Code by its shape.
     Find,
     Replace,
@@ -140,7 +145,8 @@ impl CoreTask {
     /// Whether it runs programs of the project, which see the caller's environment, or needs no engine. The
     /// others ask an engine that is loaded already.
     pub fn is_of_caller(self) -> bool {
-        matches!(self, CoreTask::Coverage | CoreTask::Profile | CoreTask::Generate | CoreTask::Duplicates)
+        use CoreTask::*;
+        matches!(self, Coverage | Profile | Generate | Packages | Why | Outdated | Audit | Duplicates)
     }
 }
 
@@ -176,6 +182,14 @@ pub struct TaskSpec {
     /// How many lines after a problem belong to it, unless an empty line or another problem comes first.
     #[serde(default)]
     pub details: usize,
+    /// Regular expressions with some of the groups `passed`, `failed`, `skipped` and `total`, which tell
+    /// how many tests ran. The numbers of all lines are added up; a group that is no number counts as
+    /// one. The first expression that fits a line wins, and one without groups says that no test ran.
+    #[serde(default)]
+    pub counts: Vec<String>,
+    /// What `counts` counts, if not tests.
+    #[serde(default)]
+    pub counted: Option<String>,
     /// A JSON file in the project root with an object `scripts`, or `x.json#tasks` for one with
     /// another name. The task stands for one task for
     /// each of them, and `{script}` in `name` and `command` for its name.

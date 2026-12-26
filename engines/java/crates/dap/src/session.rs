@@ -217,6 +217,9 @@ pub struct Session {
     pub(crate) pinned_before: HashMap<u64, i32>,
     /// 代码片段加载、还没有初始化的类
     pub(crate) uninitialized: HashSet<u64>,
+    /// semadex: texts that were compiled and loaded into the program
+    pub(crate) compiled: HashMap<crate::compiled::Key, Rc<crate::compiled::Compiled>>,
+    pub(crate) compiled_classes: u32,
     /// 正在回答悬停求值：结果里的集合不按元素展开（展开要调用方法）
     pub(crate) hovering: bool,
     pub(crate) vm: Option<Rc<Vm>>,
@@ -292,6 +295,8 @@ impl Session {
             pinned: HashMap::new(),
             pinned_before: HashMap::new(),
             uninitialized: HashSet::new(),
+            compiled: HashMap::new(),
+            compiled_classes: 0,
             hovering: false,
             vm: None,
             debuggee: None,

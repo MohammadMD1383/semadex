@@ -76,7 +76,7 @@ never replaced by an older one.
 `debug start` runs a command until a breakpoint, an exception nobody catches, or its end, and shows
 the place, the code, the variables and the calls. The program then waits for the next command:
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
-`file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
+`file:12` or the name of a function, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
 program that runs already, so far for Java, Kotlin, Go, Rust, PHP, Python, Node.js, Deno and Chrome, and
 `debug stop` lets that one go on.
@@ -86,7 +86,8 @@ Works for:
 - **Java and Kotlin**: `java`, `kotlin`, and the tests and programs that Gradle and Maven start, such as
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
-  Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
+  Java expressions and statements. Lambdas, `switch`, `try` and classes in them are compiled with the program's own
+  JDK, and may use private members: `eval 'items.stream().filter(i -> i.price > 3).count()'`. In Kotlin code it also takes `item?.price`, `list[0]`, `a == b` and extension receivers.
   `debug attach PID` joins a JVM that was started with
   `-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=localhost:5005`, also from `JAVA_TOOL_OPTIONS`.
 - **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
@@ -181,6 +182,9 @@ Questions about the packages of a project, its libraries, or any jar or Maven co
 | `unused` | code of the project that nothing uses, and code that only tests use. What an annotation, a configuration file or a text in the code may call counts as used, and so does the public code of modules that are published; `--public` lists that too |
 | `affected-tests` | the tests that can notice what git shows as changed (`--since main` for a branch), or a change of `src/Cart.java:12`, nearest first, with the Gradle or Maven command that runs them. It goes through all callers and overrides, so for code that everything uses it names most tests |
 | `generate` | has Gradle or Maven write the sources that the build makes, and says what is new. What a processor needs is compiled first; `-- ARGS` go to the build |
+| `packages`, `why` | the libraries of the Gradle or Maven build, with the versions it chose and the modules that name them; and which modules and libraries need one of them, with the version that each asks for: `run why guava`. `--module app` asks about one module |
+| `outdated` | libraries and plugins with a newer version in the repositories of the build, and the line that sets each, such as `gradle/libs.versions.toml:7`. A preview counts only for what is a preview already |
+| `audit` | known vulnerabilities of the libraries, the version that fixes them and what brings the library in. It fails if there are any, for CI; `--severity high` leaves out lesser ones, and `--plugins` checks the plugins of a Gradle build too. The list is that of [OSV](https://osv.dev), of which the part for Maven Central (11 MB) is downloaded once a day, so nobody learns what your project uses |
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them; `--all` runs all, and what follows `--` goes to Gradle or Maven. The project needs no setup: JaCoCo's agent (900 KB, fetched once from Maven Central) is added from outside. An `inline` function of Kotlin can count as never run, since its code is in its callers |
 | `profile` | which functions and lines take the time, make objects and wait for locks: `run profile java -jar shop.jar`, `run profile ./gradlew run`, `run profile test CartTest`, or `run profile 4711` for a JVM that runs already. `--seconds 10` in front ends a server, or says how long to watch one. Flight Recorder takes the samples, which every JVM from Java 11 on has |
 | `api-diff` | what changed between two versions of a library, what of it breaks callers, and which of it your code or a library uses (`--used-by`), with what a Minecraft mod's mixins name |
@@ -207,7 +211,14 @@ imports and parentheses as needed, and reports new errors.
 - In Kotlin `f($a, $b)` also finds `f(1) { }`; arguments with a name are found by `f(name = $a)` or `f($$$a)`. In a string
   `$a` stays Kotlin's; `"${$a}"` has a placeholder.
 
+`fixes` on the name of a class or function offers a test for it. A new class goes where the build looks for tests, with one
+failing test for each function that a test can call. It has the framework (JUnit 4 or 5, TestNG, `kotlin.test` or Kotest) and
+the kind of name that the module's other tests have, or else what the build file names. Where `CartTest` exists, a function of
+`Cart` gets a test in there.
+
 ## How much `check` finds in Java and Kotlin
+
+Java is understood from 8 to 27, with the preview of primitive types in patterns.
 
 `scripts/compare-check.py` plants random mistakes in a real project (a wrong argument, a missing import, another
 return type and so on) and compares `check` with the compiler. This is the sum of three runs with 100 Kotlin or 241 Java
@@ -443,11 +454,23 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
-  `vendor`, `vulncheck` call the project's own Go. `lint` is golangci-lint where the project configures it.
+  `vendor`, `add`, `remove`, `packages`, `outdated`, `why`, `run` and `package-api` call the project's own Go.
+  `lint` is golangci-lint where the project configures it.
+- `run tests` runs a file, a folder, a test by name or by its line (`store/get_test.go:31`, also a subtest), or with
+  `--affected` or `--since main` only what a change can break, and tells just what failed: the place, what the test said
+  and for a panic the calls in your code. `--times 20` finds tests that fail now and then, and says how often.
+- `run coverage` runs the tests and lists for each file the lines that none of them ran; `--since main` looks only at the
+  lines that changed. With a path or a commit it runs only the tests that can get there.
+- `run audit` tells which known vulnerabilities the code can reach, by which calls, and the version that mends them.
+  govulncheck is built in. It asks vuln.go.dev for the list, and sends no code there.
+- `run api-diff github.com/go-chi/chi/v5 v5.2.0` tells what another version of a library takes away or changes, and where
+  your code uses that; without a version it takes the latest, and `--used` leaves out the rest. `run api-diff` alone
+  compares your own module with its last tag, or `--since COMMIT`, for the next version number.
 - It also finds files, connections, responses and rows that are not closed on every path, through the
   project's own functions, and offers to close them.
 - Files for other systems and build tags are part of it: `check --all` checks up to 12 other builds
-  that the files ask for, and references, renames and refactorings reach them. A rename on Linux
+  that the files ask for, and references, renames and refactorings reach them. Where a system breaks much of the
+  project, that is one line, as it may not be meant for it. A rename on Linux
   changes the Windows file too.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
@@ -478,12 +501,13 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
-  git shows as changed, since a commit (`--since`), or of files you name. It follows calls and
+  git shows as changed, since a commit (`--since`), or of files or `FILE:LINE` you name. It follows calls and
   not only packages, so it often names a few tests where go would run all.
 - `run profile -- ./store -bench Get` shows where time and memory go.
 - `fixes` offers, besides what gopls has: change signature through interfaces, safe delete, extract
   interface or type, constructor, inline everywhere, move to another package, handle an ignored
-  error, surround with or take out of `if`, `for` and functions. The result is compiled before it is
+  error, surround with or take out of `if`, `for` and functions. Inlining the only use of a variable removes the
+  variable, and is refused where code would run at another time. The result is compiled before it is
   shown; a refactoring that would break the project is refused with the error.
 
 Known gaps:
