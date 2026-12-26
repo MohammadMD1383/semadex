@@ -167,7 +167,11 @@ fn is_public(spec: &str, moves: &[Move]) -> bool {
         let package = m.old.ancestors().skip(1).find_map(|d| std::fs::read(d.join("package.json")).ok());
         let package: Value = package.and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
         let inside = package["name"].as_str().is_some_and(|n| !n.is_empty() && spec.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with('/')));
-        inside && !package["exports"].is_null()
+        if inside && !package["exports"].is_null() {
+            return true;
+        }
+        let config = m.old.ancestors().skip(1).find_map(crate::deno::config_in).and_then(|c| crate::deno::read(&c)).unwrap_or_default();
+        !config["exports"].is_null() && config["name"].as_str().is_some_and(|n| spec.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with('/')))
     })
 }
 
@@ -494,18 +498,24 @@ fn settings(e: &Engine, moves: &[Move], edit: &mut Value) -> Vec<String> {
         let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let settings = matches!(ending, "json" | "jsonc" | "yml" | "yaml" | "toml" | "html" | "sh") || matches!(name, "Dockerfile" | "Makefile" | "justfile") || name.contains(".config.");
         let inside = moves.iter().any(|m| f.starts_with(&m.old));
-        if !settings || name.contains("lock") || (inside && !is_config(name)) || f.metadata().is_ok_and(|m| m.len() > 256 << 10) {
+        if !settings || name.contains("lock") || (inside && !is_config(name) && !crate::deno::is_config(f)) || f.metadata().is_ok_and(|m| m.len() > 256 << 10) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(f) else { continue };
         let uri = text::uri(f);
-        if is_config(name) {
+        let deno = crate::deno::is_config(f);
+        let mut corrected = Vec::new();
+        if is_config(name) || deno {
             let uri = text::uri(f);
             for (start, end) in config_paths(&text) {
                 if let Some(to) = corrected_setting(&text[start..end], f, moves) {
                     commonjs::add_edit(edit, &uri, json!({"range": text::range(&text, start, end), "newText": to}));
+                    corrected.push(start..end);
                 }
             }
+        }
+        // `tasks` of a deno.json are commands.
+        if is_config(name) {
             continue;
         }
         for m in moves {
@@ -516,9 +526,15 @@ fn settings(e: &Engine, moves: &[Move], edit: &mut Value) -> Vec<String> {
             }
             for i in text.match_indices(tail).map(|(i, _)| i) {
                 let bounds = !text[..i].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_')) && !text[i + tail.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_'));
+                // `./posix/join.ts` has the name of `join.ts` in it, and is another file.
+                let start = text[..i].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '=')).map_or(0, |s| s + 1);
+                let word = &text[start..i + tail.len()];
+                if word.starts_with('.') && f.parent().map(|d| plain(&d.join(word))).is_some_and(|p| p != m.old && p.exists()) {
+                    continue;
+                }
                 let at = json!({"uri": uri, "range": text::range(&text, i, i)});
                 let line = &at["range"]["start"]["line"];
-                if bounds && !edited.iter().any(|d| d["uri"] == at["uri"] && d["range"]["start"]["line"] == *line) {
+                if bounds && !corrected.iter().any(|r| r.contains(&i)) && !edited.iter().any(|d| d["uri"] == at["uri"] && d["range"]["start"]["line"] == *line) {
                     out.push(format!("{}:{}", f.strip_prefix(e.root()).unwrap_or(f).display(), line.as_u64().unwrap_or(0) + 1));
                 }
             }

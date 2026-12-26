@@ -3,6 +3,7 @@
 //! depends on, so all that looks for packages finds them. What is read is unpacked first, into the
 //! user's cache, where people and other tools can open it too.
 
+use crate::deno::{self, Deno};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +35,7 @@ struct Map {
     archives: HashMap<String, Archive>,
     /// What a package gets that it uses without listing it.
     fallback: HashMap<String, String>,
+    deno: Option<Deno>,
     /// The files this is from.
     sources: Vec<(PathBuf, Option<SystemTime>)>,
 }
@@ -42,12 +44,14 @@ static MAP: LazyLock<RwLock<Arc<Map>>> = LazyLock::new(RwLock::default);
 static UNPACKED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// Where unpacked archives go.
-static CACHE: LazyLock<String> = LazyLock::new(|| {
+static CACHE: LazyLock<String> = LazyLock::new(|| format!("{}/yarn", cache_folder()));
+
+/// Where semadex keeps what it takes from the caches of package managers.
+pub fn cache_folder() -> String {
     let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
     let cache = cache.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or_else(std::env::temp_dir);
-    let dir = cache.join("semadex/yarn");
-    dir.to_string_lossy().into_owned()
-});
+    cache.join("semadex").to_string_lossy().into_owned()
+}
 
 fn plain(p: &Path) -> String {
     let mut out = PathBuf::new();
@@ -90,6 +94,10 @@ fn data(dir: &Path) -> Option<Value> {
 }
 
 impl Map {
+    fn is_empty(&self) -> bool {
+        self.packages.is_empty() && self.deno.is_none()
+    }
+
     /// The folder of a package, by where `.pnp.cjs` says it is.
     fn folder(&mut self, base: &Path, project: &str, location: &str) -> String {
         let mut path = plain(&base.join(location));
@@ -174,8 +182,24 @@ impl Map {
         while let Some(i) = path[from..].find("/node_modules").map(|i| from + i) {
             let rest = &path[i + 13..];
             from = i + 13;
-            let Some(package) = self.packages.get(&path[..i]).filter(|_| rest.is_empty() || rest.starts_with('/')) else { continue };
+            if !rest.is_empty() && !rest.starts_with('/') {
+                continue;
+            }
             let rest = rest.trim_matches('/');
+            if self.deno.is_some() && deno::is_module(rest) {
+                return At::Module(path[..i].to_owned(), rest.to_owned());
+            }
+            let Some(package) = self.packages.get(&path[..i]) else {
+                let Some(deno) = &self.deno else { continue };
+                let name = crate::refactor::package(rest).unwrap_or(rest);
+                if !rest.is_empty() && let Some(to) = deno.dependency(&path[..i], name) {
+                    from = to.len();
+                    path = Cow::Owned(format!("{to}{}", &rest[name.len()..]));
+                } else if (rest.is_empty() || rest.starts_with('@') && !rest.contains('/')) && deno.is_package(&path[..i]) {
+                    return At::Folder(path[..i].to_owned(), rest.to_owned());
+                }
+                continue;
+            };
             let mut parts = rest.splitn(3, '/');
             let first = parts.next().unwrap_or("");
             if rest.is_empty() || (first.starts_with('@') && rest == first) {
@@ -250,26 +274,58 @@ enum At<'a> {
     Folder(String, String),
     /// Something in a package that the one who asks does not list. Yarn refuses it.
     Forbidden(String),
+    /// A module by a name that only Deno has, in `node_modules` of this folder.
+    Module(String, String),
 }
 
-/// Reads the maps at and above `root`, and those of `dirs` below it.
-pub fn load(root: &Path, dirs: &[PathBuf]) {
+/// Reads the maps at and above `root`, and those of `dirs` below it. In `denos` are configs of Deno.
+pub fn load(root: &Path, dirs: &[PathBuf], denos: &[PathBuf]) {
     let mut map = Map::default();
     let mut bases: Vec<&Path> = root.ancestors().chain(dirs.iter().map(PathBuf::as_path)).filter(|d| d.join(".pnp.cjs").is_file()).collect();
     bases.sort();
     bases.dedup();
     bases.into_iter().for_each(|b| map.add(b));
+    map.deno = Deno::load(root, denos);
+    if let Some(deno) = &mut map.deno {
+        map.sources.extend(deno.sources.iter().map(|p| (p.clone(), modified(p))));
+        for (dir, needs) in std::mem::take(&mut deno.needs) {
+            map.packages.entry(dir).or_default().needs.extend(needs);
+        }
+    }
     *MAP.write().unwrap() = Arc::new(map);
     UNPACKED.lock().unwrap().clear();
 }
 
 pub fn is_used() -> bool {
-    !MAP.read().unwrap().packages.is_empty()
+    MAP.read().unwrap().packages.values().any(|p| p.own)
+}
+
+pub fn has_deno() -> bool {
+    MAP.read().unwrap().deno.is_some()
+}
+
+pub fn lacks_deno() -> bool {
+    MAP.read().unwrap().deno.as_ref().is_some_and(|d| d.is_missing)
+}
+
+/// `paths` that a tsconfig.json in `dir` has to have for the names that deno.json gives.
+pub fn deno_paths(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    let map = MAP.read().unwrap();
+    let paths = &map.deno.as_ref()?.paths;
+    dir.ancestors().find_map(|d| paths.get(d)).cloned()
+}
+
+/// The configs that stand for each deno.json.
+pub fn deno_configs() -> Vec<(PathBuf, String)> {
+    let map = MAP.read().unwrap();
+    let texts = map.deno.iter().flat_map(|d| &d.texts).map(|(p, t)| (PathBuf::from(p), t.clone()));
+    texts.filter(|(p, _)| p.ends_with("tsconfig.json")).collect()
 }
 
 /// Whether packages were added or removed since.
 pub fn is_outdated() -> bool {
-    MAP.read().unwrap().sources.iter().any(|(p, t)| modified(p) != *t)
+    let map = MAP.read().unwrap().clone();
+    map.sources.iter().any(|(p, t)| modified(p) != *t) || map.deno.as_ref().is_some_and(Deno::has_more)
 }
 
 /// The package.json files of the repository.
@@ -312,7 +368,7 @@ pub fn program(root: &Path, dir: &Path, name: &str) -> Option<Command> {
 /// Where a path in some `node_modules` is on the disk.
 pub fn real(path: &Path) -> PathBuf {
     let map = MAP.read().unwrap().clone();
-    let Some(p) = path.to_str().filter(|_| !map.packages.is_empty()) else { return path.to_owned() };
+    let Some(p) = path.to_str().filter(|_| !map.is_empty()) else { return path.to_owned() };
     match map.at(p) {
         At::Path(p) => {
             map.unpack(&p);
@@ -336,12 +392,18 @@ pub fn read(path: &Path) -> Option<String> {
     Some(out)
 }
 
+/// What Deno's rules put in a place where the disk has nothing.
+fn made(path: &str) -> Option<String> {
+    let map = MAP.read().unwrap().clone();
+    map.deno.as_ref()?.read(path)
+}
+
 pub struct WithPackages(pub Arc<dyn FS>);
 
 impl WithPackages {
     fn with<T>(&self, path: &str, inside: impl FnOnce(&str) -> T, other: impl FnOnce(&Map, At) -> T) -> T {
         let map = MAP.read().unwrap().clone();
-        if map.packages.is_empty() {
+        if map.is_empty() {
             return inside(path);
         }
         match map.at(path) {
@@ -358,10 +420,11 @@ impl WithPackages {
 /// search does not go on to the packages of the folders above.
 const CLOSED: &str = r#"{"types": "./index.d.ts", "exports": {".": "./index.d.ts", "./*": "./index.d.ts"}}"#;
 
-fn closed(at: &At) -> Option<&'static str> {
+fn closed(map: &Map, at: &At) -> Option<String> {
     match at {
-        At::Forbidden(f) if f == "package.json" => Some(CLOSED),
-        At::Forbidden(f) if f.ends_with(".d.ts") => Some(""),
+        At::Forbidden(f) if f == "package.json" => Some(CLOSED.to_owned()),
+        At::Forbidden(f) if f.ends_with(".d.ts") => Some(String::new()),
+        At::Module(dir, name) => map.deno.as_ref()?.resolve(dir, name.strip_suffix("/package.json")?).map(|f| deno::leading_to(&f)),
         _ => None,
     }
 }
@@ -400,16 +463,16 @@ impl FS for WithPackages {
     }
 
     fn file_exists(&self, path: &str) -> bool {
-        self.with(path, |p| self.0.file_exists(p), |_, at| closed(&at).is_some())
+        self.with(path, |p| made(p).is_some() || self.0.file_exists(p), |map, at| closed(map, &at).is_some())
     }
 
     fn read_file(&self, path: &str) -> Option<String> {
-        self.with(path, |p| self.0.read_file(p), |_, at| closed(&at).map(str::to_owned))
+        self.with(path, |p| made(p).or_else(|| self.0.read_file(p)), |map, at| closed(map, &at))
     }
 
     fn directory_exists(&self, path: &str) -> bool {
         let map = MAP.read().unwrap().clone();
-        if map.packages.is_empty() {
+        if map.is_empty() {
             return self.0.directory_exists(path);
         }
         match map.at(path) {
@@ -417,9 +480,12 @@ impl FS for WithPackages {
             At::Path(p) if map.packages.contains_key(p.trim_end_matches('/')) => true,
             At::Path(p) => {
                 map.unpack(&p);
-                self.0.directory_exists(&p)
+                // What Deno has under an address is only known by the whole address.
+                deno::is_stored(&p) || self.0.directory_exists(&p)
             }
-            At::Folder(package, scope) => scope.is_empty() || map.packages[&package].needs.keys().any(|n| n.starts_with(&format!("{scope}/"))),
+            // It can also be the start of a longer name.
+            At::Module(..) => true,
+            At::Folder(package, scope) => scope.is_empty() || map.packages.get(&package).is_none_or(|p| p.needs.keys().any(|n| n.starts_with(&format!("{scope}/")))),
             At::Forbidden(inside) => inside.is_empty(),
         }
     }
@@ -427,7 +493,8 @@ impl FS for WithPackages {
     fn get_accessible_entries(&self, path: &str) -> Entries {
         self.with(path, |p| self.0.get_accessible_entries(p), |map, at| {
             let At::Folder(package, scope) = at else { return Entries::default() };
-            let names = map.packages[&package].needs.keys();
+            let Some(package) = map.packages.get(&package) else { return Entries::default() };
+            let names = package.needs.keys();
             let mut directories: Vec<String> = names.filter_map(|n| if scope.is_empty() { n.split('/').next() } else { n.strip_prefix(&scope)?.strip_prefix('/') }).map(str::to_owned).collect();
             directories.sort();
             directories.dedup();
@@ -443,6 +510,6 @@ impl FS for WithPackages {
     fn realpath(&self, path: &str) -> String {
         // A folder of the cache is a package with its own dependencies, although it shares its
         // files with others.
-        self.with(path, |p| if p.starts_with(CACHE.as_str()) { p.to_owned() } else { self.0.realpath(p) }, |_, _| path.to_owned())
+        self.with(path, |p| if p.starts_with(CACHE.as_str()) || deno::is_stored(p) { p.to_owned() } else { self.0.realpath(p) }, |_, _| path.to_owned())
     }
 }

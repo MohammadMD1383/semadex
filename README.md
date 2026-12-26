@@ -184,8 +184,8 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
 - Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
-- `check` warns about packages that are used but not named in `package.json`. Nothing looks for
-  named ones that nothing uses.
+- `check` warns about packages that are used but not named in `package.json`; `run unused` lists named
+  ones that nothing uses.
 - `check` also warns about nine kinds of mistakes that only types show, such as a promise nobody
   awaits (from typescript-eslint, in TypeScript files only). ESLint and Oxlint disable comments
   count; their configuration files do not. All other rules come from the project's own `lint` task.
@@ -197,6 +197,11 @@ Exports of CommonJS files are not counted in `unused`, only the files. It also l
   `semadex run packages/a:verify` checks one package.
 - In Vue, Svelte, Astro and MDX files `refs` and `rename` find what is imported there, in scripts and
   in markup. Everything that needs types is missing in them: checks, members, their own functions.
+- A folder with a `deno.json` needs no `tsconfig.json`. `npm:`, `jsr:` and `https:` imports, import maps,
+  workspaces and `vendor` are followed into what Deno has fetched, and `Deno` and `node:` have the types of
+  the Deno that is installed. Copies with readable names are in `~/.cache/semadex/deno`. `verify` runs
+  `deno check`, `tests` runs `deno test`, and the `tasks` of deno.json are tasks here too. `// @ts-types`
+  comments are not read yet.
 - With Yarn Plug'n'Play, the packages that are looked at are unpacked to `~/.cache/semadex/yarn`, where
   their files can be read. Imports that a package does not list are errors, as Yarn has it.
 

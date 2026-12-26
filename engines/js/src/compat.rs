@@ -165,6 +165,17 @@ fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(path, None, None, &host, None);
     let options = parsed?.parsed_config.compiler_options?;
     let mut set = settings(&options, version(dir));
+    if let Some(more) = crate::pnp::deno_paths(dir) {
+        let own = options.paths.iter().flat_map(|p| p.iter());
+        let base = options.get_paths_base_path(&dir.to_string_lossy());
+        let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", base.trim_end_matches('/')) };
+        let own = own.map(|(k, to)| (k.clone(), to.iter().flatten().map(absolute).collect()));
+        let mut paths: Map<String, Value> = more.into_iter().chain(own).collect();
+        if let Some(Value::Object(new)) = set.remove("paths") {
+            paths.extend(new);
+        }
+        set.insert("paths".into(), paths.into());
+    }
     if text.contains("\"extends\"") && !set.contains_key("resolvePackageJsonExports") && options.resolve_package_json_exports.is_unknown() {
         // The one it extends may have got `false` here.
         set.insert("resolvePackageJsonExports".into(), true.into());

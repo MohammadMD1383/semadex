@@ -7,9 +7,9 @@ version = "0.1.0"
 id = "js"
 command = ["{plugin}/bin/js-engine"]
 languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact" }
-roots = ["package.json", "tsconfig.json", "jsconfig.json"]
+roots = ["package.json", "tsconfig.json", "jsconfig.json", "deno.json", "deno.jsonc"]
 # tsconfig files can have any name and extend each other; JSON can be imported too.
-watch = ["*.json"]
+watch = ["*.json", "*.jsonc", "deno.lock"]
 check = "complete"
 
 [[debugger]]
@@ -38,6 +38,18 @@ name = "verify"
 when = "tsconfig.json"
 command = ["npx", "--no-install", "tsc", "--build", "--noEmit", "--pretty", "false"]
 problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$']
+
+[[task]]
+name = "verify"
+when = "deno.json"
+engine = "js"
+about = "runs `deno check`"
+
+[[task]]
+name = "verify"
+when = "deno.jsonc"
+engine = "js"
+about = "runs `deno check`"
 
 [[task]]
 name = "{script}"
@@ -201,6 +213,40 @@ name = "audit"
 when = "package.json"
 command = ["npm", "audit"]
 show = true
+
+# deno.json has its tasks under another name than package.json.
+[[task]]
+name = "{script}"
+scripts = "deno.json#tasks"
+command = ["deno", "task", "{script}"]
+
+[[task]]
+name = "{script}"
+scripts = "deno.jsonc#tasks"
+command = ["deno", "task", "{script}"]
+
+[[task]]
+name = "install"
+when = "deno.lock"
+command = ["deno", "install"]
+
+[[task]]
+name = "outdated"
+when = "deno.lock"
+command = ["deno", "outdated"]
+show = true
+
+[[task]]
+name = "audit"
+when = "deno.lock"
+command = ["deno", "audit"]
+show = true
+
+[[task]]
+name = "lint"
+when = "deno.json"
+command = ["deno", "lint", "--compact"]
+problems = ['^file://(?P<file>[^:]+): line (?P<line>\d+), col (?P<col>\d+)[ -]+(?P<message>.+)$']
 
 # Questions about a whole project. Last, so that a script of the same name wins.
 [[task]]

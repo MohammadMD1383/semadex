@@ -10,6 +10,7 @@ mod commonjs;
 mod components;
 mod compat;
 mod debug;
+mod deno;
 mod docs;
 mod format;
 mod graph;
@@ -135,7 +136,7 @@ impl Engine {
         if pnp::is_outdated() {
             let packages = self.projects.lock().unwrap().forget();
             self.looked.store(false, Ordering::Release);
-            pnp::load(self.root(), &[]);
+            pnp::load(self.root(), &[], &[]);
             // Any module can be another one now. From 1,000 changes on, tsrs looks at everything again.
             let others = (0..=1000).map(|n| self.root().join(format!(".yarn/unplugged/{n}.json")));
             let changes: Vec<Value> = packages.into_iter().chain(others).map(|p| json!({"uri": text::uri(&p), "type": 2})).collect();
@@ -148,6 +149,9 @@ impl Engine {
         let changed: Vec<Value> = projects.look(self.root()).iter().map(|c| json!({"uri": text::uri(c), "type": 2})).collect();
         if !changed.is_empty() {
             self.notify("workspace/didChangeWatchedFiles", json!({"changes": changed}));
+        }
+        if pnp::lacks_deno() {
+            self.note("`deno` could not be run, so nothing is known about the names that it brings along");
         }
         self.looked.store(true, Ordering::Release);
     }
@@ -246,7 +250,13 @@ impl Engine {
                     e.look_at_projects();
                     let method = m["method"].as_str().unwrap_or("");
                     // A bug must not leave the core waiting for an answer.
-                    let answer = catch_unwind(AssertUnwindSafe(|| e.answer(method, &m["params"])));
+                    let answer = catch_unwind(AssertUnwindSafe(|| {
+                        let mut answer = e.answer(method, &m["params"]);
+                        if let Some(Ok(v)) = &mut answer && matches!(method, "textDocument/codeAction" | "codeAction/resolve" | "workspace/willRenameFiles") && pnp::has_deno() {
+                            deno::name_endings(&m["params"], v);
+                        }
+                        answer
+                    }));
                     let answer = answer.unwrap_or_else(|_| Some(Err(failure(format!("the engine failed on {method}; its log says where")))));
                     if let Some(answer) = answer {
                         let mut reply = json!({"jsonrpc": "2.0", "id": m["id"]});
@@ -511,6 +521,16 @@ impl Engine {
                 }
                 None => true,
             },
+            Some(2307 | 2882) => {
+                let message = d["message"].as_str().unwrap_or("");
+                if message.split('\'').nth(1).is_some_and(|name| deno::is_fetched(&file, name)) {
+                    let name = file.strip_prefix(self.root()).unwrap_or(&file).display();
+                    d["message"] = json!(format!("{message} `deno cache {name}` fetches what is missing."));
+                }
+                true
+            }
+            // A package without types. Deno lets it be.
+            Some(7016) => !file.ancestors().any(|d| deno::config_in(d).is_some()),
             // A type that a declaration file could not name. With Yarn every package can be named.
             Some(2883) => !pnp::is_used(),
             // Not said before TypeScript 7: about declarations for CommonJS files, and
