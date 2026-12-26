@@ -168,6 +168,16 @@ pub struct ArgumentMismatch {
     /// The callee's name.
     pub range: TextRange,
     pub candidates: Box<[ItemLocation]>,
+    /// semadex: what is wrong with them.
+    pub reason: MismatchReason,
+}
+
+/// semadex: why no function is called.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MismatchReason {
+    NoneFits,
+    /// Several take the arguments, none of them is the closest.
+    Ambiguous,
 }
 
 /// `receiver.member` with a plain `.` where the receiver may be null.

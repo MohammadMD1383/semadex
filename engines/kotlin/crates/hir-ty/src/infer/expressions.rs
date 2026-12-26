@@ -1275,6 +1275,12 @@ impl Inferrer<'_> {
             }
             Reference::Declaration(location) => {
                 let tree = hir_def::item_tree(self.db, location.container);
+                // semadex: `thread.name = …`, by the setter.
+                if crate::members::is_java(self.db, location)
+                    && tree.item(location.item).kind == ItemKind::Function
+                {
+                    return self.set_by_java(name);
+                }
                 let written = matches!(
                     &tree.item(location.item).signature,
                     hir_def::item_tree::Signature::Property {
@@ -1293,6 +1299,35 @@ impl Inferrer<'_> {
             }
             _ => None,
         }
+    }
+
+    /// semadex: what the Java setter of the property `name` takes, where there is
+    /// one, whose type is that of the getter.
+    fn set_by_java(&self, name: SyntaxNode<'_>) -> Option<Ty> {
+        let receiver = name
+            .parent()
+            .and_then(|suffix| suffix.parent())
+            .filter(|target| target.kind() == "directly_assignable_expression")
+            .and_then(|target| named_children(target).next())
+            .filter(|receiver| receiver.kind() == "simple_identifier")?;
+        let ty = self.recorded_at(receiver)?.ty;
+        let spelled = self.text(name);
+        let property = spelled.strip_prefix("is").unwrap_or(spelled);
+        let first = property.chars().next()?;
+        let setter = Name::new(&format!(
+            "set{}{}",
+            first.to_uppercase(),
+            &property[first.len_utf8()..]
+        ));
+        let setters = self.types.members_named(&ty.non_null(), setter);
+        let [setter] = &setters[..] else {
+            return None;
+        };
+        let signature = self.types.signature(Callable::Function(setter.location))?;
+        let [taken] = &signature.parameters[..] else {
+            return None;
+        };
+        (!taken.ty.has_type_parameter()).then(|| taken.ty.clone())
     }
 
     /// The left side of an assignment: a name, `receiver.name`, or
@@ -2350,7 +2385,14 @@ impl Inferrer<'_> {
         }
         let is_plain_return =
             has_token(node, "return") && !named_children(node).any(|child| child.kind() == "label");
-        let expected = match self.return_targets.last() {
+        // semadex: a lambda that a plain `return` can be in is an inline one's:
+        // it leaves the function around.
+        let left = self
+            .return_targets
+            .iter()
+            .rev()
+            .find(|target| !matches!(target, super::declarations::ReturnTarget::Lambda));
+        let expected = match left {
             Some(super::declarations::ReturnTarget::Function(Some(declared)))
                 if is_plain_return =>
             {

@@ -403,6 +403,7 @@ impl<'db> Inferrer<'db> {
             self.record_argument_mismatch(ArgumentMismatch {
                 range: syntax::TextRange::of(callee),
                 candidates: Box::new([]),
+                reason: super::MismatchReason::NoneFits,
             });
             return;
         }
@@ -1646,6 +1647,7 @@ impl<'db> Inferrer<'db> {
             self.record_chosen(call, only, arguments, &result);
             return Some(result);
         }
+        self.check_ambiguity(call, &best, arguments);
         let result = self.ambiguous(
             &best,
             arguments,
@@ -1768,6 +1770,73 @@ impl<'db> Inferrer<'db> {
         })
     }
 
+    /// semadex: `over(null)` of an `over(String?)` and an `over(Int?)`: all take
+    /// the arguments and none is closer than each of the others.
+    fn check_ambiguity(
+        &mut self,
+        call: &CallSite<'_, '_>,
+        best: &[Shaped],
+        arguments: &[Argument<'_>],
+    ) {
+        let Some(name_node) = call.name_node else {
+            return;
+        };
+        let is_plain = |shaped: &Shaped| {
+            let signature = &shaped.candidate.signature;
+            signature.type_parameters.is_empty()
+                && signature.parameters.len() == arguments.len()
+                && !signature
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.vararg)
+                && !self.is_multiplatform(shaped.candidate.callable.location())
+                && !self.gives_way(shaped.candidate.callable.location())
+                && self.arguments_fit(shaped, arguments) == Fit::Yes
+        };
+        let known = arguments.iter().all(|argument| {
+            argument.written.is_some_and(|written| {
+                matches!(argument.value, ArgumentValue::Typed { .. })
+                    && (written.kind() == "null_literal" || self.examinable(written))
+            })
+        });
+        // Of two that take a number written down, the one for `Int` is closer.
+        let is_null_given = arguments
+            .iter()
+            .filter_map(|argument| argument.written)
+            .any(|written| written.kind() == "null_literal");
+        let converts = arguments
+            .iter()
+            .filter_map(|argument| argument.written)
+            .any(super::type_operations::converts);
+        if !known
+            || !is_null_given
+            || converts
+            || self.in_uncertain_scope()
+            || !best.iter().all(is_plain)
+        {
+            return;
+        }
+        let taken: Vec<Vec<Ty>> = best.iter().map(|shaped| self.taken_types(shaped)).collect();
+        let is_closer = |one: &[Ty], other: &[Ty]| {
+            one.iter()
+                .zip(other)
+                .all(|(one, other)| self.types.fits(one, other) != Fit::No)
+        };
+        let has_closest = taken
+            .iter()
+            .any(|one| taken.iter().all(|other| is_closer(one, other)));
+        if !has_closest {
+            self.record_argument_mismatch(ArgumentMismatch {
+                range: syntax::TextRange::of(name_node),
+                candidates: best
+                    .iter()
+                    .map(|shaped| shaped.candidate.callable.location())
+                    .collect(),
+                reason: super::MismatchReason::Ambiguous,
+            });
+        }
+    }
+
     /// semadex: what a candidate is called on and given, by its declaration.
     fn taken_types(&self, shaped: &Shaped) -> Vec<Ty> {
         let signature = &shaped.candidate.signature;
@@ -1876,7 +1945,10 @@ impl<'db> Inferrer<'db> {
         }
         // semadex: also when every one its shape fits surely doesn't take an argument.
         let none_fits = |this: &Self| {
-            !only_candidate
+            let is_generic_alone = progress.shaped.iter().any(|shaped| {
+                this.breaks_own_bound(&shaped.candidate, &shaped.parameter_of, arguments)
+            });
+            (!only_candidate || is_generic_alone)
                 && progress.shaped.iter().all(|shaped| {
                     this.surely_rejects(&shaped.candidate, &shaped.parameter_of, arguments)
                 })
@@ -1889,6 +1961,7 @@ impl<'db> Inferrer<'db> {
             self.record_argument_mismatch(ArgumentMismatch {
                 range: syntax::TextRange::of(name_node),
                 candidates: progress.seen.clone().into_boxed_slice(),
+                reason: super::MismatchReason::NoneFits,
             });
         }
         self.record_callee(
@@ -2020,6 +2093,12 @@ impl<'db> Inferrer<'db> {
     ) -> bool {
         if self.is_multiplatform(candidate.callable.location()) {
             return false;
+        }
+        if self.breaks_own_bound(candidate, parameter_of, arguments) {
+            return arguments
+                .iter()
+                .filter_map(|argument| argument.written)
+                .all(|written| self.class_examinable(written));
         }
         arguments
             .iter()
@@ -2529,6 +2608,75 @@ impl<'db> Inferrer<'db> {
         self.arguments_fit_with(shaped, arguments, &shaped.candidate.substitution)
     }
 
+    /// semadex: whether two values given for one `T : Comparable<T>` have no
+    /// type in common that is comparable with itself: `maxOf("a", 1)`.
+    fn breaks_own_bound(
+        &self,
+        candidate: &Candidate,
+        parameter_of: &[usize],
+        arguments: &[Argument<'_>],
+    ) -> bool {
+        let signature = &candidate.signature;
+        signature.type_parameters.iter().any(|own| {
+            let is_own = |ty: &Ty| {
+                matches!(ty, Ty::TypeParameter { parameter, .. } if parameter == own)
+            };
+            let bounds = self.types.type_parameter_bounds(*own);
+            let Some(Ty::Class(bound)) = bounds.iter().find(
+                |bound| matches!(bound, Ty::Class(class) if class.arguments.len() == 1 && is_own(&class.arguments[0])),
+            ) else {
+                return false;
+            };
+            let receiver = signature
+                .receiver
+                .as_ref()
+                .filter(|receiver| is_own(receiver))
+                .and(candidate.receiver.as_ref());
+            let given = arguments.iter().zip(parameter_of).filter_map(|(argument, index)| {
+                match &argument.value {
+                    ArgumentValue::Typed { ty, .. } if !argument.spread => {
+                        is_own(&signature.parameters[*index].ty).then_some(ty)
+                    }
+                    _ => None,
+                }
+            });
+            let values: Vec<&ClassType> = receiver
+                .into_iter()
+                .chain(given)
+                .filter_map(|ty| match ty {
+                    Ty::Class(class) => Some(class),
+                    _ => None,
+                })
+                .collect();
+            let Some((first, others)) = values.split_first() else {
+                return false;
+            };
+            others
+                .iter()
+                .any(|other| !self.have_common(first, other, bound.class))
+        })
+    }
+
+    /// Whether a supertype of both, or one of them, is a `bound` of itself.
+    fn have_common(&self, first: &ClassType, second: &ClassType, bound: ItemLocation) -> bool {
+        let is_known = |class: &ClassType| {
+            self.types.hierarchy_complete(class.class) && !self.is_expect(class.class)
+        };
+        if first.class == second.class || !is_known(first) || !is_known(second) {
+            return true;
+        }
+        let of_second = self.types.all_supertypes(second);
+        self.types.all_supertypes(first).iter().any(|supertype| {
+            let is_common = of_second.iter().any(|other| other.class == supertype.class);
+            is_common
+                && supertype.class != bound
+                && self
+                    .types
+                    .as_supertype(&Ty::Class(supertype.clone()), bound)
+                    .is_some()
+        })
+    }
+
     /// How the (typed) arguments fit their parameters, the callee's type
     /// parameters bound by `substitution` (unbound ones fit anything).
     fn arguments_fit_with(
@@ -2561,6 +2709,11 @@ impl<'db> Inferrer<'db> {
                 ArgumentValue::Pending(_) => Fit::Unknown,
             };
             fit = fit.and(argument_fit);
+        }
+        if fit != Fit::No
+            && self.breaks_own_bound(&shaped.candidate, &shaped.parameter_of, arguments)
+        {
+            return Fit::No;
         }
         fit
     }

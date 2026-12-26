@@ -1221,6 +1221,7 @@ impl<'db> Inferrer<'db> {
             self.record_argument_mismatch(ArgumentMismatch {
                 range,
                 candidates: Box::new([class]),
+                reason: super::MismatchReason::NoneFits,
             });
         }
     }

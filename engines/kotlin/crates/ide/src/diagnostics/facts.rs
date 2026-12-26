@@ -39,6 +39,9 @@ pub(super) fn diagnostics(
             let message = match mismatch.candidates.len() {
                 _ if delegated => format!("No constructor takes the arguments of `{name}`"),
                 _ if !is_name => format!("The operator doesn't take the right side of `{name}`"),
+                count if mismatch.reason == hir::MismatchReason::Ambiguous => format!(
+                    "{count} `{name}` overloads take these arguments and none is the closest"
+                ),
                 0 | 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),
             };

@@ -41,9 +41,9 @@ pub use hir_ty::declaration_checks::{ANONYMOUS, DeclarationFinding, declaration_
 pub use hir_ty::deprecation::{DeprecatedUse, deprecated_uses};
 pub use hir_ty::infer::is_script;
 pub use hir_ty::infer::{
-    ArgumentMismatch, Certainty, InferenceResult, Local, LocalId, LocalKind, MismatchSite,
-    MissingOperator, NameSite, NonExhaustiveWhen, NullCheckKind, RedundantNullCheck, Reference,
-    ResolvedName, TypeMismatch, TypeOperationFinding, TypeOperationKind, UnresolvedName,
+    ArgumentMismatch, Certainty, InferenceResult, Local, LocalId, LocalKind, MismatchReason,
+    MismatchSite, MissingOperator, NameSite, NonExhaustiveWhen, NullCheckKind, RedundantNullCheck,
+    Reference, ResolvedName, TypeMismatch, TypeOperationFinding, TypeOperationKind, UnresolvedName,
     UnsafeCall, WhenFinding, declaration_type, infer_file,
 };
 pub use hir_ty::infer::{

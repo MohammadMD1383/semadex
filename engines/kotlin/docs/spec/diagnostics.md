@@ -176,8 +176,7 @@ missing library's contract would have narrowed a local. Silent:
     gives (`String getProperty(…)`); `expect` classes and
     calls of `expect`/`actual` members (an `actual typealias`, an
     extension of another platform);
-- for a `return` inside a lambda (an inline lambda's leaves the function
-  around it) or labelled;
+- for a labelled `return` (a plain one in a lambda leaves the function around it, and is judged by that);
 - for an assignment to a `var` whose type is inferred from a value that
   isn't certain;
 - for an argument when other functions of the name exist, for spread
@@ -197,6 +196,11 @@ do the values that `contains`, `indexOf`, `remove` and `containsKey` look
 for: their `T` is `@OnlyInputTypes`. A function passed by its name
 (`name.let(::parse)`) has to take what the call gives it, where that is the
 value the call is on.
+
+A call is also wrong when several functions take its `null` and none is
+the closest (`over(null)` of an `over(String?)` and an `over(Int?)`), and
+when two values given for one `T : Comparable<T>` have no comparable type
+in common (`maxOf("a", 1)`).
 
 A number written down is judged as what it can become: `1` is a `Long`
 or a `Byte` where one is expected, `300` no `Byte`, `1` no `Double`. A

@@ -7298,3 +7298,41 @@ fun right(other: Listener<Int>) {
         [nothing-to-override] 11: `gone` overrides nothing"#]],
     );
 }
+
+#[test]
+fn calls_that_no_function_or_more_than_one_takes() {
+    let fixture = r#"
+//- /app/b/Library.kt
+package b
+fun over(value: String?) = 1
+fun over(value: Int?) = 2
+fun <T : Comparable<T>> largest(first: T, second: T): T = first
+open class Money : Comparable<Money> { override fun compareTo(other: Money): Int = 0 }
+class Coin : Money()
+class Note : Money()
+//- /java/b/Worker.java
+package b;
+public class Worker {
+    public String getName() { return ""; }
+    public void setName(String name) {}
+}
+//- /app/b/Use.kt
+package b
+fun two() = over(null)
+fun one(size: Int?) = over(size)
+fun compared() = largest("a", 1)
+fun same() = largest(Coin(), Note())
+fun left(name: String?): String { name.let { return it } }
+fun leftRight(name: String?): String? { name.let { return it } }
+fun set(worker: Worker) { worker.name = 1 }
+fun setRight(worker: Worker) { worker.name = "a" }
+"#;
+    check_errors(
+        fixture,
+        expect![[r#"
+            [argument-mismatch] 2: 2 `over` overloads take these arguments and none is the closest
+            [argument-mismatch] 4: No `largest` takes these arguments
+            [return-type-mismatch] 6: Return type mismatch: expected `String`, actual `String?`
+            [type-mismatch] 8: Assignment type mismatch: expected `String!`, actual `Int`"#]],
+    );
+}
