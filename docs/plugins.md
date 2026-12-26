@@ -165,7 +165,7 @@ An operation works when the engine announces its capability, else semadex exits 
 | `check` | `textDocument/diagnostic`, else `publishDiagnostics` after `didOpen`; from 20 files on `workspace/diagnostic`, where announced |
 | `fixes` | `textDocument/codeAction`, `codeAction/resolve` |
 | `rename` | `textDocument/prepareRename`, `rename` |
-| `rename OLD_PATH NEW_PATH` | `workspace/willRenameFiles`, if the engine offers `workspace.fileOperations.willRename`. The core moves the path itself, after the edits. The answer can move more files and folders with `rename` operations |
+| `rename OLD_PATH NEW_PATH` | `workspace/willRenameFiles`, if the engine offers `workspace.fileOperations.willRename`. The core moves the path itself, after the edits. The answer can move more files and folders with `rename` operations. With stubs (see Stubs) both engines are asked, A also about the stubs of the files that move, and each one's edits count only in its own files |
 | `format` | `textDocument/formatting` |
 | `imports` | `codeAction` with `only: ["source.organizeImports"]` |
 | `expand` | `semadex/expandMacro`, where `experimental.expandMacro` is announced: takes a position, returns `{name, expansion}` or null |

@@ -104,6 +104,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   when the same archive gives other declarations.
 - `kotlin/crates/hir-def/src/resolver.rs`: a class can extend one named with its package (`: a.b.Base()`).
 - `kotlin/crates/hir-ty/src/infer/completion.rs`: `expression_type`, which doesn't lose the class around.
+- `java/crates/ide/src/move_class.rs`, `java/crates/java-analyzer/src/handlers.rs`: a file can move and get another
+  name at once, full names are corrected, and what a moved file makes with `new` is imported.
+- `kotlin/crates/ide/src/file_rename.rs`, `kotlin/crates/kotlin-analyzer/src/server/mod.rs`: a moved Java file
+  changes the Kotlin files that use it.
+- `kotlin/crates/ide/src/references.rs`: calling a constructor counts as a use of its class.
 - `kotlin/crates/hir-ty/src/overrides.rs`: a class that takes a member from two interfaces binds all that
   implement either, for renames and signatures.
 - `java/crates/java-analyzer/src/{gaps,global_state}.rs`, `java/crates/project-model/src/lib.rs`,

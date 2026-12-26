@@ -135,6 +135,22 @@ fn rename_class_after_file(
     let [class] = named_after_file[..] else {
         return None;
     };
+    let location = ItemLocation::in_file(source, *class);
+    if source.language(db) != hir::Language::Kotlin {
+        for used in references::declaration_occurrences(db, location) {
+            if is_kotlin_file(db, used.file) {
+                let new_text = file_move.new_stem.clone();
+                change.edit(
+                    used.file,
+                    TextEdit {
+                        range: used.range,
+                        new_text,
+                    },
+                );
+            }
+        }
+        return Some((location, file_move.new_stem.clone()));
+    }
     let name_range = hir::file_item_source_map(db, source)
         .ranges(*class)
         .name_range;
@@ -171,9 +187,6 @@ impl PackageMoves {
             .iter()
             .filter_map(|file_move| {
                 let source = db.source_file(file_move.file)?;
-                if source.language(db) != hir::Language::Kotlin {
-                    return None;
-                }
                 let declared = hir::file_item_tree(db, source).package.clone();
                 let followed_directory = source.directory_package(db).as_ref() == Some(&declared);
                 let to = file_move.new_directory_package.clone()?;
@@ -213,7 +226,8 @@ fn move_to_package(
         return;
     };
     let parse = hir::parse(db, source);
-    if let Some(edit) = package_line(&parse, &package_move.to) {
+    let is_kotlin = source.language(db) == hir::Language::Kotlin;
+    if let Some(edit) = package_line(&parse, &package_move.to).filter(|_| is_kotlin) {
         change.edit(file, edit);
     }
     let tree = hir::file_item_tree(db, source);
@@ -246,12 +260,20 @@ fn move_to_package(
             new: renamed.get(&declaration).cloned(),
         };
         for occurrence in references::declaration_occurrences(db, declaration) {
-            if occurrence.file != file {
+            if occurrence.file != file && is_kotlin_file(db, occurrence.file) {
                 follow.occurrence(occurrence.file, occurrence.range, &names);
             }
         }
     }
-    imports_of_old_package(db, file, &parse, package_move, packages, change);
+    if is_kotlin {
+        imports_of_old_package(db, file, &parse, package_move, packages, change);
+    }
+}
+
+/// semadex: what Java files need is up to the engine for Java.
+fn is_kotlin_file(db: &RootDatabase, file: FileId) -> bool {
+    db.source_file(file)
+        .is_some_and(|source| source.language(db) == hir::Language::Kotlin)
 }
 
 /// The `package` line saying `package`: the old one's path replaced, or a

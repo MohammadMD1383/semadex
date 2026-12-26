@@ -161,6 +161,13 @@ impl Workspace {
         all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.client.alive()).cloned()
     }
 
+    /// Tells an engine of all that changed on disk.
+    pub(crate) fn catch_up(&self, s: &Session) -> Result<()> {
+        // An engine is started before its stubs are written, so the two load side by side.
+        self.refresh_stubs(s);
+        s.sync()
+    }
+
     pub(crate) fn session(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
         let running = || self.running(spec, root);
         let s = match running() {
@@ -184,9 +191,7 @@ impl Workspace {
                 }
             }
         };
-        // Started before its stubs are written, so the two engines load side by side.
-        self.refresh_stubs(&s);
-        s.sync()?;
+        self.catch_up(&s)?;
         Ok(s)
     }
 

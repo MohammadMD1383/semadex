@@ -7,7 +7,7 @@
 //! - 用 `import old.*` 的使用者：补上被移动类的显式 import；
 //! - 被移动文件自己用到的、原包里的其它类：补上 import。
 //!
-//! 以全限定名直接书写的引用（`a.b.Foo x`）不改写。`move_files_checked` 在改写前
+//! semadex: `a.b.Foo x`, a name written in full, gets the new package. `move_files_checked` 在改写前
 //! 拒绝这类引用、跨文件的包私有类型使用和移到默认包的外部使用；编辑器的
 //! `workspace/willRenameFiles` 用不检查的 `move_files`，因为客户端无论如何都会移动文件。
 
@@ -252,6 +252,16 @@ pub(crate) fn move_to_package_checked(
 /// 一起移动一批文件（移动 / 重命名整个目录时）：互相引用的文件按移动后的包处理，
 /// 不会给已经在同一个新包里的类补 import。
 pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChange {
+    move_and_rename_files(db, moves, &FxHashMap::default())
+}
+
+/// semadex: `renamed` has the old and new name of the class of a file that gets another name
+/// too. The class itself and its uses are renamed by `rename`; here are the imports.
+pub(crate) fn move_and_rename_files(
+    db: &dyn Db,
+    moves: &[(FileId, String)],
+    renamed: &FxHashMap<FileId, (String, String)>,
+) -> SourceChange {
     let sema = Semantics::new(db);
     // 被移动的文件 → 新包；被移动的类 → 新包
     let new_package_of_file: FxHashMap<FileId, &str> =
@@ -281,6 +291,7 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
             &sema,
             *file_id,
             new_package,
+            renamed.get(file_id),
             &new_package_of_file,
             &new_package_of_class,
             removed_packages.get(file_id).copied(),
@@ -387,6 +398,7 @@ fn move_one(
     sema: &Semantics<'_>,
     file_id: FileId,
     new_package: &str,
+    renamed: Option<&(String, String)>,
     new_package_of_file: &FxHashMap<FileId, &str>,
     new_package_of_class: &FxHashMap<hir::ClassId, &str>,
     removed_package: Option<TextRange>,
@@ -433,11 +445,31 @@ fn move_one(
         };
         let name = name.text().to_string();
         let old_fqn = qualify(&old_package, &name);
-        let new_fqn = qualify(new_package, &name);
+        let new_name = match renamed {
+            Some((old, new)) if *old == name => new,
+            _ => &name,
+        };
+        let new_fqn = qualify(new_package, new_name);
 
         let refs = find_references_with_docs(db, &Definition::Class(class));
         let mut user_files: FxHashSet<FileId> = FxHashSet::default();
         for reference in &refs {
+            // semadex: `a.b.Foo` has its package before it.
+            let user = base_db::source_file(db, reference.file_id);
+            let start = usize::from(reference.range.start());
+            let written = user.is_some_and(|user| {
+                !new_package.is_empty()
+                    && is_fully_qualified(db, user, reference.range, &old_package)
+                    && user.text(db)[..start].ends_with(&format!("{old_package}."))
+            });
+            if written {
+                let end = reference.range.start() - TextSize::from(1);
+                let from = end - TextSize::from(old_package.len() as u32);
+                edits
+                    .entry(reference.file_id)
+                    .or_default()
+                    .push(TextEdit::replace(TextRange::new(from, end), new_package));
+            }
             if reference.file_id != file_id {
                 user_files.insert(reference.file_id);
             }
@@ -543,8 +575,18 @@ fn move_one(
             if !is_simple_name_ref(&name_ref) || only_in_removed_package(&name_ref) {
                 continue;
             }
-            let Some(Definition::Class(class)) = sema.classify_name_ref(file, &name_ref) else {
-                continue;
+            let class = match sema.classify_name_ref(file, &name_ref) {
+                Some(Definition::Class(class)) => class,
+                // semadex: `new Foo()` names the constructor.
+                Some(Definition::Method(method))
+                    if name_ref
+                        .syntax()
+                        .ancestors()
+                        .any(|n| n.kind() == SyntaxKind::NEW_EXPR) =>
+                {
+                    method.class
+                }
+                _ => continue,
             };
             let Some(qualified) = importable_name(db, class) else {
                 continue;
