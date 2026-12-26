@@ -731,19 +731,22 @@ impl DefiniteAssignment<'_> {
         match node.kind() {
             // lambda 体在声明处不执行，里面的赋值不算到外面；但 javac 仍然检查字段在
             // lambda 体里的读取（外层此刻是否一定已赋值），所以按当前状态走一遍再还原。
-            SyntaxKind::LAMBDA_EXPR if self.reportable.is_some() => {
+            // semadex: a local too has to have its value before a lambda reads it.
+            SyntaxKind::LAMBDA_EXPR => {
                 let Some(lambda) = ast::LambdaExpr::cast(node.clone()) else {
                     return;
                 };
                 let saved = self.assigned;
+                let returns = self.returns.len();
                 if let Some(body) = lambda.body_block() {
                     self.expr(body.syntax());
                 } else if let Some(body) = lambda.body_expr() {
                     self.expr(body.syntax());
                 }
                 self.assigned = saved;
+                self.returns.truncate(returns);
             }
-            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => {}
+            SyntaxKind::CLASS_BODY => {}
             SyntaxKind::NAME_REF => {
                 if self.refs.contains(&node.text_range()) {
                     self.read(node.text_range());

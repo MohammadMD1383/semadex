@@ -1411,6 +1411,15 @@ fn member_access(
         if accessible {
             continue;
         }
+        // semadex: in `new Base<>(…) { … }` the superclass isn't among what is
+        // known of the class, so its protected members would look foreign.
+        let in_diamond_class = access
+            .ancestors()
+            .filter_map(ast::NewExpr::cast)
+            .any(|new| new.body().is_some() && new.ty().is_some_and(|ty| is_diamond_type(&ty)));
+        if flags.visibility() == Visibility::Protected && in_diamond_class {
+            continue;
+        }
         // protected 的判断依赖继承链；链没解析全时不报
         if flags.visibility() == Visibility::Protected
             && [declaring, from]
@@ -7608,9 +7617,8 @@ fn constructor_prologue(
 ) {
     let platform = hir::Platform::of_file(db, file);
     // 序言本身是 JDK 25 的语法；更低的语言级别由 language_level 报
-    if crate::language_level::language_level(db, file).is_some_and(|level| level < 25) {
-        return;
-    }
+    // semadex: what the call itself is given is judged at every level.
+    let only_call = crate::language_level::language_level(db, file).is_some_and(|level| level < 25);
     let Some(block) = ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.body()) else {
         return;
     };
@@ -7629,7 +7637,7 @@ fn constructor_prologue(
     }) else {
         return;
     };
-    for stmt in &statements[..idx] {
+    for stmt in statements[..idx].iter().filter(|_| !only_call) {
         walk_prologue(
             db,
             platform,
@@ -8265,6 +8273,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
             cyclic_inheritance(db, sema, file, &decl, class, out);
             implicit_super_calls(db, class, &decl, out);
+            crate::exceptions::default_constructor(view, class, &decl, out);
             // 有常量带类体的枚举：抽象方法可以由常量的类体实现，在常量上检查
             if let Some(name) = node.children().find_map(ast::Name::cast) {
                 if !enum_has_constant_bodies(&node) {

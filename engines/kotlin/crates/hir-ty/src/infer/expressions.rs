@@ -1810,7 +1810,14 @@ impl Inferrer<'_> {
                 if let Some(name) =
                     named_children(variable).find(|part| part.kind() == "simple_identifier")
                 {
-                    self.declare_node(name, written.unwrap_or(element), LocalKind::Value);
+                    // semadex: `for (name in names)` of a certain list.
+                    let certain = written.is_some()
+                        || iterated.is_some_and(|iterated| self.examinable(iterated));
+                    let ty = written.unwrap_or(element);
+                    let local = self.declare_node(name, ty.clone(), LocalKind::Value);
+                    if certain {
+                        self.mark_certain_if_known(local, &ty);
+                    }
                 }
             }
             None => {}

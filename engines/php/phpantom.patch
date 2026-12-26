@@ -12,6 +12,23 @@ index 97db40c..55e3597 100644
          self.workspace
              .config
              .lock()
+diff --git a/src/backend/startup.rs b/src/backend/startup.rs
+index 3213dc0..1873110 100644
+--- a/src/backend/startup.rs
++++ b/src/backend/startup.rs
+@@ -704,7 +704,11 @@ impl Backend {
+             // Populating before `initialized` finishes would be wasted
+             // work: it clears the resolution caches after the startup
+             // scan.
+-            if progress_backend.wait_for_init_complete().await {
++            // An agent asks for a few answers and may be gone before this
++            // is done, while its first requests want the same cores.
++            if !progress_backend.serves_semadex()
++                && progress_backend.wait_for_init_complete().await
++            {
+                 progress_backend.eager_populate_resolved_classes().await;
+ 
+                 // Then resolve each user file's member-access receivers,
 diff --git a/src/call_hierarchy.rs b/src/call_hierarchy.rs
 index f188934..8df6332 100644
 --- a/src/call_hierarchy.rs
@@ -6747,6 +6764,52 @@ index 0000000..98eb757
 +    }
 +    count == 1
 +}
+diff --git a/src/diagnostics/delivery.rs b/src/diagnostics/delivery.rs
+index e02382a..a2f26e5 100644
+--- a/src/diagnostics/delivery.rs
++++ b/src/diagnostics/delivery.rs
+@@ -888,6 +888,26 @@ impl Backend {
+         })
+     }
+ 
++    /// Wait until every edit received so far is parsed, so that a pass
++    /// started without a debounce does not judge a file against the old
++    /// version of another one edited along with it.  Not for longer than
++    /// the debounce would have taken.
++    async fn edits_parsed(&self) {
++        let limit = std::time::Duration::from_millis(DIAGNOSTIC_DEBOUNCE_MS);
++        let _ = tokio::time::timeout(limit, async {
++            loop {
++                let parsed = self.diag.pass_done.notified();
++                tokio::pin!(parsed);
++                parsed.as_mut().enable();
++                if self.diag.edits_awaiting_parse.lock().is_empty() {
++                    return;
++                }
++                parsed.await;
++            }
++        })
++        .await;
++    }
++
+     /// The loop [`Self::spawn_diagnostic_worker`] runs.
+     async fn diagnostic_worker(&self) {
+         loop {
+@@ -910,7 +930,13 @@ impl Backend {
+                     break;
+                 }
+                 let version_before = self.diag.version.load(Ordering::Acquire);
+-                tokio::time::sleep(std::time::Duration::from_millis(DIAGNOSTIC_DEBOUNCE_MS)).await;
++                tokio::select! {
++                    _ = tokio::time::sleep(std::time::Duration::from_millis(DIAGNOSTIC_DEBOUNCE_MS)) => {}
++                    _ = self.diag.hurry.notified() => {
++                        self.edits_parsed().await;
++                        break;
++                    }
++                }
+                 let version_after = self.diag.version.load(Ordering::Acquire);
+                 if version_before == version_after {
+                     // No new edits during the sleep — proceed.
 diff --git a/src/diagnostics/invalid_class_kind.rs b/src/diagnostics/invalid_class_kind.rs
 index a824dae..e1a80d2 100644
 --- a/src/diagnostics/invalid_class_kind.rs
@@ -6779,6 +6842,98 @@ index 17029d4..b69bedd 100644
      )
  }
  
+diff --git a/src/diagnostics/pull.rs b/src/diagnostics/pull.rs
+index d79d2c6..ca96534 100644
+--- a/src/diagnostics/pull.rs
++++ b/src/diagnostics/pull.rs
+@@ -171,10 +171,13 @@ impl Backend {
+                 if !queued && !self.diag.last_full.lock().contains_key(uri) {
+                     self.trigger_diagnostics_for_pull(uri);
+                 }
+-                queued = true;
+                 if !self.diagnostic_pass_outstanding(uri, self.fast_phase_answers_pulls()) {
+                     return;
+                 }
++                if !queued && self.pulls_end_the_debounce() {
++                    self.diag.hurry.notify_one();
++                }
++                queued = true;
+             }
+             woken.await;
+         }
+@@ -233,6 +236,13 @@ impl Backend {
+         })
+     }
+ 
++    /// Whether a document pull is asked for once, by someone who waits for
++    /// the answer, rather than on every keystroke.  The debounce has no
++    /// burst to coalesce then and would only delay the answer.
++    fn pulls_end_the_debounce(&self) -> bool {
++        self.serves_semadex()
++    }
++
+     /// Body of `workspace/diagnostic`. Reports open files from the live
+     /// per-file pipeline and unopened files from the background workspace
+     /// pass.
+diff --git a/src/diagnostics/state.rs b/src/diagnostics/state.rs
+index 0ab32e6..bab25d9 100644
+--- a/src/diagnostics/state.rs
++++ b/src/diagnostics/state.rs
+@@ -26,6 +26,10 @@ pub(crate) struct DiagnosticState {
+     /// file) rather than a burst of edits, so the worker starts its pass
+     /// without waiting out the debounce.  Consumed by the worker.
+     pub(crate) skip_debounce: Arc<AtomicBool>,
++    /// Ends the debounce the worker is in, or the next one, for a pull
++    /// from a client that does not pull while its user types (see
++    /// `Backend::pulls_end_the_debounce`).
++    pub(crate) hurry: Arc<Notify>,
+     /// File URIs that need a diagnostic pass, drained by the worker.
+     pub(crate) pending_uris: Arc<Mutex<HashSet<String>>>,
+     /// Open files whose latest edit is still being parsed, with that
+@@ -141,6 +145,7 @@ impl DiagnosticState {
+             version: Arc::new(AtomicU64::new(0)),
+             notify: Arc::new(Notify::new()),
+             skip_debounce: Arc::new(AtomicBool::new(false)),
++            hurry: Arc::new(Notify::new()),
+             pending_uris: Arc::new(Mutex::new(HashSet::new())),
+             edits_awaiting_parse: Arc::new(Mutex::new(HashMap::new())),
+             in_flight_uris: Arc::new(Mutex::new(HashSet::new())),
+diff --git a/src/diagnostics/tests.rs b/src/diagnostics/tests.rs
+index 3f28181..da5255c 100644
+--- a/src/diagnostics/tests.rs
++++ b/src/diagnostics/tests.rs
+@@ -467,6 +467,31 @@ async fn opened_file_skips_the_debounce() {
+     worker.abort();
+ }
+ 
++/// A client that pulls once per answer it needs does not wait out the
++/// debounce, and gets the pass for its latest edit.
++#[tokio::test(start_paused = true)]
++async fn a_pull_from_semadex_ends_the_debounce() {
++    let backend = Backend::new_test();
++    backend.init_complete.store(true, Ordering::Release);
++    backend.client_caps.write().pull_diagnostics = true;
++    *backend.client_name.lock() = "semadex".to_string();
++    let worker = backend.spawn_diagnostic_worker();
++    let debounce = Duration::from_millis(delivery::DIAGNOSTIC_DEBOUNCE_MS);
++
++    let uri = "file:///edited.php";
++    for text in ["<?php\n", "<?php\n\n"] {
++        backend
++            .open_files
++            .write()
++            .insert(uri.to_string(), Arc::new(text.to_string()));
++        backend.update_ast(uri, text);
++        let wait = pull_wait(&backend, uri, Backend::schedule_diagnostics).await;
++        assert!(wait < debounce, "waited {wait:?}");
++    }
++
++    worker.abort();
++}
++
+ /// A pull that follows an edit releases the one held for the text
+ /// before it, so pulls sent on every keystroke while the worker is
+ /// still debouncing never pile up in tower-lsp's concurrency slots.
 diff --git a/src/diagnostics/type_errors/arguments.rs b/src/diagnostics/type_errors/arguments.rs
 index 466d203..6535a48 100644
 --- a/src/diagnostics/type_errors/arguments.rs
@@ -6796,6 +6951,32 @@ index 466d203..6535a48 100644
          if let Some(native) = native {
              self.check_against(call, filled, &native, out);
          }
+diff --git a/src/diagnostics/undefined_variables/includes.rs b/src/diagnostics/undefined_variables/includes.rs
+index 1356f04..4665e69 100644
+--- a/src/diagnostics/undefined_variables/includes.rs
++++ b/src/diagnostics/undefined_variables/includes.rs
+@@ -71,8 +71,8 @@ impl<'a> IncludeResolver<'a> {
+     ) -> Vec<(String, u32)> {
+         let includes = include_sites(body);
+         let mut writes = Vec::new();
+-        for (value, end) in includes {
+-            self.push_include_writes(value, end, self.file.as_deref(), namespace, 0, &mut writes);
++        for site in includes {
++            self.push_include_writes(site.path, site.end, self.file.as_deref(), namespace, 0, &mut writes);
+         }
+         writes
+     }
+@@ -167,8 +167,8 @@ impl<'a> IncludeResolver<'a> {
+         let includes = include_sites(body);
+         let mut nested = Vec::new();
+         let namespace = top_level_namespace(statements);
+-        for (value, end) in includes.into_iter().filter(|(_, end)| at_top_level(*end)) {
+-            self.push_include_writes(value, end, Some(path), &namespace, depth + 1, &mut nested);
++        for site in includes.into_iter().filter(|site| at_top_level(site.end)) {
++            self.push_include_writes(site.path, site.end, Some(path), &namespace, depth + 1, &mut nested);
+         }
+         for (name, _) in nested {
+             if name == ANY_VARIABLE {
 diff --git a/src/diagnostics/unknown_classes.rs b/src/diagnostics/unknown_classes.rs
 index 9805833..272ef27 100644
 --- a/src/diagnostics/unknown_classes.rs
@@ -6823,10 +7004,18 @@ index 045bebe..71e0a6f 100644
          let excludes = self.diagnostic_excludes();
          uris.retain(|uri| {
 diff --git a/src/indexing/watch.rs b/src/indexing/watch.rs
-index ede1336..5065321 100644
+index ede1336..6d9897e 100644
 --- a/src/indexing/watch.rs
 +++ b/src/indexing/watch.rs
-@@ -155,6 +155,15 @@ impl Backend {
+@@ -111,6 +111,7 @@ impl Backend {
+                 .iter()
+                 .filter_map(|change| crate::util::url_to_path(&change.uri)),
+         );
++        self.forget_changed_includes(&changes);
+         if changes
+             .iter()
+             .any(|change| crate::stylesheets::is_stylesheet_path(Path::new(change.uri.path())))
+@@ -155,6 +156,15 @@ impl Backend {
          }
          self.note_magento_component_changes(changes.iter().map(|change| change.uri.as_str()));
          let theme_hooks_changed = self.note_drupal_theme_watched_changes(&changes);
@@ -6842,6 +7031,33 @@ index ede1336..5065321 100644
          let mut batch = self.classify_watched_changes(&changes, root);
          if batch.is_empty() {
              if theme_hooks_changed {
+@@ -268,6 +278,26 @@ impl Backend {
+         true
+     }
+ 
++    /// Forget what including one of the changed files leaves behind.
++    ///
++    /// An include reads any file its path names, indexed or not, and one
++    /// that named no file may name one that was created.
++    fn forget_changed_includes(&self, changes: &[FileEvent]) {
++        if changes.iter().any(|c| c.kind != FileChangeType::Changed) {
++            self.static_writes.clear();
++            return;
++        }
++        let uris = changes
++            .iter()
++            .filter(|change| !self.open_files.read().contains_key(change.uri.as_str()))
++            .filter_map(|change| crate::util::url_to_path(&change.uri))
++            .map(|path| crate::atom::atom(&crate::util::path_to_uri(&path)))
++            .collect::<crate::atom::AtomSet>();
++        if !uris.is_empty() {
++            self.static_writes.evict(&uris, &Default::default());
++        }
++    }
++
+     /// Sort a watched-file batch into the work each event calls for,
+     /// dropping the events that need none (see
+     /// [`apply_watched_file_changes`](Self::apply_watched_file_changes)).
 diff --git a/src/lib.rs b/src/lib.rs
 index 7202006..92718f9 100644
 --- a/src/lib.rs
@@ -6873,6 +7089,80 @@ index 3f8c113..7689791 100644
                          && !stubs.contains_uri(&update.uri)
                          && self
                              .newer_stub_version(crate::stubs::StubSymbolKind::Function, &fqn)
+diff --git a/src/parser/ast_publish/invalidation.rs b/src/parser/ast_publish/invalidation.rs
+index 12ed348..5d48c9a 100644
+--- a/src/parser/ast_publish/invalidation.rs
++++ b/src/parser/ast_publish/invalidation.rs
+@@ -150,12 +150,16 @@ impl Backend {
+     /// that looked for one of the names it is the first to declare, which
+     /// no signature change reports.
+     ///
++    /// A file in `parsed_before` may declare nothing and still be one that
++    /// others include.
++    ///
+     /// A file parsed for the first time with none of those is one a lookup
+     /// led to, which read it the same way then.
+     pub(super) fn evict_batch_static_writes(
+         &self,
+         prepared: &[PreparedAstIndexUpdate],
+         appeared: &[Atom],
++        parsed_before: &[Atom],
+     ) {
+         let reparsed: AtomSet = prepared
+             .iter()
+@@ -165,6 +169,7 @@ impl Backend {
+                     && update.old_define_names.is_empty())
+             })
+             .map(|update| atom(&update.uri))
++            .chain(parsed_before.iter().copied())
+             .collect();
+         if reparsed.is_empty() && appeared.is_empty() {
+             return;
+diff --git a/src/parser/ast_publish/mod.rs b/src/parser/ast_publish/mod.rs
+index 32159fa..48e75d1 100644
+--- a/src/parser/ast_publish/mod.rs
++++ b/src/parser/ast_publish/mod.rs
+@@ -302,12 +302,15 @@ impl Backend {
+         let (any_signature_changed, evicted_fqns) =
+             self.evict_batch_resolved_classes(&prepared, &reowned_fqns, &mut changed_names);
+ 
++        let mut parsed_before: Vec<Atom> = Vec::new();
+         {
+             let mut uri_classes = self.symbols.uri_classes_index.write();
+             let mut parsed_uris = self.parsed_uris.write();
+             for update in &mut prepared {
+                 uri_classes.insert(update.uri.clone(), std::mem::take(&mut update.classes));
+-                parsed_uris.insert(update.uri.clone());
++                if !parsed_uris.insert(update.uri.clone()) {
++                    parsed_before.push(crate::atom::atom(&update.uri));
++                }
+             }
+         }
+ 
+@@ -351,7 +354,7 @@ impl Backend {
+             }
+         }
+ 
+-        self.evict_batch_static_writes(&prepared, &appeared);
++        self.evict_batch_static_writes(&prepared, &appeared, &parsed_before);
+ 
+         // What a query's DQL selects is fetched as the connection's driver
+         // gives it, in every file.
+diff --git a/src/php_type/parse.rs b/src/php_type/parse.rs
+index 8583cb7..73f751c 100644
+--- a/src/php_type/parse.rs
++++ b/src/php_type/parse.rs
+@@ -1420,6 +1420,10 @@ fn holds_no_array(ty: &PhpType) -> bool {
+ /// a decimal integer with no sign on zero, no leading zeros, and no
+ /// surrounding whitespace, within the platform integer range.
+ pub(crate) fn is_canonical_int_key(key: &str) -> bool {
++    // Nearly every key is a name, and big shapes ask for each of theirs.
++    if !matches!(key.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
++        return false;
++    }
+     let digits = key.strip_prefix('-').unwrap_or(key);
+     !digits.is_empty()
+         && digits.bytes().all(|b| b.is_ascii_digit())
 diff --git a/src/rename/class/imports.rs b/src/rename/class/imports.rs
 index 76a2570..c14ee1a 100644
 --- a/src/rename/class/imports.rs
@@ -8605,6 +8895,65 @@ index bf830ba..77834c5 100644
              is_name_token(text) || unescaped_name(text).is_some_and(|text| is_name_token(&text))
          }
          Expected::Key(key) => {
+diff --git a/src/resolution/global_variables.rs b/src/resolution/global_variables.rs
+index 6c97c3c..c648335 100644
+--- a/src/resolution/global_variables.rs
++++ b/src/resolution/global_variables.rs
+@@ -98,7 +98,7 @@ impl Backend {
+     /// what functions and methods assign it.  Another file's top level is
+     /// not code that ran before this one, unless this one includes it,
+     /// which the walk follows on its own.
+-    fn load_top_level_global_type(&self, name: &str) -> Option<PhpType> {
++    pub(crate) fn load_top_level_global_type(&self, name: &str) -> Option<PhpType> {
+         self.load_global_tag_type(name).or_else(|| {
+             self.global_assignments(name, GlobalWriteScope::Functions)
+                 .in_functions
+diff --git a/src/resolution/include_paths.rs b/src/resolution/include_paths.rs
+index ee950ee..09c8cd8 100644
+--- a/src/resolution/include_paths.rs
++++ b/src/resolution/include_paths.rs
+@@ -162,7 +162,16 @@ pub(crate) fn include_sites<'ast, 'arena>(
+     sites
+ }
+ 
+-pub(crate) type IncludeSites<'ast, 'arena> = Vec<(&'ast Expression<'arena>, u32)>;
++/// An include found by [`include_sites`].
++pub(crate) struct IncludeSite<'ast, 'arena> {
++    pub path: &'ast Expression<'arena>,
++    /// Where the construct ends.
++    pub end: u32,
++    /// Whether it is an `include_once` or `require_once`.
++    pub once: bool,
++}
++
++pub(crate) type IncludeSites<'ast, 'arena> = Vec<IncludeSite<'ast, 'arena>>;
+ 
+ /// Collects [`include_sites`].
+ struct IncludeWalker;
+@@ -194,13 +203,17 @@ impl<'ast, 'arena> Walker<'ast, 'arena, IncludeSites<'ast, 'arena>> for IncludeW
+         node: &'ast Construct<'arena>,
+         context: &mut IncludeSites<'ast, 'arena>,
+     ) {
+-        let value = match node {
+-            Construct::Include(c) => c.value,
+-            Construct::IncludeOnce(c) => c.value,
+-            Construct::Require(c) => c.value,
+-            Construct::RequireOnce(c) => c.value,
++        let (path, once) = match node {
++            Construct::Include(c) => (c.value, false),
++            Construct::IncludeOnce(c) => (c.value, true),
++            Construct::Require(c) => (c.value, false),
++            Construct::RequireOnce(c) => (c.value, true),
+             _ => return,
+         };
+-        context.push((value, node.span().end.offset));
++        context.push(IncludeSite {
++            path,
++            end: node.span().end.offset,
++            once,
++        });
+     }
+ }
 diff --git a/src/scope_collector/mod.rs b/src/scope_collector/mod.rs
 index 8605cbb..c0b0080 100644
 --- a/src/scope_collector/mod.rs
@@ -8640,10 +8989,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..5dfa2cb
+index 0000000..f439b70
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,150 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -8681,6 +9030,12 @@ index 0000000..5dfa2cb
 +                self.ensure_workspace_indexed();
 +                true
 +            })
++    }
++
++    /// Whether the client is semadex, which asks on behalf of an agent and
++    /// not of someone who types and looks at a screen.
++    pub(crate) fn serves_semadex(&self) -> bool {
++        *self.client_name.lock() == "semadex"
 +    }
 +
 +    /// Checks every project file, on all cores, and hands each to `each`.
@@ -9011,4 +9366,998 @@ index 139ace2..e98c7a5 100644
 +        hit.kind
      );
  }
+ 
+diff --git a/src/text_position.rs b/src/text_position.rs
+index 9748fdf..7d41b6e 100644
+--- a/src/text_position.rs
++++ b/src/text_position.rs
+@@ -31,29 +31,28 @@ pub(crate) fn ranges_overlap(a: &Range, b: &Range) -> bool {
+ /// the position after that character, rather than never matching.
+ pub(crate) fn offset_to_position(content: &str, offset: usize) -> Position {
+     let bytes = content.as_bytes();
++    let before = &bytes[..offset.min(bytes.len())];
+     let mut line = 0u32;
+-    let mut col = 0u32;
+-    for (i, ch) in content.char_indices() {
+-        if i >= offset {
+-            return Position {
+-                line,
+-                character: col,
+-            };
+-        }
++    let mut line_start = 0;
++    for i in memchr::memchr2_iter(b'\n', b'\r', before) {
+         if ends_line(bytes, i) {
+             line += 1;
+-            col = 0;
+-        } else {
+-            col += ch.len_utf16() as u32;
++            line_start = i + 1;
+         }
+     }
+-    // offset == content.len() (end of file)
+     Position {
+         line,
+-        character: col,
++        character: before[line_start..].iter().map(|&b| utf16_units(b)).sum(),
+     }
+ }
+ 
++/// How many UTF-16 code units the character that `byte` begins takes, none
++/// for a byte inside a character.
++#[inline]
++fn utf16_units(byte: u8) -> u32 {
++    u32::from(byte & 0xC0 != 0x80) + u32::from(byte >= 0xF0)
++}
++
+ /// Whether the byte at `i` is the last byte of a line terminator.
+ ///
+ /// The LSP specification ends a line at `\n`, `\r\n` or a bare `\r`. The
+diff --git a/src/type_engine/call_resolution/mod.rs b/src/type_engine/call_resolution/mod.rs
+index 01adbed..60db9fd 100644
+--- a/src/type_engine/call_resolution/mod.rs
++++ b/src/type_engine/call_resolution/mod.rs
+@@ -93,6 +93,7 @@ mod return_types;
+ pub(crate) mod static_write_store;
+ pub(crate) mod static_writes;
+ mod target_cache;
++pub(crate) use target_cache::infer_afresh;
+ #[cfg(feature = "magento")]
+ pub(crate) use return_types::first_literal_text_arg;
+ pub(crate) use target_cache::declaration_param_types;
+diff --git a/src/type_engine/call_resolution/static_write_store.rs b/src/type_engine/call_resolution/static_write_store.rs
+index 7549172..0b399b4 100644
+--- a/src/type_engine/call_resolution/static_write_store.rs
++++ b/src/type_engine/call_resolution/static_write_store.rs
+@@ -12,10 +12,15 @@
+ //! - the classes and functions looked up for it ([`resolution_deps`]), when
+ //!   the signature of one changes.
+ //!
++//! What an included file's top level leaves in the scope that includes it
++//! ([`includes`]) is kept the same way: the entry scripts of an application
++//! all begin with the same few includes, whose walks reach most of it.
++//!
+ //! An edit whose effect cannot be named empties the store.
+ //!
+ //! [`body_reads`]: crate::type_engine::body_reads
+ //! [`resolution_deps`]: crate::resolution_deps
++//! [`includes`]: crate::type_engine::variable::forward_walk
+ 
+ use std::collections::{HashMap, HashSet};
+ use std::hash::Hash;
+@@ -26,9 +31,15 @@ use parking_lot::{Mutex, RwLock};
+ 
+ use crate::atom::{Atom, AtomSet, atom};
+ use crate::type_engine::body_reads;
++use crate::type_engine::variable::forward_walk::{IncludeKey, IncludeNames, IncludedLocals};
+ 
+ use super::static_writes::{DeclarationSite, ReadBody, ReadFile, StaticCallee};
+ 
++/// How many answers of a kind are kept.  Past it they start over, so that a
++/// project whose includes hand each other ever new types does not fill the
++/// memory.
++const MAX_ANSWERS: usize = 100_000;
++
+ /// An answer and what it was read from.
+ struct Entry<V> {
+     value: V,
+@@ -40,7 +51,7 @@ struct Entry<V> {
+ }
+ 
+ /// Answers by what they describe.
+-pub(super) struct Answers<K, V>(RwLock<HashMap<K, Entry<V>>>);
++pub(crate) struct Answers<K, V>(RwLock<HashMap<K, Entry<V>>>);
+ 
+ impl<K, V> Default for Answers<K, V> {
+     fn default() -> Self {
+@@ -51,7 +62,7 @@ impl<K, V> Default for Answers<K, V> {
+ impl<K: Eq + Hash, V: Clone> Answers<K, V> {
+     /// The answer for `key`, reported to whoever is recording what
+     /// inference reads as if it had just been computed.
+-    pub(super) fn get(&self, key: &K) -> Option<V> {
++    pub(crate) fn get(&self, key: &K) -> Option<V> {
+         let entries = self.0.read();
+         let entry = entries.get(key)?;
+         body_reads::record_all(&entry.bodies);
+@@ -86,6 +97,10 @@ pub(crate) struct StaticWriteStore {
+     pub(super) bodies: Answers<StaticCallee, Option<Arc<ReadBody>>>,
+     /// The methods each body calls on objects other than `$this`.
+     pub(super) object_calls: Answers<DeclarationSite, Arc<[StaticCallee]>>,
++    /// The variables each included file leaves, given those it starts with.
++    pub(crate) includes: Answers<IncludeKey, IncludedLocals>,
++    /// What the top level of each included file names.
++    pub(crate) include_names: Answers<std::path::PathBuf, Arc<IncludeNames>>,
+     /// The bodies each file declares, collected from one parse of it.  A
+     /// method inherited by many classes is a callee for each of them, and
+     /// reading it again for each would parse its file again.
+@@ -102,7 +117,7 @@ impl StaticWriteStore {
+     ///
+     /// No lock is held while `compute` runs, which loads classes.  Threads
+     /// that ask at the same time each compute the same answer.
+-    pub(super) fn get_or_compute<K: Eq + Hash, V: Clone>(
++    pub(crate) fn get_or_compute<K: Eq + Hash, V: Clone>(
+         &self,
+         answers: &Answers<K, V>,
+         key: K,
+@@ -125,6 +140,9 @@ impl StaticWriteStore {
+             consulted: names.consulted().into(),
+         };
+         let mut entries = answers.0.write();
++        if entries.len() >= MAX_ANSWERS {
++            entries.clear();
++        }
+         if self.generation.load(Ordering::Acquire) == generation {
+             entries.insert(key, entry);
+         }
+@@ -187,6 +205,10 @@ impl StaticWriteStore {
+         self.bodies.retain(|entry| untouched(entry, uris, changed));
+         self.object_calls
+             .retain(|entry| untouched(entry, uris, changed));
++        self.includes
++            .retain(|entry| untouched(entry, uris, changed));
++        self.include_names
++            .retain(|entry| untouched(entry, uris, changed));
+         if !uris.is_empty() {
+             self.files.write().retain(|uri, _| !uris.contains(uri));
+         }
+@@ -197,6 +219,8 @@ impl StaticWriteStore {
+         self.generation.fetch_add(1, Ordering::AcqRel);
+         self.bodies.retain(|_| false);
+         self.object_calls.retain(|_| false);
++        self.includes.retain(|_| false);
++        self.include_names.retain(|_| false);
+         self.files.write().clear();
+     }
+ }
+diff --git a/src/type_engine/call_resolution/static_writes.rs b/src/type_engine/call_resolution/static_writes.rs
+index c7fea03..03897c2 100644
+--- a/src/type_engine/call_resolution/static_writes.rs
++++ b/src/type_engine/call_resolution/static_writes.rs
+@@ -1731,7 +1731,7 @@ fn packages_reaching(backend: &Backend, package: Atom) -> Rc<HashSet<Atom>> {
+ fn object_callees(backend: &Backend, site: DeclarationSite) -> Arc<[StaticCallee]> {
+     let store = &backend.static_writes;
+     let _walking = store.note_walking(site);
+-    store.get_or_compute(&store.object_calls, site, || {
++    let infer = || -> Arc<[StaticCallee]> {
+         let (uri, name_offset) = site;
+         crate::type_engine::body_reads::record(&uri, name_offset);
+         super::target_cache::infer_afresh(ObjectCalls, || {
+@@ -1744,7 +1744,13 @@ fn object_callees(backend: &Backend, site: DeclarationSite) -> Arc<[StaticCallee
+             )
+         })
+         .into()
+-    })
++    };
++    // Without the docblocks fewer objects have a class, which is not what
++    // the other files want to know.
++    if crate::semadex::native_types_only() {
++        return store.object_calls.get(&site).unwrap_or_else(infer);
++    }
++    store.get_or_compute(&store.object_calls, site, infer)
+ }
+ 
+ fn body(backend: &Backend, callee: StaticCallee) -> Option<Arc<ReadBody>> {
+diff --git a/src/type_engine/call_resolution/target_cache.rs b/src/type_engine/call_resolution/target_cache.rs
+index 96e0a90..15fb038 100644
+--- a/src/type_engine/call_resolution/target_cache.rs
++++ b/src/type_engine/call_resolution/target_cache.rs
+@@ -577,7 +577,7 @@ pub(crate) fn isolated_type_engine_caches() -> TypeEngineCaches {
+ ///
+ /// An inference of `kind` must not start another one inside itself, or
+ /// nothing bounds how deep they nest.
+-pub(super) fn infer_afresh<T>(
++pub(crate) fn infer_afresh<T>(
+     kind: crate::type_engine::BoundedInference,
+     infer: impl FnOnce() -> T,
+ ) -> T {
+diff --git a/src/type_engine/mod.rs b/src/type_engine/mod.rs
+index 39441a2..0800666 100644
+--- a/src/type_engine/mod.rs
++++ b/src/type_engine/mod.rs
+@@ -161,6 +161,11 @@ pub(crate) fn inference_depth(kind: BoundedInference) -> u8 {
+     INFERENCE_DEPTHS.with(|d| d.get()[kind as usize])
+ }
+ 
++/// Whether nothing is being inferred on this thread but the walk it is on.
++pub(crate) fn nothing_inferred() -> bool {
++    INFERENCE_DEPTHS.with(|d| d.get() == InferenceDepths::default())
++}
++
+ pub(crate) fn note_inference_cut() {
+     INFERENCE_CUTS.with(|c| c.set(c.get().wrapping_add(1)));
+ }
+diff --git a/src/type_engine/variable/forward_walk/assignment.rs b/src/type_engine/variable/forward_walk/assignment.rs
+index b816e8e..82f8e6a 100644
+--- a/src/type_engine/variable/forward_walk/assignment.rs
++++ b/src/type_engine/variable/forward_walk/assignment.rs
+@@ -1705,6 +1705,10 @@ pub(crate) fn seed_top_level(
+         }
+     }
+     seed_superglobals(scope);
++    let itself = ctx.file.uri.and_then(crate::util::uri_to_path);
++    scope.file_scope = Some(std::sync::Arc::new(FileScope {
++        included: itself.iter().map(|path| file_atom(path)).collect(),
++    }));
+     if let Some(ty) = handed_variable_type(YII_PARAMS, ctx) {
+         scope.set(YII_PARAMS, vec![ResolvedType::from_type_string(ty)]);
+     }
+diff --git a/src/type_engine/variable/forward_walk/by_ref_builtins.rs b/src/type_engine/variable/forward_walk/by_ref_builtins.rs
+index 9ecd23c..fa2c231 100644
+--- a/src/type_engine/variable/forward_walk/by_ref_builtins.rs
++++ b/src/type_engine/variable/forward_walk/by_ref_builtins.rs
+@@ -321,7 +321,7 @@ pub(super) fn widen_every_local(scope: &mut ScopeState) {
+ 
+ /// Widen to `mixed` every local an `extract()` of unknown keys may have
+ /// written, as `may_write` (given the name without its `$`) allows.
+-fn widen_extractable_locals(scope: &mut ScopeState, may_write: impl Fn(&str) -> bool) {
++pub(super) fn widen_extractable_locals(scope: &mut ScopeState, may_write: impl Fn(&str) -> bool) {
+     let names: Vec<String> = scope
+         .locals
+         .keys()
+diff --git a/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs b/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
+index 0528a7f..297116d 100644
+--- a/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
++++ b/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
+@@ -75,10 +75,11 @@ pub(crate) fn scope_keys_named_by(expr: &Expression<'_>, scope: &ScopeState) ->
+         .copied()
+         .collect();
+     for key in scope.locals.compound_keys() {
+-        let root = key
+-            .strip_prefix('$')
+-            .map(|rest| &key[..1 + rest.find(|c: char| !is_name_char(c)).unwrap_or(rest.len())]);
+-        if root.is_none_or(|root| named.iter().any(|name| name.as_str() == root)) {
++        let rooted_at = |name: &Atom| {
++            key.strip_prefix(name.as_str())
++                .is_some_and(|rest| !rest.starts_with(is_name_char))
++        };
++        if !key.starts_with('$') || named.iter().any(rooted_at) {
+             keys.push(*key);
+         }
+     }
+diff --git a/src/type_engine/variable/forward_walk/expr.rs b/src/type_engine/variable/forward_walk/expr.rs
+index 1b7ea78..74de01a 100644
+--- a/src/type_engine/variable/forward_walk/expr.rs
++++ b/src/type_engine/variable/forward_walk/expr.rs
+@@ -1042,33 +1042,42 @@ impl<'b> ExprWalk<'b> {
+         ctx: &ForwardWalkCtx<'_>,
+     ) -> ExprResult {
+         let evaluated = self.expr(path, scope, ctx);
+-        let Some(locals) = include_locals(path, scope, ctx) else {
+-            // A file that cannot be followed may assign any local.  One whose
+-            // value is used (`$data = require $path;`) is read as a file that
+-            // returns a value, and one included once as a file of
+-            // declarations, so only a plain include run for its effects
+-            // (`include $template;`) forgets what the locals held.
+-            let runs_for_effects = matches!(
+-                expr,
+-                Expression::Construct(Construct::Include(_) | Construct::Require(_))
+-            ) && self.discarded.is_some_and(|d| std::ptr::eq(d, expr));
+-            if !runs_for_effects {
+-                return evaluated;
++        let once = matches!(
++            expr,
++            Expression::Construct(Construct::IncludeOnce(_) | Construct::RequireOnce(_))
++        );
++        let (file, left) = match include_effect(path, once, scope, ctx) {
++            IncludeEffect::Runs(file, left) => (file, left),
++            IncludeEffect::Nothing => return evaluated,
++            IncludeEffect::Unknown => {
++                // A file that cannot be followed may assign any local.  One whose
++                // value is used (`$data = require $path;`) is read as a file that
++                // returns a value, and one included once as a file of
++                // declarations, so only a plain include run for its effects
++                // (`include $template;`) forgets what the locals held.
++                let runs_for_effects = matches!(
++                    expr,
++                    Expression::Construct(Construct::Include(_) | Construct::Require(_))
++                ) && self.discarded.is_some_and(|d| std::ptr::eq(d, expr));
++                if !runs_for_effects {
++                    return evaluated;
++                }
++                self.done(expr, ExprResult::default());
++                self.flush(scope, ctx);
++                widen_every_local(scope);
++                record_scope_snapshot(expr.span().end.offset, scope);
++                return ExprResult { wrote: true };
+             }
+-            self.done(expr, ExprResult::default());
+-            self.flush(scope, ctx);
+-            widen_every_local(scope);
+-            record_scope_snapshot(expr.span().end.offset, scope);
+-            return ExprResult { wrote: true };
+         };
+-        let Some(locals) = locals.filter(|locals| !locals.is_empty()) else {
++        if left.as_ref().is_none_or(|left| left.changes_nothing()) {
++            apply_included(file, left.as_deref(), scope);
+             return evaluated;
+-        };
++        }
+         // The include's own value, and the path it read, came from the
+         // scope before the included file changed anything.
+         self.done(expr, ExprResult::default());
+         self.flush(scope, ctx);
+-        apply_include_locals(&locals, scope);
++        apply_included(file, left.as_deref(), scope);
+         record_scope_snapshot(expr.span().end.offset, scope);
+         ExprResult { wrote: true }
+     }
+diff --git a/src/type_engine/variable/forward_walk/includes.rs b/src/type_engine/variable/forward_walk/includes.rs
+index f8bc8c1..ef478d9 100644
+--- a/src/type_engine/variable/forward_walk/includes.rs
++++ b/src/type_engine/variable/forward_walk/includes.rs
+@@ -7,42 +7,121 @@
+ //! the included file's top level is walked and the variables it assigns
+ //! replace the including scope's.
+ //!
+-//! The walk starts with the variables of the including scope the included
+-//! file reads, and is memoized on their types, so a file included from
+-//! many places that hand it the same types is walked once.  A file that
+-//! includes another, or reaches variables by a name no static reading can
+-//! see (`extract()`, `$$name`), starts with every variable the including
+-//! scope holds.
++//! The walk starts with the variables of the including scope that the
++//! included file, or a file it includes in turn, names.  A file that
++//! reaches variables by a name no static reading can see (`extract()`,
++//! `$$name`) starts with every variable the including scope holds.
++//!
++//! The answer depends on nothing else, so a file included from many places
++//! that hand it the same types is walked once.  An include that is not
++//! part of another inference is kept for the whole project, see
++//! [`static_write_store`].
++//!
++//! At the top level of a file, whose variables are the global ones, the
++//! scope also knows which files have certainly been included
++//! ([`FileScope`]), and an `include_once` or `require_once` of one of them
++//! does nothing.  The pages of an application include the same bootstrap
++//! from several places, and it would be walked again at each.
++//!
++//! [`static_write_store`]: crate::type_engine::call_resolution::static_write_store
+ 
+ use std::cell::RefCell;
+-use std::collections::{HashMap, HashSet};
++use std::collections::HashSet;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ 
+ use crate::Backend;
+-use crate::atom::{Atom, atom};
++use crate::atom::{Atom, AtomSet, atom};
+ use crate::php_type::PhpType;
+-use crate::scope_collector::{AccessKind, ScopeBody, collect_scope};
++use crate::scope_collector::{ScopeBody, collect_scope};
+ use crate::type_engine::{BoundedInference, BoundedMemo, MemoGuard};
+ use crate::types::ResolvedType;
+ 
+ use super::*;
+ 
+-/// The variables an included file's top level leaves, with their types.
++/// What a scope at the top level of a file knows about the program.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct FileScope {
++    /// The paths of the files every way here has included, the file itself
++    /// among them.
++    pub included: std::collections::BTreeSet<Atom>,
++}
++
++impl FileScope {
++    /// What is known where a path that knows `ours` meets one that knows
++    /// `theirs`.
++    pub(crate) fn join(ours: &mut Option<Arc<Self>>, theirs: &Option<Arc<Self>>) {
++        match (ours.as_mut(), theirs) {
++            (Some(mine), Some(other)) => {
++                if !Arc::ptr_eq(mine, other) && !mine.included.is_subset(&other.included) {
++                    Arc::make_mut(mine)
++                        .included
++                        .retain(|file| other.included.contains(file));
++                }
++            }
++            (Some(_), None) => *ours = None,
++            (None, _) => {}
++        }
++    }
++}
++
++/// What an included file's top level leaves.
++#[derive(Debug, Default)]
++pub(crate) struct Included {
++    /// The variables it leaves changed, with their types.
++    locals: Vec<(Atom, Vec<ResolvedType>)>,
++    /// The files that have certainly been included by its end, in a global
++    /// scope.
++    files: Vec<Atom>,
++    /// Whether it may have assigned variables it does not name, as one that
++    /// includes a file that cannot be followed may.
++    any_other: bool,
++    /// The variables it names, or `None` when it was handed all there are.
++    named: Option<Arc<AtomSet>>,
++}
++
+ /// `None` when the file could not be read, or is already being walked.
+-pub(crate) type IncludedLocals = Option<Arc<Vec<(Atom, Vec<ResolvedType>)>>>;
++pub(crate) type IncludedLocals = Option<Arc<Included>>;
+ 
+ /// The variables an included file's walk starts with, by name and type.
+ type Seed = Box<[(Atom, Box<[PhpType]>)]>;
+ 
+-type IncludeMemo = BoundedMemo<(PathBuf, Seed), IncludedLocals>;
++/// What an included file's walk depends on besides what it reads.
++#[derive(Clone, PartialEq, Eq, Hash)]
++pub(crate) struct IncludeKey {
++    path: PathBuf,
++    seed: Seed,
++    /// The files it includes that have been included already, when it runs
++    /// in a global scope.
++    included: Option<Box<[Atom]>>,
++    /// The generation of the index of global variables.
++    globals: u64,
++    /// Whether only native types count.
++    native: bool,
++}
++
++type IncludeMemo = BoundedMemo<IncludeKey, IncludedLocals>;
++
++/// What the top level of a file names.
++#[derive(Debug, Default)]
++pub(crate) struct IncludeNames {
++    /// The variables, or `None` when it can reach variables no static
++    /// reading names.
++    variables: Option<Box<[Atom]>>,
++    /// The files it includes, and whether only when they were not yet.
++    includes: Box<[(PathBuf, bool)]>,
++}
+ 
+-/// The variables an included file reads from the scope it runs in, in
+-/// name order.  `None` when it can reach variables no static reading
+-/// names.
+-type ReadNames = Option<Arc<[Atom]>>;
++/// The variables an included file and those it includes name, and the
++/// files among them that have been included already.
++struct Reach {
++    variables: Option<AtomSet>,
++    included: Vec<Atom>,
++}
+ 
+-type ReadsMemo = HashMap<PathBuf, ReadNames>;
++/// Stands for the variables an included file does not name, to tell whether
++/// something was done to every variable there is.
++const ANY_OTHER: &str = "$__any_other_variable";
+ 
+ thread_local! {
+     /// When `Some`, the variables each included file leaves given the
+@@ -51,24 +130,17 @@ thread_local! {
+     /// once per include.
+     static INCLUDE_MEMO: RefCell<Option<IncludeMemo>> = const { RefCell::new(None) };
+ 
+-    /// When `Some`, the [`ReadNames`] of each included file, for the
+-    /// current request.
+-    static READS_MEMO: RefCell<Option<ReadsMemo>> = const { RefCell::new(None) };
+-
+     /// The files whose top level is being walked.  A file that includes
+     /// itself, directly or through another, adds nothing on re-entry.
+     static INCLUDE_VISITED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+ }
+ 
+ /// The guard [`with_include_memo`] hands back.
+-pub(crate) type IncludeMemoGuard = (MemoGuard<IncludeMemo>, MemoGuard<ReadsMemo>);
++pub(crate) type IncludeMemoGuard = MemoGuard<IncludeMemo>;
+ 
+-/// Activate the include memos for the current thread.
++/// Activate the include memo for the current thread.
+ pub(crate) fn with_include_memo(scope: crate::type_engine::MemoScope) -> IncludeMemoGuard {
+-    (
+-        crate::type_engine::activate_memo(&INCLUDE_MEMO, scope),
+-        crate::type_engine::activate_memo(&READS_MEMO, scope),
+-    )
++    crate::type_engine::activate_memo(&INCLUDE_MEMO, scope)
+ }
+ 
+ /// Set the includes in progress aside, for an inference that starts afresh.
+@@ -94,53 +166,115 @@ pub(crate) fn include_path_expr<'b>(construct: &'b Construct<'b>) -> Option<&'b
+     }
+ }
+ 
+-/// The variables the file an include's `path` names leaves behind when it
+-/// runs in `scope`.  `None` when the path does not resolve to a file.
+-pub(crate) fn include_locals(
++/// What an include does to the scope it is in.
++pub(crate) enum IncludeEffect {
++    /// The path does not resolve to a file.
++    Unknown,
++    /// Nothing that is known of.
++    Nothing,
++    /// The file at the path runs and leaves this.
++    Runs(Atom, IncludedLocals),
++}
++
++/// What including the file `path` names does in `scope`.  `once` is
++/// whether only the first include of the file runs it.
++pub(crate) fn include_effect(
+     path: &Expression<'_>,
++    once: bool,
+     scope: &ScopeState,
+     ctx: &ForwardWalkCtx<'_>,
+-) -> Option<IncludedLocals> {
++) -> IncludeEffect {
+     // Without a file to resolve against, the include is left alone rather
+     // than read as one that cannot be followed.
+     let (Some(backend), Some(file)) = (
+         ctx.file.backend,
+         ctx.file.uri.and_then(crate::util::uri_to_path),
+     ) else {
+-        return Some(None);
++        return IncludeEffect::Nothing;
+     };
+     let namespace = ctx
+         .current_class
+         .file_namespace
+         .as_ref()
+         .map(|ns| ns.as_str());
+-    let included = backend.resolve_include_path(path, &file, namespace)?;
+-    let seed: Vec<(Atom, Vec<ResolvedType>)> = match read_names(backend, &included) {
+-        Some(names) => names
++    let Some(path) = backend.resolve_include_path(path, &file, namespace) else {
++        return IncludeEffect::Unknown;
++    };
++    let name = file_atom(&path);
++    let file_scope = scope.file_scope.as_deref();
++    if once && file_scope.is_some_and(|known| known.included.contains(&name)) {
++        return IncludeEffect::Nothing;
++    }
++    let reach = reach(backend, &path, file_scope);
++    let mut seed: Vec<(Atom, Vec<ResolvedType>)> = scope
++        .locals
++        .variables()
++        .filter(|(name, types)| {
++            !types.is_empty()
++                && !crate::scope_collector::AUTO_GLOBALS.contains(&name.as_str())
++                && reach
++                    .variables
++                    .as_ref()
++                    .is_none_or(|named| named.contains(name))
++        })
++        .map(|(name, types)| (*name, types.clone()))
++        .collect();
++    // The page may not name a global that the included file does.
++    if file_scope.is_some()
++        && let Some(named) = &reach.variables
++    {
++        for name in named {
++            if !scope.locals.contains_key(name)
++                && let Some(ty) = backend.load_top_level_global_type(name)
++            {
++                seed.push((*name, ctx.resolved_types_for(ty)));
++            }
++        }
++    }
++    seed.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
++    let key = IncludeKey {
++        path,
++        seed: seed
+             .iter()
+-            .filter_map(|name| Some((*name, scope.locals.get(name)?.clone())))
+-            .filter(|(_, types)| !types.is_empty())
++            .map(|(name, types)| (*name, types.iter().map(|t| t.type_string.clone()).collect()))
+             .collect(),
+-        None => {
+-            let mut all: Vec<_> = scope
+-                .locals
+-                .variables()
+-                .filter(|(name, types)| {
+-                    !types.is_empty()
+-                        && !crate::scope_collector::AUTO_GLOBALS.contains(&name.as_str())
+-                })
+-                .map(|(name, types)| (*name, types.clone()))
+-                .collect();
+-            all.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+-            all
+-        }
++        included: file_scope.map(|_| {
++            let mut included = reach.included;
++            included.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
++            included.into()
++        }),
++        globals: backend.symbols.global_tags.read().generation(),
++        native: crate::semadex::native_types_only(),
+     };
+-    Some(included_locals(backend, &included, &seed))
++    IncludeEffect::Runs(
++        name,
++        included_locals(backend, key, &seed, reach.variables.map(Arc::new)),
++    )
++}
++
++/// The name [`FileScope`] knows the file at `path` by.
++pub(crate) fn file_atom(path: &Path) -> Atom {
++    atom(&path.to_string_lossy())
+ }
+ 
+-/// Write `locals`, what an include left, into `scope`.
+-pub(crate) fn apply_include_locals(locals: &[(Atom, Vec<ResolvedType>)], scope: &mut ScopeState) {
+-    for (name, types) in locals {
++/// Write what an include of the file `file` left into `scope`.
++pub(crate) fn apply_included(file: Atom, left: Option<&Included>, scope: &mut ScopeState) {
++    if let Some(known) = scope.file_scope.as_mut() {
++        let known = &mut Arc::make_mut(known).included;
++        known.insert(file);
++        known.extend(left.iter().flat_map(|left| &left.files).copied());
++    }
++    let Some(left) = left else {
++        return;
++    };
++    if left.any_other {
++        widen_extractable_locals(scope, |name| {
++            left.named
++                .as_ref()
++                .is_some_and(|named| !named.contains(&atom(&format!("${name}"))))
++        });
++    }
++    for (name, types) in &left.locals {
+         if types.is_empty() {
+             scope.set_unknown(name);
+         } else {
+@@ -151,70 +285,127 @@ pub(crate) fn apply_include_locals(locals: &[(Atom, Vec<ResolvedType>)], scope:
+     }
+ }
+ 
+-/// The variables the top level of the file at `path` leaves when it
+-/// starts with `seed`, memoized and bounded.
++impl Included {
++    /// Whether the include changed no variable.
++    pub(crate) fn changes_nothing(&self) -> bool {
++        self.locals.is_empty() && !self.any_other
++    }
++}
++
++/// What the top level of the file `key` names leaves when it starts with
++/// `seed`, memoized and bounded.
+ fn included_locals(
+     backend: &Backend,
+-    path: &Path,
++    key: IncludeKey,
+     seed: &[(Atom, Vec<ResolvedType>)],
++    named: Option<Arc<AtomSet>>,
+ ) -> IncludedLocals {
+-    let seed_key: Seed = seed
+-        .iter()
+-        .map(|(name, types)| (*name, types.iter().map(|t| t.type_string.clone()).collect()))
+-        .collect();
++    let store = &backend.static_writes;
++    let path = key.path.clone();
++    let included = key.included.clone();
++    let walk = || walk_included_file(backend, &path, seed, included, named);
++    // Only then is the answer the same whoever asks, and only then does no
++    // answer started afresh wait for another one.
++    if crate::type_engine::nothing_inferred() {
++        return store.get_or_compute(&store.includes, key, || {
++            crate::type_engine::call_resolution::infer_afresh(BoundedInference::Include, || {
++                INCLUDE_VISITED.with(|visited| visited.borrow_mut().insert(path.clone()));
++                walk()
++            })
++        });
++    }
++    if let Some(found) = store.includes.get(&key) {
++        return found;
++    }
+     crate::type_engine::memoized_bounded_inference(
+         &INCLUDE_MEMO,
+         &INCLUDE_VISITED,
+         BoundedInference::Include,
+         MAX_INCLUDE_DEPTH,
+-        (path.to_path_buf(), seed_key),
+-        path.to_path_buf(),
+-        || walk_included_file(backend, path, seed),
++        key,
++        path.clone(),
++        walk,
+     )
+ }
+ 
+-/// The [`ReadNames`] of the file at `path`, memoized.
+-fn read_names(backend: &Backend, path: &Path) -> ReadNames {
+-    if let Some(found) = READS_MEMO.with(|c| c.borrow().as_ref()?.get(path).cloned()) {
+-        return found;
+-    }
+-    let names = scan_read_names(backend, path);
+-    READS_MEMO.with(|c| {
+-        if let Some(memo) = c.borrow_mut().as_mut() {
+-            memo.insert(path.to_path_buf(), names.clone());
++/// What the file at `path` and those it includes name, leaving out the
++/// files that `known` says a `_once` include skips.
++fn reach(backend: &Backend, path: &Path, known: Option<&FileScope>) -> Reach {
++    let mut reach = Reach {
++        variables: Some(AtomSet::default()),
++        included: Vec::new(),
++    };
++    let mut seen: HashSet<PathBuf> = HashSet::from([path.to_path_buf()]);
++    let mut pending = vec![path.to_path_buf()];
++    while let Some(path) = pending.pop() {
++        let names = include_names(backend, &path);
++        match (&names.variables, &mut reach.variables) {
++            (Some(names), Some(all)) => all.extend(names.iter().copied()),
++            _ => reach.variables = None,
+         }
+-    });
+-    names
++        for (included, once) in &names.includes {
++            let name = file_atom(included);
++            if *once && known.is_some_and(|known| known.included.contains(&name)) {
++                if !reach.included.contains(&name) {
++                    reach.included.push(name);
++                }
++            } else if seen.insert(included.clone()) {
++                pending.push(included.clone());
++            }
++        }
++    }
++    reach
++}
++
++/// The [`IncludeNames`] of the file at `path`, kept until it changes.
++fn include_names(backend: &Backend, path: &Path) -> Arc<IncludeNames> {
++    let store = &backend.static_writes;
++    store.get_or_compute(&store.include_names, path.to_path_buf(), || {
++        let uri = crate::util::path_to_uri(path);
++        crate::type_engine::body_reads::record(&uri, 0);
++        Arc::new(scan_include_names(backend, path, &uri).unwrap_or_default())
++    })
+ }
+ 
+-/// Every variable the file at `path` reads anywhere, which is more than
+-/// its top level reads from the including scope, but no less.
+-fn scan_read_names(backend: &Backend, path: &Path) -> ReadNames {
+-    let content = backend.get_file_content_arc(&crate::util::path_to_uri(path))?;
+-    crate::parser::with_parsed_program(&content, "include_reads", |program, content| {
++fn scan_include_names(backend: &Backend, path: &Path, uri: &str) -> Option<IncludeNames> {
++    let content = backend.get_file_content_arc(uri)?;
++    crate::parser::with_parsed_program(&content, "include_names", |program, content| {
+         let statements = program.statements.as_slice();
+-        // What a nested include reads comes from this scope too.
+-        if !crate::resolution::include_sites(ScopeBody::Statements(statements)).is_empty() {
+-            return None;
++        let namespaces: Vec<Option<String>> = std::iter::once(None)
++            .chain(statements.iter().filter_map(|statement| match statement {
++                Statement::Namespace(ns) => ns
++                    .name
++                    .as_ref()
++                    .map(|name| Some(crate::atom::bytes_to_str(name.value()).to_string())),
++                _ => None,
++            }))
++            .collect();
++        let mut includes: Vec<(PathBuf, bool)> = Vec::new();
++        for site in crate::resolution::include_sites(ScopeBody::Statements(statements)) {
++            for namespace in &namespaces {
++                if let Some(file) =
++                    backend.resolve_include_path(site.path, path, namespace.as_deref())
++                    && !includes.contains(&(file.clone(), site.once))
++                {
++                    includes.push((file, site.once));
++                }
++            }
+         }
+         let scope = collect_scope(statements, 0, content.len() as u32);
+-        let mut names = Vec::new();
+-        for dynamic in &scope.dynamic_scope_accesses {
+-            names.push(atom(dynamic.name.as_deref()?));
+-        }
+-        names.extend(
+-            scope
+-                .accesses
+-                .iter()
+-                .filter(|access| access.kind != AccessKind::Write)
+-                .filter(|access| {
+-                    !crate::scope_collector::AUTO_GLOBALS.contains(&access.name.as_str())
+-                })
+-                .map(|access| atom(&access.name)),
+-        );
+-        names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+-        names.dedup();
+-        Some(names.into())
++        let dynamic = scope
++            .dynamic_scope_accesses
++            .iter()
++            .map(|dynamic| dynamic.name.as_deref().map(atom));
++        let written = scope.accesses.iter().map(|access| Some(atom(&access.name)));
++        let variables: Option<AtomSet> = dynamic.chain(written).collect();
++        Some(IncludeNames {
++            variables: variables.map(|all| {
++                all.into_iter()
++                    .filter(|name| !crate::scope_collector::AUTO_GLOBALS.contains(&name.as_str()))
++                    .collect()
++            }),
++            includes: includes.into(),
++        })
+     })
+ }
+ 
+@@ -224,6 +415,8 @@ fn walk_included_file(
+     backend: &Backend,
+     path: &Path,
+     seed: &[(Atom, Vec<ResolvedType>)],
++    included: Option<Box<[Atom]>>,
++    named: Option<Arc<AtomSet>>,
+ ) -> IncludedLocals {
+     let uri = crate::util::path_to_uri(path);
+     // An edit to the included file changes what the including files read.
+@@ -241,34 +434,64 @@ fn walk_included_file(
+         crate::type_engine::resolver::with_isolated_chain_cache(),
+     );
+ 
+-    let locals =
+-        crate::parser::with_parsed_program(&content, "include_locals", |program, content| {
+-            let flow = WalkFlow::default();
+-            let ctx = ForwardWalkCtx {
+-                loaders: loaders.loaders_at(0),
+-                resolved_class_cache: Some(&backend.resolved_class_cache),
+-                ..ForwardWalkCtx::new(
+-                    loaders.file_ctx_at(content, 0),
+-                    loaders.class_at(0),
+-                    u32::MAX,
+-                    &flow,
+-                )
+-            };
+-            let mut start = ScopeState::new();
+-            seed_superglobals(&mut start);
+-            for (name, types) in seed {
+-                start.seed(name, types.clone());
+-            }
+-            let mut scope = start.clone();
+-            let statements: Vec<&Statement<'_>> = program.statements.iter().collect();
+-            walk_top_level(&statements, &mut scope, &ctx);
+-            scope
+-                .locals
+-                .variables_changed_from(&start.locals)
+-                .into_iter()
+-                .filter(|(name, _)| !crate::scope_collector::AUTO_GLOBALS.contains(&name.as_str()))
+-                .map(|(name, types)| (*name, types.clone()))
+-                .collect::<Vec<_>>()
++    let left = crate::parser::with_parsed_program(&content, "include_locals", |program, content| {
++        let flow = WalkFlow::default();
++        let ctx = ForwardWalkCtx {
++            loaders: loaders.loaders_at(0),
++            resolved_class_cache: Some(&backend.resolved_class_cache),
++            ..ForwardWalkCtx::new(
++                loaders.file_ctx_at(content, 0),
++                loaders.class_at(0),
++                u32::MAX,
++                &flow,
++            )
++        };
++        let mut start = ScopeState::new();
++        seed_superglobals(&mut start);
++        for (name, types) in seed {
++            start.seed(name, types.clone());
++        }
++        let any_other = atom(ANY_OTHER);
++        let untouched = PhpType::int();
++        if named.is_some() {
++            start.seed(
++                &any_other,
++                vec![ResolvedType::from_type_string(untouched.clone())],
++            );
++        }
++        start.file_scope = included.map(|included| {
++            let mut included: std::collections::BTreeSet<Atom> = included.iter().copied().collect();
++            included.insert(file_atom(path));
++            Arc::new(FileScope { included })
+         });
+-    Some(Arc::new(locals))
++        let mut scope = start.clone();
++        let statements: Vec<&Statement<'_>> = program.statements.iter().collect();
++        walk_top_level(&statements, &mut scope, &ctx);
++        let locals = scope
++            .locals
++            .variables_changed_from(&start.locals)
++            .into_iter()
++            .filter(|(name, _)| {
++                !crate::scope_collector::AUTO_GLOBALS.contains(&name.as_str())
++                    && (named.is_none() || **name != any_other)
++            })
++            .map(|(name, types)| (*name, types.clone()))
++            .collect::<Vec<_>>();
++        Included {
++            locals,
++            files: scope
++                .file_scope
++                .iter()
++                .flat_map(|known| &known.included)
++                .copied()
++                .collect(),
++            any_other: named.is_some()
++                && scope
++                    .locals
++                    .get(&any_other)
++                    .is_none_or(|types| types.iter().any(|t| t.type_string != untouched)),
++            named,
++        }
++    });
++    Some(Arc::new(left))
+ }
+diff --git a/src/type_engine/variable/forward_walk/scope_state/merge.rs b/src/type_engine/variable/forward_walk/scope_state/merge.rs
+index 7206ceb..2579a49 100644
+--- a/src/type_engine/variable/forward_walk/scope_state/merge.rs
++++ b/src/type_engine/variable/forward_walk/scope_state/merge.rs
+@@ -7,7 +7,7 @@ use super::proofs::{
+     same_implied_narrowings,
+ };
+ use super::*;
+-use crate::type_engine::variable::forward_walk::is_synthetic_key;
++use crate::type_engine::variable::forward_walk::{FileScope, is_synthetic_key};
+ 
+ impl ScopeState {
+     /// Whether two scopes say the same thing about every name they hold.
+@@ -70,6 +70,7 @@ impl ScopeState {
+         self.unreachable == other.unreachable
+             && self.rebound_this == other.rebound_this
+             && self.without_this == other.without_this
++            && self.file_scope == other.file_scope
+             && self.ruled_out == other.ruled_out
+             && self.agrees_with(other, same_resolved_types, false)
+     }
+@@ -85,6 +86,7 @@ impl ScopeState {
+         self.unreachable == other.unreachable
+             && self.rebound_this == other.rebound_this
+             && self.without_this == other.without_this
++            && self.file_scope == other.file_scope
+             && self.ruled_out == other.ruled_out
+             && self.agrees_with(other, covered_resolved_types, true)
+     }
+@@ -155,6 +157,7 @@ impl ScopeState {
+             self.clone_from(other);
+             return;
+         }
++        FileScope::join(&mut self.file_scope, &other.file_scope);
+         self.join_native_bounds(other);
+         // Two paths that agree on everything join to what they already
+         // say.  This is the common shape for a loop or `switch` exit
+diff --git a/src/type_engine/variable/forward_walk/scope_state/mod.rs b/src/type_engine/variable/forward_walk/scope_state/mod.rs
+index 1fa3cfc..7537513 100644
+--- a/src/type_engine/variable/forward_walk/scope_state/mod.rs
++++ b/src/type_engine/variable/forward_walk/scope_state/mod.rs
+@@ -26,6 +26,7 @@ pub(crate) use trie::AtomTrie;
+ use crate::atom::{Atom, AtomMap, atom, existing_atom};
+ use crate::php_type::PhpType;
+ use crate::type_engine::call_resolution::static_writes::BodyStatics;
++use crate::type_engine::variable::forward_walk::FileScope;
+ use crate::types::ResolvedType;
+ 
+ // ─── Core data structures ───────────────────────────────────────────────────
+@@ -431,6 +432,11 @@ pub(crate) struct ScopeState {
+     /// class.  This tells the two apart, so a member read through `$this`
+     /// here has no class to be looked up on.
+     pub without_this: bool,
++
++    /// What is known of the program at the top level of a file, whose
++    /// variables are the global ones.  `None` in a function, and in a file
++    /// one includes.
++    pub file_scope: Option<std::sync::Arc<FileScope>>,
+ }
+ 
+ impl ScopeState {
+@@ -463,6 +469,7 @@ impl ScopeState {
+             unreachable: false,
+             rebound_this: false,
+             without_this: false,
++            file_scope: None,
+         }
+     }
  

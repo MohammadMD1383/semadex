@@ -106,6 +106,8 @@ pub(crate) struct Inferrer<'db> {
     /// Locals whose type is the compiler's for certain: written, or the
     /// type of an initializer that is (see `examinable`).
     pub(super) certain_locals: FxHashSet<LocalId>,
+    /// semadex: those of whose type at least the class is certain.
+    pub(super) one_class_locals: FxHashSet<LocalId>,
     /// semadex: where the expression being inferred starts.
     pub(super) at: u32,
     /// semadex: what the value of the lambda inferred next must be.
@@ -185,6 +187,7 @@ impl<'db> Inferrer<'db> {
             probe: None,
             return_targets: Vec::new(),
             certain_locals: FxHashSet::default(),
+            one_class_locals: FxHashSet::default(),
             at: u32::MAX,
             lambda_requirement: None,
             uncertain_calls: FxHashSet::default(),
@@ -1701,6 +1704,9 @@ impl<'db> Inferrer<'db> {
             .unwrap_or(Ty::Unknown);
         let certain = written.is_some()
             || initializer_of(node).is_some_and(|initializer| self.examinable(initializer));
+        let is_one_class = !certain
+            && matches!(value_type, Ty::Class(_))
+            && initializer_of(node).is_some_and(|initializer| self.class_examinable(initializer));
         for child in named_children(node) {
             match child.kind() {
                 "variable_declaration" => {
@@ -1710,6 +1716,9 @@ impl<'db> Inferrer<'db> {
                         let local = self.declare_node(name, value_type.clone(), kind);
                         if certain {
                             self.mark_certain_if_known(local, &value_type);
+                        }
+                        if is_one_class {
+                            self.one_class_locals.insert(local);
                         }
                         // `var x: String? = "a"`: as after `x = "a"`.
                         if let (LocalKind::Variable, Some(_), Some(initialized)) =
