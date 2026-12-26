@@ -574,6 +574,23 @@ fn methods_are_pulled_up() {
     assert!(why.contains("uses `side`, which not every implementor of `Shape` has"), "{why}");
 }
 
+#[test]
+fn a_build_script_keeps_its_main() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"built\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n"),
+        ("build.rs", "fn main() {\n    helper();\n}\nfn helper() {}\n"),
+        ("src/lib.rs", ""),
+    ]);
+    let mut p = e.place("build.rs", "main", 1);
+    p["newName"] = json!("go");
+    let a = e.answer("textDocument/rename", p);
+    assert!(a["error"]["message"].as_str().unwrap_or("").starts_with("Cannot rename `main`"), "{a}");
+    let mut p = e.place("build.rs", "helper", 1);
+    p["newName"] = json!("help");
+    let r = e.ask("textDocument/rename", p);
+    assert_eq!(e.edited(&r, "build.rs"), "fn main() {\n    help();\n}\nfn help() {}\n");
+}
+
 /// The kernel has to allow it: `sysctl kernel.perf_event_paranoid=2`.
 #[cfg(target_os = "linux")]
 #[test]
@@ -606,7 +623,14 @@ fn a_profile_names_what_takes_the_time() {
 #[test]
 fn unused_code_and_affected_tests_are_found() {
     let mut e = Engine::on(&[
-        ("Cargo.toml", "[package]\nname = \"used\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n[features]\nextra = []\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"used\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n[features]\nextra = []\n[dependencies]\nidle-one = { path = \"idle\" }\nbusy = { path = \"busy\", package = \"busy-one\" }\n",
+        ),
+        ("idle/Cargo.toml", "[package]\nname = \"idle-one\"\nversion = \"0.1.0\"\npublish = false\n"),
+        ("idle/src/lib.rs", ""),
+        ("busy/Cargo.toml", "[package]\nname = \"busy-one\"\nversion = \"0.1.0\"\npublish = false\n"),
+        ("busy/src/lib.rs", ""),
         (
             "src/lib.rs",
             "mod shape;\n#[cfg(test)]\nmod helpers;\npub use shape::{Shape, Square as Tile};\n\npub fn total(all: &[&dyn Shape]) -> u32 {\n    \
@@ -619,7 +643,7 @@ fn unused_code_and_affected_tests_are_found() {
             "pub trait Shape {\n    fn area(&self) -> u32;\n    fn name(&self) -> String {\n        String::new()\n    }\n}\npub struct Square(pub u32);\n\
              impl Shape for Square {\n    fn area(&self) -> u32 {\n        self.0 * self.0\n    }\n}\n",
         ),
-        ("src/main.rs", "fn main() {\n    println!(\"{}\", used::total(&[&used::Tile(2)]));\n}\n"),
+        ("src/main.rs", "fn main() {\n    use busy as _;\n    println!(\"{}\", used::total(&[&used::Tile(2)]));\n}\n"),
         (
             "tests/starts.rs",
             "#[test]\nfn starts() {\n    assert!(std::process::Command::new(env!(\"CARGO_BIN_EXE_used\")).status().unwrap().success());\n}\n",
@@ -637,6 +661,7 @@ fn unused_code_and_affected_tests_are_found() {
         (vec!["forgotten".into(), "inner".into(), "Shape::name".into()], vec!["for_tests".into()]),
         "{a}"
     );
+    assert_eq!(a["dependencies"], json!([{"file": "Cargo.toml", "line": 9, "name": "idle-one", "for_features": false}]), "{a}");
     assert_eq!(a["not_built"], 1, "nothing is said about a feature that is off: {a}");
     let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap().status.success());
     git(&["init", "-q"]);

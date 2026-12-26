@@ -166,7 +166,8 @@ Exports of CommonJS files are not counted in `unused`, only the files.
   app keeps its `$lib` imports.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
+  take an object apart where it is received, inline a variable or function, move declarations to another file (`import` and `export`, or CommonJS with
+  `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
@@ -337,7 +338,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   and through programs that a test starts.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
-  items it leaves out because a line with their name could not be followed.
+  items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
+  that neither the code of their package nor a macro mentions. `run outdated` lists crates with a newer version.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a

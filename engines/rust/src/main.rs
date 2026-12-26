@@ -368,6 +368,15 @@ impl Engine {
             "semadex/task" => return shape::run(self, &p),
             _ => {}
         }
+        // ridx knows this of programs, not of build scripts.
+        if matches!(method, "textDocument/rename" | "textDocument/prepareRename")
+            && let Ok(f) = Self::file_of(&p)
+            && f.file_name().is_some_and(|n| n == "build.rs")
+            && let Ok(content) = self.content(&f)
+            && text::word_at(&content, name_start(&content, &p["position"])) == "main"
+        {
+            return Err(failure("Cannot rename `main`: Cargo starts the build script there"));
+        }
         let ridx = self.ridx()?;
         self.prepare(ridx, method, &p)?;
         let mut p = p;

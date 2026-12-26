@@ -14,6 +14,7 @@ mod members;
 mod moving;
 pub use moving::package;
 mod project;
+mod requires;
 mod rewrite;
 mod scope;
 mod types;
