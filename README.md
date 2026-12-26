@@ -257,7 +257,7 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
   Composer; each script in `composer.json` is a task too.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
-  changed since then. It needs PCOV or Xdebug.
+  changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
 - `run profile bin/import.php` or `run profile vendor/bin/phpunit` runs it and tells which functions and
   lines take the time. It needs Xdebug 3.
 - `run api-diff vendor/name:3.0` compares the installed version of a package with another one, tells
@@ -286,7 +286,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - "Encapsulate" on a public property makes it private and turns every use into a call of a new getter or
   setter. What reads all public properties at once, such as `json_encode`, no longer sees it.
 - "Inline all calls" refuses when a call on a value of unknown type, or by a computed name, may
-  reach the method too. Extracting a call can change the order of calls inside one statement.
+  reach the method too. "Extract variable" refuses where a call would run before another one that
+  now runs first, unless neither can notice; it names the one to extract first.
 - `debug` needs Xdebug 3 in the PHP that runs, and works with scripts, PHPUnit, Composer scripts and
   `php -S`. Without breakpoints it stops where an exception is thrown that no `try` around it
   catches. `debug pause` needs Linux and Xdebug 3.5.
@@ -295,7 +296,6 @@ Known gaps:
 
 - No framework support yet. Calls through a Laravel facade or container are mostly not checked,
   and a few get false errors.
-- Values that arrive through a closure or a mock can have the wrong type.
 
 ## Go
 
