@@ -32,6 +32,7 @@ mod profile;
 mod projects;
 mod refactor;
 mod renamed;
+mod search;
 mod siblings;
 mod sources;
 mod syntax;
@@ -303,8 +304,7 @@ impl Engine {
         }
         match method {
             "workspace/symbol" => {
-                self.load_projects_with(p["query"].as_str().unwrap_or(""), false);
-                Some(outline::search(self, p))
+                Some(search::answer(self, p))
             }
             "textDocument/definition" => {
                 let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
@@ -468,6 +468,16 @@ impl Engine {
             return;
         }
         self.load(|projects| projects.mentioning(self.root(), word, whole, true));
+    }
+
+    /// Loads a project if none is.
+    pub fn load_any(&self) {
+        self.load(|projects| projects.largest(self.root()).into_iter().collect());
+    }
+
+    /// Names in the files here that have these words in this order.
+    pub fn names_like(&self, words: &[String]) -> Vec<String> {
+        self.projects.lock().unwrap().names_like(self.root(), words)
     }
 
     /// Loads the projects of some files.

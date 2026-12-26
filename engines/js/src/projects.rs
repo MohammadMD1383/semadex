@@ -235,6 +235,34 @@ impl Projects {
         out
     }
 
+    /// A file of the largest project, if none is loaded. It knows the libraries.
+    pub fn largest(&mut self, root: &Path) -> Option<PathBuf> {
+        self.known(root);
+        if !self.loaded.is_empty() {
+            return None;
+        }
+        let mut sizes: HashMap<&PathBuf, (usize, &PathBuf)> = HashMap::new();
+        for (f, owners) in self.files.iter().flatten() {
+            for o in owners {
+                let (n, first) = sizes.entry(o).or_insert((0, f));
+                *n += 1;
+                *first = f.min(first);
+            }
+        }
+        sizes.into_iter().max_by_key(|(o, (n, _))| (*n, std::cmp::Reverse(*o))).map(|(_, (_, f))| f.clone())
+    }
+
+    /// Names in the source files that have these words in this order.
+    pub fn names_like(&mut self, root: &Path, words: &[String]) -> Vec<String> {
+        self.known(root);
+        let mut out = std::collections::BTreeSet::new();
+        for text in self.files.iter().flat_map(HashMap::keys).filter_map(|f| std::fs::read_to_string(f).ok()) {
+            let names = text.split(|c: char| !text::is_name_char(c)).filter(|n| !n.is_empty() && n.len() < 100);
+            out.extend(names.filter(|n| !out.contains(*n) && crate::search::has_words(n, words)).map(str::to_owned).collect::<Vec<_>>());
+        }
+        out.into_iter().take(50).collect()
+    }
+
     /// Files of projects that are not loaded yet and that know the export `word` by another name.
     pub fn by_other_names(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
         // A key that no name can have.
