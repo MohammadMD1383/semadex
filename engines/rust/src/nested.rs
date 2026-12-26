@@ -86,7 +86,7 @@ impl Nested {
 }
 
 /// Where `name` stands as a whole word.
-fn words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub fn words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     text.match_indices(name)
         .map(|(i, _)| i)
         .filter(move |i| !text[..*i].ends_with(text::is_name_char) && !text[i + name.len()..].starts_with(text::is_name_char))
@@ -103,16 +103,16 @@ fn declares(text: &str, accept: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-fn uri_of(l: &Value) -> &Value {
+pub fn uri_of(l: &Value) -> &Value {
     if l["targetUri"].is_string() { &l["targetUri"] } else { &l["uri"] }
 }
 
-fn start_of(l: &Value) -> &Value {
+pub fn start_of(l: &Value) -> &Value {
     let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
     &r["start"]
 }
 
-fn first(v: &Value) -> &Value {
+pub fn first(v: &Value) -> &Value {
     if v.is_array() { &v[0] } else { v }
 }
 
@@ -373,7 +373,7 @@ impl Engine {
 }
 
 /// Adds what is not there yet, told apart by `key`.
-fn add(to: &mut Value, more: Value, key: impl Fn(&Value) -> Value) {
+pub fn add(to: &mut Value, more: Value, key: impl Fn(&Value) -> Value) {
     if !to.is_array() {
         *to = if to.is_object() { json!([to.take()]) } else { json!([]) };
     }
@@ -401,7 +401,7 @@ pub fn document_changes(edit: &Value) -> Vec<Value> {
     all.map(|(uri, edits)| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits})).collect()
 }
 
-fn merge_edits(to: &mut Value, more: &Value) {
+pub fn merge_edits(to: &mut Value, more: &Value) {
     let mut all = document_changes(to);
     for m in document_changes(more) {
         if all.contains(&m) {

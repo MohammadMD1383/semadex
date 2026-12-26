@@ -829,3 +829,62 @@ fn a_manifest_is_checked_and_its_features_renamed() {
     e.write("Cargo.toml", good);
     assert!(of(&mut e, "src/lib.rs").is_empty());
 }
+
+#[test]
+fn every_build_of_a_project_is_covered() {
+    let manifest = "[package]\nname = \"port\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nwin = []\n";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", manifest),
+        (
+            "src/lib.rs",
+            "#[cfg(feature = \"win\")]\n#[path = \"win.rs\"]\nmod sys;\n#[cfg(not(feature = \"win\"))]\n#[path = \"nix.rs\"]\nmod sys;\nuse std::fmt::Debug;\npub struct Handle {\n    pub raw: u32,\n}\nimpl Handle {\n    pub fn close(&self) -> u32 {\n        self.raw\n    }\n}\npub fn open() -> u32 {\n    sys::start(&Handle { raw: 1 })\n}\n#[cfg(feature = \"win\")]\npub fn more(h: &Handle) -> impl Debug {\n    h.close()\n}\n",
+        ),
+        ("src/nix.rs", "use crate::Handle;\npub fn start(h: &Handle) -> u32 {\n    h.close()\n}\n"),
+        ("src/win.rs", "use crate::Handle;\n// close it\npub fn start(h: &Handle) -> u32 {\n    h.close() + 1\n}\n"),
+    ]);
+    // One build: what it leaves out is told.
+    let mut close = e.place("src/lib.rs", "close(", 0);
+    close["context"] = json!({"includeDeclaration": false});
+    let id = e.next;
+    e.next += 1;
+    e.send(json!({"id": id, "method": "textDocument/references", "params": close}));
+    let mut note = String::new();
+    loop {
+        let m = e.read();
+        if m["method"] == json!("semadex/note") {
+            note = m["params"]["message"].as_str().unwrap().to_owned();
+        } else if m["id"] == json!(id) {
+            assert_eq!(e.lines(&m["result"]), ["src/nix.rs:3"]);
+            break;
+        }
+    }
+    assert!(note.contains("not covered: src/lib.rs:21, src/win.rs:4. To"), "{note}");
+    let all = e.problems("src/lib.rs");
+    assert!(all.iter().any(|p| p.contains("unused import")), "{all:?}");
+
+    // Two builds.
+    e.write("Cargo.toml", &format!("{manifest}\n[package.metadata.semadex]\nbuilds = [{{ features = \"all\" }}]\n"));
+    let found = e.ask("textDocument/references", close);
+    assert_eq!(e.lines(&found), ["src/lib.rs:21", "src/nix.rs:3", "src/win.rs:4"]);
+    let place = e.place("src/win.rs", "close() +", 0);
+    let to = e.ask("textDocument/definition", place);
+    assert_eq!(e.lines(&to), ["src/lib.rs:12"]);
+    // The twin of a function is renamed with it, because the same call means both.
+    let mut start = e.place("src/nix.rs", "start(", 0);
+    start["newName"] = json!("begin");
+    let edit = e.ask("textDocument/rename", start);
+    for (f, new) in [("src/nix.rs", "fn begin("), ("src/win.rs", "fn begin("), ("src/lib.rs", "sys::begin(")] {
+        assert!(e.edited(&edit, f).contains(new), "{f}: {edit}");
+    }
+    let win = e.text("src/win.rs").replace("+ 1", "+ h.gone");
+    e.write("src/win.rs", &win);
+    let all = e.problems("src/win.rs");
+    assert!(
+        all.len() == 1 && all[0].starts_with("4 1 no field `gone`") && all[0].contains("in the build with `--all-features`"),
+        "{all:?}"
+    );
+    // What only one build needs is no unused import.
+    e.write("src/win.rs", &win.replace("+ h.gone", "+ 1"));
+    let all = e.problems("src/lib.rs");
+    assert!(all.len() == 1 && all[0].contains("another build of the project does use it"), "{all:?}");
+}

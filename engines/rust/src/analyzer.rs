@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const IDLE: Duration = Duration::from_secs(90);
+pub const IDLE: Duration = Duration::from_secs(90);
 const LOAD: Duration = Duration::from_secs(50);
 const LIMIT: Duration = Duration::from_secs(45);
 

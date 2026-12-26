@@ -26,6 +26,9 @@ pub struct Settings {
     pub target: Option<String>,
 }
 
+/// Code whose use depends on what is compiled along with it.
+const UNUSED: [&str; 4] = ["unused_imports", "dead_code", "unused_variables", "unused_macros"];
+
 impl Settings {
     fn read(v: &Value) -> Settings {
         Settings {
@@ -38,6 +41,21 @@ impl Settings {
 
     pub fn is_default(&self) -> bool {
         *self == Settings::default()
+    }
+
+    /// As it is told to people.
+    pub fn shown(&self) -> String {
+        if self.is_default() { "the default build".into() } else { format!("the build with `{}`", self.flags().join(" ")) }
+    }
+
+    /// What keeps `rustc` in the folder `at` from compiling for this platform.
+    pub fn missing(&self, at: &Path, rustc: Command) -> Option<String> {
+        let target = self.target.as_ref()?;
+        let mut rustc = rustc;
+        let o = rustc.args(["--print", "target-libdir", "--target", target]).current_dir(at).stderr(Stdio::null()).output().ok()?;
+        let there = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+        // Cargo knows more about a platform that is described by a file.
+        (o.status.success() && !Path::new(&there).is_dir()).then(|| format!("the standard library for {target} is not installed"))
     }
 
     /// The flags that cargo and ridx share.
@@ -114,6 +132,8 @@ pub struct Report {
     nightly: HashSet<PathBuf>,
     /// What keeps Cargo from compiling anything, with its place.
     pub stopped: Option<(PathBuf, String)>,
+    /// What it doesn't cover, in words.
+    pub gaps: Vec<String>,
 }
 
 impl Report {
@@ -131,6 +151,51 @@ impl Report {
         };
         let sets = [(&self.broken, Coverage::Checked), (&self.blocked, Coverage::Blocked), (&self.nightly, Coverage::Nightly)];
         sets.iter().filter_map(|(s, c)| Some((depth(s)?, *c))).max_by_key(|(d, _)| *d).map_or(Coverage::Unlinked, |(_, c)| c)
+    }
+
+    /// Adds what another build of the project has to say.
+    fn join(&mut self, build: &Settings, other: Report) {
+        for (file, l) in other.problems {
+            let of_file = self.problems.entry(file).or_default();
+            for mut p in l {
+                let twin = of_file
+                    .iter_mut()
+                    .find(|o| o.lsp["range"] == p.lsp["range"] && o.lsp["code"] == p.lsp["code"] && same(&o.head, &p.head));
+                if let Some(o) = twin {
+                    o.times += p.times;
+                    continue;
+                }
+                let m = p.lsp["message"].as_str().unwrap_or("").to_owned();
+                p.lsp["message"] = json!(format!("{m}\nnote: in {}", build.shown()));
+                of_file.push(p);
+            }
+        }
+        for (f, n) in other.compiled {
+            *self.compiled.entry(f).or_default() += n;
+        }
+        self.gaps.extend(other.gaps.iter().map(|g| format!("{}: {g}", build.shown())));
+        self.broken.extend(other.broken);
+        self.blocked.extend(other.blocked);
+        self.nightly.extend(other.nightly);
+    }
+
+    /// Takes back what suggests to remove code that another target or build uses.
+    fn mind_other_uses(&mut self, whose: &str) {
+        for (file, problems) in &mut self.problems {
+            for p in problems.iter_mut().filter(|p| UNUSED.contains(&p.lsp["code"].as_str().unwrap_or(""))) {
+                let m = p.lsp["message"].as_str().unwrap_or("").to_owned();
+                let note = match self.compiled.get(file) {
+                    _ if m.contains(" does use it") => continue,
+                    Some(n) if p.times < *n => format!("\nnote: another {whose} does use it"),
+                    // With errors around, some target may use it in code the compiler did not get to.
+                    None => String::new(),
+                    _ => continue,
+                };
+                // The compiler sees one target at a time; its suggestion would break the others.
+                p.fixes.clear();
+                p.lsp["message"] = json!(m.split("\nhelp: ").next().unwrap_or("").to_owned() + &note);
+            }
+        }
     }
 
     /// Errors that another report doesn't have. Lines move, so they are told apart by their words.
@@ -184,6 +249,7 @@ impl Report {
             blocked: set(self.blocked),
             nightly: set(self.nightly),
             stopped: self.stopped.map(|(f, why)| (path(f), why)),
+            gaps: self.gaps,
         }
     }
 
@@ -549,12 +615,47 @@ impl Workspace {
         self.metadata().map(|m| settings_in(&m, &self.root)).unwrap_or_default()
     }
 
+    /// Further platforms and sets of features that the project is built for.
+    pub fn builds(&self) -> Vec<Settings> {
+        self.metadata().map(|m| builds_in(&m, &self.root)).unwrap_or_default()
+    }
+
     fn run(&self) -> Result<Report, Value> {
         let meta = match self.metadata() {
             Ok(m) => m,
             Err(e) => return Report::default().stopped_by(&e, &self.root, &Value::Null),
         };
-        let mut c = self.check_command(&meta, &self.root);
+        self.every_build(&meta, |settings| self.run_one(&meta, settings))
+    }
+
+    /// What all builds have to say. The first one has to work.
+    pub fn every_build(&self, meta: &Value, run: impl Fn(&Settings) -> Result<Report, Value>) -> Result<Report, Value> {
+        let mut all = run(&settings_in(meta, &self.root))?;
+        let others = builds_in(meta, &self.root);
+        if all.stopped.is_some() || others.is_empty() {
+            return Ok(all);
+        }
+        for b in &others {
+            let gap = |why: &str| format!("{} was not checked: {why}", b.shown());
+            if let Some(why) = b.missing(&self.root, command("rustc")) {
+                let target = b.target.as_deref().unwrap_or("");
+                all.gaps.push(gap(&format!("{why}; `rustup target add {target}` in the project's folder adds it")));
+                continue;
+            }
+            match run(b) {
+                Ok(r) => match &r.stopped {
+                    Some((_, why)) => all.gaps.push(gap(why)),
+                    None => all.join(b, r),
+                },
+                Err(e) => all.gaps.push(gap(e["message"].as_str().unwrap_or("cargo failed"))),
+            }
+        }
+        all.mind_other_uses("build of the project");
+        Ok(all)
+    }
+
+    fn run_one(&self, meta: &Value, settings: &Settings) -> Result<Report, Value> {
+        let mut c = self.check_command(settings, &self.root);
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| failure(format!("could not run cargo: {e}")))?;
         let mut err = child.stderr.take().expect("piped");
@@ -568,15 +669,13 @@ impl Workspace {
         lines.for_each(|l| r.line(&l));
         let status = child.wait().map_err(failure)?;
         let stderr = stderr.join().unwrap_or_default();
-        r.finish(&meta, status.success(), &stderr)
+        r.finish(meta, status.success(), &stderr)
     }
 
     /// `cargo check` of everything, in the workspace's folder or a copy of it.
-    pub fn check_command(&self, meta: &Value, at: &Path) -> Command {
+    pub fn check_command(&self, settings: &Settings, at: &Path) -> Command {
         let mut c = command("cargo");
-        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"])
-            .args(settings_in(meta, &self.root).flags())
-            .current_dir(at);
+        c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"]).args(settings.flags()).current_dir(at);
         if available_memory() < 2500 {
             c.arg("--jobs=1");
         }
@@ -602,15 +701,31 @@ pub fn read_report<'a>(
     r.finish(meta, success, stderr)
 }
 
-fn settings_in(meta: &Value, root: &Path) -> Settings {
+/// What `Cargo.toml` tells semadex.
+fn told<'a>(meta: &'a Value, root: &Path) -> &'a Value {
     let own = &meta["metadata"]["semadex"];
     if own.is_object() {
-        return Settings::read(own);
+        return own;
     }
     let manifest = root.join("Cargo.toml");
     let package =
         meta["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(|m| Path::new(m) == manifest));
-    package.map(|p| Settings::read(&p["metadata"]["semadex"])).unwrap_or_default()
+    package.map_or(&Value::Null, |p| &p["metadata"]["semadex"])
+}
+
+fn settings_in(meta: &Value, root: &Path) -> Settings {
+    Settings::read(told(meta, root))
+}
+
+fn builds_in(meta: &Value, root: &Path) -> Vec<Settings> {
+    let main = settings_in(meta, root);
+    let mut out: Vec<Settings> = Vec::new();
+    for b in told(meta, root)["builds"].as_array().into_iter().flatten().map(Settings::read) {
+        if b != main && !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    out
 }
 
 /// What cargo printed about its own failure, without the progress before it.
@@ -812,21 +927,11 @@ impl Collector<'_> {
                 }
             }
         }
-        let compiled = &r.compiled;
-        for (file, problems) in &mut r.problems {
-            for p in problems.iter_mut().filter(|p| ["unused_imports", "dead_code"].contains(&p.lsp["code"].as_str().unwrap_or(""))) {
-                let note = match compiled.get(file) {
-                    Some(n) if p.times < *n => "\nnote: another target of this crate, such as its tests, does use it",
-                    // With errors around, some target may use it in code the compiler did not get to.
-                    None => "",
-                    _ => continue,
-                };
-                // The compiler sees one target at a time; its suggestion would break the others.
-                p.fixes.clear();
-                let m = p.lsp["message"].as_str().unwrap_or("").split("\nhelp: ").next().unwrap_or("").to_owned();
-                p.lsp["message"] = json!(m + note);
-            }
+        // The reason stands in no file.
+        for l in stderr.lines().filter_map(|l| l.strip_prefix("error: failed to run custom build command for ")) {
+            r.gaps.push(format!("not checked is what needs {}, whose build script failed", l.replace('`', "").trim()));
         }
+        r.mind_other_uses("target of this crate, such as its tests,");
         Ok(self.report)
     }
 }

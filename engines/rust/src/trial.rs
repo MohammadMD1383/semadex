@@ -5,6 +5,7 @@
 //! them, and shares everything else with it, so mostly only the changed crates are compiled.
 
 use crate::cargo::{self, Report, Workspace};
+use crate::child::failure;
 use crate::coverage::finish;
 use crate::text;
 use serde_json::{Value, json};
@@ -154,14 +155,17 @@ fn run(w: &Workspace, root: &Path, texts: &Texts, end: Instant) -> Result<Report
     mirror.fill(texts).map_err(|e| format!("the project could not be mirrored: {e}"))?;
 
     let there = place.join(w.root.strip_prefix(base).unwrap_or(Path::new("")));
-    let mut c = w.check_command(&meta, &there);
-    c.env("RUSTC_WORKSPACE_WRAPPER", WRAPPER).env("CARGO_TARGET_DIR", &target).env("GIT_OPTIONAL_LOCKS", "0");
-    let (ok, out, err) = finish(c, end).map_err(|_| "compiling it takes too long".to_owned())?;
     let mut c = cargo::command("cargo");
     c.args(["metadata", "--no-deps", "--format-version=1"]).current_dir(&there);
-    let (_, meta, _) = finish(c, end).map_err(said)?;
-    let meta = serde_json::from_str(&meta).unwrap_or(Value::Null);
-    let r = cargo::read_report(&there, &meta, out.lines(), ok, &err).map_err(said)?;
+    let (_, mirrored, _) = finish(c, end).map_err(said)?;
+    let mirrored = serde_json::from_str(&mirrored).unwrap_or(Value::Null);
+    let one = |settings: &cargo::Settings| {
+        let mut c = w.check_command(settings, &there);
+        c.env("RUSTC_WORKSPACE_WRAPPER", WRAPPER).env("CARGO_TARGET_DIR", &target).env("GIT_OPTIONAL_LOCKS", "0");
+        let (ok, out, err) = finish(c, end).map_err(|_| failure("compiling it takes too long"))?;
+        cargo::read_report(&there, &mirrored, out.lines(), ok, &err)
+    };
+    let r = w.every_build(&meta, one).map_err(said)?;
     if let Some((_, why)) = &r.stopped {
         return Err(why.clone());
     }

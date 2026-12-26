@@ -415,19 +415,28 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
   has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
-- To index other features or another target, put this into `Cargo.toml`:
+- Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
+  them, usages and definitions come from all of them, and a rename changes them together:
 
   ```toml
   [workspace.metadata.semadex]    # or package.metadata.semadex
   features = "all"                # or a list
   no-default-features = false
-  target = "wasm32-unknown-unknown"
+  target = "x86_64-unknown-linux-gnu"
+  builds = [                      # besides the one above
+    { target = "x86_64-pc-windows-gnu" },
+    { features = "all" },
+  ]
   ```
+
+  Each build has an index of its own in `target`, which takes as long as the first one. For another platform,
+  `rustup target add` is needed once for the project's toolchain and once with `--toolchain 1.100.0`; answers say
+  which one is missing. Without `builds`, usages and renames name the places in code that is left out.
 
 Known gaps:
 
-- One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
-  refuses when the name is mentioned there.
+- Refactorings other than a rename see one set of features and one platform. They are compiled for all `builds` before
+  they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
 - The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program

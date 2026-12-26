@@ -15,6 +15,7 @@ mod debug;
 mod graph;
 mod manifest;
 
+mod builds;
 mod moving;
 mod nested;
 mod profile;
@@ -27,7 +28,7 @@ use analyzer::Analyzer;
 use cargo::{Coverage, Problem, Report, Workspace};
 use child::{Answer, Server, failure, read, write};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,6 +77,13 @@ struct Engine {
     owners: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     analyzer: Mutex<Analyzer>,
     nested: nested::Nested,
+    builds: builds::Builds,
+    /// Taken by the build whose index is made.
+    turn: Mutex<()>,
+    /// What `rustc` says about each platform.
+    platforms: Mutex<HashMap<String, Arc<HashSet<String>>>>,
+    /// How the core introduced itself.
+    params: OnceLock<Value>,
     /// The last change that was compiled before it was made, with what it leads to.
     tried: Mutex<Option<(trial::Texts, Report)>>,
     /// The warning that the main workspace could not be indexed.
@@ -106,6 +114,10 @@ fn main() {
         workspaces: Default::default(),
         owners: Default::default(),
         nested: Default::default(),
+        builds: Default::default(),
+        turn: Default::default(),
+        platforms: Default::default(),
+        params: OnceLock::new(),
         tried: Default::default(),
         unindexed: Default::default(),
     });
@@ -117,6 +129,7 @@ fn main() {
             if let Ok(mut a) = idle.analyzer.try_lock() {
                 a.stop_idle();
             }
+            idle.builds.stop(true);
         }
     });
     let mut input = std::io::stdin().lock();
@@ -180,6 +193,7 @@ impl Engine {
         if let Some(r) = self.ridx.get() {
             r.stop();
         }
+        self.builds.stop(false);
     }
 
     fn initialize(&self, mut params: Value) -> Answer {
@@ -189,12 +203,6 @@ impl Engine {
                 "the Rust plugin reads compiler data of Rust {TOOLCHAIN}, which is not installed. Your project keeps its own \
                  toolchain; this one is only added: rustup toolchain install {TOOLCHAIN} --profile minimal --component rust-src"
             )));
-        }
-        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
-        // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
-        c.arg("lsp").current_dir(&root).env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
-        if cargo::is_nightly(&root) {
-            c.env("RUSTC_BOOTSTRAP", "1");
         }
         let (core, loading) = (self.core.clone(), self.loading.clone());
         let hear = move |method: &str, p: &Value| {
@@ -209,9 +217,9 @@ impl Engine {
             let m = json!({"jsonrpc": "2.0", "method": method, "params": params});
             let _ = write(&mut *core.lock().unwrap_or_else(|e| e.into_inner()), &m);
         };
-        let server =
-            Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))?;
+        let server = self.start_ridx(&root, "ridx", hear)?;
         params["initializationOptions"] = json!({"checkOnSave": false, "lowMemory": cargo::available_memory() < 2500});
+        let _ = self.params.set(params.clone());
         let mut answer = server.request("initialize", params, LIMIT)?;
         let caps = &mut answer["capabilities"];
         caps["diagnosticProvider"] = json!({"interFileDependencies": true, "workspaceDiagnostics": true});
@@ -226,6 +234,23 @@ impl Engine {
         Ok(answer)
     }
 
+    /// A server that answers from the index in the folder `index` of `target`.
+    fn start_ridx(&self, root: &Path, index: &str, hear: impl Fn(&str, &Value) + Send + 'static) -> Result<Server, Value> {
+        let mut c = self.ridx_command(root, index);
+        // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
+        c.arg("lsp").env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
+        Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))
+    }
+
+    fn ridx_command(&self, root: &Path, index: &str) -> Command {
+        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        c.current_dir(root).env("RIDX_INDEX_NAME", index);
+        if cargo::is_nightly(root) {
+            c.env("RUSTC_BOOTSTRAP", "1");
+        }
+        c
+    }
+
     /// Builds the first index, or brings the one on disk up to date, while the core waits.
     fn load(self: &Arc<Self>) {
         self.progress(json!({"kind": "begin", "title": "Indexing"}));
@@ -238,7 +263,7 @@ impl Engine {
                 // ridx keeps to the features its index was made with, so other ones are chosen here.
                 let settings = Workspace::new(e.root().to_owned()).settings();
                 if !settings.is_default() {
-                    let _ = e.index(e.root(), &settings.flags());
+                    let _ = e.index(e.root(), &settings.flags(), "ridx");
                 }
             }
             ridx.notify("initialized", json!({}));
@@ -248,22 +273,14 @@ impl Engine {
             }
             e.loading.store(false, Ordering::SeqCst);
             e.progress(json!({"kind": "end"}));
+            e.wake_builds();
         });
     }
 
-    fn index(&self, root: &Path, flags: &[String]) -> std::io::Result<std::process::ExitStatus> {
-        let mut c: Command = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
-        if cargo::is_nightly(root) {
-            c.env("RUSTC_BOOTSTRAP", "1");
-        }
+    fn index(&self, root: &Path, flags: &[String], name: &str) -> std::io::Result<std::process::ExitStatus> {
+        let mut c = self.ridx_command(root, name);
         // stdout belongs to the core.
-        c.arg("index")
-            .arg(root)
-            .args(flags)
-            .current_dir(root)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+        c.arg("index").arg(root).args(flags).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
     }
 
     /// Waits until a workspace has an index.
@@ -320,6 +337,7 @@ impl Engine {
         }
         if !only_ours {
             ridx.notify(method, p.clone());
+            self.builds.notify(method, p);
         }
     }
 
@@ -365,7 +383,7 @@ impl Engine {
         Ok(())
     }
 
-    fn asked(&self, method: &str, p: Value) -> Answer {
+    fn asked(self: &Arc<Self>, method: &str, p: Value) -> Answer {
         match method {
             "initialize" => return self.initialize(p),
             "shutdown" => return Ok(Value::Null),
@@ -408,12 +426,13 @@ impl Engine {
         if method == "workspace/symbol" && !name.is_empty() {
             self.load_declaring(ridx, |n| n.to_lowercase() == name);
         }
-        let mut a = ridx.request(method, p.clone(), LIMIT)?;
+        let mut a = self.ask_builds(ridx, method, &p)?;
         if method == "workspace/symbol" && !name.is_empty() && a.as_array().is_none_or(Vec::is_empty) {
             self.load_declaring(ridx, |n| n.to_lowercase().contains(&name));
-            a = ridx.request(method, p.clone(), LIMIT)?;
+            a = self.ask_builds(ridx, method, &p)?;
         }
         self.complete(ridx, method, &p, &mut a)?;
+        self.note_uncompiled(method, &p, &a);
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
@@ -498,7 +517,9 @@ impl Engine {
 
     fn report(&self, w: &Workspace) -> Result<Arc<Report>, Value> {
         self.look_at_index();
-        w.check(self.generation())
+        let r = w.check(self.generation())?;
+        r.gaps.iter().for_each(|g| self.left_out(g));
+        Ok(r)
     }
 
     fn file_of(p: &Value) -> Result<PathBuf, Value> {
@@ -562,6 +583,7 @@ impl Engine {
         let changed: Vec<PathBuf> = changed.collect();
         if changed.iter().any(|f| f.file_name().is_some_and(|n| n == "Cargo.toml")) {
             self.owners.lock().unwrap().clear();
+            self.builds.forget();
         }
         self.note_changes(&changed);
         if let Ok(a) = self.analyzer.lock() {
@@ -574,6 +596,7 @@ impl Engine {
         let changes: Vec<Value> = files.iter().map(|f| json!({"uri": text::uri(f), "type": 2})).collect();
         let changes = json!({"changes": changes});
         self.files_changed(&changes);
+        self.builds.notify("workspace/didChangeWatchedFiles", &changes);
         self.ridx()?.notify("workspace/didChangeWatchedFiles", changes);
         let Some(new) = w.new_errors(self.generation())? else { return Ok(None) };
         let line = |f: &Path, d: &Value| {
@@ -620,7 +643,7 @@ impl Engine {
         std::fs::read_to_string(f).map_err(|e| failure(format!("{}: {e}", f.display())))
     }
 
-    fn actions(&self, p: &Value) -> Answer {
+    fn actions(self: &Arc<Self>, p: &Value) -> Answer {
         let ridx = self.ridx()?;
         let only: Vec<&str> = p["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let file = Self::file_of(p)?;
@@ -744,7 +767,7 @@ impl Engine {
     }
 
     /// The edits that give a function, all its other declarations and all its calls the parameters in `newName`.
-    fn change_signature(&self, mut action: Value) -> Answer {
+    fn change_signature(self: &Arc<Self>, mut action: Value) -> Answer {
         let data = action["data"]["signature"].clone();
         let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let content = self.content(&file)?;
@@ -786,7 +809,7 @@ impl Engine {
     }
 
     /// "Pull up" where a method is declared, for the traits of its type that are part of the project.
-    fn pull_up(&self, file: &Path, p: &Value) -> Option<Value> {
+    fn pull_up(self: &Arc<Self>, file: &Path, p: &Value) -> Option<Value> {
         let content = self.content(file).ok()?;
         let start = name_start(&content, &p["range"]["start"]);
         let o = moving::up::offer(&content, start)?;
@@ -813,7 +836,7 @@ impl Engine {
     }
 
     /// The edits that move an item to the module in `newName`.
-    fn move_item(&self, mut action: Value) -> Answer {
+    fn move_item(self: &Arc<Self>, mut action: Value) -> Answer {
         let data = action["data"]["move"].clone();
         let file = data["textDocument"]["uri"].as_str().and_then(text::path_of).ok_or_else(|| failure("the action names no file"))?;
         let at = text::offset(&self.content(&file)?, &data["position"]);
@@ -840,7 +863,7 @@ impl Engine {
     }
 
     /// What changes in the code when files or folders get another name or place.
-    fn files_move(&self, p: &Value) -> Answer {
+    fn files_move(self: &Arc<Self>, p: &Value) -> Answer {
         let mut changes = Vec::new();
         let mut along = Vec::new();
         for f in p["files"].as_array().into_iter().flatten() {
@@ -867,7 +890,7 @@ impl Engine {
     }
 
     /// The change behind an action. It is compiled first, and refused if that finds new errors.
-    fn resolve(&self, action: Value) -> Answer {
+    fn resolve(self: &Arc<Self>, action: Value) -> Answer {
         let ours = action["data"]["signature"]["textDocument"]["uri"].as_str().or(action["data"]["move"]["textDocument"]["uri"].as_str());
         let near = ours.or(action["data"]["file"].as_str()).and_then(text::path_of);
         let mut a = self.resolve_only(action)?;
@@ -897,7 +920,7 @@ impl Engine {
         Ok(a)
     }
 
-    fn resolve_only(&self, action: Value) -> Answer {
+    fn resolve_only(self: &Arc<Self>, action: Value) -> Answer {
         if action["data"]["signature"].is_object() {
             return self.change_signature(action);
         }
@@ -931,7 +954,7 @@ impl Engine {
 
 /// The project as moving code asks about it.
 struct View<'a> {
-    engine: &'a Engine,
+    engine: &'a Arc<Engine>,
     targets: Mutex<HashMap<PathBuf, Vec<cargo::Target>>>,
 }
 
