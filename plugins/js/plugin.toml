@@ -51,6 +51,11 @@ engine = "js"
 about = "[--seconds N] FILE|SCRIPT|PROGRAM [ARGS..], or test [FILE..]: runs it in Node, Bun or Deno and tells which functions and lines take the time; --seconds ends a program that doesn't end by itself"
 
 [[task]]
+name = "typescript"
+engine = "js"
+about = "[PATH..] [--apply]: turns the JavaScript of the project or a folder into TypeScript, with types from JSDoc comments and calls; functions that build objects become classes"
+
+[[task]]
 name = "verify"
 when = ".pnp.cjs"
 command = ["yarn", "run", "-T", "tsc", "--build", "--noEmit", "--pretty", "false"]

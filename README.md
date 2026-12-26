@@ -182,6 +182,7 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
+| `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -198,8 +199,12 @@ uses the whole object. It also lists the packages in each
 - `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
   `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
-  unless the project writes `.ts`. A note says what stays and why: functions that build objects with `new` have to
-  become classes by hand, and Flow types are not read. It is one file at a time; untyped parameters stay untyped.
+  unless the project writes `.ts`. Parameters without
+  a comment get the type that calls pass, where all agree. A note says what stays and why; Flow types are not read.
+- `run typescript [PATH..]` does that for a folder or the whole project, each file after those it imports, and
+  first turns functions that build objects (`A.prototype.b = ..`, `util.inherits(A, B)`) into classes. Without
+  `--apply` it only lists them, with what is in the way: a call without `new`, or code that goes through the
+  prototype. For one function there is "Convert to a class" among the refactorings.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
   take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with

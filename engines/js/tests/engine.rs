@@ -1346,6 +1346,31 @@ fn names(v: &Value, key: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_whole_folder_becomes_typescript() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"allowJs": true, "module": "commonjs", "target": "esnext", "strict": true}}"#),
+        ("lib/index.js", "const Shop = require('./shop')\nconst { add } = require('./math')\n\nvar app = module.exports = {}\napp.shop = new Shop('a')\napp.sum = add(1, 2)\n"),
+        ("lib/shop.js", "module.exports = Shop\n\n/** @param {string} name */\nfunction Shop(name) {\n  this.name = name\n}\n\nShop.prototype.say = function () {\n  return this.name\n}\n"),
+        ("lib/math.js", "exports.add = function (a, b) {\n  return a + b\n}\n"),
+        ("lib/view.js", "export const View = () => <p>1</p>\n"),
+        ("vite.config.js", "module.exports = {}\n"),
+    ]);
+    let found = task(&mut e, "typescript", &["lib"]);
+    assert_eq!(found["classes"], json!(["lib/shop.js:4 Shop"]));
+    assert_eq!(found["files"].as_array().unwrap().len(), 4);
+    assert!(e.root.join("lib/shop.js").exists());
+    let done = task(&mut e, "typescript", &["lib", "--apply"]);
+    let mut to = names(&done["files"], "to");
+    to.sort();
+    assert_eq!(to, ["lib/index.ts", "lib/math.ts", "lib/shop.ts", "lib/view.tsx"]);
+    let read = |n: &str| std::fs::read_to_string(e.root.join(n)).unwrap();
+    assert_eq!(read("lib/shop.ts"), "class Shop {\n  name: string\n\n  constructor(name: string) {\n    this.name = name\n  }\n\n  say() {\n    return this.name\n  }\n}\n\nexport = Shop\n");
+    assert_eq!(read("lib/math.ts"), "export const add = function (a: number, b: number) {\n  return a + b\n}\n");
+    assert_eq!(read("lib/index.ts"), "import Shop from './shop'\nimport { add } from './math'\n\nvar app: Record<string, any> = {}\napp.shop = new Shop('a')\napp.sum = add(1, 2)\n\nexport = app\n");
+    assert!(e.root.join("vite.config.js").exists() && !e.root.join("lib/shop.js").exists());
+}
+
+#[test]
 fn unused_exports_and_files_are_told_from_what_tests_and_tools_use() {
     let mut e = Engine::on(SHOP);
     let v = task(&mut e, "unused", &[]);
@@ -1990,7 +2015,7 @@ fn commonjs_becomes_modules_of_typescript() {
         ("later.js", "module.exports = { a: 1, b() {} };\nif (Date) module.exports.a = 2;\n"),
         ("use.js", "const { one } = require('./list');\none(1, 2);\n"),
     ]);
-    assert_eq!(converted(&mut e, "list.js", "list.ts"), "import { two } from './two';\nimport Item from './item';\n\nfunction one(a, b?: any) {\n  return two + a + b;\n}\n\nexport { one, two, Item };\none(1);\n");
+    assert_eq!(converted(&mut e, "list.js", "list.ts"), "import { two } from './two';\nimport Item from './item';\n\nfunction one(a: number, b?: number) {\n  return two + a + b;\n}\n\nexport { one, two, Item };\none(1);\n");
     assert_eq!(converted(&mut e, "two.js", "two.ts"), "export const two = 2;\nexport const names: Record<string, any> = {};\nnames.a = 1;\n");
     assert_eq!(converted(&mut e, "item.js", "item.ts"), "type Name = string;\nclass Item {\n    declare static all: number[];\n}\nItem.all = [1];\nexport = Item;\n\ndeclare namespace Item {\n  export { Name };\n}\n");
     assert_eq!(converted(&mut e, "later.js", "later.ts"), "const later = { a: 1, b() {} };\nif (Date) later.a = 2;\n\nexport = later;\n");

@@ -64,6 +64,31 @@ pub fn builds(f: &mut File, n: P<Node>, function: P<Node>) -> bool {
     })
 }
 
+/// A function of a file that builds objects.
+pub struct Found {
+    pub name: String,
+    pub at: Value,
+    pub line: usize,
+    /// Why it can't be a class.
+    pub why: Option<String>,
+}
+
+pub fn all(f: &mut File) -> Vec<Found> {
+    let mut names = Vec::new();
+    scope::walk(f.file.as_node(), &mut |n| {
+        let d = n.kind() == Kind::FunctionDeclaration || n.kind() == Kind::VariableDeclaration && n.initializer().is_some_and(|v| v.kind() == Kind::FunctionExpression);
+        names.extend(n.name().filter(|m| d && m.kind() == Kind::Identifier));
+        true
+    });
+    let mut out = Vec::new();
+    for n in names {
+        let Some(outcome) = super::project::function_of(n).and_then(|function| offer(f, n, function)) else { continue };
+        let start = f.start(n);
+        out.push(Found { name: n.text().to_owned(), at: text::position(f.text, start), line: f.line(start), why: outcome.err() });
+    }
+    out
+}
+
 pub fn convert(e: &Engine, uri: &str, start: &Value, usages: &Usages) -> Result<Changed, Value> {
     let gone = || failure("the code has changed since this was offered");
     let mut called = None;
@@ -463,6 +488,12 @@ impl Class {
             both
         });
         for e in &mut gone {
+            // No empty line at the end of the file.
+            if f.text[e.at.end..].trim().is_empty() {
+                let kept = f.text[..e.at.start].trim_end().len();
+                e.at.start = f.text[kept..e.at.start].find('\n').map_or(e.at.start, |i| kept + i + 1);
+                continue;
+            }
             let before = f.text[..e.at.start].replace('\r', "");
             let next = f.line_end(e.at.end.min(f.text.len()));
             if before.ends_with("\n\n") && next < f.text.len() && f.text[e.at.end..next].trim().is_empty() {

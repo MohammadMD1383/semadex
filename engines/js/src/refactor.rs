@@ -16,7 +16,7 @@ mod modules;
 mod moving;
 pub use moving::package;
 mod project;
-mod prototype;
+pub mod prototype;
 mod requires;
 mod rewrite;
 mod rules;
@@ -207,6 +207,13 @@ pub fn with_file<R>(e: &Engine, uri: &str, f: impl FnOnce(&mut File) -> R) -> Re
     let source = file.text();
     let mut file = File { file, text: source, js: file.is_js(), checker: &mut checker, program, unit: indentation(source), semi: semicolon(file, source) };
     Ok(f(&mut file))
+}
+
+/// The edit that makes a class of the function whose name is at a place.
+pub fn to_class(e: &Engine, uri: &str, at: &Value) -> Answer {
+    let usages = project::usages(e, uri, at)?;
+    let edits: serde_json::Map<String, Value> = prototype::convert(e, uri, at, &usages)?.into_iter().collect();
+    Ok(json!({"changes": edits}))
 }
 
 fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring> {

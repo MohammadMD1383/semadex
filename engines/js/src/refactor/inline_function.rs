@@ -150,7 +150,7 @@ impl Inlined {
             class,
             facts,
             this,
-            parameters: function.parameters().iter().copied().collect(),
+            parameters: function.parameters().to_vec(),
             locals: Vec::new(),
             declared: Vec::new(),
         };
