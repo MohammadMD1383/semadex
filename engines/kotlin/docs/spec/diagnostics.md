@@ -164,7 +164,8 @@ missing library's contract would have narrowed a local. Silent:
     chosen where a property of function type of its name could be
     invoked instead;
   - a Java value (`T!`), whose type may come through generics not
-    followed; `expect` classes and
+    followed, unless it is a call of a method that writes the class it
+    gives (`String getProperty(…)`); `expect` classes and
     calls of `expect`/`actual` members (an `actual typealias`, an
     extension of another platform);
 - for a `return` inside a lambda (an inline lambda's leaves the function
