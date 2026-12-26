@@ -16,7 +16,9 @@ mod modules;
 mod moving;
 pub use moving::package;
 mod pattern;
+mod plain;
 mod project;
+pub use plain::Words;
 pub use project::own_parameters;
 mod promises;
 pub mod prototype;
@@ -254,7 +256,11 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
 
 /// Warnings beyond the compiler's.
 pub fn warnings(e: &Engine, p: &Value) -> Vec<Value> {
-    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| lint::warnings(f, e.root())).unwrap_or_default()
+    with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| {
+        let mut out = plain::errors(e, f);
+        out.extend(lint::warnings(f, e.root()));
+        out
+    }).unwrap_or_default()
 }
 
 /// What tsrs offers, and the refactorings possible in the range.

@@ -20,6 +20,7 @@ mod format;
 mod graph;
 mod heritage;
 mod libraries;
+mod manifests;
 mod moves;
 mod outline;
 mod packages;
@@ -54,6 +55,9 @@ use std::time::Duration;
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 /// The most that check a whole project.
+/// How many files without a config are looked at together.
+const LOOSE: usize = 1500;
+const ONLY_SYNTAX: &str = "only their syntax was checked";
 const THREADS: usize = 4;
 /// More than so many are not kept loaded after all files were checked.
 const PROJECTS: usize = 8;
@@ -88,6 +92,8 @@ pub struct Engine {
     projects: Mutex<Projects>,
     /// Whether `projects` knows what is on the disk.
     looked: AtomicBool,
+    /// Forgotten when files change.
+    words: Mutex<Option<Arc<refactor::Words>>>,
 }
 
 fn write(w: &mut impl Write, m: &Value) -> std::io::Result<()> {
@@ -219,7 +225,9 @@ impl Engine {
                 self.look_at_projects();
                 // Sent under the lock, so tsrs sees versions in order.
                 let mut docs = self.docs.lock().unwrap();
-                if let Some(m) = docs.translate(m) {
+                // tsrs would take it for a script.
+                let ours = m["params"]["textDocument"]["uri"].as_str().and_then(text::path_of).is_some_and(|p| manifests::is_manifest(&p));
+                if let Some(m) = docs.translate(m).filter(|_| !ours) {
                     self.to_server(&m);
                 }
             }
@@ -272,12 +280,18 @@ impl Engine {
                 };
                 std::thread::Builder::new().stack_size(STACK).spawn(run).expect("a thread can start");
             }
-            _ => self.to_server(&m),
+            _ => match m.get("id").and_then(|_| manifests::ask::answer(self, method, p)) {
+                Some(a) => self.to_core(&json!({"jsonrpc": "2.0", "id": m["id"], "result": a.unwrap_or(Value::Null)})),
+                None => self.to_server(&m),
+            },
         }
     }
 
     /// Prepares or answers a request. `None` leaves the answer to tsrs.
     fn answer(&self, method: &str, p: &Value) -> Option<Answer> {
+        if let Some(a) = manifests::ask::answer(self, method, p) {
+            return Some(a);
+        }
         match method {
             "workspace/symbol" => {
                 self.load_projects_with(p["query"].as_str().unwrap_or(""), false);
@@ -346,6 +360,7 @@ impl Engine {
 
     /// Takes note of files that are new, other or gone on the disk.
     pub fn files_changed(&self, changes: &[Value]) {
+        *self.words.lock().unwrap() = None;
         let mut docs = self.docs.lock().unwrap();
         for update in docs.refresh(changes) {
             self.to_server(&update);
@@ -460,14 +475,15 @@ impl Engine {
 
     /// Checks many files without opening each, which takes longer than the check.
     fn all_diagnostics(&self, p: &Value) -> Value {
-        let mut projects = self.projects.lock().unwrap().covered(self.root());
+        let mut projects = self.projects.lock().unwrap().everything(self.root());
         if let Some(wanted) = p["files"].as_array() {
             let wanted: HashSet<PathBuf> = wanted.iter().filter_map(|u| text::path_of(u.as_str()?)).collect();
             projects.values_mut().for_each(|files| files.retain(|f| wanted.contains(f)));
             projects.retain(|_, files| !files.is_empty());
         }
+        let loose = projects.remove(self.root()).unwrap_or_default();
         let few = projects.len() <= PROJECTS;
-        let mut items = Vec::new();
+        let mut items = self.manifests_checked(p["files"].as_array());
         let mut configs = configs::Problems::default();
         for (config, files) in &projects {
             // With a file open tsrs has the project of these files, and does not take them for a
@@ -496,7 +512,55 @@ impl Engine {
                 self.to_server(&close);
             }
         }
+        items.extend(self.loose_checked(loose));
         json!({"items": items, "relatedDocuments": configs.related()})
+    }
+
+    /// Those that no config includes. tsrs takes each open one for a part of one project, and would
+    /// start that anew for every file if they were opened one by one.
+    fn loose_checked(&self, files: Vec<PathBuf>) -> Vec<Value> {
+        let (left_out, own): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| projects::has_config_above(f, self.root()));
+        let mut out = Vec::new();
+        // Of these little more than the syntax is certain.
+        if !left_out.is_empty() {
+            let next = AtomicUsize::new(0);
+            let work = || {
+                let mut found = Vec::new();
+                while let Some(f) = left_out.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let read = catch_unwind(AssertUnwindSafe(|| syntax::errors(f, &self.text(&text::uri(f)).unwrap_or_default())));
+                    found.extend(read.ok().map(|items| report(f, items.into())));
+                }
+                found
+            };
+            out.extend(in_parallel(work));
+            self.say_what_was_checked(ONLY_SYNTAX);
+        }
+        for files in own.chunks(LOOSE) {
+            let mut opened = Vec::new();
+            for f in files {
+                let uri = text::uri(f);
+                if let Some(open) = self.docs.lock().unwrap().keep_open(&uri, f) {
+                    self.to_server(&open);
+                    opened.push(uri);
+                }
+            }
+            out.extend(self.diagnostics_of(files));
+            for uri in opened {
+                if let Some(close) = self.docs.lock().unwrap().release(&uri) {
+                    self.to_server(&close);
+                }
+            }
+        }
+        out
+    }
+
+    fn manifests_checked(&self, wanted: Option<&Vec<Value>>) -> Vec<Value> {
+        let r = manifests::Repository::new(self.root());
+        let files: Vec<PathBuf> = match wanted {
+            Some(all) => all.iter().filter_map(|u| text::path_of(u.as_str()?)).filter(|f| manifests::is_manifest(f)).collect(),
+            None => r.files(),
+        };
+        files.iter().filter_map(|f| Some(report(f, r.problems(f, &self.text(&text::uri(f))?).into()))).collect()
     }
 
     fn diagnostics_of(&self, files: &[PathBuf]) -> Vec<Value> {
@@ -514,11 +578,7 @@ impl Engine {
             found
         };
         // Each has a type checker of its own, with its own memory.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
-        std::thread::scope(|s| {
-            let all: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work).expect("a thread can start")).collect();
-            all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
-        })
+        in_parallel(work)
     }
 
     fn diagnostics(&self, p: &Value) -> Answer {
@@ -579,7 +639,7 @@ impl Engine {
                 items.retain(|d| !serious(d) || typed(d));
             }
             items.extend(self.text(uri).map_or_else(Vec::new, |t| syntax::errors(&file, &t)));
-            self.say_what_was_checked(if guessed { "they were checked with the options of the nearest one" } else { "only their syntax was checked" });
+            self.say_what_was_checked(if guessed { "they were checked with the options of the nearest one" } else { ONLY_SYNTAX });
         }
         Ok(r)
     }
@@ -596,6 +656,14 @@ impl Engine {
         }
         self.to_core(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
+}
+
+fn in_parallel(work: impl Fn() -> Vec<Value> + Sync) -> Vec<Value> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, &work).expect("a thread can start")).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    })
 }
 
 /// The answer to `workspace/diagnostic` for one file.
@@ -623,6 +691,7 @@ fn main() {
         tsrs: OnceLock::new(),
         docs: Default::default(),
         projects: Default::default(),
+        words: Default::default(),
         looked: Default::default(),
     });
     let (e, for_server) = (engine.clone(), engine.clone());

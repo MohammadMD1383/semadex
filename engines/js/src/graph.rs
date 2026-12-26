@@ -3,6 +3,7 @@
 
 pub mod parse;
 mod roots;
+pub use roots::sources;
 pub use roots::is_config;
 
 pub use parse::{Export, TESTS, Wanted, When, is_mixed, script_ranges};
@@ -130,7 +131,7 @@ pub fn resolve(root: &Path, dir: &Path, from: &str) -> Option<PathBuf> {
 pub const SOURCES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// Without `.` and `..`, as the disk would find it if nothing is a link.
-fn plain(p: &Path) -> PathBuf {
+pub fn plain(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {

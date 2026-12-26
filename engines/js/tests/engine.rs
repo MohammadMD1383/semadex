@@ -1730,6 +1730,123 @@ fn what_breaks_with_another_version_of_a_package_is_told_with_its_uses() {
 }
 
 #[test]
+fn a_package_json_is_checked_and_can_be_asked() {
+    let own = r#"{
+  "name": "Bad Name", "version": "1.0", "type": "esm",
+  "main": "lib/b.js", "types": "dist/a.d.ts",
+  "bin": {"x": "lib/a.js"},
+  "exports": {".": {"default": "./lib/a.js", "types": "./lib/c.d.ts"}, "sub": "lib/a.js"},
+  "scripts": {
+    "build": "tsc -p tsconfig.none.json", "prebuild:x": "x", "build:x": "\"a\" && npm run buidl && node lib/zz.js",
+    "all": "cd sub && npm run own && npm run build", "all": "npm run build:x -w a && npm run build"
+  },
+  "dependancies": {},
+  "dependencies": {"react": "^1..0", "tagged": "next", "none": "workspace:*", "in": "workspace:^", "gone": "1", "old": "^2.0"},
+  "devDependencies": {"react": "^18", "there": "1.x || 3"}
+}
+"#;
+    let mut e = Engine::on(&[
+        ("package.json", own),
+        ("tsconfig.json", "{}"),
+        ("lib/a.js", "import { a } from 'there';\nimport 'there/deep';\na;\n"),
+        ("sub/package.json", r#"{"name": "in", "private": true, "main": "none.js", "scripts": {"own": "cd .. && npm run build"}}"#),
+        ("node_modules/old/package.json", r#"{"name": "old", "version": "1.9.0"}"#),
+        ("node_modules/there/package.json", r#"{"name": "there", "version": "1.9.0", "description": "It is there."}"#),
+        ("node_modules/tagged/package.json", r#"{"name": "tagged", "version": "0.0.1-x"}"#),
+        ("node_modules/react/package.json", r#"{"name": "react", "version": "18.3.1"}"#),
+        ("ci.yml", "- run: npm run build\n- run: npm run build:x\n"),
+        ("sub/README.md", "npm run build\n"),
+    ]);
+    let uri = e.uri("package.json");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let found: Vec<String> = r["items"].as_array().unwrap().iter().map(|d| format!("{} {}: {}", d["range"]["start"]["line"], d["code"].as_str().unwrap(), d["message"].as_str().unwrap())).collect();
+    let mut found: Vec<&str> = found.iter().map(String::as_str).collect();
+    found.sort_by_key(|f| f.split(' ').next().unwrap().parse::<u32>().unwrap());
+    assert_eq!(found, [
+        "1 version: npm refuses the version \"1.0\"; it has to be like `1.2.3`",
+        "1 name: npm refuses to publish a package with the name `Bad Name`; it takes small letters, digits, `-`, `.` and `_`",
+        "1 type: Node only knows \"module\" and \"commonjs\" here, so \"esm\" does nothing",
+        "2 missing-file: `main` names `lib/b.js`, which isn't there",
+        "3 no-shebang: `lib/a.js` doesn't start with `#!/usr/bin/env node`, so a shell can't run it",
+        "4 exports: Node refuses `exports` with the key `sub`; it has to start with `.`, as the others here do",
+        "4 exports: nothing gets to `types`, since `default` before it fits always; it belongs last",
+        "4 missing-file: `exports` names `./lib/c.d.ts`, which isn't there",
+        "4 exports: Node refuses `lib/a.js` in `exports`; a path has to start with `./`",
+        "6 missing-file: there is no file `tsconfig.none.json`",
+        "6 missing-script: there is no script `buidl`; did you mean `build`?",
+        "6 missing-file: there is no file `lib/zz.js`",
+        "7 duplicate-key: `all` is here twice; only the one in line 8 counts",
+        "7 missing-script: there is no script `build` in that folder",
+        "9 unknown-key: npm doesn't know `dependancies`; did you mean `dependencies`?",
+        "10 listed-twice: `react` is also in `devDependencies`; npm takes this one",
+        "10 version-range: `^1..0` is no range of versions, so npm can't install `react`",
+        "10 workspace: no package of this repository has the name `none`",
+        "10 not-installed: `gone` is not installed; `npm install` does it",
+        "10 not-installed: 1.9.0 of `old` is installed, which `^2.0` doesn't allow; `npm install` gets another",
+    ]);
+    // The end of a name that stands behind an escape.
+    let typo = r["items"].as_array().unwrap().iter().find(|d| d["message"].as_str().unwrap().contains("buidl")).unwrap();
+    let at = own.lines().nth(6).unwrap().find("buidl").unwrap();
+    assert_eq!((&typo["range"]["start"]["character"], &typo["range"]["end"]["character"]), (&json!(at), &json!(at + 5)));
+    let all = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    assert!(names(&all["items"], "uri").contains(&e.uri("sub/package.json")));
+
+    let symbols = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let scripts = symbols.as_array().unwrap().iter().find(|s| s["name"] == "scripts").unwrap();
+    assert_eq!(names(&scripts["children"], "name"), ["build", "prebuild:x", "build:x", "all", "all"]);
+    let lines = |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().map(|l| format!("{}:{}", l["uri"].as_str().unwrap().rsplit('/').next().unwrap(), l["range"]["start"]["line"].as_u64().unwrap() + 1)).collect() };
+    let at = |word: &str| {
+        let i = own.find(word).unwrap() + 1;
+        let line = own[..i].matches('\n').count();
+        json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": i - own[..i].rfind('\n').unwrap() - 1}, "context": {"includeDeclaration": false}})
+    };
+    let found = e.ask("textDocument/references", at("\"build\""));
+    assert_eq!(lines(&found), ["package.json:8", "package.json:1", "ci.yml:1"]);
+    let found = e.ask("textDocument/references", at("\"there\""));
+    assert_eq!(lines(&found), ["a.js:1", "a.js:2"]);
+    let found = e.ask("textDocument/definition", at("\"there\""));
+    assert!(found[0]["uri"].as_str().unwrap().ends_with("node_modules/there/package.json"));
+    let found = e.ask("textDocument/hover", at("\"there\""));
+    assert!(found["contents"]["value"].as_str().unwrap().starts_with("**there 1.9.0**, asked for as `1.x || 3`\n\nIt is there."));
+    let mut p = at("\"build:x\"");
+    p["newName"] = json!("make");
+    let r = e.ask("textDocument/rename", p);
+    let edits = |f: &str| r["changes"][e.uri(f)].as_array().unwrap().iter().map(|e| e["newText"].as_str().unwrap()).collect::<Vec<_>>();
+    // `-w a` runs that of another package.
+    assert_eq!((edits("package.json"), edits("ci.yml")), (vec!["make"; 2], vec!["make"]));
+}
+
+#[test]
+fn what_surely_fails_in_plain_javascript_is_found() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"type": "module"}"#),
+        (".eslintrc.json", r#"{"globals": {"FROM_CONFIG": "readonly"}}"#),
+        ("b.js", "export function foo(a, b) { return a + b; }\nexport const obj = { one: 1 };\nexport class Cart { add() {} }\nexport class Open { }\nfor (const n of ['x']) Open.prototype[n] = foo;\n"),
+        ("page.js", "window.app = {};\nconst shared = 1;\n"),
+        ("other.js", "const shared = 2;\nshared;\nfromAPage();\n"),
+        ("a.js", "import { foo, bar, obj, Cart, Open } from './b.js';\n\
+            import * as all from './b.js';\nimport './none.js';\n/* global told, more */\n/** @type {Nowhere} */\n\
+            const k = 1;\nk = 2;\ncnsole.log(told, app, FROM_CONFIG, __dirname, typeof maybe);\nfoo(1);\nobj.two;\nobj.added = 1;\nobj.added;\n\
+            new Cart().remove();\nnew Open().some;\nMath.flor(1);\nall.nope;\n// eslint-disable-next-line no-undef\nquiet();\nfunction F() { this.a = 1; }\nnew F().b;\nwindow.anything;\n"),
+    ]);
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let found = |r: &Value, file: &str| -> Vec<String> {
+        let mut all: Vec<(u64, String)> = r.as_array().unwrap().iter().filter(|d| d["severity"].as_u64().unwrap() <= 2)
+            .map(|d| (d["range"]["start"]["line"].as_u64().unwrap() + 1, format!("{} {}", d["code"], if d["severity"] == 1 { "error" } else { "warning" }))).collect();
+        all.sort();
+        assert!(!all.is_empty(), "{file}");
+        all.into_iter().map(|(l, c)| format!("{l} {c}")).collect()
+    };
+    let of = |f: &str| r["items"].as_array().unwrap().iter().find(|i| i["uri"].as_str().unwrap().ends_with(f)).unwrap()["items"].clone();
+    let wanted = ["1 2305 error", "3 2882 error", "7 2588 error", "8 2552 error", "10 2339 warning", "13 2339 warning", "15 2551 error", "16 2339 error"];
+    assert_eq!(found(&of("/a.js"), "a.js"), wanted);
+    // Two pages can have a `shared` each.
+    assert_eq!(found(&of("/other.js"), "other.js"), ["3 2304 warning"]);
+    let one = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("a.js")}}));
+    assert_eq!(found(&one["items"], "a.js"), wanted);
+}
+
+#[test]
 fn a_package_is_known_by_its_declarations() {
     let mut e = Engine::on(&[
         ("tsconfig.json", r#"{"compilerOptions": {"types": []}}"#),

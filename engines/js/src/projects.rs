@@ -127,7 +127,7 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
         configs.extend(config.references.iter().cloned());
         read.insert(c, config);
     }
-    let mut added = uncovered::add(&mut files, &read, read_config);
+    let mut added = uncovered::add(root, &mut files, &read, read_config);
     added.texts.extend(made.into_iter().map(|(p, t)| (p.to_string_lossy().into_owned(), t)));
     (files, added, components)
 }

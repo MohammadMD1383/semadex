@@ -95,8 +95,30 @@ fn is_declarations(file: &Path) -> bool {
     [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e)) && !name.contains("/node_modules/")
 }
 
+/// Bytes of code without any config that are read as one project.
+const LARGE: u64 = 40 << 20;
+
+/// A project without any config, as most in JavaScript. tsrs would take each file for a project of
+/// its own until it is open, and start all over with each one that is opened. One made up for all
+/// lets it know them at once. The options are those that it has for such files.
+fn whole(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, added: &mut Added) {
+    let config = root.join("jsconfig.json");
+    let loose: BTreeSet<PathBuf> = files.iter().filter(|(f, owners)| owners.is_empty() && !crate::projects::has_config_above(f, root)).map(|(f, _)| f.clone()).collect();
+    // Without any package.json it can be anything, as a folder full of projects.
+    let size = || loose.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>();
+    if loose.len() < 2 || crate::pnp::has_deno() || !root.join("package.json").is_file() || size() > LARGE {
+        return;
+    }
+    for f in &loose {
+        files.entry(f.clone()).or_default().push(config.clone());
+    }
+    let options = json!({"module": "esnext", "moduleResolution": "bundler", "target": "esnext", "jsx": "react-jsx", "allowJs": true, "allowImportingTsExtensions": true, "strict": false, "strictNullChecks": true,
+        "strictFunctionTypes": true, "resolveJsonModule": true, "noEmit": true, "types": ["*"]});
+    added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": loose, "include": [], "compilerOptions": options}).to_string());
+}
+
 /// Gives the files without an owner one.
-pub fn add(files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, read: impl Fn(&Path) -> Option<Config>) -> Added {
+pub fn add(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, read: impl Fn(&Path) -> Option<Config>) -> Added {
     let mut groups: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     for (f, _) in files.iter().filter(|(f, owners)| owners.is_empty() && is_typescript(f)) {
         if let Some(c) = f.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|c| configs.contains_key(c)) {
@@ -104,6 +126,7 @@ pub fn add(files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf
         }
     }
     let mut added = Added::default();
+    whole(root, files, &mut added);
     for (main, mut rest) in groups {
         let mut own = |base: &Path, name: String, included: BTreeSet<PathBuf>, declarations: &[PathBuf], more: Value| {
             let path = main.with_file_name(name);

@@ -190,7 +190,7 @@ pub fn fixes(f: &mut File, root: &Path, problem: &Value) -> Vec<Fix> {
 }
 
 /// Lines where comments for ESLint or Oxlint turn a rule off, or all rules.
-fn disabled(source: &str) -> Vec<(Range<usize>, Option<String>)> {
+pub fn disabled(source: &str) -> Vec<(Range<usize>, Option<String>)> {
     let mut out: Vec<(Range<usize>, Option<String>)> = Vec::new();
     for (i, l) in source.lines().enumerate().map(|(i, l)| (i + 1, l)) {
         let Some(at) = ["eslint-disable", "oxlint-disable", "eslint-enable", "oxlint-enable"].iter().find_map(|w| l.find(w)) else { continue };
