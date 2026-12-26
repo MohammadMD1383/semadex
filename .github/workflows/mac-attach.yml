@@ -1,0 +1,38 @@
+# Temporary: shows why the debugger can't attach on macOS. To be deleted before the merge.
+name: mac-attach
+on:
+  push:
+    branches: [claude/project-thread-gfx4rh]
+    paths: [.github/workflows/mac-attach.yml]
+jobs:
+  look:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo DevToolsSecurity -enable; which -a python3 lldb gdb; python3 --version; sed -n 1,40p engines/python/fetch.sh
+      - run: |
+          pip3 download --break-system-packages --no-deps -d /tmp/w debugpy==1.8.23 && mkdir -p /tmp/d && (cd /tmp/d && unzip -q /tmp/w/*.whl)
+          printf 'import time\nn = 0\nwhile n < 100000:\n    n += 1\n    time.sleep(0.02)\n' > /tmp/a.py
+          cat > /tmp/try.sh <<'X'
+          "$1" /tmp/a.py & p=$!
+          sleep 1
+          echo "== $1 pid $p"; "$1" --version
+          echo 'open("/tmp/worked", "w").write("yes")' > /tmp/code.py
+          rm -f /tmp/worked
+          "$1" -c "import sys; sys.remote_exec($p, '/tmp/code.py')"; sleep 2; ls -la /tmp/worked
+          rm -f /tmp/worked
+          sudo "$1" -c "import sys; sys.remote_exec($p, '/tmp/code.py')"; sleep 2; ls -la /tmp/worked
+          rm -f /tmp/worked
+          export D=/tmp/d/debugpy/_vendored/pydevd
+          time "$1" -c "
+          import sys, os
+          sys.path += [os.environ['D'], os.environ['D'] + '/pydevd_attach_to_process']
+          import add_code_to_python_process as a
+          a.run_python_code($p, 'open(bytes(%s).decode(),bytes([119]).decode()).close()' % list(b'/tmp/worked'), connect_debugger_tracing=True, show_debug_info=1)
+          "
+          sleep 2; ls -la /tmp/worked
+          codesign -dv --entitlements - "$1" 2>&1 | head -20
+          kill $p
+          X
+          for p in $(which python3) /usr/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 $(ls -d $HOME/hostedtoolcache/Python/*/arm64/bin/python3 | head -2); do [ -x "$p" ] && bash /tmp/try.sh "$p" 2>&1; done; true
