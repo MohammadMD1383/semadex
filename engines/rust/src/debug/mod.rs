@@ -64,6 +64,9 @@ struct Debugger {
 /// How long after the end of the program its output is waited for.
 const LAST_WORDS: Duration = Duration::from_millis(150);
 
+/// How long at a panic its message is waited for.
+const PANIC_WORDS: Duration = Duration::from_millis(1500);
+
 /// A breakpoint that is decided here and not by the debugger.
 #[derive(Clone)]
 struct Special {
@@ -527,6 +530,14 @@ impl Session {
                             {
                                 if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
                             }
+                            // So may the stop at a panic, before the message of it.
+                            let until = Instant::now() + PANIC_WORDS;
+                            while is(&m, "stopped")
+                                && me.waits_for_message(&m["body"])
+                                && let Ok(next) = heard.recv_timeout(until.saturating_duration_since(Instant::now()))
+                            {
+                                if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
+                            }
                             me.heard(m);
                         }
                     });
@@ -870,17 +881,19 @@ impl Session {
 
     /// `src/lib.rs:3:9: index out of bounds`. It is written to stderr before the program unwinds.
     fn panic_message(&self) -> String {
-        for _ in 0..50 {
-            {
-                let mut s = lock(&self.state);
-                if let Some(m) = message(&s.said) {
-                    s.said.clear();
-                    return m;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        "panic".into()
+        let said = &mut lock(&self.state).said;
+        let Some(m) = message(said) else { return "panic".into() };
+        said.clear();
+        m
+    }
+
+    /// Whether a stop is at a panic whose message has not arrived yet.
+    fn waits_for_message(&self, stop: &Value) -> bool {
+        let s = lock(&self.state);
+        let hit = |h: &Value| h.as_u64().is_some_and(|h| s.panics.contains(&h));
+        stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit))
+            && !self.attached.load(Ordering::SeqCst)
+            && message(&s.said).is_none()
     }
 }
 
