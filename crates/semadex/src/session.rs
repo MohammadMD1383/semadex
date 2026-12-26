@@ -54,15 +54,17 @@ pub struct Session {
     pub reports: Mutex<HashMap<String, (Value, Vec<Value>)>>,
 }
 
-/// Every file under `root` that git would show and `keep` accepts.
+/// Every file under `root` that git would show and `keep` accepts. Like git, it leaves other worktrees out.
 pub fn walk(root: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let others = crate::worktrees::inside(root);
     ignore::WalkBuilder::new(root)
         .require_git(false)
-        .filter_entry(|e| {
-            !(e.file_type().is_some_and(|t| t.is_dir())
+        .filter_entry(move |e| {
+            let is_output = e.file_type().is_some_and(|t| t.is_dir())
                 && matches!(e.file_name().to_str(), Some("node_modules" | "target" | "build" | "out" | ".gradle"))
                 && e.depth() > 0
-                && !is_source_dir(e.path()))
+                && !is_source_dir(e.path());
+            !is_output && !others.iter().any(|w| w == e.path())
         })
         .build()
         .flatten()

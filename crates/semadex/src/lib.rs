@@ -34,3 +34,4 @@ pub mod tokens;
 pub mod trace;
 pub mod unused;
 pub mod workspace;
+pub mod worktrees;
