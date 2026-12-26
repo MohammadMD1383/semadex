@@ -77,7 +77,11 @@ fn of_ty(db: &ProjectDatabase, file: File, d: &Diagnostic, level: Severity) -> V
     for a in d.secondary_annotations() {
         note(a.get_message().unwrap_or(""), at(a));
     }
-    for s in d.sub_diagnostics() {
+    let is_import = d.id().as_str() == "import-not-found";
+    if is_import {
+        message += &certain::why_missing(db, file, d.range().unwrap_or_default());
+    }
+    for s in d.sub_diagnostics().iter().filter(|s| !is_import || s.concise_message().to_str().starts_with("Did you mean")) {
         match s.primary_annotation() {
             Some(a) => note(&s.concise_message().to_str(), at(a)),
             None if is_useful(s) => message += &format!("\n{}", s.concise_message()),

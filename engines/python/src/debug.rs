@@ -441,6 +441,10 @@ impl Adapter {
         let folder = self.launch["cwd"].as_str().map_or(root.clone(), PathBuf::from);
         let python = env::python(&root);
         let has_no = |env: &str| !std::env::split_paths(env).any(|d| d.join(program).exists());
+        // One from outside the environment sees none of the project's packages.
+        if *program == "pytest" && env::chosen(&root).is_some() && !python.with_file_name("pytest").exists() {
+            return Err(format!("pytest is not installed for {}: try `semadex run install` or `semadex run add pytest`", python.display()));
+        }
         let path = self.launch["env"]["PATH"].as_str().map(str::to_owned).or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
         let mut c = Command::new(if *program == "python" && has_no(&path) { python.as_os_str() } else { program.as_ref() });
         if let Some(env) = self.launch["env"].as_object() {
@@ -754,7 +758,8 @@ fn place(p: &mut Process, file: &Path, list: &[Breakpoint]) {
 }
 
 /// The line itself, or the next one that has code. debugpy would take the one before, which may be
-/// `def` for the first line of a function.
+/// `def` for the first line of a function. Python runs `def` itself when it loads the file, and who
+/// asks to stop there wants to stop in the function.
 fn with_code(source: &str, line: u64) -> u64 {
     struct Next<'a> {
         lines: &'a LineIndex,
@@ -766,6 +771,17 @@ fn with_code(source: &str, line: u64) -> u64 {
         fn visit_stmt(&mut self, s: &'a Stmt) {
             let at = |offset| self.lines.line_column(offset, self.source).line.get();
             let is_text = matches!(s, Stmt::Expr(e) if e.value.is_string_literal_expr());
+            if let Stmt::FunctionDef(f) = s
+                && self.found.is_none()
+                && self.line <= at(f.name.start())
+                && at(f.name.start()) < f.body.first().map_or(0, |s| at(s.start()))
+                && f.decorator_list.last().is_none_or(|d| at(d.end()) < self.line)
+            {
+                self.line = at(f.name.start()) + 1;
+                walk_stmt(self, s);
+                // Nothing in it but text.
+                self.found = self.found.or(Some(at(s.start())));
+            }
             let last = match s {
                 Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::If(_) | Stmt::For(_) | Stmt::While(_) | Stmt::With(_) | Stmt::Try(_) | Stmt::Match(_) => at(s.start()),
                 _ => at(s.end()),
@@ -852,7 +868,7 @@ mod tests {
     fn a_breakpoint_goes_to_the_next_code() {
         let source = "import a\n\n\ndef f(\n    x,\n):\n    \"\"\"Text\n    more\"\"\"\n    # why\n    if x:\n        return a(\n            x,\n        )\n    # end\n\nf(1)\n";
         let got: Vec<u64> = [1, 2, 4, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17].iter().map(|l| with_code(source, *l)).collect();
-        assert_eq!(got, [1, 4, 4, 10, 10, 10, 10, 11, 12, 13, 16, 16, 17]);
+        assert_eq!(got, [1, 10, 10, 10, 10, 10, 10, 11, 12, 13, 16, 16, 17]);
     }
 
     #[test]

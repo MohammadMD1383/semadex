@@ -1,0 +1,515 @@
+diff -ruN a/src/function/execute.rs b/src/function/execute.rs
+--- a/src/function/execute.rs
++++ b/src/function/execute.rs
+@@ -961,6 +961,8 @@
+ 
+     debug_assert!(flattened.is_empty());
+     debug_assert!(seen.is_empty());
++    // An execution that panicked may have left some.
++    crate::function::SEEN_RUNS.with_borrow_mut(FxHashSet::clear);
+ 
+     let detached_query = active_query.detach();
+     flattened.reserve(detached_query.input_outputs().len());
+@@ -972,6 +974,7 @@
+     );
+ 
+     seen.clear();
++    crate::function::SEEN_RUNS.with_borrow_mut(FxHashSet::clear);
+     let completion = detached_query.pop_completion(iteration, true);
+     let completed_query = completion.finish(&mut flattened);
+     #[cfg(feature = "accumulator")]
+diff -ruN a/src/function.rs b/src/function.rs
+--- a/src/function.rs
++++ b/src/function.rs
+@@ -694,6 +694,12 @@
+     }
+ }
+ 
++thread_local! {
++    /// The runs of edges that are in the set which is being filled, by their addresses. They stay
++    /// where they are until it is complete, because the memos that have them do.
++    pub(crate) static SEEN_RUNS: std::cell::RefCell<FxHashSet<usize>> = std::cell::RefCell::default();
++}
++
+ fn flatten_cycle_head_dependencies(
+     ingredient: &dyn FunctionIngredient,
+     zalsa: &Zalsa,
+@@ -729,6 +735,26 @@
+         // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
+         // expected index.
+         CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
++            // Runs of edges that are in the set already need no second look.
++            if let Some(runs) = memo_header.origin().edges().runs() {
++                SEEN_RUNS.with_borrow_mut(|seen| {
++                    let mut expected_index = 0;
++                    for run in runs {
++                        if !seen.insert(run.address()) {
++                            continue;
++                        }
++                        for input in run.edges().iter().map(|edge| edge.edge()) {
++                            if flattened_input_outputs.get_index(expected_index) == Some(&input) {
++                                expected_index += 1;
++                            } else {
++                                let (index, _) = flattened_input_outputs.insert_full(input);
++                                expected_index = index + 1;
++                            }
++                        }
++                    }
++                });
++                return;
++            }
+             let mut expected_index = 0;
+             for input in inputs.map(QueryEdge::input) {
+                 if flattened_input_outputs.get_index(expected_index) == Some(&input) {
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -277,6 +277,7 @@
+ mod runtime;
+ mod salsa_struct;
+ mod salsa_value;
++mod shared_edges;
+ mod storage;
+ mod sync;
+ mod table;
+diff -ruN a/src/shared_edges.rs b/src/shared_edges.rs
+--- a/src/shared_edges.rs
++++ b/src/shared_edges.rs
+@@ -0,0 +1,155 @@
++//! Runs of query edges that several origins share.
++//!
++//! Each query in a cycle keeps the dependencies of the whole cycle, so that nothing has to follow
++//! edges in a circle later. In a cycle of thousands of queries that are thousands of lists with
++//! tens of thousands of edges each, and most of them are the same: a list takes over the lists of
++//! the queries that it reads. So long lists are cut into runs at places that depend only on the
++//! edges around them, and equal runs are kept once.
++
++use std::sync::{Arc, LazyLock};
++
++use hashbrown::hash_map::Entry;
++
++use crate::hash::FxHashMap;
++use crate::sync::Mutex;
++use crate::zalsa_local::PackedQueryEdge;
++
++/// Shorter lists are kept as they are.
++pub(crate) const MIN_EDGES: usize = 256;
++
++/// How long a run is on average is a power of two: this is the exponent.
++const RUN_BITS: u32 = 6;
++const MIN_RUN: usize = 16;
++const MAX_RUN: usize = 1024;
++
++/// A run of edges, as `Arc::into_raw` gives it. The origin that has it owns one reference.
++#[derive(Clone, Copy)]
++pub(crate) struct Run(*const [PackedQueryEdge]);
++
++/// SAFETY: It stands for an `Arc` of plain data.
++unsafe impl Send for Run {}
++/// SAFETY: As above.
++unsafe impl Sync for Run {}
++
++impl Run {
++    pub(crate) const fn edges(&self) -> &[PackedQueryEdge] {
++        // SAFETY: Whoever has a `&Run` borrows it from an origin, which owns a reference.
++        unsafe { &*self.0 }
++    }
++
++    /// The same for the same run, as long as an origin has it.
++    pub(crate) fn address(&self) -> usize {
++        self.0.cast::<()>() as usize
++    }
++}
++
++/// The runs by hash. Different runs with the same hash are kept apart by not sharing the later one.
++#[derive(Default)]
++struct Runs {
++    by_hash: FxHashMap<u64, Arc<[PackedQueryEdge]>>,
++    /// How many there may be before those that nobody has any more are looked for.
++    limit: usize,
++    released: usize,
++}
++
++static RUNS: LazyLock<Mutex<Runs>> = LazyLock::new(Mutex::default);
++
++impl Runs {
++    fn clean(&mut self) {
++        self.by_hash.retain(|_, run| Arc::strong_count(run) > 1);
++        if self.by_hash.capacity() > 4 * self.by_hash.len() {
++            self.by_hash.shrink_to_fit();
++        }
++        self.limit = (2 * self.by_hash.len()).max(1024);
++        self.released = 0;
++    }
++}
++
++/// Cuts a list of edges into runs. The caller has to [`release`] them.
++pub(crate) fn share(edges: &[PackedQueryEdge]) -> Vec<Run> {
++    let mut cut = Vec::with_capacity(2 * edges.len() >> RUN_BITS);
++    let (mut start, mut hash) = (0, 0u64);
++    for (index, edge) in edges.iter().enumerate() {
++        let mixed = edge.mixed();
++        hash = (hash.rotate_left(5) ^ mixed).wrapping_mul(0x517C_C1B7_2722_0A95);
++        let length = index + 1 - start;
++        let is_end = mixed & ((1 << RUN_BITS) - 1) == 0 && length >= MIN_RUN || length == MAX_RUN;
++        if is_end || index + 1 == edges.len() {
++            cut.push((hash, &edges[start..=index]));
++            (start, hash) = (index + 1, 0);
++        }
++    }
++
++    let mut runs = RUNS.lock();
++    let shared = cut.into_iter().map(|(hash, edges)| {
++        let run = match runs.by_hash.entry(hash) {
++            Entry::Occupied(run) if **run.get() == *edges => Arc::clone(run.get()),
++            Entry::Occupied(_) => Arc::from(edges),
++            Entry::Vacant(place) => Arc::clone(place.insert(Arc::from(edges))),
++        };
++        Run(Arc::into_raw(run))
++    });
++    let shared = shared.collect();
++    if runs.by_hash.len() > runs.limit {
++        runs.clean();
++    }
++    shared
++}
++
++/// Gives back what [`share`] has given.
++///
++/// # Safety
++///
++/// Each run comes from `share`, is released once, and isn't used after that.
++pub(crate) unsafe fn release(released: &[Run]) {
++    for run in released {
++        // SAFETY: Caller obligation.
++        drop(unsafe { Arc::from_raw(run.0) });
++    }
++    let mut runs = RUNS.lock();
++    runs.released += released.len();
++    if runs.released > 2 * runs.by_hash.len() {
++        runs.clean();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{MIN_EDGES, RUNS, release, share};
++    use crate::zalsa_local::{PackedQueryEdge, QueryEdge};
++    use crate::{DatabaseKeyIndex, Id};
++
++    fn edges(indexes: impl Iterator<Item = u32>) -> Vec<PackedQueryEdge> {
++        let ingredient = crate::zalsa::IngredientIndex::new(7);
++        indexes
++            .map(|index| {
++                // SAFETY: Far below the largest one.
++                let id = unsafe { Id::from_index(index) };
++                PackedQueryEdge::new(QueryEdge::input(DatabaseKeyIndex::new(ingredient, id)))
++                    .unwrap()
++            })
++            .collect()
++    }
++
++    #[test]
++    fn keeps_what_two_lists_have_in_common_once() {
++        let many = 40 * MIN_EDGES as u32;
++        let first = edges(900_000..900_000 + many);
++        // The same, with others before it and in the middle.
++        let second = edges((800_000..800_033).chain(900_000..905_000).chain([1, 2, 3]).chain(905_000..900_000 + many));
++        let (a, b) = (share(&first), share(&second));
++        let whole = |runs: &[super::Run]| runs.iter().flat_map(|run| run.edges().to_vec()).collect::<Vec<_>>();
++        assert!(whole(&a) == first && whole(&b) == second);
++        let own = b.iter().filter(|run| a.iter().all(|other| other.address() != run.address()));
++        assert!(own.count() <= 6);
++
++        // SAFETY: Both come from `share` and aren't used again.
++        unsafe {
++            release(&a);
++            release(&b);
++        }
++        let mut runs = RUNS.lock();
++        runs.clean();
++        assert!(runs.by_hash.values().all(|run| **run != first[..run.len().min(first.len())]));
++    }
++}
+diff -ruN a/src/zalsa_local.rs b/src/zalsa_local.rs
+--- a/src/zalsa_local.rs
++++ b/src/zalsa_local.rs
+@@ -24,6 +24,7 @@
+ use crate::durability::Durability;
+ use crate::key::DatabaseKeyIndex;
+ use crate::runtime::Stamp;
++use crate::shared_edges::{self, Run};
+ use crate::sync::atomic::AtomicBool;
+ use crate::table::{PageIndex, Slot, Table};
+ use crate::tracked_struct::{Identity, IdentityMap};
+@@ -902,6 +903,12 @@
+     /// The origin stores one inline slice of `QueryEdge`. Spilling the entire origin avoids
+     /// allocating a separate overflow object for each wide edge.
+     Wide = 0b100,
++
++    /// Every edge fits in [`PackedQueryEdge`], and there are many of them.
++    ///
++    /// The origin stores pointers to runs of edges that it shares with other origins, see
++    /// [`shared_edges`](crate::shared_edges).
++    Shared = 0b10000,
+ }
+ 
+ /// Encodes the semantic origin kind and retained edge layout in a single byte.
+@@ -911,7 +918,7 @@
+ 
+ impl QueryOriginTag {
+     const KIND_MASK: u8 = 0b011;
+-    const LAYOUT_MASK: u8 = 0b100;
++    const LAYOUT_MASK: u8 = 0b10100;
+ 
+     const fn assigned() -> Self {
+         QueryOriginTag(QueryOriginKind::Assigned as u8)
+@@ -931,10 +938,10 @@
+     }
+ 
+     const fn layout(self) -> QueryEdgeLayout {
+-        if self.0 & Self::LAYOUT_MASK == 0 {
+-            QueryEdgeLayout::Packed
+-        } else {
+-            QueryEdgeLayout::Wide
++        match self.0 & Self::LAYOUT_MASK {
++            0 => QueryEdgeLayout::Packed,
++            0b100 => QueryEdgeLayout::Wide,
++            _ => QueryEdgeLayout::Shared,
+         }
+     }
+ }
+@@ -950,7 +957,8 @@
+ /// | Derived  | No    | `SliceWithHeader<(), E>`                       | Edge count          |
+ /// | Derived  | Yes   | `SliceWithHeader<QueryRevisionsExtraInner, E>` | Edge count          |
+ ///
+-/// `E` is [`PackedQueryEdge`] or [`QueryEdge`], as recorded by [`QueryOriginTag`]. Assigned origins
++/// `E` is [`PackedQueryEdge`], [`QueryEdge`] or [`Run`], as recorded by [`QueryOriginTag`]. The
++/// metadata of the last is the number of runs, and each of them holds one reference. Assigned origins
+ /// without extra data require no allocation. Assigned origins with extra data use a regular box.
+ /// Derived origins always allocate their edge slice, placing the extra data in the same allocation
+ /// as the edges when it exists.
+@@ -1132,6 +1140,16 @@
+             packed.push(edge);
+         }
+ 
++        if length >= shared_edges::MIN_EDGES {
++            let runs = shared_edges::share(packed.initialized_slice());
++            drop(packed);
++            let mut shared = SliceWithHeader::allocate(runs.len());
++            let count = runs.len() as u32;
++            shared.extend(runs);
++            let allocation = shared.finish(header).into_raw();
++            return (QueryEdgeLayout::Shared, allocation, count);
++        }
++
+         let allocation = packed.finish(header).into_raw();
+         (QueryEdgeLayout::Packed, allocation, metadata)
+     }
+@@ -1251,6 +1269,19 @@
+                                 SliceWithHeader::<(), QueryEdge>::slice(allocation, length).as_ref(),
+                             )
+                         }
++                        (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Shared) => {
++                            QueryEdges::shared(
++                                SliceWithHeader::<(), Run>::slice(allocation, length).as_ref(),
++                            )
++                        }
++                        (OriginAndExtraLayout::WithExtra, QueryEdgeLayout::Shared) => {
++                            QueryEdges::shared(
++                                SliceWithHeader::<QueryRevisionsExtraInner, Run>::slice(
++                                    allocation, length,
++                                )
++                                .as_ref(),
++                            )
++                        }
+                         (OriginAndExtraLayout::WithExtra, QueryEdgeLayout::Packed) => {
+                             QueryEdges::packed(
+                                 SliceWithHeader::<QueryRevisionsExtraInner, PackedQueryEdge>::slice(
+@@ -1288,6 +1319,7 @@
+             }
+             (_, _, QueryEdgeLayout::Packed) => self.derived_allocation_size::<PackedQueryEdge>(),
+             (_, _, QueryEdgeLayout::Wide) => self.derived_allocation_size::<QueryEdge>(),
++            (_, _, QueryEdgeLayout::Shared) => self.derived_allocation_size::<Run>(),
+         };
+ 
+         #[cfg(feature = "salsa_unstable")]
+@@ -1340,6 +1372,22 @@
+                         (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Wide) => drop(
+                             SliceWithHeader::<(), QueryEdge>::from_raw_parts(allocation, length),
+                         ),
++                        (OriginAndExtraLayout::WithoutExtra, QueryEdgeLayout::Shared) => {
++                            let runs = SliceWithHeader::<(), Run>::slice(allocation, length);
++                            shared_edges::release(runs.as_ref());
++                            drop(SliceWithHeader::<(), Run>::from_raw_parts(allocation, length));
++                        }
++                        (OriginAndExtraLayout::WithExtra, QueryEdgeLayout::Shared) => {
++                            let runs = SliceWithHeader::<QueryRevisionsExtraInner, Run>::slice(
++                                allocation, length,
++                            );
++                            shared_edges::release(runs.as_ref());
++                            drop(
++                                SliceWithHeader::<QueryRevisionsExtraInner, Run>::from_raw_parts(
++                                    allocation, length,
++                                ),
++                            );
++                        }
+                         (OriginAndExtraLayout::WithExtra, QueryEdgeLayout::Packed) => drop(
+                             SliceWithHeader::<QueryRevisionsExtraInner, PackedQueryEdge>::from_raw_parts(
+                                 allocation, length,
+@@ -1698,8 +1746,8 @@
+ /// `index` stores the complete 32-bit key index separately. Only input edges can use
+ /// this representation. Output edges, ingredient indices, and generations that do
+ /// not fit use the wide [`QueryEdge`] layout.
+-#[derive(Copy, Clone)]
+-struct PackedQueryEdge {
++#[derive(Copy, Clone, PartialEq, Eq)]
++pub(crate) struct PackedQueryEdge {
+     index: u32,
+     metadata: u32,
+ }
+@@ -1711,7 +1759,7 @@
+     const GENERATION_MASK: u32 = 0xFFFFF;
+     const INGREDIENT_MASK: u32 = 0xFFF;
+ 
+-    const fn new(edge: QueryEdge) -> Option<Self> {
++    pub(crate) const fn new(edge: QueryEdge) -> Option<Self> {
+         let ingredient = edge.ingredient.as_u32();
+ 
+         if ingredient > Self::INGREDIENT_MASK || edge.generation > Self::GENERATION_MASK {
+@@ -1724,7 +1772,14 @@
+         })
+     }
+ 
+-    const fn edge(self) -> QueryEdge {
++    /// A number that spreads well, for hashing and to find where runs end.
++    pub(crate) const fn mixed(self) -> u64 {
++        let word = (self.metadata as u64) << 32 | self.index as u64;
++        let word = (word ^ (word >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++        word ^ (word >> 32)
++    }
++
++    pub(crate) const fn edge(self) -> QueryEdge {
+         QueryEdge {
+             index: self.index,
+             generation: self.metadata & Self::GENERATION_MASK,
+@@ -1746,6 +1801,7 @@
+ enum QueryEdgesData<'a> {
+     Packed(&'a [PackedQueryEdge]),
+     Wide(&'a [QueryEdge]),
++    Shared(&'a [Run]),
+ }
+ 
+ impl<'a> QueryEdges<'a> {
+@@ -1761,10 +1817,25 @@
+         }
+     }
+ 
++    const fn shared(runs: &'a [Run]) -> Self {
++        QueryEdges {
++            data: QueryEdgesData::Shared(runs),
++        }
++    }
++
++    /// The runs of edges, where the origin has them in that form.
++    pub(crate) const fn runs(self) -> Option<&'a [Run]> {
++        match self.data {
++            QueryEdgesData::Shared(runs) => Some(runs),
++            QueryEdgesData::Packed(_) | QueryEdgesData::Wide(_) => None,
++        }
++    }
++
+     #[cfg(feature = "accumulator")]
+-    pub(crate) const fn len(self) -> usize {
++    pub(crate) fn len(self) -> usize {
+         match self.data {
+             QueryEdgesData::Packed(edges) => edges.len(),
++            QueryEdgesData::Shared(_) => self.iter().len(),
+             QueryEdgesData::Wide(edges) => edges.len(),
+         }
+     }
+@@ -1774,6 +1845,7 @@
+         match self.data {
+             QueryEdgesData::Packed(edges) => std::mem::size_of_val(edges),
+             QueryEdgesData::Wide(edges) => std::mem::size_of_val(edges),
++            QueryEdgesData::Shared(runs) => std::mem::size_of_val(runs),
+         }
+     }
+ 
+@@ -1781,6 +1853,11 @@
+         let data = match self.data {
+             QueryEdgesData::Packed(edges) => QueryEdgeIterData::Packed(edges.iter()),
+             QueryEdgesData::Wide(edges) => QueryEdgeIterData::Wide(edges.iter()),
++            QueryEdgesData::Shared(runs) => QueryEdgeIterData::Shared {
++                front: [].iter(),
++                runs: runs.iter(),
++                back: [].iter(),
++            },
+         };
+ 
+         QueryEdgeIter { data }
+@@ -1788,7 +1865,7 @@
+ 
+     pub(crate) fn iter_outputs(self) -> impl DoubleEndedIterator<Item = QueryEdge> + use<'a> {
+         let wide_edges = match self.data {
+-            QueryEdgesData::Packed(_) => &[][..],
++            QueryEdgesData::Packed(_) | QueryEdgesData::Shared(_) => &[][..],
+             QueryEdgesData::Wide(edges) => edges,
+         };
+ 
+@@ -1811,6 +1888,11 @@
+ enum QueryEdgeIterData<'a> {
+     Packed(std::slice::Iter<'a, PackedQueryEdge>),
+     Wide(std::slice::Iter<'a, QueryEdge>),
++    Shared {
++        front: std::slice::Iter<'a, PackedQueryEdge>,
++        runs: std::slice::Iter<'a, Run>,
++        back: std::slice::Iter<'a, PackedQueryEdge>,
++    },
+ }
+ 
+ impl Iterator for QueryEdgeIter<'_> {
+@@ -1820,6 +1902,15 @@
+         match &mut self.data {
+             QueryEdgeIterData::Packed(edges) => edges.next().copied().map(PackedQueryEdge::edge),
+             QueryEdgeIterData::Wide(edges) => edges.next().copied(),
++            QueryEdgeIterData::Shared { front, runs, back } => loop {
++                if let Some(edge) = front.next() {
++                    return Some(edge.edge());
++                }
++                match runs.next() {
++                    Some(run) => *front = run.edges().iter(),
++                    None => return back.next().copied().map(PackedQueryEdge::edge),
++                }
++            },
+         }
+     }
+ 
+@@ -1836,6 +1927,15 @@
+                 edges.next_back().copied().map(PackedQueryEdge::edge)
+             }
+             QueryEdgeIterData::Wide(edges) => edges.next_back().copied(),
++            QueryEdgeIterData::Shared { front, runs, back } => loop {
++                if let Some(edge) = back.next_back() {
++                    return Some(edge.edge());
++                }
++                match runs.next_back() {
++                    Some(run) => *back = run.edges().iter(),
++                    None => return front.next_back().copied().map(PackedQueryEdge::edge),
++                }
++            },
+         }
+     }
+ }
+@@ -1845,6 +1945,11 @@
+         match &self.data {
+             QueryEdgeIterData::Packed(edges) => edges.len(),
+             QueryEdgeIterData::Wide(edges) => edges.len(),
++            QueryEdgeIterData::Shared { front, runs, back } => {
++                front.len()
++                    + runs.clone().map(|run| run.edges().len()).sum::<usize>()
++                    + back.len()
++            }
+         }
+     }
+ }
