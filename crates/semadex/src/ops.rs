@@ -2073,8 +2073,21 @@ impl Call<'_> {
 
     fn run_task(&self) -> Result<Value> {
         let t = self.ws.task(self.need("task")?, self.cwd())?;
-        let args: Vec<String> =
+        let mut args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        // `run unused --json` is meant for semadex. A command may have such an option of its own, and so may a
+        // program that is profiled.
+        if (t.core.is_some() || t.engine.is_some()) && !t.name.ends_with("profile") {
+            let own = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            if let Some(i) = args[..own].iter().position(|a| a == "--json" || a == "--yaml") {
+                let format = args.remove(i).split_off(2);
+                let mut params = self.params.clone();
+                params["args"] = json!(args);
+                let mut v = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.run_task()?;
+                v["format"] = json!(format);
+                return Ok(v);
+            }
+        }
         if let Some(own) = t.core {
             let begin = Instant::now();
             // The build can be in a folder.

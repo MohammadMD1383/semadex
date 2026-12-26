@@ -444,9 +444,11 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
         _ => None,
     };
     let show = |op: &str, v: &Value| {
-        print(&if cli.json {
+        // Where it was asked for behind the name of a task.
+        let as_task = v["format"].as_str().filter(|_| op == "run");
+        print(&if cli.json || as_task == Some("json") {
             v.to_string() + "\n"
-        } else if cli.yaml {
+        } else if cli.yaml || as_task == Some("yaml") {
             render::yaml(v)
         } else {
             render::text(op, v)

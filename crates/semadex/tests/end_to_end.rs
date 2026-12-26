@@ -435,6 +435,10 @@ fn an_engine_does_a_task_of_its_own() {
     assert_eq!(p.ok(&["run", "ask", "--", "a", "b"]), "a b\n");
     let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "--json", "--", "a"])).unwrap();
     assert_eq!(answer["data"]["words"], serde_json::json!(["a"]));
+    let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "a", "--json"])).unwrap();
+    assert_eq!((&answer["text"], &answer["task"]), (&json!("a"), &json!("ask")));
+    assert!(p.ok(&["run", "ask", "a", "--yaml"]).contains("text: a\n"));
+    assert_eq!(p.ok(&["run", "ask", "a", "--", "--json"]), "a -- --json\n");
     assert_eq!(p.run(&["run", "ask"]).0, 1);
     // What it wants to have written is written, and checked.
     let said = p.ok(&["run", "ask", "--", "write", "a.toy", "use nowhere"]);
