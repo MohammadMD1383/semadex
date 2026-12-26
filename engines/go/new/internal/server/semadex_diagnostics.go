@@ -68,6 +68,12 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	case file.Mod, file.Work:
 		all, err := moduleDiagnostics(ctx, snapshot)
 		return all[uri], err
+	case file.Tmpl:
+		t, err := golang.SemadexTemplatesOf(ctx, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		return t.Problems[uri], nil
 	default:
 		return nil, nil
 	}
@@ -95,7 +101,14 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if syntaxErrors(mps[0], types) {
 		types[uri] = onlySyntax(types[uri])
 	}
-	ds := advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
+	if cache.SemadexCFailed(mps[0]) {
+		types[uri] = withoutC(types[uri])
+	}
+	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	ds := advice(ctx, snapshot, uri, append(golang.CombineDiagnostics(types[uri], analysis[uri]), templates.Problems[uri]...))
 	if rel, err := filepath.Rel(snapshot.View().Root().Path(), uri.Path()); err == nil && mps[0].Name == "main" && ignoredByGo(rel) {
 		// A folder of samples, each a program of its own.
 		ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
@@ -285,7 +298,7 @@ func ignoredByGo(rel string) bool {
 }
 
 // ignoredFiles returns the Go files that are in no package: those in folders such as testdata, and
-// programs of their own, with `//go:build ignore`.
+// programs of their own, with `//go:build ignore`. So are pages that no Go code loads as a template.
 func (s *server) ignoredFiles(ctx context.Context, views []*cache.View) []protocol.DocumentURI {
 	var out []protocol.DocumentURI
 	for _, v := range views {
@@ -297,7 +310,7 @@ func (s *server) ignoredFiles(ctx context.Context, views []*cache.View) []protoc
 			if d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(path, ".s") {
+			if strings.HasSuffix(path, ".s") || slices.Contains(v.Folder().Options.TemplateExtensions, strings.TrimPrefix(filepath.Ext(path), ".")) {
 				out = append(out, protocol.URIFromPath(path)) // only the assembler can tell
 				return nil
 			}
@@ -340,7 +353,11 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 	// The widest package per path is the one to analyze; see fileDiagnosticsOf.
 	widest := make(map[metadata.PackagePath]*metadata.Package)
 	mps = slices.DeleteFunc(mps, func(mp *metadata.Package) bool {
-		return !slices.ContainsFunc(mp.CompiledGoFiles, func(u protocol.DocumentURI) bool {
+		files := mp.CompiledGoFiles
+		if len(files) == 0 {
+			files = mp.GoFiles // the C compiler failed
+		}
+		return !slices.ContainsFunc(files, func(u protocol.DocumentURI) bool {
 			rel, err := filepath.Rel(snapshot.View().Root().Path(), u.Path())
 			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) // open files bring theirs
 		})
@@ -377,7 +394,17 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 					types[uri] = onlySyntax(types[uri])
 				}
 			}
-			for _, uri := range mp.CompiledGoFiles {
+			files := mp.CompiledGoFiles
+			if cache.SemadexCFailed(mp) {
+				files = slices.Clone(files)
+				for uri := range types {
+					types[uri] = withoutC(types[uri])
+					if cache.SemadexIsC(uri.Path()) {
+						files = append(files, uri)
+					}
+				}
+			}
+			for _, uri := range files {
 				if _, done := found[uri]; !done && uri.Path() != "" {
 					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
 					if _, ok := all[uri]; !ok {
@@ -388,6 +415,16 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		}
 		add(found)
 	}
+	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
+	if err != nil {
+		return fmt.Errorf("checking templates: %w", err)
+	}
+	for uri := range templates.Files {
+		if _, ok := all[uri]; !ok {
+			all[uri] = nil
+		}
+	}
+	add(templates.Problems)
 	if len(broken) > 0 {
 		for uri, ds := range all {
 			all[uri] = slices.DeleteFunc(ds, func(d *cache.Diagnostic) bool {
@@ -406,6 +443,11 @@ func syntaxErrors(mp *metadata.Package, types diagMap) bool {
 	return slices.ContainsFunc(mp.CompiledGoFiles, func(uri protocol.DocumentURI) bool {
 		return slices.ContainsFunc(types[uri], func(d *cache.Diagnostic) bool { return d.Source == cache.ParseError })
 	})
+}
+
+// withoutC leaves out that C names are unknown, because the C code doesn't compile.
+func withoutC(ds []*cache.Diagnostic) []*cache.Diagnostic {
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return strings.HasPrefix(d.Message, "undefined: C.") })
 }
 
 func onlySyntax(ds []*cache.Diagnostic) []*cache.Diagnostic {

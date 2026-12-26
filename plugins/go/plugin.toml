@@ -6,13 +6,14 @@ version = "0.1.0"
 [[engine]]
 id = "go"
 command = ["{plugin}/bin/semadex-go"]
-languages = { go = "go", mod = "go.mod", work = "go.work", s = "go.s" }
+languages = { go = "go", mod = "go.mod", work = "go.work", s = "go.s", tmpl = "tmpl", gotmpl = "tmpl", gohtml = "tmpl", html = "tmpl" }
+shared = ["tmpl", "gotmpl", "gohtml", "html"]
 roots = ["go.work", "go.mod"]
-watch = ["go.sum", "go.work.sum", "modules.txt"]
+watch = ["go.sum", "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.m", "*.mm", "go.work.sum", "modules.txt"]
 exclude = ['/vendor/', '/testdata/', '/node_modules/']
 check = "complete"
 # The core says itself when files changed, so there is nothing to wait for or to push.
-initialization-options = { pullDiagnostics = true, watchedFileDelay = "0s" }
+initialization-options = { pullDiagnostics = true, watchedFileDelay = "0s", templateExtensions = ["tmpl", "gotmpl", "gohtml", "html"] }
 
 # Delve with a small front that builds what `go test` and `go run` would run.
 [[debugger]]

@@ -472,6 +472,17 @@ fn with_two_languages() -> Project {
 }
 
 #[test]
+fn shared_extensions_need_a_root() {
+    let p = with_two_languages();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("languages = { tic", "shared = [\"tic\"]\nlanguages = { tic")).unwrap();
+    assert!(p.ok(&["outline", "c.tic"]).contains("three"));
+    std::fs::remove_file(p.root.join("toy.root")).unwrap();
+    assert!(p.run(&["outline", "c.tic"]).2.contains("no installed plugin handles c.tic"));
+}
+
+#[test]
 fn two_languages_see_each_other() {
     let p = with_two_languages();
     assert!(p.ok(&["check", "d.toy"]).starts_with("0 errors"));

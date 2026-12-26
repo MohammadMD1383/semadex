@@ -43,6 +43,7 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 # Optional:
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
