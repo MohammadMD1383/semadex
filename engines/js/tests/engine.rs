@@ -1518,3 +1518,146 @@ fn packages_of_yarn_plug_n_play() {
     std::fs::write(e.root.join(".pnp.cjs"), plug_n_play(r#", ["late", "npm:1"]"#)).unwrap();
     assert_eq!(errors(&mut e).len(), 2);
 }
+
+/// The text of a file after it moved.
+fn converted(e: &mut Engine, from: &str, to: &str) -> String {
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": [{"oldUri": e.uri(from), "newUri": e.uri(to)}]}));
+    let own = e.uri(from);
+    let mut text = std::fs::read_to_string(e.root.join(from)).unwrap();
+    let docs = edit["documentChanges"].as_array().unwrap().iter().filter(|d| d["textDocument"]["uri"] == own.as_str());
+    let mut all: Vec<&Value> = docs.flat_map(|d| d["edits"].as_array().unwrap()).collect();
+    let place = |v: &Value| (v["line"].as_u64().unwrap() as usize, v["character"].as_u64().unwrap() as usize);
+    all.sort_by_key(|c| std::cmp::Reverse((place(&c["range"]["start"]), place(&c["range"]["end"]))));
+    let at = |t: &str, (line, column): (usize, usize)| t.split_inclusive('\n').take(line).map(str::len).sum::<usize>() + column;
+    for c in all {
+        let (start, end) = (at(&text, place(&c["range"]["start"])), at(&text, place(&c["range"]["end"])));
+        text.replace_range(start..end, c["newText"].as_str().unwrap());
+    }
+    text
+}
+
+#[test]
+fn comments_become_types() {
+    let config = r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "allowJs": true, "checkJs": true, "types": []}}"#;
+    let a = "/** @import { B } from './b.js' */
+/**
+ * What to do.
+ * @typedef {object} Options
+ * @property {string} name its name
+ * @property {number} [size]
+ */
+
+/**
+ * Holds things.
+ * @template T
+ */
+export class Box {
+  /** @private */
+  count = 0;
+
+  /**
+   * @param {T} first the first
+   * @param {Options} [options]
+   */
+  constructor(first, options) {
+    /** @type {T[]} what is inside */
+    this.all = [first];
+    this.name = options?.name;
+  }
+
+  /**
+   * Finds.
+   * @template {keyof B} K
+   * @param {(t: T) => boolean} test
+   * @param {...K} keys
+   * @returns {T | undefined}
+   */
+  find(test, ...keys) {
+    return this.all.find(t => test(t));
+  }
+}
+
+/**
+ * @overload
+ * @param {string} a
+ * @returns {string}
+ */
+/**
+ * @overload
+ * @param {number} a
+ * @returns {number}
+ */
+/** @param {string | number} a */
+export function same(a) {
+  return /** @type {any} */ (a);
+}
+
+/** @type {Map<string, ?B>} */
+export const known = new Map();
+var made = () => 1;
+made.times = 0;
+";
+    let mut e = Engine::on(&[("tsconfig.json", config), ("a.js", a), ("b.js", "/** @typedef {{ x: 1 }} B */\nexport {};\n")]);
+    assert_eq!(converted(&mut e, "a.js", "a.ts"), "import type { B } from './b.js';
+/** What to do. */
+export type Options = {
+  /** its name */
+  name: string;
+  size?: number;
+};
+
+/**
+ * Holds things.
+ */
+export class Box<T> {
+  /** what is inside */
+  all: T[];
+  name: string | undefined;
+
+  private count = 0;
+
+  /**
+   * @param first the first
+   */
+  constructor(first: T, options?: Options) {
+    this.all = [first];
+    this.name = options?.name;
+  }
+
+  /**
+   * Finds.
+   */
+  find<K extends keyof B>(test: (t: T) => boolean, ...keys: K[]): T | undefined {
+    return this.all.find(t => test(t));
+  }
+}
+
+export function same(a: string): string;
+export function same(a: number): number;
+export function same(a: string | number) {
+  return (a as any);
+}
+
+export const known: Map<string, B | null> = new Map();
+const made = () => 1;
+made.times = 0;
+");
+}
+
+#[test]
+fn commonjs_becomes_modules_of_typescript() {
+    let config = r#"{"compilerOptions": {"module": "commonjs", "strict": false, "allowJs": true, "checkJs": true, "types": []}, "include": ["*.js"]}"#;
+    let mut e = Engine::on(&[
+        ("tsconfig.json", config),
+        ("package.json", "{}"),
+        ("list.js", "'use strict';\n\nconst { two } = require('./two');\nconst Item = require('./item');\n\nfunction one(a, b) {\n  return two + a + b;\n}\n\nmodule.exports = { one, two: two, Item };\none(1);\n"),
+        ("two.js", "exports.two = 2;\nexports.names = {};\nexports.names.a = 1;\n"),
+        ("item.js", "/** @typedef {String} Name */\nclass Item {}\nItem.all = [1];\nmodule.exports = Item;\n"),
+        ("later.js", "module.exports = { a: 1, b() {} };\nif (Date) module.exports.a = 2;\n"),
+        ("use.js", "const { one } = require('./list');\none(1, 2);\n"),
+    ]);
+    assert_eq!(converted(&mut e, "list.js", "list.ts"), "import { two } from './two';\nimport Item from './item';\n\nfunction one(a, b?: any) {\n  return two + a + b;\n}\n\nexport { one, two, Item };\none(1);\n");
+    assert_eq!(converted(&mut e, "two.js", "two.ts"), "export const two = 2;\nexport const names: Record<string, any> = {};\nnames.a = 1;\n");
+    assert_eq!(converted(&mut e, "item.js", "item.ts"), "type Name = string;\nclass Item {\n    declare static all: number[];\n}\nItem.all = [1];\nexport = Item;\n\ndeclare namespace Item {\n  export { Name };\n}\n");
+    assert_eq!(converted(&mut e, "later.js", "later.ts"), "const later = { a: 1, b() {} };\nif (Date) later.a = 2;\n\nexport = later;\n");
+}

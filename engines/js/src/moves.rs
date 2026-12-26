@@ -3,7 +3,7 @@
 
 use crate::graph::{SOURCES, is_mixed, resolve, script_ranges};
 use crate::text::{self, mentions};
-use crate::{Answer, Engine, commonjs};
+use crate::{Answer, Engine, commonjs, refactor};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -23,6 +23,32 @@ struct Move {
 fn after(moves: &[Move], p: &Path) -> PathBuf {
     let to = |m: &Move| Some(if p == m.old { m.new.clone() } else { m.new.join(p.strip_prefix(&m.old).ok()?) });
     moves.iter().find_map(to).unwrap_or_else(|| p.to_owned())
+}
+
+/// JavaScript that becomes TypeScript.
+fn is_new_language(m: &Move) -> bool {
+    let ending = |p: &Path| p.extension().and_then(|x| x.to_str()).unwrap_or("").to_owned();
+    matches!(&*ending(&m.old), "js" | "jsx" | "mjs" | "cjs") && matches!(&*ending(&m.new), "ts" | "tsx" | "mts" | "cts") && m.old.is_file()
+}
+
+/// `./a.js` goes on meaning `a.ts`, except where a project wants `./a.ts`, or has no TypeScript yet.
+fn compiled_names(e: &Engine, m: &Move, edit: &mut Value) {
+    let (Some(name), Some(x)) = (m.new.file_name().and_then(|n| n.to_str()), m.new.extension().and_then(|x| x.to_str())) else { return };
+    let compiled = format!("{}{}", name.strip_suffix(x).unwrap_or(name), x.replace("tsx", "js").replace("ts", "js"));
+    for d in edit["documentChanges"].as_array_mut().into_iter().flatten() {
+        let Some(file) = d["textDocument"]["uri"].as_str().and_then(text::path_of) else { continue };
+        let config = file.ancestors().skip(1).take_while(|d| d.starts_with(e.root())).map(|d| d.join("tsconfig.json")).find(|c| c.is_file());
+        let Some(config) = config.and_then(|c| std::fs::read_to_string(c).ok()) else { continue };
+        if config.contains("allowImportingTsExtensions") || config.contains("rewriteRelativeImportExtensions") || config.contains("erasableSyntaxOnly") {
+            continue;
+        }
+        for x in d["edits"].as_array_mut().into_iter().flatten() {
+            let to = x["newText"].as_str().and_then(|t| Some(format!("{}{compiled}", t.strip_suffix(name)?)));
+            if let Some(to) = to {
+                x["newText"] = json!(to);
+            }
+        }
+    }
 }
 
 /// Without `.` and `..`.
@@ -352,6 +378,10 @@ pub fn rename_files(e: &Engine, p: &Value) -> Answer {
                 commonjs::add_edit(&mut edit, &uri, json!({"range": at["range"], "newText": to}));
             }
         }
+    }
+    for m in moves.iter().filter(|m| is_new_language(m)) {
+        compiled_names(e, m, &mut edit);
+        refactor::typescript::convert(e, &m.old, &m.new, &mut edit);
     }
     let left = settings(e, &moves, &mut edit);
     if let Some((first, more)) = left.split_first() {
