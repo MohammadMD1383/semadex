@@ -448,7 +448,7 @@ fn needs_no_object(d: P<Node>, member: Option<P<ast::Symbol>>) -> bool {
         return super::statics::own_this(code).is_none() && !of.parent().is_some_and(|c| ast::is_class_like(c) && of.kind() == Kind::MethodDeclaration);
     }
     let hook = |n: P<Node>| {
-        let callee = n.expression().filter(|_| n.kind() == Kind::CallExpression);
+        let callee = Some(n).filter(|n| n.kind() == Kind::CallExpression).and_then(|n| n.expression());
         let name = callee.and_then(|c| if c.kind() == Kind::Identifier { Some(c) } else { c.name().filter(|_| c.kind() == Kind::PropertyAccessExpression) });
         name.is_some_and(|n| n.text().strip_prefix("use").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase())))
     };

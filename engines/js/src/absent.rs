@@ -24,6 +24,8 @@ pub struct Absent {
     listed: usize,
     /// Packages of this repository, with their folders.
     unbuilt: BTreeMap<String, PathBuf>,
+    /// Whether `prisma generate` has not been run.
+    prisma: bool,
     /// Whether the config is made of one in a missing package.
     options: bool,
     /// Whether types are missing that only bring names along.
@@ -99,6 +101,9 @@ fn look(root: &Path, dir: &Path) -> Absent {
     let mut out = Absent { dir: dir.to_owned(), ..Absent::default() };
     let json: Value = std::fs::read(dir.join("package.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
     out.name = json["name"].as_str().unwrap_or("").to_owned();
+    let configs = std::fs::read_to_string(dir.join("tsconfig.json")).unwrap_or_default();
+    let base = configs.split('"').find(|t| t.starts_with('.') && t.ends_with(".json")).and_then(|b| std::fs::read_to_string(dir.join(b)).ok()).unwrap_or_default();
+    let as_node = [&configs, &base].iter().any(|t| ["nodenext", "node16", "node18", "node20"].iter().any(|m| t.to_ascii_lowercase().contains(&format!("\"{m}\""))));
     for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
         for (name, wanted) in json[section].as_object().into_iter().flatten() {
             out.listed += 1;
@@ -110,12 +115,17 @@ fn look(root: &Path, dir: &Path) -> Absent {
                 continue;
             };
             let Ok(real) = at.canonicalize() else { continue };
+            if name == "@prisma/client" {
+                let types = real.ancestors().nth(2).map(|d| d.join(".prisma/client/index.d.ts"));
+                out.prisma = types.and_then(|t| std::fs::read_to_string(t).ok()).is_none_or(|t| t.contains("PrismaClient: any"));
+            }
             if real.starts_with(root) && !real.components().any(|c| c.as_os_str() == "node_modules") {
                 let json: Value = std::fs::read(real.join("package.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
                 let sources = crate::sources::readable(&real, &json);
                 out.sources |= sources.is_some();
+                let lost = as_node && crate::sources::need_a_bundler(&real, &json);
                 let json = sources.unwrap_or(json);
-                if is_unbuilt(&real, &json) {
+                if lost || is_unbuilt(&real, &json) {
                     out.unbuilt.insert(name.clone(), real);
                 }
             }
@@ -126,7 +136,6 @@ fn look(root: &Path, dir: &Path) -> Absent {
     out.sources |= dir.starts_with(root) && crate::sources::readable(dir, &json).is_some();
     out.missing.sort();
     // One that git ignores is not lost, only not made yet.
-    let configs = std::fs::read_to_string(dir.join("tsconfig.json")).unwrap_or_default();
     let extended = configs.split_once("\"extends\"").map_or("", |c| c.1.split(['}', '{']).next().unwrap_or(""));
     let extended = &extended[..extended.find(']').filter(|_| extended.trim_start_matches([':', ' ']).starts_with('[')).or(extended.find(',')).unwrap_or(extended.len())];
     out.options = extended.split('"').filter_map(package_of).any(|n| out.missing.contains(&n));
@@ -164,7 +173,7 @@ fn is_generated(root: &Path, file: &Path, module: &str) -> bool {
     let at = file.parent().unwrap_or(file).join(module);
     module.contains("/+types/") || module.ends_with("/$types") || {
         let at = crate::debug::source_map::normal(&at);
-let bare = at.with_extension("");
+        let bare = at.with_extension("");
         let named = |base: &Path| [".ts", ".tsx", ".d.ts"].iter().any(|e| is_ignored_by_name(root, &PathBuf::from(format!("{}{e}", base.display()))));
         is_ignored(root, &at) || named(&at) || at.extension().is_some_and(|e| matches!(e.to_str(), Some("js" | "mjs" | "jsx"))) && named(&bare)
     }
@@ -213,7 +222,7 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
     let sources = all.iter().any(|a| a.sources);
     problems.retain(|d| {
         let c = code(d);
-        if sources && (unnamed(c) || c == 6059) || imported && matches!(c, 2304 | 2552) {
+        if sources && (unnamed(c) || matches!(c, 1479 | 6059)) || imported && matches!(c, 2304 | 2552) {
             return false;
         }
         let message = d["message"].as_str().unwrap_or("");
@@ -226,14 +235,14 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
         let options = || all.iter().find(|a| a.config.is_some() || a.options).filter(|_| !is_sure(d) || matches!(c, 1259 | 1323 | 1343 | 1378 | 2304 | 2552 | 2307 | 2882 | 5083 | 6053) && !module().is_some_and(|m| m.starts_with('.')));
         let named = || message.split('\'').nth(1).filter(|_| of_module(c) || matches!(c, 2305 | 2614 | 2724)).and_then(|m| package_of(m.trim_matches('"'))).and_then(|name| {
             let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
-            all.iter().find(|a| a.unbuilt.contains_key(&name) || a.missing.contains(&name) || a.missing.contains(&types))
+            all.iter().find(|a| a.unbuilt.contains_key(&name) || a.missing.contains(&name) || a.missing.contains(&types) || a.prisma && name == "@prisma/client")
         });
         // Without most of what it stands on nothing about types is known.
         let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed || a.missing.len() == a.listed && a.missing.iter().any(|m| m != "typescript")).filter(|_| !is_sure(d));
         let platform = || matches!(c, 2304 | 2552) && message.split('\'').nth(1).is_some_and(is_of_a_platform);
         // `vite/client` and the like say what an import of these is.
         let asset = || module().is_some_and(|m| m.contains('?') || [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".webp"].iter().any(|e| m.ends_with(e)));
-        let some = || all.iter().find(|a| !a.missing.is_empty() || !a.unbuilt.is_empty()).filter(|_| follows(c) || platform() || asset());
+        let some = || all.iter().find(|a| !a.missing.is_empty() || !a.unbuilt.is_empty() || a.prisma).filter(|_| follows(c) || platform() || asset());
         let cause = options().or_else(made).or_else(named).or_else(most).or_else(some);
         if let Some(a) = cause && !told.iter().any(|t| t.dir == a.dir) {
             told.push(a);
@@ -280,7 +289,8 @@ pub fn tell(e: &Engine) {
     }
     let mut said = Vec::new();
     let configs: BTreeSet<String> = all.iter().filter_map(|a| Some(a.dir.join(a.config.as_ref()?).strip_prefix(root).ok()?.display().to_string())).collect();
-    let made: Vec<String> = configs.into_iter().chain(std::mem::take(&mut *GENERATED.lock().unwrap_or_else(|e| e.into_inner()))).collect();
+    let prisma = all.iter().any(|a| a.prisma).then(|| "@prisma/client".to_owned());
+    let made: Vec<String> = configs.into_iter().chain(prisma).chain(std::mem::take(&mut *GENERATED.lock().unwrap_or_else(|e| e.into_inner()))).collect();
     if !made.is_empty() {
         let by = all.iter().find_map(|a| generator(root, &a.dir)).map(|c| format!("; `{c}` writes such files")).unwrap_or_default();
         said.push(format!("{} {} written by a tool and not there yet{by}", names(&made.iter().map(String::as_str).collect::<Vec<_>>()), if made.len() == 1 { "is" } else { "are" }));

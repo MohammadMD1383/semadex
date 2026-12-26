@@ -2646,3 +2646,91 @@ fn a_fresh_clone_has_no_errors_of_its_own_making() {
     found.sort();
     assert_eq!(found, ["key.tsx 1308", "made.ts 2307"]);
 }
+
+#[test]
+fn what_an_older_typescript_or_a_generated_client_explains_is_no_error() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"dependencies": {"@prisma/client": "5", "near": "1"}, "devDependencies": {"typescript": "5.4"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "types": [], "target": "es2022", "module": "nodenext"}}"#),
+        ("node_modules/typescript/package.json", r#"{"name": "typescript", "version": "5.4.2"}"#),
+        // `Map.keys()` gives a `MapIterator`, which 5.4 calls an `IterableIterator`.
+        ("keys.ts", "export const of = (m: Map<string, number>): { next(): { value: 1 } } => m.keys();\nexport const n: string = 1;\n"),
+        ("node_modules/@prisma/client/package.json", r#"{"name": "@prisma/client", "version": "5.0.0", "types": "index.d.ts"}"#),
+        ("node_modules/@prisma/client/index.d.ts", "export * from '.prisma/client';\n"),
+        ("db.ts", "import { PrismaClient, type User } from '@prisma/client';\nexport const all = (u: User[]) => new PrismaClient().user.many(u);\n"),
+        ("near.test-d.ts", "import { expectError } from 'other-tsd';\nimport { near } from './near.js';\nexpectError(near(''));\nnear('');\n"),
+        ("near.ts", "export const near = (n: number) => n;\n"),
+    ]);
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let mut all: Vec<String> = Vec::new();
+    for i in r["items"].as_array().unwrap() {
+        let f = i["uri"].as_str().unwrap().strip_prefix(&e.uri("")).unwrap().to_owned();
+        all.extend(i["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1 && d["code"] != 2307).map(|d| format!("{f} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"])));
+    }
+    all.sort();
+    assert_eq!(all, ["keys.ts 2 2322", "near.test-d.ts 4 2345"]);
+}
+
+#[test]
+fn functions_that_a_class_gets_from_a_whole_module_are_followed() {
+    let files = [
+        ("css.ts", "export function css(this: unknown, a?: string): number {\n  return a ? 1 : 0;\n}\nexport const other = 1;\n"),
+        ("c.ts", "import * as Css from './css';\ntype CssType = typeof Css;\nexport class C<T> {\n  t?: T;\n}\nexport interface C<T> extends CssType {}\nObject.assign(C.prototype, Css);\n"),
+        ("use.ts", "import { C } from './c';\nnew C<number>().css('b');\nconst { css } = new C<string>();\nexport const all = [css, { css: 1 }.css];\n"),
+    ];
+    let mut e = Engine::on(&files);
+    for f in files {
+        e.open(f.0);
+    }
+    let at = json!({"textDocument": {"uri": e.uri("css.ts")}, "position": {"line": 0, "character": 16}});
+    let mut p = at.clone();
+    p["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", p);
+    let mut places: Vec<String> = r.as_array().unwrap().iter().map(|l| format!("{}:{}", l["uri"].as_str().unwrap().rsplit('/').next().unwrap(), l["range"]["start"]["line"])).collect();
+    places.sort();
+    assert_eq!(places, ["use.ts:1", "use.ts:2"]);
+    let mut p = at;
+    p["newName"] = json!("style");
+    let edit = e.ask("textDocument/rename", p);
+    let uri = e.uri("use.ts");
+    let edits = edit["changes"].get(&uri).or_else(|| edit["documentChanges"].as_array()?.iter().find(|d| d["textDocument"]["uri"] == json!(uri))?.get("edits")).unwrap();
+    assert_eq!(applied(files[2].1, edits), "import { C } from './c';\nnew C<number>().style('b');\nconst { style: css } = new C<string>();\nexport const all = [css, { css: 1 }.css];\n");
+    // Who takes the file whole finds everything in it.
+    let out = move_to(&files, "css.ts", "css", "css2").unwrap();
+    assert!(out["css.ts"].contains("export { css } from \"./css2\""), "{}", out["css.ts"]);
+}
+
+#[test]
+fn moved_code_keeps_all_of_its_comment_and_the_braces_of_the_file() {
+    let files = [
+        ("a.ts", "import type {C} from './all';\n\nexport const x = 1; // about x\n\n/**\nAdds.\n\n```\nadd(1);\n```\n*/\n// eslint-disable-next-line\nexport const add = (n: number): C => ({c: n});\n"),
+        ("all.ts", "export * from './c';\n"),
+        ("c.ts", "export interface C {\n  c: number;\n}\n"),
+    ];
+    let out = move_to(&files, "a.ts", "add = ", "b").unwrap();
+    assert_eq!(out["a.ts"], "export {add} from './b';\nexport const x = 1; // about x\n");
+    assert_eq!(out["b.ts"], "import type {C} from './all';\n\n/**\nAdds.\n\n```\nadd(1);\n```\n*/\n// eslint-disable-next-line\nexport const add = (n: number): C => ({c: n});\n");
+    // That file only passes `C` on.
+    let out = move_to(&files, "a.ts", "add = ", "all").unwrap();
+    assert!(out["all.ts"].starts_with("import type {C} from './c';\n\nexport * from './c';\n"), "{}", out["all.ts"]);
+}
+
+#[test]
+fn an_inlined_parameter_keeps_a_type_that_allows_more() {
+    let inline = |code: &str, name: &str| across(&[("a.ts", code)], "a.ts", name, "Inline function", "").map(|mut f| f.remove("a.ts").unwrap());
+    let out = inline("interface D extends E {\n  data?: number;\n}\ninterface E {\n  e: 1;\n}\nfunction set(d: D) {\n  d.data = 1;\n}\nexport function f(e: E) {\n  set(e);\n}\n", "set").unwrap();
+    assert!(out.contains("  const d: D = e;\n  d.data = 1;\n"), "{out}");
+    let out = inline("const has = (e: { code?: string }) => e.code !== undefined && e.code.length > 1;\nexport function f(e: unknown) {\n  if (has(e as { code?: string })) return 1;\n  return 2;\n}\n", "has").unwrap();
+    assert!(out.contains("  const e1 = e as { code?: string };\n  if (e1.code !== undefined && e1.code.length > 1) return 1;\n"), "{out}");
+    let out = inline("function make(o?: { a: 1 }) {\n  o = { a: 1, ...o };\n  return o.a;\n}\nexport const n = make();\n", "make").unwrap();
+    assert!(out.starts_with("let o = undefined as { a: 1 } | undefined;\no = { a: 1, ...o };\nexport const n = o.a;\n"), "{out}");
+}
+
+#[test]
+fn a_name_with_a_type_that_names_it_too_has_offers() {
+    let mut e = Engine::on(&[("a.ts", "declare const s: { f(n: number): void };\nconst t = s;\nexport const u = t.f(1 as Parameters<typeof t.f>[0]);\n")]);
+    e.open("a.ts");
+    let at = json!({"line": 1, "character": 6});
+    let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.ts")}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}));
+    assert!(!r.as_array().unwrap().is_empty());
+}

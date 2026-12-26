@@ -77,6 +77,8 @@ pub fn references(e: &Engine, p: &Value) -> Answer {
         let more = missing(e, &word, &declared, &found)?;
         found.extend(more);
     }
+    let more = crate::through::missing(e, p, &found)?;
+    found.extend(more);
     Ok(Value::Array(found))
 }
 
@@ -148,19 +150,21 @@ fn renamed(e: &Engine, p: &Value) -> Answer {
     if edit.is_null() {
         return Ok(edit);
     }
-    let Some((word, declared)) = declared_in_js(e, p)? else { return Ok(edit) };
+    let mut more = crate::through::missing(e, p, &edited(&edit))?;
+    let (word, declared) = declared_in_js(e, p)?.unwrap_or_default();
     // Only `exports.name = ...`. For `module.exports = { name }` tsrs keeps the exported name.
     let exported = declared.iter().any(|d| {
         let source = d["uri"].as_str().and_then(|u| e.text(u)).unwrap_or_default();
         source[..text::offset(&source, &d["range"]["start"])].ends_with("exports.")
     });
-    if !exported {
-        return Ok(edit);
+    if exported {
+        more.extend(missing(e, &word, &declared, &edited(&edit))?);
     }
-    for l in missing(e, &word, &declared, &edited(&edit))? {
+    for l in more {
         let uri = l["uri"].as_str().unwrap_or("");
         let source = e.text(uri).unwrap_or_default();
         let at = text::offset(&source, &l["range"]["start"]);
+        let word = text::word_at(&source, at);
         let after = source[at + word.len()..].trim_start();
         let new = p["newName"].as_str().unwrap_or("");
         let text = if source[..at].ends_with('.') || after.starts_with(':') {

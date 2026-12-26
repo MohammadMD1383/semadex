@@ -28,7 +28,7 @@ mod repairs;
 mod requires;
 mod rewrite;
 pub mod rules;
-mod scope;
+pub mod scope;
 pub mod shape;
 mod statics;
 mod suspect;
@@ -247,19 +247,22 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     if let Some(out) = types::offered(f, &range, name) {
         return out;
     }
-    let mut out = inline::offered(f, &range);
-    out.extend(moving::offered(f, &range));
-    out.extend(project::offered(f, &range, name));
-    out.extend(convert::offered(f, &range, name));
-    out.extend(exports::offered(f, &range, name));
-    out.extend(rewrite::offered(f, &range));
-    out.extend(members::of_name(f, &range, name));
-    out.extend(hierarchy::offered(f, &range, name));
-    out.extend(lower::offered(f, &range));
+    let mut out = Vec::new();
+    // One that fails takes nothing from the others.
+    let mut add = |more: &mut dyn FnMut() -> Vec<Refactoring>| out.extend(catch_unwind(AssertUnwindSafe(more)).unwrap_or_default());
+    add(&mut || inline::offered(f, &range).into_iter().collect());
+    add(&mut || moving::offered(f, &range).into_iter().collect());
+    add(&mut || project::offered(f, &range, name));
+    add(&mut || convert::offered(f, &range, name));
+    add(&mut || exports::offered(f, &range, name).into_iter().collect());
+    add(&mut || rewrite::offered(f, &range));
+    add(&mut || members::of_name(f, &range, name));
+    add(&mut || hierarchy::offered(f, &range, name));
+    add(&mut || lower::offered(f, &range).into_iter().collect());
     match Selection::of(f, range.clone()) {
         Ok(Some(s)) => {
-            out.extend(extract::offered(f, &s, name));
-            out.extend(members::of_value(f, &s, name));
+            add(&mut || extract::offered(f, &s, name));
+            add(&mut || members::of_value(f, &s, name));
         }
         Ok(None) => {}
         Err(reason) => out.push(Refactoring {

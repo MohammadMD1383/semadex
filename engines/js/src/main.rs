@@ -38,6 +38,7 @@ mod syntax;
 mod tasks;
 mod testing;
 mod text;
+mod through;
 mod to_typescript;
 mod tsd;
 mod uncovered;
@@ -685,6 +686,7 @@ impl Engine {
             Some(6424 | 1340) => !commonjs::is_js(uri) || compat::version(&file).is_none_or(|v| v >= 7),
             _ => true,
         });
+        items.retain(|d| !compat::is_of_a_newer_library(d, &file));
         tsd::leave_out_expected(&file, self.text(uri), items);
         absent::forgive(self, &file, items);
         if !projects::has_config_above(&file, self.root()) {

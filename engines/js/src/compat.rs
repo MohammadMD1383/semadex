@@ -228,15 +228,32 @@ fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, V
 
 /// The major version of the TypeScript that a project in `dir` uses.
 pub fn version(dir: &Path) -> Option<u32> {
+    release(dir).map(|(major, _)| major)
+}
+
+/// The version with its second number. That is the highest where only a range is known.
+pub fn release(dir: &Path) -> Option<(u32, u32)> {
     let read = |p: &Path| serde_json::from_str::<Value>(&std::fs::read_to_string(p).ok()?).ok();
-    let major = |v: &Value| v.as_str()?.trim_start_matches(|c: char| !c.is_ascii_digit()).split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+    let numbers = |v: &Value| {
+        let mut all = v.as_str()?.trim_start_matches(|c: char| !c.is_ascii_digit()).split(|c: char| !c.is_ascii_digit()).map(str::parse::<u32>);
+        Some((all.next()?.ok()?, all.next().and_then(Result::ok).unwrap_or(u32::MAX)))
+    };
     dir.ancestors().find_map(|d| {
-        let installed = crate::pnp::read(&d.join("node_modules/typescript/package.json")).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|p| major(&p["version"]));
+        let installed = crate::pnp::read(&d.join("node_modules/typescript/package.json")).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|p| numbers(&p["version"]));
         installed.or_else(|| {
             let package = read(&d.join("package.json"))?;
-            ["devDependencies", "dependencies", "peerDependencies"].iter().find_map(|k| major(&package[k]["typescript"]))
+            ["devDependencies", "dependencies", "peerDependencies"].iter().find_map(|k| numbers(&package[k]["typescript"])).map(|(major, _)| (major, u32::MAX))
         })
     })
+}
+
+/// Whether a problem is about types that the project's TypeScript did not have in its library.
+/// `Map.keys()` gave an `IterableIterator` before 5.6, and `Uint8Array` had no type argument before 5.7.
+pub fn is_of_a_newer_library(problem: &Value, file: &Path) -> bool {
+    let message = problem["message"].as_str().unwrap_or("");
+    let since = |names: &[&str], at: (u32, u32)| names.iter().any(|n| message.contains(n)) && release(file).is_some_and(|v| v < at);
+    problem["severity"] == 1
+        && (since(&["MapIterator<", "SetIterator<", "ArrayIterator<", "StringIterator<", "IteratorObject<", "BuiltinIteratorReturn"], (5, 6)) || since(&["ArrayBufferLike", "Array<ArrayBuffer>"], (5, 9)))
 }
 
 /// `text` with `set` at the end of its `compilerOptions`, where it wins over what is before it.

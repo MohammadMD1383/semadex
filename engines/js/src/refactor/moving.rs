@@ -267,7 +267,13 @@ fn quoted(f: &File, s: &str) -> String {
 pub fn line(f: &File, keyword: &str, specifiers: &[String], module: &str) -> String {
     let types = specifiers.iter().all(|s| s.starts_with("type "));
     let list: Vec<&str> = specifiers.iter().map(|s| if types { &s[5..] } else { s.as_str() }).collect();
-    format!("{keyword}{} {{ {} }} from {}{}", if types { " type" } else { "" }, list.join(", "), quoted(f, module), f.semi)
+    format!("{keyword}{} {} from {}{}", if types { " type" } else { "" }, braces(f, &list.join(", ")), quoted(f, module), f.semi)
+}
+
+/// `{ a, b }`, or `{a, b}` where the file writes that.
+fn braces(f: &File, names: &str) -> String {
+    let tight = f.text.lines().filter(|l| l.starts_with("import ")).filter_map(|l| l.split_once('{')).find(|(_, l)| !l.is_empty()).is_some_and(|(_, l)| !l.starts_with(' '));
+    if tight { format!("{{{names}}}") } else { format!("{{ {names} }}") }
 }
 
 // Imports
@@ -321,7 +327,7 @@ pub fn without(f: &File, s: P<Node>, gone: &[P<Node>]) -> Option<String> {
         let names: Vec<&str> = kept.iter().map(|e| f.slice(*e)).collect();
         parts.push(match several {
             true => format!("{{\n{0}{1},\n}}", f.unit, names.join(&format!(",\n{}", f.unit))),
-            false => format!("{{ {} }}", names.join(", ")),
+            false => braces(f, &names.join(", ")),
         });
     }
     let type_ = if f.slice(s).trim_start_matches("import").trim_start_matches("export").trim_start().starts_with("type ") { " type" } else { "" };
@@ -350,7 +356,10 @@ pub fn removal(f: &File, first: P<Node>, last: P<Node>) -> Edit {
     let gap = |t: &str| t.starts_with('\n') || t.starts_with("\r\n");
     let alone = from == 0 || f.text[..from].ends_with("\n\n") || f.text[..from].ends_with("\r\n\r\n");
     let to = if alone && gap(&f.text[next..]) { next + f.text[next..].find('\n').map_or(0, |i| i + 1) } else { next };
-    Edit { at: from..to, text: String::new() }
+    // Nothing follows: the empty lines before it go too.
+    let from = if to == f.text.len() && from > 0 { f.text[..from].trim_end().len() } else { from };
+    let end = if to == f.text.len() && from > 0 { if f.text.contains("\r\n") { "\r\n" } else { "\n" } } else { "" };
+    Edit { at: from..to, text: end.to_owned() }
 }
 
 // The other files
@@ -561,6 +570,18 @@ pub fn take_imports(f: &mut File, statements: &[P<Node>], l: &Leaving) -> Result
                 // It comes home.
                 if all.iter().any(|i| !unneeded.contains(i) && (i.property_name().is_some() || i.kind() != Kind::ImportSpecifier)) {
                     return Err("it uses names of the other file under other names".into());
+                }
+                // Unless that file only passes it on.
+                for i in all.iter().filter(|i| !unneeded.contains(i)) {
+                    let Some(symbol) = i.name().and_then(|n| f.checker.get_symbol_at_location_exported(n)).map(|s| f.checker.skip_alias(s)) else { continue };
+                    let homes: Vec<PathBuf> = symbol.declarations().iter().filter_map(|d| ast::get_source_file_of_node(*d)).map(|s| PathBuf::from(s.file_name())).collect();
+                    let Some(home) = homes.first().filter(|_| !homes.iter().any(|h| h == l.new)) else { continue };
+                    if symbol.name() != imported_name(*i) || home.components().any(|c| c.as_os_str() == "node_modules") {
+                        return Err(format!("it uses `{}`, which that file only passes on", imported_name(*i)));
+                    }
+                    let types = text.starts_with("import type ") || f.slice(*i).starts_with("type ");
+                    let name = if types { format!("type {}", imported_name(*i)) } else { imported_name(*i).to_owned() };
+                    imports.push(line(f, "import", &[name], &specifier(l.new, home, style(f))));
                 }
             } else {
                 let name = package(module.text());
@@ -783,7 +804,9 @@ pub fn add_imports(f: &mut File, imports: &[String], edits: &mut Vec<Edit>) -> R
             }
         }
         if !left.is_empty() {
-            lines.push(format!("{}{{ {} }}{}", &l[..open], left.join(", "), &l[close + 1..]));
+            let list = left.join(", ");
+            let list = if l[open + 1..].starts_with(' ') { braces(f, &list) } else { format!("{{{list}}}") };
+            lines.push(format!("{}{list}{}", &l[..open], &l[close + 1..]));
         }
     }
     if !lines.is_empty() {
@@ -867,8 +890,10 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
                 all && f.program.get_resolved_module_from_module_specifier(*s, *m).is_some_and(|r| Path::new(r.resolved_file_name) == old)
             })
         });
+        // Nor do those that take the file as one value.
+        let whole = names.iter().any(|(_, exported)| *exported) && crate::through::is_taken_whole(f, f.file.file_name());
         let moved = find(f)?;
-        let mut parts = split(f, &moved, &new, others.keep || star || index, exists).map_err(failure)?;
+        let mut parts = split(f, &moved, &new, others.keep || star || index || whole, exists).map_err(failure)?;
         let edits = changes(f, uri, std::mem::take(&mut parts.old));
         if f.text.contains("\r\n") {
             parts.new_file = parts.new_file.replace("\r\n", "\n").replace('\n', "\r\n");

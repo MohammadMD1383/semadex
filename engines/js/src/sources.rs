@@ -93,6 +93,23 @@ pub fn readable(dir: &Path, json: &Value) -> Option<Value> {
     changed.then_some(json)
 }
 
+/// Whether the sources of a package leave out the endings of their imports, which a bundler puts
+/// right. Whoever finds modules as Node does then sees nothing of them.
+pub fn need_a_bundler(dir: &Path, json: &Value) -> bool {
+    let Some(entry) = readable(dir, json) else { return false };
+    let mut named = vec![entry["types"].as_str().unwrap_or("")];
+    let mut inner = vec![&entry["exports"]];
+    while let Some(v) = inner.pop() {
+        match v {
+            Value::String(s) if s.ends_with(".ts") => named.push(s),
+            Value::Object(o) => inner.extend(o.values()),
+            _ => {}
+        }
+    }
+    let bare = |l: &str| l.split_once(" from ").and_then(|(_, m)| m.trim().trim_end_matches(';').trim_matches(['"', '\'']).strip_prefix('.')).is_some_and(|m| !m.rsplit('/').next().unwrap_or("").contains('.'));
+    named.iter().filter(|n| !n.is_empty()).filter_map(|n| std::fs::read_to_string(dir.join(n)).ok()).any(|t| t.lines().any(bare))
+}
+
 fn read(path: &str, text: &str) -> Option<String> {
     let dir = PathBuf::from(path).parent()?.canonicalize().ok()?;
     if dir.components().any(|c| c.as_os_str() == "node_modules") {

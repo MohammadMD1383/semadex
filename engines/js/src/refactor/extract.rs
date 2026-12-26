@@ -479,14 +479,35 @@ pub fn above(f: &File, s: P<Node>) -> usize {
             return f.line_start(i);
         }
     }
+    let comments = blocks(&f.text[pos..f.start(s)]);
     while pos > 0 && at > pos {
-        let previous = f.line_start(at - 1);
+        // A comment of several lines goes as a whole, with the empty lines in it.
+        let inside = comments.iter().find(|c| (c.start + 1..c.end).contains(&(at - 1 - pos)) || c.end + pos == f.text[..at].trim_end_matches(['\r', '\n']).len());
+        let previous = f.line_start(inside.map_or(at - 1, |c| c.start + pos));
         if previous < pos || f.text[previous..at].trim().is_empty() {
             break;
         }
         at = previous;
     }
     at
+}
+
+/// The `/* .. */` in the space before a statement.
+fn blocks(space: &str) -> Vec<Range<usize>> {
+    let (mut found, mut at) = (Vec::new(), 0);
+    while let Some(i) = space[at..].find('/') {
+        let start = at + i;
+        let (end, next) = match space.as_bytes().get(start + 1) {
+            Some(b'/') => ("\n", 2),
+            Some(b'*') => ("*/", 2),
+            _ => break,
+        };
+        at = space[start + next..].find(end).map_or(space.len(), |i| start + next + i + end.len());
+        if end == "*/" {
+            found.push(start..at);
+        }
+    }
+    found
 }
 
 pub fn begins_line(f: &File, at: usize) -> bool {
