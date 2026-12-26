@@ -675,17 +675,23 @@ func SemadexNewErrors(ctx context.Context, snapshot *cache.Snapshot, root string
 }
 
 func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte, most int, root string) (out []string, _ error) {
+	var files []protocol.DocumentURI // the preview no longer knows packages whose imports change
+	for _, uri := range slices.Sorted(maps.Keys(contents)) {
+		if !snapshot.SemadexForeign(ctx, uri) {
+			files = append(files, uri)
+		}
+	}
 	preview, release := snapshot.SemadexPreview(ctx, contents)
 	defer release()
 	// Loads all that changed. For a single file gopls is content with one package that has it.
 	if _, err := preview.WorkspaceMetadata(ctx); err != nil {
 		return nil, err
 	}
-	after, err := compileErrors(ctx, preview, contents, most)
+	after, err := compileErrors(ctx, preview, files, most)
 	if err != nil || len(after) == 0 {
 		return nil, err
 	}
-	before, err := compileErrors(ctx, snapshot, contents, most)
+	before, err := compileErrors(ctx, snapshot, files, most)
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +718,7 @@ func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[proto
 
 // compileErrors returns the errors in the packages that hold the files or import such a package, of
 // which it looks at no more than most, the changed ones first.
-func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[protocol.DocumentURI][]byte, most int) ([]*cache.Diagnostic, error) {
+func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files []protocol.DocumentURI, most int) ([]*cache.Diagnostic, error) {
 	var ids []metadata.PackageID
 	seen := make(map[metadata.PackageID]bool)
 	add := func(mp *metadata.Package) {
@@ -722,7 +728,7 @@ func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[prot
 		}
 	}
 	var changed []*metadata.Package
-	for _, uri := range slices.Sorted(maps.Keys(files)) {
+	for _, uri := range files {
 		mps, err := snapshot.MetadataForFile(ctx, uri, false)
 		if err != nil {
 			return nil, err

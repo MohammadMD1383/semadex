@@ -3,6 +3,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -140,8 +141,14 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 		if len(changes) == 0 {
 			return refuse(fmt.Errorf("this changes nothing"))
 		}
+		var obstacle error
+		if r.ChangesUses() {
+			if changes, obstacle, err = s.refactorElsewhere(ctx, snapshot, r, changes); err != nil {
+				return refuse(err)
+			}
+		}
 		if err := s.verify(ctx, snapshot, changes); err != nil {
-			return refuse(err)
+			return refuse(cmp.Or(obstacle, err))
 		}
 		ca.Data, ca.Edit = nil, protocol.NewWorkspaceEdit(changes...)
 		return true, nil

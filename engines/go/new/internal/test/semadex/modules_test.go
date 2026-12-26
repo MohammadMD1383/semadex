@@ -3,6 +3,7 @@
 package semadex
 
 import (
+	"strings"
 	"testing"
 
 	. "golang.org/x/tools/gopls/internal/test/integration"
@@ -65,10 +66,34 @@ func TestModules(t *testing.T) {
 			env.SaveBuffer(from)
 			env.CheckForFileChanges()
 			env.AfterChange()
-			for _, f := range []string{"lib/lib.go", "app/main.go", "app/main_windows.go"} {
-				t.Log(env.FileContent(f))
-			}
 			compare(t, checkAll(t, env), `alone/a.go:5 cannot use "" (untyped string constant) as int value in variable declaration`)
 		})
 	}
+}
+
+func TestRefactorAcrossModules(t *testing.T) {
+	for _, test := range []struct{ kind, param, want string }{
+		{"refactor.rewrite.changeSignature", "(greeting string = \"hi\") int", `lib.Hello("hi")`},
+		{"refactor.move.moveDeclaration", "lib/greet/greet.go", `greet.Hello()`},
+		{"refactor.inline.all", "", "func main() { _ = 1 }"},
+	} {
+		t.Run(test.kind, func(t *testing.T) {
+			WithOptions(options()).Run(t, modules, func(t *testing.T, env *Env) {
+				files, refused := refactor(t, env, "lib/lib.go", `func (Hello)`, test.kind, test.param)
+				if refused != "" {
+					t.Fatal(refused)
+				}
+				for _, f := range []string{"app/main.go", "app/main_windows.go"} {
+					if !strings.Contains(files[f], strings.Replace(test.want, "main()", map[string]string{"app/main.go": "main()", "app/main_windows.go": "init()"}[f], 1)) {
+						t.Errorf("%s:\n%s", f, files[f])
+					}
+				}
+			})
+		})
+	}
+	WithOptions(options()).Run(t, modules+"-- lib/other.go --\npackage lib\n\nfunc Bye() {}\n-- app/bye.go --\npackage main\n\nimport \"example.com/lib\"\n\nfunc init() { lib.Bye() }\n", func(t *testing.T, env *Env) {
+		if _, refused := refactor(t, env, "lib/other.go", `func (Bye)`, "refactor.delete.safe", ""); !strings.Contains(refused, "the module in") {
+			t.Errorf("a function that another module uses was deleted: %q", refused)
+		}
+	})
 }

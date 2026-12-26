@@ -759,3 +759,16 @@ func (d *viewDefinition) assumeC(ctx context.Context, fs file.Source, uri protoc
 		return nil
 	})
 }
+
+// SemadexForeign reports whether a file is in a module that this build leaves out, and in no package
+// it uses of that module. To look for its metadata would run go list each time, only to find none.
+func (s *Snapshot) SemadexForeign(ctx context.Context, uri protocol.DocumentURI) bool {
+	s.mu.Lock()
+	known := len(s.meta.ForFile[uri]) > 0
+	s.mu.Unlock()
+	if known || len(s.view.workspaceModFiles) == 0 {
+		return false
+	}
+	mod, err := findRootPattern(ctx, uri.Dir(), "go.mod", s)
+	return err == nil && mod != "" && !s.view.workspaceModFiles.Contains(mod)
+}

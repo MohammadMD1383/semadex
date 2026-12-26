@@ -94,8 +94,10 @@ func places(ctx context.Context, other *cache.Snapshot, first protocol.Location,
 	for _, loc := range append([]protocol.Location{first}, more...) {
 		in, ok := known[loc.URI]
 		if !ok {
-			mps, err := other.MetadataForFile(ctx, loc.URI, false)
-			in = err == nil && len(mps) > 0
+			if !other.SemadexForeign(ctx, loc.URI) {
+				mps, err := other.MetadataForFile(ctx, loc.URI, false)
+				in = err == nil && len(mps) > 0
+			}
 			known[loc.URI] = in
 		}
 		if in {
@@ -152,6 +154,74 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 		}
 	}
 	return changes, nil
+}
+
+// refactorElsewhere adds what the refactoring changes in files that only other builds and modules
+// have. Files that are changed already need the same there. The second error is what was in the way
+// somewhere, which matters only if the result doesn't compile: where nothing uses it, nothing is to do.
+func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot, r golang.SemadexRefactoring, changes []protocol.DocumentChange) (_ []protocol.DocumentChange, obstacle, err error) {
+	wanted, err := golang.SemadexAffected(ctx, snapshot, changes)
+	if err != nil || wanted == nil {
+		return changes, nil, err
+	}
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, nil, err
+	}
+	r = r.Elsewhere(snapshot)
+	changed := make(map[protocol.DocumentURI]bool)
+	for _, ch := range changes {
+		for _, uri := range changedURIs(ch) {
+			changed[uri] = true
+		}
+	}
+	for _, b := range builds {
+		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+			if len(places(ctx, other, r.Loc, nil)) == 0 {
+				return nil // it declares something else there, or nothing: verify tells
+			}
+			fh, err := other.ReadFile(ctx, r.Loc.URI)
+			if err != nil {
+				return err
+			}
+			more, err := golang.SemadexRefactor(ctx, other, fh, r)
+			if err != nil {
+				if obstacle == nil {
+					obstacle = fmt.Errorf("with %s: %w", describe(b), err)
+				}
+				return ctx.Err()
+			}
+			for _, ch := range more {
+				uris := changedURIs(ch)
+				if !slices.ContainsFunc(uris, func(uri protocol.DocumentURI) bool { return changed[uri] }) {
+					changes = append(changes, ch)
+				}
+			}
+			for _, ch := range changes {
+				for _, uri := range changedURIs(ch) {
+					changed[uri] = true
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	return changes, obstacle, nil
+}
+
+func changedURIs(ch protocol.DocumentChange) []protocol.DocumentURI {
+	switch {
+	case ch.TextDocumentEdit != nil:
+		return []protocol.DocumentURI{ch.TextDocumentEdit.TextDocument.URI}
+	case ch.CreateFile != nil:
+		return []protocol.DocumentURI{ch.CreateFile.URI}
+	case ch.RenameFile != nil:
+		return []protocol.DocumentURI{ch.RenameFile.OldURI, ch.RenameFile.NewURI}
+	case ch.DeleteFile != nil:
+		return []protocol.DocumentURI{ch.DeleteFile.URI}
+	}
+	return nil
 }
 
 // mergeChanges adds edits that are not there yet.
