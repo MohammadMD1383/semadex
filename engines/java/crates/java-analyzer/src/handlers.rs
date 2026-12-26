@@ -2278,6 +2278,8 @@ pub fn will_rename_files(
 ) -> anyhow::Result<Option<lsp::WorkspaceEdit>> {
     let mut moves: Vec<(FileId, String)> = Vec::new();
     let mut renames: Vec<(FileId, String, String)> = Vec::new();
+    // semadex: files that become Kotlin, with their new text.
+    let mut converted: Vec<(FileId, String)> = Vec::new();
     for rename in &params.files {
         let (Ok(old_url), Ok(new_url)) =
             (rename.old_uri.parse::<Url>(), rename.new_uri.parse::<Url>())
@@ -2292,6 +2294,17 @@ pub fn will_rename_files(
         // 目录：其下的每个 `.java` 文件按相对路径换到新目录
         let files: Vec<(FileId, std::path::PathBuf, std::path::PathBuf)> =
             if old_path.extension().is_some_and(|e| e == "java") {
+                // semadex: the Java code becomes Kotlin.
+                if new_path.extension().is_some_and(|ext| ext == "kt") {
+                    if let Ok(file_id) = snap.file_id(&old_url) {
+                        let text = snap.analysis.to_kotlin(file_id)?;
+                        let text = text.map_err(|why| {
+                            UserError(format!("this can't be written in Kotlin: {why}"))
+                        })?;
+                        converted.push((file_id, text));
+                    }
+                    continue;
+                }
                 if new_path.extension().is_none_or(|ext| ext != "java") {
                     continue;
                 }
@@ -2395,6 +2408,19 @@ pub fn will_rename_files(
                 .or_default()
                 .extend(edits.iter().map(|e| proto::text_edit(&doc, e)));
         }
+    }
+    for (file_id, text) in converted {
+        let Some(url) = snap.url(file_id) else {
+            continue;
+        };
+        let doc = snap.doc(file_id)?;
+        let end = u32::try_from(doc.text.len()).unwrap_or(u32::MAX);
+        let range = syntax::TextRange::up_to(end.into());
+        let whole = lsp::TextEdit {
+            range: doc.range(range),
+            new_text: text,
+        };
+        changes.insert(url, vec![whole]);
     }
     if changes.is_empty() {
         return Ok(None);

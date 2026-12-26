@@ -19,6 +19,7 @@ pub use field_local::{fields_to_locals, FieldToLocal};
 pub use language_level::language_level;
 pub use loops::string_concat_in_loops;
 pub use may_be_static::methods_that_may_be_static;
+pub use nullness::{is_null_marked, method_nullness};
 pub use optionals::unchecked_optional_get_diagnostics;
 pub use probable_bugs::probable_bug_diagnostics;
 pub use redundancy::{redundancy_fixes, RedundancyFix};

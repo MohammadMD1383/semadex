@@ -1942,6 +1942,23 @@ fn inherits_nullable_param(ctx: &Ctx<'_>, body: BodyId) -> bool {
             .contains(&Some(NullAnnotation::Nullable))
 }
 
+/// semadex: whether the result and each parameter of a method can be null: what is written there, on
+/// what it overrides, or on its class, package or module.
+pub fn method_nullness(db: &dyn Db, method: MethodId) -> (NullAnnotation, Vec<NullAnnotation>) {
+    match Ctx::new(db).method(method) {
+        Some(it) => (
+            it.ret.nullness,
+            it.params.iter().map(|it| it.nullness).collect(),
+        ),
+        None => (NullAnnotation::Unknown, Vec::new()),
+    }
+}
+
+/// semadex: whether a class says that what has no annotation isn't null.
+pub fn is_null_marked(db: &dyn Db, class: ClassId) -> bool {
+    Ctx::new(db).class_defaults(class) == Defaults::MARKED
+}
+
 pub(crate) fn nullness_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
     let ctx = Ctx::new(db);

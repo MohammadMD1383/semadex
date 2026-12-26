@@ -55,6 +55,7 @@ mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod to_kotlin;
 mod trial;
 mod type_migration;
 mod uses;
@@ -727,6 +728,14 @@ impl Analysis {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => shape::replace(db, file, shape, new),
             None => Ok(ShapeChange::default()),
+        })
+    }
+
+    /// semadex: a Java file as Kotlin, or why that can't be done.
+    pub fn to_kotlin(&self, file_id: FileId) -> Cancellable<Result<String, String>> {
+        self.with_db(|db| match Self::file(db, file_id) {
+            Some(file) => to_kotlin::convert(db, file),
+            None => Err("there is no such file".to_owned()),
         })
     }
 

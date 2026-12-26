@@ -414,11 +414,27 @@ impl<'db> Context<'db> {
             ..declaration
         };
         let known = match there {
-            hir::Resolution::Declaration(found) => found == outer,
+            hir::Resolution::Declaration(found) => {
+                found == outer || self.is_same_by_default(found, outer)
+            }
             _ => false,
         };
         let package = tree.package.to_string();
         (!known && !package.is_empty()).then(|| format!("{package}.{name}"))
+    }
+
+    /// `kotlin.text.StringBuilder` is `java.lang.StringBuilder` by another name, which common code
+    /// has too.
+    fn is_same_by_default(&self, found: ItemLocation, class: ItemLocation) -> bool {
+        let there = hir::item_tree(self.db, found.container);
+        let package = there.package.to_string();
+        let own = hir::item_tree(self.db, class.container).package.to_string();
+        let item = there.item(found.item);
+        let is_alias = item.kind == hir::ItemKind::TypeAlias
+            || item.modifiers.contains(hir::Modifiers::EXPECT);
+        is_alias
+            && hir::DEFAULT_IMPORT_PACKAGES.contains(&package.as_str())
+            && own.starts_with("java.")
     }
 
     fn import_edits(&self, mut imports: Vec<String>) -> Vec<TextEdit> {
@@ -495,8 +511,17 @@ fn is_name(node: SyntaxNode<'_>) -> bool {
 
 /// Whether an assignment writes this variable, not only something in its value.
 fn is_reassigned(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
-    node.next_named_sibling().is_none()
-        && crate::references::is_written(&context.parse, TextRange::of(node))
+    if node.next_named_sibling().is_some()
+        || !crate::references::is_written(&context.parse, TextRange::of(node))
+    {
+        return false;
+    }
+    // `list += 1` for a `val list` changes the list.
+    let is_val = context
+        .local(node)
+        .is_some_and(|(_, local)| local.kind != hir::LocalKind::Variable);
+    let assignment = ancestors(node).find(|n| n.kind() == "assignment");
+    !is_val || assignment.is_none_or(|it| syntax::has_token(it, "="))
 }
 
 /// Whether the node gives a value where it is.

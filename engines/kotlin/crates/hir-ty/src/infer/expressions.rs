@@ -1281,7 +1281,11 @@ impl Inferrer<'_> {
         else {
             return;
         };
-        if self.local_kind(local) != LocalKind::Variable {
+        // semadex: a `val` too, which gets its first value.
+        if !matches!(
+            self.local_kind(local),
+            LocalKind::Variable | LocalKind::Value
+        ) {
             return;
         }
         self.forget_aliased(local);

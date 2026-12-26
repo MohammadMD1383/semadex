@@ -608,11 +608,8 @@ fn collect_parameters(db: &dyn Db, ty: &Ty, into: &mut Vec<String>) {
 }
 
 fn collect_parameters_of_wildcard(db: &dyn Db, ty: &Ty, into: &mut Vec<String>) {
-    match ty {
-        Ty::Wildcard(hir::Wildcard::Extends(bound) | hir::Wildcard::Super(bound)) => {
-            collect_parameters(db, bound, into);
-        }
-        _ => {}
+    if let Ty::Wildcard(hir::Wildcard::Extends(bound) | hir::Wildcard::Super(bound)) = ty {
+        collect_parameters(db, bound, into);
     }
 }
 
@@ -897,7 +894,7 @@ pub(crate) fn name_anonymous(
         lines.push(match line.trim().is_empty() {
             true => String::new(),
             false if in_text_block => format!("    {}", line.trim_end()),
-            false => format!("    {}", &line[least..].trim_end()),
+            false => format!("    {}", line[least..].trim_end()),
         });
     }
     lines.push("}".to_owned());

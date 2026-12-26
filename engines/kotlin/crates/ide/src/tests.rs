@@ -3573,6 +3573,40 @@ fun empty(): Int {
 }
 
 #[test]
+fn a_written_type_counts_and_not_the_first_value() {
+    // As `kotlinc` has it, from 1.9 to 2.4: only an assignment says more than the type.
+    check_diagnostics(
+        r#"
+//- /app/b/Use.kt lang=2.3
+package b
+fun first(): String = "a"
+fun value() {
+    val x: String? = first()
+    x.length
+}
+fun variable() {
+    var x: String? = "a"
+    x.length
+    x = "b"
+    x.length
+}
+fun later() {
+    val x: String?
+    x = first()
+    x.length
+}
+"#,
+        crate::DiagnosticsConfig {
+            only: vec![crate::Check::UnsafeCall],
+            ..crate::DiagnosticsConfig::default()
+        },
+        expect![[r#"
+            [unsafe-call] 5: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`
+            [unsafe-call] 9: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`"#]],
+    );
+}
+
+#[test]
 fn the_flow_merges_ways_as_the_compiler_does() {
     // Each way of a branch runs on its own copy of the flow; past it, what
     // every way that goes on knows — their common supertype — and ways
@@ -3647,7 +3681,8 @@ fun javaValue(lines: Reader) {
     if (line == null) return
 }
 fun initialized() {
-    var x: String? = "a"
+    var x: String? = null
+    x = "a"
     x.length
     x = null
 }
@@ -3695,7 +3730,7 @@ fun plainDot(h: Holder?) {
             ],
             ..crate::DiagnosticsConfig::default()
         },
-        expect!["[unresolved-reference] 69: Unresolved reference `missing`"],
+        expect!["[unresolved-reference] 70: Unresolved reference `missing`"],
     );
 }
 

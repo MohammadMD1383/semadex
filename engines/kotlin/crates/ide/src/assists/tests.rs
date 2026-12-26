@@ -1627,3 +1627,23 @@ public fun use(box: Box): Int = box.put(1, 2)
     assert!(added.contains("public data class Size("), "{added}");
     assert!(!of("").contains("public data class"));
 }
+
+#[test]
+fn a_list_that_gets_an_element_is_no_changed_variable() {
+    let code =
+        "fun f(list: MutableList<Int>) {\n    val all = list\n    all += 1\n    println(all)\n}\n";
+    assert_eq!(
+        one(code, "all += 1", "extract.function"),
+        "fun f(list: MutableList<Int>) {\n    val all = list\n    extracted(all)\n    println(all)\n}\n\n\
+         private fun extracted(all: MutableList<Int>) {\n    all += 1\n}\n"
+    );
+}
+
+#[test]
+fn a_new_parameter_has_a_call_as_its_value() {
+    let files = "//- /app/a/Main.kt\npackage a\nfun give(): Int = 1\nval b = give()\n";
+    assert_eq!(
+        after(files, "give", "signature", Some("c: Int = give()")),
+        "package a\nfun give(c: Int): Int = 1\nval b = give(give())\n"
+    );
+}

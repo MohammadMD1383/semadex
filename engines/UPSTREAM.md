@@ -340,6 +340,9 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/ide/src/{trial,type_migration,large_refactorings}.rs` are new: refactorings that change a declaration with all its uses
   (issue 111). `trial.rs` applies a change to a copy of the database and tells the errors that are new; `named_refactorings.rs` asks it
   before it hands out a change. An override gets the new result type in `change_signature.rs`.
+- `java/crates/ide/src/to_kotlin/` is new: a Java file written in Kotlin (issue 112). `java-analyzer/src/handlers.rs` (`will_rename_files`)
+  asks it for a file that moves to a name with `.kt`; `ide-diagnostics/src/nullness.rs` (`method_nullness`, `is_null_marked`) tells it
+  what can be `null`.
 - `java/crates/hir-ty/src/infer.rs`: a class that never fits is told although its type arguments aren't known (`ArrayList<String> a =
   Collections.emptyList()`). `java/crates/project-model/src/maven.rs`: each execution of the compiler plugin has its own Java version.
 

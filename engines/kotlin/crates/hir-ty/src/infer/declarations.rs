@@ -2099,12 +2099,8 @@ impl<'db> Inferrer<'db> {
                         if is_one_class {
                             self.one_class_locals.insert(local);
                         }
-                        // `var x: String? = "a"`: as after `x = "a"`.
-                        if let (LocalKind::Variable, Some(_), Some(initialized)) =
-                            (kind, written.as_ref(), initialized.as_ref())
-                        {
-                            self.assign_local(local, initialized);
-                        }
+                        // semadex: `val x: String? = "a"` is a `String?` here, unlike after
+                        // `x = "a"`.
                         let initializer = initializer_of(node).filter(|_| kind == LocalKind::Value);
                         if let Some(initializer) = initializer {
                             self.remember_not_null_implication(local, initializer);

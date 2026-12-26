@@ -387,7 +387,7 @@ impl Migration<'_> {
             return Some(Next::Literal(value.text_range(), text));
         }
         if !is_iterated {
-            if let Some(next) = self.from_receiver(db, sema, file, &own, &given, &wanted) {
+            if let Some(next) = self.of_receiver(db, sema, file, &own, &given, &wanted) {
                 return Some(next);
             }
             if let Some(next) = created(db, &own, &wanted) {
@@ -442,7 +442,7 @@ impl Migration<'_> {
     }
 
     /// `String name = names.get(0)` for a `List<Integer> names`.
-    fn from_receiver(
+    fn of_receiver(
         &self,
         db: &dyn Db,
         sema: &Semantics<'_>,
