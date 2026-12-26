@@ -269,6 +269,12 @@ func funcDeclAt(f *changeFile, rng protocol.Range) (*funcDecl, bool) {
 	return nil, false
 }
 
+// isBodyless reports whether a function is implemented outside of Go.
+func (d *funcDecl) isBodyless() bool {
+	recv := d.obj.Signature().Recv()
+	return d.body == nil && (recv == nil || !types.IsInterface(recv.Type()))
+}
+
 // scopePos is a place where the declaration's type parameters are in scope.
 func (d *funcDecl) scopePos() token.Pos {
 	if d.body != nil {
@@ -539,6 +545,11 @@ func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc p
 	ds, err := c.family(d)
 	if err != nil {
 		return nil, err
+	}
+	for _, o := range ds {
+		if o.isBodyless() {
+			return nil, fmt.Errorf("the body of `%s` is outside Go, in assembly or behind a directive, and would read its parameters from the wrong places", o.name.Name)
+		}
 	}
 	uses, err := c.uses(ds)
 	if err != nil {

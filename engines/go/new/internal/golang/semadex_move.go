@@ -11,7 +11,6 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -139,45 +138,21 @@ func importPath(root, modPath, dir string) string {
 	return path.Join(modPath, filepath.ToSlash(rel))
 }
 
-// walk calls do for each Go, go.mod and go.work file of the project, also for those of other
-// builds, of nested modules and in test data.
-func (m *mover) walk(do func(uri protocol.DocumentURI, name string)) error {
-	roots := []string{m.snapshot.Folder().Path()}
-	for _, mod := range m.snapshot.View().ModFiles() {
-		if dir := mod.DirPath(); !slices.ContainsFunc(roots, func(r string) bool { return dir == r || strings.HasPrefix(dir, r+string(filepath.Separator)) }) {
-			roots = append(roots, dir)
-		}
-	}
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			name := d.Name()
-			if d.IsDir() {
-				if p != root && (name == "vendor" || name == "node_modules" || strings.HasPrefix(name, ".")) {
-					return filepath.SkipDir
-				}
-				return m.ctx.Err()
-			}
-			if strings.HasSuffix(name, ".go") || name == "go.mod" || name == "go.work" {
-				do(protocol.URIFromPath(p), name)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (m *mover) folder() error {
 	var goFiles, mods []protocol.DocumentURI // of the project
 	var inside []protocol.DocumentURI        // Go files that move
 	var nested []string                      // paths of modules that move
-	err := m.walk(func(uri protocol.DocumentURI, name string) {
+	var asmFiles []protocol.DocumentURI
+	// Also those of other builds, of nested modules and in test data.
+	err := walkProject(m.ctx, m.snapshot, func(uri protocol.DocumentURI, name string) {
 		moves := m.moved(uri.Path()) != uri.Path()
+		if strings.HasSuffix(name, ".s") {
+			asmFiles = append(asmFiles, uri)
+			return
+		}
+		if !strings.HasSuffix(name, ".go") && name != "go.mod" && name != "go.work" {
+			return
+		}
 		if !strings.HasSuffix(name, ".go") {
 			mods = append(mods, uri)
 			if moves && name == "go.mod" {
@@ -244,6 +219,16 @@ func (m *mover) folder() error {
 	isNested := func(p string) bool {
 		return slices.ContainsFunc(nested, func(n string) bool { return n != "" && (p == n || strings.HasPrefix(p, n+"/")) })
 	}
+	renamed := func(p string) (string, bool) {
+		rest, ok := strings.CutPrefix(p, oldPath)
+		return newPath + rest, ok && (rest == "" || rest[0] == '/') && !isNested(p)
+	}
+	for _, uri := range slices.Concat(goFiles, asmFiles) {
+		src := m.text(uri)
+		if after := movedPaths(src, strings.HasSuffix(uri.Path(), ".s"), renamed); !bytes.Equal(after, src) {
+			m.after[uri] = after
+		}
+	}
 	for _, uri := range goFiles {
 		src := m.text(uri)
 		home := uri.DirPath() == m.from && newName != oldName
@@ -272,12 +257,12 @@ func (m *mover) folder() error {
 		}
 		for _, imp := range file.Imports {
 			p := string(metadata.UnquoteImportPath(imp))
-			rest, ok := strings.CutPrefix(p, oldPath)
-			if !ok || rest != "" && rest[0] != '/' || isNested(p) {
+			to, ok := renamed(p)
+			if !ok {
 				continue
 			}
-			text := strconv.Quote(newPath + rest)
-			if rest == "" && newName != oldName && imp.Name == nil {
+			text := strconv.Quote(to)
+			if p == oldPath && newName != oldName && imp.Name == nil {
 				text = oldName + " " + text // the code below uses that name
 			}
 			replace(imp.Path, text)
@@ -466,6 +451,12 @@ func (m *mover) relocate(uri, dest protocol.DocumentURI, destName string, done m
 		destPath += "_test"
 	}
 
+	for _, d := range f.pgf.File.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Body == nil {
+			return fmt.Errorf("the body of `%s` is outside Go, in assembly or behind a directive, and would stay in the old package", fn.Name.Name)
+		}
+	}
+
 	// What moves.
 	moves := make(map[string]bool)
 	declared := func(pos token.Pos) protocol.DocumentURI {
@@ -487,6 +478,19 @@ func (m *mover) relocate(uri, dest protocol.DocumentURI, destName string, done m
 			if at := declared(method.Pos()); (at == uri) != moves[name] {
 				return fmt.Errorf("the method `%s.%s` is in %s and its type in %s; both have to be in one package", name, method.Name(), m.show(at), m.show(declared(t.Pos())))
 			}
+		}
+	}
+
+	asmFiles, _ := filepath.Glob(filepath.Join(uri.DirPath(), "*.s"))
+	for _, p := range asmFiles {
+		used := ""
+		asmNames(m.text(protocol.URIFromPath(p)), func(n string, _ int) {
+			if pkg, member, ok := asmSymbol(n); ok && moves[member] && (pkg == "" || pkg == oldPath) {
+				used = member
+			}
+		})
+		if used != "" {
+			return fmt.Errorf("the assembly in %s uses `%s` and would stay in the old package", m.show(protocol.URIFromPath(p)), used)
 		}
 	}
 

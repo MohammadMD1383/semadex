@@ -153,7 +153,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   `if` to `when`, extract an interface, and move members up or down a class. They refuse what would change
   the program.
 - `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
-  interface, inlines, moves members up and down, changes signatures and generates members; `--name` names what
+  interface, inlines, moves members up and down and generates members; `--name` names what
   it makes. A generated constructor can leave calls in other files without the one they need; `fixes --apply`
   lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
@@ -332,7 +332,8 @@ Known gaps:
   `eval` can call only functions that the program uses itself, and not on values that live on the
   stack.
 - Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
-  Assembly is read, but not refactored.
+- Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
+  function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
   frameworks, and not in tests.
 

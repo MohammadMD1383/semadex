@@ -270,7 +270,7 @@ index 117190f..f1a1778 100644
  		}
  	}
 diff --git a/internal/cache/snapshot.go b/internal/cache/snapshot.go
-index 2394bd2..eba2801 100644
+index 2394bd2..499cbd3 100644
 --- a/internal/cache/snapshot.go
 +++ b/internal/cache/snapshot.go
 @@ -861,7 +861,7 @@ func (s *Snapshot) fileWatchingGlobPatterns() set.Set[protocol.RelativePattern]
@@ -278,7 +278,7 @@ index 2394bd2..eba2801 100644
  
  	var extensions strings.Builder
 -	extensions.WriteString("go,mod,sum,work,vet")
-+	extensions.WriteString("go,mod,sum,work,vet,c,h,cc,cpp,cxx,hh,hpp,hxx,m,mm") // C is for cgo (semadex)
++	extensions.WriteString("go,mod,sum,work,vet,c,h,cc,cpp,cxx,hh,hpp,hxx,m,mm,s") // C is for cgo (semadex)
  	for _, ext := range s.Options().TemplateExtensions {
  		extensions.WriteString(",")
  		extensions.WriteString(ext)
@@ -738,15 +738,18 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..08f9a23 100644
+index e12e915..6f1b2e3 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -26,14 +26,26 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -26,14 +26,34 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  	}
  	defer release()
  
 +	if edit, ok, err := s.renameTemplate(ctx, snapshot, params); ok || err != nil {
 +		return edit, err
++	}
++	if fh, params.TextDocumentPositionParams, err = declaredInGo(ctx, snapshot, fh, params.TextDocumentPositionParams); err != nil {
++		return nil, err
 +	}
  	if kind := snapshot.FileKind(fh); kind != file.Go {
  		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
@@ -762,18 +765,29 @@ index e12e915..08f9a23 100644
 +	if changes, err = s.renameInOtherBuilds(ctx, snapshot, fh, params, changes); err != nil {
 +		return nil, err
 +	}
++	outside, err := golang.SemadexRenameOutside(ctx, snapshot, fh, params.Range, params.NewName, changes)
++	if err != nil {
++		return nil, err
++	}
++	changes = mergeChanges(changes, outside)
 +	if changes, err = s.renameInTemplates(ctx, snapshot, params, changes); err != nil {
 +		return nil, err
 +	}
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +65,16 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +73,22 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
 +	if u, ok, err := templateUse(ctx, snapshot, params.TextDocument.URI, params.Range); ok || err != nil {
 +		return &protocol.PrepareRenamePlaceholder{Range: u.Loc.Range, Placeholder: u.Name}, err
++	}
++	if snapshot.FileKind(fh) == file.Asm {
++		if _, _, err := declaredInGo(ctx, snapshot, fh, params.TextDocumentPositionParams); err != nil {
++			return nil, err
++		}
++		return golang.SemadexAsmName(fh, params.Range)
 +	}
  	if kind := snapshot.FileKind(fh); kind != file.Go {
  		return nil, fmt.Errorf("cannot rename in file of type %s", kind)
@@ -890,3 +904,16 @@ index 470239d..c478771 100644
  		{analyzer: unusedparams.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedfunc.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedwrite.Analyzer, severity: protocol.SeverityInformation}, // uses go/ssa
+diff --git a/internal/util/asm/parse.go b/internal/util/asm/parse.go
+index 8758f3f..e0e8abd 100644
+--- a/internal/util/asm/parse.go
++++ b/internal/util/asm/parse.go
+@@ -234,6 +234,8 @@ func Parse(uri protocol.DocumentURI, content []byte) *File {
+ 		}
+ 
+ 		// Find references in the rest of the line.
++		// Operands need no space between them (semadex).
++		words = strings.FieldsFunc(line, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+ 		pos := 0
+ 		for _, word := range words {
+ 			// Find actual position of word within line.
