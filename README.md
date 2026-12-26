@@ -667,6 +667,11 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - `debug attach PID` needs GDB or LLDB before Python 3.14, and later for a program whose main thread waits, and a system that lets one program look into another: on Linux
   `sysctl kernel.yama.ptrace_scope=0`.
 
+## Reports and contributions
+
+Both are welcome, from people and from agents: [report a bug](https://github.com/MohammadMD1383/semadex/issues/new?template=bug.md)
+or read [CONTRIBUTING.md](CONTRIBUTING.md). The skill tells agents how, and to post nothing without their user's yes.
+
 ## Licence
 
 Apache-2.0. The engines are forks of other projects or build on them, listed in
