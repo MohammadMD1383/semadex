@@ -317,7 +317,19 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
         if p["context"]["diagnostics"].as_array().is_some_and(|d| d.iter().all(known)) {
             out.retain(|a| !a["title"].as_str().is_some_and(|t| t.contains(" import from ") || t.contains(" missing imports")));
         }
+        // A keyword with a slip in it looks like a name, and so does what stands around it.
+        let broken = with_file(e, uri, |f| {
+            let lines: Vec<usize> = f.file.diagnostics().iter().map(|d| f.line(d.pos().unwrap_or(0) as usize)).collect();
+            let asked = bytes(f.text, &p["range"]).start;
+            // The parser starts a new statement where it gives up on one, so the line next to it counts too.
+            let around = f.statements().iter().map(|s| f.start(*s)..f.end(*s)).find(|r| r.contains(&asked)).unwrap_or(asked..asked);
+            let near = f.line(around.start).saturating_sub(1)..=f.line(around.end) + 1;
+            // `type <S> = ..`, whose name is gone.
+            let word = f.text[asked..].starts_with("type ") || f.text[asked..].starts_with("as ") || f.text[asked..].starts_with("declare ");
+            (!lines.is_empty(), word || lines.iter().any(|l| near.contains(l)))
+        })?;
         let more = with_file(e, uri, |f| {
+            imports::right(f, uri, &p["context"]["diagnostics"], &mut out);
             imports::first(f, uri, &p["context"]["diagnostics"], &mut out);
             let found = fixes::offered(f, e.root(), &p["context"]["diagnostics"]);
             let edit = |f: &File, edits, other: Option<(String, &str)>| match other {
@@ -327,6 +339,11 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
             found.into_iter().map(|x| json!({"title": x.title, "kind": "quickfix", "diagnostics": x.problem, "edit": edit(f, x.edits, x.other)})).collect::<Vec<_>>()
         })?;
         out.extend(more);
+        out.retain(|a| {
+            let title = a["title"].as_str().unwrap_or("");
+            let guess = [" import from ", "Add annotation of type ", "Rename unused ", "Remove unused ", "Declare function ", "Remove the unused label", "Remove what never runs"].iter().any(|g| title.contains(g));
+            !(broken.0 && title.starts_with("Add all missing ") || broken.1 && guess)
+        });
     }
     let file = text::path_of(uri).unwrap_or_default();
     let refused = |a: &Value| {

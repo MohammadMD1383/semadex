@@ -1002,6 +1002,8 @@ fn quick_fixes_repair_the_error_they_belong_to() {
         ("Go on only when `a.b` is there", "export const f = (a: { b?: () => number }) => a.b();\n", "export const f = (a: { b?: () => number }) => a.b?.();\n"),
         ("Go on only when `a` is there", "export const f = (a?: { c: number }) => 1 + a.c;\n", "export const f = (a?: { c: number }) => 1 + a?.c;\n"),
         ("Give `a` the type `string | number`", "const f = a => [a];\nexport const all = [f(\"\"), f(1)];\n", "const f = (a: string | number) => [a];\nexport const all = [f(\"\"), f(1)];\n"),
+        ("Declare function `make`", "export const f = <A extends object, B = A>(a: A, b: B[]): A => make(a, b);\n", "export const f = <A extends object, B = A>(a: A, b: B[]): A => make(a, b);\n\nfunction make<A extends object, B>(a: A, b: B[]): A {\n    throw new Error(\"Not implemented\");\n}\n"),
+        ("Declare function `make`", "export const n: number = make<string>(1);\n", "export const n: number = make<string>(1);\n\nfunction make<T>(arg0: number): number {\n    throw new Error(\"Not implemented\");\n}\n"),
         ("Declare function `make`", "const name = \"a\";\nexport const n: number = make(name, 1);\n", "const name = \"a\";\nexport const n: number = make(name, 1);\n\nfunction make(name: string, arg1: number): number {\n    throw new Error(\"Not implemented\");\n}\n"),
         ("Remove the unused label", "a: for (;;) {\n  break;\n}\nexport {};\n", "for (;;) {\n  break;\n}\nexport {};\n"),
         ("Rename unused `a`", "export const f = (a: number, b: number) => b;\n", "export const f = (_a: number, b: number) => b;\n"),
@@ -2087,6 +2089,48 @@ fn lint_follows_what_the_project_sets() {
     assert_eq!(with(&old), ["src/a.ts:2 2 no-floating-promises"]);
     let ox = [(".oxlintrc.json", r#"{"rules": {"typescript/no-floating-promises": "allow"}, "overrides": [{"files": ["src/*.ts"], "rules": {"typescript/require-array-sort-compare": "off"}}]}"#)];
     assert_eq!(with(&ox), ["test/a.ts:3 2 require-array-sort-compare"]);
+}
+
+#[test]
+fn an_import_is_offered_only_where_it_helps() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "target": "esnext", "module": "node16", "verbatimModuleSyntax": true, "types": []}}"#),
+        ("package.json", r#"{"type": "module"}"#),
+        ("lib.ts", "export interface Kind { a: 1 }\nexport const from = 1, make = () => 1;\n"),
+        ("old/package.json", r#"{"type": "commonjs"}"#),
+        ("old/tool-box.ts", "const make = () => 1;\nexport = { make };\n"),
+        ("old/parts.ts", "namespace parts { export const part = () => 1; }\nexport = parts;\n"),
+    ]);
+    let mut offers = |file: &str, source: &str| -> Vec<(String, String)> {
+        std::fs::write(e.root.join(file), source).unwrap();
+        e.open(file);
+        let uri = e.uri(file);
+        let problems = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"].take();
+        let mut all = Vec::new();
+        for d in problems.as_array().unwrap() {
+            let found = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+            for a in found.as_array().unwrap() {
+                all.push((a["title"].as_str().unwrap().to_owned(), applied(source, &a["edit"]["changes"][&uri])));
+            }
+        }
+        all
+    };
+    // A keyword with a slip in it leaves loose names.
+    let broken = offers("a.ts", "import tyep { Kind } from './lib.js';\nexport let k: Kind;\n");
+    assert!(!broken.iter().any(|(t, _)| t.contains("import from") || t.contains("missing imports") || t.starts_with("Declare function")), "{broken:?}");
+    // An error further away is no reason.
+    let far = offers("b.ts", "export const a = make();\n\n\n\nexport const b = = 1;\n");
+    assert!(far.iter().any(|(t, _)| t == "Add import from \"./lib.js\""), "{far:?}");
+    let all = offers("c.ts", "export let k: Kind;\nexport const m = make();\n");
+    let all = all.iter().find(|(t, _)| t == "Add all missing imports").unwrap();
+    assert!(all.1.contains("type Kind"), "{all:?}");
+    let itself = offers("d.ts", "export const madeUp = useMadeUp();\n");
+    assert!(!itself.iter().any(|(t, _)| t == "Change to `madeUp`"), "{itself:?}");
+    let old = offers("old/a.ts", "const a = part();\nexport = a;\n");
+    let (_, text) = old.iter().find(|(t, _)| t.contains("`parts.part`")).unwrap_or_else(|| panic!("{old:?}"));
+    assert!(text.contains("import parts = require(\"./parts\")") && text.contains("const a = parts.part();"), "{text}");
+    let old = offers("old/b.ts", "import mine = require(\"./parts.js\");\nconst a = part();\nexport = [a, mine];\n");
+    assert_eq!(old[0], ("Use `mine.part`".to_owned(), "import mine = require(\"./parts.js\");\nconst a = mine.part();\nexport = [a, mine];\n".to_owned()));
 }
 
 #[test]
