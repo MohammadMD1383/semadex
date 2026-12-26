@@ -48,7 +48,7 @@ pub struct Projects {
     files: Option<HashMap<PathBuf, Vec<PathBuf>>>,
     loaded: HashSet<PathBuf>,
     /// There are Vue files or the like.
-    components: bool,
+    components: Vec<PathBuf>,
     /// The configs that the last look at the disk gave another content.
     changed: Vec<PathBuf>,
     /// Names whose projects are all loaded.
@@ -84,8 +84,8 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
     parsed?.parsed_config.compiler_options
 }
 
-fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, bool) {
-    let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), false);
+fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>) {
+    let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
     let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
@@ -93,8 +93,8 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, bool) {
             configs.push(p);
         } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.contains(&x)) {
             files.insert(p, Vec::new());
-        } else {
-            components |= crate::graph::is_mixed(&p);
+        } else if crate::graph::is_mixed(&p) {
+            components.push(p);
         }
     }
     let mut read: HashMap<PathBuf, Config> = HashMap::new();
@@ -136,7 +136,26 @@ impl Projects {
 
     pub fn has_components(&mut self, root: &Path) -> bool {
         self.known(root);
-        self.components
+        !self.components.is_empty()
+    }
+
+    pub fn all_files(&mut self, root: &Path) -> Vec<PathBuf> {
+        self.known(root);
+        let files = self.files.iter().flat_map(HashMap::keys);
+        let mut out: Vec<PathBuf> = files.chain(&self.components).cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// One file below a folder for every set of projects that share files there.
+    pub fn one_of_each(&mut self, root: &Path, dir: &Path) -> Vec<PathBuf> {
+        self.known(root);
+        let mut out: HashMap<&Vec<PathBuf>, &PathBuf> = HashMap::new();
+        for (f, owners) in self.files.iter().flatten().filter(|(f, _)| f.starts_with(dir)) {
+            let one = out.entry(owners).or_insert(f);
+            *one = f.min(one);
+        }
+        out.into_values().cloned().collect()
     }
 
     /// Finds out about all projects, unless that is known. Gives the configs that tsrs has to read

@@ -102,14 +102,14 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "fixes",
-        about: "Quick fixes and refactorings (extract, inline) offered at a place or for a range. With pick, shows that one as a diff, or writes it with apply.",
+        about: "Quick fixes and refactorings (extract, inline) at a place or range. pick shows one as a diff, or writes it with apply.",
         schema: || schema(json!({"at": text(RANGE), "pick": {"type": "integer", "minimum": 1}, "name": text("New name, or path for a move, or parameters: b, a, c: number = 0"), "apply": flag("Write the change")}), &["at"]),
         writes: true,
     },
     Tool {
         name: "rename",
-        about: "Rename a symbol everywhere it is used. Returns a diff, or writes it with apply.",
-        schema: || schema(json!({"at": text(AT), "to": text("New name"), "apply": flag("Write the change")}), &["at", "to"]),
+        about: "Rename a symbol everywhere, or move a file or folder with its imports. Returns a diff; apply writes it.",
+        schema: || schema(json!({"at": text(AT), "to": text("New name or path"), "apply": flag("Write the change")}), &["at", "to"]),
         writes: true,
     },
     Tool {

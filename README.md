@@ -11,6 +11,7 @@ $ semadex doc parseAnnotationWhere
 $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
 $ semadex rename 'User#key' keyName --apply
+$ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify
 $ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test.ts
 ```
@@ -145,6 +146,10 @@ Exports of CommonJS files are not counted in `unused`, only the files.
 
 ## Known gaps in JavaScript and TypeScript
 
+- `rename OLD_PATH NEW_PATH` corrects imports, `require`, `vi.mock` and the like, `new URL(.., import.meta.url)`,
+  paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. Other settings that name the old
+  path, such as `package.json`, stay as they are; a note says where they are. A file that leaves its SvelteKit
+  app keeps its `$lib` imports.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
   take an object apart where it is received, inline a variable or function, move declarations to another file, change a signature with all calls, turn its
