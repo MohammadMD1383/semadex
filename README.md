@@ -200,7 +200,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
   of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its namespace, its class and every use, and
-  changes the paths in `require`, after `__DIR__` and in `composer.json`. Names that a program puts together at run time are not found.
+  changes the paths in `require`, after `__DIR__` and in `composer.json`.
+  Names that a program puts together at run time are not found.
 - `fixes` on a name that nothing declares creates the class, method, property, constant or function,
   with types taken from how it is used. A body that has to return something throws until it is written.
 - `fixes … --name` names what an extract refactoring makes. "Extract function" declares a native
