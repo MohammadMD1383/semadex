@@ -853,12 +853,7 @@ impl Workspace {
             let list = list.as_array_mut().map(std::mem::take).unwrap_or_default();
             found.extend(list.into_iter().filter(|x| containers_of(x).any(|c| q.matches(name_of(x), c))).map(|x| (s.clone(), x)));
         }
-        // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`. A `Cart.total` in
-        // another language may still be meant, though, where that is the end of `shop.Cart.total`.
-        if q.path.len() > 1 {
-            let full: Vec<Arc<Session>> = found.iter().filter(|(_, x)| is_called(x, &q.path)).map(|(s, _)| s.clone()).collect();
-            found.retain(|(s, x)| is_called(x, &q.path) || !full.iter().any(|f| Arc::ptr_eq(f, s)));
-        }
+        prefer_full(&mut found, &q.path, Arc::ptr_eq);
         // A name such as `Builder` can be in every library, and placing them all takes long.
         let far = |x: &Value| x["location"]["range"].is_null();
         let mut names: Vec<String> = found.iter().filter(|(_, x)| far(x)).map(|(_, x)| full_path(name_of(x), container_of(x)).join(".")).collect();
@@ -1238,6 +1233,17 @@ fn is_called(symbol: &Value, path: &[String]) -> bool {
     containers_of(symbol).any(|c| full_path(name_of(symbol), c) == path)
 }
 
+/// Leaves the symbols that are called `path` in full, where there are any: `okio.Buffer` is not the end
+/// of `com.android.okhttp.okio.Buffer`. Only another language keeps such an end, since a `Cart.total` in
+/// TypeScript doesn't mean that the one of `shop.Cart` in Java isn't meant.
+fn prefer_full<S: Clone>(found: &mut Vec<(S, Value)>, path: &[String], same: impl Fn(&S, &S) -> bool) {
+    let full: Vec<S> = found.iter().filter(|(_, x)| is_called(x, path)).map(|(s, _)| s.clone()).collect();
+    if path.len() > 1 && !full.is_empty() {
+        let ends = |x: &Value| containers_of(x).any(|c| full_path(name_of(x), c).ends_with(path));
+        found.retain(|(s, x)| is_called(x, path) || (ends(x) && !full.iter().any(|f| same(f, s))));
+    }
+}
+
 /// The smallest symbol of a document symbol tree around a place.
 pub fn declaration_at(tree: &Value, at: (u64, u64)) -> Option<&Value> {
     declarations_at(tree, at).pop()
@@ -1468,6 +1474,19 @@ fn split_types(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_name_wins_in_its_own_language() {
+        let left = |given: &str| {
+            let symbol = |s: &'static str, c: &str| (s, json!({"name": "total", "containerName": c}));
+            let mut found = vec![symbol("ts", "Cart"), symbol("java", "shop.Cart"), symbol("java", "old.shop.Cart")];
+            prefer_full(&mut found, &SymbolQuery::parse(given).unwrap().path, |a, b| a == b);
+            found.iter().map(|(_, x)| container_of(x).to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(left("Cart#total"), ["Cart", "shop.Cart", "old.shop.Cart"]);
+        assert_eq!(left("shop.Cart#total"), ["shop.Cart"]);
+        assert_eq!(left("old.shop.Cart#total"), ["old.shop.Cart"]);
+    }
 
     #[test]
     fn reexports_leave_modules_out() {
