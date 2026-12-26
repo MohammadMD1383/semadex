@@ -32,11 +32,13 @@ mod projects;
 mod refactor;
 mod renamed;
 mod siblings;
+mod sources;
 mod syntax;
 mod tasks;
 mod testing;
 mod text;
 mod to_typescript;
+mod tsd;
 mod uncovered;
 mod untyped;
 mod v8;
@@ -637,7 +639,7 @@ impl Engine {
                 !commonjs::is_js(uri) || uri.ends_with(".mjs") || self.text(uri).is_none_or(|t| is_strict(&t))
             }
             // A package without types. Deno lets it be.
-            Some(7016) => !file.ancestors().any(|d| deno::config_in(d).is_some()),
+            Some(7016) => !deno::runs(&file),
             // A type that a declaration file could not name. With Yarn every package can be named.
             Some(2883) => !pnp::is_used(),
             // Not said before TypeScript 7: about declarations for CommonJS files, and
@@ -645,6 +647,7 @@ impl Engine {
             Some(6424 | 1340) => !commonjs::is_js(uri) || compat::version(&file).is_none_or(|v| v >= 7),
             _ => true,
         });
+        tsd::leave_out_expected(&file, self.text(uri), items);
         absent::forgive(self, &file, items);
         if !projects::has_config_above(&file, self.root()) {
             return Ok(r);

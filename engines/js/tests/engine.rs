@@ -2469,6 +2469,39 @@ fn packages_that_are_not_there_are_said_once() {
 }
 
 #[test]
+fn a_package_that_is_not_built_is_read_from_its_sources() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"name": "all", "dependencies": {"near": "1", "made": "1"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "types": [], "module": "nodenext"}}"#),
+        ("near/package.json", r#"{"name": "near", "type": "module", "exports": {".": {"types": "./dist/index.d.ts", "default": "./dist/index.js"}, "./*": "./dist/*.js"}}"#),
+        ("near/src/index.ts", "export const near = (n: number) => n;\nexport default 1;\n"),
+        ("near/src/deep.ts", "export const deep = 1;\n"),
+        ("near/test/a.ts", "import one, { near } from '../dist/index.js';\nnear('');\none.toFixed();\n"),
+        ("a.ts", "import { near } from 'near';\nimport { deep } from 'near/deep';\nnear('');\nconst t: string = deep;\nexport { t };\n"),
+        ("t.test-d.ts", "import { expectError } from 'tsd';\nimport { near } from 'near';\nexpectError(near(''));\nnear('');\n"),
+        ("node_modules/tsd/package.json", r#"{"name": "tsd", "types": "i.d.ts"}"#),
+        ("node_modules/tsd/i.d.ts", "export const expectError: (e: unknown) => void;\n"),
+        ("node_modules/made/package.json", r#"{"name": "made"}"#),
+        (".gitignore", "made/\n.tool\n"),
+        ("b.ts", "import { x } from './made/x.js';\nexport const y = x((e) => e);\nexport const z: string = 1;\n"),
+        ("app/package.json", r#"{"name": "app"}"#),
+        ("app/tsconfig.json", r#"{"extends": "./.tool/tsconfig.json"}"#),
+        ("app/c.ts", "import { x } from '$lib/x';\nexport const y = defineX(x);\n"),
+    ]);
+    std::os::unix::fs::symlink(e.root.join("near"), e.root.join("node_modules/near")).unwrap();
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let mut all: Vec<String> = Vec::new();
+    for i in r["items"].as_array().unwrap() {
+        let f = i["uri"].as_str().unwrap().strip_prefix(&e.uri("")).unwrap().to_owned();
+        all.extend(i["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1).map(|d| format!("{f} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"])));
+    }
+    all.sort();
+    assert_eq!(all, ["a.ts 3 2345", "a.ts 4 2322", "b.ts 3 2322", "near/test/a.ts 2 2345", "t.test-d.ts 4 2345"]);
+    let r = e.ask("textDocument/definition", json!({"textDocument": {"uri": e.uri("a.ts")}, "position": {"line": 2, "character": 1}}));
+    assert!(r.to_string().contains("near/src/index.ts"), "{r}");
+}
+
+#[test]
 fn what_the_tools_of_a_project_ignore_is_not_checked() {
     let mut e = Engine::on(&[
         ("package.json", "{}"),

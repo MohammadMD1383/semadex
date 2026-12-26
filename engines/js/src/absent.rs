@@ -23,6 +23,8 @@ pub struct Absent {
     listed: usize,
     /// Packages of this repository, with their folders.
     unbuilt: BTreeMap<String, PathBuf>,
+    /// A config that the one here is made of and that a tool writes, `.nuxt/tsconfig.json`.
+    config: Option<String>,
 }
 
 type Kept = HashMap<PathBuf, (Instant, Option<Arc<Absent>>)>;
@@ -42,8 +44,8 @@ fn follows(code: i64) -> bool {
 
 /// Whether Node or a browser has a name, which the settings of a missing package may bring in.
 fn is_of_a_platform(name: &str) -> bool {
-    const NAMES: [&str; 44] = ["URL", "URLSearchParams", "URLPattern", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask", "structuredClone", "fetch", "Request", "Response", "RequestInit", "ResponseInit", "Headers", "FormData", "Blob", "File", "AbortSignal", "AbortController", "performance", "crypto", "global", "window", "document", "navigator", "location", "localStorage", "sessionStorage", "define", "WebSocket", "TextEncoder", "TextDecoder", "ReadableStream", "atob", "btoa", "describe", "it", "test", "NodeModule", "onTestFinished", "console"];
-    NAMES.contains(&name) || ["HTML", "SVG", "DOM", "XML", "Event", "Node", "Document", "Element", "Mutation", "Intersection", "Resize"].iter().any(|p| name.starts_with(p)) || name.ends_with("Event")
+    const NAMES: [&str; 59] = ["URL", "URLSearchParams", "URLPattern", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask", "structuredClone", "fetch", "Request", "Response", "RequestInit", "ResponseInit", "Headers", "FormData", "Blob", "File", "AbortSignal", "AbortController", "performance", "crypto", "global", "window", "document", "navigator", "location", "localStorage", "sessionStorage", "define", "WebSocket", "TextEncoder", "TextDecoder", "ReadableStream", "atob", "btoa", "describe", "it", "test", "NodeModule", "onTestFinished", "console", "expect", "expectTypeOf", "assertType", "assert", "chai", "vi", "vitest", "jest", "suite", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after"];
+    NAMES.contains(&name) || ["HTML", "SVG", "DOM", "XML", "Event", "Node", "Document", "Element", "Mutation", "Intersection", "Resize"].iter().any(|p| name.starts_with(p)) || name.ends_with("Event") || name == "BufferEncoding"
 }
 
 /// Whether an error stays, whatever is missing.
@@ -52,9 +54,11 @@ fn is_sure(d: &Value) -> bool {
         // `satisfies`, and what is void.
         Some(1345 | 1360 | 5097) => false,
         Some(1000..2000 | 5000..6100) | None => true,
-        Some(2304 | 2552) => crate::uncovered::is_certain(d) && !d["message"].as_str().and_then(|m| m.split('\'').nth(1)).is_some_and(is_of_a_platform),
-        // `export * from` a package that is missing may have the name of a 2305.
-        Some(2307 | 2614 | 2724) => crate::uncovered::is_certain(d),
+        // Types that are everywhere come from packages like `@cloudflare/workers-types`.
+        Some(2304 | 2552) => crate::uncovered::is_certain(d) && !d["message"].as_str().and_then(|m| m.split('\'').nth(1)).is_some_and(|n| is_of_a_platform(n) || n.starts_with(|c: char| c.is_ascii_uppercase())),
+        // `export * from` a package that is missing may have the name of these.
+        Some(2305 | 2724) => false,
+        Some(2307 | 2614) => crate::uncovered::is_certain(d),
         _ => d["severity"] != 1,
     }
 }
@@ -94,6 +98,7 @@ fn look(root: &Path, dir: &Path) -> Absent {
             let Ok(real) = at.canonicalize() else { continue };
             if real.starts_with(root) && !real.components().any(|c| c.as_os_str() == "node_modules") {
                 let json: Value = std::fs::read(real.join("package.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
+                let json = crate::sources::readable(&real, &json).unwrap_or(json);
                 if is_unbuilt(&real, &json) {
                     out.unbuilt.insert(name.clone(), real);
                 }
@@ -101,7 +106,32 @@ fn look(root: &Path, dir: &Path) -> Absent {
         }
     }
     out.missing.sort();
+    // One that git ignores is not lost, only not made yet.
+    let configs = std::fs::read_to_string(dir.join("tsconfig.json")).unwrap_or_default();
+    let named = configs.split('"').filter(|t| t.starts_with("./.") && t.ends_with(".json"));
+    out.config = named.map(|n| &n[2..]).find(|n| !dir.join(n).exists() && is_ignored(root, &dir.join(n))).map(str::to_owned);
     out
+}
+
+/// The command that writes what is missing, as the scripts of a package have it.
+fn generator(root: &Path, dir: &Path) -> Option<&'static str> {
+    const ALL: [&str; 8] = ["svelte-kit sync", "nuxt prepare", "nuxi prepare", "react-router typegen", "wrangler types", "prisma generate", "graphql-codegen", "next typegen"];
+    let text = |d: &Path| std::fs::read_to_string(d.join("package.json")).ok();
+    dir.ancestors().take_while(|d| d.starts_with(root)).filter_map(text).find_map(|t| ALL.into_iter().find(|c| t.contains(c)))
+}
+
+/// Whether git leaves a file out, which says that a tool makes it.
+pub fn is_ignored(root: &Path, file: &Path) -> bool {
+    file.ancestors().skip(1).take_while(|d| d.starts_with(root)).map(|d| d.join(".gitignore")).any(|f| f.is_file() && ignore::gitignore::Gitignore::new(f).0.matched_path_or_any_parents(file, false).is_ignore())
+}
+
+/// What a tool writes for each file or folder: `./$types` and `./+types/root`, or a file that git ignores.
+fn is_generated(root: &Path, file: &Path, module: &str) -> bool {
+    if !module.starts_with('.') {
+        return false;
+    }
+    let at = file.parent().unwrap_or(file).join(module);
+    module.contains("/+types/") || module.ends_with("/$types") || ["", ".ts"].iter().any(|e| is_ignored(root, &crate::debug::source_map::normal(Path::new(&format!("{}{e}", at.display())))))
 }
 
 /// The nearest `package.json` above a file that lacks something.
@@ -128,16 +158,24 @@ fn names(all: &[&str]) -> String {
 pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
     let code = |d: &Value| d["code"].as_i64().unwrap_or(0);
     let of_module = |c: i64| matches!(c, 2307 | 2882 | 7016 | 2792 | 6053 | 2688);
-    if !problems.iter().any(|d| d["severity"] == 1) || crate::pnp::is_used() || file.ancestors().any(|d| crate::deno::config_in(d).is_some()) {
+    if !problems.iter().any(|d| d["severity"] == 1) || crate::pnp::is_used() || crate::deno::runs(file) {
         return;
     }
     let all = around(e.root(), file);
     // Samples import the package they belong to, which is linked for whoever runs them.
     let is_own = |name: &str| all.iter().any(|a| a.name == name);
     let mut told: Vec<&Arc<Absent>> = Vec::new();
+    let mut generated: BTreeSet<String> = BTreeSet::new();
     problems.retain(|d| {
         let c = code(d);
         let message = d["message"].as_str().unwrap_or("");
+        let module = || message.split('\'').nth(1).filter(|_| matches!(c, 2307 | 2882));
+        let made = || module().filter(|m| is_generated(e.root(), file, m)).and_then(|m| {
+            generated.insert(m.to_owned());
+            all.first()
+        });
+        // The options, the names of all files and where `$lib` leads are in it.
+        let options = || all.iter().find(|a| a.config.is_some()).filter(|_| !is_sure(d) || matches!(c, 2304 | 2552 | 2307 | 2882 | 5083 | 6053) && !module().is_some_and(|m| m.starts_with('.')));
         let named = || message.split('\'').nth(1).filter(|_| of_module(c)).and_then(package_of).and_then(|name| {
             let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
             all.iter().find(|a| a.unbuilt.contains_key(&name) || a.missing.contains(&name) || a.missing.contains(&types))
@@ -145,15 +183,21 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
         // Without most of what it stands on nothing about types is known.
         let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed).filter(|_| !is_sure(d));
         let some = || all.iter().find(|a| !a.missing.is_empty() || !a.unbuilt.is_empty()).filter(|_| follows(c));
-        let cause = named().or_else(most).or_else(some);
+        let cause = options().or_else(made).or_else(named).or_else(most).or_else(some);
         if let Some(a) = cause && !told.iter().any(|t| t.dir == a.dir) {
             told.push(a);
         }
         cause.is_none() && !(c == 2307 && message.split('\'').nth(1).and_then(package_of).is_some_and(|n| is_own(&n)))
     });
+    if !generated.is_empty() {
+        // What was made with them is unknown, too.
+        problems.retain(|d| !follows(code(d)));
+        GENERATED.lock().unwrap_or_else(|e| e.into_inner()).extend(generated);
+    }
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(told.into_iter().cloned());
 }
 
+static GENERATED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static PENDING: Mutex<Vec<Arc<Absent>>> = Mutex::new(Vec::new());
 
 /// Tells what was left out since the last time, with one note for all that one command installs.
@@ -174,6 +218,12 @@ pub fn tell(e: &Engine) {
         by.entry(own.map(|d| format!("{}:", d.display())).unwrap_or_default()).or_default().push(a);
     }
     let mut said = Vec::new();
+    let configs: BTreeSet<String> = all.iter().filter_map(|a| Some(a.dir.join(a.config.as_ref()?).strip_prefix(root).ok()?.display().to_string())).collect();
+    let made: Vec<String> = configs.into_iter().chain(std::mem::take(&mut *GENERATED.lock().unwrap_or_else(|e| e.into_inner()))).collect();
+    if !made.is_empty() {
+        let by = all.iter().find_map(|a| generator(root, &a.dir)).map(|c| format!("; `{c}` writes such files")).unwrap_or_default();
+        said.push(format!("{} {} written by a tool and not there yet{by}", names(&made.iter().map(String::as_str).collect::<Vec<_>>()), if made.len() == 1 { "is" } else { "are" }));
+    }
     for (at, of) in by {
         let missing: BTreeSet<&str> = of.iter().flat_map(|a| a.missing.iter().map(String::as_str)).collect();
         let missing: Vec<&str> = missing.into_iter().collect();

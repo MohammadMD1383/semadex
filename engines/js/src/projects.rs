@@ -1,6 +1,7 @@
 //! Which files belong to which tsconfig.json, and which of those projects are loaded.
 
 use crate::compat::{Configs, WithAdded};
+use crate::sources::WithSources;
 use crate::uncovered::{self, Added};
 use crate::pnp::{self, WithPackages};
 use crate::{renamed, text};
@@ -17,7 +18,7 @@ const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 const CONFIGS: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 
 pub fn file_system() -> Arc<dyn FS> {
-    Arc::new(Configs(Arc::new(WithAdded(disk()))))
+    Arc::new(Configs(Arc::new(WithSources(Arc::new(WithAdded(disk()))))))
 }
 
 /// The disk, with TypeScript's own declarations and the packages that Yarn keeps in archives.

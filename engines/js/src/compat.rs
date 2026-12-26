@@ -17,14 +17,10 @@ use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, ScriptTarget}
 use tsrs_tsoptions::ParseConfigHost;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
-/// Everything but the two methods that differ.
-macro_rules! forward {
+macro_rules! forward_changes {
     () => {
         fn use_case_sensitive_file_names(&self) -> bool {
             self.0.use_case_sensitive_file_names()
-        }
-        fn file_exists(&self, path: &str) -> bool {
-            self.0.file_exists(path)
         }
         fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
             self.0.write_file(path, data)
@@ -38,6 +34,16 @@ macro_rules! forward {
         fn chtimes(&self, path: &str, accessed: SystemTime, modified: SystemTime) -> Result<(), String> {
             self.0.chtimes(path, accessed, modified)
         }
+    };
+}
+
+/// Everything but the two methods that differ.
+macro_rules! forward {
+    () => {
+        forward_changes!();
+        fn file_exists(&self, path: &str) -> bool {
+            self.0.file_exists(path)
+        }
         fn directory_exists(&self, path: &str) -> bool {
             self.0.directory_exists(path)
         }
@@ -49,6 +55,8 @@ macro_rules! forward {
         }
     };
 }
+
+pub(crate) use forward_changes;
 
 pub struct Configs(pub Arc<dyn FS>);
 
@@ -106,21 +114,8 @@ pub fn replace(added: Added) -> Added {
 pub struct WithAdded(pub Arc<dyn FS>);
 
 impl FS for WithAdded {
-    fn use_case_sensitive_file_names(&self) -> bool {
-        self.0.use_case_sensitive_file_names()
-    }
-    fn write_file(&self, path: &str, data: &str) -> Result<(), String> {
-        self.0.write_file(path, data)
-    }
-    fn append_file(&self, path: &str, data: &str) -> Result<(), String> {
-        self.0.append_file(path, data)
-    }
-    fn remove(&self, path: &str) -> Result<(), String> {
-        self.0.remove(path)
-    }
-    fn chtimes(&self, path: &str, accessed: SystemTime, modified: SystemTime) -> Result<(), String> {
-        self.0.chtimes(path, accessed, modified)
-    }
+    forward_changes!();
+
     fn directory_exists(&self, path: &str) -> bool {
         self.0.directory_exists(path)
     }

@@ -216,10 +216,7 @@ impl Repository {
 
     /// Whether git leaves a path out, which says that a tool makes it.
     fn is_ignored(&self, p: &Path) -> bool {
-        p.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).any(|d| {
-            let f = d.join(".gitignore");
-            f.is_file() && ignore::gitignore::Gitignore::new(f).0.matched_path_or_any_parents(p, false).is_ignore()
-        })
+        crate::absent::is_ignored(&self.root, p)
     }
 
     /// The file that a path in a package.json means, as Node finds it.
