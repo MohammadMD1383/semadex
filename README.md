@@ -152,7 +152,7 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   `if` to `when`, extract an interface, and move members up or down a class. They refuse what would change
   the program.
 - `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
-  interface, inlines, moves members up and down, changes signatures and generates members; `--name` names what
+  interface, inlines, moves members up and down and generates members; `--name` names what
   it makes. A generated constructor can leave calls in other files without the one they need; `fixes --apply`
   lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.

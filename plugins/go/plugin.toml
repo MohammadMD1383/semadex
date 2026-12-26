@@ -8,6 +8,9 @@ notes = [
   '''Arguments for a task that begin with `-` go after `--`: `semadex run test -- -run TestCart -count=1`.''',
   '''`semadex run nil` follows nil values through functions and packages. It doesn't see every guard, so take its list as places to look at.''',
   '''`semadex check` also finds files, connections and responses that are not closed on every path, and `fixes` closes them.''',
+  '''To change a signature, use `fixes` on the function's name, with all parameters in parentheses and the results: `semadex fixes store/cart.go:12:Total --pick 1 --name '(strict bool = false, items []string) (int, error)'` adds one, for which callers pass false.''',
+  '''After renaming a method or field, search for `.OldName` in templates: many that are strings in Go code, or loaded by a function of the project, are not followed, and neither `check` nor `verify` sees them fail.''',
+  '''`semadex run affected-tests` names every test that could reach the changed lines, which can be most of them. To learn which tests really run one function, use a coverage profile per test.''',
   '''Moving a file to another package with `semadex rename store/cart.go shop/cart.go` corrects imports and qualifiers. It refuses where names are not exported or packages would import each other.''',
 ]
 
