@@ -5684,6 +5684,37 @@ class Main { app.Dog dog; }
         .map(|(_, text)| text)
         .expect("/app/Dog.java not edited");
     assert!(dog.contains("package app.text;"), "{dog}");
+    let main = files.iter().find(|(path, _)| path == "/c/Main.java");
+    assert!(main.unwrap().1.contains("{ app.text.Dog dog; }"));
+}
+
+#[test]
+fn a_moved_file_imports_what_it_makes_and_gets_its_new_name_in_imports() {
+    let fx = fixture(
+        r#"
+//- /app/Dog.java
+package app;
+public class Dog {
+    Object cat = new Cat(1);
+}
+//- /app/Cat.java
+package app;
+public class Cat { public Cat(int lives) {} }
+//- /c/Main.java
+package c;
+import app.Dog;
+class Main { Dog dog; }
+"#,
+    );
+    let dog = fx.file_by_path("/app/Dog.java").file_id;
+    let moves = [(dog, "app.text".to_owned())];
+    let renamed = [(dog, ("Dog".to_owned(), "Hound".to_owned()))];
+    let change =
+        crate::move_class::move_and_rename_files(&fx.db, &moves, &renamed.into_iter().collect());
+    let files = apply_change(&fx, &change);
+    let text = |path: &str| &files.iter().find(|(p, _)| p == path).unwrap().1;
+    assert!(text("/app/Dog.java").contains("import app.Cat;"));
+    assert!(text("/c/Main.java").contains("import app.text.Hound;"));
 }
 
 #[test]

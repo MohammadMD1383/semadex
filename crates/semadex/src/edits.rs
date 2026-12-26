@@ -116,6 +116,11 @@ impl Plan {
         self.files.keys().map(PathBuf::as_path)
     }
 
+    /// What a file holds once the plan is carried out.
+    pub fn text_after(&self, p: &Path) -> Option<String> {
+        self.files.get(p).map_or_else(|| session::read(p).ok(), |f| f.1.clone())
+    }
+
     /// What moves, and where to.
     pub fn moved(&self) -> &[(PathBuf, PathBuf)] {
         &self.moved
@@ -201,7 +206,7 @@ pub fn text_edits(e: &Value) -> impl Iterator<Item = (Value, &Value)> {
 
 /// The answers of several engines to one question, put together. All of them speak of the files
 /// as they are on disk, so the edits of one file are applied at once.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Merged {
     edits: BTreeMap<String, Vec<Value>>,
     files: Vec<Value>,
@@ -212,11 +217,13 @@ impl Merged {
     pub fn add(&mut self, e: &Value, keep: impl Fn(&Value) -> bool) -> Result<()> {
         for (uri, edits) in text_edits(e).filter(|(u, _)| keep(u)) {
             let have = self.edits.entry(uri.as_str().unwrap_or("").to_owned()).or_default();
+            // One answer may put several things in one place, such as imports.
+            let from_others = have.len();
             for new in edits.as_array().into_iter().flatten() {
-                match have.iter().find(|h| h["range"] == new["range"]) {
-                    Some(h) if h["newText"] == new["newText"] => {}
-                    Some(_) => return Err(Error::internal(format!("two engines disagree on a change to {uri}; nothing was changed"))),
-                    None => have.push(new.clone()),
+                match have.iter().position(|h| h["range"] == new["range"] && (h["newText"] == new["newText"] || !is_insertion(new))) {
+                    Some(i) if have[i]["newText"] == new["newText"] => {}
+                    Some(i) if i < from_others => return Err(Error::internal(format!("two engines disagree on a change to {uri}; nothing was changed"))),
+                    _ => have.push(new.clone()),
                 }
             }
         }
@@ -232,6 +239,10 @@ impl Merged {
         let edits = self.edits.into_iter().map(|(u, e)| json!({"textDocument": {"uri": u}, "edits": e}));
         json!({"documentChanges": edits.chain(self.files).collect::<Vec<_>>()})
     }
+}
+
+fn is_insertion(edit: &Value) -> bool {
+    edit["range"]["start"] == edit["range"]["end"]
 }
 
 /// Writes through a temporary file, so a reader never sees half a file.

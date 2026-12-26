@@ -584,6 +584,69 @@ fun use(order: Order) = Order(order.total)
 }
 
 #[test]
+fn a_class_is_renamed_where_its_other_constructors_are_called() {
+    expect![[r#"
+        /app/a/Order.kt:
+        package a
+        class Invoice private constructor(val total: Int, val tax: Int) {
+            constructor(total: Int) : this(total, 0)
+        }
+
+        /app/a/Use.kt:
+        package a
+        fun use(): Invoice = Invoice(1)
+    "#]]
+    .assert_eq(&files_after_rename(
+        r#"
+//- /app/a/Order.kt
+package a
+class Order private constructor(val total: Int, val tax: Int) {
+    constructor(total: Int) : this(total, 0)
+}
+//- /app/a/Use.kt
+package a
+fun use(): Order = Order(1)
+"#,
+        &[("/app/a/Order.kt", "Invoice", "a")],
+    ));
+}
+
+/// The Java file itself is the Java engine's: only the Kotlin files that
+/// use it are changed here.
+#[test]
+fn a_moved_java_file_changes_the_kotlin_files_that_use_it() {
+    expect![[r#"
+        /app/a/Same.kt:
+        package a
+
+        import b.Gadget
+        fun same() = Gadget(1)
+
+        /app/c/Imported.kt:
+        package c
+        import b.Gadget
+        fun imported(tool: Gadget) = tool
+    "#]]
+    .assert_eq(&files_after_rename(
+        r#"
+//- /app/a/Tool.java root=/app
+package a;
+public class Tool {
+    public Tool(int size) {}
+}
+//- /app/a/Same.kt root=/app
+package a
+fun same() = Tool(1)
+//- /app/c/Imported.kt root=/app
+package c
+import a.Tool
+fun imported(tool: Tool) = tool
+"#,
+        &[("/app/a/Tool.java", "Gadget", "b")],
+    ));
+}
+
+#[test]
 fn moving_a_file_moves_its_package_and_its_uses_follow() {
     expect![[r#"
         /app/a/Order.kt:
