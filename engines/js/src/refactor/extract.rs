@@ -1000,6 +1000,11 @@ impl Function {
             // As the function around it says, unless that is a promise and this is none.
             let around = ast::get_containing_function(s.first())?;
             let promised = around.modifier_flags().intersects(ModifierFlags::Async) && !facts.awaits;
+            // `return new Promise((resolve) => ..)` in an async function gives what that one does.
+            let is_promise = |e: P<Node>| e.kind() == Kind::NewExpression && e.expression().is_some_and(|c| c.kind() == Kind::Identifier && c.text() == "Promise");
+            let promises = facts.returns.iter().filter(|r| r.expression().is_some_and(is_promise)).count();
+            let mixed = promised && promises > 0 && promises < facts.returns.len();
+            let promised = promised && promises == 0;
             let Some(declared) = around.type_node().filter(|t| t.kind() != Kind::TypePredicate && !promised) else {
                 // A callback returns what its caller wants: `[a, b]` can be a pair.
                 let literal = facts.returns.iter().filter_map(|r| r.expression()).find(|e| is_literal(*e) || matches!(e.kind(), Kind::ArrowFunction | Kind::FunctionExpression) || e.kind() == Kind::NewExpression && e.type_arguments().is_empty())?;
@@ -1017,7 +1022,14 @@ impl Function {
                     self.type_parameter(u.symbol);
                 }
             }
-            return Some(f.slice(declared).to_owned());
+            let whole = f.slice(declared).to_owned();
+            // `return 1` in one place and `return new Promise(..)` in another.
+            let given = whole.strip_prefix("Promise<").and_then(|w| w.strip_suffix('>')).filter(|_| mixed);
+            return Some(match given {
+                Some(t) if t.contains("=>") || t.contains('?') => format!("({t}) | {whole}"),
+                Some(t) => format!("{t} | {whole}"),
+                None => whole,
+            });
         }
         // A returned `const a = "a"` would become a `string`.
         let mut types = Vec::new();

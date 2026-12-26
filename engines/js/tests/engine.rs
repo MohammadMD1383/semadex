@@ -601,6 +601,11 @@ fn a_function_gets_what_it_needs_and_gives_back_what_is_needed() {
     let expected = "export function f<T>(items: T[], limit: number) {\n  let n = 0;\n  const { n: newN, first } = fresh<T>(n, items);\n  n = newN;\n  return [first, n < limit];\n}\n\nfunction fresh<T>(n: number, items: T[]) {\n  const first = items[0];\n  // Count.\n  for (const _ of items) n++;\n  return { n, first };\n}\n";
     // Which of the two comes first is of no matter.
     assert_eq!(out.unwrap().replace("(items, n)", "(n, items)").replace("items: T[], n: number)", "n: number, items: T[])"), expected);
+    // The function around says what these promises give.
+    let out = refactor("a.ts", "export async function f(a: number): Promise<number> {\n«  return new Promise((ok) => ok(a));»\n}\n", module).unwrap();
+    assert!(out.contains("function fresh(a: number): Promise<number> {"), "{out}");
+    let out = refactor("a.ts", "export async function f(a: number): Promise<number> {\n«  if (a) return a;\n  return new Promise((ok) => ok(1));»\n}\n", module).unwrap();
+    assert!(out.contains("function fresh(a: number): number | Promise<number> {"), "{out}");
     let out = refactor("a.js", "async function f(u) {\n«    const r = await u();\n    return r.x;»\n}\nf(null);\n", module).unwrap();
     assert_eq!(out, "async function f(u) {\n    return await fresh(u);\n}\n\nasync function fresh(u) {\n    const r = await u();\n    return r.x;\n}\nf(null);\n");
     let out = refactor("a.js", "function f(u) {\n  if (u) {\n«    var r = u();»\n  }\n  return r;\n}\nf(null);\n", module).unwrap();

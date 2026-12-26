@@ -11,8 +11,9 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Move {
     old: PathBuf,
@@ -363,24 +364,55 @@ pub fn rename_files(e: &Engine, p: &Value) -> Answer {
     }
     let names = Names { root: e.root(), moves: &moves, known: RefCell::default() };
     one_edit_each(e, &mut edit, &names);
-    let done = commonjs::edited(&edit);
-    for f in &files {
+    let start_of = |range: &Value| (range["start"]["line"].as_u64(), range["start"]["character"].as_u64());
+    let mut done: HashMap<String, HashSet<_>> = HashMap::new();
+    for d in commonjs::edited(&edit) {
+        done.entry(d["uri"].as_str().unwrap_or("").to_owned()).or_default().insert(start_of(&d["range"]));
+    }
+    let missing = |f: &Path, names: &Names| {
+        let mut edits = Vec::new();
         let inside = moves.iter().any(|m| f.starts_with(&m.old));
-        let Ok(source) = std::fs::read_to_string(f) else { continue };
+        let Ok(source) = std::fs::read_to_string(f) else { return edits };
         // From its own folder, `index.ts` is `.` or `./index.js`.
         let by_folder = |m: &Move| m.old.file_stem().is_some_and(|s| s == "index") && m.old.parent().is_some_and(|d| f.starts_with(d));
         if !inside && !moves.iter().any(|m| by_folder(m) || mentions(&source, word(&m.old)).next().is_some()) {
-            continue;
+            return edits;
         }
-        let uri = text::uri(f);
+        let done = done.get(&text::uri(f));
         // tsrs leaves out modules that some `declare module "./a"` adds to, besides what it never
         // looks at.
         for (start, end) in paths_in(f, &source) {
-            let Some(to) = corrected(&source[start..end], f, &names) else { continue };
-            let at = json!({"uri": uri, "range": text::range(&source, start, end)});
-            if !done.iter().any(|d| commonjs::same(d, &at)) {
-                commonjs::add_edit(&mut edit, &uri, json!({"range": at["range"], "newText": to}));
+            let Some(to) = corrected(&source[start..end], f, names) else { continue };
+            let range = text::range(&source, start, end);
+            if !done.is_some_and(|d| d.contains(&start_of(&range))) {
+                edits.push(json!({"range": range, "newText": to}));
             }
+        }
+        edits
+    };
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let names = Names { root: e.root(), moves: &moves, known: RefCell::default() };
+        let mut found = Vec::new();
+        while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let edits = missing(f, &names);
+            if !edits.is_empty() {
+                found.push((f, edits));
+            }
+        }
+        found
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let mut found: Vec<_> = std::thread::scope(|s| {
+        // Deeply nested code needs more stack than a thread has by default.
+        let start = |_| std::thread::Builder::new().stack_size(crate::STACK).spawn_scoped(s, work).expect("a thread can start");
+        let running: Vec<_> = (0..threads).map(start).collect();
+        running.into_iter().flat_map(|t| t.join().expect("a file was read")).collect()
+    });
+    found.sort_by_key(|(f, _)| *f);
+    for (f, edits) in found {
+        for change in edits {
+            commonjs::add_edit(&mut edit, &text::uri(f), change);
         }
     }
     for m in moves.iter().filter(|m| is_new_language(m)) {
