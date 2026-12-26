@@ -1,6 +1,6 @@
 //! Quick fixes and refactorings.
 
-use crate::{check, lint, relocate, signature, text};
+use crate::{check, extract, lint, relocate, signature, text};
 use ruff_db::files::File;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
@@ -25,8 +25,13 @@ pub fn offered(db: &ProjectDatabase, file: File, params: &Value) -> Value {
     }
     if only.is_none() || only.as_ref().is_some_and(|o| o.iter().any(|k| k.starts_with("refactor"))) {
         let range = text::offsets(db, file, &params["range"]);
-        let offers = [signature::offer(db, file, range), relocate::offer(db, file, range)];
-        out.extend(offers.into_iter().flatten().map(|o| o.action(uri, &params["range"])));
+        let offers = salsa::attach(db, || {
+            let mut all = extract::offers(db, file, range);
+            all.extend(signature::offer(db, file, range));
+            all.extend(relocate::offer(db, file, range));
+            all
+        });
+        out.extend(offers.into_iter().map(|o| o.action(uri, &params["range"])));
     }
     // Asked for by name only: the core has a command for it.
     if only.is_some()
@@ -45,6 +50,8 @@ pub struct Offer {
     pub kind: &'static str,
     /// What the agent may choose: a name, a path, a signature.
     pub new_name: Option<String>,
+    /// Why it can't be had after all.
+    pub refused: Option<String>,
 }
 
 impl Offer {
@@ -53,7 +60,10 @@ impl Offer {
         if let Some(n) = self.new_name {
             data["newName"] = json!(n);
         }
-        json!({"title": self.title, "kind": self.kind, "data": data})
+        match self.refused {
+            Some(why) => json!({"title": self.title, "kind": self.kind, "disabled": {"reason": why}}),
+            None => json!({"title": self.title, "kind": self.kind, "data": data}),
+        }
     }
 }
 
@@ -70,6 +80,9 @@ pub fn resolved(context: &Context, mut action: Value) -> Result<Value, String> {
     let (change, note) = salsa::attach(db, || match data["what"].as_str() {
         Some(relocate::WHAT) => Ok((relocate::done(db, file, range, name)?, None)),
         Some(signature::WHAT) => signature::done(db, file, range, name),
+        Some(what @ (extract::FUNCTION | extract::VARIABLE | extract::EVERYWHERE | extract::CONSTANT | extract::PARAMETER)) => {
+            Ok((extract::done(db, file, range, what, name)?, None))
+        }
         _ => Err("this is not offered here any more".to_string()),
     })?;
     if let Some(note) = note {

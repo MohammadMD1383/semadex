@@ -61,6 +61,7 @@ pub fn offer(db: &ProjectDatabase, file: File, range: TextRange) -> Option<Offer
         title: format!("Move {} to another module, a file or a name like `shop.cart`", list.join(", ")),
         kind: "refactor.move",
         new_name: Some(format!("{stem}.py")),
+        refused: None,
     })
 }
 
@@ -182,7 +183,7 @@ fn is_future(i: &Import) -> bool {
 }
 
 /// The definition with its decorators and the comments right above it, in whole lines.
-fn lines_of(s: &Source, stmt: &Stmt, before: Option<&Stmt>) -> Result<TextRange, String> {
+pub fn lines_of(s: &Source, stmt: &Stmt, before: Option<&Stmt>) -> Result<TextRange, String> {
     let (mut start, end) = (s.line_start(stmt.start()), s.line_end(stmt.end()));
     let rest = s.str(TextRange::new(stmt.end(), end)).trim();
     if start != stmt.start() || !(rest.is_empty() || rest.starts_with('#')) {

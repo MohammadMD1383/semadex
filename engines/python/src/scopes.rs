@@ -117,6 +117,19 @@ pub fn bound(body: &[Stmt]) -> Vec<(String, TextRange)> {
     names.into_iter().filter(|(n, _)| !outer.contains(n)).collect()
 }
 
+/// The names that a target of an assignment sets.
+pub fn bound_by(e: &Expr) -> Vec<String> {
+    let mut b = Binds::default();
+    b.visit_expr(e);
+    b.names.into_iter().map(|(n, _)| n).collect()
+}
+
+pub fn bound_in_pattern(p: &Pattern) -> Vec<String> {
+    let mut b = Binds::default();
+    b.visit_pattern(p);
+    b.names.into_iter().map(|(n, _)| n).collect()
+}
+
 /// Names after `global` or `nonlocal` anywhere in the code.
 pub fn declared_outside(body: &[Stmt]) -> Vec<(String, TextRange)> {
     struct Outer(Vec<(String, TextRange)>);
@@ -158,7 +171,6 @@ pub fn read(body: &[Stmt], text: &str) -> Vec<Free> {
     f.out
 }
 
-#[expect(dead_code)]
 pub fn free_in(e: &Expr, text: &str) -> Vec<Free> {
     let mut f = Frees { text, scopes: vec![Scope::default()], late: 0, types: 0, out: vec![] };
     f.visit_expr(e);

@@ -543,6 +543,50 @@ fn a_signature_that_others_rely_on_is_refused() {
     assert!(why.contains("what should be passed for `b`"), "{why}");
 }
 
+/// The one file after the extraction of what stands between `|` and `|`.
+fn extracted(name: &str, title: &str, code: &str, to: &str) -> Result<String, String> {
+    refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], title, to).map(|m| m["a.py"].clone())
+}
+
+#[test]
+fn code_becomes_a_function() {
+    let f = |n: &str, code: &str| extracted(n, if code.starts_with("class") { "Extract to a method" } else { "Extract to a function" }, code, "part");
+    let now = f("e1", "def f(a: int, b):\n    total = 0\n|    for i in range(a):\n        # Adds.\n        total += i * b\n    text = \"\"\"x\n  y\"\"\"\n|    return total, text\n").unwrap();
+    assert_eq!(now, "def part(a: int, total, b) -> None:\n    for i in range(a):\n        # Adds.\n        total += i * b\n    text = \"\"\"x\n  y\"\"\"\n    return total, text\n\n\ndef f(a: int, b):\n    total = 0\n    total, text = part(a, total, b)\n    return total, text\n".replace(" -> None", ""));
+    let now = f("e2", "class A:\n    def f(self, x):\n        |if x:\n            return self.y\n        raise ValueError(x)|\n\n    def g(self): ...\n").unwrap();
+    assert_eq!(now, "class A:\n    def f(self, x):\n        return self.part(x)\n\n    def part(self, x):\n        if x:\n            return self.y\n        raise ValueError(x)\n\n    def g(self): ...\n");
+    let now = f("e3", "async def f(xs):\n    return [|await x.get(1)| for x in xs]\n").unwrap();
+    assert_eq!(now, "async def part(x):\n    return await x.get(1)\n\n\nasync def f(xs):\n    return [(await part(x)) for x in xs]\n");
+    let now = f("e4", "n = 0\n\ndef f():\n    global n\n    |n += 1|\n    return n\n").unwrap();
+    assert_eq!(now, "n = 0\n\ndef part():\n    global n\n    n += 1\n\n\ndef f():\n    global n\n    part()\n    return n\n");
+    let now = f("e5", "def f(x):\n    if x:\n        y = 1\n        |yield y\n        y = 2|\n    print(y)\n").unwrap();
+    assert_eq!(now, "def part(y):\n    yield y\n    y = 2\n    return y\n\n\ndef f(x):\n    if x:\n        y = 1\n        y = yield from part(y)\n    print(y)\n");
+    let why = f("e6", "def f(xs):\n    for x in xs:\n        |if x: break|\n").unwrap_err();
+    assert!(why.contains("a.py:3: `break` leaves a loop"), "{why}");
+    let why = f("e7", "def f(x):\n    |if x: return 1|\n    return 2\n").unwrap_err();
+    assert!(why.contains("a.py:2: `return` ends"), "{why}");
+    let why = f("e8", "def f(x):\n    |if x: y = 1|\n    return y\n").unwrap_err();
+    assert!(why.contains("`y` gets a value only at times"), "{why}");
+}
+
+#[test]
+fn a_value_gets_a_name() {
+    let v = |n: &str, code: &str| extracted(n, "Extract to a variable", code, "v");
+    assert_eq!(v("v1", "def f(a):\n    return g(|(a + 1)| * 2)\n").unwrap(), "def f(a):\n    v = a + 1\n    return g(v * 2)\n");
+    assert_eq!(v("v2", "def f(a):\n    if a and |a.b|:\n        pass\n").unwrap(), "def f(a):\n    if a and (v := a.b):\n        pass\n");
+    assert_eq!(v("v3", "def f(a):\n    |a.b()|\n").unwrap(), "def f(a):\n    v = a.b()\n");
+    let why = v("v4", "f = lambda a: |a + 1|\n").unwrap_err();
+    assert!(why.contains("when the lambda is called"), "{why}");
+    let all = extracted("v5", "for all 2 places", "def f(a):\n    x = |a + 1|\n    if x:\n        return a + 1\n    a = 2\n    return a + 1\n", "v");
+    assert!(all.is_err());
+    let all = extracted("v6", "for all 2 places", "def f(a):\n    x = |a + 1|\n    if x:\n        return a + 1\n", "v").unwrap();
+    assert_eq!(all, "def f(a):\n    v = a + 1\n    x = v\n    if x:\n        return v\n");
+    let c = extracted("v7", "constant", "import re\n\n\n# Waits.\ndef f(a):\n    return a * |60|\n", "MINUTE").unwrap();
+    assert_eq!(c, "import re\n\n\nMINUTE = 60\n\n\n# Waits.\ndef f(a):\n    return a * MINUTE\n");
+    let p = extracted("v8", "parameter", "def f(a, *b) -> int:\n    return a * |60|\n\nf(1, 2)\n", "times").unwrap();
+    assert_eq!(p, "def f(a, *b, times=60) -> int:\n    return a * times\n\nf(1, 2)\n");
+}
+
 fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
     let uri = e.uri(path);
     let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));

@@ -194,6 +194,7 @@ pub fn offer(db: &ProjectDatabase, file: File, range: TextRange) -> Option<Offer
         title: format!("Change the signature of `{name}`, with all calls: the names of the parameters that stay, and new ones as `c: int = 1`"),
         kind: "refactor.rewrite.signature",
         new_name: Some(shown(&now).join(", ") + &result),
+        refused: None,
     })
 }
 
@@ -242,7 +243,7 @@ fn wish(text: &str) -> Result<Wish, String> {
 }
 
 /// Splits at commas outside of brackets and strings.
-fn parts(list: &str) -> Vec<&str> {
+pub fn parts(list: &str) -> Vec<&str> {
     let (mut out, mut start, mut depth, mut quote) = (vec![], 0, 0i32, None);
     let mut escaped = false;
     for (i, c) in list.char_indices() {
