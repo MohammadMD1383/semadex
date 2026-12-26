@@ -181,6 +181,8 @@ func Used() int { return 1 }
 
 func Gone() {}
 
+type Store interface{ Get() int }
+
 type T struct{}
 
 func (T) Do(n int) {}
@@ -194,6 +196,11 @@ package lib
 func Used() string { return "" }
 
 func New() {}
+
+type Store interface {
+	Get() int
+	Put(int)
+}
 
 type T struct{}
 
@@ -219,10 +226,20 @@ package main
 import "example.com/lib"
 
 func main() { println(lib.Used()); lib.T{}.Do(1) }
+
+type own struct{}
+
+func (*own) Get() int { return 1 }
+
+type wrapped struct{ lib.Store }
+
+func use(s lib.Store) int { return s.Get() }
 `
 	WithOptions(options(), ProxyFiles(library), WriteGoSum(".")).Run(t, files, func(t *testing.T, env *Env) {
-		const want = `example.com/lib v1.0.0 to v1.1.0: 2 changes break callers, 1 of them used here; 1 addition.
-Breaks callers, used here (1):
+		const want = `example.com/lib v1.0.0 to v1.1.0: 3 changes break callers, 2 of them used here; 1 addition.
+Breaks callers, used here (2):
+  lib.Store.Put: added to the interface, so types that implement it need it
+    main.go:7
   lib.Used: changed from func() int to func() string
     main.go:5`
 		if got := shapeText(t, env, "api-diff", "example.com/lib", "v1.1.0", "--used"); got != want {

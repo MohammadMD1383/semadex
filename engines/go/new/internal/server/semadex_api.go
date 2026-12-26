@@ -33,6 +33,7 @@ type apiChange struct {
 	Uses    []string `json:"uses,omitempty"`
 
 	short string // the package's name
+	grows bool   // an interface got a method
 }
 
 func (c apiChange) String() string {
@@ -195,7 +196,12 @@ func (s *server) apiTask(ctx context.Context, cwd string, args []string) (*taskA
 			}
 			name = strings.Replace(name, "./"+rel+".", "", 1)
 			name = strings.NewReplacer("(*", "", "(", "", ")", "").Replace(name)
-			changes = append(changes, apiChange{Package: p.Path(), Name: name, short: p.Name(), What: what, Breaks: !c.Compatible})
+			owner, _, member := strings.Cut(name, ".")
+			grows := false
+			if o := p.Scope().Lookup(owner); member && what == "added" && !c.Compatible && o != nil && types.IsInterface(o.Type()) {
+				what, grows = "added to the interface, so types that implement it need it", true
+			}
+			changes = append(changes, apiChange{Package: p.Path(), Name: name, short: p.Name(), What: what, Breaks: !c.Compatible, grows: grows})
 			if !c.Compatible {
 				paths[p.Path()] = true
 			}
@@ -230,12 +236,15 @@ func (s *server) apiTask(ctx context.Context, cwd string, args []string) (*taskA
 					continue
 				}
 				at := uses[c.Package][c.Name]
-				if owner, _, ok := strings.Cut(c.Name, "."); ok && len(at) == 0 && c.What == "added" {
-					at = uses[c.Package][owner] // who implements the interface lacks a method now
+				if c.grows {
+					owner, _, _ := strings.Cut(c.Name, ".")
+					at = uses[c.Package]["implements "+owner]
 				}
 				if c.Name == "" {
-					for _, list := range uses[c.Package] {
-						at = append(at, list...)
+					for name, list := range uses[c.Package] {
+						if !strings.HasPrefix(name, "implements ") {
+							at = append(at, list...)
+						}
 					}
 				}
 				for _, p := range at {
