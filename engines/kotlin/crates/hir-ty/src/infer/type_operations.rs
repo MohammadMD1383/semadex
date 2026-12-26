@@ -468,6 +468,43 @@ impl Inferrer<'_> {
                 .last()
                 .is_some_and(|last| self.parse.text_of(last).starts_with("::")),
             "call_expression" => self.is_plain_call(operand, class_only),
+            // semadex: `"a" + x` is text, and a sum has the type of its sides.
+            "additive_expression" | "multiplicative_expression" => {
+                let mut sides = named_children(operand);
+                let (left, right) = (sides.next(), sides.next());
+                let is_text = left.is_some_and(|left| left.kind().ends_with("string_literal"));
+                let is_known = |side: Option<SyntaxNode<'_>>| {
+                    side.is_some_and(|side| self.examinable_as(side, class_only))
+                };
+                is_text || is_known(left) && is_known(right)
+            }
+            // semadex: `x ?: return` is an `x` that isn't null.
+            "elvis_expression" => {
+                let mut sides = named_children(operand);
+                let left = sides.next();
+                sides.next().is_some_and(|right| {
+                    right.kind() == "jump_expression" || self.examinable_as(right, class_only)
+                }) && left.is_some_and(|left| self.examinable_as(left, class_only))
+            }
+            // semadex: an element of one of Kotlin's own collections.
+            "indexing_expression" => named_children(operand).next().is_some_and(|indexed| {
+                let name = match indexed.kind() {
+                    "simple_identifier" => Some(indexed),
+                    "navigation_expression" => last_name(indexed),
+                    _ => None,
+                };
+                let is_own = name
+                    .and_then(|name| self.recorded_at(name))
+                    .and_then(|resolved| resolved.ty.class().map(|class| class.class))
+                    .is_some_and(|class| {
+                        let tree = hir_def::item_tree(self.db, class.container);
+                        matches!(
+                            tree.package.to_string().as_str(),
+                            "kotlin" | "kotlin.collections"
+                        )
+                    });
+                is_own && self.examinable(indexed)
+            }),
             _ => false,
         }
     }
@@ -564,8 +601,50 @@ impl Inferrer<'_> {
         let item = hir_def::item_tree(self.db, location.container);
         let item = item.item(location.item);
         let is_function = matches!(item.kind, ItemKind::Function);
+        // A constructor's type parameters are its class's.
+        let of_generic_class = item.kind == ItemKind::Constructor
+            && item.parent.is_some_and(|class| {
+                let tree = hir_def::item_tree(self.db, location.container);
+                !tree.item(class).type_parameters.is_empty()
+            });
+        if of_generic_class {
+            return class_only && receiver_certain;
+        }
         receiver_certain
-            && (item.type_parameters.is_empty() || class_only && is_function && gives_class())
+            && (item.type_parameters.is_empty()
+                || class_only && is_function && gives_class()
+                || is_function
+                    && callee.kind() == "navigation_expression"
+                    && self.is_decided_by_receiver(location)
+                    && named_children(callee)
+                        .next()
+                        .is_some_and(|receiver| self.examinable(receiver)))
+    }
+
+    /// semadex: whether what a generic extension gives follows from what it
+    /// is called on alone: `first()`, `filter { … }` of a `List<T>`, not
+    /// `map { … }`, nor `getOrElse(…)`, whose argument may widen `T`.
+    fn is_decided_by_receiver(&self, function: ItemLocation) -> bool {
+        let Some(signature) = self
+            .types
+            .signature(crate::signature::Callable::Function(function))
+        else {
+            return false;
+        };
+        let Some(receiver) = &signature.receiver else {
+            return false;
+        };
+        let takes = |ty: &Ty, parameter| match ty {
+            Ty::Function(function) => function.result.mentions(parameter),
+            other => other.mentions(parameter),
+        };
+        signature.type_parameters.iter().all(|own| {
+            receiver.mentions(*own)
+                && !signature
+                    .parameters
+                    .iter()
+                    .any(|parameter| takes(&parameter.ty, *own))
+        })
     }
 
     fn class_shape(&self, class: ItemLocation) -> ClassShape {

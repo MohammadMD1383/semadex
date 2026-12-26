@@ -58,6 +58,9 @@ struct World {
     classes: HashSet<String>,
     /// The ids of mods, with the versions that say one.
     mods: BTreeMap<String, BTreeSet<String>>,
+    /// The files in every folder of resources of the project: the build can bring those of a
+    /// client source set, or of a common module, into one jar.
+    resources: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,7 +218,8 @@ impl Mod {
                 self.texts.push((kind, file.to_owned(), bytes));
             }
         }
-        if self.texts.is_empty() {
+        // A client source set has mixins and leaves the metadata to the main one.
+        if self.texts.is_empty() && self.folder.is_none() {
             return;
         }
         let mut configs: BTreeSet<String> = self
@@ -287,6 +291,9 @@ fn own_mods(root: &Path, world: &mut World) -> Vec<Mod> {
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 let skip = ["build", "target", "out", "run", "node_modules"];
                 if !name.starts_with('.') && !skip.contains(&&*name) {
+                    if name == "resources" {
+                        metadata.push(path.clone());
+                    }
                     folders.push(path);
                 }
             } else if name.ends_with(".java") || name.ends_with(".kt") {
@@ -303,6 +310,7 @@ fn own_mods(root: &Path, world: &mut World) -> Vec<Mod> {
     for folder in metadata {
         let mut m = Mod {
             name: folder.display().to_string(),
+            folder: Some(folder.strip_prefix(root).unwrap_or(&folder).to_owned()),
             ..Mod::default()
         };
         let mut below = vec![folder.clone()];
@@ -320,8 +328,10 @@ fn own_mods(root: &Path, world: &mut World) -> Vec<Mod> {
         }
         m.load(&mut |file| std::fs::read(folder.join(file)).ok());
         m.declare(world);
-        m.folder = Some(folder.strip_prefix(root).unwrap_or(&folder).to_owned());
-        out.push(m);
+        world.resources.extend(m.files.iter().cloned());
+        if !m.texts.is_empty() {
+            out.push(m);
+        }
     }
     out
 }
@@ -467,6 +477,9 @@ impl Checker<'_> {
     fn file(&mut self, what: &str, name: &str) {
         // The build can put these in: nested jars, and names of the version.
         if self.this.files.contains(name) || name.contains("${") {
+            return;
+        }
+        if self.this.folder.is_some() && self.world.resources.contains(name) {
             return;
         }
         let missing = format!("{what} `{name}` is not there");
@@ -733,6 +746,46 @@ mod tests {
         };
         let found = check(kind, text.as_bytes(), &this, &world);
         found.into_iter().map(|f| f.message).collect()
+    }
+
+    #[test]
+    fn resources_of_a_client_source_set_belong_to_the_mod() {
+        let root = std::env::temp_dir().join(format!("mods-of-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "src/main/resources/fabric.mod.json",
+            r#"{"schemaVersion": 1, "id": "mine", "version": "1", "mixins": ["mine.client.mixins.json", "gone.json"]}"#,
+        );
+        write(
+            "src/client/resources/mine.client.mixins.json",
+            r#"{"package": "a", "client": ["Gone"]}"#,
+        );
+        write("src/test/resources/other.json", "{}");
+        let mut world = World::default();
+        let mods = own_mods(&root, &mut world);
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut found = Vec::new();
+        for m in &mods {
+            for (kind, file, bytes) in &m.texts {
+                let messages = check(*kind, bytes, m, &world);
+                found.extend(
+                    messages
+                        .into_iter()
+                        .map(|f| format!("{file}: {}", f.message)),
+                );
+            }
+        }
+        assert_eq!(
+            found,
+            [
+                "mine.client.mixins.json: `client`: no class `a.Gone`",
+                "fabric.mod.json: mixin configuration `gone.json` is not there",
+            ]
+        );
     }
 
     #[test]

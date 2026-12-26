@@ -75,7 +75,9 @@ pub fn parse(text: Arc<str>, language: Language) -> Parse {
         .set_language(&language.grammar())
         .expect("the bundled grammar matches the tree-sitter version");
     let parsed_text = match language {
-        Language::Kotlin => without_leading_parentheses(soft_keywords_as_names(&text)),
+        Language::Kotlin => {
+            with_separated_declarations(without_leading_parentheses(soft_keywords_as_names(&text)))
+        }
         Language::Java => std::borrow::Cow::Borrowed(&*text),
     };
     let tree = parser
@@ -116,6 +118,34 @@ fn soft_keywords_as_names(text: &str) -> std::borrow::Cow<'_, str> {
         Some(text) => std::borrow::Cow::Owned(text),
         None => std::borrow::Cow::Borrowed(text),
     }
+}
+
+/// semadex: `text` with a `;` for the space between a `}` and a declaration
+/// after it on the same line (`constructor(a: Int) { } constructor(b: Long)`),
+/// which Kotlin doesn't need and the grammar does.
+fn with_separated_declarations(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    const DECLARATIONS: &[&str] = &["constructor", "fun", "val", "var", "class", "init"];
+    let is_declaration = |after: &str| {
+        DECLARATIONS.iter().any(|keyword| {
+            after
+                .strip_prefix(keyword)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|next| matches!(next, ' ' | '(' | '{'))
+        })
+    };
+    let found: Vec<usize> = text
+        .match_indices("} ")
+        .filter(|(at, _)| is_declaration(text[at + 1..].trim_start_matches(' ')))
+        .map(|(at, _)| at + 1)
+        .collect();
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, ";");
+    }
+    std::borrow::Cow::Owned(replaced)
 }
 
 /// semadex: `text` with spaces for the parentheses of `(name) infix …` where a statement
@@ -459,6 +489,20 @@ mod tests {
             Language::Kotlin,
         );
         assert!(!broken.errors().is_empty());
+    }
+
+    #[test]
+    fn declarations_on_one_line_need_nothing_between_them() {
+        let text = "class A(val a: Int) { constructor(s: String) : this(1) { } constructor(b: Boolean) : this(2) }\n\
+                    class B { fun f() { } val x = 1 }\n";
+        let parsed = parse(Arc::from(text), Language::Kotlin);
+        assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+        // The text is kept as it was written.
+        assert_eq!(parsed.text(), text);
+        let constructors = descendants(parsed.root())
+            .filter(|node| node.kind() == "secondary_constructor")
+            .count();
+        assert_eq!(constructors, 2);
     }
 
     #[test]
