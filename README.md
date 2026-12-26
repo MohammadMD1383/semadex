@@ -85,7 +85,7 @@ Works for:
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
-  afterwards; worker threads that run already are not seen.
+  afterwards. The worker threads that run already are part of it, but not those that a worker started.
 - **Deno and Bun**, such as `debug start -- deno test` or `debug start -- bun run dev`, and what these start.
   Bun from 1.4.5 on. Attaching works for a Deno that was started with `--inspect`.
 - **Pages in Chrome, Chromium or Edge**: `debug start --at src/App.tsx:27 -- browser http://localhost:5173`

@@ -218,13 +218,28 @@ fn a_worker_thread_stops_on_its_own() {
     assert_eq!((end["exitCode"].clone(), said), (json!(0), vec!["main 7".to_owned()]));
 }
 
+/// Ends with the test, also when that fails.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Node opens its inspector on one port only.
+static ATTACHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn a_running_program_is_attached_to_and_let_go() {
+    let _one = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
     let code = "require('node:http').createServer(() => console.log('asked')).listen(0, '127.0.0.1');\nlet n = 0;\nfunction tick() {\n  n++;\n  Math.max(n);\n}\nsetInterval(tick, 20);\nconsole.log('up');\n";
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("a.js"), code).unwrap();
-    let mut c = Command::new("node").arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut running = Running(Command::new("node").arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    let c = &mut running.0;
     BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut String::new()).unwrap();
     // Twice, because the first has to leave the process as it was.
     for _ in 0..2 {
@@ -252,6 +267,41 @@ fn a_running_program_is_attached_to_and_let_go() {
     assert!(other.try_wait().unwrap().is_none());
     other.kill().unwrap();
     other.wait().unwrap();
+}
+
+#[test]
+fn a_condition_that_fails_is_told() {
+    let mut a = Adapter::on(&[("a.js", "const other = 1;\nfunction f(n) {\n  return n + 1;\n}\nf(1);\nf(2);\nlet end = 3;\nend++;\n")]);
+    a.run(&["node", "a.js"], "a.js", json!([{"line": 3, "condition": "other == 1"}, {"line": 8}]));
+    let (stop, said) = a.next();
+    assert_eq!(a.place(&stop).0, "(anonymous) a.js:8");
+    assert!(said.len() == 1 && said[0].contains("a.js:3 does not stop") && said[0].contains("other is not defined"), "{said:?}");
+}
+
+#[test]
+fn workers_that_run_already_are_attached_to() {
+    let _one = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
+    let code = "const { Worker, isMainThread, workerData } = require('node:worker_threads');\nif (isMainThread) {\n  new Worker(__filename, { workerData: 'old' });\n  setTimeout(() => new Worker(__filename, { workerData: 'new' }), 1500);\n  setInterval(() => {}, 1000);\n  console.log('up');\n} else {\n  let n = 0;\n  setInterval(function tick() {\n    n++;\n    Math.max(n, workerData.length);\n  }, 20);\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.js"), code).unwrap();
+    let mut running = Running(Command::new("node").arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    let c = &mut running.0;
+    BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut String::new()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut a = Adapter::on(&[]);
+    a.ask("attach", json!({"processId": c.id()}));
+    a.ask("setBreakpoints", json!({"source": {"path": root.join("a.js")}, "breakpoints": [{"line": 11, "condition": "n == 1 || workerData == 'old'"}]}));
+    a.ask("configurationDone", json!({}));
+    let (stop, _) = a.next();
+    assert_eq!(a.place(&stop).0, "tick a.js:11");
+    a.ask("setBreakpoints", json!({"source": {"path": root.join("a.js")}, "breakpoints": [{"line": 11, "condition": "workerData == 'new'"}]}));
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    let (stop, _) = a.next();
+    assert_eq!(a.place(&stop).0, "tick a.js:11", "one that starts later stops too");
+    a.ask("disconnect", json!({"terminateDebuggee": false}));
+    assert!(a.child.wait().unwrap().success());
+    assert!(c.try_wait().unwrap().is_none(), "the program ended");
 }
 
 /// Whether a program can be tried here. CI has them all.
