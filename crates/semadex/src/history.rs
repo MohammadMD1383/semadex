@@ -14,9 +14,21 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let o = Command::new("git").arg("-C").arg(dir).args(["-c", "core.quotePath=false", "--literal-pathspecs"]).args(args).output();
     let o = o.map_err(|e| Error::io("git", e))?;
     if !o.status.success() {
+        let inside = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--git-dir"]).output().is_ok_and(|o| o.status.success());
+        if !inside {
+            return Err(Error::usage(format!("{} is in no git repository, so there is nothing to compare with", dir.display())));
+        }
         return Err(Error::usage(format!("git: {}", String::from_utf8_lossy(&o.stderr).trim())));
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// What to compare with. Before the first commit, all is new.
+pub fn base_of(root: &Path, base: &str) -> Result<String> {
+    if base == "HEAD" && git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() && git(root, &["rev-parse", "--git-dir"]).is_ok() {
+        return Ok(git(root, &["hash-object", "-t", "tree", "/dev/null"])?.trim().to_owned());
+    }
+    Ok(base.to_owned())
 }
 
 /// The files that differ from a revision, new ones too.
@@ -24,7 +36,8 @@ pub fn changed(root: &Path, base: &str) -> Result<Vec<PathBuf>> {
     if base.starts_with('-') {
         return Err(Error::usage(format!("`{base}` is not a git revision")));
     }
-    let mut names = git(root, &["diff", "--name-only", "--relative", "-z", "--diff-filter=d", base, "--"])?;
+    let base = base_of(root, base)?;
+    let mut names = git(root, &["diff", "--name-only", "--relative", "-z", "--diff-filter=d", &base, "--"])?;
     names += &git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     Ok(names.split('\0').filter(|n| !n.is_empty()).map(|n| root.join(n)).collect())
 }

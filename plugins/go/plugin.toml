@@ -139,13 +139,13 @@ problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+
 [[task]]
 name = "verify"
 when = "go.work"
-command = ["sh", "-c", "go build work && go vet work"]
+command = ["sh", "-c", "go build -o /dev/null work && go vet work"]
 problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
 name = "verify"
 when = "go.mod"
-command = ["sh", "-c", "go build ./... && go vet ./..."]
+command = ["sh", "-c", "go build -o /dev/null ./... && go vet ./..."]
 problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 # More of what a Go project needs often.
