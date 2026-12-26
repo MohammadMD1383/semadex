@@ -194,7 +194,7 @@ fn targeted_files(db: &dyn Db, targets: &[Target]) -> Vec<(SourceFile, usize)> {
     res
 }
 
-fn is_library_file(db: &dyn Db, file: SourceFile) -> bool {
+pub fn is_library_file(db: &dyn Db, file: SourceFile) -> bool {
     let entry = base_db::file_entry(db, file.file_id(db));
     entry.is_some_and(|entry| matches!(entry.kind, FileKind::Library { .. }))
 }

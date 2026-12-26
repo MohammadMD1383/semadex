@@ -50,12 +50,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Formatting** never joins lines, wraps only at list, chain, operator and `=` boundaries (filling
   lines, not one element per line) and never splits string literals.
 - **Refactorings** have dialog requests for extract interface, change signature, invert boolean,
-  introduce parameter object, pull up, push down and move. Pull up moves the members a method uses up with it; push down only targets direct
-  source subclasses and refuses abstract methods. Move covers files to a package, types into a
+  introduce parameter object, pull up, push down and move. Pull up moves the members a method uses up with it; push down targets direct
+  source subclasses, writes what they pass for type variables, and drops an abstract method where they have it already. Move covers files to a package, types into a
   class or a new file, static members into a class, and instance methods to a field or parameter
-  of the declaring class. It refuses generic destination types and synchronized static methods;
-  instance methods additionally refuse generic declaring classes, generic or non-source targets,
-  constructors, abstract / native / synchronized methods, recursive and overriding methods,
+  of the declaring class. It refuses a generic destination whose type variables hide a class that is used, and synchronized
+  static methods; instance methods additionally refuse the type variables or the object of a generic
+  declaring class, generic or non-source targets, constructors, abstract / native / synchronized and
+  overriding methods,
   qualified `this` / `super`, and fields with more than one declarator; only non-generic
   class-typed fields (one declarator) and parameters are offered as destinations. An instance
   method is also refused when the body reassigns or compares the destination, when it reads a
@@ -79,22 +80,21 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
     of applying a wrong edit.
   - Moving a type into a class of the default package imports the enclosing type, which Java does
     not allow; the import then has to be removed by hand.
-  Extract interface only creates the new interface in the class's own package. Change signature
+  Extract interface creates the new interface in the class's own package; it can move from there. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
-  generic but its type parameter count changes; adding a checked exception updates the
-  declarations but not the callers. A subclass with no declared constructor cannot receive the
+  generic but its type parameter count changes. A new checked exception is added to the `throws` of the
+  callers that don't catch it, and refused where there is no place for it (a lambda, a field, a library's method). A subclass with no declared constructor cannot receive the
   new arguments for its implicit `super()` and is reported as a problem.
-  Invert boolean only covers primitive `boolean` locals, method parameters, fields and methods
-  (not `Boolean`, lambda, catch or pattern variables). It refuses compound assignments,
-  assignments used as a value, method references, record components, fields with Lombok
-  accessors and parameters of overriding, overridden or varargs methods.
+  Invert boolean covers locals, parameters, fields, record components and methods, also what lambdas return
+  that implement the method, and a `Boolean` that is never `null` and isn't used as an object. It refuses
+  compound assignments, assignments used as a value, method references, record patterns, fields with Lombok
+  accessors, and parameters of a method that lambdas implement.
   Introduce parameter object creates the class in the package of the method, as a top-level
-  public type (no nested class, no other package). It refuses varargs parameters, parameters that
-  the body assigns (`=`, compound assignments, `++`, `--`), types that use type variables or
-  nested source types, methods without a body, overriding or overridden methods, record
-  constructors, method references to the method, and a parameter name that hides or is hidden by
-  a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
-  generated ones.
+  public type (no nested class, no other package). It refuses parameters that the body assigns
+  (`=`, compound assignments, `++`, `--`), nested types that the class can't see, type variables where the
+  method overrides or is overridden, native methods, record constructors, method references to the method,
+  and a parameter name that hides or is hidden by a symbol of the body. The class has no `equals`,
+  `hashCode` or `toString`; the record has the generated ones.
 - **Package-mismatch quick fixes** change the package declaration without updating imports or
   references in other files; the file-move action moves the file instead, so the package (and its
   references) stay unchanged. The move is offered only when the client supports `RenameFile`

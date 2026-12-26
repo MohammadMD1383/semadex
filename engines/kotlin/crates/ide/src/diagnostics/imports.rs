@@ -384,7 +384,11 @@ fn missing_name(
     };
     Some(Diagnostic {
         check: Check::MissingImport,
-        severity: Check::MissingImport.severity(),
+        // semadex: the build may still write one of the package.
+        severity: match hir::generated_sources_missing(db, file) {
+            true => Severity::Warning,
+            false => Check::MissingImport.severity(),
+        },
         range,
         message,
         fixes,

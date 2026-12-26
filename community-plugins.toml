@@ -1,0 +1,9 @@
+# Plugins that others wrote and keep in repositories of their own. semadex names them, says that they
+# come from outside, and installs one only when asked to. Add yours with a pull request; what a plugin has
+# to fulfil is in docs/plugins.md, "Getting listed". Sorted by id.
+#
+# [[plugin]]
+# id = "cpp"                              # the id in its plugin.toml
+# repository = "someone/semadex-cpp"      # on GitHub
+# files = ["cpp", "hpp", "CMakeLists.txt"]    # endings, and whole names
+# about = "C and C++ with clangd"         # one line

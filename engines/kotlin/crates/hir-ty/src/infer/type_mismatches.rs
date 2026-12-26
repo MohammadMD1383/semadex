@@ -248,11 +248,53 @@ impl Inferrer<'_> {
         let mismatch = self.is_certain_mismatch(value, actual, expected);
         let finding = mismatch.then(|| TypeMismatch {
             site,
-            range: salient_range(value),
+            range: match self.given_by_lambda(value) {
+                Some(last) => salient_range(last),
+                None => salient_range(value),
+            },
             expected: expected.clone(),
             actual: actual.clone(),
         });
         self.record_type_mismatch(value.start_byte() as u32, finding);
+    }
+
+    /// semadex: the last expression of the lambda of `with(x) { …; y }`,
+    /// `x.run { … }`: what the call gives is what that is.
+    fn given_by_lambda<'tree>(&self, call: SyntaxNode<'tree>) -> Option<SyntaxNode<'tree>> {
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let callee = named_children(call).next()?;
+        let name = match callee.kind() {
+            "simple_identifier" => callee,
+            "navigation_expression" => member_name(callee)?,
+            _ => return None,
+        };
+        let super::Reference::Declaration(function) = self.recorded_at(name)?.reference else {
+            return None;
+        };
+        let signature = self
+            .types
+            .signature(crate::signature::Callable::Function(function))?;
+        let Ty::TypeParameter {
+            parameter: given, ..
+        } = &signature.result
+        else {
+            return None;
+        };
+        let Ty::Function(taken) = &signature.parameters.last()?.ty else {
+            return None;
+        };
+        let is_given =
+            matches!(&taken.result, Ty::TypeParameter { parameter, .. } if parameter == given);
+        let suffix = named_children(call).last()?;
+        let lambda = named_children(suffix).find(|part| part.kind() == "annotated_lambda")?;
+        let body = syntax::descendants(lambda)
+            .find(|part| part.kind() == "lambda_literal")
+            .and_then(|literal| named_children(literal).find(|part| part.kind() == "statements"))?;
+        named_children(body)
+            .last()
+            .filter(|last| is_given && is_value_statement(*last))
     }
 
     /// semadex: records what `wrong_element` finds; `false` when it finds

@@ -132,7 +132,19 @@ fn is_fully_qualified(db: &dyn Db, file: SourceFile, range: TextRange, old_packa
     .into_iter()
     .flatten()
     .next();
-    outer_text.is_some_and(|text| text.starts_with(&format!("{old_package}.")))
+    outer_text.is_some_and(|text| {
+        // semadex: a long one can be written in several lines.
+        let text: String = text.split_whitespace().collect();
+        text.starts_with(&format!("{old_package}."))
+    })
+}
+
+/// semadex: whether `a.b.` is right before the name in `range`.
+fn follows_package(db: &dyn Db, file: SourceFile, range: TextRange, package: &str) -> bool {
+    let before = &file.text(db)[..usize::from(range.start())];
+    before
+        .strip_suffix('.')
+        .is_some_and(|before| before.ends_with(package))
 }
 
 fn outermost_text<N: AstNode>(
@@ -217,7 +229,16 @@ fn check_moves(
                         ));
                     }
                 }
-                if is_fully_qualified(db, user, reference.range, &old_package) {
+                // semadex: one that is written as usual changes, and what is in a class goes
+                // along with the name of that.
+                let is_top_level = decl
+                    .syntax()
+                    .parent()
+                    .is_some_and(|p| p.kind() == SyntaxKind::COMPILATION_UNIT);
+                if is_top_level
+                    && is_fully_qualified(db, user, reference.range, &old_package)
+                    && !follows_package(db, user, reference.range, &old_package)
+                {
                     push(base_db::trs!(
                         "全限定名引用无法自动更新，请先改成简单名",
                         "Fully-qualified references cannot be updated automatically; use the simple name first"
@@ -456,11 +477,10 @@ fn move_one(
         for reference in &refs {
             // semadex: `a.b.Foo` has its package before it.
             let user = base_db::source_file(db, reference.file_id);
-            let start = usize::from(reference.range.start());
             let written = user.is_some_and(|user| {
                 !new_package.is_empty()
                     && is_fully_qualified(db, user, reference.range, &old_package)
-                    && user.text(db)[..start].ends_with(&format!("{old_package}."))
+                    && follows_package(db, user, reference.range, &old_package)
             });
             if written {
                 let end = reference.range.start() - TextSize::from(1);

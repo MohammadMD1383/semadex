@@ -99,6 +99,36 @@ impl Types<'_> {
         found
     }
 
+    /// What each of `members` of a class of `supertypes` overrides, as far as
+    /// that can be told: all it may be, where a type isn't known.
+    pub fn overridden_by_local(
+        &self,
+        supertypes: &[ClassType],
+        members: &[LocalMember],
+    ) -> Vec<Vec<ItemLocation>> {
+        let hierarchy = self.hierarchy_of(supertypes);
+        let overridden = |member: &LocalMember| {
+            let mut found = Vec::new();
+            for supertype in hierarchy.iter().filter(|_| member.says_override) {
+                let tree = item_tree(self.db, supertype.class.container);
+                for candidate in tree.named(Some(supertype.class.item), member.name) {
+                    let inherited = Member {
+                        location: ItemLocation {
+                            container: supertype.class.container,
+                            item: *candidate,
+                        },
+                        substitution: class_substitution(supertype),
+                    };
+                    if self.likeness(member, &inherited) != Likeness::Different {
+                        found.push(inherited.location);
+                    }
+                }
+            }
+            found
+        };
+        members.iter().map(overridden).collect()
+    }
+
     fn hierarchy_of(&self, supertypes: &[ClassType]) -> Vec<ClassType> {
         let mut hierarchy: Vec<ClassType> = Vec::new();
         let any = self.builtin("Any");
