@@ -2793,6 +2793,8 @@ impl<'db> Inferrer<'db> {
             let parameter = &shaped.candidate.signature.parameters[*index];
             let declared = parameter.ty.substitute(substitution);
             let argument_fit = match &argument.value {
+                // semadex: `f(*all)` is no call of `f(all: List<Int>)`.
+                _ if argument.spread && !parameter.vararg => Fit::No,
                 _ if argument.spread => Fit::Unknown,
                 ArgumentValue::Typed {
                     ty,

@@ -883,6 +883,8 @@ pub fn resolve_call(
     let mut scored: Vec<Scored> = Vec::new();
     let mut fallback: Option<Call> = None;
     let mut fallback_arity_matches = false;
+    // semadex: the candidates that fit without a look at type arguments.
+    let mut nearly: Vec<Call> = Vec::new();
 
     for candidate in candidates {
         let sig = effective_sig(db, platform, candidate);
@@ -944,6 +946,7 @@ pub fn resolve_call(
             fallback = Some(make_call(variable_arity && !fixed_arity));
             fallback_arity_matches = arity_matches;
         }
+        let as_is = scored.len();
 
         if fixed_arity {
             let call = make_call(false);
@@ -973,6 +976,12 @@ pub fn resolve_call(
                     phase: Phase::Varargs,
                     params,
                 });
+            }
+        }
+        if arity_matches && scored.len() == as_is {
+            let call = make_call(variable_arity && !fixed_arity);
+            if classes_fit(db, platform, &call, args) {
+                nearly.push(call);
             }
         }
     }
@@ -1075,6 +1084,18 @@ pub fn resolve_call(
                 call
             }
         });
+    }
+
+    // semadex: `take(Map.of("a", 1))` fits `take(Map<String, Object>)` once `of()` is asked for
+    // that, but never `take(String)`: the one that fits by its classes is the one to try.
+    if let Some(best) = nearly.iter().position(|call| {
+        nearly
+            .iter()
+            .all(|other| (0..args.len()).all(|idx| narrower(db, platform, call, other, idx)))
+    }) {
+        fallback = Some(nearly.swap_remove(best));
+    } else if let Some(first) = nearly.into_iter().next() {
+        fallback = Some(first);
     }
 
     // 没有适用的候选：返回参数个数最接近的一个，让跳转、悬停等功能仍然可用
@@ -1250,6 +1271,37 @@ fn raw_param(call: &Call, arg_idx: usize) -> Ty {
     } else {
         call.sig.params.get(arg_idx).cloned().unwrap_or(Ty::Unknown)
     }
+}
+
+/// semadex: whether every argument fits its parameter when type arguments don't count.
+fn classes_fit(db: &dyn Db, platform: hir_def::Platform, call: &Call, args: &[Arg]) -> bool {
+    args.iter().enumerate().all(|(idx, arg)| {
+        let Arg::Ty(ty) = arg else {
+            return true;
+        };
+        let param = call.param_ty(idx);
+        if ty.contains_unknown() || param.is_unknown() || matches!(param, Ty::TypeParam(_)) {
+            return true;
+        }
+        is_assignable(
+            db,
+            platform,
+            &ty.erasure(db, platform),
+            &param.erasure(db, platform),
+        )
+    })
+}
+
+/// semadex: whether the parameter takes nothing that the one of `other` doesn't.
+fn narrower(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    call: &Call,
+    other: &Call,
+    idx: usize,
+) -> bool {
+    let erased = |call: &Call| call.param_ty(idx).erasure(db, platform);
+    is_subtype(db, platform, &erased(call), &erased(other))
 }
 
 fn args_applicable(
