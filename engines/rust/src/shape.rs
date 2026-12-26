@@ -117,11 +117,12 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     let rule = format!("{} ==>> {}", asked.pattern, asked.replacement.as_deref().unwrap_or(&asked.pattern));
     let ridx = e.ridx()?;
     let begin = Instant::now();
+    let also: Vec<String> = files.iter().filter(|f| is_asked(f)).map(|f| text::uri(f)).collect();
     let mut found: Answer = Err(failure("nothing was asked"));
     // What was found with the names as they are in a file, where files differ.
     let mut readings: Vec<(PathBuf, Value)> = Vec::new();
     for (n, c) in contexts.into_iter().enumerate() {
-        let ask = json!({"rule": rule, "scope": null, "matches": true, "textDocument": {"uri": text::uri(&c)}});
+        let ask = json!({"rule": rule, "scope": null, "matches": true, "also": also, "textDocument": {"uri": text::uri(&c)}});
         e.prepare(ridx, "ridx/structuralReplace", &ask)?;
         match ridx.request("ridx/structuralReplace", ask, LIMIT) {
             Ok(v) => {
@@ -159,9 +160,14 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         }
     })?;
 
+    let names_unknown: Vec<PathBuf> = found["unsure"].as_array().into_iter().flatten().filter_map(|u| text::path_of(u.as_str()?)).collect();
+    let mut outside = BTreeSet::new();
     let mut by_file: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
     for m in found["matches"].as_array_mut().map(std::mem::take).unwrap_or_default() {
         if let Some(f) = m["uri"].as_str().and_then(text::path_of).filter(|f| is_asked(f)) {
+            if m["indexed"] == json!(false) {
+                outside.insert(f.clone());
+            }
             by_file.entry(f).or_default().push(m);
         }
     }
@@ -229,9 +235,19 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         answer["names_as_in"] = json!(shown(&c));
         out += &format!("\n{} as in {}; `--at FILE` reads names as another file does", list(&names), shown(&c));
     }
-    let mut missed = "not searched: arguments of macros other than those like `println!`, `assert!` and `vec!`, bodies of \
-                      `macro_rules!`, and code that this build leaves out"
-        .to_owned();
+    let mut missed = "not searched: bodies of `macro_rules!`".to_owned();
+    let few = |all: Vec<String>| match all.len() {
+        0..=4 => all.join(", "),
+        n => format!("{} and {} more files", all[..3].join(", "), n - 3),
+    };
+    if !names_unknown.is_empty() {
+        let which = few(names_unknown.iter().map(|f| shown(f)).collect());
+        missed += &format!(", and code like it in files that this build leaves out, where names can't be looked up: {which}");
+    }
+    if !outside.is_empty() && asked.replacement.is_some() {
+        let which = few(outside.iter().map(|f| shown(f)).collect());
+        missed += &format!("; this build leaves out {which}, so changes there are not compiled");
+    }
     if !others.is_empty() {
         let names: Vec<String> = others.iter().map(|o| shown(o)).collect();
         missed += &format!("; nor the workspaces {}: name a path in one to search it", names.join(", "));

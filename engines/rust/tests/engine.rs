@@ -500,25 +500,33 @@ fn code_is_found_and_replaced_by_its_shape() {
         ("Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         (
             "src/lib.rs",
-            "pub mod new;\npub mod old;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
+            "pub mod new;\npub mod old;\n#[cfg(windows)]\nmod win;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
         ),
         ("src/old.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    a + b\n}\n"),
         ("src/new.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    b + a\n}\n"),
+        ("src/win.rs", "pub fn f() -> u32 {\n    crate::old::sum(1, \"\".trim().len() as u32)\n}\n"),
+        (
+            "tests/own.rs",
+            "macro_rules! both {\n    ($a:pat = $b:expr => $c:block) => {{ let $a = $b; $c }};\n}\n\n#[test]\nfn t() {\n    \
+            both!(x = shape::old::sum(1, 2) => { assert_eq!(x.max(shape::old::sum(3, 4)), 7); });\n}\n",
+        ),
     ]);
     let cwd = e.root.clone();
     let run = |e: &mut Engine, task: &str, args: &[&str]| e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}));
 
     let found = run(&mut e, "find", &["old::sum($a, $b)"]);
     let lines: Vec<u64> = found["result"]["data"]["matches"].as_array().unwrap().iter().map(|m| m["line"].as_u64().unwrap()).collect();
-    assert_eq!(lines, [7, 9, 17], "inside others and in `assert_eq!`, not the comment and not the other `sum`: {found}");
+    assert_eq!(lines, [9, 11, 19, 7, 7], "inside others and in `assert_eq!`, not the comment and not the other `sum`: {found}");
     assert_eq!(run(&mut e, "find", &["$a.len() == 0"])["result"]["data"]["count"], 1);
     assert_eq!(run(&mut e, "find", &["$a.pop()"])["result"]["ok"], false);
     assert_eq!(run(&mut e, "find", &["sum($a, $b)", "--at", "src/new.rs"])["result"]["data"]["count"], 1);
-    assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 3 places"));
+    assert!(run(&mut e, "find", &["sum($a, $b)"])["error"]["message"].as_str().unwrap().contains("--at src/old.rs: 5 places"));
+    // Also where this build doesn't go, as long as no name has to be looked up.
+    assert_eq!(run(&mut e, "find", &["$a.trim()"])["result"]["data"]["matches"][0]["file"], "src/win.rs");
 
     let before = e.text("src/lib.rs");
     let shown = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a"]);
-    assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(2), before), "only shown");
+    assert_eq!((shown["result"]["data"]["count"].as_u64(), e.text("src/lib.rs")), (Some(4), before), "only shown");
     let done = run(&mut e, "replace", &["old::sum($a, $b)", "$b + $a", "--apply"]);
     assert_eq!(done["result"]["data"]["new_errors"], json!([]), "{done}");
     let after = e.text("src/lib.rs");

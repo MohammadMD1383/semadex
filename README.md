@@ -388,8 +388,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
-  folder after the pattern limits it, and `--at FILE` settles a name that means several things. Arguments of
-  `assert!`, `println!`, `vec!` and similar macros are searched, other macros are not.
+  folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
+  code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
+  this build leaves out, as long as the pattern has no names to look up.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
