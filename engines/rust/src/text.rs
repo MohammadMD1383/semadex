@@ -27,7 +27,6 @@ pub fn position(text: &str, offset: usize) -> Value {
     json!({"line": line, "character": col})
 }
 
-
 pub fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -74,6 +73,18 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
         }
     }
     String::from_utf8(out).ok().map(PathBuf::from)
+}
+
+/// The files of a project, without those that git leaves out and those that Cargo made.
+pub fn files_below(root: &Path) -> impl Iterator<Item = PathBuf> {
+    let all = ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .filter_entry(|d| {
+            let p = d.path();
+            !(p.join("CACHEDIR.TAG").is_file() || d.file_name() == "target" && p.with_file_name("Cargo.toml").is_file() && d.depth() > 0)
+        })
+        .build();
+    all.flatten().map(ignore::DirEntry::into_path)
 }
 
 #[cfg(test)]

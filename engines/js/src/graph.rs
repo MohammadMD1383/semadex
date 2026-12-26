@@ -107,7 +107,7 @@ pub fn resolve(root: &Path, dir: &Path, from: &str) -> Option<PathBuf> {
     find(from).or_else(node)
 }
 
-const SOURCES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+pub const SOURCES: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// Without `.` and `..`, as the disk would find it if nothing is a link.
 fn plain(p: &Path) -> PathBuf {

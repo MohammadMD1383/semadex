@@ -523,3 +523,50 @@ fn lines_that_no_test_runs_are_told() {
     );
     assert_eq!(run(&mut e, &["--", "odd"])["result"]["data"]["failed"], json!(["test odd ... FAILED"]));
 }
+
+#[test]
+fn unused_code_and_affected_tests_are_found() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"used\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n[features]\nextra = []\n"),
+        (
+            "src/lib.rs",
+            "mod shape;\n#[cfg(test)]\nmod helpers;\npub use shape::{Shape, Square as Tile};\n\npub fn total(all: &[&dyn Shape]) -> u32 {\n    \
+             all.iter().map(|s| s.area()).sum()\n}\npub fn forgotten() {\n    inner();\n}\nfn inner() {}\npub fn for_tests() -> u32 {\n    1\n}\n\
+             #[cfg(feature = \"extra\")]\npub fn elsewhere() {}\n#[test]\nfn one() {\n    assert_eq!(for_tests(), helpers::one());\n}\n",
+        ),
+        ("src/helpers.rs", "pub fn one() -> u32 {\n    1\n}\n"),
+        (
+            "src/shape.rs",
+            "pub trait Shape {\n    fn area(&self) -> u32;\n    fn name(&self) -> String {\n        String::new()\n    }\n}\npub struct Square(pub u32);\n\
+             impl Shape for Square {\n    fn area(&self) -> u32 {\n        self.0 * self.0\n    }\n}\n",
+        ),
+        ("src/main.rs", "fn main() {\n    println!(\"{}\", used::total(&[&used::Tile(2)]));\n}\n"),
+        (
+            "tests/starts.rs",
+            "#[test]\nfn starts() {\n    assert!(std::process::Command::new(env!(\"CARGO_BIN_EXE_used\")).status().unwrap().success());\n}\n",
+        ),
+        ("tests/other.rs", "#[test]\nfn other() {}\n"),
+    ]);
+    let cwd = e.root.clone();
+    let run = |e: &mut Engine, task: &str, args: &[&str]| {
+        e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}))["result"]["data"].take()
+    };
+    let names = |v: &Value| v.as_array().into_iter().flatten().map(|x| x["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let a = run(&mut e, "unused", &[]);
+    assert_eq!(
+        (names(&a["unused"]), names(&a["only_tests"])),
+        (vec!["forgotten".into(), "inner".into(), "Shape::name".into()], vec!["for_tests".into()]),
+        "{a}"
+    );
+    assert_eq!(a["not_built"], 1, "nothing is said about a feature that is off: {a}");
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "a"]);
+    let changed = e.text("src/shape.rs").replace("self.0 * self.0", "self.0 + self.0");
+    e.write("src/shape.rs", &changed);
+    let a = run(&mut e, "affected-tests", &[]);
+    assert_eq!(a["changed"], json!(["Square::area"]));
+    assert_eq!(a["groups"][0]["command"], "cargo test -p used --test starts", "through a trait and a program that the test starts: {a}");
+    assert_eq!((&a["count"], &a["tests"]), (&json!(1), &json!(3)), "{a}");
+}

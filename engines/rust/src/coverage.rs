@@ -104,8 +104,9 @@ fn finish(mut c: Command, end: Instant) -> Result<(bool, String, String), Value>
     Ok((status.success(), out.join().unwrap_or_default(), err.join().unwrap_or_default()))
 }
 
-/// Lines that a commit doesn't have, by file; none for a file that git doesn't know at all.
-fn changed(root: &Path, since: &str) -> Result<BTreeMap<PathBuf, Option<BTreeSet<u32>>>, Value> {
+/// Lines that a commit doesn't have, by file; none for a file that git doesn't know at all. `gone` adds the lines
+/// beside those that were taken out.
+pub fn changed(root: &Path, since: &str, gone: bool) -> Result<BTreeMap<PathBuf, Option<BTreeSet<u32>>>, Value> {
     let git = |args: &[&str]| -> Result<String, Value> {
         let mut c = Command::new("git");
         c.arg("-C").arg(root).args(["-c", "core.quotePath=false"]).args(args);
@@ -123,7 +124,7 @@ fn changed(root: &Path, since: &str) -> Result<BTreeMap<PathBuf, Option<BTreeSet
             let new = at.split(" +").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
             let (from, n) = new.split_once(',').unwrap_or((new, "1"));
             let (from, n): (u32, u32) = (from.parse().unwrap_or(0), n.parse().unwrap_or(0));
-            lines.extend(from..from + n);
+            lines.extend(from..from + if n == 0 && gone { 2 } else { n });
         }
     }
     all.extend(git(&["ls-files", "--others", "--exclude-standard", "--", "*.rs"])?.lines().map(|f| (root.join(f), None)));
@@ -189,7 +190,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         .or_else(|| e.workspace(&e.root().join("Cargo.toml")))
         .ok_or_else(|| failure("there is no Cargo project here"))?;
     let root = &w.root;
-    let only = asked.since.as_deref().map(|s| changed(root, s)).transpose()?;
+    let only = asked.since.as_deref().map(|s| changed(root, s, false)).transpose()?;
 
     // The counts are read by the tools of the compiler that wrote them.
     let mut c = cargo::command("rustc");

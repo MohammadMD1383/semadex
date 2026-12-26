@@ -237,9 +237,24 @@ impl Workspace {
         self.failures.lock().unwrap().clone()
     }
 
-    /// The tasks of this project. The first of a plugin's tasks with one name wins.
+    /// The tasks of this project. The first of a plugin's tasks with one name wins, and the first plugin
+    /// whose engine has a project here: that of a later one is called `plugin:task`.
     pub fn tasks(&self) -> Vec<TaskSpec> {
-        self.tasks_in(&self.root)
+        let (mut out, others): (Vec<_>, Vec<_>) = self.tasks_in(&self.root).into_iter().partition(|t| self.is_here(t));
+        let mut seen = std::collections::HashSet::new();
+        for t in &mut out {
+            if !seen.insert(t.name.clone()) {
+                t.name = format!("{}:{}", t.plugin, t.name);
+            }
+        }
+        out.extend(others);
+        out
+    }
+
+    /// Whether a task's engine has a project in the root. Others can be run, but are not listed.
+    pub fn is_here(&self, t: &TaskSpec) -> bool {
+        let Some(engine) = &t.engine else { return true };
+        self.has_project_of(engine)
     }
 
     fn tasks_in(&self, dir: &Path) -> Vec<TaskSpec> {
@@ -281,13 +296,23 @@ impl Workspace {
         self.specs().any(|e| e.id == engine && e.roots.iter().any(|r| self.root.join(r).exists()))
     }
 
-    /// `test`, or `packages/a:test` for the one of a folder.
+    /// `test`, `rust:test` for the one of a plugin, or `packages/a:test` for the one of a folder.
     pub fn task(&self, name: &str) -> Result<TaskSpec> {
         let mut all = self.tasks();
-        // Of the engines that have one of this name, the one with a project here.
-        let here = |t: &TaskSpec| t.engine.as_deref().is_none_or(|e| self.has_project_of(e));
-        let named = |t: &TaskSpec| t.name == name;
-        if let Some(i) = all.iter().position(|t| named(t) && here(t)).or_else(|| all.iter().position(named)) {
+        let same: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name).collect();
+        let at = match same[..] {
+            // None has a project in the root itself, but one may have it below.
+            [first, _, ..] if !self.is_here(&all[first]) => {
+                let has = |i: &&usize| {
+                    let roots: Vec<&String> = self.specs().filter(|e| all[**i].engine.as_ref() == Some(&e.id)).flat_map(|e| &e.roots).collect();
+                    !session::walk(&self.root, |f| f.file_name().is_some_and(|n| roots.iter().any(|r| n == r.as_str()))).is_empty()
+                };
+                Some(*same.iter().find(has).unwrap_or(&first))
+            }
+            _ => same.first().copied(),
+        };
+        let of_plugin = || name.split_once(':').and_then(|(p, n)| all.iter().position(|t| t.plugin == p && t.name == n));
+        if let Some(i) = at.or_else(of_plugin) {
             return Ok(all.swap_remove(i));
         }
         let inside = name.split_once(':').map(|(d, n)| (self.root.join(d), n)).filter(|(d, _)| d.is_dir());

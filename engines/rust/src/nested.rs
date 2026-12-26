@@ -48,7 +48,7 @@ impl Nested {
 
     fn find(&self, root: &Path) -> Vec<Package> {
         let (mut manifests, mut sources) = (BTreeSet::new(), Vec::new());
-        for f in ignore::WalkBuilder::new(root).require_git(false).build().flatten().map(ignore::DirEntry::into_path) {
+        for f in text::files_below(root) {
             if f.file_name().is_some_and(|n| n == "Cargo.toml") {
                 manifests.extend(f.parent().map(Path::to_owned));
             } else if f.extension().is_some_and(|e| e == "rs") {
@@ -229,7 +229,7 @@ impl Engine {
         // The main workspace can use a package that it leaves out of its members.
         let main = self.root();
         if home_root != main && asked.as_deref() != Some(main) && main.join("Cargo.toml").is_file() {
-            let files = ignore::WalkBuilder::new(main).require_git(false).build().flatten().map(ignore::DirEntry::into_path);
+            let files = text::files_below(main);
             for f in files.filter(|f| f.extension().is_some_and(|e| e == "rs")) {
                 if let Ok(t) = self.content(&f)
                     && words(&t, name).next().is_some()

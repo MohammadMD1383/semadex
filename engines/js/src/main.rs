@@ -15,6 +15,7 @@ mod format;
 mod graph;
 mod heritage;
 mod libraries;
+mod moves;
 mod outline;
 mod projects;
 mod refactor;
@@ -214,6 +215,7 @@ impl Engine {
             | "textDocument/hover"
             | "textDocument/references"
             | "textDocument/rename"
+            | "workspace/willRenameFiles"
             | "textDocument/implementation"
             | "textDocument/prepareCallHierarchy"
             | "callHierarchy/incomingCalls"
@@ -285,6 +287,7 @@ impl Engine {
                 self.load_projects_around(p);
                 Some(commonjs::rename(self, p))
             }
+            "workspace/willRenameFiles" => Some(moves::rename_files(self, p)),
             "textDocument/prepareTypeHierarchy" => Some(heritage::prepare(self, p)),
             "typeHierarchy/supertypes" => Some(heritage::supertypes(self, &p["item"])),
             "typeHierarchy/subtypes" => Some(heritage::subtypes(self, &p["item"])),
@@ -302,6 +305,16 @@ impl Engine {
     /// Whether there are files of frameworks that hold scripts.
     pub fn has_components(&self) -> bool {
         self.projects.lock().unwrap().has_components(self.root())
+    }
+
+    /// Every source file, those of frameworks included.
+    pub fn all_files(&self) -> Vec<PathBuf> {
+        self.projects.lock().unwrap().all_files(self.root())
+    }
+
+    /// A file of every project below a folder.
+    pub fn one_of_each(&self, dir: &Path) -> Vec<PathBuf> {
+        self.projects.lock().unwrap().one_of_each(self.root(), dir)
     }
 
     /// Who uses what, over all projects, as the disk has them.
@@ -417,7 +430,23 @@ impl Engine {
             // part of another one that imports them.
             let first = text::uri(&files[0]);
             let opened = self.docs.lock().unwrap().keep_open(&first, &files[0]).map(|open| self.to_server(&open)).is_some();
+            // Once several projects that have a file are loaded, tsrs takes any of them, unless the
+            // file is open. All are opened before any is checked: each change makes tsrs start anew.
+            let is_own = |uri: &str| self.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}})).is_ok_and(|i| i["configFilePath"].as_str().is_some_and(|c| Path::new(c) == config));
+            let foreign: Vec<(String, &PathBuf)> = files.iter().map(|f| (text::uri(f), f)).filter(|(uri, _)| !is_own(uri)).collect();
+            let mut more = Vec::new();
+            for (uri, f) in foreign {
+                if let Some(open) = self.docs.lock().unwrap().keep_open(&uri, f) {
+                    self.to_server(&open);
+                    more.push(uri);
+                }
+            }
             items.extend(self.diagnostics_of(files));
+            for uri in more {
+                if let Some(close) = self.docs.lock().unwrap().release(&uri) {
+                    self.to_server(&close);
+                }
+            }
             if opened && !few && let Some(close) = self.docs.lock().unwrap().release(&first) {
                 self.to_server(&close);
             }
@@ -430,8 +459,9 @@ impl Engine {
         let work = || {
             let mut found = Vec::new();
             while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let uri = text::uri(f);
                 // One that fails is missing from the answer, so it counts as not checked.
-                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": text::uri(f)}}))));
+                let r = catch_unwind(AssertUnwindSafe(|| self.diagnostics(&json!({"textDocument": {"uri": uri}}))));
                 if let Ok(Ok(mut r)) = r {
                     found.push(report(f, r["items"].take()));
                 }

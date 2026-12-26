@@ -356,6 +356,11 @@ fn wrapped(x: &syn::ItemMacro) -> Option<(String, Vec<syn::Item>)> {
     Some((format!("{}!", x.mac.path.to_token_stream()), inside.items))
 }
 
+/// The items in `cfg_net! { mod tcp; }`.
+pub fn items_in(x: &syn::ItemMacro) -> Option<Vec<syn::Item>> {
+    wrapped(x).map(|w| w.1)
+}
+
 /// The items with a name, also those in `cfg_net! { … }`: the name, its place and what they are compiled for.
 fn named(items: &[syn::Item]) -> Vec<(String, usize, Vec<String>)> {
     let mut out = Vec::new();
