@@ -654,6 +654,8 @@ fn a_variable_is_inlined_with_the_parentheses_it_needs() {
     // Without semicolons `g()\n(...)` would be a call.
     let out = refactor("a.ts", "declare const g: () => void\nconst h«» = () => {}\ng()\nh()\n", inline).unwrap();
     assert_eq!(out, "declare const g: () => void\ng()\n;(() => {})()\n");
+    let out = refactor("a.ts", "declare const c: boolean\nconst h«» = () => {}\nif (c)\n  h()\n", inline).unwrap();
+    assert_eq!(out, "declare const c: boolean\nif (c)\n  (() => {})()\n");
     let refused = |code: &str| refactor("a.ts", code, inline).unwrap_err();
     assert!(refused("let i = 0;\nconst j«» = i + 1;\ni++;\nconsole.log(j);\n").contains("depends on `i`"));
     assert!(refused("const l«»: number[] = [];\nl.push(1);\nconsole.log(l);\n").contains("anew each time"));

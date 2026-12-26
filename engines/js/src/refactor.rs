@@ -167,7 +167,9 @@ impl File<'_> {
     /// Without semicolons a line that begins with one of these goes on from the line above.
     fn semicolon_before(&self, n: P<Node>, code: &str) -> &'static str {
         let start = self.start(n);
-        let begins = tsrs_ast::find_ancestor(n, |n| n.kind() == Kind::ExpressionStatement).is_some_and(|s| self.start(s) == start);
+        // After `if (a)` or `else` a semicolon would be the whole body.
+        let in_list = |s: P<Node>| s.parent().is_some_and(|p| matches!(p.kind(), Kind::Block | Kind::SourceFile | Kind::ModuleBlock | Kind::CaseClause | Kind::DefaultClause));
+        let begins = tsrs_ast::find_ancestor(n, |n| n.kind() == Kind::ExpressionStatement).is_some_and(|s| self.start(s) == start && in_list(s));
         let before = self.text[..start].trim_end();
         let open = !before.is_empty() && !before.ends_with([';', '{']);
         if begins && open && code.starts_with(['(', '[', '`', '/', '+', '-']) { ";" } else { "" }
