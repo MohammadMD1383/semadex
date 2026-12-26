@@ -17,6 +17,8 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         "coverage" => crate::coverage::run(e, cwd, &args),
         "profile" => crate::profile::run(e, cwd, &args),
         "tests" => crate::testing::run(e, cwd, &args),
+        "typescript" => crate::to_typescript::run(e, cwd, &args),
+        "find" | "replace" => crate::refactor::shape::run(e, cwd, p["task"] == "replace", &args),
         "import-cycles" => cycles(e, cwd, &args),
         // Of a project with a deno.json.
         "verify" => crate::deno::verify(e.root()),

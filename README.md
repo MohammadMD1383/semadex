@@ -85,7 +85,7 @@ Works for:
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
-  afterwards; worker threads that run already are not seen.
+  afterwards. The worker threads that run already are part of it, but not those that a worker started.
 - **Deno and Bun**, such as `debug start -- deno test` or `debug start -- bun run dev`, and what these start.
   Bun from 1.4.5 on. Attaching works for a Deno that was started with `--inspect`.
 - **Pages in Chrome, Chromium or Edge**: `debug start --at src/App.tsx:27 -- browser http://localhost:5173`
@@ -180,6 +180,7 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
+| `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -196,20 +197,34 @@ uses the whole object. It also lists the packages in each
 - `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
   `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
-  unless the project writes `.ts`. A note says what stays and why: functions that build objects with `new` have to
-  become classes by hand, and Flow types are not read. It is one file at a time; untyped parameters stay untyped.
+  unless the project writes `.ts`. Parameters without
+  a comment get the type that calls pass, where all agree. A note says what stays and why; Flow types are not read.
+- `run typescript [PATH..]` does that for a folder or the whole project, each file after those it imports, and
+  first turns functions that build objects (`A.prototype.b = ..`, `util.inherits(A, B)`) into classes. Without
+  `--apply` it only lists them, with what is in the way: a call without `new`, or code that goes through the
+  prototype. For one function there is "Convert to a class" among the refactorings.
+- `run find '$a.indexOf($b) !== -1'` lists code by its shape, however it is laid out. `$a` is one expression, type,
+  statement or name, and `$$$a` any number of arguments, statements or attributes; the same name twice means the
+  same code twice. `run replace '$a.indexOf($b) !== -1' '$a.includes($b)'` shows what it would change, and with
+  `--apply` writes it, with the imports it needs, and reports new errors. Names mean what they mean in the project:
+  `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
+  `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
+  `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable or function, move declarations to another file (`import` and `export`, or CommonJS with
+  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
   `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, and arrow functions with and without braces. They
+  function declarations and arrow functions, arrow functions with and without braces, and chains
+  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
+  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
+  a getter for an inherited property, `super` properties, and hints that are not errors.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`; `run unused` lists named

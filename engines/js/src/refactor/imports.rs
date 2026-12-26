@@ -10,14 +10,14 @@ use tsrs_ast::{self as ast, Kind, Node};
 use tsrs_core::P;
 
 #[derive(Clone, PartialEq)]
-enum Form {
+pub enum Form {
     Default,
     Namespace,
     /// The name it has in its module.
     Named(String),
 }
 
-struct Way {
+pub struct Way {
     module: String,
     form: Form,
     /// How often other files do it, and how often only for the type.
@@ -56,7 +56,7 @@ fn form_of(s: P<Node>, name: &str) -> Option<(Form, bool)> {
 }
 
 /// The way most other files import a name.
-fn usual(f: &File, name: &str) -> Option<Way> {
+pub fn usual(f: &File, name: &str) -> Option<Way> {
     let here = PathBuf::from(f.file.file_name());
     // A package does not import itself by its name.
     let own_name = own_package(&here).and_then(|d| std::fs::read(d.join("package.json")).ok());
@@ -103,7 +103,7 @@ fn usual(f: &File, name: &str) -> Option<Way> {
     ways.into_iter().rev().max_by_key(|w| w.count)
 }
 
-fn edit(f: &File, name: &str, way: &Way, types: bool) -> Edit {
+pub fn edit(f: &File, name: &str, way: &Way, types: bool) -> Edit {
     let statements = f.file.statements().nodes();
     let imports: Vec<P<Node>> = statements.iter().copied().filter(|s| clause_of(*s).is_some()).collect();
     let same = |s: &&P<Node>| module_of(**s).is_some_and(|m| m.text() == way.module);

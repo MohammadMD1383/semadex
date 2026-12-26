@@ -50,6 +50,22 @@ name = "profile"
 engine = "js"
 about = "[--seconds N] FILE|SCRIPT|PROGRAM [ARGS..], or test [FILE..]: runs it in Node, Bun or Deno and tells which functions and lines take the time; --seconds ends a program that doesn't end by itself"
 
+# `$x` stands for any expression, type or statement, `$$$x` for any number of them.
+[[task]]
+name = "find"
+engine = "js"
+about = "'PATTERN' [PATH..] [--where x=TYPE] [--at FILE]: code of a shape, such as '$a.indexOf($b) != -1' or 'Promise<$t>'; $$$x stands for any number of arguments or statements"
+
+[[task]]
+name = "replace"
+engine = "js"
+about = "'PATTERN' 'NEW' [PATH..] [--where x=TYPE] [--at FILE] [--apply]: rewrite code of a shape, such as 'isArray($a)' 'Array.isArray($a)'; imports follow"
+
+[[task]]
+name = "typescript"
+engine = "js"
+about = "[PATH..] [--apply]: turns the JavaScript of the project or a folder into TypeScript, with types from JSDoc comments and calls; functions that build objects become classes"
+
 [[task]]
 name = "verify"
 when = ".pnp.cjs"
