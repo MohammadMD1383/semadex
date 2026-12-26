@@ -26,7 +26,7 @@ build_rust() {
         install -s -m 755 "engines/rust/$f" "plugins/rust/bin/${f##*/}"
     done
 }
-[ $# -gt 0 ] || set -- java kotlin js php go rust
+[ $# -gt 0 ] || set -- java kotlin js php go rust python
 for e in "$@"; do
     case $e in
         java | kotlin) build "$e" jvm "$e-analyzer" ;;
@@ -44,6 +44,14 @@ for e in "$@"; do
             for p in semadex-go semadex-go-debug semadex-go-nil; do mv "plugins/go/bin/$p.new" "plugins/go/bin/$p"; done
             ;;
         rust) build_rust ;;
+        python)
+            engines/python/fetch.sh
+            build python python semadex-python
+            rm -rf plugins/python/bin/debugpy
+            cp -R engines/python/debugpy plugins/python/bin/debugpy
+            # What Python compiled in tests.
+            find plugins/python/bin/debugpy -name __pycache__ -prune -exec rm -rf {} +
+            ;;
         *) echo "unknown engine: $e" >&2; exit 2 ;;
     esac
 done

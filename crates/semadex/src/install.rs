@@ -44,6 +44,7 @@ const OURS: &[(&str, &[&str])] = &[
     ("php", &["php"]),
     ("go", &["go"]),
     ("rust", &["rs", "Cargo.toml"]),
+    ("python", &["py", "pyi"]),
 ];
 
 /// A plugin of someone else, from `community-plugins.toml`.

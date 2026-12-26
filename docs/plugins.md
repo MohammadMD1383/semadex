@@ -97,7 +97,8 @@ stubs = { from = "other-engine", request = "x/stubs", files = ["ext"] }   # see 
 
 [[task]]                # any number
 name = "test"                             # build, test, lint, format, verify, or your own
-when = "go.mod"                           # only if this file is in the project root; "*.php" is any with that ending
+when = "go.mod"                           # only if this file is in the project root; "*.php" is any with that ending,
+                                          # and ["go.mod", "go.work"] one of several
 command = ["go", "test", "./..."]
 problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
 details = 3                               # optional: lines after a problem that belong to it

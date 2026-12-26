@@ -318,7 +318,7 @@ enum Debug {
 enum Plugin {
     /// What is installed, and what else there is
     List,
-    /// Install or update: jvm, js, php, go, rust; OWNER/REPO or OWNER/REPO@TAG for a release on GitHub;
+    /// Install or update: jvm, js, php, go, rust, python; OWNER/REPO or OWNER/REPO@TAG for a release on GitHub;
     /// or the address or path of an archive or folder
     Install {
         #[arg(required = true)]

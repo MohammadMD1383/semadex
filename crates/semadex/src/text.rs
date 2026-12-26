@@ -137,9 +137,29 @@ pub fn position(line0: usize, utf16: usize) -> Value {
     json!({"line": line0, "character": utf16})
 }
 
+/// The space before code that is put above the line starting at `at`. In Python, it says what the code belongs to.
+pub fn indent_at(content: &str, at: usize) -> &str {
+    let is_code = |l: &&str| !l.trim().is_empty();
+    let depth = |l: &str| l.len() - l.trim_start().len();
+    let (before, after) = content.split_at(at);
+    let (above, here) = (before.lines().rfind(is_code).unwrap_or(""), after.lines().find(is_code).unwrap_or(""));
+    let on_blank = after.lines().next().is_none_or(|l| l.trim().is_empty());
+    let near = if on_blank && depth(above) > depth(here) { above } else { here };
+    &near[..depth(near)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_put_in_belongs_to_what_is_around_it() {
+        let content = "def f():\n    a = 1\n\ndef g():\n    return 2\n";
+        assert_eq!(super::indent_at(content, 9), "    ");
+        assert_eq!(super::indent_at(content, 19), "    ");
+        assert_eq!(super::indent_at(content, 20), "");
+        assert_eq!(super::indent_at("", 0), "");
+    }
 
     #[test]
     fn columns_round_trip_through_utf16() {
