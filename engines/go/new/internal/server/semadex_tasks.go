@@ -350,7 +350,7 @@ func changedLines(ctx context.Context, dir, since string) (map[string][]protocol
 	if err != nil {
 		return nil, err
 	}
-	root := strings.TrimSpace(string(top))
+	root := spelledLike(strings.TrimSpace(string(top)), dir)
 	diff, err := git("diff", "--unified=0", "--no-ext-diff", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", since, "--")
 	if err != nil {
 		return nil, err
@@ -417,4 +417,21 @@ func changedLines(ctx context.Context, dir, since string) (map[string][]protocol
 		}
 	}
 	return changes, nil
+}
+
+// spelledLike returns the name of a directory in the spelling of another one below it. Git resolves links,
+// such as /var on macOS, which everything else here leaves as they are.
+func spelledLike(top, below string) string {
+	want, err := os.Stat(top)
+	if err != nil {
+		return top
+	}
+	for d := filepath.Clean(below); ; d = filepath.Dir(d) {
+		if got, err := os.Stat(d); err == nil && os.SameFile(got, want) {
+			return d
+		}
+		if d == filepath.Dir(d) {
+			return top
+		}
+	}
 }
