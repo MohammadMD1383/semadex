@@ -244,6 +244,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   members of generic classes, generic destinations.
 - `kotlin/crates/kotlin-analyzer/src/server/{included_formatter,formatting,settings}.rs`: Kotlin is formatted by the
   ktrs library as the project's build says; an external formatter only if the settings name one.
+- `kotlin/crates/project-model/src/{scripts,local_repository}.rs`: each Kotlin script is a source set of its own with the
+  libraries that `@file:DependsOn` names, as far as Maven or Gradle has them already. `hir-ty/src/infer/declarations.rs`:
+  the statements of a script are inferred, and one that `kotlin` runs is judged like other code.
+- `kotlin/crates/hir-ty/src/infer/call.rs`: a top-level property that is a function is called rather than a function of its
+  name from further away (`val run = { n: Int -> n }`).
 - `java/crates/dap/src/running.rs`: `attach` takes the `pid` of a JVM and finds the port of its debug agent.
 - `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
   imported, the sources and Kotlin classes of its modules are found by their folders.

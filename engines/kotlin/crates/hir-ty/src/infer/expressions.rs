@@ -383,6 +383,9 @@ impl Inferrer<'_> {
             self.record(node, Reference::Candidates(functions.into()), Ty::Unknown);
             return Typed::Value(Ty::Unknown);
         }
+        if let Some(ty) = self.given_to_script(name) {
+            return Typed::Value(ty);
+        }
         Typed::Value(self.record_unresolved(node, NameSite::Scope))
     }
 

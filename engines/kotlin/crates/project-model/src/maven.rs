@@ -17,7 +17,7 @@ const POM_FILE: &str = "pom.xml";
 const MOST_PARENTS: usize = 16;
 
 /// A property refers to others this deep: a cycle of them ends.
-const MOST_PROPERTY_ROUNDS: usize = 16;
+pub(crate) const MOST_PROPERTY_ROUNDS: usize = 16;
 
 /// Whether `path` is a POM: a change to one changes the model.
 pub fn is_pom(path: &Path) -> bool {
@@ -893,14 +893,14 @@ impl ModuleSourceSets {
     }
 }
 
-fn child<'document, 'input>(
+pub(crate) fn child<'document, 'input>(
     node: roxmltree::Node<'document, 'input>,
     name: &str,
 ) -> Option<roxmltree::Node<'document, 'input>> {
     children(node, name).next()
 }
 
-fn children<'document, 'input, 'name>(
+pub(crate) fn children<'document, 'input, 'name>(
     node: roxmltree::Node<'document, 'input>,
     name: &'name str,
 ) -> impl Iterator<Item = roxmltree::Node<'document, 'input>> + use<'document, 'input, 'name> {
@@ -909,12 +909,12 @@ fn children<'document, 'input, 'name>(
 }
 
 /// The trimmed text of `node`; `None` when there's none.
-fn text(node: roxmltree::Node) -> Option<String> {
+pub(crate) fn text(node: roxmltree::Node) -> Option<String> {
     let text = node.text()?.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn text_of(node: roxmltree::Node, name: &str) -> Option<String> {
+pub(crate) fn text_of(node: roxmltree::Node, name: &str) -> Option<String> {
     text(child(node, name)?)
 }
 

@@ -475,6 +475,15 @@ fn a_wait_can_be_limited() {
 }
 
 #[test]
+fn a_change_that_makes_the_engine_load_again_is_waited_for() {
+    let p = Project::new();
+    p.ok(&["check", "a.toy"]);
+    std::thread::sleep(std::time::Duration::from_millis(300)); // quiet for long enough to count as ready
+    p.write("slow.toy", "def slowly\nuse slowly\n");
+    assert!(p.ok(&["refs", "slowly"]).contains("slow.toy"));
+}
+
+#[test]
 fn a_program_is_debugged() {
     let p = Project::new();
     p.write("c.toy", "one\ntwo\nthree\nfour\n");

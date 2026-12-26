@@ -202,6 +202,9 @@ impl Session {
                 self.open_and_wait(p)?;
             }
         }
+        if !changes.is_empty() {
+            self.client.catch_up();
+        }
         self.client.wait_ready(Duration::from_secs(self.spec.load_timeout))
     }
 

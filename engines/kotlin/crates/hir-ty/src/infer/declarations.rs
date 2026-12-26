@@ -200,7 +200,7 @@ impl<'db> Inferrer<'db> {
             static_scopes: Vec::new(),
             returned: Vec::new(),
             local_classes: Vec::new(),
-            uncertain_scopes: u32::from(is_whole_file && is_script(parse)),
+            uncertain_scopes: u32::from(is_whole_file && is_script_of_a_tool(db, file, parse)),
             probe: None,
             return_targets: Vec::new(),
             certain_locals: FxHashSet::default(),
@@ -402,6 +402,26 @@ impl<'db> Inferrer<'db> {
     /// What was recorded for the name `node`, if anything.
     pub(super) fn recorded_at(&self, node: SyntaxNode<'_>) -> Option<ResolvedName> {
         self.result.names.get(&(node.start_byte() as u32)).cloned()
+    }
+
+    /// semadex: the type of what `kotlin` gives a script by `name`.
+    pub(super) fn given_to_script(&self, name: Name) -> Option<Ty> {
+        if !is_script_by_itself(self.db, self.file) {
+            return None;
+        }
+        let (package, class, arguments) = match name.as_str() {
+            "args" => {
+                let string = self.types.builtin("String");
+                (crate::lower::KnownPackage::Kotlin, "Array", vec![string])
+            }
+            "__FILE__" | "__SCRIPT_FILE__" => {
+                (crate::lower::KnownPackage::JavaIo, "File", Vec::new())
+            }
+            _ => return None,
+        };
+        Some(crate::lower::builtin(
+            self.db, self.file, package, class, arguments,
+        ))
     }
 
     /// Records that nothing has the name `name` at `site`; the name's
@@ -1096,10 +1116,50 @@ impl<'db> Inferrer<'db> {
     /// Walks every declaration of the file.
     pub(crate) fn file_declarations(&mut self) {
         let root = self.parse.root();
-        for child in named_children(root) {
-            self.declaration(child);
+        if is_script(self.parse) {
+            self.script_statements(root);
+        } else {
+            for child in named_children(root) {
+                self.declaration(child);
+            }
         }
         self.annotations(TextRange::of(root));
+    }
+
+    /// semadex: what a script does, in order, then its functions and classes,
+    /// which see the names that a `val (a, b) = …` after them gives.
+    fn script_statements(&mut self, root: SyntaxNode<'_>) {
+        let mut declared = Vec::new();
+        let mut skipped = None;
+        for child in named_children(root) {
+            if skipped == Some(child) {
+                continue;
+            }
+            match child.kind() {
+                "class_declaration" | "object_declaration" | "function_declaration" => {
+                    declared.push(child);
+                }
+                "property_declaration" => {
+                    let is_destructuring = named_children(child)
+                        .any(|part| part.kind() == "multi_variable_declaration");
+                    if is_destructuring {
+                        self.local_property(child);
+                    } else {
+                        self.declaration(child);
+                    }
+                }
+                kind if is_statement(kind) => {
+                    skipped = loose_body(child);
+                    self.statement(child);
+                }
+                _ => {}
+            }
+        }
+        self.at = u32::MAX;
+        self.flow = Flow::default();
+        for node in declared {
+            self.declaration(node);
+        }
     }
 
     /// Walks a unit's snippet (see `units`): the declaration `node` in the
@@ -2207,28 +2267,50 @@ impl<'db> Inferrer<'db> {
     }
 }
 
+/// semadex: a script that some program runs, which may give it more names
+/// than are known here (Gradle's).
+pub fn is_script_of_a_tool(db: &dyn SourceDatabase, file: SourceFile, parse: &Parse) -> bool {
+    is_script(parse) && !is_script_by_itself(db, file)
+}
+
+/// semadex: whether `file` is a script that `kotlin` runs, which gives it no
+/// names but known ones.
+pub fn is_script_by_itself(db: &dyn SourceDatabase, file: SourceFile) -> bool {
+    matches!(
+        file.role(db),
+        base_db::FileRole::InSourceSet(root) if root.origin == base_db::RootOrigin::Script
+    )
+}
+
 /// A script (`.kts`): statements at the top level, which a regular file
 /// can't have, or a first line that says what runs it.
 pub fn is_script(parse: &Parse) -> bool {
     named_children(parse.root()).any(|child| {
-        !matches!(
-            child.kind(),
-            "package_header"
-                | "import_list"
-                | "import_header"
-                | "file_annotation"
-                | "line_comment"
-                | "multiline_comment"
-                | "class_declaration"
-                | "object_declaration"
-                | "function_declaration"
-                | "property_declaration"
-                // semadex: the grammar puts an accessor on its own line beside its property.
-                | "getter"
-                | "setter"
-                | "type_alias"
-        )
+        child.kind() == "shebang_line" || child.is_error() || is_statement(child.kind())
     })
+}
+
+/// Whether a node of `kind` at the top level is something only a script has.
+fn is_statement(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "package_header"
+            | "import_list"
+            | "import_header"
+            | "file_annotation"
+            | "line_comment"
+            | "multiline_comment"
+            | "class_declaration"
+            | "object_declaration"
+            | "function_declaration"
+            | "property_declaration"
+            // semadex: the grammar puts an accessor on its own line beside its property.
+            | "getter"
+            | "setter"
+            | "type_alias"
+            | "shebang_line"
+            | "ERROR"
+    )
 }
 
 /// The node at or above `node` that spans exactly `range`.

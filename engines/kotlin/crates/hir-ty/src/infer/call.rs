@@ -322,10 +322,14 @@ impl<'db> Inferrer<'db> {
         // semadex: it comes before the functions of the scopes further out.
         let property = self.function_property_in_scope(name);
         let has_property = property.is_some();
-        if let Some((location, function, depth)) = property
+        let property = property
+            .map(|(location, function, depth)| {
+                (location, function, members_down_to(&levels, depth))
+            })
+            .or_else(|| self.function_property_at_top_level(name, &levels));
+        if let Some((location, function, nearer)) = property
             && arguments.iter().all(|argument| argument.name.is_none())
             && let Some(function) = function.taking(arguments.len())
-            && let nearer = members_down_to(&levels, depth)
             && !self.any_shape_fits(nearer, name, arguments)
         {
             let result = self.invoke(Some(function), arguments);
@@ -455,6 +459,31 @@ impl<'db> Inferrer<'db> {
             }
         }
         None
+    }
+
+    /// semadex: the top-level property `name`, when its type is a function
+    /// type, and those of `levels` that come before calling it (`val run =
+    /// { n: Int -> n }` hides Kotlin's `run`).
+    fn function_property_at_top_level<'levels>(
+        &mut self,
+        name: Name,
+        levels: &'levels [Level],
+    ) -> Option<(ItemLocation, FunctionType, &'levels [Level])> {
+        let declared = self.top_level(name);
+        let is_property = |location: &&ItemLocation| {
+            matches!(self.item_kind(**location), ItemKind::Property { .. })
+        };
+        let (own, location) = declared
+            .iter()
+            .enumerate()
+            .find_map(|(level, found)| Some((level, *found.iter().find(is_property)?)))?;
+        let Ty::Function(function) = self.types.property_type(location) else {
+            return None;
+        };
+        let end = levels
+            .iter()
+            .position(|level| matches!(level, Level::TopLevelFunctions(level) if *level == own))?;
+        Some((location, *function, &levels[..=end]))
     }
 
     /// Whether any function `levels` give for `name` takes the arguments'

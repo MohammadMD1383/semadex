@@ -122,7 +122,12 @@ fn main() {
     let mut library = String::new();
     let like_clangd = std::env::var_os("TOY_LATE").is_some();
     let mut late = like_clangd;
+    // What is being loaded again, and until when.
+    let mut loading: Option<(std::time::Instant, String)> = None;
     while let Some(m) = receive() {
+        if let Some((_, uri)) = loading.take_if(|(until, _)| *until <= std::time::Instant::now()) {
+            files.load(&uri);
+        }
         let p = &m["params"];
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_owned();
         if m["method"] == "textDocument/diagnostic" && !files.0.contains_key(&uri) {
@@ -166,7 +171,23 @@ fn main() {
             "workspace/didChangeWatchedFiles" if like_clangd => continue,
             "workspace/didChangeWatchedFiles" => {
                 for c in p["changes"].as_array().unwrap() {
-                    files.load(c["uri"].as_str().unwrap());
+                    let uri = c["uri"].as_str().unwrap();
+                    if !uri.ends_with("/slow.toy") {
+                        files.load(uri);
+                        continue;
+                    }
+                    // Answers without it until it is loaded, as engines do that read a build again.
+                    let tell = |kind: &str| {
+                        send(json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "load", "value": {"kind": kind, "title": "Loading"}}}));
+                    };
+                    let takes = std::time::Duration::from_millis(400);
+                    loading = Some((std::time::Instant::now() + takes, uri.to_owned()));
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tell("begin");
+                    std::thread::spawn(move || {
+                        std::thread::sleep(takes);
+                        tell("end");
+                    });
                 }
                 continue;
             }

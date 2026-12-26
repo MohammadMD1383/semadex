@@ -297,7 +297,8 @@ checked to be one of two types without a common one (`x is Box<*> || x is
 Crate<*>`), no class declared in the function by that name, no lambda whose function type
 is unknown (it may have a receiver), every class in the receivers'
 hierarchies resolves all its supertypes and is written whole, the file
-isn't a script, and the name isn't one compiler plugins generate
+isn't a script of a tool (Gradle's, which gives it names; one that `kotlin`
+runs is judged like other code), and the name isn't one compiler plugins generate
 (`serializer`). A Java class with a Lombok annotation on it or on its own
 members (`@Data`, `@Getter`, `@Builder`, … — imported from `lombok`, by
 `lombok.*`, or written `@lombok.X`) isn't written whole: Lombok adds

@@ -790,7 +790,16 @@ fn check_diagnostics(fixture: &str, config: crate::DiagnosticsConfig, expected: 
 }
 
 fn check_fixture_diagnostics(fixture: Fixture, config: crate::DiagnosticsConfig, expected: Expect) {
-    let file = fixture.file("/app/b/Use.kt");
+    check_file_diagnostics("/app/b/Use.kt", fixture, config, expected);
+}
+
+fn check_file_diagnostics(
+    path: &str,
+    fixture: Fixture,
+    config: crate::DiagnosticsConfig,
+    expected: Expect,
+) {
+    let file = fixture.file(path);
     let text = fixture.vfs.contents(file).unwrap().clone();
     let diagnostics = analysis(&fixture).diagnostics(file, &config).unwrap();
     let rendered: Vec<String> = diagnostics
@@ -6596,6 +6605,15 @@ fun read(holder: Holder?) = holder?.tags[0]
 "#,
         ),
         (
+            "a property that is a function hides Kotlin's function of its name",
+            r#"
+//- /app/Use.kt
+package app
+val run = { value: Int -> value + 1 }
+fun more(): Int = run(2)
+"#,
+        ),
+        (
             "a parameter in the superclass's arguments isn't the member of its name",
             r#"
 //- /app/Use.kt
@@ -7396,4 +7414,65 @@ fun numberRight(value: Int): Int { when (value) { 1 -> return 2; else -> return 
             [unsafe-call] 18: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `List<Int>?`
             [missing-return] 20: Missing `return` statement"#]],
     );
+}
+
+/// semadex: what is wrong in the script at `path`.
+fn check_script(path: &str, text: &str, expected: Expect) {
+    let fixture = Fixture::with_mini_stdlib(&format!("//- {path}\n{text}"));
+    let config = crate::DiagnosticsConfig::default();
+    check_file_diagnostics(path, fixture, config, expected);
+}
+
+/// semadex: one that `kotlin` runs is judged like any other code, but
+/// Gradle may give a script more names than are known.
+#[test]
+fn scripts_are_judged_by_what_runs_them() {
+    let text = r#"fun twice(n: Int) = n.plus(n)
+println(twice("b"))
+missing()
+if (args.size > 1) { val n: Int = "a"; println(n.nothing) }
+fun late(): Int = "a"
+fun later() = missing()
+"#;
+    check_script(
+        "/tools/make.main.kts",
+        text,
+        expect![[r#"
+        [type-mismatch] 2: Argument type mismatch: expected `Int`, actual `String`
+        [unresolved-reference] 3: Unresolved reference `missing`
+        [type-mismatch] 4: Initializer type mismatch: expected `Int`, actual `String`
+        [unresolved-reference] 4: Unresolved reference `nothing`
+        [return-type-mismatch] 5: Return type mismatch: expected `Int`, actual `String`
+        [unresolved-reference] 6: Unresolved reference `missing`"#]],
+    );
+    check_script("/tools/make.gradle.kts", text, expect![[r#""#]]);
+}
+
+/// semadex: what `kotlin` gives a script, and names it takes apart.
+#[test]
+fn a_right_script_has_no_errors() {
+    let text = r#"#!/usr/bin/env kotlin
+@file:DependsOn("a:b:1")
+@file:Repository("https://repo.example.com")
+data class Two(val number: Int, val text: String)
+val name: String? = if (args.size > 0) "a" else null
+val (count, label) = Two(1, "one")
+println(count.plus(1) + label.length)
+println(__FILE__)
+fun later(): Int = number + label.length
+val (number, _) = Two(4, "four")
+if (name == null) {
+    println("none")
+} else {
+    println(name.length)
+}
+var total = 0
+while (total < 3) total++
+class Box(val value: Int) { fun more() = value + total }
+println(Box(2).more())
+fun fail(): Nothing = fail()
+fail()
+fun after(): Int = "s".length
+"#;
+    check_script("/tools/make.main.kts", text, expect![""]);
 }
