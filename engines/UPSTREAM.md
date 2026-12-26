@@ -50,6 +50,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   `forward_walk/includes.rs`: what an included file leaves behind is kept for the whole project, a file gets only
   the variables that it names, and a `require_once` of a file that has certainly run does nothing. For semadex
   (`Backend::serves_semadex`) a check doesn't wait for more typing, and nothing is computed ahead of time.
+  Its closed files always sleep (`indexing/dormant.rs`, upstream's `sleep-workspace-files`). A file that wakes
+  unchanged only gets its parse back, and whatever goes through all files (`Backend::indexed_uris`) sees sleeping
+  ones too.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option

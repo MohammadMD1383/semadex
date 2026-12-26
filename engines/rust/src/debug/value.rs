@@ -152,7 +152,11 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
     };
     if let Some(i) = inner {
         let value = at(i, parts, deep);
-        return if matches!(name, "Atomic" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique") { value } else { format!("{name}({value})") };
+        return if matches!(name, "Atomic" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique") {
+            value
+        } else {
+            format!("{name}({value})")
+        };
     }
     // The chosen variant of an enum is its only part, and has the type `Enum::Variant`.
     if let [one] = &all[..]
@@ -280,8 +284,8 @@ pub fn furthest(code: &str) -> Option<usize> {
 }
 
 /// Evaluates with help for what debuggers can't do: entries of a `Vec`, `len()`, and comparing strings.
-/// `ask` is the debugger's own evaluation.
-pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: &Parts) -> Result<Value, String> {
+/// `ask` is the debugger's own evaluation. Without `parts` it follows ways into variables by itself.
+pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: Option<&Parts>) -> Result<Value, String> {
     let code = code.trim();
     let first = ask(code);
     if first.is_ok() {
@@ -290,7 +294,11 @@ pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: 
     // The whole thing is one way into a variable.
     let resolve = |from: usize| {
         let (base, steps, end) = path(code, from)?;
-        Some((walk(ask(base).ok()?, &steps, parts)?, end))
+        let v = match parts {
+            Some(parts) => walk(ask(base).ok()?, &steps, parts)?,
+            None => ask(&code[from..end]).ok()?,
+        };
+        Some((v, end))
     };
     let stars = code.len() - code.trim_start_matches(['*', '&']).len();
     if let Some((v, end)) = resolve(stars)
@@ -389,7 +397,7 @@ mod tests {
 
     #[test]
     fn expressions_go_where_debuggers_do_not() {
-        let e = |code: &str| evaluate(code, &ask, &parts).map(|v| render(&v, &parts));
+        let e = |code: &str| evaluate(code, &ask, Some(&parts)).map(|v| render(&v, &parts));
         assert_eq!(e("cart.items[1].name").unwrap(), "\"fig\"");
         assert_eq!(e("cart.items.len()").unwrap(), "2");
         assert_eq!(e("cart.items.len() > 1").unwrap(), "true");

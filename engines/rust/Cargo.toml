@@ -9,18 +9,21 @@ publish = false
 
 [dependencies]
 addr2line = { version = "0.27", default-features = false, features = ["loader"] }
-framehop = { version = "0.17", default-features = false, features = ["std"] }
 ignore = "0.4"
 libc = "0.2"
-object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "std"] }
+object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "macho", "std"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 rustc-demangle = "0.1.28"
 semver = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 syn = { version = "3.0.10", default-features = false, features = ["full", "visit", "parsing", "printing", "clone-impls"] }
 tempfile = "3"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+framehop = { version = "0.17", default-features = false, features = ["std"] }
 
 [profile.release]
 lto = "thin"

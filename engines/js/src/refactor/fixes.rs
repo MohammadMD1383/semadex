@@ -48,7 +48,7 @@ pub fn at(f: &File, range: &Range<usize>) -> Option<P<Node>> {
 
 type Found = Vec<(String, Vec<Edit>)>;
 
-fn insert(at: usize, text: impl Into<String>) -> Edit {
+pub fn insert(at: usize, text: impl Into<String>) -> Edit {
     Edit { at: at..at, text: text.into() }
 }
 
@@ -401,7 +401,7 @@ fn uninitialized(f: &mut File, n: P<Node>) -> Found {
 }
 
 /// A type as text that works at `place`.
-fn written(f: &mut File, t: P<Type>, place: P<Node>, imports: &mut Vec<(String, String)>) -> Option<String> {
+pub fn written(f: &mut File, t: P<Type>, place: P<Node>, imports: &mut Vec<(String, String)>) -> Option<String> {
     let (text, needed) = type_text(f, t, place, place)?;
     needed.is_empty().then(|| shorten(f, text, place, imports))
 }
