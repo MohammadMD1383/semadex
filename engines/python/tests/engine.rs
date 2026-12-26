@@ -574,6 +574,11 @@ fn code_becomes_a_function() {
     assert_eq!(now, "n = 0\n\ndef part():\n    global n\n    n += 1\n\n\ndef f():\n    global n\n    part()\n    return n\n");
     let now = f("e5", "def f(x):\n    if x:\n        y = 1\n        |yield y\n        y = 2|\n    print(y)\n").unwrap();
     assert_eq!(now, "def part(y):\n    yield y\n    y = 2\n    return y\n\n\ndef f(x):\n    if x:\n        y = 1\n        y = yield from part(y)\n    print(y)\n");
+    let own = |head: &str| format!("{head}class A:\n    @classmethod\n    def f(cls, x: str) -> None:\n        a = A()\n        |print(a.b, x)|\n");
+    let now = extracted("e9", "Extract to a method", &own(""), "part").unwrap();
+    assert!(now.contains("def part(a, x: str) -> None:"), "{now}");
+    let now = extracted("e10", "Extract to a method", &own("from __future__ import annotations\n"), "part").unwrap();
+    assert!(now.contains("def part(a: A, x: str) -> None:"), "{now}");
     let why = f("e6", "def f(xs):\n    for x in xs:\n        |if x: break|\n").unwrap_err();
     assert!(why.contains("a.py:3: `break` leaves a loop"), "{why}");
     let why = f("e7", "def f(x):\n    |if x: return 1|\n    return 2\n").unwrap_err();

@@ -189,9 +189,6 @@ fn is_never_evaluated(db: &ProjectDatabase, file: File, range: TextRange) -> boo
     });
     // ty looks into quoted types, and Python doesn't.
     let quoted = above.iter().any(|n| matches!(n, AnyNodeRef::ExprStringLiteral(_)));
-    let later = parsed.syntax().body.iter().any(|s| {
-        matches!(s, Stmt::ImportFrom(i) if i.module.as_ref().is_some_and(|m| m == "__future__") && i.names.iter().any(|n| &n.name == "annotations"))
-    });
     let is_local = above.iter().find_map(|n| match n {
         AnyNodeRef::StmtFunctionDef(_) => Some(true),
         AnyNodeRef::StmtClassDef(_) => Some(false),
@@ -199,7 +196,16 @@ fn is_never_evaluated(db: &ProjectDatabase, file: File, range: TextRange) -> boo
     });
     let on_local_name = is_local == Some(true)
         && above.iter().any(|n| matches!(n, AnyNodeRef::StmtAnnAssign(a) if a.simple && a.annotation.range().contains_range(range)));
-    quoted || on_local_name || annotation && (later || program.resolver_environment(db).python_version(db) >= PythonVersion::PY314 || file.is_stub(db))
+    quoted || on_local_name || annotation && annotations_wait(db, file)
+}
+
+/// Whether annotations are evaluated only when asked, so that they can name what comes later.
+pub fn annotations_wait(db: &ProjectDatabase, file: File) -> bool {
+    let program = db.program_file(file);
+    let later = parsed_module(db, program.python_file(db)).load(db).syntax().body.iter().any(|s| {
+        matches!(s, Stmt::ImportFrom(i) if i.module.as_ref().is_some_and(|m| m == "__future__") && i.names.iter().any(|n| &n.name == "annotations"))
+    });
+    later || program.resolver_environment(db).python_version(db) >= PythonVersion::PY314 || file.is_stub(db)
 }
 
 /// Names of packages that differ from what is imported.

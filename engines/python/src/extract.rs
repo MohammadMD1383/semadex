@@ -940,7 +940,10 @@ fn type_text(s: &Source, e: &Expr) -> Option<String> {
         _ => shown,
     };
     let parsed = ruff_python_parser::parse_expression(&shown).ok()?;
-    let known: FxHashSet<String> = scopes::bound(s.body()).into_iter().map(|(n, _)| n).collect();
+    // Mostly Python evaluates annotations with the function, so the names have to be there by then.
+    let waits = crate::certain::annotations_wait(s.db, s.file);
+    let is_there = |b: &&Stmt| waits || b.end() <= e.start() && !matches!(b, Stmt::If(i) if s.str(i.test.range()).ends_with("TYPE_CHECKING"));
+    let known: FxHashSet<String> = s.body().iter().filter(is_there).flat_map(|b| scopes::bound(std::slice::from_ref(b))).map(|(n, _)| n).collect();
     let names = scopes::free_in(parsed.expr(), &shown);
     let plain = ["int", "str", "bytes", "bool", "float", "list", "dict", "set", "tuple", "frozenset", "None", "complex", "object"];
     let is_simple = shown.chars().all(|c| c.is_alphanumeric() || "_[]|, ".contains(c));
