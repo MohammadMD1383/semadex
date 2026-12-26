@@ -304,6 +304,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
+- `run profile run -- ARGS` runs the program optimized and tells where its time goes: the lines and functions of the
+  project with what they call, and all functions by their own time, with threads, inlined functions, time in the
+  system and memory. `run profile test NAME`, `run profile bench NAME` and `run profile ./some-program` work too, and
+  `--seconds 10` before them ends a program that doesn't end by itself. It is built apart, in
+  `target/semadex-profile`. It needs Linux with `kernel.perf_event_paranoid` at 2 or less, and no other tool.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
   use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
   and through programs that a test starts.

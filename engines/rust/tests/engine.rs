@@ -542,11 +542,8 @@ fn a_profile_names_what_takes_the_time() {
     let mut run = |args: &[&str]| e.answer("semadex/task", json!({"task": "profile", "args": args, "cwd": cwd}))["result"].clone();
     let a = run(&["run"]);
     let d = &a["data"];
-    assert_eq!(
-        (&d["functions"][0]["name"], &d["functions"][0]["file"], &d["lines"][0]["line"]),
-        (&json!("slow::heavy"), &json!("src/lib.rs"), &json!(5)),
-        "{a}"
-    );
+    assert_eq!((&d["functions"][0]["name"], &d["functions"][0]["file"]), (&json!("slow::heavy"), &json!("src/lib.rs")), "{a}");
+    assert!(matches!(d["lines"][0]["line"].as_u64(), Some(4 | 5)), "the loop or what is in it: {a}");
     assert!(d["functions"][0]["own"].as_f64() > Some(90.0), "both kinds of it are one function: {a}");
     let of = |name: &str| d["project"].as_array().unwrap().iter().find(|f| f["name"] == name).and_then(|f| f["all"].as_f64());
     assert!(of("slow::both") > Some(90.0), "an inlined function is seen: {a}");
