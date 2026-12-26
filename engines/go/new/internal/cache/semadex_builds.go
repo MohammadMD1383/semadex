@@ -675,7 +675,7 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 	// A system with a usual processor is the likelier one to be supported by a project.
 	ports := slices.Clone(preferredPorts)
 	rank := func(p port) int {
-		if p.GOOS == "android" && p.GOARCH != "arm64" {
+		if p.GOOS == "android" && p.GOARCH != "arm64" || p.GOOS == "ios" && p.GOARCH != "amd64" {
 			return 3 // the go command doesn't list the imports of a program for it without cgo
 		} else if p.GOARCH == home.GOARCH {
 			return 0
