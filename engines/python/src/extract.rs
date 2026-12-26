@@ -235,7 +235,7 @@ pub fn does(code: &Selected) -> Does {
 }
 
 pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> {
-    if range.is_empty() || text::disk_path(db, file).is_none_or(|p| p.extension() != Some("py")) {
+    if range.is_empty() || text::disk_path(db, file).is_none_or(|p| !text::is_code(p)) {
         return vec![];
     }
     let s = Source::new(db, file);

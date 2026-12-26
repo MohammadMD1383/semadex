@@ -6,6 +6,7 @@
 use crate::{certain, lint, text};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticTag, Severity, SubDiagnostic};
 use ruff_db::files::{File, FileRange};
+use ruff_db::source::source_text;
 use ruff_diagnostics::Applicability;
 use ruff_text_size::Ranged;
 use serde_json::{Value, json};
@@ -27,6 +28,14 @@ pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     if !known.iter().any(Diagnostic::is_invalid_syntax) {
         for d in lint::check(db, file) {
             out.push(of_ruff(db, file, &d));
+        }
+    }
+    if source_text(db, file).is_notebook() {
+        for d in &mut out {
+            let at = text::offset(db, file, &d["range"]["start"]);
+            if let (Some(n), Some(m)) = (text::cell(db, file, at), d["message"].as_str()) {
+                d["message"] = json!(format!("{m} (cell {n})"));
+            }
         }
     }
     out.sort_by_key(|d| (d["range"]["start"]["line"].as_u64(), d["range"]["start"]["character"].as_u64()));
