@@ -219,6 +219,7 @@ impl<'text, 'names> Parser<'text, 'names> {
                 Some(LibraryType::TypeParameter {
                     name: Name::new(name),
                     nullable: false,
+                    definite: false,
                 })
             }
             b'[' => Some(LibraryType::Array(Box::new(

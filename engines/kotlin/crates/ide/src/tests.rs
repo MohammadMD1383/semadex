@@ -2497,6 +2497,64 @@ fun icon(): Any = R.drawable.icon
 }
 
 #[test]
+fn an_actual_is_what_common_code_expects_and_keeps_its_defaults() {
+    let fixture = r#"
+//- /shared/common/a/Sink.kt module=:shared set=commonMain
+package a
+expect interface Sink {
+    fun write()
+}
+class Buffered(val sink: Sink)
+fun Sink.buffer(): Buffered = Buffered(this)
+interface Socket {
+    val sink: Sink
+}
+expect class Path {
+    companion object {
+        fun String.toPath(normalize: Boolean = false): Path
+    }
+}
+//- /shared/jvm/a/Sink.jvm.kt module=:shared set=jvmMain deps=:shared/commonMain
+package a
+actual interface Sink {
+    actual fun write()
+    fun flush()
+}
+actual class Path {
+    actual companion object {
+        actual fun String.toPath(normalize: Boolean): Path = TODO()
+    }
+}
+//- /shared/jvm/b/Use.kt module=:shared set=jvmMain deps=:shared/commonMain
+package b
+
+import a.Buffered
+import a.Path
+import a.Path.Companion.toPath
+import a.Sink
+import a.Socket
+import a.buffer
+
+class Plain(override val sink: Sink) : Socket
+fun use(sink: Sink): Buffered = sink.buffer()
+fun path(): Path = "a".toPath()
+"#;
+    let fixture = Fixture::with_mini_stdlib(fixture);
+    let found = analysis(&fixture)
+        .diagnostics(
+            fixture.file("/shared/jvm/b/Use.kt"),
+            &crate::DiagnosticsConfig::default(),
+        )
+        .unwrap();
+    expect![[""]].assert_eq(
+        &found
+            .iter()
+            .map(|diagnostic| format!("{}\n", diagnostic.message))
+            .collect::<String>(),
+    );
+}
+
+#[test]
 fn platform_code_calls_the_actual_typealiases_chains_receiver_values_and_member_extensions() {
     let fixture = r#"
 //- /lib/java/net/SocketTimeout.java module=:shared set=jvmMain deps=:app
@@ -5672,7 +5730,8 @@ fun use(shop: Shop, till: Shop.Tilll) {
             [unresolved-reference] 9: Unresolved reference `opened`
             [unresolved-reference] 10: Unresolved reference `Tills`
             [unresolved-reference] 11: Unresolved reference `foo`
-            [missing-import] 12: `close` isn't imported: `import a.close` | Import `a.close`: "import a.close\n""#]],
+            [missing-import] 12: `close` isn't imported: `import a.close` | Import `a.close`: "import a.close\n"
+            [unresolved-reference] 13: Unresolved reference `zork`"#]],
     );
 }
 
@@ -6418,4 +6477,263 @@ fun use(m: MutableMap<String, Any?>, l: MutableList<CharSequence>, n: Int?) {
 "#,
         expect![""],
     );
+}
+
+/// semadex: code of well-known projects that compiles, cut down to what was reported wrongly.
+#[test]
+fn what_well_known_projects_write_is_right() {
+    let cases = [
+        (
+            "guards of a when",
+            r#"
+//- /app/Use.kt
+package app
+interface Shape
+class Circle(val radius: Int, val note: String?) : Shape
+class Square(val side: Int) : Shape
+fun use(shape: Shape): Int = when (shape) {
+    is Circle if shape.radius > 1 -> shape.radius
+    is Circle if shape.note != null -> shape.note.length
+    is Circle -> shape.radius
+    is Square -> shape.side
+    else -> 0
+}
+fun again(text: String?): Int = when (text) {
+    null if false -> 0
+    else -> 1
+}
+"#,
+        ),
+        (
+            "an extension isn't chosen for a class of a missing library",
+            r#"
+//- /app/Use.kt
+package app
+import com.missing.Base
+class Mine : Base()
+class Other
+class Wrong
+class Right { val text: String = "" }
+fun Other.convert(): Wrong = TODO()
+fun Base.convert(): Right = TODO()
+val Other.part: Wrong get() = TODO()
+val Base.part: Right get() = TODO()
+fun use(mine: Mine) {
+    mine.convert().text.length
+    mine.part.text.length
+}
+"#,
+        ),
+        (
+            "names under a receiver that isn't known",
+            r#"
+//- /app/Use.kt
+package app
+import com.missing.build
+val name: Int = 1
+fun close(all: Boolean) {}
+fun use(text: Int) {}
+fun use() {
+    build {
+        first.second()
+        val text: String = name
+        close()
+        use(name, 1)
+    }
+}
+"#,
+        ),
+        (
+            "one of two types",
+            r#"
+//- /app/Use.kt
+package app
+interface Openable { fun open(): Int }
+class Box<T> : Openable { override fun open(): Int = 1 }
+class Crate<T> : Openable { override fun open(): Int = 2 }
+fun use(value: Any): Int {
+    if (value is Box<*> || value is Crate<*>) return value.open()
+    return 0
+}
+"#,
+        ),
+        (
+            "an accessor of a Java record",
+            r#"
+//- /app/Point.java
+package app;
+public record Point(int left, String right) { }
+//- /app/Use.kt
+package app
+fun use(point: Point): Int = point.left() + point.right.length
+"#,
+        ),
+        (
+            "a type parameter that is never null",
+            r#"
+//- /app/Use.kt
+package app
+fun <T> given(value: T?, other: T & Any): T & Any = value ?: other
+fun <T> plain(value: T & Any): Any = value
+"#,
+        ),
+        (
+            "a function type with a receiver that is called with it",
+            r#"
+//- /app/Use.kt
+package app
+class Scope { fun add(name: String) {} }
+class Module(val definition: Scope.(Int) -> Unit) {
+    fun load(scope: Scope) { definition(scope, 1) }
+}
+"#,
+        ),
+        (
+            "a property of a function type before a function further out",
+            r#"
+//- /app/Use.kt
+package app
+fun handler(name: String): String = name
+class Server(val handler: (Int) -> Int) {
+    fun run(): Int = handler(1)
+}
+"#,
+        ),
+        (
+            "a class declared in a function",
+            r#"
+//- /app/Use.kt
+package app
+class Item(val outer: String)
+fun use() {
+    class Item(val inner: Int)
+    val item: Item = Item(1)
+    item.inner
+}
+"#,
+        ),
+        (
+            "a protected member of another class gives way to an extension",
+            r#"
+//- /app/Use.kt
+package app
+open class Base { protected val size: String = "" }
+val Base.size: Int get() = 1
+fun use(base: Base): Int = base.size
+"#,
+        ),
+        (
+            "a delegate that is provided",
+            r#"
+//- /kotlin/reflect/KProperty.kt
+package kotlin.reflect
+interface KProperty<out V>
+//- /app/Use.kt
+package app
+import kotlin.reflect.KProperty
+class Value { operator fun getValue(owner: Any?, property: KProperty<*>): Int = 1 }
+class Provider { operator fun provideDelegate(owner: Any?, property: KProperty<*>): Value = Value() }
+val number: Int by Provider()
+class Holder { val inside by Provider() }
+fun use(): Int = Holder().inside
+"#,
+        ),
+        (
+            "bounds of bounds",
+            r#"
+//- /app/Use.kt
+package app
+open class Node { fun remove(): Boolean = true }
+fun <N : Node, T : N> use(value: T): Boolean = value.remove()
+"#,
+        ),
+        (
+            "an annotation is an annotation",
+            r#"
+//- /kotlin/Annotation.kt
+package kotlin
+interface Annotation
+//- /app/Use.kt
+package app
+annotation class Named(val name: String)
+fun take(annotation: Annotation) {}
+fun use(named: Named) { take(named) }
+"#,
+        ),
+        (
+            "external members of an external class",
+            r#"
+//- /app/Use.kt
+package app
+external class Element {
+    fun click()
+    val name: String
+    companion object { fun make(): Element }
+}
+"#,
+        ),
+        (
+            "names of Kotlin's own under a Java import",
+            r#"
+//- /java/util/List.java
+package java.util;
+public interface List<E> { E get(int index); }
+//- /java/util/Scanner.java
+package java.util;
+public class Scanner { }
+//- /app/Use.kt
+package app
+import java.util.*
+fun make(): kotlin.collections.List<String> = TODO()
+fun use(scanner: Scanner): List<String> = make()
+"#,
+        ),
+        (
+            "a function before what makes an interface of it",
+            r#"
+//- /app/Use.kt
+package app
+fun interface Provider<T> : () -> T?
+class Login(val name: String)
+fun custom(header: String, provider: () -> Login?): String = header
+object Basic {
+    operator fun invoke(provider: () -> Login?) = custom("a", provider)
+    operator fun invoke(provider: Provider<Login>) = Basic(provider::invoke)
+    operator fun invoke(login: Login): String = Basic { login }
+}
+"#,
+        ),
+        (
+            "a script for a shell",
+            r##"
+//- /app/tool.kt
+#!/usr/bin/env kotlin
+package app
+println("hello")
+"##,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, text) in cases {
+        let fixture = Fixture::with_mini_stdlib(text);
+        let file = if text.contains("/app/tool.kt") {
+            "/app/tool.kt"
+        } else {
+            "/app/Use.kt"
+        };
+        let found: Vec<String> = analysis(&fixture)
+            .diagnostics(fixture.file(file), &crate::DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|diagnostic| {
+                diagnostic.severity == crate::Severity::Error
+                    && !diagnostic.message.contains("missing")
+            })
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        if !found.is_empty() {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

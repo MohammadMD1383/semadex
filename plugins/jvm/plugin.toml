@@ -40,25 +40,25 @@ launch = { command = "{command}", cwd = "{cwd}", env = "{env}", stepFilters = ["
 [[task]]
 name = "build"
 when = "gradlew"
-command = ["./gradlew", "--console=plain", "-q", "assemble"]
+command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "assemble"]
 problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "gradlew"
-command = ["./gradlew", "--console=plain", "-q", "test"]
+command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "test"]
 problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^(?P<message>\S.* > .+) FAILED$']
 
 [[task]]
 name = "lint"
 when = "gradlew"
-command = ["./gradlew", "--console=plain", "-q", "check", "-x", "test"]
+command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "check", "-x", "test"]
 problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "gradlew"
-command = ["./gradlew", "--console=plain", "-q", "--continue", "classes", "testClasses"]
+command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "--continue", "classes", "testClasses"]
 problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]

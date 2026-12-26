@@ -73,7 +73,7 @@ fn render(type_ref: &LibraryType) -> String {
                 if *nullable { "?" } else { "" }
             )
         }
-        LibraryType::TypeParameter { name, nullable } => {
+        LibraryType::TypeParameter { name, nullable, .. } => {
             format!("{name}{}", if *nullable { "?" } else { "" })
         }
         LibraryType::Function {
@@ -721,6 +721,7 @@ fn a_public_class_has_the_members_of_its_hidden_superclasses() {
     let parameter = LibraryType::TypeParameter {
         name: Name::new("T"),
         nullable: false,
+        definite: false,
     };
     let mut base = library_class(
         "Base",

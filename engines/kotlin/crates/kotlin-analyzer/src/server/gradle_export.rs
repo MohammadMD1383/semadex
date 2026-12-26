@@ -81,6 +81,9 @@ const EXPORT_ARGUMENTS: &[&str] = &[
     "--no-configuration-cache",
     "-Dorg.gradle.isolated-projects=false",
     "-Dorg.gradle.unsafe.isolated-projects=false",
+    // semadex: a daemon this starts would stay for three hours, with a
+    // gigabyte of memory, for nothing. One that already runs is used as it is.
+    "-Dorg.gradle.daemon.idletimeout=20000",
 ];
 
 /// Runs the export (the build's wrapper, else `gradle` on the PATH) and

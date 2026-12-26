@@ -798,6 +798,70 @@ const WORKSPACE_DIAGNOSTICS_AUTO_LIMIT: usize = 3000;
 
 /// `workspace/diagnostic`：整个工程里的错误和警告（提示级别的不算），供客户端的问题列表使用。
 /// 和上次结果相同的文件只回 `unchanged`。
+/// semadex: the diagnostics of `files`, in their order, worked out by up to four threads.
+fn diagnostics_of_all(
+    snap: &Snapshot,
+    files: Vec<FileId>,
+    config: &ide::DiagnosticsConfig,
+) -> anyhow::Result<Vec<(FileId, Vec<ide::Diagnostic>)>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |threads| threads.get())
+        .min(4)
+        .min(files.len());
+    let next = AtomicUsize::new(0);
+    let (lang, files) = (snap.lang, &files[..]);
+    let work = |analysis: ide::Analysis| {
+        base_db::set_lang(lang);
+        let mut found = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file_id) = files.get(at) else {
+                return Ok(found);
+            };
+            match analysis.diagnostics(*file_id, config) {
+                Ok(diagnostics) => found.push((at, diagnostics)),
+                Err(cancelled) => {
+                    // The others stop too: what they find isn't asked for any more.
+                    next.store(files.len(), Ordering::Relaxed);
+                    return Err(cancelled);
+                }
+            }
+        }
+    };
+    let mut found = std::thread::scope(|scope| {
+        let work = &work;
+        let helpers: Vec<_> = (1..threads)
+            .map_while(|number| {
+                let analysis = snap.analysis.clone();
+                std::thread::Builder::new()
+                    .name(format!("ja-check-{number}"))
+                    // As the pool's: inference may recurse deeply.
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || work(analysis))
+                    .ok()
+            })
+            .collect();
+        let mut found = work(snap.analysis.clone());
+        for helper in helpers {
+            let helped = helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            found = found.and_then(|mut found| {
+                found.extend(helped?);
+                Ok(found)
+            });
+        }
+        found
+    })?;
+    found.sort_by_key(|(at, _)| *at);
+    Ok(found
+        .into_iter()
+        .map(|(at, diagnostics)| (files[at], diagnostics))
+        .collect())
+}
+
 pub fn workspace_diagnostic(
     snap: Snapshot,
     params: lsp::WorkspaceDiagnosticParams,
@@ -834,11 +898,11 @@ pub fn workspace_diagnostic(
         .collect();
     let config = snap.config.diagnostics();
     let mut items = Vec::new();
-    for file_id in files {
+    for (file_id, diagnostics) in diagnostics_of_all(&snap, files, &config)? {
         let Some(url) = snap.url(file_id) else {
             continue;
         };
-        let mut diagnostics = snap.analysis.diagnostics(file_id, &config)?;
+        let mut diagnostics = diagnostics;
         if let Ok(path) = url.to_file_path() {
             snap.gaps.leave_out(&path, &mut diagnostics);
         }

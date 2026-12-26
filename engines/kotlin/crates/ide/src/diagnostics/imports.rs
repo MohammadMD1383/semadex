@@ -150,12 +150,20 @@ fn missing_names(
         if matches!(unresolved.site, NameSite::Package) && !complete {
             continue;
         }
+        // semadex: what runs a script gives it more names (`args`).
+        if matches!(unresolved.site, NameSite::Scope) && hir::is_script(parse) {
+            continue;
+        }
         let wanted = match &unresolved.site {
             NameSite::Scope => Wanted::Value,
             NameSite::Member(receiver) => Wanted::Extension(receiver.clone()),
             NameSite::Static(_) | NameSite::Package | NameSite::Constructor => Wanted::Inside,
         };
         missing.push((unresolved.range, unresolved.name, wanted));
+    }
+    // semadex: what runs a script (Gradle: `Test`, `JavaCompile`) imports for it.
+    if hir::is_script(parse) {
+        return missing;
     }
     let local_type_names = local_type_names(parse);
     for user_type in syntax::descendants(parse.root()).filter(|node| node.kind() == "user_type") {
@@ -168,7 +176,9 @@ fn missing_names(
             [first, ..] => {
                 let path_of = |count: usize| {
                     let names = segments[..count].iter();
-                    Path::new(names.map(|segment| Name::new(parse.text_of(*segment))))
+                    Path::new(
+                        names.map(|segment| Name::new(parse.text_of(*segment).trim_matches('`'))),
+                    )
                 };
                 let names_class = |count: usize| {
                     !matches!(
@@ -191,7 +201,7 @@ fn missing_names(
                         if !names_class(n - 1) && !complete {
                             continue;
                         }
-                        let name = Name::new(parse.text_of(segments[n - 1]));
+                        let name = Name::new(parse.text_of(segments[n - 1]).trim_matches('`'));
                         missing.push((TextRange::of(segments[n - 1]), name, Wanted::Inside));
                         continue;
                     }
@@ -199,7 +209,7 @@ fn missing_names(
             }
             [] => continue,
         };
-        let name = Name::new(parse.text_of(only));
+        let name = Name::new(parse.text_of(only).trim_matches('`'));
         if local_type_names.contains(&name) {
             continue;
         }
@@ -259,6 +269,14 @@ fn broken_imports(db: &RootDatabase, file: SourceFile, parse: &Parse) -> Vec<Dia
         .filter_map(|(header, import)| {
             let path = named_children(*header).find(|child| child.kind() == "identifier")?;
             let segments = import.path.segments();
+            // Common code may use what only other platforms have
+            // (`kotlin.js.JsName`), which the JVM's library leaves out.
+            if let [kotlin, platform, ..] = segments
+                && kotlin.as_str() == "kotlin"
+                && matches!(platform.as_str(), "js" | "native" | "wasm")
+            {
+                return None;
+            }
             let known = (1..segments.len()).rev().find(|count| {
                 let start = Path::new(segments[..*count].iter().copied());
                 hir::resolve_import_path(db, file, &start) != Resolution::Unresolved
@@ -303,7 +321,7 @@ fn local_type_names(parse: &Parse) -> FxHashSet<Name> {
             )
         })
         .filter_map(|node| named_children(node).find(|child| child.kind() == "type_identifier"))
-        .map(|name| Name::new(parse.text_of(name)))
+        .map(|name| Name::new(parse.text_of(name).trim_matches('`')))
         .collect()
 }
 

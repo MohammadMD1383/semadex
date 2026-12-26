@@ -977,6 +977,40 @@ pub fn resolve_call(
         }
     }
 
+    // semadex: a parameter whose class is in a library that is missing takes any argument. Such a
+    // candidate doesn't win over one that is known to fit: `assertThat(Optional)` of Guava over
+    // `assertThat(Boolean)`. Where it could be the one meant, the result is unknown.
+    let guessed = |s: &Scored| {
+        let of_unknown = |arg: &Arg, idx: usize| {
+            matches!(arg, Arg::Ty(_)) && matches!(raw_param(&s.call, idx), Ty::Unknown)
+        };
+        args.iter()
+            .enumerate()
+            .any(|(idx, arg)| of_unknown(arg, idx))
+    };
+    let is_guess: Vec<bool> = scored.iter().map(guessed).collect();
+    let mut unsure = false;
+    if is_guess.contains(&true) && is_guess.contains(&false) {
+        let never_fits = |s: &Scored| {
+            args.iter().enumerate().any(|(idx, arg)| {
+                matches!(arg, Arg::Ty(Ty::Primitive(_) | Ty::Array(_)))
+                    && matches!(raw_param(&s.call, idx), Ty::Unknown)
+            })
+        };
+        let certain = scored
+            .iter()
+            .zip(&is_guess)
+            .filter(|(_, guess)| !**guess)
+            .map(|(s, _)| s.phase)
+            .min();
+        unsure = scored
+            .iter()
+            .zip(&is_guess)
+            .any(|(s, guess)| *guess && !never_fits(s) && Some(s.phase) <= certain);
+        let mut guesses = is_guess.iter();
+        scored.retain(|_| guesses.next() == Some(&false));
+    }
+
     let best_phase = scored.iter().map(|s| s.phase).min();
     if let Some(best_phase) = best_phase {
         let in_phase: Vec<&Scored> = scored.iter().filter(|s| s.phase == best_phase).collect();
@@ -988,6 +1022,14 @@ pub fn resolve_call(
             })
         });
         return Some(match most_specific {
+            Some(best) if unsure => {
+                let mut call = best.call.clone();
+                let mut sig = (*call.sig).clone();
+                sig.ret = Ty::Unknown;
+                call.sig = Arc::new(sig);
+                call.tentative = true;
+                call
+            }
             Some(best) => best.call.clone(),
             None => {
                 let mut call = in_phase[0].call.clone();
@@ -1352,7 +1394,8 @@ fn method_ref_applicable(
             params_ok
                 && (fn_ret == Ty::Void
                     || lower_bounded_ret && *ret != Ty::Void
-                    || fits(ret, &fn_ret, allow_boxing))
+                    // semadex: `task::run`, which gives nothing, is no `Callable`
+                    || *ret != Ty::Void && fits(ret, &fn_ret, allow_boxing))
         })
 }
 
@@ -1533,10 +1576,22 @@ fn varargs_more_specific(
     b: &Scored,
     args: &[Arg],
 ) -> Option<bool> {
-    if !a.call.varargs_expanded || !b.call.varargs_expanded || is_generic(a) || is_generic(b) {
+    if !a.call.varargs_expanded || !b.call.varargs_expanded {
         return None;
     }
     let k = args.len();
+    // semadex: generic ones are compared as declared (`Box(T...)` and `Box(Latch, T...)`).
+    if is_generic(a) || is_generic(b) {
+        let clear = |s: &Scored| (0..=k).all(|i| !s.call.formal_param_ty(i).contains_unknown());
+        if !clear(a) || !clear(b) {
+            return None;
+        }
+        let wins = |from: &Scored, to: &Scored| {
+            let n = k + usize::from(to.call.sig.params.len() == k + 1);
+            declared_more_specific_in(db, platform, from, to, n, &fresh_params(db, from, to))
+        };
+        return Some(wins(a, b) && !wins(b, a));
+    }
     let clear = |ty: Ty| !ty.contains_unknown() && !mentions_type_param(&ty);
     if !(0..=k).all(|i| clear(a.call.param_ty(i)) && clear(b.call.param_ty(i))) {
         return None;
@@ -1547,6 +1602,25 @@ fn varargs_more_specific(
                 || is_subtype(db, platform, &from.call.param_ty(k), &to.call.param_ty(k)))
     };
     Some(subtype(a, b) && !subtype(b, a))
+}
+
+/// semadex: what the type parameters of a class are called in its constructor `from` while they
+/// are inferred for its constructor `to`: the same names mean something else in each.
+fn fresh_params(db: &dyn Db, from: &Scored, to: &Scored) -> Subst {
+    let mut fresh = Subst::empty();
+    for &owner in &from.call.inference.owners {
+        if !to.call.inference.owners.contains(&owner) {
+            continue;
+        }
+        for idx in 0..n_type_params_of(db, owner, &from.call.sig) {
+            let renamed = TypeParamId {
+                owner,
+                idx: idx + 1000,
+            };
+            fresh.set(TypeParamId { owner, idx }, Ty::TypeParam(renamed));
+        }
+    }
+    fresh
 }
 
 /// 候选按泛型方法看待：方法自己有类型参数，或者是菱形构造器、声明的形参里用到了被构造类的
@@ -1582,9 +1656,51 @@ fn declared_more_specific(
     a: &Scored,
     b: &Scored,
 ) -> bool {
-    let n = a.params.len();
-    let a_formals: Vec<Ty> = (0..n).map(|i| a.call.formal_param_ty(i)).collect();
-    let b_formals: Vec<Ty> = (0..n).map(|i| b.call.formal_param_ty(i)).collect();
+    declared_more_specific_in(db, platform, a, b, a.params.len(), &Subst::empty())
+}
+
+/// semadex: the same of the first `n` parameters, a variable one counted as often as it takes,
+/// with `fresh` for the type parameters of `a`.
+fn declared_more_specific_in(
+    db: &dyn Db,
+    platform: hir_def::Platform,
+    a: &Scored,
+    b: &Scored,
+    n: usize,
+    fresh: &Subst,
+) -> bool {
+    let a_formals: Vec<Ty> = (0..n)
+        .map(|i| a.call.formal_param_ty(i).subst(fresh))
+        .collect();
+    let mut b_formals: Vec<Ty> = (0..n).map(|i| b.call.formal_param_ty(i)).collect();
+    // semadex: `T, T, T` take a `Latch`, a `Latch` and a `String` as what these have in common.
+    let is_only_bare = |param: TypeParamId| {
+        b_formals.iter().all(|formal| {
+            *formal == Ty::TypeParam(param) || !formal.mentions_params_where(&|p| p == param)
+        }) && type_param_bounds(db, param).iter().all(
+            |bound| matches!(bound, Ty::Class(class, _) if class.binary_name(db) == "java/lang/Object"),
+        )
+    };
+    let takes_all: Vec<bool> = b_formals
+        .iter()
+        .zip(&a_formals)
+        .map(|(formal, given)| match formal {
+            // A primitive type is no subtype of a class.
+            _ if matches!(given, Ty::Primitive(_)) => false,
+            Ty::TypeParam(param) => {
+                b.call.inference.owners.contains(&param.owner) && is_only_bare(*param)
+            }
+            _ => false,
+        })
+        .collect();
+    let mut a_formals = a_formals;
+    let takes_all_twice = takes_all.iter().filter(|takes| **takes).count() > 1;
+    if takes_all_twice {
+        let mut keep = takes_all.iter();
+        a_formals.retain(|_| !keep.next().unwrap());
+        let mut keep = takes_all.iter();
+        b_formals.retain(|_| !keep.next().unwrap());
+    }
     // 菱形构造时被构造类的类型参数也按实参推断
     let mut inference = Inference::new(b.call.inference.owners.clone());
     for (fb, fa) in b_formals.iter().zip(&a_formals) {

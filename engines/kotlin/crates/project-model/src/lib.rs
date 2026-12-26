@@ -349,15 +349,46 @@ impl ProjectModel {
         ))
     }
 
-    /// semadex: gives files that no build says anything about the standard
-    /// library this user has, or has [`ProjectModel::missing_libraries_note`]
+    /// semadex: gives files that no build says anything about, or whose Gradle
+    /// build can't be exported, the standard library this user has, or has [`ProjectModel::missing_libraries_note`]
     /// say that there is none.
     pub fn find_standard_library(&mut self) {
         self.set_standard_library(|| standard_library::find(&standard_library::Places::of_user()));
     }
 
+    /// semadex: gives a module of Java alone the standard library its Kotlin
+    /// neighbours have. Without one its `Object` isn't their `Any`, and its
+    /// `int` is nothing.
+    pub fn lend_standard_library(&mut self) {
+        let is_standard = |library: &Library| {
+            library
+                .jar
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("kotlin-stdlib-")
+                        .is_some_and(|rest| rest.starts_with(|char: char| char.is_ascii_digit()))
+                })
+        };
+        let found = self
+            .source_sets
+            .iter()
+            .flat_map(|source_set| &source_set.libraries)
+            .find(|library| is_standard(library))
+            .cloned();
+        let Some(found) = found else {
+            return;
+        };
+        for source_set in &mut self.source_sets {
+            if source_set.platform == Platform::Jvm && !source_set.libraries.iter().any(is_standard)
+            {
+                source_set.libraries.push(found.clone());
+            }
+        }
+    }
+
     fn set_standard_library(&mut self, find: impl FnOnce() -> Option<Library>) {
-        let has_build = gradle::is_build(&self.root) || maven::is_build(&self.root);
+        let has_build = maven::is_build(&self.root);
         let is_known = self
             .source_sets
             .iter()

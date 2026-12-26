@@ -585,8 +585,22 @@ impl Subst {
     /// （`B extends FooBuilder<C, B>`）上继承自 `ParentBuilder<C, B>` 的 `B name(..)` 返回的
     /// 仍是 `FooBuilder`。
     pub fn capture_receiver(db: &dyn Db, platform: hir_def::Platform, receiver: &Ty) -> Ty {
-        let Ty::Class(class, args) = receiver else {
-            return receiver.clone();
+        let (class, args) = match receiver {
+            Ty::Class(class, args) => (class, args),
+            // semadex: what a chain of `S self()` calls gives is a captured variable each time:
+            // its bound has type arguments to capture as well.
+            Ty::Wildcard(Wildcard::Capture { upper, .. } | Wildcard::Extends(upper)) => {
+                return Subst::capture_receiver(db, platform, upper);
+            }
+            Ty::Intersection(parts) => {
+                return Ty::Intersection(
+                    parts
+                        .iter()
+                        .map(|part| Subst::capture_receiver(db, platform, part))
+                        .collect(),
+                );
+            }
+            _ => return receiver.clone(),
         };
         if !args.iter().any(Ty::is_wildcard) {
             return receiver.clone();

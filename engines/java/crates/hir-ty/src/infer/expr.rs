@@ -307,6 +307,50 @@ fn method_ref_target<'a>(
             };
         }
     }
+    // semadex: one whose type parameters can't be what the function type gives them doesn't
+    // apply: `<T extends Runnable> that(T)` for a `Throwable`, `<E> that(E)` as `A::<String> that`
+    // for an `Iterable`. As declared, a type parameter takes anything.
+    if applicable.len() > 1 {
+        let explicit = variable_arity.explicit_type_args;
+        let can_apply = |(candidate, formals): &(&MethodCandidate, Vec<Ty>)| {
+            let owner = GenericOwner::Method(candidate.id);
+            let n_type_params = method_sig(db, candidate.id).n_type_params as usize;
+            if n_type_params == 0 || !formals.iter().any(|f| f.mentions_params_of(owner)) {
+                return true;
+            }
+            let actuals = &params[params.len() - formals.len()..];
+            if explicit.is_empty() {
+                return infer_method_ref_formals(
+                    db,
+                    platform,
+                    candidate,
+                    formals,
+                    actuals,
+                    &variable_arity,
+                )
+                .is_some();
+            }
+            let mut written = Subst::empty();
+            for (idx, ty) in explicit.iter().enumerate() {
+                let idx = idx as u32;
+                written.set(hir_def::TypeParamId { owner, idx }, ty.clone());
+            }
+            explicit.len() == n_type_params
+                && actuals.iter().zip(formals).all(|(actual, formal)| {
+                    match formal.subst(&written) {
+                        Ty::TypeParam(param) => match actual {
+                            Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_) => false,
+                            Ty::TypeParam(given) => *given == param,
+                            _ => true,
+                        },
+                        formal => loose(actual, &formal),
+                    }
+                })
+        };
+        if applicable.iter().any(|entry| can_apply(entry)) {
+            applicable.retain(|entry| can_apply(entry));
+        }
+    }
     // 形参完全确定时才敢说"歧义"：未知类型和类型变量和什么都相容
     let certain = params
         .iter()
@@ -360,10 +404,22 @@ fn method_ref_target<'a>(
             );
             overrides || (!a_generic && b_generic)
         };
+    // semadex: two generic ones are compared as declared: `<T extends Throwable> that(T)` is
+    // more specific than `<T> that(T)`.
+    let is_generic = |candidate: &MethodCandidate| method_sig(db, candidate.id).n_type_params > 0;
+    let takes = |b: &MethodCandidate, b_formals: &[Ty], a_formals: &[Ty]| {
+        a_formals.len() == b_formals.len()
+            && infer_method_ref_formals(db, platform, b, b_formals, a_formals, &variable_arity)
+                .is_some_and(|b| a_formals.iter().zip(&b).all(|(x, y)| strict(x, y)))
+    };
     let unique = applicable.iter().find(|(candidate, formals)| {
         let a = adapted(candidate, formals);
         applicable.iter().all(|(other, other_formals)| {
             candidate.id == other.id
+                || (is_generic(candidate)
+                    && is_generic(other)
+                    && takes(other, other_formals, formals)
+                    && !takes(candidate, formals, other_formals))
                 || strictly_more_specific(candidate, &a, other, &adapted(other, other_formals))
         })
     });
@@ -2591,7 +2647,12 @@ impl InferCtx<'_> {
                 let can_report = self.can_report_missing_member(&ty)
                     || matches!(&ty, Ty::Class(class, _)
                         if !ty.contains_unknown() && self.can_report_missing_field(*class, &name));
-                if can_report {
+                let is_guess = name_ref
+                    .syntax()
+                    .parent()
+                    .and_then(|access| access.first_child())
+                    .is_some_and(|from| self.guessed_receivers.contains(&from.text_range()));
+                if can_report && !is_guess {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2671,7 +2732,7 @@ impl InferCtx<'_> {
     // ---- 诊断的前提条件 ----
 
     /// 类及其所有祖先的声明父类型是否都解析成功。
-    fn hierarchy_is_resolved(&self, class: ClassId) -> bool {
+    pub(super) fn hierarchy_is_resolved(&self, class: ClassId) -> bool {
         hierarchy_resolved(self.db, base_db::workspace(self.db), class)
     }
 
@@ -2861,14 +2922,17 @@ impl InferCtx<'_> {
             outer = self.outer_class(class);
         }
         // 有解析不了的 static import 时，名字可能就来自它
-        self.file_scope.static_imports().all(|import| {
-            let class_path = if import.is_on_demand {
-                &import.segments[..]
-            } else {
-                &import.segments[..import.segments.len().saturating_sub(1)]
-            };
-            resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
-                .is_some()
+        // semadex: asked for every unqualified name, and the same in the whole body.
+        *self.static_imports_resolve.get_or_init(|| {
+            self.file_scope.static_imports().all(|import| {
+                let class_path = if import.is_on_demand {
+                    &import.segments[..]
+                } else {
+                    &import.segments[..import.segments.len().saturating_sub(1)]
+                };
+                resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
+                    .is_some()
+            })
         })
     }
 
@@ -3087,7 +3151,13 @@ impl InferCtx<'_> {
                 Some(ty) => self.can_report_missing_method(ty, &name),
                 None => self.can_report_unqualified(true),
             };
-            if can_report {
+            // semadex: Kotlin adds the module to the names of `internal` members, which the stubs
+            // of its classes leave out: `getFactories$moshi()`.
+            let is_guess = receiver_expr.as_ref().is_some_and(|receiver| {
+                self.guessed_receivers
+                    .contains(&receiver.syntax().text_range())
+            });
+            if can_report && !is_guess && !name.contains('$') {
                 let receiver = receiver_ty.map(|ty| ty.display(db));
                 self.diagnostic(
                     name_range,
@@ -3263,6 +3333,20 @@ impl InferCtx<'_> {
                         if receiver && standalone.contains_unknown() {
                             if let Some(by_bounds) = resolved.return_ty_by_bounds(db, self.platform)
                             {
+                                // semadex: an argument whose type isn't known would have said
+                                // what it is (`subscribeWith(new Missing()).await()`).
+                                let is_guess = (0..constraining.len()).any(|idx| {
+                                    resolved
+                                        .formal_param_ty(idx)
+                                        .mentions_params_where(&|param| {
+                                            param.owner == GenericOwner::Method(resolved.method)
+                                                && !resolved.inference.bindings.contains(param)
+                                        })
+                                });
+                                if is_guess {
+                                    let range = call.syntax().text_range();
+                                    self.guessed_receivers.insert(range);
+                                }
                                 return by_bounds;
                             }
                         }
@@ -4050,6 +4134,37 @@ impl InferCtx<'_> {
         candidate.subst.extend(bindings);
     }
 
+    /// semadex: the method `expr` calls.
+    fn called_method(&self, expr: &ast::Expr) -> Option<MethodId> {
+        let ast::Expr::MethodCall(call) = expr else {
+            return None;
+        };
+        let name = call.name_ref()?.syntax().text_range();
+        match self.result.resolution(name) {
+            Some(Resolution::Method(method)) => Some(*method),
+            _ => None,
+        }
+    }
+
+    /// semadex: whether what `expr` calls returns something with type variables of its own.
+    fn returns_own_type_params(&self, expr: &ast::Expr) -> bool {
+        self.called_method(expr).is_some_and(|method| {
+            method_sig(self.db, method)
+                .ret
+                .mentions_params_of(GenericOwner::Method(method))
+        })
+    }
+
+    /// semadex: whether `expr` calls a method that returns a type variable of its own which
+    /// none of its parameters mentions.
+    fn returns_what_is_asked(&self, expr: &ast::Expr) -> bool {
+        self.called_method(expr).is_some_and(|method| {
+            let sig = method_sig(self.db, method);
+            matches!(sig.ret, Ty::TypeParam(param) if param.owner == GenericOwner::Method(method)
+                && !sig.params.iter().any(|formal| formal.mentions_params_where(&|p| p == param)))
+        })
+    }
+
     /// 重载决议 + 实参推断。lambda 和方法引用延后到选定方法之后，以形参类型为目标类型来推断。
     #[allow(clippy::too_many_arguments)]
     fn finish_call(
@@ -4135,6 +4250,35 @@ impl InferCtx<'_> {
                 )
             });
 
+        // semadex: an argument that takes its type from the parameter (`List.of(A.class)`) says
+        // nothing of itself. Where none of several overloads took it as it is alone, the others
+        // tell which one is meant: `select(List<String>, String)`, `select(List<Class<?>>, Class<?>)`.
+        let mut alone = None;
+        if candidates.len() > 1 && resolved.as_ref().is_some_and(|call| !call.applicable) {
+            let mut loose = args.clone();
+            for (arg, expr) in loose.iter_mut().zip(&arg_exprs) {
+                let Arg::Ty(Ty::Class(class, of)) = &*arg else {
+                    continue;
+                };
+                let is_poly = self.returns_own_type_params(expr) || is_diamond_new_expr(expr);
+                if !of.is_empty() && is_poly && is_retargetable(expr) {
+                    let of = vec![Ty::Unknown; of.len()];
+                    *arg = Arg::Ty(Ty::class_with_args(*class, of));
+                }
+            }
+            let meant = resolve_call(
+                db,
+                self.platform,
+                &candidates,
+                &loose,
+                explicit_type_args,
+                extra_owners,
+            );
+            if let Some(call) = meant.filter(|call| call.applicable) {
+                alone = resolved.replace(call);
+            }
+        }
+
         // 形参类型完全确定的非泛型调用：嵌套的泛型调用 / 菱形构造也是多态表达式，按形参类型
         // 重新推断一遍（`take(List.of(new Box<>(1)))`），否则会用不带目标类型推出来的结果
         // 误报实参不匹配。只在形参类型不含待推断变量时做，不改动重载决议的信息。
@@ -4143,6 +4287,7 @@ impl InferCtx<'_> {
                 && extra_owners.is_empty()
                 && !call.varargs_expanded
                 && !raw_receiver
+                && !(call.applicable && call.tentative)
             {
                 let mut refined = args.clone();
                 let mut changed = false;
@@ -4169,6 +4314,13 @@ impl InferCtx<'_> {
                                 && !crate::subtype::involves_raw(db, first)
                                 && is_subtype(db, self.platform, first, &formal)
                     ) {
+                        continue;
+                    }
+                    // semadex: `methods.add(mock())` of a `List<? extends Method>`: `mock()` is
+                    // whatever is asked for, also what the wildcard stands for.
+                    if matches!(formal, Ty::Wildcard(_)) && self.returns_what_is_asked(arg) {
+                        refined[idx] = Arg::Ty(Ty::Unknown);
+                        changed = true;
                         continue;
                     }
                     let with_lambda = contains_lambda(arg);
@@ -4198,6 +4350,9 @@ impl InferCtx<'_> {
                     );
                 }
             }
+        }
+        if alone.is_some() && resolved.as_ref().is_some_and(|call| !call.applicable) {
+            resolved = alone;
         }
         // When this call is inapplicable, a generic method invocation argument still gets
         // one more try: it is a poly expression, javac infers it together with this call
@@ -4998,6 +5153,10 @@ impl InferCtx<'_> {
             if expected.is_some_and(|expected| expected.mentions_params_where(&|p| p == param)) {
                 continue;
             }
+            // semadex: `Stream<Function<A, B>>` where the library of `Function` is missing
+            if expected.is_some_and(|expected| expected.contains_unknown()) {
+                continue;
+            }
             if let Some(expected) = expected {
                 // 按完整的目标类型试一次：`? extends X` 虽然只给上界，也可能让 X 成为
                 // lambda 的目标（`List<? extends Runnable> l = List.of(() -> {});` 合法）。
@@ -5545,6 +5704,13 @@ impl InferCtx<'_> {
         let args: Vec<ast::Expr> = args.args().collect();
         let n_params = sig.params.len();
         let mut subst = Subst::empty();
+        // semadex: what the type parameters were taken for.
+        let mut taken = Subst::empty();
+        for (actual, formal) in actual.iter().zip(formal.iter()) {
+            if let Ty::TypeParam(param) = formal {
+                taken.set(*param, actual.clone());
+            }
+        }
         for ((actual, formal), wanted) in actual.iter().zip(formal.iter()).zip(target_args.iter()) {
             let wanted = match wanted {
                 Ty::Wildcard(Wildcard::Extends(bound)) => {
@@ -5586,7 +5752,14 @@ impl InferCtx<'_> {
                 if declared == Ty::TypeParam(param) {
                     self.poly_call_adapt(arg, arg_ty, wanted, depth + 1)?;
                 } else if declared.mentions_params_where(&|p| p == param) {
-                    return None;
+                    // semadex: `mapOf(entry("a", 1))` for a `Map<String, Object>`.
+                    let mut asked = taken.clone();
+                    asked.set(param, wanted.clone());
+                    let asked = declared.subst(&asked);
+                    if asked.mentions_params_of(owner) {
+                        return None;
+                    }
+                    self.poly_call_adapt(arg, arg_ty, &asked, depth + 1)?;
                 }
             }
             // When the same type parameter is unsatisfied at several positions, the values
@@ -5966,7 +6139,7 @@ impl InferCtx<'_> {
         let args_simple = args.iter().zip(arg_exprs).all(|(arg, expr)| match arg {
             Arg::Ty(ty) => {
                 self.is_simple_ty(ty)
-                    || matches!(ty, Ty::Class(..))
+                    || matches!(ty, Ty::Class(class, _) if self.hierarchy_is_resolved(*class))
                         && !ty.contains_unknown()
                         && has_declared_type(expr)
             }
@@ -8728,7 +8901,11 @@ impl InferCtx<'_> {
                                 &Ty::INT,
                             );
                         let result_ok = *fn_ret == Ty::Void
-                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret);
+                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret)
+                            // semadex: a missing library may make it one
+                            || receiver
+                                .as_class()
+                                .is_some_and(|class| !self.hierarchy_is_resolved(class));
                         if !index_ok {
                             self.diagnostic(
                                 range,
@@ -8828,7 +9005,11 @@ impl InferCtx<'_> {
                         );
                     } else if let Some((_, fn_ret)) = &functional {
                         let result_ok = *fn_ret == Ty::Void
-                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret);
+                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret)
+                            // semadex: a missing library may make it one
+                            || receiver
+                                .as_class()
+                                .is_some_and(|class| !self.hierarchy_is_resolved(class));
                         if !result_ok {
                             self.diagnostic(
                                 range,

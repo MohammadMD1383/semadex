@@ -659,12 +659,21 @@ impl RootSetup {
     /// 由 Maven 导入器导入时是它的 POM。
     fn maven_root(&self, root: &Path, options: &LoadOptions) -> Option<maven::MavenRoot> {
         let pom = root.join("pom.xml");
-        (self.config.modules.is_empty() && pom.is_file()).then(|| maven::MavenRoot {
+        (self.config.modules.is_empty() && pom_of(root).is_some()).then(|| maven::MavenRoot {
             pom,
             jdk_version: self.jdk.as_ref().map(|jdk| jdk.java_version.clone()),
             use_cli: options.maven_use_cli,
         })
     }
+}
+
+/// semadex: the `pom.xml` that builds `root`. Next to a Gradle build with a wrapper, and without a
+/// wrapper of its own, it is only there for something else (picocli's says no dependency).
+fn pom_of(root: &Path) -> Option<PathBuf> {
+    let has = |name: &str| root.join(name).is_file();
+    let gradle_builds = gradle::is_gradle_root(root) && has("gradlew") && !has("mvnw");
+    let pom = root.join("pom.xml");
+    (pom.is_file() && !gradle_builds).then_some(pom)
 }
 
 /// `maven` 是 Maven 工程的导入结果，读不了它的 POM 时是 `None`。
@@ -693,7 +702,7 @@ fn load_root(
             ProjectKind::Manual,
             manual_graph(root, &config, &mut messages),
         )
-    } else if pom.is_file() {
+    } else if pom_of(root).is_some() {
         match maven {
             Some(import) => {
                 messages.extend(import.messages);

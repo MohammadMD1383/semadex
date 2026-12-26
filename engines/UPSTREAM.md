@@ -143,6 +143,29 @@ List every change to engine code here, so upstream fixes can still be merged.
   function values, and more values whose type is certain (`type_operations.rs`), what superclass constructors, `this(…)`, `super(…)` and enum entries
   are given (`construct` in `call.rs`), elements of arrays, lists and maps that are assigned (`element_wanted`). `base-db/src/fixture.rs`: more of the small standard library.
 
+- Tried on well-known projects, which compile and so must have no errors (the tests
+  `what_well_known_projects_write_is_right` show each case):
+  - `java/crates/hir-ty/src/{method_resolution,subtype,ty,members,infer}.rs`, `infer/expr.rs`: supertypes of raw
+    types are raw, overloads with classes of missing libraries are unsure, generic arguments, method references
+    and variable arguments pick the overload that javac does, captured variables have their bounds, and what
+    has a supertype in a missing library is not judged. `hir-def/src/resolver.rs`: a missing import doesn't fall
+    back to the package. `ide-diagnostics/src/exceptions.rs`: a guessed overload doesn't say what is thrown.
+  - `java/crates/java-analyzer/src/gaps.rs`: a file that the build doesn't compile has only syntax errors, and
+    methods newer than the JDK found are no errors where the build asks for a newer one.
+  - `java/crates/project-model/src/{gradle,lib}.rs`: dependencies that Gradle couldn't download, the Android SDK.
+  - `kotlin/crates/hir-ty/src/infer/`: guards of a `when`, `provideDelegate`, classes declared in functions, function
+    types called with their receiver, protected members that give way to extensions, `x is A || x is B`,
+    and names under a receiver that isn't known (`uncertain_names`). `members.rs`: accessors of Java records,
+    bounds of bounds, an `expect` class seen as its `actual`. `T & Any` is a nullability of its own
+    (`ty.rs`, `classfile`, `hir-def`). `rules/`: members of external classes.
+  - `kotlin/crates/hir-def/src/{resolver,expect_actual}.rs`: Kotlin's own `List`, `String` and the like win over
+    `import java.util.*`; of the source sets above, the nearest `expect` counts.
+  - `kotlin/crates/project-model/src/{lib,convention}.rs`: without an export from Gradle a local standard library is used.
+- `kotlin/crates/hir-ty/src/infer/call.rs` (`value_before_reference`): the bare name in `name::function` can be a value, so a
+  rename and a search for usages see it.
+- `java/crates/java-analyzer/src/handlers.rs` (`diagnostics_of_all`): the check of a whole project uses up to four threads.
+- `kotlin/crates/syntax/src/lib.rs`: an arrow or `while` on a line of its own, and a comment between a class and
+  its constructor, are parsed.
 - `kotlin/crates/syntax/src/lib.rs`: declarations that follow a `}` on the same line are parsed.
 - `kotlin/crates/project-model/src/{standard_library,convention,lib}.rs`: a folder of Kotlin files without a build is read
   as one source set, with the standard library of an installed `kotlinc` or the newest one Gradle or

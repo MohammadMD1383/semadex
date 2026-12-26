@@ -25,7 +25,8 @@ level more than one candidate is an ambiguity (the answer is `Unknown`):
 3. nested classifiers of enclosing classes and of their supertypes;
 4. explicit imports (`import a.b.C`, `import a.b.C as D`);
 5. the file's own package;
-6. star imports (`import a.b.*`);
+6. star imports (`import a.b.*`; a Java class that Kotlin has a type for
+   doesn't come through one: `List` stays Kotlin's under `import java.util.*`);
 7. Kotlin's default imports: `kotlin.*`, `kotlin.annotation.*`,
    `kotlin.collections.*`, `kotlin.comparisons.*`, `kotlin.io.*`,
    `kotlin.ranges.*`, `kotlin.sequences.*`, `kotlin.text.*`;
@@ -69,6 +70,13 @@ type arguments substituted. Kotlin sees some Java types through *mapped types*
 `kotlin.String`, number boxes ↔ `kotlin.Int` etc.): their members are
 Kotlin's view, not the Java class's. Members of `Any` (`equals`, `hashCode`,
 `toString`) belong to every class.
+
+A Java record's components are properties and functions (`point.left`,
+`point.left()`). A protected member seen from a class that doesn't inherit it
+gives way to an extension of its name. An extension isn't chosen for a class
+of which a supertype wasn't found, unless it certainly fits: another may.
+A type parameter has the members of its bounds' bounds (`<N : Node, T : N>`).
+A delegate's `provideDelegate` is asked before its `getValue`.
 
 ## Local declarations
 

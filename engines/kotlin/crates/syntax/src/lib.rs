@@ -76,7 +76,10 @@ pub fn parse(text: Arc<str>, language: Language) -> Parse {
         .expect("the bundled grammar matches the tree-sitter version");
     let parsed_text = match language {
         Language::Kotlin => {
-            with_separated_declarations(without_leading_parentheses(soft_keywords_as_names(&text)))
+            let text = without_leading_parentheses(soft_keywords_as_names(&text));
+            with_separated_declarations(with_joined_constructors(with_joined_loops(
+                with_joined_arrows(text),
+            )))
         }
         Language::Java => std::borrow::Cow::Borrowed(&*text),
     };
@@ -184,6 +187,147 @@ fn with_separated_declarations(text: std::borrow::Cow<'_, str>) -> std::borrow::
         replaced.replace_range(at..at + 1, ";");
     }
     std::borrow::Cow::Owned(replaced)
+}
+
+/// semadex: `text` with a space for the line break before a `->`, which the
+/// grammar takes for the end of a statement (`{ kmFunction` `->`).
+fn with_joined_arrows(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let mut found = Vec::new();
+    for (arrow, _) in text.match_indices("->") {
+        let before = &text[..arrow];
+        let line = before.trim_end();
+        let in_comment = line[line.rfind('\n').map_or(0, |at| at + 1)..].contains("//");
+        if !in_comment {
+            let gap = &before[line.len()..];
+            let breaks = gap.match_indices(['\n', '\r']);
+            found.extend(breaks.map(|(at, _)| line.len() + at));
+        }
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, " ");
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
+/// semadex: `text` with spaces for the line breaks between `for (…)` and its
+/// body, which the grammar takes for the end of a loop inside another one:
+/// `for (y in 0..h)` `for (x in 0..w)` `set(x, y)`, each on its own line.
+fn with_joined_loops(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let is_name_char = |char: char| char.is_alphanumeric() || char == '_' || char == '`';
+    let mut found = Vec::new();
+    // Where a `while` belongs to the loop before it and isn't a `do`'s.
+    let mut body = None;
+    for (start, keyword) in text
+        .match_indices("for")
+        .chain(text.match_indices("while"))
+        .collect::<std::collections::BTreeMap<_, _>>()
+    {
+        let is_nested = body == Some(start);
+        if (keyword == "while" && !is_nested)
+            || text[..start].chars().next_back().is_some_and(is_name_char)
+        {
+            continue;
+        }
+        let line = text[..start].rfind('\n').map_or(0, |at| at + 1);
+        if text[line..start].contains("//") {
+            continue;
+        }
+        let after = &text[start + keyword.len()..];
+        let header = after.trim_start_matches([' ', '\t']);
+        let Some(length) = parenthesized_length(header) else {
+            continue;
+        };
+        let end = text.len() - header.len() + length;
+        let rest = &text[end..];
+        let gap = &rest[..rest.len() - rest.trim_start().len()];
+        body = Some(end + gap.len());
+        let breaks = gap.match_indices(['\n', '\r']);
+        found.extend(breaks.map(|(at, _)| end + at));
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, " ");
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
+/// semadex: `text` with spaces for the line breaks between a class's name and
+/// its primary constructor where a comment is between them, which the grammar
+/// takes for the end of the class.
+fn with_joined_constructors(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let mut found = Vec::new();
+    for (start, _) in text.match_indices("constructor") {
+        let before = &text[..start];
+        let mut header = before.trim_end();
+        let mut comments = 0;
+        while let Some(comment) = header.strip_suffix("*/") {
+            let Some(opening) = comment.rfind("/*") else {
+                break;
+            };
+            header = comment[..opening].trim_end();
+            comments += 1;
+        }
+        let line = &header[header.rfind('\n').map_or(0, |at| at + 1)..];
+        let names_class = {
+            let mut words = line.split_whitespace().skip_while(|word| *word != "class");
+            words.next().is_some()
+                && words.next().is_some_and(|name| {
+                    name.chars()
+                        .all(|char| char.is_alphanumeric() || "_`<,>".contains(char))
+                })
+        };
+        let is_whole = !line.contains(['(', ':', '{', '/']);
+        if comments > 0 && names_class && is_whole {
+            let breaks = before[header.len()..].match_indices(['\n', '\r']);
+            found.extend(breaks.map(|(at, _)| header.len() + at));
+        }
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, " ");
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
+/// The length of the `(…)` that `text` starts with.
+fn parenthesized_length(text: &str) -> Option<usize> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (at, char) in text.char_indices() {
+        if let Some(open) = quote {
+            if char == open && !escaped {
+                quote = None;
+            }
+            escaped = char == '\\' && !escaped;
+            continue;
+        }
+        match char {
+            '"' | '\'' => quote = Some(char),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// semadex: `text` with spaces for the parentheses of `(name) infix …` where a statement
@@ -541,6 +685,46 @@ mod tests {
             .filter(|node| node.kind() == "secondary_constructor")
             .count();
         assert_eq!(constructors, 2);
+    }
+
+    #[test]
+    fn an_arrow_may_be_on_the_next_line() {
+        let parse = parse(
+            Arc::from("fun f(l: List<Int>) = l.map { some\n    ->\n    some\n}\n"),
+            Language::Kotlin,
+        );
+        assert_eq!(parse.errors(), []);
+        assert!(parse.debug_tree().contains("lambda_parameters"));
+    }
+
+    #[test]
+    fn a_loop_in_a_loop_has_its_body_on_the_next_line() {
+        let text = "fun f(h: Int) {\n    for (y in 0..h)\n        for (x in 0..h)\n            set(x, y)\n    \
+                    for (y in 0..h) // each\n        while (true)\n            set(y, y)\n}\n";
+        let parse = parse(Arc::from(text), Language::Kotlin);
+        assert_eq!(parse.errors(), []);
+        assert_eq!(parse.text(), text);
+        let tree = parse.debug_tree();
+        let depth_of = |kind: &str| {
+            let line = tree.lines().find(|line| line.trim_start() == kind).unwrap();
+            line.len() - kind.len()
+        };
+        assert!(
+            depth_of("call_expression") > depth_of("for_statement") + 4,
+            "{tree}"
+        );
+    }
+
+    #[test]
+    fn a_comment_stands_between_a_class_and_its_constructor() {
+        let text = "class A<T>\n    /** Doc.\n     * More.\n     */\n    constructor(val a: T) {\n    \
+                    fun b() = a\n}\n\nclass B {\n    /* c */\n    constructor(a: Int)\n}\n";
+        let parse = parse(Arc::from(text), Language::Kotlin);
+        assert_eq!(parse.errors(), []);
+        assert_eq!(parse.text(), text);
+        let tree = parse.debug_tree();
+        assert_eq!(tree.matches("primary_constructor").count(), 1, "{tree}");
+        assert_eq!(tree.matches("secondary_constructor").count(), 1, "{tree}");
     }
 
     #[test]

@@ -266,9 +266,11 @@ impl Types<'_> {
             == "kotlin.collections";
         let getter_by_property = java_getter(abstract_member) && {
             let getter_name = self.java_property_name(abstract_member.member.location);
+            let renamed = renamed_built_in(abstract_member.name);
             concrete.iter().any(|candidate| {
                 candidate.shape == property
                     && (candidate.name == abstract_member.name
+                        || renamed == Some(candidate.name.as_str())
                         || getter_name.as_deref() == Some(candidate.name.as_str()))
             })
         };
@@ -414,10 +416,21 @@ fn abstract_names(types: &Types<'_>, hierarchy: &[ClassType]) -> Vec<Name> {
                 && !item.modifiers.contains(Modifiers::STATIC);
             if is_abstract && !names.contains(&item.name) {
                 names.push(item.name);
+                names.extend(renamed_built_in(item.name).and_then(Name::existing));
             }
         }
     }
     names
+}
+
+/// semadex: what Kotlin calls the property of a JDK class that it maps to one
+/// of its own, where the name isn't the method's.
+fn renamed_built_in(method: Name) -> Option<&'static str> {
+    match method.as_str() {
+        "entrySet" => Some("entries"),
+        "keySet" => Some("keys"),
+        _ => None,
+    }
 }
 
 /// Whether a member named `name` may implement one of `abstract_names`:

@@ -169,7 +169,20 @@ fn source_set_folder(path: &Path) -> Option<PathBuf> {
                 .is_some_and(|rest| !rest.starts_with(|next: char| next.is_ascii_lowercase()))
                 && set != *platform
         });
-        return (!other).then_some(folder);
+        if other {
+            return None;
+        }
+        // A multiplatform module's common code and its JVM code are compiled
+        // together: `Okio.kt` in both gives one class.
+        let parent = folder.parent()?;
+        let kind = ["Main", "Test"].into_iter().find(|kind| {
+            set.strip_suffix(kind)
+                .is_some_and(|platform| !platform.is_empty() && !platform.starts_with("android"))
+        });
+        return Some(match kind {
+            Some(kind) if is_multiplatform(path) => parent.join(kind.to_ascii_lowercase()),
+            _ => folder,
+        });
     }
     let module = path.ancestors().skip(1).find(|folder| {
         ["build.gradle.kts", "build.gradle", "pom.xml"]
@@ -182,6 +195,13 @@ fn source_set_folder(path: &Path) -> Option<PathBuf> {
         .filter(|component| matches!(component, Component::Normal(_)))
         .collect();
     Some(module.join("src").join("main"))
+}
+
+/// Whether `path` is below a `src` with `commonMain` in it.
+fn is_multiplatform(path: &Path) -> bool {
+    path.ancestors()
+        .filter(|folder| folder.file_name().is_some_and(|name| name == "src"))
+        .any(|sources| sources.join("commonMain").is_dir())
 }
 
 fn text_of(uri: &str, lines: &[StubLine], kotlin: &str) -> String {

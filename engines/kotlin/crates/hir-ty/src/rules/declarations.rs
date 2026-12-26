@@ -267,7 +267,7 @@ impl Check<'_> {
             return;
         }
         let in_interface = parent.is_some_and(super::is_interface);
-        let needs_body = !function.has_body() && !says(self.text, node, "external");
+        let needs_body = !function.has_body() && !is_external(self.text, node);
         if needs_body && !in_interface {
             found.add(
                 Rule::InvalidDeclaration,
@@ -354,7 +354,10 @@ impl Check<'_> {
                 invalid("A `const val` can only be at the top level or in an object".to_owned());
             } else if !initialized {
                 invalid(format!("Constant `{}` needs a value", item.name));
-            } else if is_known && !self.is_one_of(&ty, &CONSTANT_TYPES) {
+            } else if is_known
+                && !self.types.builtin("String").is_unknown()
+                && !self.is_one_of(&ty, &CONSTANT_TYPES)
+            {
                 invalid(format!(
                     "A constant can't be a `{}`: only primitive types and `String` are allowed",
                     crate::display(self.db, &ty)
@@ -390,7 +393,7 @@ impl Check<'_> {
             || delegated
             || has_accessors
             || property.backing_field().is_some()
-            || says(self.text, node, "external")
+            || is_external(self.text, node)
             || property.receiver().is_some();
         if !has_value && !self.assigned_later(node, item) {
             invalid(format!(
@@ -704,4 +707,12 @@ fn is_plainly_known(ty: &Ty) -> bool {
         Ty::Nothing { .. } => true,
         Ty::Unknown | Ty::Error => false,
     }
+}
+
+/// Whether a declaration or a class around it is written elsewhere:
+/// `external class Dir { fun close() }`.
+fn is_external(text: &str, node: SyntaxNode<'_>) -> bool {
+    std::iter::successors(Some(node), |node| node.parent())
+        .filter(|node| node.kind().ends_with("_declaration"))
+        .any(|node| says(text, node, "external"))
 }

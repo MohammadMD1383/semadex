@@ -101,7 +101,12 @@ impl Inferrer<'_> {
     pub(super) fn narrow(&mut self, narrowings: &[(Narrowed, Ty)]) {
         let implied = self.implied_not_null(narrowings);
         for (subject, ty) in narrowings.iter().chain(implied.iter()) {
-            self.flow.set(*subject, Fact::Known(ty.clone()));
+            let fact = match ty {
+                // semadex: how `join_narrowings` says that it is unsure.
+                Ty::Error => Fact::Unsure,
+                ty => Fact::Known(ty.clone()),
+            };
+            self.flow.set(*subject, fact);
         }
     }
 
@@ -261,9 +266,13 @@ impl Inferrer<'_> {
             else {
                 continue;
             };
-            if let Fact::Known(ty) = self.join_facts(Fact::Known(one), Fact::Known(other)) {
-                joined.push((*subject, ty));
-            }
+            // semadex: an `Int` or a `Long` is a `Number` and a `Comparable`:
+            // what it is can't be said, but not that it is what was declared.
+            let ty = match self.join_facts(Fact::Known(one), Fact::Known(other)) {
+                Fact::Known(ty) => ty,
+                Fact::Unsure => Ty::Error,
+            };
+            joined.push((*subject, ty));
         }
         joined
     }
@@ -276,6 +285,9 @@ impl Inferrer<'_> {
         let (Fact::Known(one), Fact::Known(other)) = (first, second) else {
             return Fact::Unsure;
         };
+        if matches!(one, Ty::Error) || matches!(other, Ty::Error) {
+            return Fact::Unsure;
+        }
         if one == other {
             return Fact::Known(one);
         }
@@ -315,7 +327,7 @@ pub(super) struct LoopFrame {
 /// unknown one, then not null.
 fn widest(first: Nullability, second: Nullability) -> Nullability {
     let rank = |nullability: Nullability| match nullability {
-        Nullability::NotNull => 0,
+        Nullability::NotNull | Nullability::Definite => 0,
         Nullability::Platform => 1,
         Nullability::Nullable => 2,
     };

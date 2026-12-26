@@ -809,6 +809,59 @@ fn workspace_diagnostics_cover_closed_files() {
     client.shutdown();
 }
 
+/// semadex: what the build doesn't compile (a template, GWT's `super` sources) is judged by its
+/// syntax only, and one that isn't Java from its first character isn't judged at all.
+#[test]
+fn a_file_the_build_does_not_compile_has_only_syntax_errors() {
+    let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>a</artifactId>\n  <version>1</version>\n</project>\n";
+    let wrong = "package app;\n\nclass Wrong {\n    int x = \"s\";\n}\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/java/app/Main.java",
+            "package app;\n\nclass Main {}\n",
+        ),
+        ("src/main/java/app/Wrong.java", wrong),
+        ("other/app/Wrong.java", wrong),
+        (
+            "other/app/Broken.java",
+            "package app;\n\nclass Broken {\n    int x = ;\n}\n",
+        ),
+        (
+            "other/app/Template.java",
+            "${header}\npackage ${name};\n\nclass ${type} {}\n",
+        ),
+    ]);
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": { "diagnostic": { "refreshSupport": false } },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let errors = |client: &mut Client, path: &str| {
+        let url = project.url(path);
+        client.open(
+            &url,
+            &std::fs::read_to_string(project.root.join(path)).unwrap(),
+        );
+        let params = json!({ "textDocument": { "uri": url } });
+        let report = client.request_raw("textDocument/diagnostic", params);
+        let items = report["items"].as_array().cloned().unwrap_or_default();
+        items.iter().filter(|item| item["severity"] == 1).count()
+    };
+    let mut found = 0;
+    for () in polling() {
+        found = errors(&mut client, "src/main/java/app/Wrong.java");
+        if found > 0 {
+            break;
+        }
+    }
+    assert_eq!(found, 1);
+    assert_eq!(errors(&mut client, "other/app/Wrong.java"), 0);
+    assert_eq!(errors(&mut client, "other/app/Broken.java"), 1);
+    assert_eq!(errors(&mut client, "other/app/Template.java"), 0);
+    client.shutdown();
+}
+
 #[test]
 fn maven_project_layout_is_recognized() {
     let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>a</artifactId>\n  <version>1</version>\n</project>\n";

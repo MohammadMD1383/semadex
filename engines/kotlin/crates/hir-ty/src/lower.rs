@@ -270,10 +270,17 @@ fn lower(db: &dyn SourceDatabase, scope: TypeScope, type_ref: &TypeRef, depth: u
                 _ => Ty::Error,
             }
         }
-        TypeRef::TypeParameter { name, nullable } => match type_parameter_named(db, scope, *name) {
+        TypeRef::TypeParameter {
+            name,
+            nullable,
+            definite,
+        } => match type_parameter_named(db, scope, *name) {
             Some(parameter) => Ty::TypeParameter {
                 parameter,
-                nullability: nullability(scope, *nullable),
+                nullability: match definite {
+                    true => Nullability::Definite,
+                    false => nullability(scope, *nullable),
+                },
             },
             None => Ty::Error,
         },

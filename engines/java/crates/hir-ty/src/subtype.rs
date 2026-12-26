@@ -3,7 +3,7 @@
 //! 这里的判断在遇到 `Unknown` 或尚未推断出的类型参数时一律从宽：
 //! 宁可漏报，不可误报。
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use base_db::Db;
 use hir_def::{ClassId, PrimitiveType};
@@ -30,9 +30,14 @@ pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<T
                 if !seen.insert(*class) {
                     continue;
                 }
+                let raw = is_raw(db, *class, args);
                 let subst = Subst::for_class(db, platform, *class, args);
                 for sup in class_supertypes(db, *class).iter() {
-                    queue.push_back(sup.subst(&subst));
+                    // semadex: the supertypes of a raw type are raw (JLS 4.8)
+                    queue.push_back(match sup {
+                        Ty::Class(sup_class, _) if raw => Ty::class(*sup_class),
+                        _ => sup.subst(&subst),
+                    });
                 }
                 res.push(current);
             }
@@ -211,6 +216,43 @@ fn is_object(db: &dyn Db, class: ClassId) -> bool {
     class.binary_name(db) == "java/lang/Object"
 }
 
+/// semadex: `Text<?>` of a `Text<S extends Text<S>>` as `Text<? extends Text<?>>`, which is what
+/// the capture of the `?` makes of it: so it is a `Check<? extends Text<?>>` where `Text<S>`
+/// extends `Check<S>`. `None` where nothing changes.
+fn with_declared_bounds(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Option<Ty> {
+    let Ty::Class(class, args) = ty else {
+        return None;
+    };
+    let is_open = |arg: &Ty| matches!(arg, Ty::Wildcard(Wildcard::Unbounded));
+    if !args.iter().any(is_open) {
+        return None;
+    }
+    let n = hir_def::class_header(db, *class).map_or(0, |data| data.type_params.len());
+    let plain = Subst::for_class(db, platform, *class, args);
+    let mut changed = false;
+    let bounded = args
+        .iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            if idx >= n || !is_open(arg) {
+                return arg.clone();
+            }
+            let param = hir_def::TypeParamId {
+                owner: hir_def::GenericOwner::Class(*class),
+                idx: idx as u32,
+            };
+            match type_param_bounds(db, param).first() {
+                Some(bound @ Ty::Class(of, _)) if !is_object(db, *of) => {
+                    changed = true;
+                    Ty::Wildcard(Wildcard::Extends(Arc::new(bound.subst(&plain))))
+                }
+                _ => arg.clone(),
+            }
+        })
+        .collect();
+    changed.then_some(Ty::Class(*class, bounded))
+}
+
 pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) -> bool {
     if sub == sup {
         return true;
@@ -248,7 +290,8 @@ pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) 
             )
         }
         (_, Ty::Class(target, sup_args)) => {
-            match find_super_keeping_raw(db, platform, sub, *target) {
+            let bounded = with_declared_bounds(db, platform, sub);
+            match find_super_keeping_raw(db, platform, bounded.as_ref().unwrap_or(sub), *target) {
                 Some(found) => type_args_contained(db, platform, found.type_args(), sup_args),
                 None => false,
             }

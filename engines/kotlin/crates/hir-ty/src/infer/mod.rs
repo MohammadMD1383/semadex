@@ -49,6 +49,7 @@ use syntax::{Language, TextRange};
 use crate::ty::Ty;
 
 pub use completion::{CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type};
+pub use declarations::is_script;
 pub use fit::Fit;
 pub use local_usage::{LocalFinding, local_findings};
 pub use units::{BodyUnit, FileUnits, file_units, infer_body};
@@ -325,6 +326,10 @@ pub struct InferenceResult {
     type_mismatches: FxHashMap<u32, Option<TypeMismatch>>,
     /// semadex: the `if`s without `else` whose value is used.
     incomplete_expressions: Vec<TextRange>,
+    /// semadex: where the unqualified names start that may be a member of an
+    /// implicit receiver that isn't known (`id = 1` in a lambda of a library
+    /// that wasn't found), not what they resolved to.
+    uncertain_names: rustc_hash::FxHashSet<u32>,
     /// semadex: by where they start.
     missing_operators: FxHashMap<(u32, u32), MissingOperator>,
 }
@@ -390,6 +395,12 @@ impl InferenceResult {
         let mut found: Vec<&TypeMismatch> = self.type_mismatches.values().flatten().collect();
         found.sort_by_key(|mismatch| mismatch.range.start);
         found
+    }
+
+    /// semadex: whether the name starting at `offset` may mean something
+    /// else than [`InferenceResult::name_at`] says.
+    pub fn is_uncertain(&self, offset: u32) -> bool {
+        self.uncertain_names.contains(&offset)
     }
 
     pub fn incomplete_expressions(&self) -> &[TextRange] {

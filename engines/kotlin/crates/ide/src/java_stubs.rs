@@ -58,6 +58,10 @@ pub(crate) fn java_stubs(
     file: SourceFile,
     stem: String,
 ) -> Arc<Vec<JavaStub>> {
+    // Native and JavaScript code has no classes on the JVM.
+    if !hir::sees_jdk_from(db, file) {
+        return Arc::default();
+    }
     Arc::new(Writer::new(db, file).file(&stem))
 }
 
@@ -979,8 +983,12 @@ impl<'db> Writer<'db> {
         if item.modifiers.contains(Modifiers::SUSPEND) {
             let inner =
                 self.boxed_type(&signature.result, return_type.as_deref(), Place::Result, 0);
+            let taken = match &signature.result {
+                Ty::Nothing { .. } => "?".to_owned(),
+                _ => format!("? super {inner}"),
+            };
             parameters.push(Parameter {
-                text: format!("kotlin.coroutines.Continuation<? super {inner}> $completion"),
+                text: format!("kotlin.coroutines.Continuation<{taken}> $completion"),
                 has_default: false,
             });
             result = "java.lang.Object".to_owned();
@@ -1082,6 +1090,19 @@ impl<'db> Writer<'db> {
                 })
                 .map(|parameter| parameter.text.as_str())
                 .collect();
+            // `f(vararg bounds: Type, variance: KModifier? = null)` without
+            // the last: what is an array before it isn't at the end.
+            let parameters: Vec<String> = parameters
+                .iter()
+                .enumerate()
+                .map(|(position, text)| match text.split_once("[/*vararg*/]") {
+                    Some((ty, name)) if position + 1 == parameters.len() => {
+                        format!("{ty}...{name}")
+                    }
+                    Some((ty, name)) => format!("{ty}[]{name}"),
+                    None => (*text).to_owned(),
+                })
+                .collect();
             let result = match &function.result {
                 Some(result) => format!("{result} "),
                 None => String::new(),
@@ -1137,7 +1158,11 @@ impl<'db> Writer<'db> {
                     _ => self.java_type(&parameter.ty, type_ref, place, 0),
                 };
                 if parameter.vararg {
-                    text.push_str(if position == last { "..." } else { "[]" });
+                    text.push_str(if position == last {
+                        "..."
+                    } else {
+                        "[/*vararg*/]"
+                    });
                 }
                 let name = match is_java_name(parameter.name.as_str()) {
                     true => parameter.name.to_string(),
@@ -1697,6 +1722,7 @@ impl<'db> Writer<'db> {
 
     /// `java.util.Map.Entry`, as Kotlin names it (`kotlin.collections.Map.Entry`).
     fn qualified_name(&self, class: ItemLocation) -> String {
+        let class = hir::class_on_jvm(self.db, class);
         let tree = item_tree(self.db, class.container);
         let mut names = vec![tree.item(class.item).name.to_string()];
         let mut current = tree.item(class.item).parent;

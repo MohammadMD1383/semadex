@@ -11,7 +11,7 @@ pub use hir_def::decompiled::MissingSources;
 pub use hir_def::def_map::{
     LibraryName, classpath_complete, generated_sources_missing, hidden_top_level, importable_names,
     library_classes_in, library_names_matching, package_exists, package_names,
-    package_prefix_exists, packages_declaring, sees, visible_top_level,
+    package_prefix_exists, packages_declaring, sees, sees_jdk_from, visible_top_level,
 };
 pub use hir_def::expect_actual::{
     Side as MultiplatformSide, expect_actual_family, side_of as multiplatform_side,
@@ -38,6 +38,7 @@ pub use hir_def::{
 };
 pub use hir_ty::declaration_checks::{DeclarationFinding, declaration_findings};
 pub use hir_ty::deprecation::{DeprecatedUse, deprecated_uses};
+pub use hir_ty::infer::is_script;
 pub use hir_ty::infer::{
     ArgumentMismatch, Certainty, InferenceResult, Local, LocalId, LocalKind, MismatchSite,
     MissingOperator, NameSite, NonExhaustiveWhen, NullCheckKind, RedundantNullCheck, Reference,
@@ -118,4 +119,24 @@ pub fn extends(
     let scope = hir_ty::TypeScope::of_declaration(db, from, declaration);
     let declared = hir_ty::lower_type(db, scope, written);
     types.fits(&receiver.clone().non_null(), &declared) != hir_ty::infer::Fit::No
+}
+
+/// semadex: what `expect interface Closeable` of common code is on the JVM,
+/// where that is another class: `actual typealias Closeable =
+/// java.io.Closeable`.
+pub fn class_on_jvm(db: &dyn base_db::SourceDatabase, class: ItemLocation) -> ItemLocation {
+    if multiplatform_side(db, class) != MultiplatformSide::Expect {
+        return class;
+    }
+    let aliased = |one: ItemLocation| {
+        let ItemContainer::File(file) = one.container else {
+            return None;
+        };
+        let on_jvm = sees_jdk_from(db, file);
+        on_jvm.then(|| Types::new(db, file).aliased_class(one))?
+    };
+    expect_actual_family(db, class)
+        .into_iter()
+        .find_map(aliased)
+        .map_or(class, |found| found.class)
 }

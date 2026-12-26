@@ -95,7 +95,8 @@ pub fn read_workspaces_reporting(
             .iter_mut()
             .for_each(ProjectModel::find_standard_library);
     }
-    let model = ProjectModel::combined(models);
+    let mut model = ProjectModel::combined(models);
+    model.lend_standard_library();
     let model_time = started.elapsed();
 
     let started = Instant::now();

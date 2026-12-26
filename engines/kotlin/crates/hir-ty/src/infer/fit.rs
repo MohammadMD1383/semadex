@@ -72,6 +72,8 @@ impl Types<'_> {
             (Ty::Function(_), Ty::Class(expected_class)) => {
                 if self.is_any(expected_class) {
                     Fit::Yes
+                } else if self.is_never_a_function(expected_class) {
+                    Fit::No
                 } else {
                     // A functional interface (SAM conversion), or `FunctionN`.
                     Fit::Unknown
@@ -84,6 +86,20 @@ impl Types<'_> {
             (_, Ty::Nothing { .. }) => Fit::No,
             _ => Fit::Unknown,
         }
+    }
+
+    /// semadex: whether no function value is one of `class`: a Kotlin class
+    /// that isn't a `fun interface` or one of Kotlin's function types.
+    fn is_never_a_function(&self, class: &ClassType) -> bool {
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        let item = tree.item(class.class.item);
+        let package = tree.package.to_string();
+        let may_be_function_type = item.name.as_str().contains("Function")
+            || matches!(&*package, "kotlin.reflect" | "kotlin.jvm.functions");
+        matches!(item.kind, ItemKind::Class(_))
+            && !crate::members::is_java(self.db, class.class)
+            && !item.modifiers.contains(Modifiers::FUN_INTERFACE)
+            && !may_be_function_type
     }
 
     fn class_fits(&self, value: &ClassType, expected: &ClassType) -> Fit {
@@ -338,7 +354,7 @@ impl Types<'_> {
                     match other.nullability() {
                         Nullability::Nullable => nullable = true,
                         Nullability::Platform => platform = true,
-                        Nullability::NotNull => {}
+                        Nullability::NotNull | Nullability::Definite => {}
                     }
                     let other = other.clone().non_null();
                     common = Some(match common {

@@ -1573,6 +1573,7 @@ impl<'table> TypeContext<'table> {
                 Some(name) => LibraryType::TypeParameter {
                     name,
                     nullable: raw.nullable,
+                    definite: raw.flags & 2 != 0,
                 },
                 None => LibraryType::Unreadable,
             };
@@ -1582,6 +1583,7 @@ impl<'table> TypeContext<'table> {
                 Some(name) => LibraryType::TypeParameter {
                     name,
                     nullable: raw.nullable,
+                    definite: raw.flags & 2 != 0,
                 },
                 None => LibraryType::Unreadable,
             };
