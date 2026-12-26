@@ -884,3 +884,76 @@ fn files_and_folders_move_with_what_names_them() {
 
     assert!(moved("src/Page.php", "src/no-name/Page.php").unwrap_err().contains("is no namespace"));
 }
+
+#[test]
+fn code_that_can_not_do_what_it_was_written_for_is_told() {
+    // Each line has the code that is reported for it, or none.
+    let list = [
+        ("$x = ['a' => 1, 'b' => 2, 'a' => 3];", "duplicate_array_key"),
+        ("$x = [1 => 1, '1' => 2];", "duplicate_array_key"),
+        ("$x = [1 => 1, '01' => 2, '1.5' => 3, $a => 4, f() => 5, f() => 6];", ""),
+        ("if ($a === 'a b') {} elseif ($a === 'a b') {}", "duplicate_condition"),
+        ("if ($a === ' ') {} elseif ($a === '') {} elseif (f($a)) {} elseif (f($a)) {}", ""),
+        ("if ($a === 1) {} elseif ($a = f()) {} elseif ($a === 1) {}", ""),
+        ("switch ($a) { case 'x': break; case 'y': break; case 'x': break; }", "duplicate_case"),
+        ("$x = match ($a) { 1, 2 => 1, 2 => 2, default => 3 };", "duplicate_case"),
+        ("$x = $a - $a;", "same_operands"),
+        ("$x = $a !== $a || f() === f() || $a + $a;", ""),
+        ("if ($a = 5) {}", "assignment_in_condition"),
+        ("if ($b && $a = null) {}", "assignment_in_condition"),
+        ("if (($a = 5) && $b) {} if ($a = f()) {} f() || $a = 5;", ""),
+        ("$a = $a;", "self_assignment"),
+        ("$x = 5 / 0;", "division_by_zero"),
+        ("$a + 1;", "no_effect"),
+        ("trim($a);", "no_effect"),
+        ("f() or die(); $a and f(); $a ?: f(); $x = f() or die();", ""),
+        ("$x = $a and $b;", "weak_operator"),
+        ("if ($a); f();", "empty_if"),
+        ("foreach ($p as &$v) {} foreach ($p as $v) {}", "reference_after_loop"),
+        ("foreach ($p as &$v) {} unset($v); foreach ($p as $v) {}", ""),
+        ("$x = sprintf('%s %s', 'a');", "format_argument_count"),
+        ("$x = sprintf('%s', 'a', 'b');", "format_argument_count"),
+        ("$x = sprintf('50% off');", "format_argument_count"),
+        ("$x = sprintf('50% y');", "invalid_format"),
+        ("$x = sprintf('%s %s', ...$p) . sprintf($a) . sprintf('%2$s', 1, 2);", ""),
+        ("$x = preg_match('/(a/', $a);", "invalid_regex"),
+        ("$x = preg_match('/[(]a\\/b/i', $a);", ""),
+        ("try { f(); } finally { return; }", "return_in_finally"),
+        ("$x = $a ? 1 : 1;", "same_branches"),
+        ("$x = $a ? ' ' : '';", ""),
+        ("$x = $a == 'x' || 'y';", "constant_condition"),
+        ("$x = count($p) >= 0;", "constant_condition"),
+        ("$x = !$a == 3;", "negated_operand"),
+        ("$a =- 1;", "mistyped_operator"),
+        ("$a = -1; $a = - 1; $a =-1;", ""),
+        ("new \\RuntimeException('x');", "exception_not_thrown"),
+        ("new \\ArrayObject([]);", ""),
+        ("$x = date('Y-m-d H:m:s');", "month_as_minutes"),
+        ("$x = explode('', $a);", "empty_separator"),
+        ("for ($i = 0; $i < 3; $i++) { for ($i = 0; $i < 3; $i++) {} }", "loop_variable_reused"),
+        ("for ($i = 0; $i < 3; $i++) { $g = function () { for ($i = 0; $i < 3; $i++) {} }; }", ""),
+        ("$x = $this;", "this_without_object"),
+        ("$x = strpos($a, 'b') ? 1 : 2;", "position_as_condition"),
+        ("#[OnMethod] function g1() {}", "invalid_attribute"),
+        ("#[Plain] function g2() {}", "invalid_attribute"),
+        ("$x = new class { #[OnMethod] #[Anywhere] function m() { return $this; } };", ""),
+    ];
+    let mut text = "<?php\n#[Attribute(Attribute::TARGET_METHOD)] class OnMethod {}\n#[Attribute] class Anywhere {}\nclass Plain {}\nfunction f() { return rand(); }\n".to_owned();
+    let first = text.lines().count();
+    for (i, (code, _)) in list.iter().enumerate() {
+        text += &format!("function t{i}($a, $b, array $p) {{ {code} }}\n");
+    }
+    let mut e = Engine::new("bugs", &[("composer.json", r#"{"require": {"php": ">=8.2"}}"#), ("a.php", &text)]);
+    e.open("a.php");
+    let uri = e.uri("a.php");
+    let report = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    for (i, (code, expected)) in list.iter().enumerate() {
+        let found: Vec<_> = report["items"].as_array().unwrap().iter()
+            .filter(|d| d["range"]["start"]["line"] == json!(first + i))
+            .filter_map(|d| d["code"].as_str())
+            .filter(|c| !["unused_variable", "unused_parameter", "unreachable_code"].contains(c))
+            .collect();
+        let expected: Vec<_> = Some(*expected).into_iter().filter(|c| !c.is_empty()).collect();
+        assert_eq!(found, expected, "{code}");
+    }
+}
