@@ -22,6 +22,19 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v["items"].as_array().into_iter().flatten()
 }
 
+/// How many tests a task ran, where its output tells.
+fn counts(v: &Value) -> String {
+    let n = |k: &str| v[k].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {k}"));
+    let all: Vec<String> = ["passed", "failed", "skipped"].into_iter().filter_map(n).collect();
+    let of = v["of"].as_str().unwrap_or("tests");
+    match (v.is_null(), all.is_empty()) {
+        (true, _) => String::new(),
+        (_, true) => ", but it ran no tests".to_owned(),
+        _ if of == "tests" => format!(": {}", all.join(", ")),
+        _ => format!(": {}, counted in {of}", all.join(", ")),
+    }
+}
+
 /// `N of M shown` when a list was cut.
 fn more(v: &Value, out: &mut String) {
     let shown = v["items"].as_array().map_or(0, Vec::len) as u64;
@@ -255,7 +268,7 @@ pub fn text(op: &str, v: &Value) -> String {
                 (_, Some(c)) => format!("failed with exit code {c}"),
                 _ => "was killed".to_owned(),
             };
-            let _ = writeln!(o, "{} {end} in {}s", s(v, "task"), v["seconds"]);
+            let _ = writeln!(o, "{} {end} in {}s{}", s(v, "task"), v["seconds"], counts(&v["counts"]));
         }
         "plugins" => {
             for i in items(v) {

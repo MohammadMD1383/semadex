@@ -8298,6 +8298,44 @@ fn files_changed_on_disk_refresh_pulled_diagnostics() {
     client.shutdown();
 }
 
+/// semadex: a build writes to a folder that wasn't there, and later removes it.
+#[test]
+fn what_a_build_generates_later_is_found() {
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>app</artifactId><version>1</version></project>";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        (
+            "src/main/java/app/Main.java",
+            "package app;\n\nclass Main {}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(
+        &project.url("src/main/java/app/Main.java"),
+        "package app;\n\nclass Main {}\n",
+    );
+    let folder = project.path("target/generated-sources/openapi/app");
+    let api = "target/generated-sources/openapi/app/GeneratedApi.java";
+    let mut found = |is_there: bool| {
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url(api), "type": if is_there { 1 } else { 3 } }] }),
+        );
+        polling().into_iter().any(|()| {
+            let result = client.request_raw("workspace/symbol", json!({ "query": "GeneratedApi" }));
+            let is_found = result.as_array().is_some_and(|all| !all.is_empty());
+            std::thread::sleep(Duration::from_millis(50));
+            is_found == is_there
+        })
+    };
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(project.path(api), "package app;\n\nclass GeneratedApi {}\n").unwrap();
+    assert!(found(true));
+    std::fs::remove_dir_all(project.path("target")).unwrap();
+    assert!(found(false));
+    client.shutdown();
+}
+
 /// 包目录只改了大小写，编辑器里旧路径的文档还开着。不区分大小写的文件系统上两个路径是同一个文件，
 /// 只能索引一次，关掉旧文档后也不能留下它；区分大小写时是两个文件，照常报重复的类。
 #[test]

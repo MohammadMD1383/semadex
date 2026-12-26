@@ -143,7 +143,7 @@ func (b *usesBuilder) collect(snapshot *cache.Snapshot, pkg *cache.Package) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	mp, info := pkg.Metadata(), pkg.TypesInfo()
-	b.interfacesOf(pkg.Types())
+	b.interfacesOf(pkg.Types(), make(map[string]bool))
 	internal := strings.Contains("/"+string(mp.PkgPath)+"/", "/internal/")
 	for _, pgf := range pkg.CompiledGoFiles() {
 		path := pgf.URI.Path()
@@ -297,11 +297,13 @@ func fromOutside(doc *ast.CommentGroup) bool {
 }
 
 // interfacesOf learns the names of the methods of interfaces, in a package and all below it.
-func (b *usesBuilder) interfacesOf(pkg *types.Package) {
-	if b.packages[pkg.Path()] {
+func (b *usesBuilder) interfacesOf(pkg *types.Package, seen map[string]bool) {
+	if b.packages[pkg.Path()] || seen[pkg.Path()] {
 		return
 	}
-	b.packages[pkg.Path()] = true
+	seen[pkg.Path()] = true
+	// One that is only mentioned by another has just what that needs, until it is imported itself.
+	b.packages[pkg.Path()] = pkg.Complete() && pkg.Scope().Len() > 0
 	for _, name := range pkg.Scope().Names() {
 		if t, ok := pkg.Scope().Lookup(name).(*types.TypeName); ok {
 			if i, ok := t.Type().Underlying().(*types.Interface); ok {
@@ -310,7 +312,7 @@ func (b *usesBuilder) interfacesOf(pkg *types.Package) {
 		}
 	}
 	for _, p := range pkg.Imports() {
-		b.interfacesOf(p)
+		b.interfacesOf(p, seen)
 	}
 }
 

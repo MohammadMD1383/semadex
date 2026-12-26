@@ -53,7 +53,7 @@ impl<'db> Source<'db> {
 
     /// `path:line` for a message.
     pub fn place(&self, at: TextSize) -> String {
-        let line = self.text.as_str()[..at.to_usize()].matches('\n').count() + 1;
+        let line = crate::text::line(self.db, self.file, at);
         let path = crate::text::disk_path(self.db, self.file).map_or("", |p| p.strip_prefix(ty_project::Db::project(self.db).root(self.db)).unwrap_or(p).as_str());
         format!("{path}:{line}")
     }
@@ -517,6 +517,8 @@ pub fn add_imports(s: &Source, lines: &[String]) -> (TextRange, String) {
     let text = lines.join("\n");
     match at {
         Some((end, is_apart)) => (TextRange::empty(end), format!("{}{text}", if is_apart { "\n\n" } else { "\n" })),
+        // `%%time` has to stay the first line of its cell.
+        None if let Some(first @ Stmt::IpyEscapeCommand(_)) = s.body().first() => (TextRange::empty(first.end()), format!("\n{text}")),
         None => {
             // Below comments that belong to the file, such as `#!`.
             let first = s.body().first().map_or(TextSize::new(0), Ranged::start);

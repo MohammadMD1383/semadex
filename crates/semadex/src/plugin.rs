@@ -55,6 +55,10 @@ pub struct EngineSpec {
     /// Extra files whose changes the engine must hear about: `*.ext` or an exact name.
     #[serde(default)]
     pub watch: Vec<String>,
+    /// Folders below that of each of `roots` where a build writes source, such as `build/generated`. The engine hears of
+    /// changes there although git ignores them.
+    #[serde(default)]
+    pub generated: Vec<String>,
     /// Files that the engine reads only when it starts, as paths below the root. It is started again when
     /// one of them changes. Git may ignore them, as with what a build writes.
     #[serde(default)]
@@ -123,8 +127,27 @@ pub enum CoreTask {
     AffectedTests,
     Coverage,
     Profile,
+    /// Has the build write its sources.
+    Generate,
+    /// Of the build's libraries: which there are, who needs one, newer versions, known vulnerabilities.
+    Packages,
+    Why,
+    Outdated,
+    Audit,
+    /// Code by its shape.
+    Find,
+    Replace,
     /// Of every language, so it is no plugin's.
     Duplicates,
+}
+
+impl CoreTask {
+    /// Whether it runs programs of the project, which see the caller's environment, or needs no engine. The
+    /// others ask an engine that is loaded already.
+    pub fn is_of_caller(self) -> bool {
+        use CoreTask::*;
+        matches!(self, Coverage | Profile | Generate | Packages | Why | Outdated | Audit | Duplicates)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -159,6 +182,14 @@ pub struct TaskSpec {
     /// How many lines after a problem belong to it, unless an empty line or another problem comes first.
     #[serde(default)]
     pub details: usize,
+    /// Regular expressions with some of the groups `passed`, `failed`, `skipped` and `total`, which tell
+    /// how many tests ran. The numbers of all lines are added up; a group that is no number counts as
+    /// one. The first expression that fits a line wins, and one without groups says that no test ran.
+    #[serde(default)]
+    pub counts: Vec<String>,
+    /// What `counts` counts, if not tests.
+    #[serde(default)]
+    pub counted: Option<String>,
     /// A JSON file in the project root with an object `scripts`, or `x.json#tasks` for one with
     /// another name. The task stands for one task for
     /// each of them, and `{script}` in `name` and `command` for its name.
@@ -344,6 +375,11 @@ impl EngineSpec {
             None => name == w,
         })
     }
+
+    /// Whether it marks the folder of a project or of a part of one.
+    pub fn is_marker(&self, path: &Path) -> bool {
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.roots.iter().any(|r| r == n))
+    }
 }
 
 pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
@@ -362,7 +398,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
     }
     for t in &p.tasks {
         if t.core.is_some_and(|c| c == CoreTask::Duplicates || t.engine.is_none()) {
-            return Err(bad(format!("task `{}`: `core` takes \"dependencies\", \"unused\" or \"affected-tests\", and needs an engine", t.name)));
+            return Err(bad(format!("task `{}`: `core` is a task that semadex does itself, such as \"unused\", and needs an engine", t.name)));
         }
         match &t.engine {
             None if t.command.is_empty() => return Err(bad(format!("task `{}` has no command", t.name))),

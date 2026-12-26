@@ -7,7 +7,7 @@ use crate::names::{self, Found, Names, Scopes};
 use crate::moving::Change;
 use crate::{cycles, extract, graph, moving, text};
 use ruff_db::files::File;
-use ruff_db::source::source_text;
+use ruff_db::source::{SourceText, source_text};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::comparable::ComparableStmt;
 use ruff_python_ast::token::{TokenKind, Tokens};
@@ -560,6 +560,11 @@ fn parsed(text: &str) -> Parsed<ModModule> {
     ruff_python_parser::parse_unchecked_source(text, ast::PySourceType::Python)
 }
 
+/// The same for the text of a file, which may be a notebook with commands such as `%time`.
+fn parsed_as(source: &SourceText, text: &str) -> Parsed<ModModule> {
+    ruff_python_parser::parse_unchecked_source(text, if source.is_notebook() { ast::PySourceType::Ipynb } else { ast::PySourceType::Python })
+}
+
 fn syntax_error(p: &Parsed<ModModule>) -> Option<String> {
     p.errors().first().map(|e| e.error.to_string())
 }
@@ -728,7 +733,7 @@ fn is_same_code(a: &str, b: &str) -> bool {
 }
 
 /// `text`, with parentheses if it would be read in another way without them at this place.
-fn fitted(around: &str, place: std::ops::Range<usize>, text: &str) -> String {
+pub fn fitted(around: &str, place: std::ops::Range<usize>, text: &str) -> String {
     let with = |t: &str| format!("{}{t}{}", &around[..place.start], &around[place.end..]);
     let safe = format!("({text})");
     if is_same_code(&with(text), &with(&safe)) || !parsed(&with(&safe)).errors().is_empty() { text.to_string() } else { safe }
@@ -918,8 +923,8 @@ fn left_over(all: &Names, s: &Source, known: &names::Known, after: &str) -> Edit
     if text::disk_path(s.db, s.file).is_none_or(moving::is_init) {
         return Edits::new();
     }
-    let (before, _) = used(&parsed(s.text.as_str()), s.text.as_str());
-    let (now, strings) = used(&parsed(after), after);
+    let (before, _) = used(&parsed_as(&s.text, s.text.as_str()), s.text.as_str());
+    let (now, strings) = used(&parsed_as(&s.text, after), after);
     let mut out = Edits::new();
     for b in s.body() {
         let (Stmt::Import(ast::StmtImport { names, .. }) | Stmt::ImportFrom(ast::StmtImportFrom { names, .. })) = b else { continue };
@@ -970,7 +975,7 @@ impl Search<'_> {
         let mut done = Done::default();
         let source = source_text(db, file);
         let text = source.as_str();
-        let p = parsed(text);
+        let p = parsed_as(&source, text);
         if !p.errors().is_empty() {
             return done;
         }
@@ -1019,7 +1024,7 @@ impl Search<'_> {
             let rewriter = |left: &FxHashMap<TextRange, String>| Rewriter { code, body, r: &r, all: &found, left }.edits();
             let mut edits = self.without_nothing(&s, rewriter(&left));
             let is_broken = |edits: &Edits| {
-                let now = parsed(&cycles::apply(text, edits));
+                let now = parsed_as(&source, &cycles::apply(text, edits));
                 syntax_error(&now)
             };
             if is_broken(&edits).is_some() {
@@ -1056,8 +1061,7 @@ impl Search<'_> {
         }
         let path = text::disk_path(db, file).map_or_else(String::new, |p| graph::shown(p, self.cwd));
         for m in &found {
-            let before = &text[..m.range.start().to_usize()];
-            let start = before.rfind('\n').map_or(0, |n| n + 1);
+            let (line, column) = text::line_and_column(db, file, m.range.start());
             // One in another that is replaced shows with that.
             let left = left.get(&m.range).cloned();
             if self.replacement.is_some() && left.is_none() && !new.contains_key(&m.range) {
@@ -1066,8 +1070,8 @@ impl Search<'_> {
             done.places.push(Place {
                 file,
                 path: path.clone(),
-                line: before.matches('\n').count() + 1,
-                column: before[start..].chars().count() + 1,
+                line,
+                column,
                 old: text[m.range].to_string(),
                 new: new.get(&m.range).cloned().filter(|_| left.is_none()),
                 left,
@@ -1263,7 +1267,7 @@ pub fn run(db: &ProjectDatabase, task: &str, args: &[&str], cwd: &SystemPath) ->
     }
 
     let words = words(&pattern);
-    let is_asked = |f: &File| text::disk_path(db, *f).is_some_and(|p| moving::is_python(p) && (asked.paths.is_empty() || asked.paths.iter().any(|a| p.starts_with(a))));
+    let is_asked = |f: &File| text::disk_path(db, *f).is_some_and(|p| (moving::is_python(p) || text::is_code(p)) && (asked.paths.is_empty() || asked.paths.iter().any(|a| p.starts_with(a))));
     let has_words = |f: &File| {
         let t = source_text(db, *f);
         words.iter().all(|w| t.as_str().contains(w.as_str()))

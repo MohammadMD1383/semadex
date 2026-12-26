@@ -82,6 +82,7 @@ watch = ["go.sum", "*.tmpl"]              # further files the engine must hear a
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
 together = true                           # optional: one engine for all roots of a project, started in the innermost folder with all of them
+generated = ["build/generated"]            # folders beside each file of `roots` where builds write source: the engine hears of it although git ignores it
 restart = ["build/compile_commands.json"]  # paths below the root that the engine reads only when it starts: a change starts a new one
 open-first = true                         # the engine reads the project only when a file is opened, so open one first
 open-changed = true                       # the engine hears of changes only in open files, so open what changed; after many, or when a file is gone, a new one starts
@@ -102,6 +103,7 @@ when = "go.mod"                           # only if this file is in the project 
 command = ["go", "test", "./..."]
 problems = ['^\s*(?P<file>\S+\.go):(?P<line>\d+): (?P<message>.+)$']
 details = 3                               # optional: lines after a problem that belong to it
+counts = ['(?P<passed>\d+) passed']       # optional: how many tests ran
 show = true                               # optional: print the output when nothing failed, too
 
 [[task]]                # one task for each key of the object `scripts` in a JSON file
@@ -116,7 +118,8 @@ about = "OLD NEW: what changed between two versions of a library"   # shown in t
 early = true                              # optional: the engine can do it while it still loads the project
 anywhere = true                           # optional: it needs no project, such as a question about a library
 core = "dependencies"                     # optional: semadex answers in place of the engine; also "unused",
-                                          # "affected-tests", "coverage" and "profile". They know Java and Kotlin only
+                                          # "affected-tests", "coverage", "profile", "generate", "packages", "why", "outdated",
+                                          # "audit", "find" and "replace". They know Java and Kotlin only
 ```
 
 Unknown keys are errors. Of several tasks with one name, the first whose `when` matches wins, so
@@ -129,7 +132,10 @@ environment, so they find the project's own tools. `problems` are regular expres
 groups `file`, `line`, `col`, `severity`, `code` and `message`, matched line by line, so give tools a
 one-line output format such as PHPStan's `--error-format=raw`. Where the reason stands in the lines
 below, as with failed assertions, `details` adds up to that many of them, ending at an empty line or
-the next problem. `verify` should run the most reliable
+the next problem. `counts` are regular expressions with some of the groups `passed`, `failed`, `skipped` and `total`; their
+numbers are added up over all lines, a group that is no number counts as one, and the first one that fits a line wins. Nobody
+then takes a filter that fits no test for a success. `counted` names what is counted if that is not tests, such as `packages`
+for `go test`. `verify` should run the most reliable
 check the language has, the real compiler if there is one, without producing artefacts.
 
 An engine's own task arrives as the request `semadex/task` with `{task, args, cwd}`: the name, the

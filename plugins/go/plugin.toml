@@ -6,6 +6,8 @@ version = "0.1.0"
 notes = [
   '''The first `semadex check --all` takes as long as a build and is remembered. Code for other systems and build tags is part of it.''',
   '''Arguments for a task that begin with `-` go after `--`: `semadex run test -- -run TestCart -count=1`.''',
+  '''`semadex run tests --affected` runs only the tests that a change can break and tells what failed and where; a file, `FILE:LINE` or a name works too, and `--times 20` finds flaky ones. `run coverage --since main` lists changed lines that no test runs.''',
+  '''Before upgrading a library, `semadex run api-diff github.com/go-chi/chi/v5` tells what the new version breaks and where the project uses it. `run audit` lists known vulnerabilities that the code can reach.''',
   '''`semadex run nil` follows nil values through functions and packages. It doesn't see every guard, so take its list as places to look at.''',
   '''`semadex check` also finds files, connections and responses that are not closed on every path, and `fixes` closes them.''',
   '''To change a signature, use `fixes` on the function's name, with all parameters in parentheses and the results: `semadex fixes store/cart.go:12:Total --pick 1 --name '(strict bool = false, items []string) (int, error)'` adds one, for which callers pass false.''',
@@ -24,6 +26,7 @@ checks = ["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "m", "mm"]
 roots = ["go.work", "go.mod"]
 # Modules of one repository often use each other through `replace`.
 together = true
+load-timeout = 1800 # the first check of a program with thousands of dependencies on a small machine
 watch = ["go.sum", "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.m", "*.mm", "go.work.sum", "modules.txt"]
 exclude = ['/vendor/', '/testdata/', '/node_modules/']
 check = "complete"
@@ -64,12 +67,16 @@ name = "test"
 when = "go.work"
 command = ["go", "test", "-fullpath", "work"]
 problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+counts = ['\[no tests to run\]$', '^(?P<passed>ok)\s+\S+\s', '^(?P<failed>FAIL)\t\S+']
+counted = "packages"
 
 [[task]]
 name = "test"
 when = "go.mod"
 command = ["go", "test", "-fullpath", "./..."]
 problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+counts = ['\[no tests to run\]$', '^(?P<passed>ok)\s+\S+\s', '^(?P<failed>FAIL)\t\S+']
+counted = "packages"
 
 # The rules the project chose, else those of the Go team. `check` runs these and more.
 
@@ -234,9 +241,53 @@ command = ["go", "get", "-u", "-t", "./..."]
 problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
+name = "add"
+when = "go.mod"
+about = "MODULE[@VERSION]..: add libraries, or change their version"
+command = ["go", "get"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "remove"
+when = "go.mod"
+about = "MODULE..: remove libraries that no code uses any more"
+command = ["sh", "-c", 'all=$*; for m do set -- "$@" "$m@none"; shift; done; go get "$@" && go mod tidy || exit; for m in $all; do if go list -m "$m" >/dev/null 2>&1; then echo "go: $m cannot be removed, something still needs it; \`semadex run why $m\` tells what"; e=1; fi; done; exit $e', "remove"]
+problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+
+[[task]]
+name = "packages"
+when = "go.work"
+about = "the libraries that go.mod files ask for, with their versions"
+command = ["go", "list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}} {{.Version}}{{with .Replace}} => {{.Path}} {{.Version}}{{end}}{{end}}", "all"]
+show = true
+
+[[task]]
+name = "packages"
+when = "go.mod"
+about = "the libraries that go.mod asks for, with their versions"
+command = ["go", "list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}} {{.Version}}{{with .Replace}} => {{.Path}} {{.Version}}{{end}}{{end}}", "all"]
+show = true
+
+[[task]]
+name = "why"
+when = "go.mod"
+about = "MODULE..: the shortest way of imports to a library, or why it is only in the list"
+command = ["go", "mod", "why", "-m"]
+show = true
+
+[[task]]
+name = "run"
+when = "go.mod"
+about = "PACKAGE [ARGS..]: go run"
+command = ["go", "run"]
+problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s+(?P<file>/[^:]+\.go):(?P<line>\d+) \+0x[0-9a-f]+$', '^(?P<message>panic: .+)$']
+show = true
+
+[[task]]
 name = "outdated"
 when = "go.mod"
 command = ["go", "list", "-u", "-m", "-f", "{{if and .Update (not .Indirect)}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}", "all"]
+show = true
 
 [[task]]
 name = "vendor"
@@ -306,11 +357,38 @@ engine = "go"
 about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
 
 [[task]]
-name = "vulncheck"
-when = "go.work"
-command = ["govulncheck", "work"]
+name = "package-api"
+when = ["go.work", "go.mod"]
+about = "PACKAGE[.NAME]: what a package offers, or one of its types with its methods: `run package-api net/http.Client`"
+command = ["go", "doc", "-short"]
+show = true
 
 [[task]]
-name = "vulncheck"
+name = "tests"
+engine = "go"
+about = "[FILE[:LINE]|FOLDER|NAME..] [--affected] [--since COMMIT] [--times N] [-- GO-TEST-ARGS]: runs these tests, or those that a change can break, and tells only what failed"
+
+[[task]]
+name = "coverage"
+engine = "go"
+about = "[PATH..] [--since COMMIT] [-- GO-TEST-ARGS]: lines that no test runs, or only those changed since a commit; with a path or commit it runs only the tests that can get there"
+
+[[task]]
+name = "api-diff"
+engine = "go"
+about = "MODULE[@VERSION] [VERSION] [--used]: what another version of a module changes for its callers, and where this project uses that, by default from the version in go.mod to the latest; without MODULE what this module changed [--since COMMIT], by default the last tag"
+
+# govulncheck, which gopls has built in. It asks vuln.go.dev for the names of the modules.
+[[task]]
+name = "audit"
+when = "go.work"
+about = "known vulnerabilities that the code can reach, with the way there, and the version that mends them"
+command = ["{plugin}/bin/semadex-go", "vulncheck", "--", "work"]
+show = true
+
+[[task]]
+name = "audit"
 when = "go.mod"
-command = ["govulncheck", "./..."]
+about = "known vulnerabilities that the code can reach, with the way there, and the version that mends them"
+command = ["{plugin}/bin/semadex-go", "vulncheck", "--", "./..."]
+show = true

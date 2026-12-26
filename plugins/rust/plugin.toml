@@ -9,7 +9,7 @@ notes = [
   '''`semadex run find '$a.unwrap()'` finds code by its shape, and `semadex run replace '$a.len() == 0' '$a.is_empty()'` rewrites it, by meaning and not as text.''',
   '''To change a signature, use `fixes` on the function's name: `semadex fixes 'src/cart.rs:12:total' --pick 1 --name 'b, a, c: u8 = 1 -> String'` swaps two parameters, adds one, for which callers pass 1, and changes the result.''',
   '''To move an item to another module, use `fixes` on its name with `--name src/shop.rs`. Moving the file of a module with `semadex rename src/net.rs src/io/net.rs` corrects `mod` lines and paths.''',
-  '''Only one set of features and one platform is indexed. Code that `cfg` leaves out is not checked.''',
+  '''Code that `cfg` leaves out is not checked, unless the project names further builds in `Cargo.toml` under `[workspace.metadata.semadex]`: `builds = [{ target = "x86_64-pc-windows-gnu" }]`. Usages in such code are named in a note.''',
   '''`Cargo.toml` is understood too: `semadex doc 'Cargo.toml#serde'` tells a dependency's version and features.''',
 ]
 
@@ -49,6 +49,7 @@ name = "test"
 when = "Cargo.toml"
 command = ["cargo", "test", "--workspace", "--message-format=short"]
 problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+counts = ['^test result: .*? (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<skipped>\d+) ignored']
 details = 8
 
 [[task]]

@@ -1,3 +1,4 @@
 ruff/
 __pycache__/
 /debugpy/
+/salsa/

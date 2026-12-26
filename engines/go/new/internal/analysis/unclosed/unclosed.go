@@ -335,7 +335,7 @@ func (c *checker) roleOf(fn *types.Func, d *ast.FuncDecl) *role {
 				}
 			}
 			for i, e := range n.Results {
-				if v := c.variable(e); v != nil && vars[v] && closable(results.At(i).Type()) {
+				if v := c.variable(e); v != nil && vars[v] && i < results.Len() && closable(results.At(i).Type()) {
 					found[i] = true
 				}
 			}
@@ -568,6 +568,9 @@ func (c *checker) borrows(call *ast.CallExpr, at int) bool {
 		return true
 	}
 	params := f.Signature().Params()
+	if params.Len() == 0 {
+		return false // this doesn't compile
+	}
 	if at >= params.Len() {
 		at = params.Len() - 1
 	}

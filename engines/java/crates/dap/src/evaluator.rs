@@ -30,6 +30,7 @@ use syntax::{
 
 use crate::{
     agent::{java_from_kotlin, kotlin_name},
+    compiled::needs_compiler,
     eval::{self, Lit},
     fragment::{fragment_timeout, Fragment},
     jdwp::{
@@ -216,8 +217,20 @@ impl Session {
                 result => result,
             };
         }
+        // semadex: lambdas and the like
+        if cx.allow_invoke && cx.fragment.is_none() && needs_compiler(text) {
+            return self.eval_compiled(cx, text);
+        }
         let expr = eval::parse(text).map_err(anyhow::Error::msg)?;
         self.eval_value(cx, &expr)
+    }
+
+    pub(crate) fn eval_value_of(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Val> {
+        self.eval_name(cx, name)
+    }
+
+    pub(crate) fn call(&mut self, cx: &mut Cx, invoke: Invoke) -> anyhow::Result<Value> {
+        self.invoke(cx, invoke)
     }
 
     /// 求值，结果必须是值。
@@ -1270,7 +1283,7 @@ impl Session {
     }
 
     /// 没有连接的类 JDWP 查不了成员和接口；反射取字段会连接它，但不初始化。
-    fn link_class(&mut self, cx: &mut Cx, class_object: u64) -> anyhow::Result<()> {
+    pub(crate) fn link_class(&mut self, cx: &mut Cx, class_object: u64) -> anyhow::Result<()> {
         let class = loaded_class(&cx.vm, CLASS)?.context(incomplete())?;
         let method = cx
             .vm
@@ -1314,7 +1327,11 @@ impl Session {
     }
 
     /// 签名对应的已加载类；数组和包装类型这类签名直接查，类名不需要解析。
-    fn class_by_signature(&mut self, cx: &mut Cx, signature: &str) -> anyhow::Result<Option<u64>> {
+    pub(crate) fn class_by_signature(
+        &mut self,
+        cx: &mut Cx,
+        signature: &str,
+    ) -> anyhow::Result<Option<u64>> {
         if let Some(class) = loaded_class(&cx.vm, signature)? {
             return Ok(Some(class));
         }
@@ -1758,7 +1775,12 @@ impl Session {
     }
 
     /// 新建数组：数组类型已经加载时直接创建，否则用 `java.lang.reflect.Array.newInstance`。
-    fn new_array(&mut self, cx: &mut Cx, signature: &str, length: i32) -> anyhow::Result<Value> {
+    pub(crate) fn new_array(
+        &mut self,
+        cx: &mut Cx,
+        signature: &str,
+        length: i32,
+    ) -> anyhow::Result<Value> {
         self.check_deadline(cx)?;
         let vm = cx.vm.clone();
         // JDK 11 及更早的 JDWP 创建数组时会初始化元素的类，片段里用反射创建
