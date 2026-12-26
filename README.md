@@ -377,7 +377,7 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `debug attach PID` joins a running script, worker or server that has Xdebug loaded with
   `xdebug.mode=debug`. On Linux with Xdebug 3.5 it connects at the next line that PHP runs, and in each
   request of a server. With an older Xdebug, or on macOS, the program has to connect by itself, with
-  `xdebug_connect_to_client()` or in a request with `XDEBUG_SESSION=1`.
+  `xdebug_connect_to_client()` (Xdebug 3.1 or later) or in a request with `XDEBUG_SESSION=1`.
 
 Known gaps:
 

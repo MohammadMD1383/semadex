@@ -223,7 +223,7 @@ impl Joined {
         };
         if !told {
             let why = if cfg!(target_os = "linux") { format!("Xdebug {} can't be told to connect; version 3.5 can", self.version) } else { "Outside of Linux, Xdebug can't be told to connect".into() };
-            say(&to, format!("{why}. PHP connects when the program calls xdebug_connect_to_client(), or in a request with XDEBUG_SESSION=1 in its address or a cookie"));
+            say(&to, format!("{why}. PHP connects when the program calls xdebug_connect_to_client(), which needs Xdebug 3.1, or in a request with XDEBUG_SESSION=1 in its address or a cookie"));
         }
         std::thread::spawn(move || {
             let mut asked: HashSet<u32> = HashSet::new();

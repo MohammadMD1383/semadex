@@ -17,6 +17,11 @@ fn has_xdebug() -> bool {
     has
 }
 
+/// Whether PHP has `xdebug_connect_to_client()`, which is new in Xdebug 3.1.
+fn can_connect() -> bool {
+    Command::new("php").env("XDEBUG_MODE", "debug").args(["-r", "echo (int) function_exists('xdebug_connect_to_client');"]).output().is_ok_and(|o| o.stdout == b"1")
+}
+
 /// What a call of `nope()` gives: only Xdebug 3.3 and later tell why code fails.
 fn no_nope() -> &'static str {
     let out = Command::new("php").env("XDEBUG_MODE", "off").args(["-r", "echo version_compare(phpversion('xdebug'), '3.3.0', '<') ? 'old' : '';"]).output().unwrap();
@@ -408,7 +413,7 @@ fn joins_a_program_that_runs() {
 
 #[test]
 fn joins_a_program_that_connects_by_itself() {
-    if !has_xdebug() {
+    if !has_xdebug() || !can_connect() {
         return;
     }
     let code = "<?php\nwhile (!file_exists(__DIR__ . '/go')) {\n    usleep(1000);\n    clearstatcache();\n}\nxdebug_connect_to_client();\n$a = 1;\necho $a;\n";
