@@ -56,7 +56,7 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
         }
     }
     let lines = Lines::new(text);
-    let bugs = crate::bugs::check(b, text, program, &names, &own.facts).into_iter().map(|b| (b.at, b.code, b.message, b.severity));
+    let bugs = crate::bugs::check(b, text, program, &names, &own.facts).into_iter().chain(crate::compare::check(b, text, program, &names)).map(|b| (b.at, b.code, b.message, b.severity));
     let list = found
         .into_iter()
         .map(|(span, message, severity)| (span, "compile_error", message, severity))
