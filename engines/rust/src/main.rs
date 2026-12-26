@@ -7,11 +7,13 @@
 //!   (`analyzer.rs`).
 
 mod analyzer;
+mod audit;
 mod cargo;
 mod child;
 mod coverage;
 mod debug;
 mod graph;
+mod manifest;
 
 mod moving;
 mod nested;
@@ -73,6 +75,8 @@ struct Engine {
     owners: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     analyzer: Mutex<Analyzer>,
     nested: nested::Nested,
+    /// The warning that the main workspace could not be indexed.
+    unindexed: Mutex<Option<String>>,
 }
 
 fn main() {
@@ -99,6 +103,7 @@ fn main() {
         workspaces: Default::default(),
         owners: Default::default(),
         nested: Default::default(),
+        unindexed: Default::default(),
     });
     let idle = e.clone();
     std::thread::spawn(move || {
@@ -235,6 +240,7 @@ impl Engine {
             ridx.notify("initialized", json!({}));
             if main && let Err(m) = e.wait_indexed(ridx, e.root(), Duration::from_secs(24 * 3600)) {
                 e.warn(&m);
+                *e.unindexed.lock().unwrap() = Some(m);
             }
             e.loading.store(false, Ordering::SeqCst);
             e.progress(json!({"kind": "end"}));
@@ -286,6 +292,8 @@ impl Engine {
     fn notified(self: &Arc<Self>, method: &str, p: &Value) {
         let Ok(ridx) = self.ridx() else { return };
         let path = p["textDocument"]["uri"].as_str().and_then(text::path_of);
+        // ridx reads these from the disk.
+        let only_ours = path.as_deref().is_some_and(manifest::is_manifest);
         match method {
             "initialized" => return self.load(),
             "textDocument/didOpen" => {
@@ -306,7 +314,9 @@ impl Engine {
             "workspace/didChangeWatchedFiles" => self.files_changed(p),
             _ => {}
         }
-        ridx.notify(method, p.clone());
+        if !only_ours {
+            ridx.notify(method, p.clone());
+        }
     }
 
     /// The Cargo workspace of a file in the project. One that is not the main one is loaded when
@@ -364,9 +374,13 @@ impl Engine {
             "semadex/newErrors" => return self.new_errors(&p),
             "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
             "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests")) => return graph::run(self, &p),
+            "semadex/task" if p["task"] == "audit" => return audit::run(self, &p),
             "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
             _ => {}
+        }
+        if let Some(a) = manifest::ask::asked(self, method, &p) {
+            return a;
         }
         // ridx knows this of programs, not of build scripts.
         if matches!(method, "textDocument/rename" | "textDocument/prepareRename")
@@ -467,7 +481,19 @@ impl Engine {
         }
     }
 
+    /// Takes the warning about the index back when it no longer holds.
+    fn look_at_index(&self) {
+        let mut told = self.unindexed.lock().unwrap();
+        let Some(m) = &*told else { return };
+        let Ok(ridx) = self.ridx() else { return };
+        if self.wait_indexed(ridx, self.root(), Duration::from_secs(5)).is_ok() {
+            self.say(&json!({"jsonrpc": "2.0", "method": "semadex/noticeOver", "params": {"message": m}}));
+            *told = None;
+        }
+    }
+
     fn report(&self, w: &Workspace) -> Result<Arc<Report>, Value> {
+        self.look_at_index();
         w.check(self.generation())
     }
 
@@ -485,10 +511,24 @@ impl Engine {
             None => Vec::new(),
             Some(w) => {
                 let r = self.report(&w)?;
-                items(&r, &file, 2)
+                match manifest::is_manifest(&file) {
+                    true => self.in_manifest(&w, &r, &file),
+                    false => items(self.root(), &r, &file, 2),
+                }
             }
         };
         Ok(json!({"kind": "full", "items": items}))
+    }
+
+    fn in_manifest(&self, w: &Workspace, r: &Report, file: &Path) -> Vec<Value> {
+        let mut all: Vec<&Problem> = r.problems.get(file).into_iter().flatten().collect();
+        let own = w.manifests(self.generation());
+        // Cargo knows best where both have something to say.
+        let line = |p: &Problem| p.lsp["range"]["start"]["line"].clone();
+        let told: Vec<Value> = all.iter().map(|p| line(p)).collect();
+        // Of a manifest that can't be read not much is known.
+        all.extend(own.get(file).into_iter().flatten().filter(|p| r.stopped.is_none() && !told.contains(&line(p))));
+        all.iter().map(|p| p.lsp.clone()).collect()
     }
 
     /// What the last change broke. `null` when it is not known how things were before it.
@@ -545,11 +585,15 @@ impl Engine {
         {
             let r = self.report(&w)?;
             let files = text::files_below(&main);
-            for f in files.filter(|f| f.extension().is_some_and(|e| e == "rs")) {
+            for f in files.filter(|f| f.extension().is_some_and(|e| e == "rs") || manifest::is_manifest(f)) {
                 // Files of other workspaces are left out, so the core asks for them one by one.
                 if self.workspace(&f).is_some_and(|o| o.root == w.root) {
+                    if manifest::is_manifest(&f) {
+                        out.push(json!({"uri": text::uri(&f), "version": null, "kind": "full", "items": self.in_manifest(&w, &r, &f)}));
+                        continue;
+                    }
                     let floor = if r.is_blocked_root(&f) { 2 } else { 3 };
-                    out.push(json!({"uri": text::uri(&f), "version": null, "kind": "full", "items": items(&r, &f, floor)}));
+                    out.push(json!({"uri": text::uri(&f), "version": null, "kind": "full", "items": items(&main, &r, &f, floor)}));
                 }
             }
         }
@@ -579,6 +623,10 @@ impl Engine {
             Some(r) => compiler_fixes(r.problems.get(&file).map_or(&[], Vec::as_slice), &p["range"]),
             None => Vec::new(),
         };
+        if manifest::is_manifest(&file) {
+            out.extend(compiler_fixes(w.manifests(self.generation()).get(&file).map_or(&[], Vec::as_slice), &p["range"]));
+            return Ok(json!(out));
+        }
         let fixing = !out.is_empty();
         if fixing && !only.is_empty() {
             return Ok(json!(out));
@@ -1016,7 +1064,14 @@ fn uncovered(message: &str, severity: u8) -> Value {
 }
 
 /// Problems of a file, or the reason why it was not checked.
-fn items(r: &Report, file: &Path, floor: u8) -> Vec<Value> {
+fn items(root: &Path, r: &Report, file: &Path, floor: u8) -> Vec<Value> {
+    if let Some((at, why)) = &r.stopped
+        && r.coverage(file) != Coverage::Checked
+    {
+        let at = at.strip_prefix(root).unwrap_or(at).display();
+        // Nothing of the project was checked, which must not look like a clean file.
+        return vec![uncovered(&format!("not checked: Cargo stops before it compiles it. {at}:{why}"), if floor == 2 { 1 } else { floor })];
+    }
     match r.coverage(file) {
         Coverage::Checked => r.problems.get(file).into_iter().flatten().map(|p| p.lsp.clone()).collect(),
         Coverage::Blocked => vec![uncovered("not checked: a crate that this one needs has errors; mend those first", floor)],

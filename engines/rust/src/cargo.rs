@@ -4,7 +4,7 @@
 //! else is asked. Cargo compiles only what changed since the last run.
 
 use crate::child::failure;
-use crate::text;
+use crate::{manifest, text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -79,6 +79,12 @@ pub struct Problem {
     pub fixes: Vec<Fix>,
 }
 
+impl Problem {
+    pub fn new(lsp: Value, head: String, fixes: Vec<Fix>) -> Problem {
+        Problem { lsp, head, times: 1, fixes }
+    }
+}
+
 /// Why a file has no problems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coverage {
@@ -100,6 +106,8 @@ pub struct Report {
     broken: HashSet<PathBuf>,
     blocked: HashSet<PathBuf>,
     nightly: HashSet<PathBuf>,
+    /// What keeps Cargo from compiling anything, with its place.
+    pub stopped: Option<(PathBuf, String)>,
 }
 
 impl Report {
@@ -117,6 +125,25 @@ impl Report {
         };
         let sets = [(&self.broken, Coverage::Checked), (&self.blocked, Coverage::Blocked), (&self.nightly, Coverage::Nightly)];
         sets.iter().filter_map(|(s, c)| Some((depth(s)?, *c))).max_by_key(|(d, _)| *d).map_or(Coverage::Unlinked, |(_, c)| c)
+    }
+
+    /// Cargo compiled nothing. An answer all the same if it says where the reason is.
+    fn stopped_by(mut self, stderr: &str, root: &Path, meta: &Value) -> Result<Report, Value> {
+        let said = manifest::said(stderr, root, meta);
+        let first = said.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p))).find(|(_, p)| p.lsp["severity"] == json!(1));
+        let Some((f, p)) = first else { return Err(failure(complaint(stderr))) };
+        let at = &p.lsp["range"]["start"];
+        let place = |k: &str| at[k].as_u64().unwrap_or(0) + 1;
+        let why = p.head.lines().next().unwrap_or("");
+        self.stopped = Some((f.clone(), format!("{}:{}: {why}", place("line"), place("character"))));
+        self.add(said);
+        Ok(self)
+    }
+
+    fn add(&mut self, said: BTreeMap<PathBuf, Vec<Problem>>) {
+        for (f, l) in said {
+            self.problems.entry(f).or_default().extend(l);
+        }
     }
 
     pub fn times_compiled(&self, file: &Path) -> usize {
@@ -169,7 +196,7 @@ pub fn workspace_of(file: &Path) -> Option<PathBuf> {
     Some(if found.is_absolute() { found } else { &manifest }.parent()?.to_owned())
 }
 
-fn packages(root: &Path) -> Vec<Value> {
+pub fn packages(root: &Path) -> Vec<Value> {
     let o = command("cargo")
         .args(["metadata", "--no-deps", "--offline", "--format-version=1", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
@@ -186,10 +213,12 @@ pub struct Dependency {
     pub name: String,
     /// It asks for features, which is a reason to have it without naming it.
     pub features: bool,
+    /// Tests, benchmarks or examples do name it.
+    pub only_tests: bool,
 }
 
 /// Dependencies that no Rust file and no text of their package names, not even in a comment, and no macro that
-/// it may call.
+/// it may call. Those that only tests name are there too, if they are not among those of tests.
 pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
     // With the crates themselves, whose names may differ from those of their packages.
     let o = command("cargo")
@@ -207,13 +236,15 @@ pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
         let Some(manifest) = p["manifest_path"].as_str().map(PathBuf::from) else { continue };
         let Ok(toml) = std::fs::read_to_string(&manifest) else { continue };
         let folder = manifest.parent().unwrap_or(root);
-        let mut words: HashSet<String> = HashSet::new();
+        let (mut words, mut in_tests): (HashSet<String>, HashSet<String>) = Default::default();
+        let tests = ["tests", "benches", "examples"].map(|d| folder.join(d));
         for f in crate::text::files_below(folder).filter(|f| f.extension().is_some_and(|e| e == "rs" || e == "md")) {
             let nearest = f.ancestors().skip(1).find(|d| d.join("Cargo.toml").is_file());
             if nearest == Some(folder)
                 && let Ok(t) = std::fs::read_to_string(&f)
             {
-                words.extend(t.split(|c: char| !crate::text::is_name_char(c)).filter(|w| !w.is_empty()).map(str::to_owned));
+                let of = if tests.iter().any(|d| f.starts_with(d)) { &mut in_tests } else { &mut words };
+                of.extend(t.split(|c: char| !crate::text::is_name_char(c)).filter(|w| !w.is_empty()).map(str::to_owned));
             }
         }
         let resolved = nodes.iter().find(|n| n["id"] == p["id"]).and_then(|n| n["deps"].as_array()).map_or(&[][..], Vec::as_slice);
@@ -267,8 +298,12 @@ pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
             if out.iter().any(|o: &Dependency| o.manifest == manifest && o.line == line + 1) {
                 continue;
             }
+            let only_tests = found.iter().any(|(n, _)| in_tests.contains(*n)) || in_tests.contains(&name.replace('-', "_"));
+            if only_tests && !(d["kind"].is_null() && d["target"].is_null()) {
+                continue;
+            }
             let features = d["features"].as_array().is_some_and(|f| !f.is_empty());
-            out.push(Dependency { manifest: manifest.clone(), line: line + 1, name: name.to_owned(), features });
+            out.push(Dependency { manifest: manifest.clone(), line: line + 1, name: name.to_owned(), features, only_tests });
         }
     }
     out
@@ -362,11 +397,15 @@ pub fn targets(root: &Path) -> Vec<Target> {
 pub struct Workspace {
     pub root: PathBuf,
     last: Mutex<Option<(u64, Instant, Arc<Report>)>>,
+    /// Our own findings in the manifests.
+    manifests: Mutex<Option<(u64, Arc<Manifests>)>>,
 }
+
+type Manifests = BTreeMap<PathBuf, Vec<Problem>>;
 
 impl Workspace {
     pub fn new(root: PathBuf) -> Workspace {
-        Workspace { root, last: Default::default() }
+        Workspace { root, last: Default::default(), manifests: Default::default() }
     }
 
     /// Problems as of `generation`, a number that goes up when files change.
@@ -407,21 +446,33 @@ impl Workspace {
         Ok(Some(new))
     }
 
+    /// Mistakes in the manifests that Cargo doesn't mention.
+    pub fn manifests(&self, generation: u64) -> Arc<Manifests> {
+        let mut last = self.manifests.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, m)) = last.as_ref().filter(|(g, _)| *g == generation) {
+            return m.clone();
+        }
+        let m = Arc::new(manifest::own(&self.root));
+        *last = Some((generation, m.clone()));
+        m
+    }
+
     /// The last report if nothing changed since, without running anything.
     pub fn known(&self, generation: u64) -> Option<Arc<Report>> {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, ..)| *g == generation).map(|(.., r)| r.clone())
     }
 
-    fn metadata(&self) -> Result<Value, Value> {
+    /// What Cargo says about the packages, or why it can't.
+    fn metadata(&self) -> Result<Value, String> {
         let o = command("cargo")
             .args(["metadata", "--no-deps", "--format-version=1"])
             .current_dir(&self.root)
             .output()
-            .map_err(|e| failure(format!("could not run cargo: {e}")))?;
+            .map_err(|e| format!("could not run cargo: {e}"))?;
         if !o.status.success() {
-            return Err(failure(complaint(&String::from_utf8_lossy(&o.stderr))));
+            return Err(String::from_utf8_lossy(&o.stderr).into_owned());
         }
-        serde_json::from_slice(&o.stdout).map_err(failure)
+        serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())
     }
 
     pub fn settings(&self) -> Settings {
@@ -429,7 +480,10 @@ impl Workspace {
     }
 
     fn run(&self) -> Result<Report, Value> {
-        let meta = self.metadata()?;
+        let meta = match self.metadata() {
+            Ok(m) => m,
+            Err(e) => return Report::default().stopped_by(&e, &self.root, &Value::Null),
+        };
         let mut c = command("cargo");
         c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"])
             .args(settings_in(&meta, &self.root).flags())
@@ -600,7 +654,7 @@ impl Collector<'_> {
                     (p.lsp, p.head) = (lsp, head.to_owned());
                 }
             }
-            None => of_file.push(Problem { lsp, head: head.to_owned(), times: 1, fixes }),
+            None => of_file.push(Problem::new(lsp, head.to_owned(), fixes)),
         }
     }
 
@@ -648,8 +702,9 @@ impl Collector<'_> {
             r.problems.remove(b);
         }
         if !success && r.broken.is_empty() && r.nightly.is_empty() {
-            return Err(failure(complaint(stderr)));
+            return self.report.stopped_by(stderr, self.root, meta);
         }
+        r.add(manifest::said(stderr, self.root, meta));
         if !success {
             let targets = meta["packages"].as_array().into_iter().flatten().flat_map(|p| p["targets"].as_array().into_iter().flatten());
             for t in targets {

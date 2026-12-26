@@ -298,8 +298,16 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
   when a file was not checked, because no target includes it or a crate it needs is broken.
+- `check` reads `Cargo.toml` too. What Cargo says, warnings included, is put on its line, also when Cargo stops there and
+  compiles nothing. Beyond that it finds dependencies that no code names, those that only tests need, files that
+  don't exist, and features that turn nothing on. `fixes` corrects a misspelt key, removes a dependency or moves it.
+- `outline`, `def`, `doc` and `refs` work in `Cargo.toml`: `doc Cargo.toml#serde` tells the version, its features and which
+  are on. `rename Cargo.toml#fast quick` renames a feature in every manifest and `cfg` of the workspace.
+- `run audit` looks the crates of `Cargo.lock` up in the RustSec advisories: what is known, who needs the crate, which
+  version mends it, and whether your code names the function in question. It fetches the whole list once a day and
+  sends nothing about the project. Entries ignored in `audit.toml` or `deny.toml` stay ignored.
 - `run build`, `test`, `lint` (Clippy), `format`, `doc`, `bench`, `run`, `fix`, `add`, `update`, `tree` and
-  `clean` are Cargo's. `semadex expand` shows the code a macro makes.
+  `clean` are Cargo's. `run why -- CRATE` tells who needs a crate, `run info -- CRATE` its versions and features. `semadex expand` shows the code a macro makes.
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
   which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
