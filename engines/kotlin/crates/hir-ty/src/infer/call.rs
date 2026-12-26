@@ -1992,9 +1992,40 @@ impl<'db> Inferrer<'db> {
         }
     }
 
+    /// semadex: whether an argument that is a function goes where `shaped`
+    /// takes a class.
+    fn converts_a_function(&self, shaped: &Shaped, arguments: &[Argument<'_>]) -> bool {
+        arguments
+            .iter()
+            .zip(&shaped.parameter_of)
+            .any(|(argument, index)| {
+                let is_function = match &argument.value {
+                    ArgumentValue::Typed { ty, .. } => matches!(ty, Ty::Function(_)),
+                    ArgumentValue::Pending(node) => node.kind() == "callable_reference",
+                    ArgumentValue::Lambda(_) => true,
+                };
+                let parameter = &shaped.candidate.signature.parameters[*index].ty;
+                is_function && matches!(parameter, Ty::Class(class) if !self.types.is_any(class))
+            })
+    }
+
     /// Of the candidates that fit, those no other is more specific than;
     /// then a non-`vararg` one over a `vararg` one.
-    fn most_specific(&self, applicable: Vec<Shaped>, arguments: &[Argument<'_>]) -> Vec<Shaped> {
+    fn most_specific(
+        &self,
+        mut applicable: Vec<Shaped>,
+        arguments: &[Argument<'_>],
+    ) -> Vec<Shaped> {
+        // semadex: one that takes the function as it is comes before one that
+        // makes a `fun interface` of it.
+        let converts: Vec<bool> = applicable
+            .iter()
+            .map(|shaped| self.converts_a_function(shaped, arguments))
+            .collect();
+        if converts.contains(&false) {
+            let mut converts = converts.iter();
+            applicable.retain(|_| converts.next() == Some(&false));
+        }
         // An extension's receiver counts as its first parameter:
         // `List<T>.first()` is more specific than `Iterable<T>.first()`.
         let parameter_types: Vec<Vec<Option<Ty>>> =
@@ -2417,16 +2448,25 @@ impl<'db> Inferrer<'db> {
             .iter()
             .find(|child| child.start_byte() < name_node.start_byte())
             .copied();
-        let receiver_type = receiver.map(|receiver| match receiver.kind() {
-            "type_identifier" | "user_type" | "nullable_type" => self.written_type(receiver),
-            _ => self.expression(receiver, None),
+        // semadex: the grammar calls a bare name before `::` a type, whatever
+        // it is: `repository::save`.
+        let named_value = receiver
+            .filter(|receiver| receiver.kind() == "type_identifier")
+            .and_then(|receiver| self.value_before_reference(receiver));
+        let is_value = named_value.is_some();
+        let receiver_type = named_value.or_else(|| {
+            receiver.map(|receiver| match receiver.kind() {
+                "type_identifier" | "user_type" | "nullable_type" => self.written_type(receiver),
+                _ => self.expression(receiver, None),
+            })
         });
+        let names_type = !is_value && receiver.is_some_and(|node| self.names_type(node));
         let mut is_static = false;
         let declarations: Vec<ItemLocation> = match &receiver_type {
             Some(receiver_type) => {
-                let class = receiver
-                    .filter(|node| self.names_type(*node))
-                    .and_then(|_| receiver_type.class())
+                let class = names_type
+                    .then(|| receiver_type.class())
+                    .flatten()
                     .map(|class| class.class);
                 let found = self.referable(receiver_type, class, name);
                 is_static = found.1;
@@ -2458,7 +2498,21 @@ impl<'db> Inferrer<'db> {
             }
             [only] => {
                 let receiver_type = receiver_type.as_ref().filter(|_| !is_static);
-                let ty = self.reference_type(*only, receiver_type);
+                let mut ty = self.reference_type(*only, receiver_type);
+                // semadex: a value's own function doesn't take the value again.
+                let is_bound = receiver.is_some() && !names_type
+                    || receiver_type.and_then(Ty::class).is_some_and(|class| {
+                        use hir_def::item_tree::ClassKind::{CompanionObject, Object};
+                        matches!(
+                            self.item_kind(class.class),
+                            ItemKind::Class(Object | CompanionObject)
+                        )
+                    });
+                if let Ty::Function(function) = &mut ty
+                    && is_bound
+                {
+                    function.receiver = None;
+                }
                 self.record(name_node, Reference::Declaration(*only), ty.clone());
                 ty
             }
@@ -2471,6 +2525,35 @@ impl<'db> Inferrer<'db> {
                 Ty::Unknown
             }
         }
+    }
+
+    /// semadex: the type of the value that the bare name before a `::` is,
+    /// `None` for a type's name.
+    fn value_before_reference(&mut self, node: SyntaxNode<'_>) -> Option<Ty> {
+        let name = self.name(node);
+        if self.lookup_value_local(name).is_none() {
+            // A type of the name isn't judged here, and a name that is nothing
+            // may be a type parameter.
+            let is_property = matches!(self.written_type(node), Ty::Error)
+                && (self.property_in_scope(name) || self.top_level_property(name).is_some());
+            if !is_property {
+                return None;
+            }
+        }
+        match self.identifier(node) {
+            super::expressions::Typed::Value(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// semadex: whether a receiver or a class around has a property `name`.
+    fn property_in_scope(&mut self, name: Name) -> bool {
+        let around = self.static_scopes.clone().into_iter();
+        let types: Vec<Ty> = (0..self.receivers.len())
+            .map(|index| self.receiver_type(index))
+            .chain(around.map(|class| Ty::Class(self.types.self_type(class))))
+            .collect();
+        types.iter().any(|ty| self.property_of(ty, name).is_some())
     }
 
     /// semadex: what `receiver::name` can mean, and whether it is no member
@@ -2534,8 +2617,14 @@ impl<'db> Inferrer<'db> {
         let Some(&receiver) = children.first() else {
             return Ty::Unknown;
         };
-        let class = match receiver.kind() {
-            "type_identifier" | "user_type" | "nullable_type" => self.written_type(receiver),
+        let named_value = Some(receiver)
+            .filter(|receiver| receiver.kind() == "type_identifier")
+            .and_then(|receiver| self.value_before_reference(receiver));
+        let class = match (named_value, receiver.kind()) {
+            (Some(value), _) => value.non_null(),
+            (None, "type_identifier" | "user_type" | "nullable_type") => {
+                self.written_type(receiver)
+            }
             _ => self.expression(receiver, None).non_null(),
         };
         crate::lower::builtin(

@@ -250,7 +250,7 @@ fn with_declared_bounds(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Op
             }
         })
         .collect();
-    changed.then(|| Ty::Class(*class, bounded))
+    changed.then_some(Ty::Class(*class, bounded))
 }
 
 pub fn is_subtype(db: &dyn Db, platform: hir_def::Platform, sub: &Ty, sup: &Ty) -> bool {

@@ -117,9 +117,10 @@ impl Gaps {
                 .any(|dep| !matches!(dep.target, DependencyTarget::Library(_)))
         });
         let text = std::cell::OnceCell::new();
+        let text = || text.get_or_init(|| std::fs::read_to_string(path).unwrap_or_default());
         let named = |diagnostic: &ide::Diagnostic| {
-            let text = text.get_or_init(|| std::fs::read_to_string(path).unwrap_or_default());
-            text.get(diagnostic.range.start().into()..diagnostic.range.end().into())
+            text()
+                .get(diagnostic.range.start().into()..diagnostic.range.end().into())
                 .unwrap_or("")
                 .to_owned()
         };
@@ -128,10 +129,14 @@ impl Gaps {
         let is_compiled = module.is_some() || !self.has_build || self.guessed;
         // One that is no Java from its first character on is a template.
         let is_java = is_compiled
-            || !diagnostics.iter().any(|diagnostic| {
-                diagnostic.code.as_str() == "syntax-error"
-                    && u32::from(diagnostic.range.start()) == 0
-            });
+            || !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_str() == "syntax-error")
+            || !(text().trim_start().starts_with(['#', '$', '<', '{', '%'])
+                || diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code.as_str() == "syntax-error"
+                        && u32::from(diagnostic.range.start()) == 0
+                }));
         diagnostics.retain(|diagnostic| {
             if !is_compiled && diagnostic.severity == ide::Severity::Error {
                 return is_java && diagnostic.code.as_str() == "syntax-error";

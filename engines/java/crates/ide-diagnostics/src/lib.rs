@@ -22219,4 +22219,217 @@ class Main {
         assert_eq!(cycles.len(), 1, "{diags:?}");
         assert_eq!(cycles[0].1, "this", "{diags:?}");
     }
+
+    /// semadex: code of well-known projects that compiles, cut down to what was reported wrongly.
+    #[test]
+    fn what_well_known_projects_write_is_right() {
+        let cases = [
+            (
+                "a functional interface that inherits its method from a generic one",
+                r#"
+interface Fn<A, B> { B apply(A a); }
+interface Provider<T> extends Fn<String, T> {
+    default T apply(String s) { return visit(s); }
+    T visit(String s);
+}
+class Main {
+    static <T> T with(Provider<T> p) { return p.apply(""); }
+    void run() { Integer n = with(String::length); System.out.println(n); }
+}
+"#,
+            ),
+            (
+                "an argument that takes its type from the overload meant",
+                r#"
+import java.util.List;
+class Main {
+    static String select(List<String> names, String name) { return name; }
+    static String select(List<Class<?>> classes, Class<?> of) { return ""; }
+    void run() { System.out.println(select(List.of(String.class), Integer.class)); }
+}
+"#,
+            ),
+            (
+                "whatever is asked for as an element of a wildcard list",
+                r#"
+import java.util.List;
+class Main {
+    static <T> T mock() { return null; }
+    void run(List<? extends Runnable> list) { list.add(mock()); }
+}
+"#,
+            ),
+            (
+                "entries of a map of objects",
+                r#"
+import java.util.Map;
+class Main {
+    static <K, V> Map.Entry<K, V> entry(K k, V v) { return null; }
+    static <K, V> Map<K, V> mapOf(Map.Entry<K, V>... all) { return null; }
+    static <K, V> Map<K, V> mapOf(Map.Entry<K, V> one, Map.Entry<K, V> two) { return null; }
+    static void take(Map<String, Object> map) { }
+    void run() { take(mapOf(entry("k", "v"))); take(mapOf(entry("k", "v"), entry("n", 1))); take(mapOf(entry("k", "v"), entry("l", "w"))); }
+}
+"#,
+            ),
+            (
+                "a method reference to one of several generic methods",
+                r#"
+interface Make<T, R> { R make(T t); }
+class Any<T> { }
+class Thrown<T extends Throwable> { }
+class Main {
+    static <T> Any<T> that(T t) { return null; }
+    static <T extends Throwable> Thrown<T> that(T t) { return null; }
+    static <T extends Runnable> T that(T t) { return null; }
+    static <T, R> R with(Class<T> c, Make<T, R> make) { return null; }
+    void run() {
+        Thrown<Throwable> thrown = with(Throwable.class, Main::that);
+        System.out.println(thrown);
+    }
+}
+"#,
+            ),
+            (
+                "a wildcard has the bound of its type parameter",
+                r#"
+import java.util.List;
+interface Check<T> { }
+class Text<S extends Text<S>> implements Check<S> { }
+class Main {
+    static void take(Check<? extends Text<?>> check) { }
+    static void same(Text<? extends Text<?>> check) { }
+    static <T extends Text<?>> T each(List<? extends Check<? extends T>> check) { return null; }
+    static <T> void all(T t, Check<? super T> check) { }
+    static <T> T met(T t, Check<? extends T> check) { return t; }
+    static Text<?> text() { return null; }
+    void run(Text<?> text, List<Text<?>> all) {
+        Check<? extends Text<?>> check = text();
+        Text<?> t = met(text, text());
+        List<Check<? extends Text<?>>> checks = List.of(text(), text());
+        System.out.println(check + "" + t + checks);
+        take(text); same(text); each(all); }
+}
+"#,
+            ),
+            (
+                "a chain of calls that return the type itself",
+                r#"
+import java.util.List;
+class Checks<S extends Checks<S, E>, E> {
+    S self() { return null; }
+    S has(List<? extends E> all) { return null; }
+    E first() { return null; }
+}
+class Main {
+    static Checks<?, String> of() { return null; }
+    static Checks<?, ? extends List<? extends Number>> lists() { return null; }
+    void run() {
+        String s = of().self().self().first();
+        System.out.println(s);
+        of().self().has(List.of("a")).self().has(List.of("b"));
+        List<? extends Number> n = lists().self().self().first();
+        System.out.println(n);
+        for (Number each : lists().self().self().first()) { System.out.println(each); }
+        checks(new Checks<?, ?>[0]);
+    }
+    void checks(Checks<?, ?>... all) {
+        for (Checks<?, ?> one : all) { one.self().self().has(List.of()).self().first(); }
+    }
+}
+"#,
+            ),
+            (
+                "the supertypes of a raw type are raw",
+                r#"
+import java.util.ArrayList;
+import java.util.List;
+class Names<T> extends ArrayList<List<T>> { }
+class Main {
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void run(Names names) {
+        List<List<String>> all = names;
+        names.add("a");
+        for (Object name : names) { System.out.println(name); }
+        List<String> first = (List<String>) names.get(0);
+        System.out.println(first + "" + all);
+    }
+}
+"#,
+            ),
+            (
+                "a void method is no callable",
+                r#"
+interface Call<T> { T call() throws Exception; }
+interface Act { void run() throws Exception; }
+class Main {
+    static <T> void submit(Call<T> call) { }
+    static void submit(Act act) { }
+    void work() { }
+    void run() { submit(this::work); }
+}
+"#,
+            ),
+            (
+                "generic constructors that take any number of arguments",
+                r#"
+class Latch { }
+class Box<T> {
+    Box(T... all) { }
+    Box(Latch latch, T... all) { }
+}
+class Main {
+    void run() { Box<String> box = new Box<>(new Latch(), "a", "b"); System.out.println(box); }
+}
+"#,
+            ),
+            (
+                "a class of a missing library",
+                r#"
+import com.missing.Base;
+interface Shape { }
+class Mine extends Base { }
+class Main {
+    static Shape shape(Mine mine) { return (Shape) mine; }
+    static void take(Shape shape) { }
+    void run(Mine mine) { take(mine); java.util.function.Supplier<Shape> s = () -> mine; s.get(); }
+}
+"#,
+            ),
+            (
+                "a call whose type an argument of a missing library decides",
+                r#"
+import com.missing.Observer;
+class Main {
+    static <E extends Runnable> E with(E e) { return e; }
+    void run() { with(new Observer()).await(); }
+}
+"#,
+            ),
+            (
+                "an overload that takes a class of a missing library",
+                r#"
+import com.missing.Optional;
+class Checks { void isTrue() { } }
+class Other { void isPresent() { } }
+class Main {
+    static Other that(Optional<?> optional) { return null; }
+    static Checks that(Boolean b) { return null; }
+    void run(boolean b) { that(b).isTrue(); }
+}
+"#,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, text) in cases {
+            let found: Vec<_> = without_unused(check(text))
+                .into_iter()
+                .filter(|(_, at)| !at.contains("missing"))
+                .collect();
+            if !found.is_empty() {
+                wrong.push(format!("{what}: {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

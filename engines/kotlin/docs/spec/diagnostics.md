@@ -264,7 +264,10 @@ marker's message when it has one. Silent:
 ### What "known completely" means
 
 A lookup's miss is a fact only when everything it searched was modelled:
-no implicit receiver of unknown type around, no lambda whose function type
+no implicit receiver of unknown type around (then no unqualified name is
+judged, a found one neither: the receiver may have a nearer one), no value
+checked to be one of two types without a common one (`x is Box<*> || x is
+Crate<*>`), no class declared in the function by that name, no lambda whose function type
 is unknown (it may have a receiver), every class in the receivers'
 hierarchies resolves all its supertypes and is written whole, the file
 isn't a script, and the name isn't one compiler plugins generate

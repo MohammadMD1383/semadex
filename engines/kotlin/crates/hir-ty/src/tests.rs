@@ -1837,3 +1837,39 @@ val store: Store = TODO()
         assert_eq!(Name::existing(never_declared), None, "{never_declared}");
     }
 }
+
+/// semadex: `repo::save`: the grammar calls the bare name a type.
+#[test]
+fn a_bare_name_before_a_reference_is_a_value_or_a_type() {
+    check_inference(
+        r#"
+//- /app/Use.kt
+package app
+class Repo { fun save(text: String): Int = 1 }
+class Holder(val repo: Repo) {
+    fun use() = repo::save
+}
+val top = Repo()
+fun <T : Any> use(local: Repo, value: T) {
+    local::save
+    top::save
+    Repo::save
+    local::class
+    Repo::class
+    Single::save
+}
+object Single { fun save(text: String): Int = 1 }
+"#,
+        expect![[r#"
+            repo@4 -> app.Holder.repo: Repo
+            save@4 -> app.Repo.save: (String) -> Int
+            Repo@6 -> app.Repo: Repo
+            local@8 -> local local@7: Repo
+            save@8 -> app.Repo.save: (String) -> Int
+            top@9 -> app.top: Repo
+            save@9 -> app.Repo.save: (String) -> Int
+            save@10 -> app.Repo.save: Repo.(String) -> Int
+            local@11 -> local local@7: Repo
+            save@13 -> app.Single.save: (String) -> Int"#]],
+    );
+}

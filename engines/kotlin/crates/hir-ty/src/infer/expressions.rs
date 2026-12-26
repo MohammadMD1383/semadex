@@ -597,7 +597,7 @@ impl Inferrer<'_> {
     }
 
     /// A top-level property (or an explicitly imported object member).
-    fn top_level_property(&mut self, name: Name) -> Option<(ItemLocation, Ty)> {
+    pub(super) fn top_level_property(&mut self, name: Name) -> Option<(ItemLocation, Ty)> {
         let levels = self.top_level(name);
         for level in levels.iter() {
             let found = level.iter().find(|location| {
