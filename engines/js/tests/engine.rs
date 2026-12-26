@@ -2134,6 +2134,55 @@ fn an_import_is_offered_only_where_it_helps() {
 }
 
 #[test]
+fn sorted_imports_keep_the_style_of_the_file() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("lib.ts", "export interface Kind { a: 1 }\nexport const go = 1, make = () => 1;\n"),
+        ("node_modules/ext/index.d.ts", "declare global { interface Own { x: 1 } }\nexport type A = 1;\n"),
+        ("a.ts", "import type {} from 'ext'\nimport {\n  make,\n  go,\n} from './lib'\nimport { Kind } from './lib'\n\nexport * from './z'\nexport * from './b'\nexport const x: Own = { x: 1 }, y = [make, go]\n"),
+        ("b.ts", "import { go } from './lib'\nimport type {} from 'ext'\n\nexport const x: Own = { x: 1 }, y = go\n"),
+        ("z.ts", "export const z = make()\n"),
+    ]);
+    let mut organized = |file: &str| {
+        let uri = e.uri(file);
+        let source = std::fs::read_to_string(e.root.join(file)).unwrap();
+        e.open(file);
+        let end = json!({"line": source.matches('\n').count(), "character": 0});
+        let found = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": end}, "context": {"diagnostics": [], "only": ["source.organizeImports"]}}));
+        applied(&source, &found[0]["edit"]["changes"][&uri])
+    };
+    assert_eq!(organized("a.ts"), "import type {} from 'ext'\nimport {\n  go,\n  make,\n} from './lib'\n\nexport * from './z'\nexport * from './b'\nexport const x: Own = { x: 1 }, y = [make, go]\n");
+    let b = organized("b.ts");
+    assert!(b.contains("import type {} from 'ext'\n") && b.contains("import { go } from './lib'\n"), "{b}");
+    e.open("z.ts");
+    let uri = e.uri("z.ts");
+    let d = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}))["items"][0].take();
+    let found = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": ["quickfix"]}}));
+    let add = found.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().starts_with("Add import")).unwrap();
+    assert_eq!(applied("export const z = make()\n", &add["edit"]["changes"][&uri]).lines().next(), Some("import { make } from \"./lib\""));
+}
+
+#[test]
+fn a_search_finds_own_names_first() {
+    let many: String = (0..300).map(|i| format!("export interface L{i} {{ value: {i} }}\n")).collect();
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": ["big"]}}"#),
+        ("node_modules/@types/big/index.d.ts", &format!("{many}export const onlyThere: 1;\n")),
+        ("z.ts", "export class Z { value = 1; getUserName() {} }\nexport type T = 1;\nexport const f = () => 1;\n"),
+    ]);
+    let mut names = |query: &str| {
+        let found = e.ask("workspace/symbol", json!({"query": query}));
+        found.as_array().unwrap().iter().map(|s| format!("{} {} {}", s["name"].as_str().unwrap(), s["kind"], s["location"]["uri"].as_str().unwrap().rsplit('/').next().unwrap())).collect::<Vec<_>>()
+    };
+    let all = names("value");
+    assert_eq!(all[0], "value 7 z.ts", "{:?}", all.iter().filter(|n| n.contains("z.ts")).collect::<Vec<_>>());
+    assert_eq!(names("getName")[0], "getUserName 6 z.ts");
+    assert_eq!(names("onlyThere"), ["onlyThere 13 index.d.ts"]);
+    assert_eq!(names("alue").iter().filter(|n| n.ends_with(" z.ts")).count(), 1);
+    assert_eq!(names("vlue"), Vec::<String>::new());
+}
+
+#[test]
 fn a_public_name_follows_a_move_only_where_a_pattern_makes_it() {
     let package = |exports: &str| format!(r#"{{"name": "@own/lib", "exports": {exports}}}"#);
     let config = r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "types": [], "paths": {"@own/lib/*": ["./src/*.ts"]}}}"#;

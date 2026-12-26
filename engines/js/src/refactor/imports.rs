@@ -204,6 +204,52 @@ pub fn right(f: &mut File, uri: &str, problems: &Value, offered: &mut Vec<Value>
     }
 }
 
+/// tsrs writes imports with `;` and four spaces, whatever the file has. It also takes
+/// `import type {} from ".."` for unused, which brings in what a package declares for all.
+pub fn as_written_here(f: &File, uri: &str, actions: &mut [Value]) {
+    for a in actions {
+        let organizing = a["kind"].as_str().is_some_and(|k| k.starts_with("source.organizeImports"));
+        if !organizing && !a["title"].as_str().is_some_and(|t| t.contains(" import from ") || t.contains(" missing imports")) {
+            continue;
+        }
+        let Some(edits) = a["edit"]["changes"][uri].as_array_mut() else { continue };
+        for e in edits.iter_mut() {
+            let Some(text) = e["newText"].as_str() else { continue };
+            let line = |l: &str| {
+                let l = match l.strip_prefix("    ") {
+                    Some(rest) if !rest.starts_with(' ') => format!("{}{rest}", f.unit),
+                    _ => l.to_owned(),
+                };
+                let ends = l.trim_end().strip_suffix(';').filter(|b| f.semi.is_empty() && b.ends_with(['"', '\'', ')', '}']) && l.trim_start().starts_with(['i', 'e', '}']));
+                ends.map_or(l.clone(), |b| format!("{b}{}", &l[l.trim_end().len()..]))
+            };
+            let text: Vec<String> = text.split('\n').map(line).collect();
+            e["newText"] = json!(text.join("\n"));
+        }
+        if !organizing {
+            continue;
+        }
+        // Nobody asked for another order of what the file exports.
+        let exports: Vec<_> = f.statements().iter().filter(|s| s.kind() == Kind::ExportDeclaration).map(|s| f.start(*s)..f.end(*s)).collect();
+        edits.retain(|e| {
+            let at = bytes(f.text, &e["range"]);
+            !exports.iter().any(|x| at.contains(&x.start) || x.contains(&at.start))
+        });
+        let empty = |s: &P<Node>| {
+            let clause = clause_of(*s)?;
+            let bindings = clause.as_import_clause().named_bindings.filter(|b| b.kind() == Kind::NamedImports)?;
+            (clause.name().is_none() && bindings.as_named_imports().elements.nodes().is_empty()).then_some(*s)
+        };
+        for s in f.statements().iter().filter_map(empty) {
+            let Some(i) = edits.iter().position(|e| bytes(f.text, &e["range"]).contains(&f.start(s))) else { continue };
+            match edits[i]["newText"].as_str() {
+                None | Some("") => _ = edits.remove(i),
+                Some(text) => edits[i]["newText"] = json!(format!("{}\n{text}", f.slice(s))),
+            }
+        }
+    }
+}
+
 fn new_texts(a: &Value) -> impl Iterator<Item = &str> {
     let files = a["edit"]["changes"].as_object().into_iter().flat_map(|c| c.values());
     files.filter_map(Value::as_array).flatten().filter_map(|e| e["newText"].as_str())

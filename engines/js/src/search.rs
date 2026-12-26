@@ -33,12 +33,13 @@ fn rank(name: &str, query: &str, small: &str) -> Option<usize> {
 fn words(name: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut before = '_';
-    for c in name.chars() {
+    let mut rest = name.chars().peekable();
+    while let Some(c) = rest.next() {
         if !c.is_alphanumeric() {
             before = '_';
             continue;
         }
-        if before == '_' || c.is_uppercase() && !before.is_uppercase() {
+        if before == '_' || c.is_uppercase() && (!before.is_uppercase() || rest.peek().is_some_and(|n| n.is_lowercase())) {
             out.push(String::new());
         }
         out.last_mut().expect("just made").extend(c.to_lowercase());
@@ -88,7 +89,7 @@ pub fn answer(e: &Engine, p: &Value) -> Answer {
 }
 
 fn is_own(root: &Path, file: &Path) -> bool {
-    file.strip_prefix(root).is_ok_and(|p| !p.components().any(|c| c.as_os_str() == "node_modules"))
+    file.strip_prefix(root).is_ok_and(|p| !p.components().any(|c| c.as_os_str() == "node_modules" || c.as_os_str() == ".cache"))
 }
 
 fn matching(e: &Engine, rank: &dyn Fn(&str) -> Option<usize>) -> Answer {

@@ -208,7 +208,7 @@ fn indentation(source: &str) -> String {
 fn semicolon(file: P<SourceFile>, source: &str) -> &'static str {
     let (mut with, mut without) = (0, 0);
     scope::walk(file.as_node(), &mut |n| {
-        if matches!(n.kind(), Kind::VariableStatement | Kind::ExpressionStatement | Kind::ReturnStatement | Kind::ImportDeclaration) {
+        if matches!(n.kind(), Kind::VariableStatement | Kind::ExpressionStatement | Kind::ReturnStatement | Kind::ImportDeclaration | Kind::ExportDeclaration) {
             // The `;` of `;(a)` on the next line says the opposite.
             if source[..offset(n.end())].strip_suffix(';').is_some_and(|s| !s.ends_with('\n')) { with += 1 } else { without += 1 }
         }
@@ -311,6 +311,10 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
     let only = p["context"]["only"].as_array();
     let wanted = |kind: &str| only.is_none_or(|w| w.iter().filter_map(Value::as_str).any(|k| k.starts_with(kind)));
     let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let importing = |a: &Value| a["edit"].is_object() && (a["kind"].as_str().is_some_and(|k| k.starts_with("source.")) || a["title"].as_str().is_some_and(|t| t.contains("import")));
+    if out.iter().any(importing) {
+        with_file(e, uri, |f| imports::as_written_here(f, uri, &mut out))?;
+    }
     if wanted("quickfix") && p["context"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty()) {
         // The name is there. It is what is done with it that is wrong.
         let known = |d: &Value| matches!(d["code"].as_i64(), Some(2689 | 2693));
