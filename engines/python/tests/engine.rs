@@ -876,6 +876,96 @@ fn names_circles_of_imports() {
     assert!(now["data"][0]["failures"][0].as_str().unwrap().contains("c.py:1 needs `A` from `a`"), "{now:#}");
 }
 
+#[test]
+fn says_which_modules_import_which() {
+    let files = [
+        ("shop/__init__.py", ""),
+        ("shop/a.py", "import json\nfrom shop.b import x\nfrom .c.d import *\n"),
+        ("shop/b.py", "def x():\n    from . import a\n    return a\n"),
+        ("shop/c/__init__.py", ""),
+        ("shop/c/d.py", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from shop.a import x\ny = 1\n"),
+        ("tests/test_a.py", "from shop import a, b\n"),
+    ];
+    let now = asked("d1", &files, "dependencies", &[]);
+    assert_eq!(now["data"]["circles"], json!([{"in": "shop", "members": ["shop.a", "shop.b"], "places": ["shop/a.py:2", "shop/b.py:2"]}]), "{now:#}");
+    let text = now["text"].as_str().unwrap();
+    assert!(text.contains("shop.a -> shop.c  1 import, first at shop/a.py:3") && text.contains("shop.c -> shop.a  1 import, only for types, first at shop/c/d.py:3"), "{text}");
+    let now = asked("d2", &files, "dependencies", &["shop/a.py"]);
+    let of = |k: &str| now["data"][k].as_array().unwrap().iter().map(|m| m["to"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!((of("uses"), of("used_by"), of("outside")), (vec!["shop.b", "shop.c.d"], vec!["shop.b", "shop.c.d", "tests.test_a"], vec!["json"]), "{now:#}");
+}
+
+const SHAPES: [(&str, &str); 4] = [
+    ("app/__init__.py", ""),
+    ("app/util.py", "import json as j\n__all__ = ['none']\ndef none(x): return x is None\ndef empty(x): return len(x) == 0\n"),
+    (
+        "app/a.py",
+        "import json\nfrom json import loads as read\nfrom app.util import empty\n\n\ndef f(x, y):\n    a = json.loads(x)\n    b = read(\n        x,  # why\n    )\n    if x == None and not y == None:\n        return empty(x) or empty(y + \"a\")\n    return a == None, b\n\n\ndef g(items: list[str], n, *rest, key=None) -> int:\n    if n:\n        # first\n        print(n)  # and\n    print(items,\n          n)\n    return len(items) == 0, len(rest) == 0, len(n) == 0, h(1, key=n, other=2), \"a %s\" % n\n\n\ndef h(*a, **k): return a\n",
+    ),
+    ("app/b.py", "from .util import *\n\n\ndef empty(a): return True\nempty(1)\n\n\ndef late(json):\n    print(json.loads(1))\n    import json.decoder as d\n    return d\n"),
+];
+
+#[test]
+fn code_is_found_by_its_shape() {
+    let mut e = Engine::new("f1", &SHAPES);
+    let cwd = e.root.to_str().unwrap().to_string();
+    let mut find = |args: &[&str]| {
+        let now = e.try_ask("semadex/task", json!({"task": "find", "args": args, "cwd": cwd}))?;
+        Ok::<_, String>(now["data"]["matches"].as_array().unwrap().iter().map(|m| format!("{}:{}", m["file"].as_str().unwrap(), m["line"])).collect::<Vec<_>>())
+    };
+    assert_eq!(find(&["json.loads($a)"]).unwrap(), ["app/a.py:7", "app/a.py:8"]);
+    assert_eq!(find(&["empty($a)"]).unwrap(), ["app/a.py:12", "app/a.py:12", "app/b.py:5"]);
+    assert_eq!(find(&["empty($a)", "--at", "app/b.py"]).unwrap(), ["app/b.py:5"]);
+    assert_eq!(find(&["app.util.empty($a)", "app/a.py"]).unwrap().len(), 2);
+    assert_eq!(find(&["h($a, other=$o, **$$$k)"]).unwrap(), ["app/a.py:22"]);
+    assert_eq!(find(&["h($a, other=$o)"]).unwrap().len(), 0);
+    assert_eq!(find(&["'a %s' % $a"]).unwrap(), ["app/a.py:22"]);
+    assert_eq!(find(&["def $f($$$a): $$$b"]).unwrap().len(), 7);
+    assert_eq!(find(&["len($x) == 0", "--where", "x=list"]).unwrap(), ["app/a.py:22"]);
+    assert_eq!(find(&["len($x) == 0", "--where", "x=collections.abc.Sequence"]).unwrap().len(), 2);
+    assert_eq!(find(&["if $c: $$$_\nprint($$$_)"]).unwrap(), ["app/a.py:17"]);
+    assert!(find(&["$a"]).unwrap_err().contains("fits everything") && find(&["f($a"]).unwrap_err().contains("not Python") && find(&["f($a)", "nowhere"]).unwrap_err().contains("is not there"));
+}
+
+#[test]
+fn code_is_replaced_by_its_shape() {
+    let replaced = |name: &str, args: &[&str]| {
+        let mut e = Engine::new(name, &SHAPES);
+        let cwd = e.root.to_str().unwrap().to_string();
+        let args: Vec<&str> = args.iter().copied().chain(["--apply"]).collect();
+        let now = e.ask("semadex/task", json!({"task": "replace", "args": args, "cwd": cwd}));
+        let left: Vec<String> = now["data"]["left"].as_array().into_iter().flatten().map(|l| format!("{}: {}", l["line"], l["left"].as_str().unwrap())).collect();
+        (changed(&e, &now["edit"]), left)
+    };
+    let has = |now: &(std::collections::BTreeMap<String, String>, Vec<String>), path: &str, parts: &[&str]| {
+        for p in parts {
+            assert!(now.0.get(path).is_some_and(|t| t.contains(p)), "{p}\n{now:#?}");
+        }
+    };
+    let now = replaced("r1", &["$a == None", "$a is None"]);
+    has(&now, "app/a.py", &["if x is None and not y is None:", "return a is None, b"]);
+    // Imports come and go, and a comment is not lost.
+    let now = replaced("r2", &["json.loads($a)", "ast.literal_eval($a)"]);
+    has(&now, "app/a.py", &["from json import loads as read\nfrom app.util import empty\nimport ast\n", "a = ast.literal_eval(x)\n    b = read("]);
+    assert!(!now.0["app/a.py"].contains("import json\n"), "{now:#?}");
+    assert_eq!((now.0.len(), &now.1), (1, &vec!["8: the comment `# why` would be lost".to_string()]));
+    let now = replaced("r3", &["len($x) == 0", "app.util.none($x or [])"]);
+    has(&now, "app/a.py", &["import app.util\n", "return app.util.none(items or []), app.util.none(rest or [])"]);
+    // Parentheses where they are needed, and layout that stays.
+    let now = replaced("r4", &["empty($x)", "$x * 2", "--at", "app/a.py"]);
+    has(&now, "app/a.py", &["return x * 2 or (y + \"a\") * 2"]);
+    let now = replaced("r5", &["print($$$a)", "print(1, $$$a, flush=True)", "app/a.py"]);
+    has(&now, "app/a.py", &["        print(1, n, flush=True)  # and\n", "    print(1, items,\n          n, flush=True)\n"]);
+    let now = replaced("r6", &["if $c: $$$b", "while $c and 1:\n    $$$b\n    break", "app/a.py"]);
+    has(&now, "app/a.py", &["    while (x == None and not y == None) and 1:\n        return", "    while n and 1:\n        # first\n        print(n)\n        break  # and\n"]);
+    let now = replaced("r7", &["def g($$$a): $$$b", "def g($$$a, z=1): $$$b"]);
+    assert_eq!(now.1, ["16: its return type `int` would be lost; write it in the pattern"]);
+    let now = replaced("r8", &["h($$$a, key=$k)", "h($k, $$$a)"]);
+    has(&now, "app/a.py", &["h(n, 1, other=2)"]);
+    let now = replaced("r9", &["$x = json.loads($_)", "", "app/a.py"]);
+    has(&now, "app/a.py", &["def f(x, y):\n    b = read("]);
+}
+
 /// The interpreter that the tests run with has no packages, so these projects use `unittest`.
 #[test]
 fn tells_which_lines_no_test_runs_and_where_time_goes() {

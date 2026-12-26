@@ -875,19 +875,28 @@ impl Call<'_> {
         let mut synced = Vec::new();
         let mut items = Vec::new();
         let mut unchecked = Vec::new();
+        let mut missing = Vec::new();
         let mut whole = Vec::new();
         let mut reports = HashMap::new();
         let mut others: Vec<(Arc<Session>, Reports)> = Vec::new();
         let (mut checked, mut ignored, mut off) = (0, 0, 0);
         let mut complete = true;
         for f in &files {
-            let s = match self.ws.checker_for(f, &mut synced) {
-                Ok(s) => s,
-                Err(e) if e.kind == Kind::NoEngine => {
+            // Trying again takes a walk through the whole project, for each file.
+            let engine = self.ws.engine_of(f);
+            let known = if missing.contains(&engine) { None } else { Some(self.ws.checker_for(f, &mut synced)) };
+            let s = match known {
+                Some(Ok(s)) => s,
+                None => {
                     unchecked.push(json!(self.ws.shown(f)));
                     continue;
                 }
-                Err(e) => return Err(e),
+                Some(Err(e)) if e.kind == Kind::NoEngine => {
+                    missing.push(engine);
+                    unchecked.push(json!(self.ws.shown(f)));
+                    continue;
+                }
+                Some(Err(e)) => return Err(e),
             };
             complete &= s.spec.check == Coverage::Complete;
             checked += 1;
@@ -1624,10 +1633,32 @@ impl Call<'_> {
         let s = if t.early { self.ws.started(spec, &self.ws.root)? } else { self.ws.session(spec, &self.ws.root)? };
         let params = json!({"task": own, "args": args, "cwd": self.cwd()});
         let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
+        if !v["edit"].is_null() {
+            self.write_for(&s, &mut v)?;
+        }
         Ok(json!({
             "task": t.name, "ok": v["ok"], "text": v["text"].take(), "data": v["data"].take(),
             "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         }))
+    }
+
+    /// Writes what a task wants changed, and adds to its answer what that broke.
+    fn write_for(&self, s: &Arc<Session>, v: &mut Value) -> Result<()> {
+        let plan = Plan::from_workspace_edit(&v["edit"])?;
+        let params = json!({"apply": true, "cwd": self.params["cwd"]});
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.finish_checked(plan, std::slice::from_ref(s), &self.ws.root)?;
+        let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
+        text += "\n";
+        text += &match &done["new_errors"] {
+            Value::Null => "not checked, because so many files changed; `semadex check` does it".to_owned(),
+            new => crate::render::text("rename", &json!({"moved": [], "applied": true, "new_errors": new})),
+        };
+        v["text"] = json!(text.trim_end());
+        if v["data"].is_object() {
+            v["data"]["applied"] = json!(true);
+            v["data"]["new_errors"] = done["new_errors"].clone();
+        }
+        Ok(())
     }
 
     /// What engines are loading, for those who wait.
