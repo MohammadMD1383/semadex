@@ -213,6 +213,49 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
     }
 }
 
+#[test]
+fn a_step_goes_into_closures_that_the_library_calls() {
+    let lib = "\
+pub fn sum(v: &[u32]) -> u32 {
+    let by = 3;
+    let all: u32 = v.iter().map(|x| {
+        let y = x * by;
+        y + 1
+    }).sum();
+    all
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sums() {
+        assert_eq!(super::sum(&[1, 2]), 11);
+    }
+}
+";
+    for lldb in [false, true] {
+        let mut a = Adapter::with(lib, lldb);
+        a.start(&["cargo", "test", "sums"], json!([{"line": 2}]));
+        let mut thread = a.event("stopped")["threadId"].clone();
+        let mut lines = Vec::new();
+        for _ in 0..12 {
+            a.ask("stepIn", json!({"threadId": thread}));
+            let s = a.event("stopped");
+            assert_eq!(s["reason"], json!("step"), "{s}");
+            thread = s["threadId"].clone();
+            let (function, line, _) = a.place(&thread);
+            lines.push((function.contains("closure"), line));
+            if line > 6 {
+                break;
+            }
+        }
+        lines.dedup();
+        let inside: Vec<u64> = lines.iter().filter(|l| l.0).map(|l| l.1).filter(|l| [4, 5].contains(l)).collect();
+        assert_eq!(inside, [4, 5, 4, 5], "lldb: {lldb}, {lines:?}");
+        // The compiler may have nothing for the line with `all`.
+        assert!(lines.last().is_some_and(|l| !l.0 && l.1 > 6), "lldb: {lldb}, {lines:?}");
+    }
+}
+
 const LOOP: &str = "\
 pub fn tick(n: u32) -> u32 {
     let twice = n * 2;

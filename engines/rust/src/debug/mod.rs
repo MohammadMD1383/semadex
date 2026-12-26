@@ -88,6 +88,13 @@ struct Session {
     /// It stopped because of a panic.
     panicked: AtomicBool,
     stepping: AtomicBool,
+    /// Breakpoints for the step under way.
+    armed: Mutex<HashSet<u64>>,
+    is_armed: AtomicBool,
+    /// The step under way, and the function and line where it began.
+    step: Mutex<(String, Option<(String, u64)>)>,
+    /// How often this step was led out of the standard library.
+    outs: AtomicU64,
     scope: AtomicU64,
     ended: AtomicBool,
     /// The program ran before we came, and goes on after us.
@@ -170,6 +177,28 @@ impl Debugger {
         r["error"].as_str().map_or(Ok(r.clone()), |e| Err(e.to_owned()))
     }
 
+    fn top(&self, thread: &Value, levels: usize) -> Vec<Value> {
+        let r = self.request("stackTrace", json!({"threadId": thread, "startFrame": 0, "levels": levels})).unwrap_or_default();
+        r["stackFrames"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Runs one of our helpers for steps: `arm`, `out` or `disarm`. Gives the numbers of the breakpoints it made, and
+    /// nothing if it can't.
+    fn steps(&self, what: &str, thread: &Value) -> Option<HashSet<u64>> {
+        if !self.lldb {
+            let arguments = if what == "disarm" { String::new() } else { thread.to_string() };
+            // Its own breakpoints have numbers below zero.
+            let r =
+                self.request("evaluate", json!({"expression": format!("python semadex_{what}({arguments})"), "context": "repl"})).ok()?;
+            let done = what != "out" || r["result"].as_str().is_some_and(|t| t.contains("armed"));
+            return done.then(HashSet::new);
+        }
+        // The command wants a frame.
+        let r = self.command(&format!("semadex-{what}"), &self.top(thread, 1).first()?["id"], "").ok()?;
+        let ids: HashSet<u64> = r["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        (what != "out" || !ids.is_empty()).then_some(ids)
+    }
+
     fn evaluate(&self, code: &str, frame: &Value) -> Result<Value, String> {
         if self.lldb {
             return value::evaluate(code, &|c| self.command("semadex-eval", frame, &ascii(c)), None);
@@ -209,6 +238,10 @@ pub fn main() {
         state: Default::default(),
         panicked: AtomicBool::new(false),
         stepping: AtomicBool::new(false),
+        armed: Default::default(),
+        is_armed: AtomicBool::new(false),
+        step: Default::default(),
+        outs: AtomicU64::new(0),
         scope: AtomicU64::new(OURS),
         ended: AtomicBool::new(false),
         attached: AtomicBool::new(false),
@@ -521,6 +554,14 @@ impl Session {
                 self.panicked.store(false, Ordering::SeqCst);
                 lock(&self.state).scopes.clear();
                 lock(&d.counts).clear();
+                self.outs.store(0, Ordering::SeqCst);
+                if command != "continue" {
+                    *lock(&self.step) = (command.to_owned(), d.top(&p["threadId"], 1).first().map(place_of));
+                }
+                if command == "stepIn" {
+                    *lock(&self.armed) = d.steps("arm", &p["threadId"]).unwrap_or_default();
+                    self.is_armed.store(true, Ordering::SeqCst);
+                }
                 lock(&d.frames).clear();
                 d.request(command, p.clone())
             }
@@ -533,7 +574,7 @@ impl Session {
                     && let Some(all) = r["stackFrames"].as_array_mut()
                 {
                     // The panic's own machinery is not where it happened.
-                    let own = |f: &Value| f["source"]["path"].as_str().is_some_and(|p| !p.contains("/library/") && Path::new(p).is_file());
+                    let own = |f: &Value| f["source"]["path"].as_str().is_some_and(is_own);
                     all.drain(..all.iter().position(own).unwrap_or(0));
                 }
                 Ok(r)
@@ -679,7 +720,51 @@ impl Session {
         if body["reason"] == json!("attach") {
             return;
         }
-        let hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        let mut hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        if self.stepping.load(Ordering::SeqCst)
+            && let Ok(d) = self.debugger()
+        {
+            let armed = std::mem::take(&mut *lock(&self.armed));
+            let any = !hit.is_empty() || body["hitBreakpointIds"].as_array().is_some_and(|h| !h.is_empty());
+            hit.retain(|h| !armed.contains(h));
+            if self.is_armed.swap(false, Ordering::SeqCst) {
+                d.steps("disarm", &body["threadId"]);
+            }
+            if hit.is_empty() && (any || body["reason"] == json!("step")) {
+                body["reason"] = json!("step");
+                if let Some(b) = body.as_object_mut() {
+                    b.remove("hitBreakpointIds");
+                }
+                let stack = d.top(&body["threadId"], 100);
+                let mut own = stack.iter().map(|f| f["source"]["path"].as_str().is_some_and(is_own));
+                let outs = self.outs.load(Ordering::SeqCst);
+                let (command, from) = lock(&self.step).clone();
+                let thread = json!({"threadId": body["threadId"]});
+                if own.next() == Some(false) && own.any(|o| o) {
+                    // At the end of a closure or function that the library called, the step ends in the library.
+                    if outs < 20
+                        && let Some(armed) = d.steps("out", &body["threadId"])
+                    {
+                        *lock(&self.armed) = armed;
+                        self.is_armed.store(true, Ordering::SeqCst);
+                        self.outs.store(outs + 1, Ordering::SeqCst);
+                        if d.request("continue", thread).is_ok() {
+                            return;
+                        }
+                    }
+                } else if (1..20).contains(&outs) && stack.first().map(place_of) == from {
+                    // Back in the middle of the line where it began.
+                    self.outs.store(outs + 1, Ordering::SeqCst);
+                    if command == "stepIn" {
+                        *lock(&self.armed) = d.steps("arm", &body["threadId"]).unwrap_or_default();
+                        self.is_armed.store(true, Ordering::SeqCst);
+                    }
+                    if d.request(&command, thread).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
         let (panic, special) = {
             let s = lock(&self.state);
             (hit.iter().any(|h| s.panics.contains(h)), hit.iter().map(|h| s.special.get(h).cloned()).collect::<Vec<_>>())
@@ -746,6 +831,15 @@ impl Session {
         }
         "panic".into()
     }
+}
+
+fn place_of(frame: &Value) -> (String, u64) {
+    (frame["name"].as_str().unwrap_or("").to_owned(), frame["line"].as_u64().unwrap_or(0))
+}
+
+/// Whether a source file is no part of the standard library.
+fn is_own(path: &str) -> bool {
+    !path.contains("/library/") && Path::new(path).is_file()
 }
 
 /// Adds how to allow it to the system's refusal to debug a process.
