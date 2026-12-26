@@ -443,6 +443,10 @@ impl<'ast, 'arena> Comparer<'_, 'ast, 'arena> {
         match c {
             Call::Function(c) => {
                 let f = self.function_named(c)?;
+                // One that PHP 7 lets give false, where that is no reason to check for it.
+                if f.return_type.as_ref().is_some_and(|t| t.is_benevolent()) {
+                    return None;
+                }
                 self.declared(&f.native_return_type.as_ref().filter(|_| !f.from_unbundled_extension)?.to_string(), None)
             }
             Call::Method(c) => of_method(self.receiver(c.object, depth), &c.method),

@@ -16,6 +16,10 @@ use crate::text::message;
 /// More of them in one file have another reason than spelling.
 const MOST: usize = 50;
 
+/// Words of the language that stand where a class or a function can.
+const CLASS_WORDS: [&str; 3] = ["static", "self", "parent"];
+const FUNCTION_WORDS: [&str; 13] = ["isset", "empty", "unset", "exit", "die", "declare", "array", "list", "eval", "require", "require_once", "include", "include_once"];
+
 /// What may stand in the place of a wrong name.
 struct Meant {
     /// As the message tells it.
@@ -41,6 +45,11 @@ pub fn tell(b: &Backend, facts: &FileFacts, uri: &str, text: &str, found: &mut [
         let Some(Code::String(code)) = &d.code else { continue };
         // Variables depend on the place.
         let place = if code == "unknown_variable" { format!("{:?}", d.range.start) } else { String::new() };
+        if let Some((names, texts)) = elsewhere(b, facts, uri, text, d) {
+            d.message = format!("{}, {names} isn't imported", message(d)).into();
+            d.data = Some(json!({"meant": texts}));
+            continue;
+        }
         let key = (code.clone(), format!("{} {} {place}", message(d), covered(text, d)));
         let best = known.entry(key).or_insert_with(|| meant(b, facts, uri, text, d));
         let Some(first) = best.first() else { continue };
@@ -48,6 +57,42 @@ pub fn tell(b: &Backend, facts: &FileFacts, uri: &str, text: &str, found: &mut [
         d.message = format!("{}, did you mean `{}`{more}?", message(d), first.shown).into();
         d.data = Some(json!({"meant": best.iter().filter_map(|m| m.text.as_ref()).collect::<Vec<_>>()}));
     }
+}
+
+/// The classes or functions of exactly this name in other namespaces, for the message, and what a fix
+/// writes: a forgotten `use` is a more likely mistake than another name.
+fn elsewhere(b: &Backend, facts: &FileFacts, uri: &str, text: &str, d: &Diagnostic) -> Option<(String, Vec<String>)> {
+    let function = match &d.code {
+        Some(Code::String(c)) if c == "unknown_class" => false,
+        Some(Code::String(c)) if c == "unknown_function" => true,
+        _ => return None,
+    };
+    let written = covered(text, d);
+    if written.is_empty() || written.contains('\\') || !function && b.imports(uri).iter().any(|(n, _)| n.eq_ignore_ascii_case(written)) {
+        return None;
+    }
+    let full = full_name(facts, text, d);
+    let names = if function { b.function_names() } else { b.class_names() };
+    let same = |n: &&String| n.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case(written)) && !n.eq_ignore_ascii_case(full.trim_start_matches('\\'));
+    let mut same: Vec<String> = names.iter().filter(same).map(|n| format!("\\{n}")).collect();
+    // Extensions that PHP doesn't come with are rarely meant.
+    if !function {
+        let rare = |n: &String| b.class_named(n.trim_start_matches('\\')).is_some_and(|c| c.from_unbundled_extension);
+        if same.iter().any(|n| !rare(n)) {
+            same.retain(|n| !rare(n));
+        }
+    }
+    // PHP's own, then the nearest to the root.
+    same.sort_by_cached_key(|n| (n.matches('\\').count(), n.len(), n.clone()));
+    same.dedup();
+    let shown = match same.as_slice() {
+        [] => return None,
+        [one] => format!("`{one}`"),
+        [one, two] => format!("`{one}` or `{two}`"),
+        [one, two, rest @ ..] => format!("`{one}`, `{two}` or {} more", rest.len()),
+    };
+    // The fixes for classes are there already: they add the `use`.
+    Some((shown, if function { same.into_iter().take(3).collect() } else { Vec::new() }))
 }
 
 fn meant(b: &Backend, facts: &FileFacts, uri: &str, text: &str, d: &Diagnostic) -> Vec<Meant> {
@@ -67,12 +112,16 @@ fn meant(b: &Backend, facts: &FileFacts, uri: &str, text: &str, d: &Diagnostic) 
             // PHP looks into the global namespace too if no other is written.
             let fits = |s: &str| s.eq_ignore_ascii_case(space) || (path.is_empty() && s.is_empty());
             let names = names.iter().map(|n| split(n)).filter(|(s, _)| fits(s));
-            (short, names.map(|(_, n)| Meant::new(&n, path, if function { "()" } else { "" })).collect())
+            let words = FUNCTION_WORDS.iter().filter(|_| function && path.is_empty()).map(|w| (String::new(), (*w).to_owned()));
+            (short, names.chain(words).map(|(_, n)| Meant::new(&n, path, if function { "()" } else { "" })).collect())
         }
         "unknown_class" => {
             let imports = if path.is_empty() { b.imports(uri) } else { Vec::new() };
             let is_imported = imports.iter().any(|(n, _)| n.eq_ignore_ascii_case(short));
             let mut all: Vec<Meant> = imports.iter().filter(|(_, full)| b.class_named(full).is_some()).map(|(n, _)| Meant::new(n, "", "")).collect();
+            if path.is_empty() {
+                all.extend(CLASS_WORDS.iter().map(|w| Meant::new(w, "", "")));
+            }
             for (s, n) in b.class_names().iter().map(|n| split(n)) {
                 if is_imported {
                     if s.eq_ignore_ascii_case(space) {
@@ -224,9 +273,11 @@ fn distance(a: &str, b: &str, most: usize) -> Option<usize> {
 pub async fn code_action(b: &Backend, params: CodeActionParams) -> Result<Option<Vec<CodeActionResponse>>> {
     let wants = params.context.only.as_ref().is_none_or(|o| o.contains(&CodeActionKind::QuickFix));
     let mut all = Vec::new();
+    let mut is_a_word = false;
     for d in params.context.diagnostics.iter().filter(|_| wants) {
         let meant = d.data.as_ref().and_then(|v| v["meant"].as_array()).into_iter().flatten().filter_map(|m| m.as_str());
         for (i, name) in meant.enumerate() {
+            is_a_word |= i == 0 && (CLASS_WORDS.contains(&name) || FUNCTION_WORDS.contains(&name));
             let edit = TextEdit { range: d.range, new_text: name.to_owned() };
             all.push(CodeActionResponse::CodeAction(CodeAction {
                 title: format!("Change to '{name}'"),
@@ -238,8 +289,28 @@ pub async fn code_action(b: &Backend, params: CodeActionParams) -> Result<Option
             }));
         }
     }
-    all.extend(b.code_action(params).await?.unwrap_or_default());
+    // Nobody wants a class `staitc`.
+    let creates = |a: &CodeActionResponse| matches!(a, CodeActionResponse::CodeAction(a) if a.title.starts_with("Create class '") || a.title.starts_with("Create function '"));
+    let mut theirs = b.code_action(params).await?.unwrap_or_default();
+    theirs.retain(|a| !(is_a_word && creates(a)));
+    likeliest_import_first(&mut theirs);
+    all.extend(theirs);
     Ok((!all.is_empty()).then_some(all))
+}
+
+/// Sorts the imports of one name, which are beside each other: `RuntimeException` before `pq\RuntimeException`.
+fn likeliest_import_first(all: &mut [CodeActionResponse]) {
+    let import = |a: &CodeActionResponse| match a {
+        CodeActionResponse::CodeAction(a) => a.title.strip_prefix("Import `").map(|n| n.trim_end_matches('`').to_owned()),
+        _ => None,
+    };
+    let same = |a: &CodeActionResponse, b: &CodeActionResponse| match (import(a), import(b)) {
+        (Some(a), Some(b)) => a.rsplit('\\').next() == b.rsplit('\\').next(),
+        _ => false,
+    };
+    for group in all.chunk_by_mut(same) {
+        group.sort_by_cached_key(|a| import(a).map(|n| (n.matches('\\').count(), n.len(), n)));
+    }
 }
 
 #[cfg(test)]

@@ -53,14 +53,18 @@ pub fn check(b: &Backend, text: &str) -> (Vec<Diagnostic>, FileFacts) {
             && !(issue.message.contains("'void' cast") || issue.message.contains("`void` cast")) | !starts_line(text, span)
         {
             // PHP only warns about those, and still calls them.
-            let is_refused = !(issue.message.starts_with("Magic method") && issue.message.contains("must be public"));
+            let is_refused = !(issue.message.starts_with("Magic method") && issue.message.contains("must be public")) && !issue.message.contains("is not a supported `declare` directive");
             let severity = if is_refused && always.contains(&(Some(span), issue.message.clone())) { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
             found.push((span, issue.message.trim_end_matches('.').replace('`', "'"), severity));
         }
     }
     found.extend(crate::overriding::check(b, program, &names));
-    let told: HashSet<u32> = found.iter().filter(|(.., s)| *s == DiagnosticSeverity::Error).map(|(s, ..)| s.start.offset).collect();
-    found.extend(crate::refused::check(program).into_iter().filter(|(s, _)| !told.contains(&s.start.offset)).map(|(s, m)| (s, m, DiagnosticSeverity::Error)));
+    let told: HashSet<(u32, bool)> = found.iter().map(|(s, _, severity)| (s.start.offset, *severity == DiagnosticSeverity::Error)).collect();
+    for (at, message, always) in crate::refused::check(program, version) {
+        if !told.contains(&(at.start.offset, true)) && (always || !told.contains(&(at.start.offset, false))) {
+            found.push((at, message, if always { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning }));
+        }
+    }
     let lines = Lines::new(text);
     let bugs = crate::bugs::check(b, text, program, &names, &own.facts).into_iter().chain(crate::compare::check(b, text, program, &names)).chain(crate::embedded::check(text, program)).map(|b| (b.at, b.code, b.message, b.severity));
     let list = found
@@ -137,13 +141,19 @@ impl<'arena> Checker<'_, 'arena> {
     }
 
     fn jump(&mut self, at: Span, word: &str, level: Option<&Expression<'arena>>) {
+        let mut level = level;
+        while let Some(Expression::Parenthesized(p)) = level {
+            level = Some(p.expression);
+        }
         let level = match level {
             None => 1,
             Some(Expression::Literal(Literal::Integer(n))) => n.value.unwrap_or(1),
-            Some(_) => return,
+            Some(e) => return self.report(e, format!("'{word}' takes a whole number only")),
         };
         let loops = self.functions.last().map_or(0, |s| s.loops);
-        if loops == 0 {
+        if level == 0 {
+            self.report(&at, format!("'{word}' operator accepts only positive integers"));
+        } else if loops == 0 {
             self.report(&at, format!("'{word}' not in the 'loop' or 'switch' context"));
         } else if level > loops {
             self.report(&at, format!("Cannot '{word}' {level} levels, only {loops} here"));

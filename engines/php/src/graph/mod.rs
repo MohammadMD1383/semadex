@@ -4,6 +4,7 @@
 mod affected;
 mod dependencies;
 mod read;
+pub mod tainted;
 mod unused;
 
 use crate::testing::Test;
@@ -108,6 +109,11 @@ fn key(name: &str, sort: Sort) -> (String, Sort) {
 
 impl Graph {
     pub fn of(b: &Backend, root: &Path) -> Graph {
+        Self::with_files(b, root).0
+    }
+
+    /// Also gives what it was made from, and the first declaration of each file.
+    fn with_files(b: &Backend, root: &Path) -> (Graph, Vec<Read>, Vec<usize>) {
         let read = Mutex::new(Vec::new());
         b.uses_of_whole_project(true, &|f| {
             let one = Read { uri: f.uri.to_owned(), text: f.text.to_owned(), source: Source::of(f.text), uses: f.uses };
@@ -137,7 +143,7 @@ impl Graph {
         g.find_tests();
         g.inherit(b);
         g.follow(&read, &first);
-        g
+        (g, read, first)
     }
 
     /// Takes over what a file declares, with a node for the file itself first.

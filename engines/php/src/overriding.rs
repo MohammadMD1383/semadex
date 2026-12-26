@@ -387,9 +387,14 @@ impl<'arena> Checker<'_, 'arena> {
         if mine.ampersand.is_none() && self.text(owner).get(..theirs.name_offset as usize).is_some_and(|t| t.trim_end().ends_with('&')) {
             return Some("it doesn't return a reference".into());
         }
+        let is_text = theirs.name.eq_ignore_ascii_case("__toString");
         let theirs = &theirs.native_return_type;
         let allowed = self.printed(&theirs.as_ref()?.to_string(), owner, above)?;
         let Some(r) = &mine.return_type_hint else {
+            // PHP adds the type itself.
+            if self.version >= (8, 0) && is_text {
+                return None;
+            }
             return Some(format!("it needs the return type {}", theirs.as_ref()?));
         };
         let new = self.hint(&r.hint, Some(own)).into_iter().find(|k| self.fits(k, &allowed, &own.full) == Some(false))?;
@@ -464,6 +469,9 @@ impl<'arena> Checker<'_, 'arena> {
     fn descends(&self, from: &str, to: &str) -> Option<bool> {
         // PHP adds these by itself.
         let implicit = ["stringable", "unitenum", "backedenum"].contains(&to);
+        // Asked for by its other name.
+        let named = self.class(to).map(|c| c.fqn().to_lowercase());
+        let to = named.as_deref().unwrap_or(to);
         let (mut todo, mut seen, mut unknown) = (vec![from.to_owned()], HashSet::new(), implicit || self.class(to).is_none());
         while let Some(n) = todo.pop() {
             if n.eq_ignore_ascii_case(to) {

@@ -11,6 +11,7 @@ notes = [
   '''`semadex rename src/Cart.php src/Shop/Cart.php` changes the namespace, the class and every use. Names that a program puts together at run time are not found.''',
   '''`fixes` on a name that nothing declares creates the class, method, property or function, with types taken from its use.''',
   '''`semadex run tests --affected` runs only the tests that a change can break, and `semadex run affected-tests` names them. `semadex run unused` leaves out what only a string or a computed name may use; before you delete something that a framework could find by its name or folder, look for it there.''',
+  '''`semadex run tainted` follows what a visitor sends (`$_GET`, `$_POST`, cookies, headers) through functions, properties and included files to SQL, HTML, commands and file names. Run it after a change to code that handles requests; it knows no framework, and what it doesn't list is not proven safe.''',
   '''`semadex run find 'in_array($a, $b)'` finds code by its shape, and `semadex run replace 'count($a) === 0' '$a === []'` rewrites it, by meaning and not as text. Every variable stands for any expression, `...$rest` for any number; `--type 'a=App\Cart'` keeps the calls on one class.''',
   '''The debugger needs Xdebug 3 in the PHP that runs. `semadex debug attach 1234 --at src/Job.php:12` also needs that program to have been started with `XDEBUG_MODE=debug`.''',
 ]
@@ -18,7 +19,9 @@ notes = [
 [[engine]]
 id = "php"
 command = ["{plugin}/bin/semadex-php"]
-languages = { php = "php" }
+# What is only included has other names in older projects and in Drupal.
+languages = { php = "php", phtml = "php", inc = "php", module = "php", install = "php", theme = "php", profile = "php", engine = "php" }
+shared = ["phtml", "inc", "module", "install", "theme", "profile", "engine"]
 roots = ["composer.json"]
 watch = ["composer.json", "composer.lock", "installed.json", ".phpantom.toml", ".phpstorm.meta.php"]
 exclude = ['/vendor/']
@@ -29,7 +32,7 @@ check = "certain"
 id = "xdebug"
 command = ["{plugin}/bin/semadex-php", "debug"]
 programs = ["php", "php7.4", "php8.0", "php8.1", "php8.2", "php8.3", "php8.4", "php8.5", "php8.6", "composer", "phpunit", "pest", "paratest", "codecept", "behat", "phpspec", "artisan", "console", "wp", "drush"]
-files = ["php", "phtml", "inc", "phpt"]
+files = ["php", "phtml", "inc", "module", "install", "theme", "profile", "engine", "phpt"]
 launch = { command = "{command}", cwd = "{cwd}", env = "{env}" }
 attach = { pid = "{pid}" }
 
@@ -246,6 +249,11 @@ about = "[OLD] NEW [--used] [--all]: what changed for callers and subclasses bet
 name = "unused"
 engine = "php"
 about = "[PATH..] [--public]: code that nothing uses, or only tests; --public counts what only users of a library could use"
+
+[[task]]
+name = "tainted"
+engine = "php"
+about = "[PATH..] [--only sql,html,shell,code,file,url,redirect,object,query] [--kept]: where what a visitor sends gets unchecked into SQL, HTML, a command, a file name or the like, with the way it takes; --kept also what went through a property"
 
 [[task]]
 name = "affected-tests"

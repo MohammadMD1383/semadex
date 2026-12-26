@@ -32,8 +32,51 @@ pub fn is_query(p: &Piece) -> bool {
     }
 }
 
+/// The query with plain names for `{users}`, `{{%users}}` and `[id]`, as libraries write names that they
+/// quote or put a prefix before.
+fn with_plain_names(p: &Piece) -> Piece {
+    let mut p = p.clone();
+    // Oracle and Firebird have names such as `v$session`.
+    let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    for i in 1..p.text.len() {
+        if p.text[i] == b'$' && part(p.text.get(i - 1)) && part(p.text.get(i + 1)) {
+            p.text[i] = b'_';
+        }
+    }
+    let mut at = 0;
+    while at < p.text.len() {
+        let close = match p.text[at] {
+            b'{' => b'}',
+            b'[' => b']',
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let open = p.text[at];
+        // `:ids[]` stands for a list.
+        let word = p.text[..at].iter().rev().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+        if p.text[at..].starts_with(b"[]") && word > 0 && p.text[..at - word].last() == Some(&b':') {
+            p.text[at..at + 2].fill(b'_');
+        }
+        let run = |from: usize, is: &dyn Fn(u8) -> bool| from + p.text[from..].iter().take_while(|b| is(**b)).count();
+        let name = run(at, &|b| b == open || b == b'%');
+        let after = run(name, &|b| b.is_ascii_alphanumeric() || b == b'_' || b == PRINTED);
+        let end = run(after, &|b| b == close || b == b'%');
+        // `tags[1]` is an element of an array.
+        let is_name = after > name && !p.text[name].is_ascii_digit() && p.text[after..end].contains(&close) && (at == 0 || !p.text[at - 1].is_ascii_alphanumeric());
+        if is_name {
+            p.text[at..name].fill(b'_');
+            p.text[after..end].fill(b'_');
+        }
+        at = end.max(at + 1);
+    }
+    p
+}
+
 /// `sure` where the text is given to something that runs queries.
 pub fn check(p: &Piece, sure: bool) -> Option<Mistake> {
+    let p = &with_plain_names(p);
     let text = words(p);
     let first: String = text.chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_ascii_lowercase();
     // `query('div.a')` asks for something else, and a query can begin with what is printed.
@@ -42,6 +85,15 @@ pub fn check(p: &Piece, sure: bool) -> Option<Mistake> {
     }
     // Shortened for a reader.
     if text.contains("...") {
+        return None;
+    }
+    // A subquery that is still open: more is added later.
+    let mut closed = 0;
+    let open = text.rfind(|c: char| {
+        closed += i32::from(c == ')') - i32::from(c == '(');
+        closed < 0
+    });
+    if open.is_some_and(|i| text[i + 1..].trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select"))) {
         return None;
     }
     // Doctrine has a language of its own, with classes for tables.

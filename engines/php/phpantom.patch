@@ -98,10 +98,18 @@ index 95c01ae..f0050c5 100644
      /// needs to slice a span but does not hold the map itself.
      ///
 diff --git a/src/backend/settings.rs b/src/backend/settings.rs
-index 97db40c..55e3597 100644
+index 97db40c..d35864b 100644
 --- a/src/backend/settings.rs
 +++ b/src/backend/settings.rs
-@@ -53,6 +53,9 @@ impl Backend {
+@@ -4,7 +4,6 @@
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+-use std::sync::atomic::Ordering;
+ 
+ use crate::{Backend, classmap_scanner, composer, config, stubs, types};
+ 
+@@ -53,6 +52,9 @@ impl Backend {
      /// [`DiagnosticsConfig::docblock_type_mismatches_enabled`](config::DiagnosticsConfig::docblock_type_mismatches_enabled).
      /// Reads the one flag without cloning the whole config.
      pub(crate) fn docblock_type_mismatches_enabled(&self) -> bool {
@@ -111,6 +119,44 @@ index 97db40c..55e3597 100644
          self.workspace
              .config
              .lock()
+@@ -113,30 +115,20 @@ impl Backend {
+         let root = self.workspace.workspace_root.read().clone();
+         let indexing = self.config().indexing;
+         let client = self.workspace.client_indexing.read();
+-        let is_drupal = self.workspace.is_drupal.load(Ordering::Acquire);
+         let is_magento = self.is_magento_project();
+ 
+-        // The overwhelmingly common case is one layer or the other being
+-        // empty, so only pay for a merged allocation when both contribute.
+-        let compiled = if client.is_empty() && !is_drupal && !is_magento {
+-            classmap_scanner::IndexFilters::compile(
+-                root.as_deref(),
+-                indexing.exclude(),
+-                indexing.extensions(),
+-            )
+-        } else {
++        let compiled = {
+             // The config file's patterns go last so a `!` re-include in
+             // `.phpantom.toml` can still override an exclude the editor
+             // forwarded: gitignore semantics give the last match priority.
+             let exclude = [client.exclude.as_slice(), indexing.exclude()].concat();
+             let mut extensions = [client.extensions.as_slice(), indexing.extensions()].concat();
+-            if is_drupal {
+-                extensions.extend(
+-                    crate::drupal::DRUPAL_PHP_EXTENSIONS
+-                        .iter()
+-                        .map(|ext| (*ext).to_string()),
+-                );
+-            }
++            // Many projects name files like this that are only included, and a
++            // module of Drupal has no web root that would tell it's one.
++            const INCLUDED: [&str; 7] = [
++                "phtml", "inc", "module", "install", "theme", "profile", "engine",
++            ];
++            extensions.extend(INCLUDED.map(str::to_string));
+             if is_magento {
+                 extensions.push(crate::magento::TEMPLATE_EXTENSION.to_string());
+             }
 diff --git a/src/backend/startup.rs b/src/backend/startup.rs
 index 3213dc0..1873110 100644
 --- a/src/backend/startup.rs
@@ -3776,7 +3822,7 @@ index 8c24cd9..c86fcf9 100644
              // Prefer the docblock @return type when it carries concrete
              // generics (e.g. `Collection<User>`) over the native hint
 diff --git a/src/code_actions/extract_function/naming.rs b/src/code_actions/extract_function/naming.rs
-index b076b2a..a6ef45c 100644
+index b076b2a..5e5c4e6 100644
 --- a/src/code_actions/extract_function/naming.rs
 +++ b/src/code_actions/extract_function/naming.rs
 @@ -41,6 +41,7 @@ pub(crate) struct NamingContext<'a> {
@@ -3796,7 +3842,27 @@ index b076b2a..a6ef45c 100644
      }
  
      // 5. Pure output → render{Enclosing}
-@@ -403,7 +404,10 @@ pub(crate) fn detect_single_call(body: &str) -> Option<String> {
+@@ -384,9 +385,17 @@ pub(crate) fn detect_single_call(body: &str) -> Option<String> {
+         && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '\\')
+         && line[name.len()..].starts_with('(')
+     {
+-        // Use the short name (after last backslash).
++        // Use the short name (after last backslash). `unset(…)` and `isset(…)` are no functions,
++        // and nothing can have their names.
+         let short = crate::util::short_name(&name);
+-        return Some(short.to_string());
++        let is_word = [
++            "unset", "isset", "empty", "eval", "exit", "die", "list", "array", "include",
++            "include_once", "require", "require_once", "echo", "print", "return", "throw", "clone",
++            "new", "yield", "if", "for", "foreach", "while", "switch", "match", "fn", "function",
++            "static", "declare", "try", "do", "global", "break", "continue", "goto",
++        ]
++        .contains(&short);
++        return (!is_word).then(|| short.to_string());
+     }
+ 
+     None
+@@ -403,7 +412,10 @@ pub(crate) fn detect_single_call(body: &str) -> Option<String> {
  pub(crate) fn deduplicate_name(base: &str, content: &str, ctx: &EnclosingContext) -> String {
      let collides = |candidate: &str| match ctx.target {
          // Check against sibling method names in the class.
@@ -3808,7 +3874,7 @@ index b076b2a..a6ef45c 100644
          // Check against function declarations in the file.
          ExtractionTarget::Function => content.contains(&format!("function {candidate}")),
      };
-@@ -428,6 +432,11 @@ pub(crate) fn deduplicate_name(base: &str, content: &str, ctx: &EnclosingContext
+@@ -428,6 +440,11 @@ pub(crate) fn deduplicate_name(base: &str, content: &str, ctx: &EnclosingContext
  /// Returns `(trimmed_start, trimmed_end)` or `None` if the trimmed
  /// selection is empty.
  pub(crate) fn trim_selection(content: &str, start: usize, end: usize) -> Option<(usize, usize)> {
@@ -5186,9 +5252,18 @@ index cacba44..a149a2f 100644
                  range: crate::text_position::byte_range_to_lsp_range(
                      content,
 diff --git a/src/code_actions/generate_constructor.rs b/src/code_actions/generate_constructor.rs
-index 782d6d3..399ab7e 100644
+index 782d6d3..c414ee6 100644
 --- a/src/code_actions/generate_constructor.rs
 +++ b/src/code_actions/generate_constructor.rs
+@@ -100,7 +100,7 @@ impl Backend {
+                     _ => return None,
+                 };
+ 
+-                if has_constructor(all_members) {
++                if has_constructor(all_members) || makes_itself(all_members, content) {
+                     return None;
+                 }
+ 
 @@ -119,12 +119,15 @@ impl Backend {
          ) else {
              return;
@@ -5217,7 +5292,7 @@ index 782d6d3..399ab7e 100644
  
              // Build the list of edits: one deletion per property
              // declaration, plus one insertion for the constructor.
-@@ -204,6 +207,95 @@ impl Backend {
+@@ -204,6 +207,114 @@ impl Backend {
      }
  }
  
@@ -5249,6 +5324,22 @@ index 782d6d3..399ab7e 100644
 +}
 +
 +impl Backend {
++    /// Whether a class that uses the trait gets its constructor from a parent, or from one that isn't
++    /// there: the trait's would take its place.
++    fn users_are_built_already(
++        &self,
++        class: &crate::types::ClassInfo,
++        uri: &str,
++        loader: &crate::class_lookup::ResolvedClassLoader<'_>,
++    ) -> bool {
++        let builds = |c: &crate::types::ClassInfo| c.get_method_ci("__construct").is_some();
++        self.below(class, uri).iter().filter(|user| !builds(user)).any(|user| {
++            let parents: Vec<_> = crate::inheritance::ancestors(user, loader).collect();
++            let last = parents.last().map_or(user.parent_class, |(_, c)| c.parent_class);
++            last.is_some() || parents.iter().any(|(_, c)| builds(c))
++        })
++    }
++
 +    /// The properties without those a parent declares too, which it takes care of, and what its
 +    /// constructor needs. `None` if no constructor can be written.
 +    fn fitted_to_parents(
@@ -5262,6 +5353,9 @@ index 782d6d3..399ab7e 100644
 +            return Some((props, Inherited::default()));
 +        };
 +        let loader = self.resolved_class_loader(&ctx);
++        if class.kind == crate::types::ClassLikeKind::Trait && self.users_are_built_already(class, uri, &loader) {
++            return None;
++        }
 +        let parents = crate::inheritance::ancestors(class, &loader);
 +        let own = crate::inheritance::used_traits_deep(&class.used_traits, &loader);
 +        if own.iter().any(|(_, t)| t.get_method_ci("__construct").is_some()) {
@@ -5313,7 +5407,28 @@ index 782d6d3..399ab7e 100644
  // ── Helpers ─────────────────────────────────────────────────────────────────
  
  /// Check whether the class already has a `__construct` method.
-@@ -275,7 +367,7 @@ fn collect_qualifying_properties<'a>(
+@@ -217,6 +328,20 @@ fn has_constructor<'a>(members: &Sequence<'a, ClassLikeMember<'a>>) -> bool {
+     })
+ }
+ 
++/// Whether the class makes objects of itself with arguments, which a constructor with other
++/// parameters would take for something else.
++fn makes_itself<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, content: &str) -> bool {
++    let (Some(first), Some(last)) = (members.first(), members.last()) else {
++        return false;
++    };
++    let range = first.span().start.offset as usize..last.span().end.offset as usize;
++    let body = content.get(range).unwrap_or("");
++    ["new static(", "new self("].iter().any(|made| {
++        let mut calls = body.match_indices(made);
++        calls.any(|(i, _)| !body[i + made.len()..].trim_start().starts_with(')'))
++    })
++}
++
+ /// Collect all non-static properties from the class members,
+ /// in declaration order.  Readonly properties are included because they
+ /// *must* be initialized in the constructor.
+@@ -275,7 +400,7 @@ fn collect_qualifying_properties<'a>(
                  // Only use docblock type if it's a single, non-compound type.
                  // Skip complex types like `array{key: value}` or `int|string`.
                  if is_simple_php_type(doc_type) {
@@ -5322,7 +5437,7 @@ index 782d6d3..399ab7e 100644
                  } else {
                      None::<PhpType>
                  }
-@@ -292,6 +384,10 @@ fn collect_qualifying_properties<'a>(
+@@ -292,6 +417,10 @@ fn collect_qualifying_properties<'a>(
                  None
              };
  
@@ -5333,7 +5448,7 @@ index 782d6d3..399ab7e 100644
              result.push(QualifyingProperty {
                  name: bare_name.to_string(),
                  type_hint,
-@@ -370,7 +466,13 @@ fn find_insertion_offset<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, conten
+@@ -370,7 +499,13 @@ fn find_insertion_offset<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, conten
  /// Build the traditional constructor source text from the qualifying
  /// properties.  Each property becomes a parameter with matching type
  /// hint and an assignment in the body.
@@ -5347,7 +5462,7 @@ index 782d6d3..399ab7e 100644
      let mut result = String::new();
  
      result.push('\n');
-@@ -385,10 +487,14 @@ fn build_constructor(props: &[QualifyingProperty], indent: &str) -> String {
+@@ -385,10 +520,14 @@ fn build_constructor(props: &[QualifyingProperty], indent: &str) -> String {
          Some(ref hint) => format!("{hint} ${}", prop.name),
          None => format!("${}", prop.name),
      });
@@ -5362,7 +5477,7 @@ index 782d6d3..399ab7e 100644
  
      // Build assignment body — use declaration order for assignments,
      // not the reordered parameter order.
-@@ -433,7 +539,13 @@ fn required_first_params(
+@@ -433,7 +572,13 @@ fn required_first_params(
  /// Build the promoted constructor source text.  Each property becomes a
  /// promoted parameter (`visibility [readonly] type $name [= default]`)
  /// and the property declarations are removed by the caller.
@@ -5376,7 +5491,7 @@ index 782d6d3..399ab7e 100644
      let mut result = String::new();
  
      result.push('\n');
-@@ -442,10 +554,7 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
+@@ -442,10 +587,7 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
  
      // Parameters with default values must come after required parameters.
      let params = required_first_params(props, |prop| {
@@ -5388,7 +5503,7 @@ index 782d6d3..399ab7e 100644
          if prop.is_readonly {
              param.push_str("readonly ");
          }
-@@ -457,11 +566,15 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
+@@ -457,11 +599,15 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
          param.push_str(&prop.name);
          param
      });
@@ -9611,10 +9726,10 @@ index 0000000..ec32387
 +}
 diff --git a/src/code_actions/visibility.rs b/src/code_actions/visibility.rs
 new file mode 100644
-index 0000000..26100ee
+index 0000000..9ad83a2
 --- /dev/null
 +++ b/src/code_actions/visibility.rs
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,275 @@
 +//! **Make public / protected / private** when it is applied: refused where something that uses the
 +//! member could not do so any more.
 +
@@ -9734,7 +9849,7 @@ index 0000000..26100ee
 +        Ok(edit)
 +    }
 +
-+    fn below(&self, class: &ClassInfo, uri: &str) -> Vec<std::sync::Arc<ClassInfo>> {
++    pub(super) fn below(&self, class: &ClassInfo, uri: &str) -> Vec<std::sync::Arc<ClassInfo>> {
 +        let ctx = self.file_context(uri);
 +        let own = class.fqn();
 +        self.find_implementors(crate::util::short_name(&own), &own, &self.resolved_class_loader(&ctx), true, false, false)
@@ -9762,8 +9877,11 @@ index 0000000..26100ee
 +        if let Some(word) = changed.fixed.filter(|_| private) {
 +            return Some(format!("what is `{word}` can't be private"));
 +        }
++        if let Some(why) = self.asked_for_by_users(class, uri, changed.what, name, level(wanted)) {
++            return Some(why);
++        }
 +        let method = changed.what == What::Method;
-+        let own_life = ["__construct", "__destruct", "__clone"].iter().any(|n| n.eq_ignore_ascii_case(name));
++        let own_life = ["__construct", "__clone"].iter().any(|n| n.eq_ignore_ascii_case(name));
 +        if method && name.starts_with("__") && !own_life {
 +            return Some("PHP calls it by itself, and only a public one".into());
 +        }
@@ -9838,6 +9956,26 @@ index 0000000..26100ee
 +        used.sort();
 +        used.dedup();
 +        (!used.is_empty()).then(|| format!("it is used, or may be, at {}", self.listed(&used)))
++    }
++
++    /// A class that uses the trait and whose parent or interface asks for a more visible member.
++    fn asked_for_by_users(&self, class: &ClassInfo, uri: &str, what: What, name: &str, level: u8) -> Option<String> {
++        if class.kind != ClassLikeKind::Trait {
++            return None;
++        }
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let seen_in = |c: &ClassInfo| match what {
++            What::Method => c.methods.iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.visibility),
++            What::Property => c.properties.iter().find(|p| p.name == name).map(|p| p.visibility),
++            What::Constant => c.constants.iter().find(|p| p.name == name).map(|p| p.visibility),
++        };
++        self.below(class, uri).iter().filter(|c| c.kind != ClassLikeKind::Trait && seen_in(c).is_none()).find_map(|user| {
++            let asks = supertypes(user, &loader).into_iter().find(|(_, above)| {
++                above.kind != ClassLikeKind::Trait
++                    && seen_in(above).is_some_and(|v| v != Visibility::Private && level_of(v) > level)
++            })?;
++            Some(format!("`{}` uses the trait, and `{}` asks for a more visible one", user.name, asks.1.name))
++        })
 +    }
 +
 +    /// The classes below without a constructor of their own, when this one becomes private: nobody
@@ -10397,6 +10535,150 @@ index e02382a..a2f26e5 100644
                  let version_after = self.diag.version.load(Ordering::Acquire);
                  if version_before == version_after {
                      // No new edits during the sleep — proceed.
+diff --git a/src/diagnostics/existence_guards.rs b/src/diagnostics/existence_guards.rs
+index 9942b24..de02166 100644
+--- a/src/diagnostics/existence_guards.rs
++++ b/src/diagnostics/existence_guards.rs
+@@ -6,7 +6,7 @@
+ //! The callers only judge spans the symbol map recorded, which come from
+ //! the same parse, so these are read from the AST.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ 
+ use mago_span::HasSpan;
+ use mago_syntax::cst::*;
+@@ -187,6 +187,7 @@ pub(crate) fn compute_existence_guards(content: &str) -> ExistenceGuards {
+     crate::parser::with_parsed_program(content, "existence_guards", |program, _| {
+         let mut guards = ExistenceGuards::default();
+         let file_end = content.len();
++        let helpers = version_helpers(program);
+         crate::parser::for_each_node_with_ancestors(Node::Program(program), |node, ancestors| {
+             if let Node::ConstantAccess(access) = node {
+                 let name = bytes_to_str(access.name.value());
+@@ -198,6 +199,13 @@ pub(crate) fn compute_existence_guards(content: &str) -> ExistenceGuards {
+                 }
+                 return;
+             }
++            if !helpers.is_empty()
++                && let Some((name, span)) = called_name(node)
++                && helpers.contains(&name.to_ascii_lowercase())
++                && let Some(range) = version_checked_range(span, ancestors, file_end)
++            {
++                guards.version_guards.push(range);
++            }
+             let Node::FunctionCall(call) = node else {
+                 return;
+             };
+@@ -226,6 +234,84 @@ pub(crate) fn compute_existence_guards(content: &str) -> ExistenceGuards {
+     })
+ }
+ 
++/// The functions and methods of a file, in lower case, that answer a
++/// question about the running PHP version: a version constant or an
++/// existence check is part of what they return.
++///
++/// `if (!self::supportsErrors()) { return; }` is then a check like
++/// `PHP_VERSION_ID < 80600` itself.  So is a call of one that asks another
++/// such helper.
++fn version_helpers(program: &Program<'_>) -> HashSet<String> {
++    let mut helpers = HashSet::new();
++    // A helper may be written above the one it asks.
++    for _ in 0..3 {
++        let before = helpers.len();
++        let mut found = Vec::new();
++        crate::parser::for_each_node_with_ancestors(Node::Program(program), |node, ancestors| {
++            let asks = match node {
++                Node::ConstantAccess(access) => {
++                    let name = bytes_to_str(access.name.value());
++                    PHP_VERSION_CONSTANTS.contains(&name.strip_prefix('\\').unwrap_or(name))
++                }
++                Node::FunctionCall(call) if existence_check(call).is_some() => true,
++                _ => called_name(node)
++                    .is_some_and(|(name, _)| helpers.contains(&name.to_ascii_lowercase())),
++            };
++            if !asks {
++                return;
++            }
++            let mut returned = false;
++            for ancestor in ancestors.iter().rev() {
++                match ancestor {
++                    Node::Return(_) => returned = true,
++                    Node::Closure(_) | Node::ArrowFunction(_) => return,
++                    Node::Method(method) if returned => {
++                        found.push(bytes_to_str(method.name.value).to_ascii_lowercase());
++                        return;
++                    }
++                    Node::Function(function) if returned => {
++                        found.push(bytes_to_str(function.name.value).to_ascii_lowercase());
++                        return;
++                    }
++                    Node::Method(_) | Node::Function(_) => return,
++                    _ => {}
++                }
++            }
++        });
++        helpers.extend(found);
++        if helpers.len() == before {
++            break;
++        }
++    }
++    helpers
++}
++
++/// The name of what `node` calls, when it calls something by its name.
++fn called_name<'a>(node: Node<'_, 'a>) -> Option<(&'a str, mago_span::Span)> {
++    let selector = match node {
++        Node::FunctionCall(call) => {
++            let Expression::Identifier(name) = call.function else {
++                return None;
++            };
++            return Some((
++                crate::util::short_name(bytes_to_str(name.value())),
++                call.span(),
++            ));
++        }
++        Node::StaticMethodCall(call) => (&call.method, call.span()),
++        Node::MethodCall(call)
++            if matches!(call.object, Expression::Variable(Variable::Direct(v)) if v.name == b"$this") =>
++        {
++            (&call.method, call.span())
++        }
++        _ => return None,
++    };
++    match selector {
++        (ClassLikeMemberSelector::Identifier(name), span) => Some((bytes_to_str(name.value), span)),
++        _ => None,
++    }
++}
++
+ /// The kind of existence check detected.
+ enum ExistenceKind {
+     Function,
+@@ -449,8 +535,22 @@ impl ThenBody<'_, '_> {
+                 crate::parser::unwrap_parens(statement.expression),
+                 Expression::Throw(_)
+                     | Expression::Construct(Construct::Exit(_) | Construct::Die(_))
+-            ),
++            ) || ends_test(statement.expression),
+             _ => false,
+         }
+     }
+ }
++
++/// Whether `expression` leaves a PHPUnit test: `$this->markTestSkipped()`,
++/// also as `self::` or `static::`.
++fn ends_test(expression: &Expression<'_>) -> bool {
++    let method = match crate::parser::unwrap_parens(expression) {
++        Expression::Call(Call::Method(call)) => &call.method,
++        Expression::Call(Call::StaticMethod(call)) => &call.method,
++        _ => return false,
++    };
++    matches!(method, ClassLikeMemberSelector::Identifier(name)
++        if ["markTestSkipped", "markTestIncomplete", "fail"]
++            .iter()
++            .any(|end| bytes_to_str(name.value).eq_ignore_ascii_case(end)))
++}
 diff --git a/src/diagnostics/incremental/mod.rs b/src/diagnostics/incremental/mod.rs
 index a5a68b8..14186bb 100644
 --- a/src/diagnostics/incremental/mod.rs
@@ -10411,7 +10693,7 @@ index a5a68b8..14186bb 100644
  #[cfg(test)]
  mod tests;
 diff --git a/src/diagnostics/invalid_class_kind.rs b/src/diagnostics/invalid_class_kind.rs
-index a824dae..e1a80d2 100644
+index a824dae..7feb07c 100644
 --- a/src/diagnostics/invalid_class_kind.rs
 +++ b/src/diagnostics/invalid_class_kind.rs
 @@ -101,6 +101,7 @@ impl Backend {
@@ -10422,7 +10704,19 @@ index a824dae..e1a80d2 100644
                      | ClassRefContext::Dql
              ) {
                  continue;
-@@ -405,6 +406,7 @@ fn check_kind_in_context(
+@@ -371,7 +372,10 @@ fn check_kind_in_context(
+                 ClassLikeKind::Enum => error(format!(
+                     "Cannot catch enum {fqn}, because it does not implement Throwable"
+                 )),
+-                ClassLikeKind::Class | ClassLikeKind::Interface => {
++                // The exceptions that are caught by an interface implement it
++                // beside extending `Exception`.
++                ClassLikeKind::Interface => None,
++                ClassLikeKind::Class => {
+                     if !is_throwable(class, class_loader) {
+                         error(format!(
+                             "Cannot catch {} {fqn}, because it does not implement Throwable",
+@@ -405,6 +409,7 @@ fn check_kind_in_context(
          | ClassRefContext::TypeOperatorOperand
          | ClassRefContext::DocblockSee
          | ClassRefContext::Annotation
@@ -10431,10 +10725,26 @@ index a824dae..e1a80d2 100644
      }
  }
 diff --git a/src/diagnostics/newer_builtins.rs b/src/diagnostics/newer_builtins.rs
-index 17029d4..b69bedd 100644
+index 17029d4..1495ba8 100644
 --- a/src/diagnostics/newer_builtins.rs
 +++ b/src/diagnostics/newer_builtins.rs
-@@ -365,6 +365,7 @@ fn names_class_in_code(context: ClassRefContext) -> bool {
+@@ -201,6 +201,15 @@ impl Backend {
+                     name,
+                     is_definition: false,
+                 } => {
++                    // `constant('NAME')` names it in a string because the
++                    // version may lack it.
++                    if content[..span.start as usize]
++                        .trim_end_matches('\\')
++                        .ends_with(['\'', '"'])
++                        || content[span.start as usize..].starts_with(['\'', '"'])
++                    {
++                        continue;
++                    }
+                     let Some((constant, since)) = self.newer_global_constant(ctx, name, span.start)
+                     else {
+                         continue;
+@@ -365,6 +374,7 @@ fn names_class_in_code(context: ClassRefContext) -> bool {
              | ClassRefContext::Dql
              | ClassRefContext::DocblockSee
              | ClassRefContext::Annotation
@@ -10606,6 +10916,30 @@ index 1356f04..4665e69 100644
          }
          for (name, _) in nested {
              if name == ANY_VARIABLE {
+diff --git a/src/diagnostics/undefined_variables/mod.rs b/src/diagnostics/undefined_variables/mod.rs
+index 4c8ab6a..dfce6c8 100644
+--- a/src/diagnostics/undefined_variables/mod.rs
++++ b/src/diagnostics/undefined_variables/mod.rs
+@@ -669,9 +669,18 @@ fn check_scope(
+ 
+             let message = format!("Undefined variable {}", access.name);
+ 
++            let may_be_set = scope
++                .unknown_callee_arguments
++                .iter()
++                .any(|(name, at)| *name == access.name && *at <= access.offset);
++
+             ctx.diagnostics.push(make_diagnostic(
+                 range,
+-                DiagnosticSeverity::Error,
++                if may_be_set {
++                    DiagnosticSeverity::Warning
++                } else {
++                    DiagnosticSeverity::Error
++                },
+                 UNKNOWN_VARIABLE_CODE,
+                 message,
+             ));
 diff --git a/src/diagnostics/unknown_classes.rs b/src/diagnostics/unknown_classes.rs
 index 9805833..efdcac5 100644
 --- a/src/diagnostics/unknown_classes.rs
@@ -10666,11 +11000,255 @@ index 5c575b7..7789d94 100644
              // Skip spans on `use` statement lines.
              if is_offset_in_ranges(span.start, &use_line_ranges) {
                  continue;
+diff --git a/src/diagnostics/unknown_members/access.rs b/src/diagnostics/unknown_members/access.rs
+index d566a58..a43c6c3 100644
+--- a/src/diagnostics/unknown_members/access.rs
++++ b/src/diagnostics/unknown_members/access.rs
+@@ -5,6 +5,10 @@
+ //! `static` / `parent`, or through a chain from them that leads back to
+ //! the trait or to nothing known.
+ 
++use mago_span::HasSpan;
++use mago_syntax::cst::*;
++
++use crate::atom::bytes_to_str;
+ use crate::class_lookup::find_class_at_offset;
+ use crate::symbol_map::{DocblockMemberRef, MappedSource, PropertyUse, SymbolKind, SymbolSpan};
+ use crate::types::{AccessKind, ClassInfo, ClassLikeKind};
+@@ -20,6 +24,9 @@ pub(super) struct AccessFilters<'a> {
+     /// Member/array access inside `isset()` / `empty()` never triggers a
+     /// runtime error even when the accessed member doesn't exist.
+     pub(super) isset_empty_ranges: Vec<ByteRange>,
++    /// The closures `Closure::bind()` or `bindTo()` gives the scope of a
++    /// class of its own (see [`scoped_closure_ranges`]).
++    pub(super) scoped_closures: Vec<ByteRange>,
+     /// Where the method names of the array callables known to be called
+     /// start, in order: the listeners of a Yii events file.
+     pub(super) called_array_callables: Vec<u32>,
+@@ -46,6 +53,9 @@ pub(crate) struct MemberAccessSite<'a> {
+     pub(super) is_nullsafe: bool,
+     /// What the code does with the property.
+     pub(super) usage: PropertyUse,
++    /// Whether the code runs in the scope of a class it is not written in,
++    /// so that nothing here says which members it may use.
++    pub(super) runs_in_other_scope: bool,
+     /// Whether the member is the method a mock expectation names, which
+     /// is checked on the mocked class (see [`crate::mock_methods`]).
+     pub(super) mock_expectation: bool,
+@@ -211,6 +221,7 @@ impl<'a> MemberAccessSite<'a> {
+                 && !matches!(docblock_ref, DocblockMemberRef::YiiProperty { .. }),
+             is_nullsafe: *is_nullsafe,
+             usage: *usage,
++            runs_in_other_scope: is_offset_in_ranges(span.start, &filters.scoped_closures),
+             mock_expectation: *docblock_ref == DocblockMemberRef::MockedMethod,
+             entity_field: *docblock_ref == DocblockMemberRef::EntityField,
+             yii_attribute: *docblock_ref == DocblockMemberRef::YiiAttribute,
+@@ -316,3 +327,73 @@ fn subject_text_is_rooted_in_self(subject_text: &str) -> bool {
+ 
+     false
+ }
++
++/// The closures of `content` that are given a class as their scope: the
++/// third argument of `Closure::bind($closure, $this, $scope)` or the second
++/// of `$closure->bindTo($this, $scope)`.  They may use what is private to
++/// that class.  A closure that is kept in a variable first counts when the
++/// variable is bound anywhere in the file.
++pub(super) fn scoped_closure_ranges(content: &str) -> Vec<ByteRange> {
++    if !content.contains("bind") {
++        return Vec::new();
++    }
++    crate::parser::with_parsed_program(content, "scoped_closures", |program, _| {
++        let mut ranges = Vec::new();
++        let mut names: Vec<&[u8]> = Vec::new();
++        let mut kept: Vec<(&[u8], ByteRange)> = Vec::new();
++        crate::parser::for_each_node_with_ancestors(Node::Program(program), |node, _| {
++            let named = |method: &ClassLikeMemberSelector<'_>, name: &str| {
++                matches!(method, ClassLikeMemberSelector::Identifier(ident)
++                    if bytes_to_str(ident.value).eq_ignore_ascii_case(name))
++            };
++            let bound = match node {
++                Node::StaticMethodCall(call)
++                    if named(&call.method, "bind") && call.argument_list.arguments.len() > 2 =>
++                {
++                    call.argument_list.arguments.first().map(|a| a.value())
++                }
++                Node::MethodCall(call)
++                    if named(&call.method, "bindTo") && call.argument_list.arguments.len() > 1 =>
++                {
++                    Some(call.object)
++                }
++                Node::Assignment(assignment) => {
++                    if let Expression::Variable(Variable::Direct(variable)) = assignment.lhs
++                        && let Some(range) = closure_range(assignment.rhs)
++                    {
++                        kept.push((variable.name, range));
++                    }
++                    None
++                }
++                _ => None,
++            };
++            let Some(bound) = bound else {
++                return;
++            };
++            if let Some(range) = closure_range(bound) {
++                ranges.push(range);
++            } else if let Expression::Variable(Variable::Direct(variable)) = bound {
++                names.push(variable.name);
++            }
++        });
++        ranges.extend(
++            kept.into_iter()
++                .filter(|(name, _)| names.contains(name))
++                .map(|(_, range)| range),
++        );
++        ranges
++    })
++}
++
++/// Where a closure written as `expression` starts and ends.
++fn closure_range(expression: &Expression<'_>) -> Option<ByteRange> {
++    let expression = crate::parser::unwrap_parens(expression);
++    matches!(
++        expression,
++        Expression::Closure(_) | Expression::ArrowFunction(_)
++    )
++    .then(|| {
++        let span = expression.span();
++        (span.start.offset as usize, span.end.offset as usize)
++    })
++}
+diff --git a/src/diagnostics/unknown_members/member_check.rs b/src/diagnostics/unknown_members/member_check.rs
+index 0f7649e..9e17449 100644
+--- a/src/diagnostics/unknown_members/member_check.rs
++++ b/src/diagnostics/unknown_members/member_check.rs
+@@ -6,10 +6,11 @@ use std::sync::Arc;
+ 
+ use tower_lsp_server::gen_lsp_types::{Diagnostic, DiagnosticSeverity};
+ 
++use crate::class_lookup::Fqn;
+ use crate::inheritance::{AccessedMember, private_member_scope};
+ use crate::php_type::{PhpType, TypeKind};
+ use crate::type_engine::resolver::{SubjectOutcome, UnionBranch, UnionBranches};
+-use crate::types::ClassInfo;
++use crate::types::{ClassInfo, Visibility};
+ use crate::virtual_members::resolve_class_fully_cached;
+ 
+ use super::super::helpers::make_diagnostic;
+@@ -51,7 +52,7 @@ impl UnknownMemberPass<'_> {
+         //
+         // This is the rare path — most accesses find the
+         // member on the coarse type and never reach here.
+-        let (result, diags) = if result != MemberCheckResult::Ok && access.is_narrowable_subject() {
++        let (result, diags) = if access.is_narrowable_subject() {
+             match self.resolve_subject(access) {
+                 // Use the fresh diagnostics instead of the coarse ones.
+                 SubjectOutcome::Resolved {
+@@ -59,6 +60,11 @@ impl UnknownMemberPass<'_> {
+                     types: fresh_types,
+                     ..
+                 } => self.check_member_on_resolved_classes(access, &fresh_classes, &fresh_types),
++                // `$a instanceof Missing && $a->b()`: what the member is
++                // looked up on isn't known after all.
++                SubjectOutcome::UnresolvableClass(_) | SubjectOutcome::Mixed => {
++                    (MemberCheckResult::Ok, Vec::new())
++                }
+                 // Re-resolution changed the outcome category (e.g.
+                 // became Untyped).  Keep the original diagnostic from
+                 // the coarse check.
+@@ -256,7 +262,7 @@ impl UnknownMemberPass<'_> {
+         classes: &[Arc<ClassInfo>],
+         diagnostics: &mut Vec<Diagnostic>,
+     ) -> bool {
+-        if access.is_docblock_ref {
++        if access.is_docblock_ref || access.runs_in_other_scope {
+             return false;
+         }
+         // Drupal calls a callback from outside every class.
+@@ -280,15 +286,53 @@ impl UnknownMemberPass<'_> {
+         let Some(range) = self.range(access) else {
+             return false;
+         };
++        let severity = if self.a_subclass_opens(access, classes) {
++            DiagnosticSeverity::Warning
++        } else {
++            DiagnosticSeverity::Error
++        };
+         diagnostics.push(make_diagnostic(
+             range,
+-            DiagnosticSeverity::Error,
++            severity,
+             INVALID_MEMBER_ACCESS_CODE,
+             message,
+         ));
+         true
+     }
+ 
++    /// Whether the object may be of a subclass that makes the member
++    /// public, so that the access works.
++    fn a_subclass_opens(&self, access: &MemberAccessSite, classes: &[Arc<ClassInfo>]) -> bool {
++        let is_public = |class: &ClassInfo| {
++            if access.is_method_call {
++                class
++                    .get_method(access.member_name)
++                    .is_some_and(|m| m.visibility == Visibility::Public)
++            } else {
++                class
++                    .properties
++                    .iter()
++                    .any(|p| p.name == access.member_name && p.visibility == Visibility::Public)
++            }
++        };
++        let unnamed = |parent: &ClassInfo| {
++            self.local_classes.iter().any(|c| {
++                c.name.starts_with(crate::types::ANONYMOUS_CLASS_PREFIX)
++                    && c.parent_class.is_some_and(|name| name == parent.fqn())
++                    && is_public(c)
++            })
++        };
++        classes.iter().filter(|c| !c.is_final).any(|class| {
++            unnamed(class)
++                || self
++                    .backend
++                    .all_subtypes(&class.fqn())
++                    .iter()
++                    .filter_map(|name| self.class_loader()(Fqn::new(name)))
++                    .any(|c| is_public(&c))
++        })
++    }
++
+     /// Check whether a member exists on the resolved classes and emit
+     /// a diagnostic if it does not.
+     ///
 diff --git a/src/diagnostics/unknown_members/mod.rs b/src/diagnostics/unknown_members/mod.rs
-index e8091c3..9f25b1f 100644
+index e8091c3..332d252 100644
 --- a/src/diagnostics/unknown_members/mod.rs
 +++ b/src/diagnostics/unknown_members/mod.rs
-@@ -251,6 +251,12 @@ impl Backend {
+@@ -147,6 +147,8 @@ pub(crate) struct UnknownMemberPass<'a> {
+     pub(crate) backend: &'a Backend,
+     uri: &'a str,
+     content: &'a str,
++    /// The classes the file declares, those without a name too.
++    local_classes: &'a [std::sync::Arc<crate::types::ClassInfo>],
+     loaders: FileLoaders<'a>,
+     /// Whether a magic method stands in for undeclared members
+     /// (`magic-properties`).  Read once for the whole file:
+@@ -200,6 +202,7 @@ impl Backend {
+             backend: self,
+             uri,
+             content,
++            local_classes: &ctx.file.classes,
+             loaders: self.file_loaders(&ctx.file),
+             report_magic: config.diagnostics.magic_properties_enabled(),
+             report_unresolved: config.diagnostics.unresolved_member_access_enabled(),
+@@ -212,6 +215,7 @@ impl Backend {
+             local_classes: &ctx.file.classes,
+             existence_guards: compute_existence_guards(content),
+             isset_empty_ranges: compute_isset_empty_argument_ranges(content),
++            scoped_closures: access::scoped_closure_ranges(content),
+             called_array_callables: self.yii_listener_method_offsets(uri, content),
+             drupal: &ctx.symbol_map.drupal,
+         };
+@@ -251,6 +255,12 @@ impl Backend {
                  continue;
              }
  
@@ -10735,6 +11313,131 @@ index b0793d2..bee4c6d 100644
                  // The grammar reads `@var $block Template` as the type
                  // `$block` followed by prose. PhpStorm reads it as
                  // `@var Template $block`, and Magento writes it that way
+diff --git a/src/document_symbols.rs b/src/document_symbols.rs
+index 1650d43..aa96c46 100644
+--- a/src/document_symbols.rs
++++ b/src/document_symbols.rs
+@@ -52,12 +52,18 @@ impl Backend {
+         let idx = LineIndex::new(content);
+ 
+         let mut symbols: Vec<DocumentSymbol> = Vec::new();
++        // Classes without a name stand below what makes them.
++        let mut unnamed: Vec<DocumentSymbol> = Vec::new();
+ 
+         // ── Classes, interfaces, traits, enums ──────────────────────
+         if let Some(classes) = self.symbols.uri_classes_index.read().get(uri).cloned() {
+             for class in &classes {
+                 if let Some(sym) = class_to_symbol(class, &idx) {
+-                    symbols.push(sym);
++                    if class.name.starts_with(crate::types::ANONYMOUS_CLASS_PREFIX) {
++                        unnamed.push(sym);
++                    } else {
++                        symbols.push(sym);
++                    }
+                 }
+             }
+         }
+@@ -100,6 +106,12 @@ impl Backend {
+             }
+         }
+ 
++        // The outer one first, for one inside another.
++        unnamed.sort_by_key(|s| (s.range.start.line, s.range.start.character));
++        for symbol in unnamed {
++            put_below(symbol, &mut symbols);
++        }
++
+         if self.is_php_template(uri) {
+             return self.blade_document_symbols(uri, symbols);
+         }
+@@ -210,6 +222,34 @@ fn attach(symbol: DocumentSymbol, open: &mut [DocumentSymbol], roots: &mut Vec<D
+     }
+ }
+ 
++/// Add `symbol` to the innermost of `all` that encloses it, or to `all`.
++fn put_below(symbol: DocumentSymbol, all: &mut Vec<DocumentSymbol>) {
++    match all
++        .iter_mut()
++        .find(|outer| encloses(&outer.range, &symbol.range))
++    {
++        Some(outer) => put_below(symbol, outer.children.get_or_insert_default()),
++        None => all.push(symbol),
++    }
++}
++
++/// Where the `new` of the anonymous class whose body starts at `body` is.
++fn start_of_new(content: &str, body: usize) -> usize {
++    let before = &content[..body.min(content.len())];
++    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
++    before
++        .rmatch_indices("class")
++        .filter(|(at, _)| !is_word(before[..*at].chars().next_back()))
++        .find_map(|(at, _)| {
++            let start = before[..at].rfind("new")?;
++            let between = &before[start + 3..at];
++            // `new #[Pure] readonly class`
++            (between.trim().is_empty() || between.contains("#[") || between.trim() == "readonly")
++                .then_some(start)
++        })
++        .unwrap_or(body)
++}
++
+ /// Whether `outer` covers all of `inner`.
+ fn encloses(outer: &Range, inner: &Range) -> bool {
+     let position = |p: &Position| (p.line, p.character);
+@@ -234,16 +274,22 @@ fn class_to_symbol(class: &ClassInfo, idx: &LineIndex<'_>) -> Option<DocumentSym
+         ClassLikeKind::Enum => SymbolKind::Enum,
+     };
+ 
+-    let range_start = idx.position(declaration_start(
+-        idx.content(),
+-        class.keyword_offset as usize,
+-    ));
++    // `new class` has no keyword of its own to start at.
++    let new_class = class
++        .name
++        .starts_with(crate::types::ANONYMOUS_CLASS_PREFIX)
++        .then(|| start_of_new(idx.content(), class.start_offset as usize));
++    let range_start = idx.position(new_class.unwrap_or_else(|| {
++        declaration_start(idx.content(), class.keyword_offset as usize)
++    }));
+     let range_end = idx.position(class.end_offset as usize);
+     let full_range = Range::new(range_start, range_end);
+ 
+     // Selection range covers just the class name.
+     let name_start = idx.position(class.keyword_offset as usize);
+-    let selection_range = if class.keyword_offset > 0 {
++    let selection_range = if let Some(start) = new_class {
++        Range::new(range_start, idx.position(start + "new".len()))
++    } else if class.keyword_offset > 0 {
+         let name_offset = find_name_after_keyword(idx.content(), class.keyword_offset as usize);
+         let ns = idx.position(name_offset);
+         let ne = idx.position(name_offset + class.name.len());
+@@ -329,7 +375,10 @@ fn class_to_symbol(class: &ClassInfo, idx: &LineIndex<'_>) -> Option<DocumentSym
+     };
+ 
+     Some(DocumentSymbol {
+-        name: class.name.to_string(),
++        name: match new_class {
++            Some(_) => "@anonymous".to_string(),
++            None => class.name.to_string(),
++        },
+         detail,
+         kind,
+         tags,
+diff --git a/src/drupal/disabled.rs b/src/drupal/disabled.rs
+index 1957223..e72fbc0 100644
+--- a/src/drupal/disabled.rs
++++ b/src/drupal/disabled.rs
+@@ -148,8 +148,6 @@ impl FieldTypeHint {
+     }
+ }
+ 
+-/// The extensions besides `.php` that Drupal treats as PHP source.
+-pub(crate) const DRUPAL_PHP_EXTENSIONS: [&str; 0] = [];
+ 
+ impl Backend {
+     pub(crate) fn mark_drupal_project(&self) {}
 diff --git a/src/file_state.rs b/src/file_state.rs
 index 6801bd7..a69dcfa 100644
 --- a/src/file_state.rs
@@ -11047,6 +11750,26 @@ index f3c34ec..04bda1a 100644
              note(&uri);
          }
          for uri in self.parsed_uris.read().iter() {
+diff --git a/src/indexing/scan.rs b/src/indexing/scan.rs
+index bd48263..25ca630 100644
+--- a/src/indexing/scan.rs
++++ b/src/indexing/scan.rs
+@@ -223,6 +223,15 @@ impl Backend {
+         self.symbols.gti_index.write().clear();
+         self.symbols.gti_parents_index.write().clear();
+         self.symbols.clear_header_subtypes();
++        // Files that are parsed already are not parsed again, so what the
++        // project's own say about inheritance has to come from them.
++        let parsed: Vec<_> = {
++            let files = self.symbols.uri_classes_index.read();
++            let kept = files.iter().filter(|(uri, _)| !self.is_library_uri(uri));
++            kept.flat_map(|(_, classes)| classes.iter().cloned())
++                .collect()
++        };
++        self.symbols.index_inheritance(&parsed);
+         self.clear_not_found_caches();
+         self.clear_resolved_class_cache();
+         self.member_completion_cache.lock().clear();
 diff --git a/src/indexing/stub_paths.rs b/src/indexing/stub_paths.rs
 index 327a10b..b3a4a8e 100644
 --- a/src/indexing/stub_paths.rs
@@ -11159,6 +11882,133 @@ index db0778a..28c7259 100644
      // Description enrichment
      if existing_param.description.is_none() && ancestor_param.description.is_some() {
          existing_param.description = ancestor_param.description.clone();
+diff --git a/src/inheritance/member_types.rs b/src/inheritance/member_types.rs
+index d89c882..a294119 100644
+--- a/src/inheritance/member_types.rs
++++ b/src/inheritance/member_types.rs
+@@ -104,7 +104,7 @@ pub(crate) fn resolve_property_type_hint(
+     let cache = crate::virtual_members::active_resolved_class_cache();
+     let merged =
+         crate::virtual_members::resolve_class_fully_maybe_cached(class, class_loader, cache);
+-    property_type_hint_in(class, &merged, prop_name)
++    property_type_hint_in(class, &merged, prop_name, class_loader)
+ }
+ 
+ /// The declaration a read of `prop_name` on `class` goes by: the first one
+@@ -128,6 +128,7 @@ fn property_type_hint_in(
+     class: &ClassInfo,
+     merged: &ClassInfo,
+     prop_name: &str,
++    class_loader: &ResolvedClassLoader<'_>,
+ ) -> Option<PhpType> {
+     if let Some(p) = read_declaration(merged, prop_name) {
+         if p.is_write_only {
+@@ -159,6 +160,11 @@ fn property_type_hint_in(
+     // Try the original class first — it may already carry generic
+     // substitutions (e.g. from `apply_generic_args`) so `__get`'s
+     // return type is already concrete.
++    // An ancestor that isn't there may declare the property, and then
++    // `__get` isn't asked.
++    if !crate::inheritance::ancestors_load(class, class_loader) {
++        return None;
++    }
+     if let Some(ty) = resolve_magic_get_return_type(class, prop_name) {
+         return Some(ty);
+     }
+@@ -225,7 +231,7 @@ pub(crate) fn resolve_property_read_type(
+         return resolve_magic_get_return_type(class, prop_name)
+             .or_else(|| resolve_magic_get_return_type(&merged, prop_name));
+     }
+-    property_type_hint_in(class, &merged, prop_name)
++    property_type_hint_in(class, &merged, prop_name, class_loader)
+ }
+ 
+ /// The type a static read of `prop_name` on `class` (`Foo::$bar`) yields
+diff --git a/src/inheritance/traits.rs b/src/inheritance/traits.rs
+index c2b7048..6a1c561 100644
+--- a/src/inheritance/traits.rs
++++ b/src/inheritance/traits.rs
+@@ -14,7 +14,7 @@ use crate::laravel::{
+     inherit_model_trait_methods, is_has_factory_trait, model_to_factory_fqn,
+ };
+ use crate::php_type::PhpType;
+-use crate::types::{ClassInfo, MAX_TRAIT_DEPTH, MethodInfo};
++use crate::types::{ClassInfo, MAX_TRAIT_DEPTH, MethodInfo, Visibility};
+ use crate::virtual_members::{
+     TransformFingerprint, intern_transformed_method, intern_transformed_property,
+ };
+@@ -27,6 +27,31 @@ use super::generics::{
+ };
+ use super::{MergeDedup, TraitContext, enrich_method_arc_from_ancestor, late_bound_rebind};
+ 
++/// The method `name` that a trait has, its own or one of a trait it uses.
++fn trait_method(
++    trait_info: &ClassInfo,
++    name: &str,
++    class_loader: &ResolvedClassLoader<'_>,
++    depth: u32,
++) -> Option<Arc<MethodInfo>> {
++    let own = trait_info
++        .methods
++        .iter()
++        .find(|m| m.name.eq_ignore_ascii_case(name));
++    if own.is_some() || depth > MAX_TRAIT_DEPTH {
++        return own.cloned();
++    }
++    trait_info.used_traits.iter().find_map(|used| {
++        let used = crate::class_lookup::load_ancestor(&trait_info.fqn(), used, class_loader)?;
++        let renamed = trait_info
++            .trait_aliases
++            .iter()
++            .find(|a| a.alias.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(name)));
++        let name = renamed.map_or(name, |a| a.method_name.as_str());
++        trait_method(&used, name, class_loader, depth + 1)
++    })
++}
++
+ /// Merge all traits used by a class into its method/property/constant lists.
+ ///
+ /// Walks the class's `used_traits`, recursively resolves trait composition,
+@@ -237,6 +262,17 @@ pub(crate) fn merge_traits_into(
+ 
+             let needs_sub = method_references_params(method, &sub_keys);
+             let key = crate::atom::ascii_lowercase_atom(&method.name);
++            // The method that the ancestor has itself comes before its
++            // trait's, and is merged after the traits.
++            if !method.is_abstract
++                && !dedup.methods.contains(&key)
++                && ctx.ancestor.is_some_and(|a| {
++                    a.get_method(&method.name)
++                        .is_some_and(|own| own.visibility != Visibility::Private)
++                })
++            {
++                continue;
++            }
+             if !dedup.methods.insert(key) && !dedup.take_abstract_trait_method(&key, method, merged)
+             {
+                 if let Some(ancestor) = ctx.ancestor
+@@ -370,11 +406,7 @@ pub(crate) fn merge_traits_into(
+             }
+ 
+             // Find the source method in this trait.
+-            let source_method = trait_info
+-                .methods
+-                .iter()
+-                .find(|m| m.name.eq_ignore_ascii_case(&alias.method_name));
+-            let source_method = match source_method {
++            let source_method = match trait_method(&trait_info, &alias.method_name, class_loader, 0) {
+                 Some(m) => m,
+                 None => continue,
+             };
+@@ -388,7 +420,7 @@ pub(crate) fn merge_traits_into(
+                 continue;
+             }
+ 
+-            let mut aliased = (**source_method).clone();
++            let mut aliased = (*source_method).clone();
+             aliased.name = alias_atom;
+             if let Some(vis) = alias.visibility {
+                 aliased.visibility = vis;
 diff --git a/src/lib.rs b/src/lib.rs
 index 7202006..01b148a 100644
 --- a/src/lib.rs
@@ -11433,7 +12283,7 @@ index b68c653..d733232 100644
                              see_refs,
                              namespace: current_namespace.clone(),
 diff --git a/src/parser/index_update.rs b/src/parser/index_update.rs
-index 6055ceb..19cef99 100644
+index 6055ceb..ede7ab5 100644
 --- a/src/parser/index_update.rs
 +++ b/src/parser/index_update.rs
 @@ -115,6 +115,8 @@ pub(crate) struct AstIndexUpdate {
@@ -11445,7 +12295,21 @@ index 6055ceb..19cef99 100644
  }
  
  impl AstIndexUpdate {
-@@ -387,9 +389,18 @@ impl Backend {
+@@ -211,9 +213,13 @@ impl Backend {
+         // session.  A phpstorm-stubs checkout under a stub path has the
+         // same gaps as the embedded copy, so it is corrected the same way.
+         if self.is_phpstorm_stubs_uri(uri) {
++            let before_php_8 = self.php_version() < crate::types::PhpVersion::new(8, 0);
+             let unbundled = crate::stubs::is_unbundled_extension_stub(uri, content);
+             for func in &mut functions {
+                 crate::stub_patches::apply_function_stub_patches(func);
++                if before_php_8 {
++                    crate::stub_patches::restore_false_of_php_7(func);
++                }
+                 func.from_unbundled_extension = unbundled;
+             }
+             for (cls, _, _) in &mut decls.classes_with_ns {
+@@ -387,9 +393,18 @@ impl Backend {
              #[cfg(feature = "doctrine")]
              doctrine_connections,
              reference_entries: None,
@@ -15303,7 +16167,7 @@ index 5f449ca..f327071 100644
  
      /// The declaration of `class_name` in the project, its dependencies, or
 diff --git a/src/resolution/functions.rs b/src/resolution/functions.rs
-index 3da8b16..3e07a7d 100644
+index 3da8b16..083f37f 100644
 --- a/src/resolution/functions.rs
 +++ b/src/resolution/functions.rs
 @@ -30,6 +30,7 @@ impl Backend {
@@ -15313,6 +16177,16 @@ index 3da8b16..3e07a7d 100644
 +        self.apply_phpstorm_meta(&mut function);
          Some(function)
      }
+ 
+@@ -208,6 +209,9 @@ impl Backend {
+         let unbundled = crate::stubs::is_unbundled_extension_stub(&stub_uri, stub_content);
+         for func in &mut functions {
+             crate::stub_patches::apply_function_stub_patches(func);
++            if ver.is_some_and(|v| v < crate::types::PhpVersion::new(8, 0)) {
++                crate::stub_patches::restore_false_of_php_7(func);
++            }
+             func.from_unbundled_extension = unbundled;
+         }
  
 diff --git a/src/resolution/global_variables.rs b/src/resolution/global_variables.rs
 index 6c97c3c..c648335 100644
@@ -15373,6 +16247,90 @@ index ee950ee..09c8cd8 100644
 +        });
      }
  }
+diff --git a/src/scope_collector/build.rs b/src/scope_collector/build.rs
+index a51835a..a31bc8d 100644
+--- a/src/scope_collector/build.rs
++++ b/src/scope_collector/build.rs
+@@ -333,6 +333,7 @@ pub(crate) fn collect_scope_with_resolver(
+         dynamic_scope_accesses: collector.dynamic_scope_accesses,
+         for_steps: collector.for_steps,
+         loops: collector.loops,
++        unknown_callee_arguments: collector.unknown_callee_arguments,
+     }
+ }
+ 
+@@ -498,5 +499,6 @@ fn collect_scope_with_kind_and_resolver<'a>(
+         dynamic_scope_accesses: collector.dynamic_scope_accesses,
+         for_steps: collector.for_steps,
+         loops: collector.loops,
++        unknown_callee_arguments: collector.unknown_callee_arguments,
+     }
+ }
+diff --git a/src/scope_collector/collector.rs b/src/scope_collector/collector.rs
+index 7f8f08a..fa54ef4 100644
+--- a/src/scope_collector/collector.rs
++++ b/src/scope_collector/collector.rs
+@@ -23,6 +23,7 @@ pub(super) struct Collector<'a> {
+     pub(super) dynamic_scope_accesses: Vec<DynamicScopeAccess>,
+     pub(super) for_steps: Vec<ForStep>,
+     pub(super) loops: Vec<LoopSpan>,
++    pub(super) unknown_callee_arguments: Vec<(String, u32)>,
+     /// Frames currently being walked, innermost last, as
+     /// `(start, kind)`.  Used to attribute a `&$var` binding to the
+     /// scope that owns it.
+@@ -50,6 +51,7 @@ impl<'a> Collector<'a> {
+             dynamic_scope_accesses: Vec::new(),
+             for_steps: Vec::new(),
+             loops: Vec::new(),
++            unknown_callee_arguments: Vec::new(),
+             scope_stack: Vec::new(),
+             by_ref_resolver: None,
+             enclosing_class_name: None,
+@@ -1133,14 +1135,15 @@ fn walk_method_call_arguments_inner(
+             Expression::Self_(_) | Expression::Static(_) | Expression::Parent(_)
+         )
+     };
++    let enclosing = collector.enclosing_class_name().map(str::to_string);
+     let class_name = match object {
+         Expression::Instantiation(inst) => match unwrap_parens(inst.class) {
+             Expression::Identifier(ident) => Some(bytes_to_str(ident.value())),
+-            _ if is_relative_new(inst) => collector.enclosing_class_name(),
++            _ if is_relative_new(inst) => enclosing.as_deref(),
+             _ => None,
+         },
+         Expression::Variable(Variable::Direct(dv)) if dv.name == b"$this" => {
+-            collector.enclosing_class_name()
++            enclosing.as_deref()
+         }
+         _ => None,
+     };
+@@ -1170,7 +1173,7 @@ fn walk_call_arguments(
+ fn resolve_written_arguments(
+     kind: &ByRefCallKind<'_>,
+     argument_list: &ArgumentList<'_>,
+-    collector: &Collector<'_>,
++    collector: &mut Collector<'_>,
+ ) -> Option<Vec<usize>> {
+     let resolver = collector.by_ref_resolver?;
+     // Only an argument a by-ref parameter could define needs the callee:
+@@ -1182,7 +1185,16 @@ fn resolve_written_arguments(
+     {
+         return None;
+     }
+-    let parameters = resolver(kind, collector.enclosing_class_name())?;
++    let Some(parameters) = resolver(kind, collector.enclosing_class_name()) else {
++        for arg in argument_list.arguments.iter() {
++            if let Expression::Variable(Variable::Direct(var)) = unwrap_parens(arg.value()) {
++                let name = bytes_to_str(var.name).to_string();
++                let at = var.span.start.offset;
++                collector.unknown_callee_arguments.push((name, at));
++            }
++        }
++        return None;
++    };
+     if !parameters.iter().any(|param| param.is_reference) {
+         return Some(Vec::new());
+     }
 diff --git a/src/scope_collector/mod.rs b/src/scope_collector/mod.rs
 index 8605cbb..c0b0080 100644
 --- a/src/scope_collector/mod.rs
@@ -15387,7 +16345,7 @@ index 8605cbb..c0b0080 100644
  
  /// PHP's auto-globals, which every scope sees without a `global`
 diff --git a/src/scope_collector/scope_map.rs b/src/scope_collector/scope_map.rs
-index e26014a..84d8ff3 100644
+index e26014a..05c9476 100644
 --- a/src/scope_collector/scope_map.rs
 +++ b/src/scope_collector/scope_map.rs
 @@ -278,6 +278,7 @@ pub(crate) struct ScopeMap {
@@ -15398,7 +16356,17 @@ index e26014a..84d8ff3 100644
      pub has_this_or_self: bool,
      /// Every `&$var` binding encountered, in source order.
      ///
-@@ -313,6 +314,7 @@ pub(crate) struct RangeClassification {
+@@ -292,6 +293,9 @@ pub(crate) struct ScopeMap {
+     pub for_steps: Vec<ForStep>,
+     /// Every loop statement, in source order.
+     pub loops: Vec<LoopSpan>,
++    /// The variables given to calls whose callee isn't known, with the
++    /// offsets where they stand there.  It may take them by reference.
++    pub unknown_callee_arguments: Vec<(String, u32)>,
+ }
+ 
+ /// Variables classified by their role relative to a byte range.
+@@ -313,6 +317,7 @@ pub(crate) struct RangeClassification {
      pub locals: Vec<String>,
      /// Whether `$this`, `self::`, `static::`, or `parent::` appears
      /// in the range.
@@ -15408,10 +16376,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..ae26456
+index 0000000..621ffe4
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,488 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -15538,6 +16506,20 @@ index 0000000..ae26456
 +        let own = self.symbols.fqn_uri_index.read();
 +        let built_in = self.stub_index.read();
 +        own.keys().chain(built_in.keys()).map(str::to_owned).collect()
++    }
++
++    /// Whether PHP or one of its extensions has a class of this name, also
++    /// when the project declares one itself.
++    pub fn shares_a_built_in_name(&self, name: &str) -> bool {
++        self.stub_index.read().contains_key(name.trim_start_matches('\\'))
++    }
++
++    /// Whether several files declare a class or a function of this name, so
++    /// that what is included decides which one it is.
++    pub fn is_declared_twice(&self, name: &str) -> bool {
++        self.symbols.duplicate_functions.read().contains_key(name)
++            || self.symbols.duplicate_classes.read().contains_key(name)
++            || self.symbols.class_alternates.read().contains_key(name)
 +    }
 +
 +    /// The full names of all constants outside classes.
@@ -15912,7 +16894,7 @@ index a723490..c449487 100644
                          if !is_blade {
                              continue;
 diff --git a/src/server.rs b/src/server.rs
-index 6340b2a..dcb9a5e 100644
+index 6340b2a..ce0d783 100644
 --- a/src/server.rs
 +++ b/src/server.rs
 @@ -1017,15 +1017,13 @@ impl LanguageServer for Backend {
@@ -15938,6 +16920,22 @@ index 6340b2a..dcb9a5e 100644
          }
          Ok(outcome.edit)
      }
+@@ -1054,10 +1052,14 @@ impl LanguageServer for Backend {
+         params: WorkspaceSymbolParams,
+     ) -> Result<Option<WorkspaceSymbolResponse>> {
+         // The query is matched against every symbol of every parsed file, so
+-        // this walks the whole workspace index.
++        // this walks the whole workspace index.  A file nothing has parsed
++        // yet has its members too.
+         self.wait_for_discovery().await;
+         let backend = self.clone_for_blocking();
+         Ok(run_blocking_cancel_safe("symbol", move || {
++            if !params.query.is_empty() {
++                backend.ensure_workspace_indexed_for_request();
++            }
+             backend.handle_workspace_symbol(&params.query)
+         })
+         .await
 diff --git a/src/signature_render.rs b/src/signature_render.rs
 index 89de9aa..b1f85bc 100644
 --- a/src/signature_render.rs
@@ -15988,7 +16986,7 @@ index 89de9aa..b1f85bc 100644
  fn shorten_php_type_direct(
      ty: &PhpType,
 diff --git a/src/stub_patches/functions.rs b/src/stub_patches/functions.rs
-index e44b5db..3b97321 100644
+index e44b5db..ec5034c 100644
 --- a/src/stub_patches/functions.rs
 +++ b/src/stub_patches/functions.rs
 @@ -37,6 +37,14 @@ pub fn apply_function_stub_patches(func: &mut FunctionInfo) {
@@ -16006,6 +17004,64 @@ index e44b5db..3b97321 100644
          "print_r" => patch_print_r(func),
          "highlight_string" => patch_highlight(func, "true"),
          "highlight_file" | "show_source" => patch_highlight(func, "bool"),
+@@ -162,6 +170,42 @@ pub fn apply_function_stub_patches(func: &mut FunctionInfo) {
+     }
+ }
+ 
++/// The functions that answer `false` to a wrong argument before PHP 8 and
++/// throw a `ValueError` since, where the stubs declare only the newer.
++const FALSE_BEFORE_PHP_8: &[&str] = &[
++    "array_combine",
++    "explode",
++    "hash",
++    "hash_hkdf",
++    "hash_hmac",
++    "hash_init",
++    "hash_pbkdf2",
++    "mb_encoding_aliases",
++    "mb_str_split",
++    "metaphone",
++    "pack",
++    "password_hash",
++    "substr",
++    "substr_compare",
++    "timezone_identifiers_list",
++];
++
++/// Give a function of a project that still runs on PHP 7 the `false` it
++/// answers there.  Code that does not check for it is not wrong, so the
++/// type is a benevolent one.
++pub fn restore_false_of_php_7(func: &mut FunctionInfo) {
++    if FALSE_BEFORE_PHP_8.contains(&func.name.as_str())
++        && let Some(ty) = &func.return_type
++        && !ty.is_benevolent()
++        && !ty.union_members().iter().any(|member| member.is_false())
++    {
++        func.return_type = Some(PhpType::benevolent(PhpType::union(vec![
++            ty.clone(),
++            PhpType::false_(),
++        ])));
++    }
++}
++
+ /// Tag a return type as one whose failure branch is not worth enforcing.
+ ///
+ /// The type is unchanged in every other respect — see
+diff --git a/src/stub_patches/mod.rs b/src/stub_patches/mod.rs
+index 01ac5b4..4894e75 100644
+--- a/src/stub_patches/mod.rs
++++ b/src/stub_patches/mod.rs
+@@ -237,7 +237,9 @@ mod magento;
+ pub(crate) mod mockery;
+ 
+ pub use classes::{apply_class_stub_patches, apply_third_party_class_patches};
+-pub use functions::{apply_function_stub_patches, apply_third_party_function_patches};
++pub use functions::{
++    apply_function_stub_patches, apply_third_party_function_patches, restore_false_of_php_7,
++};
+ 
+ #[cfg(test)]
+ mod tests;
 diff --git a/src/stubs.rs b/src/stubs.rs
 index 6314042..c888b17 100644
 --- a/src/stubs.rs
@@ -17535,6 +18591,81 @@ index 0890c51..a72b737 100644
  }
  
  /// The shape holding `entries` after `value_type` is written under `key`,
+diff --git a/src/type_engine/variable/forward_walk/array_assignment.rs b/src/type_engine/variable/forward_walk/array_assignment.rs
+index 39f2562..b2b4f36 100644
+--- a/src/type_engine/variable/forward_walk/array_assignment.rs
++++ b/src/type_engine/variable/forward_walk/array_assignment.rs
+@@ -1266,6 +1266,17 @@ fn auto_vivify_null(base: PhpType) -> PhpType {
+     }
+ }
+ 
++/// Whether `$a[$k] = $v` on this type calls `offsetSet`.
++fn takes_offsets_as_an_object(ty: &PhpType) -> bool {
++    match ty.kind() {
++        TypeKind::Intersection(members) => {
++            members.iter().any(PhpType::is_object_like)
++                && !members.iter().any(PhpType::is_array_like)
++        }
++        _ => ty.is_object_like() && !ty.is_array_like(),
++    }
++}
++
+ /// Merge the value of an element write into the base variable's type.
+ ///
+ /// `key_chain` holds the array-access keys from outermost to innermost;
+@@ -1316,7 +1327,13 @@ fn apply_array_write<'b>(
+     // Preserve the original object type instead of overwriting it with an array shape.
+     // A read of the same offset is still taken to return what was written,
+     // the same assumption an `===` check on that read narrows under.
+-    if base_type.is_object_like() && !base_type.is_array_like() {
++    // One that may be either stays an object where it is one.
++    let (objects, others): (Vec<PhpType>, Vec<PhpType>) = base_type
++        .union_members()
++        .into_iter()
++        .cloned()
++        .partition(takes_offsets_as_an_object);
++    if !objects.is_empty() && others.is_empty() {
+         forget_overwritten_offsets(base_name, key_chain, append, scope);
+         if !append {
+             overwrite_written_offset(base_name, key_chain, rhs_types, scope);
+@@ -1324,10 +1341,24 @@ fn apply_array_write<'b>(
+         return;
+     }
+ 
++    let base_type = if objects.is_empty() {
++        base_type
++    } else {
++        PhpType::union(others)
++    };
++
+     // If the base variable is a string, bracket-indexed assignment
+     // (`$str[0] = 'z'`) modifies the string in-place — the variable
+     // remains a string, it does NOT become an array.
+-    if base_type.is_string_subtype() {
++    // One that may be `false` or `null` as well (`hex2bin($a)`) is taken to
++    // be the string: writing a byte means that it is one.
++    let is_string = base_type
++        .union_members()
++        .into_iter()
++        .filter(|member| !member.is_null() && !member.is_false())
++        .map(PhpType::is_string_subtype)
++        .reduce(|all, one| all && one);
++    if is_string == Some(true) {
+         scope.set(
+             base_name,
+             vec![ResolvedType::from_type_string(PhpType::string())],
+@@ -1368,6 +1399,11 @@ fn apply_array_write<'b>(
+     } else {
+         merged
+     };
++    let merged = if objects.is_empty() {
++        merged
++    } else {
++        PhpType::union(objects.into_iter().chain([merged]).collect())
++    };
+     scope.set_element_written(
+         base_name,
+         vec![ResolvedType::from_type_string(merged)],
 diff --git a/src/type_engine/variable/forward_walk/assignment.rs b/src/type_engine/variable/forward_walk/assignment.rs
 index b816e8e..82f8e6a 100644
 --- a/src/type_engine/variable/forward_walk/assignment.rs
@@ -17645,6 +18776,47 @@ index 0528a7f..297116d 100644
              keys.push(*key);
          }
      }
+diff --git a/src/type_engine/variable/forward_walk/control_flow.rs b/src/type_engine/variable/forward_walk/control_flow.rs
+index b5e8e44..2a5992e 100644
+--- a/src/type_engine/variable/forward_walk/control_flow.rs
++++ b/src/type_engine/variable/forward_walk/control_flow.rs
+@@ -173,6 +173,20 @@ fn walk_catch<'b>(
+     catch_scope
+ }
+ 
++/// Walk a `catch` clause that nothing in the `try` body is declared to
++/// reach, for what its own variables hold.
++///
++/// What it does to the scope after the statement is left out, but without
++/// the walk its body would be read with the exception of another clause.
++fn walk_unreached_catch<'b>(
++    catch: &'b TryCatchClause<'b>,
++    catch_entry: &ScopeState,
++    ctx: &ForwardWalkCtx<'_>,
++) {
++    let _barrier = suspend_return_edges(ctx.flow);
++    walk_catch(catch, catch_entry, ctx, None);
++}
++
+ fn merge_into(target: &mut Option<ScopeState>, state: ScopeState) {
+     match target.as_mut() {
+         Some(target) => target.merge_branch(&state),
+@@ -230,6 +244,7 @@ pub(crate) fn process_try<'b>(
+             let mut merged = scope.clone();
+             for catch in try_stmt.catch_clauses.iter() {
+                 if !throws.reach(catch, ctx) {
++                    walk_unreached_catch(catch, &catch_entry, ctx);
+                     continue;
+                 }
+                 let catch_scope = walk_catch(catch, &catch_entry, ctx, Some(&mut uncaught));
+@@ -292,6 +307,7 @@ pub(crate) fn process_try<'b>(
+     for catch in try_stmt.catch_clauses.iter() {
+         throws.record_catch_types(catch, ctx);
+         if !throws.reach(catch, ctx) {
++            walk_unreached_catch(catch, &catch_entry, ctx);
+             continue;
+         }
+         let catch_scope = walk_catch(
 diff --git a/src/type_engine/variable/forward_walk/expr.rs b/src/type_engine/variable/forward_walk/expr.rs
 index 1b7ea78..74de01a 100644
 --- a/src/type_engine/variable/forward_walk/expr.rs
@@ -18647,6 +19819,77 @@ index e4d2501..3383763 100644
      // An expression statement runs its own `@var` handling, which has
      // extra rules (the LHS is left alone while the cursor sits in the
      // RHS, a scalar RHS blocks a class override).  Every other statement
+diff --git a/src/type_engine/variable/forward_walk/throw_points.rs b/src/type_engine/variable/forward_walk/throw_points.rs
+index c774e04..01864f2 100644
+--- a/src/type_engine/variable/forward_walk/throw_points.rs
++++ b/src/type_engine/variable/forward_walk/throw_points.rs
+@@ -18,7 +18,7 @@ use crate::atom::bytes_to_str;
+ use crate::class_lookup::Fqn;
+ use crate::parser::extract_hint_type;
+ use crate::php_type::PhpType;
+-use crate::types::{ClassInfo, ClassLikeKind};
++use crate::types::{ClassInfo, ClassLikeKind, Visibility};
+ 
+ // ─── Throw edges ────────────────────────────────────────────────────────────
+ //
+@@ -232,6 +232,10 @@ pub(crate) struct ThrowPoints {
+     explicit: Vec<String>,
+     /// Some statement may throw an exception nothing declares.
+     implicit: bool,
++    /// Some method that is called can be overridden, and what overrides it
++    /// may throw more than the `@throws` found here says.  The flow of the
++    /// code still trusts the tag; a clause is not called dead by it.
++    open: bool,
+ }
+ 
+ impl ThrowPoints {
+@@ -311,8 +315,10 @@ impl ThrowPoints {
+                 .written_names()
+                 .resolve_class(bytes_to_str(ident.value()));
+             let span = ident.span();
+-            let reached =
+-                self.implicit || self.explicit.is_empty() || self.reaches_class(&class, ctx);
++            let reached = self.implicit
++                || self.open
++                || self.explicit.is_empty()
++                || self.reaches_class(&class, ctx);
+             super::record_catch_type(
+                 ctx.flow,
+                 CatchTypeReach {
+@@ -344,6 +350,7 @@ impl ThrowPoints {
+             return;
+         }
+         self.implicit = other.implicit;
++        self.open |= other.open;
+         for name in other.explicit {
+             self.add_class(name);
+         }
+@@ -517,7 +524,15 @@ impl Collect<'_, '_> {
+                 .as_ref()
+                 .and_then(|owner| owner.get_method(method_name))
+             {
+-                Some(method) => self.points.add_declared(method.throws()),
++                Some(method) => {
++                    self.points.open |= !through_class
++                        && !method.is_final
++                        && method.visibility != Visibility::Private
++                        && owner.as_ref().is_some_and(|owner| {
++                            !owner.is_final && owner.kind != ClassLikeKind::Enum
++                        });
++                    self.points.add_declared(method.throws());
++                }
+                 None => self.points.implicit = true,
+             }
+         }
+@@ -623,6 +638,8 @@ impl<'ast, 'arena> ThrowSiteSink<'ast, 'arena> for Collect<'_, '_> {
+ 
+     fn static_method_call(&mut self, call: &'ast StaticMethodCall<'arena>) {
+         let classes = self.class_name(call.class).map(|name| vec![name]);
++        // `static::load()` runs what a subclass made of it.
++        self.points.open |= matches!(call.class, Expression::Static(_));
+         self.add_method_call(classes, &call.method, true);
+     }
+ 
 diff --git a/src/type_engine/variable/resolution_tests.rs b/src/type_engine/variable/resolution_tests.rs
 index 1f053d3..e1a2664 100644
 --- a/src/type_engine/variable/resolution_tests.rs
@@ -18659,6 +19902,27 @@ index 1f053d3..e1a2664 100644
          links: Vec::new(),
          see_refs: Vec::new(),
          namespace: None,
+diff --git a/src/type_engine/variable/rhs_resolution/arithmetic.rs b/src/type_engine/variable/rhs_resolution/arithmetic.rs
+index 93c78e3..cc350dc 100644
+--- a/src/type_engine/variable/rhs_resolution/arithmetic.rs
++++ b/src/type_engine/variable/rhs_resolution/arithmetic.rs
+@@ -890,7 +890,15 @@ pub(crate) fn infer_addition_result_type(
+     // Two operands nobody typed may both be arrays, and `+` then unions
+     // them; any other operator (or an operand known to be a number) can
+     // only produce a number.
+-    if operand_is_undecided(lhs_types) && operand_is_undecided(rhs_types) {
++    // So may one that is the result of such a `+` itself.
++    let may_be_array = |types: &[ResolvedType]| {
++        operand_is_undecided(types)
++            || types.iter().any(|rt| {
++                let members = rt.type_string.union_members();
++                members.iter().any(|member| member.is_array_like())
++            })
++    };
++    if may_be_array(lhs_types) && may_be_array(rhs_types) {
+         return PhpType::benevolent(PhpType::union(vec![
+             PhpType::array(),
+             PhpType::int(),
 diff --git a/src/type_engine/variable/rhs_resolution/array_access.rs b/src/type_engine/variable/rhs_resolution/array_access.rs
 index 17fb2f0..0f4eac8 100644
 --- a/src/type_engine/variable/rhs_resolution/array_access.rs
@@ -18803,7 +20067,7 @@ index fe37339..4816942 100644
  }
  
 diff --git a/src/type_engine/variable/rhs_resolution/mod.rs b/src/type_engine/variable/rhs_resolution/mod.rs
-index 528eddf..cac3032 100644
+index 528eddf..d637843 100644
 --- a/src/type_engine/variable/rhs_resolution/mod.rs
 +++ b/src/type_engine/variable/rhs_resolution/mod.rs
 @@ -93,7 +93,8 @@ mod unary_prefix;
@@ -18857,6 +20121,20 @@ index 528eddf..cac3032 100644
          Expression::Yield(_) => {
              if let Some(ref ret_type) = ctx.enclosing_return_type
                  && let Some(send_php_type) = ret_type.generator_send_type()
+@@ -637,11 +654,11 @@ fn resolve_rhs_expression_inner<'b>(
+ /// What `clone $expr` gives back, from the type `$expr` has.
+ ///
+ /// The copy has the operand's type, but only an object can be cloned (PHP
+-/// throws for anything else), so a `null` in the operand's type never
++/// throws for anything else), so a `null` or an array in the operand's type never
+ /// reaches the result, and an operand of unknown type still makes an
+ /// `object`.
+ fn clone_result(mut resolved: Vec<ResolvedType>) -> Vec<ResolvedType> {
+-    resolved.retain(|rt| !rt.type_string.is_null());
++    resolved.retain(|rt| !rt.type_string.is_null() && !rt.type_string.is_array_like());
+     for rt in &mut resolved {
+         rt.strip_null();
+     }
 diff --git a/src/type_engine/variable/rhs_resolution/owner_method_call.rs b/src/type_engine/variable/rhs_resolution/owner_method_call.rs
 index ff6004c..45f6c71 100644
 --- a/src/type_engine/variable/rhs_resolution/owner_method_call.rs
@@ -19137,3 +20415,111 @@ index 682cd76..bb528eb 100644
  /// Extract the short (unqualified) class name from a potentially
  /// fully-qualified name.
  ///
+diff --git a/src/workspace_symbols.rs b/src/workspace_symbols.rs
+index a1b06b0..12f847a 100644
+--- a/src/workspace_symbols.rs
++++ b/src/workspace_symbols.rs
+@@ -31,7 +31,7 @@ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+ use crate::text_position::LineIndex;
+-use crate::types::{ClassLikeKind, FunctionInfo};
++use crate::types::{ANONYMOUS_CLASS_PREFIX, ClassLikeKind, FunctionInfo};
+ 
+ /// Maximum number of symbols returned for a single workspace/symbol request.
+ ///
+@@ -315,17 +315,24 @@ impl Backend {
+ 
+         // ── Classes, interfaces, traits, enums (from uri_classes_index) ───────
+         // Also emits methods, properties, and class constants.
++        // A package's members are only looked through when the query names
++        // the class: which of its files have been parsed depends on what was
++        // asked before.
+         {
++            let packages = self.workspace.vendor_uri_prefixes.lock().clone();
+             let uri_classes = self.symbols.uri_classes_index.read();
+             for (file_uri, classes) in uri_classes.iter() {
++                let classes_only = class_query.is_none()
++                    && packages.iter().any(|prefix| file_uri.starts_with(prefix));
+                 for class in classes {
+-                    // Skip anonymous classes (empty name or name starting with
+-                    // "anonymous@" which the parser uses for anonymous classes).
+-                    if class.name.is_empty() || class.name.starts_with("anonymous@") {
++                    if class.name.is_empty() {
+                         continue;
+                     }
+ 
+                     let fqn = class.fqn();
++                    let unnamed = class.name.starts_with(ANONYMOUS_CLASS_PREFIX);
++                    // Its members are shown as those of `@anonymous`.
++                    let shown_class = if unnamed { "@anonymous" } else { fqn.as_str() };
+ 
+                     // ── The class itself ─────────────────────────────
+                     // Match against both the FQN and the short class name.
+@@ -333,6 +340,7 @@ impl Backend {
+ 
+                     if let Some(tier) = class_tier
+                         && class.keyword_offset != 0
++                        && !unnamed
+                     {
+                         let (kind, tags) = class_kind_and_tags(class);
+                         seen_fqns.insert(fqn.to_string());
+@@ -347,6 +355,10 @@ impl Backend {
+                         });
+                     }
+ 
++                    if classes_only {
++                        continue;
++                    }
++
+                     // A member's tier is the worse of its own and that of
+                     // the class the query names, when it names one.
+                     let member_floor = match class_query {
+@@ -370,13 +382,13 @@ impl Backend {
+                         };
+                         let tier = tier.max(member_floor);
+                         pending.push(PendingSymbol {
+-                            name: format!("{}::{}", fqn, method.name),
++                            name: format!("{}::{}", shown_class, method.name),
+                             kind: SymbolKind::Method,
+                             tags: method
+                                 .deprecation_message()
+                                 .as_ref()
+                                 .map(|_| vec![SymbolTag::Deprecated]),
+-                            container_name: Some(fqn.to_string()),
++                            container_name: Some(shown_class.to_string()),
+                             file_uri: file_uri.clone(),
+                             placement: Placement::Offset(method.name_offset),
+                             tier,
+@@ -393,13 +405,13 @@ impl Backend {
+                         };
+                         let tier = tier.max(member_floor);
+                         pending.push(PendingSymbol {
+-                            name: format!("{}::${}", fqn, prop.name),
++                            name: format!("{}::${}", shown_class, prop.name),
+                             kind: SymbolKind::Property,
+                             tags: prop
+                                 .deprecation_message
+                                 .as_ref()
+                                 .map(|_| vec![SymbolTag::Deprecated]),
+-                            container_name: Some(fqn.to_string()),
++                            container_name: Some(shown_class.to_string()),
+                             file_uri: file_uri.clone(),
+                             placement: Placement::Offset(prop.name_offset),
+                             tier,
+@@ -422,13 +434,13 @@ impl Backend {
+                             SymbolKind::Constant
+                         };
+                         pending.push(PendingSymbol {
+-                            name: format!("{}::{}", fqn, constant.name),
++                            name: format!("{}::{}", shown_class, constant.name),
+                             kind,
+                             tags: constant
+                                 .deprecation_message
+                                 .as_ref()
+                                 .map(|_| vec![SymbolTag::Deprecated]),
+-                            container_name: Some(fqn.to_string()),
++                            container_name: Some(shown_class.to_string()),
+                             file_uri: file_uri.clone(),
+                             placement: Placement::Offset(constant.name_offset),
+                             tier,

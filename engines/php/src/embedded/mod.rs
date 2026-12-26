@@ -18,6 +18,8 @@ use crate::bugs::Bug;
 
 /// Something is printed here.
 const PRINTED: u8 = 1;
+/// Quotes and dots between the parts of a text.
+const GLUE: u8 = 3;
 /// A condition or a loop begins or ends here: what follows may be missing or come again.
 const BRANCH: u8 = 2;
 
@@ -163,7 +165,16 @@ fn copy(text: &[u8], (start, end): (usize, usize), from: usize, out: &mut [u8], 
 }
 
 /// `%s` and `%1$d` are places that `sprintf` fills.
+/// So does `{{NAME}}`, which other code replaces.
 fn mark_places(text: &mut [u8]) {
+    for i in 1..text.len() {
+        if text[i - 1..].starts_with(b"{{") {
+            let end = i + 1 + text[i + 1..].iter().take_while(|b| b.is_ascii_alphanumeric() || b"_. ".contains(b)).count();
+            if end > i + 1 && text[end..].starts_with(b"}}") {
+                text[i - 1..end + 2].fill(PRINTED);
+            }
+        }
+    }
     for i in 0..text.len() {
         if text[i] != b'%' {
             continue;
@@ -204,6 +215,18 @@ impl Finder<'_> {
         let mut out = vec![PRINTED; to - from];
         let mut has_text = false;
         self.fill(e, from, &mut out, &mut has_text);
+        // Nothing is between `'stats_'` and `$year` in `'stats_' . $year`.
+        for i in 1..out.len() {
+            if out[i] == GLUE && is_mark(out[i - 1]) {
+                out[i] = out[i - 1];
+            }
+        }
+        for i in (1..out.len()).rev() {
+            if out[i - 1] == GLUE && is_mark(out[i]) {
+                out[i - 1] = out[i];
+            }
+        }
+        out.iter_mut().filter(|b| **b == GLUE).for_each(|b| *b = b' ');
         mark_places(&mut out);
         has_text.then_some(Piece { from, text: out })
     }
@@ -215,8 +238,8 @@ impl Finder<'_> {
             Expression::Literal(Literal::String(s)) => {
                 let (start, end) = range(s.span());
                 let double = self.text.as_bytes()[start] == b'"';
-                out[start - from] = b' ';
-                out[end - 1 - from] = b' ';
+                out[start - from] = GLUE;
+                out[end - 1 - from] = GLUE;
                 copy(text, (start + 1, end - 1), from, out, if double { b"\\\"$nrt" } else { b"\\'" });
                 *has_text = true;
                 self.known.insert(s.span());
@@ -227,10 +250,11 @@ impl Finder<'_> {
                     CompositeString::Document(d) => (range(d.open).1, range(d.close).0, if matches!(d.kind, DocumentKind::Nowdoc) { b"" } else { b"\\$nrt" }),
                     _ => (start + 1, end - 1, b"\\\"$nrt"),
                 };
-                out[start - from..first - from].fill(b' ');
+                let edge = if matches!(c, CompositeString::Document(_)) { b' ' } else { GLUE };
+                out[start - from..first - from].fill(edge);
                 // The line break before the end of a heredoc belongs to none of its parts.
                 let last = first + text[first..last].trim_ascii_end().len();
-                out[last - from..end - from].fill(b' ');
+                out[last - from..end - from].fill(edge);
                 // Nor does the indentation that PHP takes away.
                 let mut is_indent = matches!(c, CompositeString::Document(_));
                 for i in first..last {
@@ -251,14 +275,14 @@ impl Finder<'_> {
             Expression::Parenthesized(p) => {
                 let (start, end) = range(p.span());
                 let inner = range(p.expression.span());
-                out[start - from..inner.0 - from].fill(b' ');
-                out[inner.1 - from..end - from].fill(b' ');
+                out[start - from..inner.0 - from].fill(GLUE);
+                out[inner.1 - from..end - from].fill(GLUE);
                 self.fill(p.expression, from, out, has_text);
             }
             Expression::Binary(b) if matches!(b.operator, BinaryOperator::StringConcat(_)) => {
                 let is_text = |e: &Expression<'_>| matches!(e, Expression::Literal(Literal::String(_)) | Expression::CompositeString(_) | Expression::Parenthesized(_) | Expression::Binary(_));
                 if is_text(b.lhs) || is_text(b.rhs) {
-                    out[range(b.lhs.span()).1 - from..range(b.rhs.span()).0 - from].fill(b' ');
+                    out[range(b.lhs.span()).1 - from..range(b.rhs.span()).0 - from].fill(GLUE);
                 }
                 self.fill(b.lhs, from, out, has_text);
                 self.fill(b.rhs, from, out, has_text);

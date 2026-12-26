@@ -62,7 +62,7 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
                     s => s,
                 },
             };
-            if worst == Severity::Error && (doubtful_value(b, text, d) || value_is_guess(b, text, d)) { Severity::Warning } else { worst }
+            if worst == Severity::Error && (asks_what_it_has(text, d) || of_an_extension(b, d) || doubtful_value(b, text, d) || value_is_guess(b, text, d)) { Severity::Warning } else { worst }
         }
         "unknown_member" if in_a_comment(text, d) => Severity::Information,
         "unknown_member" if !named_class_is_whole(b, d) => Severity::Warning,
@@ -73,13 +73,17 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         "unknown_member" => unknown_member(b, text, d),
         // What they are missing may be in a class that isn't there.
         "invalid_class_kind" if depends_on_what_is_there(text, d) => Severity::Warning,
-        "invalid_class_kind" | "missing_implementation" if !named_class_is_whole(b, d) => Severity::Warning,
+        "invalid_class_kind" | "missing_implementation" if !named_class_is_whole(b, d) => Severity::Information,
+        // It fails for some of the values only.
+        "missing_return" if ends_with_a_switch(text, d) || ends_with_a_call_of_its_own(text, d) => Severity::Warning,
         // The name often has its type from a docblock.
         "invalid_member_name" => Severity::Warning,
         // Any other mention may set it: later in a loop, or as a by-reference argument.
+        // What it is given to isn't known, and may take it by reference.
+        "unknown_variable" if d.severity == Some(Severity::Warning) => Severity::Warning,
         "unknown_variable" => {
             let name = covered(text, d);
-            if !facts.includes && facts.unknown_variables.get(name) == Some(&mentions(text, name)) { Severity::Error } else { Severity::Warning }
+            if !facts.includes && !has_a_substitute(text, d) && facts.unknown_variables.get(name) == Some(&mentions(text, name)) { Severity::Error } else { Severity::Warning }
         }
         // A closure can be bound to the class it reaches into.
         "inaccessible_member" if rebinds_this(text) => Severity::Warning,
@@ -104,9 +108,13 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         }
         // The function may be a closure whose signature only a docblock gives.
         "argument_count_mismatch" if mocks(text) || calls_a_variable(text, d) || on_a_result(text, d) || called(text, d).rsplit_once("->").is_some_and(|(r, _)| untyped_property(text, r.trim_end()) || r.trim_end().ends_with("$this") && rebinds_this(text)) => Severity::Warning,
+        "argument_count_mismatch" if one_of_several(b, facts, text, d) => Severity::Warning,
         // A library made for several versions of another one asks which it has first.
+        "argument_count_mismatch" if asks_what_it_has(text, d) => Severity::Warning,
         "argument_count_mismatch" if text.contains("version_compare(") => Severity::Warning,
         "argument_count_mismatch" if other_signature(b, text, d) || shadows_built_in(b, facts, text, d) => Severity::Warning,
+        // A subclass can have another constructor.
+        "argument_count_mismatch" if called(text, d).to_lowercase().ends_with("new static") => Severity::Warning,
         // It has another signature for static properties.
         "argument_count_mismatch" if called(text, d).ends_with("->setValue") => Severity::Warning,
         // It has three signatures, and the stubs hold one.
@@ -114,7 +122,8 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         // Only for some of the values.
         "unhandled_match" => Severity::Warning,
         // PHPantom believes the line is never reached.
-        "scalar_member_access" if message(d).ends_with(" never") => Severity::Information,
+        "scalar_member_access" if message(d).ends_with(" never") || prophesizes(text) => Severity::Information,
+        "used_void_result" if prophesizes(text) => Severity::Information,
         // Right about the type it has, but that type often comes from a docblock.
         "scalar_member_access" => Severity::Warning,
         // Wrong only on the oldest PHP version the project allows.
@@ -133,7 +142,8 @@ pub fn without_packages(b: &Backend, facts: &FileFacts, uri: &str, text: &str, f
             // A name of the project's own namespaces is no package's.
             let name = full_name(facts, text, d);
             let is_mapped = b.psr4_mappings().read().iter().any(|m| name.len() > m.prefix.len() && name.is_char_boundary(m.prefix.len()) && name[..m.prefix.len()].eq_ignore_ascii_case(&m.prefix));
-            let own = is_mapped && installed(b, facts, text, function, d);
+            // PHP looks into the global namespace too for a function without one.
+            let own = is_mapped && (!function || covered(text, d).contains('\\')) && installed(b, facts, text, function, d);
             !own && matches!(d.severity, Some(Severity::Error | Severity::Warning))
         }
         _ => false,
@@ -184,7 +194,7 @@ fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
     let kind = words.next();
     let Some((class, member)) = words.next().and_then(|m| m.rsplit_once("::")) else { return Severity::Warning };
     // A mock has the methods of its class and those of the mocking library.
-    let test_double = ["expects()", "method()"].contains(&member) && (text.contains("PHPUnit") || text.contains("TestCase"));
+    let test_double = ["expects()", "method()"].contains(&member) && (text.contains("PHPUnit") || text.to_ascii_lowercase().contains("testcase"));
     if test_double || mocks(text) {
         return Severity::Information;
     }
@@ -237,6 +247,18 @@ fn unknown_member(b: &Backend, text: &str, d: &Diagnostic) -> Severity {
         });
         let extended = || index.iter().any(|(n, s)| !n.eq_ignore_ascii_case(class) && s.parent_class.is_some() && descends(&index, n, class, false));
         return if own && !set && !extended() { Severity::Error } else { Severity::Warning };
+    }
+    // What is included decides which of them it is.
+    if b.is_declared_twice(class) || index.keys().any(|n| b.is_declared_twice(n) && descends(&index, class, n, false)) {
+        return Severity::Warning;
+    }
+    // The class that uses a trait may have it. FFI has what the C code has.
+    if c.kind == ClassLikeKind::Trait || class.eq_ignore_ascii_case("FFI") {
+        return Severity::Warning;
+    }
+    // A project can have its own copy of an extension's class, for its other tools.
+    if from.starts_with("file:") && b.shares_a_built_in_name(class) {
+        return Severity::Warning;
     }
     if c.kind != ClassLikeKind::Interface && !c.is_abstract {
         // The name can also stand for another class there.
@@ -292,11 +314,11 @@ fn in_a_date_period(text: &str, d: &Diagnostic) -> bool {
     text[from..start].contains("DatePeriod(")
 }
 
-/// `$this->name` of a property this file declares without a type, so a docblock gives its class.
+/// `$this->name` or `static::$name` of a property this file declares without a type, so a docblock gives its class.
 /// A trait can also use what another trait or the class has.
 fn untyped_property(text: &str, receiver: &str) -> bool {
     let name = receiver[receiver.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + 1)..].trim();
-    let on_this = receiver.trim_end().strip_suffix(name).is_some_and(|r| r.trim_end_matches('?').ends_with("$this->"));
+    let on_this = receiver.trim_end().strip_suffix(name).is_some_and(|r| ["$this->", "$this?->", "static::$", "self::$"].iter().any(|w| r.ends_with(w)));
     let word = |w: &&str| text.contains(&format!("{w} ${name};")) || text.contains(&format!("{w} ${name} ="));
     let elsewhere = || {
         let in_a_trait = text.lines().any(|l| l.trim_start().starts_with("trait "));
@@ -324,6 +346,9 @@ fn contradicts(c: &phpantom_lsp::ClassInfo, receiver: &str) -> bool {
 /// The class that a finding is about.
 fn named_class(d: &Diagnostic) -> Option<&str> {
     // `Method A\\B::c() not found`, `Class A\\B must implement …`, `Cannot catch class A\\B, because …`
+    if let Some((class, _)) = message(d).strip_prefix("Class ").and_then(|m| m.split_once(" must implement ")) {
+        return Some(class);
+    }
     let mut words = message(d).split([' ', ',']);
     let name = words.find(|w| w.contains('\\') || w.contains("::")).or_else(|| message(d).split([' ', ',']).skip_while(|w| !w.eq_ignore_ascii_case("class")).nth(1))?;
     name.split("::").next()
@@ -342,6 +367,103 @@ fn named_class_is_whole(b: &Backend, d: &Diagnostic) -> bool {
         todo.extend(c.parent_class.iter().chain(&c.interfaces).chain(&c.used_traits).map(|a| a.to_string()));
     }
     true
+}
+
+/// Whether several files declare the function that is called or the class that is made.
+fn one_of_several(b: &Backend, facts: &FileFacts, text: &str, d: &Diagnostic) -> bool {
+    let called = called(text, d);
+    let start = called.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '\\')).len();
+    if called[..start].trim_end().ends_with([':', '>', '$']) {
+        return false;
+    }
+    let name = facts.names.get(&start).map_or(&called[start..], String::as_str).trim_start_matches('\\');
+    b.is_declared_twice(name)
+}
+
+/// `if (method_exists(A::class, 'b')) { new A(1, 2); } else { new A(1); }`: the other releases of `A`
+/// have other signatures.
+fn asks_what_it_has(text: &str, d: &Diagnostic) -> bool {
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let from = text[..start].rmatch_indices('\n').nth(12).map_or(0, |(i, _)| i);
+    let near = &text[from..start];
+    ["method_exists(", "property_exists("].iter().flat_map(|w| near.match_indices(w)).any(|(i, w)| {
+        let asked = near[i + w.len()..].split([',', ':']).next().unwrap_or("").trim();
+        let class = asked.rsplit('\\').next().unwrap_or("");
+        !class.is_empty() && !class.starts_with('$') && near[i..].contains(&format!("{class}("))
+    })
+}
+
+/// Whether what is expected is a class of an extension that PHP doesn't come with, whose signatures
+/// differ between releases, or that the project has a copy of for its other tools.
+fn of_an_extension(b: &Backend, d: &Diagnostic) -> bool {
+    let Some(expected) = message(d).split_once(" expects ").and_then(|(_, m)| m.split([',', '|', ' ']).next()) else { return false };
+    let own_copy = || b.shares_a_built_in_name(expected) && b.fqn_uri_index().read().get(expected).is_some_and(|u| u.starts_with("file:"));
+    b.class_named(expected).is_some_and(|c| c.from_unbundled_extension) || own_copy()
+}
+
+/// The last statement before the end that a finding is on.
+fn before_the_end<'a>(text: &'a str, d: &Diagnostic) -> &'a str {
+    let end = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let before = &text[..end];
+    // The finding covers the brace or stands after it.
+    before.trim_end()
+}
+
+/// Whether a function ends with a `switch`, which covers all values that its writer knows of.
+fn ends_with_a_switch(text: &str, d: &Diagnostic) -> bool {
+    let before = before_the_end(text, d);
+    let Some(body) = before.strip_suffix('}') else { return false };
+    let mut open = 1;
+    let Some(start) = body.rfind(|c: char| {
+        open += i32::from(c == '}') - i32::from(c == '{');
+        open == 0
+    }) else { return false };
+    let head = body[..start].trim_end();
+    opening(head).is_some_and(|i| head[..i].trim_end().ends_with("switch"))
+}
+
+/// `$a['b']->c ?? 1`, which PHP reads without a word when there is no `$a`.
+fn has_a_substitute(text: &str, d: &Diagnostic) -> bool {
+    let mut rest = text[crate::text::offset(text, d.range.end.line, d.range.end.character)..].trim_start();
+    loop {
+        let next = rest.strip_prefix("?->").or_else(|| rest.strip_prefix("->")).map(|r| r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_'));
+        let next = next.or_else(|| rest.starts_with('[').then(|| closing(rest).map(|i| &rest[i + 1..])).flatten());
+        match next {
+            Some(n) if n.len() < rest.len() => rest = n.trim_start(),
+            _ => return rest.starts_with("??"),
+        }
+    }
+}
+
+/// Where the bracket that begins the text is closed.
+fn closing(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a trait or a closure ends with `$this->fail()`, which never comes back but isn't known there.
+/// `self::throw_it()` may never come back either, which its name tells.
+fn ends_with_a_call_of_its_own(text: &str, d: &Diagnostic) -> bool {
+    let before = before_the_end(text, d);
+    let last = before.strip_suffix(';').map_or("", |s| s[s.rfind([';', '{', '}']).map_or(0, |i| i + 1)..].trim_start());
+    let own = ["$this->", "static::", "self::", "parent::"].iter().any(|w| last.starts_with(w));
+    let name = last.split('(').next().unwrap_or_default().to_ascii_lowercase();
+    if last.ends_with(')') && ["throw", "fail", "abort", "error", "exit", "redirect", "never"].iter().any(|w| name.contains(w)) {
+        return true;
+    }
+    own && last.ends_with(')') && (message(d).starts_with("Closure ") || text.lines().any(|l| l.trim_start().starts_with("trait ")))
 }
 
 /// `@covers ::name` and the like.
@@ -425,7 +547,12 @@ fn names_a_mock(message: &str) -> bool {
 
 /// Libraries whose doubles answer to more than their class has.
 fn mocks(text: &str) -> bool {
-    text.contains("Mockery") || text.contains("\\Testing\\Double")
+    text.contains("Mockery") || text.contains("\\Testing\\Double") || prophesizes(text)
+}
+
+/// Each call on such an object gives one that says what the call is to do.
+fn prophesizes(text: &str) -> bool {
+    text.contains("->prophesize(")
 }
 
 /// Laravel makes `DB` and its like at run time.
@@ -542,6 +669,10 @@ fn needs_the_class(text: &str, d: &Diagnostic) -> bool {
 
 fn type_mismatch(b: &Backend, facts: &FileFacts, message: &str) -> Severity {
     let Some((want, got)) = expected_and_given(message) else { return Severity::Information };
+    // `@param null $default`, which editors write for a default value.
+    if want == "null" {
+        return Severity::Information;
+    }
     let (want, got) = (kinds(want), kinds(got));
     let (Some(want), Some(got)) = (want, got) else { return Severity::Information };
     let mut worst = Severity::Error;

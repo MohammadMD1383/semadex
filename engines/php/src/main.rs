@@ -230,6 +230,7 @@ async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
         Some("coverage") => coverage::run(b, args, cwd).await,
         Some("profile") => tokio::task::spawn_blocking(move || profile::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
         Some("unused") => graph::run(b, true, args, cwd).await,
+        Some("tainted") => graph::tainted::run(b, args, cwd).await,
         Some("affected-tests") => graph::run(b, false, args, cwd).await,
         Some("tests") => graph::run_tests(b, args, cwd).await,
         Some("find") => shape::run(b, false, args, cwd).await,

@@ -66,6 +66,16 @@ List every change to engine code here, so upstream fixes can still be merged.
   A `self` in the types of a closure means the class around it (`written_in` in `php_type/transform.rs`). `yield from`
   gives what the inner generator gives. The checks of overriding methods and of `#[Override]` are off, because
   `php/src/overriding.rs` knows more.
+  What is certain to fail got more careful: exceptions of a `try` that nothing declares (`forward_walk/throw_points.rs`, and the
+  `catch` that seems out of reach is still read, `control_flow.rs`), guards that ask what is installed (`diagnostics/existence_guards.rs`,
+  `newer_builtins.rs`), a member that only a subclass makes public, a type narrowed after the first look at it
+  (`diagnostics/unknown_members/member_check.rs`), a variable given to a call whose callee isn't known
+  (`unknown_callee_arguments` in `scope_collector`), `__get` below a class that isn't installed (`inheritance/member_types.rs`), the bytes
+  of a string and offsets of objects (`forward_walk/array_assignment.rs`), `catch` with an interface. An ancestor's own method comes
+  before the one of its trait, and `use T { a as b; }` finds what `T` has from another trait (`inheritance/traits.rs`).
+  After a `composer.json` changed, the subtypes of files that were read before are kept (`indexing/scan.rs`). A search by name reads
+  the project first, and looks through a package's members only if its class is named (`workspace_symbols.rs`). The outline has classes
+  without a name (`document_symbols.rs`). Files ending in `.phtml`, `.inc`, `.module` and the like count (`backend/settings.rs`).
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
   `kotlinStubs`, a folder of Java files that stand for the project's Kotlin files.

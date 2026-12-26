@@ -83,7 +83,7 @@ fn php_files(at: &Path, found: &mut BTreeSet<PathBuf>) {
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() && !name.starts_with('.') && !matches!(name.as_str(), "vendor" | "node_modules") {
             php_files(&e.path(), found);
-        } else if kind.is_file() && [".php", ".phtml", ".inc", ".phpt"].iter().any(|x| name.ends_with(x)) || name == "artisan" {
+        } else if kind.is_file() && [".php", ".phtml", ".inc", ".module", ".install", ".theme", ".profile", ".engine", ".phpt"].iter().any(|x| name.ends_with(x)) || name == "artisan" {
             found.insert(e.path());
         }
     }

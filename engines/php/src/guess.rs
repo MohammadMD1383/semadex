@@ -30,6 +30,13 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
     if e.to_ascii_lowercase().strip_prefix("static::").is_some_and(|n| !n.is_empty() && n.chars().all(is_name)) {
         return true;
     }
+    // `new $this->name()`: what is in the variable is a class or an object.
+    if e.strip_prefix("new").is_some_and(|r| r.trim_start().starts_with(['$', '('])) {
+        return true;
+    }
+    if let Some(copied) = e.strip_prefix("clone ") {
+        return follow(b, text, at, copied, depth + 1);
+    }
     let first = last_name(&e[..e.find(|c: char| !is_name(c)).unwrap_or(e.len())]).1.to_ascii_lowercase();
     if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) {
         return false;
@@ -178,6 +185,11 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
         }
         let (before, after) = (text[..i].trim_end(), after.trim_start());
         let (rest, word) = last_name(before);
+        // `/** @var A $x */`, over an assignment or alone.
+        let line = text[..i].rsplit('\n').next().unwrap_or_default();
+        if line.contains("@var ") && !line.contains("*/") {
+            return true;
+        }
         if word.eq_ignore_ascii_case("as") || before.ends_with("=>") && in_a_loop(before) {
             return true;
         }
@@ -196,6 +208,9 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
         // `$a = f($a)`, seen from the argument.
         if value.as_ptr() as usize + value.len() >= text.as_ptr() as usize + at {
             continue;
+        }
+        if word.is_empty() && before.strip_suffix("*/").is_some_and(|c| c[c.rfind("/*").unwrap_or(0)..].contains("@var ")) {
+            return true;
         }
         // The value may name the variable itself, as it was before.
         if follow(b, text, i, value, depth + 1) {
