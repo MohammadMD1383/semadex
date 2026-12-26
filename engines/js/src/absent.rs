@@ -23,6 +23,8 @@ pub struct Absent {
     listed: usize,
     /// Packages of this repository, with their folders.
     unbuilt: BTreeMap<String, PathBuf>,
+    /// Whether some are seen as their sources.
+    sources: bool,
     /// A config that the one here is made of and that a tool writes, `.nuxt/tsconfig.json`.
     config: Option<String>,
 }
@@ -39,7 +41,7 @@ fn package_of(module: &str) -> Option<String> {
 
 /// Follows code that has no types: missing globals, and values that come from what is missing.
 fn follows(code: i64) -> bool {
-    matches!(code, 7005 | 7006 | 7019 | 7022 | 7023 | 7024 | 7026 | 7031 | 7034 | 7053 | 2503 | 2580..=2584 | 2591..=2593 | 2875)
+    matches!(code, 7005 | 7006 | 7019 | 7022 | 7023 | 7024 | 7026 | 7031 | 7034 | 7053 | 2347 | 2503 | 2580..=2584 | 2591..=2593 | 2867 | 2868 | 2875)
 }
 
 /// Whether Node or a browser has a name, which the settings of a missing package may bring in.
@@ -81,15 +83,22 @@ fn is_unbuilt(dir: &Path, json: &Value) -> bool {
     !named.is_empty() && !named.iter().any(|n| there(n))
 }
 
+/// Whether a package further up is the one that is wanted. A sample lists an older one.
+fn fits(at: &Path, wanted: &Value) -> bool {
+    let json: Value = std::fs::read(at.join("package.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
+    let (Some(wanted), Some(version)) = (wanted.as_str().and_then(crate::manifests::range_of), json["version"].as_str().and_then(|v| semver::Version::parse(v).ok())) else { return true };
+    !version.pre.is_empty() || wanted.iter().any(|r| r.matches(&version))
+}
+
 fn look(root: &Path, dir: &Path) -> Absent {
     let mut out = Absent { dir: dir.to_owned(), ..Absent::default() };
     let json: Value = std::fs::read(dir.join("package.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
     out.name = json["name"].as_str().unwrap_or("").to_owned();
     for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
-        for name in json[section].as_object().into_iter().flat_map(|o| o.keys()) {
+        for (name, wanted) in json[section].as_object().into_iter().flatten() {
             out.listed += 1;
             // Node finds it in any folder above, whether the project has one or not.
-            let Some(at) = dir.ancestors().map(|d| d.join("node_modules").join(name)).find(|d| d.exists()) else {
+            let Some(at) = dir.ancestors().map(|d| d.join("node_modules").join(name)).find(|d| d.exists()).filter(|at| at.starts_with(dir) || fits(at, wanted)) else {
                 if !out.missing.contains(name) {
                     out.missing.push(name.clone());
                 }
@@ -98,7 +107,9 @@ fn look(root: &Path, dir: &Path) -> Absent {
             let Ok(real) = at.canonicalize() else { continue };
             if real.starts_with(root) && !real.components().any(|c| c.as_os_str() == "node_modules") {
                 let json: Value = std::fs::read(real.join("package.json")).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
-                let json = crate::sources::readable(&real, &json).unwrap_or(json);
+                let sources = crate::sources::readable(&real, &json);
+                out.sources |= sources.is_some();
+                let json = sources.unwrap_or(json);
                 if is_unbuilt(&real, &json) {
                     out.unbuilt.insert(name.clone(), real);
                 }
@@ -166,8 +177,14 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
     let is_own = |name: &str| all.iter().any(|a| a.name == name);
     let mut told: Vec<&Arc<Absent>> = Vec::new();
     let mut generated: BTreeSet<String> = BTreeSet::new();
+    // What a package builds has names for more than its sources give away.
+    let unnamed = |c: i64| matches!(c, 2742 | 2883 | 4000..4130);
+    let sources = all.iter().any(|a| a.sources);
     problems.retain(|d| {
         let c = code(d);
+        if sources && unnamed(c) {
+            return false;
+        }
         let message = d["message"].as_str().unwrap_or("");
         let module = || message.split('\'').nth(1).filter(|_| matches!(c, 2307 | 2882));
         let made = || module().filter(|m| is_generated(e.root(), file, m)).and_then(|m| {
@@ -176,13 +193,16 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
         });
         // The options, the names of all files and where `$lib` leads are in it.
         let options = || all.iter().find(|a| a.config.is_some()).filter(|_| !is_sure(d) || matches!(c, 2304 | 2552 | 2307 | 2882 | 5083 | 6053) && !module().is_some_and(|m| m.starts_with('.')));
-        let named = || message.split('\'').nth(1).filter(|_| of_module(c)).and_then(package_of).and_then(|name| {
+        let named = || message.split('\'').nth(1).filter(|_| of_module(c) || matches!(c, 2305 | 2614 | 2724)).and_then(|m| package_of(m.trim_matches('"'))).and_then(|name| {
             let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
             all.iter().find(|a| a.unbuilt.contains_key(&name) || a.missing.contains(&name) || a.missing.contains(&types))
         });
         // Without most of what it stands on nothing about types is known.
-        let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed).filter(|_| !is_sure(d));
-        let some = || all.iter().find(|a| !a.missing.is_empty() || !a.unbuilt.is_empty()).filter(|_| follows(c));
+        let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed || a.listed > 0 && a.missing.len() == a.listed).filter(|_| !is_sure(d));
+        let platform = || matches!(c, 2304 | 2552) && message.split('\'').nth(1).is_some_and(is_of_a_platform);
+        // `vite/client` and the like say what an import of these is.
+        let asset = || module().is_some_and(|m| [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".webp"].iter().any(|e| m.ends_with(e)));
+        let some = || all.iter().find(|a| !a.missing.is_empty() || !a.unbuilt.is_empty()).filter(|_| follows(c) || platform() || asset());
         let cause = options().or_else(made).or_else(named).or_else(most).or_else(some);
         if let Some(a) = cause && !told.iter().any(|t| t.dir == a.dir) {
             told.push(a);

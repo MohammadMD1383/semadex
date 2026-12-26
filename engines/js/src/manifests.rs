@@ -100,7 +100,7 @@ fn read(source: &str) -> Option<Item> {
 }
 
 /// What the version of a dependency asks for, if it is a range.
-fn range_of(wanted: &str) -> Option<Vec<VersionReq>> {
+pub fn range_of(wanted: &str) -> Option<Vec<VersionReq>> {
     let any = |part: &str| matches!(part, "" | "*" | "x" | "X");
     let part = |part: &str| {
         let part = part.trim();

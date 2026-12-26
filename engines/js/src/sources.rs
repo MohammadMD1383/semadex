@@ -31,7 +31,11 @@ fn written(dir: &Path, target: &str) -> Option<Vec<String>> {
             return None;
         }
         let rest = &stem[folder.len()..];
-        let (place, folder) = places(folder).find(|(p, f)| !p.is_empty() && dir.join(p).join(f).is_dir())?;
+        let (place, folder) = places(folder).find(|(p, f)| {
+            // The package's own folder has all kinds of files, unless its code is there.
+            let at = !p.is_empty() || !f.is_empty() || ["index.ts", "index.tsx"].iter().any(|i| dir.join(i).is_file());
+            at && dir.join(p).join(f).is_dir()
+        })?;
         let base = format!("./{place}{folder}{rest}");
         return Some(match ending {
             Some(_) => vec![format!("{base}.ts"), format!("{base}.tsx"), format!("{base}/index.ts")],
