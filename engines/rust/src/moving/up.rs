@@ -298,8 +298,11 @@ pub fn plan(p: &dyn Project, file: &Path, at: usize, to: &str) -> Result<Moved, 
     Ok(Moved { edits, created: None })
 }
 
+/// Where a trait is implemented, and one line with `dyn Trait`.
+type Implementors = (Vec<(PathBuf, usize)>, Option<String>);
+
 /// `impl Trait for`, by its text, since a macro may write it; and where `dyn Trait` is.
-fn implementors(m: &mut Mover, t: &Trait) -> Result<(Vec<(PathBuf, usize)>, Option<String>), String> {
+fn implementors(m: &mut Mover, t: &Trait) -> Result<Implementors, String> {
     let (mut all, mut as_dyn) = (Vec::new(), None);
     for (f, at) in m.p.references(&t.file, t.at)? {
         let Ok(text) = m.p.text(&f) else { continue };
@@ -410,7 +413,7 @@ fn to_default(m: &mut Mover, file: &Path, from: &Module, f: &Found, t: &Trait) -
     let mut gone = Vec::new();
     for i in &s.file.items {
         let syn::Item::Impl(i) = i else { continue };
-        let Some((_, at)) = trait_of(i).filter(|n| n.0 == t.item.ident.to_string()) else { continue };
+        let Some((_, at)) = trait_of(i).filter(|n| t.item.ident == n.0) else { continue };
         if m.p.definition(file, at) != Some((t.file.clone(), t.at)) {
             continue;
         }
