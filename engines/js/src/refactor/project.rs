@@ -10,6 +10,7 @@ use crate::{Answer, Engine, commonjs, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
 use tsrs_ast::{self as ast, Kind, Node};
+use tsrs_checker::ContextFlags;
 use tsrs_core::P;
 
 pub const DELETE: &str = "delete";
@@ -415,7 +416,7 @@ fn relist(f: &File, all: &[P<Node>], start: usize, list: Vec<String>) -> Edit {
 }
 
 /// Something else than this declaration says what the parameters are.
-pub fn is_fixed(f: &File, function: P<Node>) -> Result<(), Refusal> {
+pub fn is_fixed(f: &mut File, function: P<Node>) -> Result<(), Refusal> {
     let line = f.line(f.start(function));
     let overloads = function.symbol().is_some_and(|s| s.declarations().iter().filter(|d| d.parent() == function.parent() && ast::is_function_like(**d)).count() > 1);
     if overloads {
@@ -432,6 +433,21 @@ pub fn is_fixed(f: &File, function: P<Node>) -> Result<(), Refusal> {
     let holder = function.parent().filter(|p| function.kind() == Kind::FunctionType && matches!(p.kind(), Kind::VariableDeclaration | Kind::PropertyDeclaration));
     if let Some(v) = holder.and_then(|p| p.initializer()) {
         return Err(format!("line {line} gives it the function `{}`; change that one first", tidy(f.slice(v))));
+    }
+    // `createSlice({ reducers: { add(state, action) {} } })`: whoever gets the object calls it.
+    let member = if function.kind() == Kind::MethodDeclaration { Some(function) } else { ast::walk_up_parenthesized_expressions(function.parent()).filter(|p| p.kind() == Kind::PropertyAssignment) };
+    if let Some(object) = member.and_then(|m| m.parent()).filter(|o| o.kind() == Kind::ObjectLiteralExpression)
+        && let Some(wanted) = f.checker.get_contextual_type_exported(object, ContextFlags::None)
+    {
+        let name = member.and_then(|m| m.name()).map_or("", |n| f.slice(n));
+        // What this project declares elsewhere is changed along.
+        let known = match f.checker.get_property_of_type_exported(wanted, name) {
+            Some(p) => p.declarations().iter().any(|d| Some(*d) != member && ast::get_source_file_of_node(*d).is_some_and(|s| !s.is_declaration_file() && !s.file_name().contains("/node_modules/"))),
+            None => f.checker.get_index_infos_of_type_exported(wanted).is_empty(),
+        };
+        if !known {
+            return Err(format!("the place where the object of line {line} is given to says what its parameters are"));
+        }
     }
     Ok(())
 }
