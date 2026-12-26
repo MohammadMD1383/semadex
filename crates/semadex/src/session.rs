@@ -334,7 +334,9 @@ impl Session {
     pub fn diagnostics(&self, p: &Path) -> Result<Vec<Value>> {
         let uri = text::uri(p);
         let list = if self.client.supports("diagnosticProvider") {
-            self.open(p)?;
+            if !self.spec.only_checks(p) {
+                self.open(p)?;
+            }
             // A compiler may have to build the project first.
             let limit = Duration::from_secs(self.spec.load_timeout);
             self.client.request_within("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}), limit)?["items"].take()

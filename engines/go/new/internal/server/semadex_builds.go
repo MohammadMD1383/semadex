@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -24,11 +25,50 @@ const mostBuilds = 12
 
 // describe names a build as a person would, such as "GOOS=windows GOARCH=amd64".
 func describe(b *cache.SemadexBuild) string {
+	if b.Module != "" {
+		return "the module in " + strings.Join(append([]string{b.Module}, b.Env...), " with ")
+	}
 	if len(b.Env) == 0 {
 		return "the usual build"
 	}
 	return strings.Join(b.Env, " ")
 }
+
+// elsewhere returns the other builds of the project, and the other modules of the repository that
+// belong to it, as far as they have files that are wanted.
+func (s *server) elsewhere(ctx context.Context, snapshot *cache.Snapshot, wanted func(protocol.DocumentURI, []byte) bool) ([]*cache.SemadexBuild, error) {
+	out, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, err
+	}
+	modules, err := s.session.SemadexNeighbours(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range modules {
+		out = append(out, m)
+		if err := s.session.SemadexIn(ctx, m, func(other *cache.Snapshot) error {
+			builds, err := s.session.SemadexOtherBuilds(ctx, other, wanted)
+			for _, b := range builds {
+				b.Module = m.Module
+			}
+			out = append(out, builds...)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// A buildError says for which other build something does not compile.
+type buildError struct {
+	build string
+	err   error
+}
+
+func (e *buildError) Error() string { return fmt.Sprintf("with %s, %v", e.build, e.err) }
+func (e *buildError) Unwrap() error { return e.err }
 
 // verify refuses changes that would not compile, also not for the systems and build tags of files
 // that are not in this build.
@@ -40,7 +80,7 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 	if err != nil || wanted == nil {
 		return err
 	}
-	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
 	if err != nil {
 		return err
 	}
@@ -48,7 +88,7 @@ func (s *server) verify(ctx context.Context, snapshot *cache.Snapshot, changes [
 		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
 			return golang.SemadexVerify(ctx, other, changes)
 		}); err != nil {
-			return fmt.Errorf("with %s, %w", describe(b), err)
+			return &buildError{describe(b), err}
 		}
 	}
 	return nil
@@ -63,8 +103,10 @@ func places(ctx context.Context, other *cache.Snapshot, first protocol.Location,
 	for _, loc := range append([]protocol.Location{first}, more...) {
 		in, ok := known[loc.URI]
 		if !ok {
-			mps, err := other.MetadataForFile(ctx, loc.URI, false)
-			in = err == nil && len(mps) > 0
+			if !other.SemadexForeign(ctx, loc.URI) {
+				mps, err := other.MetadataForFile(ctx, loc.URI, false)
+				in = err == nil && len(mps) > 0
+			}
 			known[loc.URI] = in
 		}
 		if in {
@@ -80,7 +122,7 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 	if wanted == nil {
 		return changes, nil
 	}
-	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
 	if err != nil || len(builds) == 0 {
 		return changes, err
 	}
@@ -123,6 +165,73 @@ func (s *server) renameInOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 	return changes, nil
 }
 
+// refactorElsewhere adds what the refactoring changes in files that only other builds and modules
+// have. Files that are changed already need the same there. What was in the way there is returned by
+// build. It matters only if the result doesn't compile: where nothing uses it, nothing is to do.
+func (s *server) refactorElsewhere(ctx context.Context, snapshot *cache.Snapshot, r golang.SemadexRefactoring, changes []protocol.DocumentChange) (_ []protocol.DocumentChange, obstacles map[string]error, err error) {
+	wanted, err := golang.SemadexAffected(ctx, snapshot, changes)
+	if err != nil || wanted == nil {
+		return changes, nil, err
+	}
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
+	if err != nil {
+		return nil, nil, err
+	}
+	r = r.Elsewhere(snapshot)
+	obstacles = make(map[string]error)
+	changed := make(map[protocol.DocumentURI]bool)
+	for _, ch := range changes {
+		for _, uri := range changedURIs(ch) {
+			changed[uri] = true
+		}
+	}
+	for _, b := range builds {
+		if err := s.session.SemadexIn(ctx, b, func(other *cache.Snapshot) error {
+			if len(places(ctx, other, r.Loc, nil)) == 0 {
+				return nil // it declares something else there, or nothing: verify tells
+			}
+			fh, err := other.ReadFile(ctx, r.Loc.URI)
+			if err != nil {
+				return err
+			}
+			more, err := golang.SemadexRefactor(ctx, other, fh, r)
+			if err != nil {
+				obstacles[describe(b)] = err
+				return ctx.Err()
+			}
+			for _, ch := range more {
+				uris := changedURIs(ch)
+				if !slices.ContainsFunc(uris, func(uri protocol.DocumentURI) bool { return changed[uri] }) {
+					changes = append(changes, ch)
+				}
+			}
+			for _, ch := range changes {
+				for _, uri := range changedURIs(ch) {
+					changed[uri] = true
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	return changes, obstacles, nil
+}
+
+func changedURIs(ch protocol.DocumentChange) []protocol.DocumentURI {
+	switch {
+	case ch.TextDocumentEdit != nil:
+		return []protocol.DocumentURI{ch.TextDocumentEdit.TextDocument.URI}
+	case ch.CreateFile != nil:
+		return []protocol.DocumentURI{ch.CreateFile.URI}
+	case ch.RenameFile != nil:
+		return []protocol.DocumentURI{ch.RenameFile.OldURI, ch.RenameFile.NewURI}
+	case ch.DeleteFile != nil:
+		return []protocol.DocumentURI{ch.DeleteFile.URI}
+	}
+	return nil
+}
+
 // mergeChanges adds edits that are not there yet.
 func mergeChanges(changes, more []protocol.DocumentChange) []protocol.DocumentChange {
 	for _, ch := range more {
@@ -154,7 +263,7 @@ func (s *server) referencesInOtherBuilds(ctx context.Context, snapshot *cache.Sn
 	if wanted == nil {
 		return refs, nil
 	}
-	builds, err := s.session.SemadexOtherBuilds(ctx, snapshot, wanted)
+	builds, err := s.elsewhere(ctx, snapshot, wanted)
 	if err != nil {
 		return nil, err
 	}
@@ -390,9 +499,10 @@ func (r *buildReport) addTo(all diagMap) {
 }
 
 // onPurpose reports whether the error is likely there to stop a build that isn't supported: a file
-// with the name of another package, or none that can be built.
+// with the name of another package, or none that can be built. Programs of one file each often share a
+// folder and a build tag, for `go run`.
 func onPurpose(d *cache.Diagnostic) bool {
-	return d.Source == cache.ListError || d.Code == "MismatchedPkgName"
+	return d.Code == "DuplicateDecl" && strings.HasPrefix(d.Message, "main redeclared") || d.Source == cache.ListError || d.Code == "MismatchedPkgName"
 }
 
 // missing reports whether an error says that something isn't there. In a build that no file asks for by
@@ -412,10 +522,24 @@ func withoutUnknownC(ctx context.Context, snapshot *cache.Snapshot, mp *metadata
 		return ds
 	}
 	library := mp != nil && snapshot.SemadexLacksC(ctx, mp)
-	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
-		return library && missing(d) || strings.Contains(d.Message, "invalid type") || strings.Contains(d.Message, "build constraints exclude all Go files")
+	failed := mp != nil && cache.SemadexCFailed(mp)
+	ds = slices.Clone(ds)
+	for i, d := range ds {
+		// Build tags often ask for a C library that only some have installed.
+		if d.Source == cache.ListError && notInstalled.MatchString(d.Message) {
+			here := *d
+			here.Severity = protocol.SeverityInformation
+			here.Message += "; what depends on it was not checked"
+			ds[i] = &here
+		}
+	}
+	return slices.DeleteFunc(ds, func(d *cache.Diagnostic) bool {
+		return failed && strings.HasPrefix(d.Message, "undefined: C.") || library && missing(d) || strings.Contains(d.Message, "invalid type") || strings.Contains(d.Message, "build constraints exclude all Go files")
 	})
 }
+
+// What gcc, clang and pkg-config say of a library that is not there.
+var notInstalled = regexp.MustCompile(`No such file or directory|file not found|pkg-config|cannot find -l`)
 
 // declaredInGo turns a rename that starts in an assembly file into one of the Go declaration.
 func declaredInGo(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, at protocol.TextDocumentPositionParams) (file.Handle, protocol.TextDocumentPositionParams, error) {

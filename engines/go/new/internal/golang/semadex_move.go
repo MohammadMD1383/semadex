@@ -69,7 +69,9 @@ func SemadexMove(ctx context.Context, snapshot *cache.Snapshot, from, to string,
 			return nil, err
 		}
 		src, err := fh.Content()
-		if err != nil {
+		if os.IsNotExist(err) {
+			changes = append(changes, protocol.DocumentChangeCreate(uri)) // a go.sum
+		} else if err != nil {
 			return nil, err
 		}
 		edits, err := protocol.EditsFromDiffEdits(protocol.NewMapper(uri, src), diff.Bytes(src, m.after[uri]))
@@ -177,13 +179,11 @@ func (m *mover) folder() error {
 	if len(inside) == 0 || modPath == "" || m.moved(root) != root {
 		return nil // no package gets another import path
 	}
-	if newRoot, other := m.module(filepath.Dir(m.to)); newRoot != root {
-		if other == "" {
-			return fmt.Errorf("%s would be in no module", m.to)
-		}
-		return fmt.Errorf("%s would belong to the module %s, not %s, and lose its dependencies", m.to, other, modPath)
+	newRoot, newMod := m.module(filepath.Dir(m.to))
+	if newMod == "" {
+		return fmt.Errorf("%s would be in no module", m.to)
 	}
-	oldPath, newPath := importPath(root, modPath, m.from), importPath(root, modPath, m.to)
+	oldPath, newPath := importPath(root, modPath, m.from), importPath(newRoot, newMod, m.to)
 
 	// The package gets the name of its folder if it had that before.
 	oldName, newName := "", filepath.Base(m.to)
@@ -275,12 +275,39 @@ func (m *mover) folder() error {
 			return err
 		}
 	}
+	if newRoot != root {
+		needs := make(map[string]bool) // folders of modules that use the packages
+		for uri := range m.after {
+			if strings.HasSuffix(uri.Path(), ".go") && m.moved(uri.Path()) == uri.Path() && bytes.Contains(m.text(uri), []byte(newPath)) {
+				if user, _ := m.module(uri.DirPath()); user != newRoot && user != "" {
+					needs[user] = true
+				}
+			}
+		}
+		if err := m.requirements(m.snapshot, inside, newRoot); err != nil {
+			return err
+		}
+		if err := m.others(func(uri protocol.DocumentURI, _ []byte) bool { return slices.Contains(inside, uri) }, func(other *cache.Snapshot) error {
+			return m.requirements(other, inside, newRoot)
+		}); err != nil {
+			return err
+		}
+		for _, user := range slices.Sorted(maps.Keys(needs)) {
+			if err := m.requireLocal(user, newRoot); err != nil {
+				return err
+			}
+		}
+	}
 	for _, uri := range inside {
 		if importsC(m.text(uri)) {
 			return nil // the C files can't be shown to the compiler at their new place
 		}
 	}
-	return m.verify(inside, "matching files", "missing function body")
+	unseen := []string{"matching files", "missing function body"}
+	if newRoot != root {
+		unseen = append(unseen, "not included in a workspace module") // it is not loaded with this one
+	}
+	return m.verify(inside, unseen...)
 }
 
 // movesAll in a context tells gopls not to look for imports of internal packages that are not
@@ -401,6 +428,9 @@ func (m *mover) file() error {
 		known = true
 		if uri.Dir() != dest.Dir() {
 			if err := here.relocate(uri, dest, m.packageAt(dest, name), done); err != nil {
+				return err
+			}
+			if err := here.crossing(snapshot, uri, dest); err != nil {
 				return err
 			}
 		}

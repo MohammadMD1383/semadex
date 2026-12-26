@@ -263,13 +263,13 @@ impl Call<'_> {
         Ok(json!({"items": items, "total": total}))
     }
 
-    fn paths(&self) -> Result<Vec<PathBuf>> {
+    fn paths(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         let given = self.params["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
         let mut out = Vec::new();
         for g in given {
             let dir = [self.cwd().join(g), self.ws.root.join(g)].into_iter().find_map(|d| d.canonicalize().ok().filter(|d| d.is_dir()));
             match dir {
-                Some(d) => out.extend(self.ws.source_files().into_iter().filter(|f| f.starts_with(&d))),
+                Some(d) => out.extend(all(self.ws).into_iter().filter(|f| f.starts_with(&d))),
                 None => out.push(self.ws.resolve_path(g, self.cwd())?),
             }
         }
@@ -843,28 +843,29 @@ impl Call<'_> {
     }
 
     /// Files named by the call, those git says changed, or all of them.
-    fn chosen_files(&self) -> Result<Vec<PathBuf>> {
+    /// The files a query is about; `all` lists those it can be about.
+    fn chosen_files(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         if self.flag("changed") {
-            return self.changed_files();
+            return self.changed_files(all);
         }
-        let named = self.paths()?;
+        let named = self.paths(all)?;
         if !named.is_empty() {
             return Ok(named);
         }
         if self.flag("all") {
-            return Ok(self.ws.source_files());
+            return Ok(all(self.ws));
         }
         Err(Error::usage("name files or folders, or pass --changed or --all"))
     }
 
-    fn changed_files(&self) -> Result<Vec<PathBuf>> {
+    fn changed_files(&self, all: fn(&Workspace) -> Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         let changed = history::changed(&self.ws.root, self.str("base").unwrap_or("HEAD"))?;
-        let ours = self.ws.source_files();
+        let ours = all(self.ws);
         Ok(changed.into_iter().filter(|p| ours.contains(p)).collect())
     }
 
     fn check(&self) -> Result<Value> {
-        let files = self.chosen_files()?;
+        let files = self.chosen_files(Workspace::checked_files)?;
         // Elsewhere a mistake in the settings only means that there are none.
         let _ = self.settings.set(Settings::of(&self.ws.root)?);
         let floor = severity_rank(self.str("severity").unwrap_or("warning"))?;
@@ -876,7 +877,7 @@ impl Call<'_> {
         let (mut checked, mut ignored, mut off) = (0, 0, 0);
         let mut complete = true;
         for f in &files {
-            let s = match self.ws.session_for_known(f, &mut synced) {
+            let s = match self.ws.checker_for(f, &mut synced) {
                 Ok(s) => s,
                 Err(e) if e.kind == Kind::NoEngine => {
                     unchecked.push(json!(self.ws.shown(f)));
@@ -1510,7 +1511,7 @@ impl Call<'_> {
     fn format(&self) -> Result<Value> {
         let mut synced = Vec::new();
         let mut plan = Plan::default();
-        for f in self.chosen_files()? {
+        for f in self.chosen_files(Workspace::source_files)? {
             let s = self.ws.session_for_known(&f, &mut synced)?;
             self.require(&s, "documentFormattingProvider")?;
             let content = s.open(&f)?;
@@ -1525,7 +1526,7 @@ impl Call<'_> {
     fn imports(&self) -> Result<Value> {
         let mut synced = Vec::new();
         let mut plan = Plan::default();
-        for f in self.chosen_files()? {
+        for f in self.chosen_files(Workspace::source_files)? {
             let s = self.ws.session_for_known(&f, &mut synced)?;
             self.require(&s, "codeActionProvider")?;
             let content = s.open(&f)?;

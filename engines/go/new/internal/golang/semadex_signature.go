@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/ast/edge"
@@ -574,11 +575,14 @@ func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc p
 		return nil, err
 	}
 	s := &signatureChange{c: c, d: d, params: params, results: results, oldParams: oldParams, oldResults: oldResults,
-		keepParams: same(params, oldParams), keepResults: same(results, oldResults)}
+		keepParams: same(params, oldParams), keepResults: same(results, oldResults), ds: ds, passed: make(map[*ast.CallExpr]bool)}
 	for _, u := range uses {
 		if err := s.use(u); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.liftAll(); err != nil {
+		return nil, err
 	}
 	for _, o := range ds {
 		if err := s.declaration(o, paramText, resultText); err != nil {
@@ -594,6 +598,10 @@ type signatureChange struct {
 	params, results         []slot
 	oldParams, oldResults   []slot
 	keepParams, keepResults bool // same slots in the same order
+	ds                      []*funcDecl
+	lifts                   []*lift
+	passed                  map[*ast.CallExpr]bool // calls whose results a function of ds returns as they are
+	taken                   map[ast.Node]map[string]bool
 }
 
 func (s *signatureChange) written(src string) located {
@@ -765,12 +773,37 @@ func (s *signatureChange) returns(o *funcDecl) error {
 			}
 			return true // named results
 		}
+		if len(r.Results) == 1 {
+			if call, ok := ast.Unparen(r.Results[0]).(*ast.CallExpr); ok && s.passed[call] {
+				return true
+			}
+		}
+		var names []string // for the results of another call
 		if len(r.Results) != len(s.oldResults) {
-			failed = fmt.Errorf("%s returns the results of another call directly; assign them to variables first", s.c.at(o.f, r.Pos()))
-			return false
+			cur, ok := o.f.pgf.Cursor().FindNode(r)
+			if !ok || !inList(cur) {
+				failed = fmt.Errorf("%s returns the results of another call directly; assign them to variables first", s.c.at(o.f, r.Pos()))
+				return false
+			}
+			left := make([]string, len(s.oldResults))
+			for i := range s.oldResults {
+				left[i] = "_"
+				if slices.ContainsFunc(s.results, func(n slot) bool { return n.old == i }) {
+					left[i] = s.fresh(o.f, cur, s.oldResults[i])
+				}
+			}
+			names = left
+			o.f.rewrites = append(o.f.rewrites, rewrite{r.Pos(), r.Pos(), func() string {
+				e := r.Results[0]
+				tok := ":="
+				if !slices.ContainsFunc(left, func(n string) bool { return n != "_" }) {
+					tok = "="
+				}
+				return strings.Join(left, ", ") + " " + tok + " " + o.f.text(e.Pos(), e.End()) + "\n"
+			}})
 		}
 		for i, e := range r.Results {
-			if !slices.ContainsFunc(s.results, func(n slot) bool { return n.old == i }) && hasEffects(o.f.pkg.TypesInfo(), e) {
+			if names == nil && !slices.ContainsFunc(s.results, func(n slot) bool { return n.old == i }) && hasEffects(o.f.pkg.TypesInfo(), e) {
 				failed = fmt.Errorf("%s would lose the call in `%s`; move it to a statement first", s.c.at(o.f, r.Pos()), o.f.source(e.Pos(), e.End()))
 				return false
 			}
@@ -791,6 +824,8 @@ func (s *signatureChange) returns(o *funcDecl) error {
 			for i, n := range s.results {
 				if n.old < 0 {
 					out = append(out, values[i])
+				} else if names != nil {
+					out = append(out, names[n.old])
 				} else {
 					e := r.Results[n.old]
 					out = append(out, o.f.text(e.Pos(), e.End()))
@@ -1011,13 +1046,16 @@ func (s *signatureChange) received(f *changeFile, cur inspector.Cursor, call *as
 	for cur.ParentEdgeKind() == edge.ParenExpr_X {
 		cur = cur.Parent()
 	}
-	refuse := func() error {
-		return fmt.Errorf("%s uses the result of `%s` inside an expression, which can't change along; assign it to variables first", s.c.at(f, call.Pos()), s.d.name.Name)
-	}
+	refuse := func() error { return s.lift(f, cur, call) }
 	// Each expression on the left stands for one old result.
 	var left []ast.Expr
 	var tok *token.Token
 	switch p := cur.Parent().Node().(type) {
+	case *ast.ReturnStmt:
+		if len(p.Results) == 1 && s.inFamily(f, cur) {
+			s.passed[call] = true
+			return nil
+		}
 	case *ast.ExprStmt, *ast.GoStmt, *ast.DeferStmt:
 		return nil
 	case *ast.AssignStmt:
@@ -1079,4 +1117,184 @@ func (s *signatureChange) left(f *changeFile, left []ast.Expr) (text string, dec
 		}
 	}
 	return strings.Join(out, ", "), declares, nil
+}
+
+// inFamily reports whether a place belongs to one of the functions that change, not to a function
+// literal in it.
+func (s *signatureChange) inFamily(f *changeFile, cur inspector.Cursor) bool {
+	for c := range cur.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)) {
+		d, ok := c.Node().(*ast.FuncDecl)
+		return ok && slices.ContainsFunc(s.ds, func(o *funcDecl) bool { return o.f == f && o.name == d.Name })
+	}
+	return false
+}
+
+// A lift is a call inside an expression that gets a statement of its own, before the one it is in.
+type lift struct {
+	f     *changeFile
+	call  *ast.CallExpr
+	outer inspector.Cursor // the call with the parentheses around it
+	stmt  inspector.Cursor
+	names []string // variables for the old results
+}
+
+// lift plans to put the results of a call into variables, if it runs exactly once with its statement.
+func (s *signatureChange) lift(f *changeFile, cur inspector.Cursor, call *ast.CallExpr) error {
+	refuse := func(why string) error {
+		return fmt.Errorf("%s uses the result of `%s` inside an expression, which can't change along %s; assign it to variables first", s.c.at(f, call.Pos()), s.d.name.Name, why)
+	}
+	for i := range s.oldResults {
+		if !slices.ContainsFunc(s.results, func(n slot) bool { return n.old == i }) {
+			return refuse("without that result")
+		}
+	}
+	at := cur
+	for {
+		parent := at.Parent()
+		switch at.ParentEdgeKind() {
+		case edge.BinaryExpr_Y:
+			if op := parent.Node().(*ast.BinaryExpr).Op; op == token.LAND || op == token.LOR {
+				return refuse("because it is not always called")
+			}
+		case edge.ForStmt_Cond, edge.ForStmt_Post:
+			return refuse("because a loop calls it again and again")
+		case edge.IfStmt_Cond:
+			if parent.Node().(*ast.IfStmt).Init != nil {
+				return refuse("because the statement before the condition comes first")
+			}
+		case edge.SwitchStmt_Tag:
+			if parent.Node().(*ast.SwitchStmt).Init != nil {
+				return refuse("because the statement before the value comes first")
+			}
+		case edge.TypeSwitchStmt_Assign:
+			if parent.Node().(*ast.TypeSwitchStmt).Init != nil {
+				return refuse("because the statement before the value comes first")
+			}
+		case edge.IfStmt_Else, edge.CaseClause_List, edge.CommClause_Comm:
+			return refuse("because it is not always called")
+		case edge.LabeledStmt_Stmt:
+			return refuse("because of the label before it")
+		}
+		if _, ok := at.Node().(ast.Stmt); ok && inList(at) {
+			break
+		}
+		if _, ok := parent.Node().(*ast.File); ok {
+			return refuse("outside of functions")
+		}
+		at = parent
+	}
+	s.lifts = append(s.lifts, &lift{f: f, call: call, outer: cur, stmt: at})
+	return nil
+}
+
+// liftAll writes the planned statements. Calls of one statement stay in their order.
+func (s *signatureChange) liftAll() error {
+	for len(s.lifts) > 0 {
+		f, stmt := s.lifts[0].f, s.lifts[0].stmt
+		var here, rest []*lift
+		for _, l := range s.lifts {
+			if l.f == f && l.stmt == stmt {
+				here = append(here, l)
+			} else {
+				rest = append(rest, l)
+			}
+		}
+		s.lifts = rest
+		// A call runs after those in its arguments and those before it.
+		slices.SortFunc(here, func(a, b *lift) int { return int(a.call.End() - b.call.End()) })
+		last := here[len(here)-1].call
+		info := f.pkg.TypesInfo()
+		for c := range stmt.Preorder((*ast.CallExpr)(nil), (*ast.UnaryExpr)(nil)) {
+			n := c.Node()
+			if n.End() > last.End() || last.Pos() <= n.Pos() || slices.ContainsFunc(here, func(l *lift) bool { return l.call.Pos() <= n.Pos() && n.End() <= l.call.End() }) {
+				continue
+			}
+			literal := false
+			for l := range c.Enclosing((*ast.FuncLit)(nil)) {
+				literal = literal || l.Node().Pos() >= stmt.Node().Pos()
+			}
+			if !literal && hasEffects(info, n.(ast.Expr)) {
+				return fmt.Errorf("%s calls `%s` after `%s`, an order that would change; assign the result to a variable first", s.c.at(f, last.Pos()), s.d.name.Name, f.source(n.Pos(), n.End()))
+			}
+		}
+		for _, l := range here {
+			for _, o := range s.oldResults {
+				l.names = append(l.names, s.fresh(f, stmt, o))
+			}
+		}
+		write := func(l *lift) string {
+			var left []string
+			for _, r := range s.results {
+				if r.old < 0 {
+					left = append(left, "_")
+				} else {
+					left = append(left, l.names[r.old])
+				}
+			}
+			return strings.Join(left, ", ") + " := " + f.text(l.call.Pos(), l.call.End())
+		}
+		at, end := stmt.Node().Pos(), "\n"
+		// if v, ok := f(); v > 0 {
+		if len(here) == 1 {
+			switch n := stmt.Node().(type) {
+			case *ast.IfStmt:
+				if n.Init == nil {
+					at, end = n.Cond.Pos(), "; "
+				}
+			case *ast.SwitchStmt:
+				if n.Init == nil && n.Tag != nil {
+					at, end = n.Tag.Pos(), "; "
+				}
+			}
+		}
+		f.rewrites = append(f.rewrites, rewrite{at, at, func() string {
+			var out strings.Builder
+			for _, l := range here {
+				out.WriteString(write(l) + end)
+			}
+			return out.String()
+		}})
+		for _, l := range here {
+			n := l.outer.Node()
+			if n == l.call {
+				// The text of the call itself is still needed, with what changes in it.
+				f.rewrites = append(f.rewrites, rewrite{n.Pos(), n.End(), func() string { return strings.Join(l.names, ", ") }})
+			} else {
+				f.replace(n.Pos(), n.End(), strings.Join(l.names, ", "))
+			}
+		}
+	}
+	return nil
+}
+
+// fresh returns a name for a result that nothing around a statement uses.
+func (s *signatureChange) fresh(f *changeFile, stmt inspector.Cursor, result slot) string {
+	top := enclosingDecl(stmt)
+	if s.taken == nil {
+		s.taken = make(map[ast.Node]map[string]bool)
+	}
+	taken := s.taken[top]
+	if taken == nil {
+		taken = make(map[string]bool)
+		ast.Inspect(top, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				taken[id.Name] = true
+			}
+			return true
+		})
+		s.taken[top] = taken
+	}
+	base := result.name
+	if result.blank() {
+		base = "result"
+		if result.text == "error" {
+			base = "err"
+		}
+	}
+	name := base
+	for i := 2; taken[name] || f.pkg.Types().Scope().Lookup(name) != nil || types.Universe.Lookup(name) != nil; i++ {
+		name = base + strconv.Itoa(i)
+	}
+	taken[name] = true
+	return name
 }

@@ -20,13 +20,17 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_statements.go` | Handle an ignored error, surround with, unwrap |
 | `golang/semadex_edit.go` | Edits across files, with imports added and dropped |
 | `golang/semadex_move.go`, `server/semadex_move.go` | `workspace/willRenameFiles`: what else changes when a file or folder moves. Imports, package names, qualifiers and relative paths in `go.mod` and `go.work`, also in files for other systems. A move that would not compile is refused with the reason. |
+| `golang/semadex_modules.go` | What a move from one module to another needs in `go.mod` and `go.sum` |
 | `golang/semadex_asm.go` | Renames and moves in what names Go declarations from outside of Go code: assembly for every processor, and `//go:linkname` directives. Where each processor has its own declaration, only the assembly that is built with the renamed one changes |
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
 | `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
+| `golang/semadex_shape.go`, `server/semadex_shape.go` | `run find` and `run replace`: patterns are Go code with placeholders, compared with syntax trees and types. The result of a replacement is compiled before it is shown. |
+| `golang/semadex_dependencies.go`, `server/semadex_dependencies.go` | `run dependencies` |
 | `golang/semadex_template.go`, `server/semadex_template.go` | Templates. It follows `*template.Template` values through the program to learn which files make up a set and what type of data each gets. What it can't follow gives no error. |
-| `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. |
+| `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. For those the compiler only looks for errors, and what it said is remembered until a file changes. |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
+| `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
 The patch hooks these in, handles changes on disk before the next request is answered, limits gopls's caches, and names methods `Type.Method` in outlines and
@@ -58,5 +62,8 @@ finds the sources of programs built with `-trimpath`. A program it attached to r
 
 `nil/` runs [NilAway](https://github.com/uber-go/nilaway) as a tool of `go vet`, so go remembers what
 it checked. It leaves out what only tests do and slices, which may be nil, and puts each finding in
-one line. `guard.go` drops findings that NilAway reports because it doesn't see the guard: variables a
-closure assigns, results that are only nil together with another, implementations that do nothing.
+one line. `guard.go` drops findings that NilAway reports because it doesn't see the guard, or that are
+guesses: variables that something assigns, results that are only nil together with another,
+implementations that do nothing, elements of maps, globals that a program sets when it starts. In ten
+known projects that leaves about 30 of 145. What is left is still possible and not certain, so only
+`analysis/failed` is part of `check`.

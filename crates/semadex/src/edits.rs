@@ -317,6 +317,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_comes_before_its_text() {
+        let (_d, root) = dir();
+        let (new, old) = (text::uri(&root.join("new")), text::uri(&root.join("old")));
+        std::fs::write(root.join("old"), "x\n").unwrap();
+        let mut all = Merged::default();
+        let write = |uri: &str| json!({"textDocument": {"uri": uri}, "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "y"}]});
+        let changes = json!([{"kind": "create", "uri": new}, write(&new), write(&old), {"kind": "rename", "oldUri": old, "newUri": text::uri(&root.join("moved"))}]);
+        all.add(&json!({"documentChanges": changes}), |_| true).unwrap();
+        Plan::from_workspace_edit(&all.into_workspace_edit()).unwrap().apply(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("new")).unwrap(), "y");
+        assert_eq!(std::fs::read_to_string(root.join("moved")).unwrap(), "yx\n");
+    }
+
+    #[test]
     fn nothing_is_written_when_one_file_cannot_be() {
         let (_d, root) = dir();
         let (a, z) = (root.join("a"), root.join("z"));

@@ -75,7 +75,17 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 		}
 		return t.Problems[uri], nil
 	default:
-		return nil, nil
+		if !cache.SemadexIsC(uri.Path()) {
+			return nil, nil
+		}
+		all := make(diagMap)
+		if err := diagnoseC(ctx, snapshot, all); err != nil {
+			return nil, err
+		}
+		if _, ok := all[uri]; !ok {
+			return []*cache.Diagnostic{{URI: uri, Severity: protocol.SeverityInformation, Source: cache.ListError, Message: "not in the build, so it was not checked"}}, nil
+		}
+		return all[uri], nil
 	}
 	mps, err := snapshot.MetadataForFile(ctx, uri, true)
 	if err != nil {
@@ -122,6 +132,9 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if metadata.IsCommandLineArguments(mps[0].ID) {
 		alone := !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "UndeclaredName" })
 		return outsideBuild(ctx, snapshot, fh, ds, alone)
+	}
+	if len(snapshot.View().EnvOverlay()) > 0 {
+		ds = slices.DeleteFunc(slices.Clone(ds), onPurpose)
 	}
 	if !snapshot.SemadexNamed(ctx, uri) {
 		ds = slices.DeleteFunc(slices.Clone(ds), missing)
@@ -291,12 +304,19 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 		if err != nil {
 			continue // shutting down
 		}
-		if err = s.diagnoseWorkspace(ctx, snapshot, all); err == nil {
-			err = s.diagnoseOtherBuilds(ctx, snapshot, all)
-		}
+		err = s.diagnoseAll(ctx, snapshot, all)
 		release()
 		if err != nil {
 			return nil, err
+		}
+		modules, err := s.session.SemadexOtherModules(ctx, v, views)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range modules {
+			if err := s.session.SemadexIn(ctx, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(ctx, snapshot, all) }); err != nil {
+				return nil, err
+			}
 		}
 	}
 	report := &protocol.WorkspaceDiagnosticReport{Items: []protocol.WorkspaceDocumentDiagnosticReport{}}
@@ -325,6 +345,66 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 	return report, nil
 }
 
+func (s *server) diagnoseAll(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
+	if err := s.diagnoseWorkspace(ctx, snapshot, all); err != nil {
+		return err
+	}
+	if err := diagnoseC(ctx, snapshot, all); err != nil {
+		return err
+	}
+	return s.diagnoseOtherBuilds(ctx, snapshot, all)
+}
+
+// diagnoseC reports on the C files that belong to packages.
+func diagnoseC(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
+	mps, err := snapshot.WorkspaceMetadata(ctx)
+	if err != nil {
+		return err
+	}
+	found := make(diagMap)
+	var failed []metadata.PackageID
+	for _, mp := range mps {
+		if !cache.SemadexUsesC(mp) {
+			continue
+		}
+		for _, uri := range mp.OtherFiles {
+			if cache.SemadexIsC(uri.Path()) {
+				found[uri] = nil
+			}
+		}
+		if cache.SemadexCFailed(mp) {
+			failed = append(failed, mp.ID)
+		}
+	}
+	types, err := snapshot.PackageDiagnostics(ctx, failed...)
+	if err != nil {
+		return err
+	}
+	large, err := snapshot.SemadexLargeC(ctx)
+	if err != nil {
+		return err
+	}
+	for _, from := range []diagMap{types, large} {
+		for uri, ds := range from {
+			if cache.SemadexIsC(uri.Path()) {
+				found[uri] = append(found[uri], ds...)
+			}
+		}
+	}
+	for uri, ds := range found {
+		if _, ok := all[uri]; !ok {
+			all[uri] = nil
+		}
+		for _, d := range ds {
+			same := func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }
+			if !slices.ContainsFunc(all[uri], same) {
+				all[uri] = append(all[uri], d)
+			}
+		}
+	}
+	return nil
+}
+
 func ignoredByGo(rel string) bool {
 	return slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), func(part string) bool {
 		return part == "testdata" || part != "" && (part[0] == '_' || part[0] == '.')
@@ -344,7 +424,7 @@ func (s *server) ignoredFiles(ctx context.Context, views []*cache.View) []protoc
 			if d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(path, ".s") || slices.Contains(v.Folder().Options.TemplateExtensions, strings.TrimPrefix(filepath.Ext(path), ".")) {
+			if strings.HasSuffix(path, ".s") || cache.SemadexIsC(path) || slices.Contains(v.Folder().Options.TemplateExtensions, strings.TrimPrefix(filepath.Ext(path), ".")) {
 				out = append(out, protocol.URIFromPath(path)) // only the assembler can tell
 				return nil
 			}
@@ -383,6 +463,11 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		return err
 	}
 	add(module)
+	for _, uri := range snapshot.View().SemadexModFiles() {
+		if _, ok := all[uri]; !ok && filepath.Base(uri.Path()) != "go.sum" {
+			all[uri] = nil // done, nobody has to ask about it again
+		}
+	}
 
 	// The widest package per path is the one to analyze; see fileDiagnosticsOf.
 	widest := make(map[metadata.PackagePath]*metadata.Package)

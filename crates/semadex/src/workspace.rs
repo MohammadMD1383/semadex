@@ -6,6 +6,7 @@ use crate::plugin::{EngineSpec, Plugin, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,6 +19,8 @@ pub struct Workspace {
     sessions: Mutex<Vec<Arc<Session>>>,
     /// Held while an engine starts, so two queries don't start it twice.
     starting: Mutex<()>,
+    /// By engine, for those that serve all roots of a project together.
+    common_roots: Mutex<HashMap<String, PathBuf>>,
     log: Option<PathBuf>,
     failures: Mutex<Vec<String>>,
     /// Written while an engine is shown text that is not on disk, read by every other query.
@@ -53,7 +56,7 @@ pub fn find_root(from: &Path, plugins: &[Plugin]) -> PathBuf {
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
-        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), log, failures: Default::default(), drafts: Default::default() }
+        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), common_roots: Default::default(), log, failures: Default::default(), drafts: Default::default() }
     }
 
     pub fn sessions(&self) -> Vec<Arc<Session>> {
@@ -108,7 +111,26 @@ impl Workspace {
     }
 
     fn engine_root(&self, spec: &EngineSpec, file: &Path) -> PathBuf {
-        self.marked_root(spec, file).unwrap_or(&self.root).to_owned()
+        match self.marked_root(spec, file) {
+            Some(root) if spec.together && root != self.root => self.common_root(spec, root),
+            root => root.unwrap_or(&self.root).to_owned(),
+        }
+    }
+
+    /// The innermost folder with all roots of the project for this engine, `root` among them.
+    fn common_root(&self, spec: &EngineSpec, root: &Path) -> PathBuf {
+        let mut known = self.common_roots.lock().unwrap();
+        if let Some(c) = known.get(&spec.id).filter(|c| root.starts_with(c)) {
+            return c.clone();
+        }
+        let mut common = root.to_owned();
+        for marker in crate::session::walk(&self.root, |p| p.file_name().is_some_and(|n| spec.roots.iter().any(|r| n == r.as_str()))) {
+            while !marker.starts_with(&common) {
+                common.pop();
+            }
+        }
+        known.insert(spec.id.clone(), common.clone());
+        common
     }
 
     fn marked_root<'a>(&self, spec: &EngineSpec, file: &'a Path) -> Option<&'a Path> {
@@ -137,6 +159,11 @@ impl Workspace {
         spec.language_of(file).is_some() && (!shared() || self.marked_root(spec, file).is_some())
     }
 
+    /// Whether an engine finds errors in a file, which it may know nothing else of.
+    fn checks(&self, spec: &EngineSpec, file: &Path) -> bool {
+        self.handles(spec, file) || spec.only_checks(file) && self.marked_root(spec, file).is_some()
+    }
+
     fn spec_for(&self, file: &Path) -> Option<&EngineSpec> {
         self.specs().find(|e| self.handles(e, file))
     }
@@ -147,7 +174,11 @@ impl Workspace {
 
     /// The engine for a file, started if needed and up to date with the disk.
     pub fn session_for(&self, file: &Path) -> Result<Arc<Session>> {
-        let spec = self.spec_for(file).ok_or_else(|| {
+        self.session_of(self.spec_for(file), file)
+    }
+
+    fn session_of(&self, spec: Option<&EngineSpec>, file: &Path) -> Result<Arc<Session>> {
+        let spec = spec.ok_or_else(|| {
             Error::new(
                 Kind::NoEngine,
                 match crate::install::advice_for(file) {
@@ -165,6 +196,20 @@ impl Workspace {
             return Ok(s.clone());
         }
         let s = self.session_for(file)?;
+        synced.push(s.clone());
+        Ok(s)
+    }
+
+    /// Like `session_for_known`, for an engine that finds the errors in a file.
+    pub fn checker_for(&self, file: &Path, synced: &mut Vec<Arc<Session>>) -> Result<Arc<Session>> {
+        if self.spec_for(file).is_some() {
+            return self.session_for_known(file, synced);
+        }
+        let spec = self.specs().find(|e| self.checks(e, file));
+        if let Some(s) = spec.and_then(|e| synced.iter().find(|s| s.spec.id == e.id && self.engine_root(e, file) == s.root)) {
+            return Ok(s.clone());
+        }
+        let s = self.session_of(spec, file)?;
         synced.push(s.clone());
         Ok(s)
     }
@@ -226,11 +271,20 @@ impl Workspace {
 
     /// Source files of the workspace that some plugin handles.
     pub fn source_files(&self) -> Vec<PathBuf> {
+        self.files_where(|p| self.spec_for(p).is_some())
+    }
+
+    /// The source files, and those that only `check` knows.
+    pub fn checked_files(&self) -> Vec<PathBuf> {
+        self.files_where(|p| self.specs().any(|e| self.checks(e, p)))
+    }
+
+    fn files_where(&self, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         let excluded: Vec<regex_lite::Regex> =
             self.specs().flat_map(|e| &e.exclude).filter_map(|r| regex_lite::Regex::new(r).ok()).collect();
         let mut files = session::walk(&self.root, |p| {
             let inner = || format!("/{}", self.shown(p));
-            self.spec_for(p).is_some() && (excluded.is_empty() || !excluded.iter().any(|r| r.is_match(&inner())))
+            wanted(p) && (excluded.is_empty() || !excluded.iter().any(|r| r.is_match(&inner())))
         });
         files.sort();
         files

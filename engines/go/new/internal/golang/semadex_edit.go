@@ -108,16 +108,23 @@ func (f *changeFile) apply(edits []refactor.Edit) {
 	}
 }
 
-// text returns the source of a range with all rewrites inside it done.
+// text returns the source of a range with all rewrites inside it done, without what is added before it.
 func (f *changeFile) text(start, end token.Pos) string {
 	var inside []rewrite
 	for _, r := range f.rewrites {
-		if r.start >= start && r.end <= end && (r.start != start || r.end != end) {
+		if r.start >= start && r.end <= end && (r.start != start || r.end != end && r.end != start) {
 			inside = append(inside, r)
 		}
 	}
-	// Outer before inner, so that inner ones are left to the outer's text function.
+	// Outer before inner, so that inner ones are left to the outer's text function. What is only added
+	// comes before what is there.
 	slices.SortStableFunc(inside, func(a, b rewrite) int {
+		if a.start == b.start && (a.start == a.end) != (b.start == b.end) {
+			if a.start == a.end {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(b.end, a.end))
 	})
 	var out strings.Builder
@@ -651,19 +658,42 @@ func changedFiles(ctx context.Context, snapshot *cache.Snapshot, changes []proto
 }
 
 func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte) error {
+	found, err := newErrors(ctx, snapshot, contents, 60, snapshot.Folder().Path())
+	if err != nil || len(found) == 0 {
+		return err
+	}
+	return fmt.Errorf("the result would not compile: %s", found[0])
+}
+
+// SemadexNewErrors returns the compile errors that changes would bring, each with its place below root.
+func SemadexNewErrors(ctx context.Context, snapshot *cache.Snapshot, root string, changes []protocol.DocumentChange) ([]string, error) {
+	contents, err := changedFiles(ctx, snapshot, changes)
+	if err != nil || contents == nil {
+		return nil, err
+	}
+	return newErrors(ctx, snapshot, contents, 1000, root)
+}
+
+func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol.DocumentURI][]byte, most int, root string) (out []string, _ error) {
+	var files []protocol.DocumentURI // the preview no longer knows packages whose imports change
+	for _, uri := range slices.Sorted(maps.Keys(contents)) {
+		if !snapshot.SemadexForeign(ctx, uri) {
+			files = append(files, uri)
+		}
+	}
 	preview, release := snapshot.SemadexPreview(ctx, contents)
 	defer release()
 	// Loads all that changed. For a single file gopls is content with one package that has it.
 	if _, err := preview.WorkspaceMetadata(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	after, err := compileErrors(ctx, preview, contents)
+	after, err := compileErrors(ctx, preview, files, most)
 	if err != nil || len(after) == 0 {
-		return err
+		return nil, err
 	}
-	before, err := compileErrors(ctx, snapshot, contents)
+	before, err := compileErrors(ctx, snapshot, files, most)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	known := make(map[string]int)
 	for _, d := range before {
@@ -673,7 +703,6 @@ func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol
 		if known[d.Message]--; known[d.Message] >= 0 || snapshot.IgnoredFile(d.URI) {
 			continue
 		}
-		c := newChangeSet(ctx, snapshot)
 		line := ""
 		if fh, err := preview.ReadFile(ctx, d.URI); err == nil {
 			if src, err := fh.Content(); err == nil {
@@ -682,14 +711,14 @@ func verify(ctx context.Context, snapshot *cache.Snapshot, contents map[protocol
 				}
 			}
 		}
-		return fmt.Errorf("the result would not compile: %s (%s%s)", d.Message, c.show(d.URI), line)
+		out = append(out, fmt.Sprintf("%s (%s%s)", d.Message, strings.TrimPrefix(d.URI.Path(), root+"/"), line))
 	}
-	return nil
+	return out, nil
 }
 
-// compileErrors returns the errors in the packages that hold the files or import such a package.
-func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[protocol.DocumentURI][]byte) ([]*cache.Diagnostic, error) {
-	const most = 60 // packages; the changed ones come first
+// compileErrors returns the errors in the packages that hold the files or import such a package, of
+// which it looks at no more than most, the changed ones first.
+func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files []protocol.DocumentURI, most int) ([]*cache.Diagnostic, error) {
 	var ids []metadata.PackageID
 	seen := make(map[metadata.PackageID]bool)
 	add := func(mp *metadata.Package) {
@@ -699,7 +728,7 @@ func compileErrors(ctx context.Context, snapshot *cache.Snapshot, files map[prot
 		}
 	}
 	var changed []*metadata.Package
-	for _, uri := range slices.Sorted(maps.Keys(files)) {
+	for _, uri := range files {
 		mps, err := snapshot.MetadataForFile(ctx, uri, false)
 		if err != nil {
 			return nil, err
