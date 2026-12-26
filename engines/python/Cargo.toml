@@ -36,6 +36,7 @@ ty_server = { path = "ruff/crates/ty_server" }
 
 anyhow = "1"
 ignore = "0.4"
+libc = "0.2"
 lsp-server = { version = "0.10.0", default-features = false }
 rayon = "1"
 rustc-hash = "2"

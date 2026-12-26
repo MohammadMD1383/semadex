@@ -73,7 +73,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Go, Python, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -81,7 +81,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP**, **Go** and **Rust**, see [PHP](#php), [Go](#go) and [Rust](#rust).
+- **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
@@ -479,8 +479,12 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
 - `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
 - Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 1.1 GB, a repeated one about a second.
-
-Not there yet: the debugger.
+- `debug start -- pytest -k total` stops where a test fails, or at `--at src/shop/cart.py:12`. It works for scripts, `python -m`,
+  pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
+  processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a
+  breakpoint is in it. It is [debugpy](https://github.com/microsoft/debugpy), which comes with the plugin, for Python 3.10 and later.
+- `debug attach PID` needs GDB or LLDB before Python 3.14, and a system that lets one program look into another: on Linux
+  `sysctl kernel.yama.ptrace_scope=0`.
 
 ## Licence
 

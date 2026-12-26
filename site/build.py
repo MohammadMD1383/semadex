@@ -76,10 +76,10 @@ LANGUAGES = {
     "python": (
         "Python",
         "Python code intelligence for AI agents",
-        "Give AI agents Python definitions, usages, error and type checks, Ruff's rules and fixes, refactorings, affected tests, coverage and profiles, over MCP or the command line.",
+        "Give AI agents Python definitions, usages, error and type checks, Ruff's rules and fixes, refactorings, affected tests, coverage and a debugger, over MCP or the command line.",
         None,
         ["Python"],
-        ["plugin install python", "check --changed", "refs 'Cart#total'", "run test"],
+        ["plugin install python", "check --changed", "refs 'Cart#total'", "debug start -- pytest -k total"],
         "Checks that keep certain errors apart from type hints, Ruff inside, and the project's own environment, tests and type checker",
     ),
 }
@@ -94,7 +94,7 @@ PAGES = {
     "debugging": (
         "Debugging",
         "A debugger for AI agents",
-        "How AI agents debug Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust with semadex: breakpoints, steps and values from the command line or MCP.",
+        "How AI agents debug Java, Kotlin, JavaScript, TypeScript, PHP, Go, Rust and Python with semadex: breakpoints, steps and values from the command line or MCP.",
         "An agent can stop in a running program and look at its values instead of adding print statements.",
         ["Debugging"],
     ),

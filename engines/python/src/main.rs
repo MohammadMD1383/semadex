@@ -10,6 +10,7 @@ mod certain;
 mod check;
 mod coverage;
 mod cycles;
+mod debug;
 mod env;
 mod extract;
 mod flow;
@@ -66,6 +67,9 @@ fn main() -> std::process::ExitCode {
     env::source_roots(&root);
     if args.first().is_some_and(|a| a == "run") {
         return run::main(&root, &args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "debug") {
+        return debug::main();
     }
     install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities });
     match ty_server::run_server() {

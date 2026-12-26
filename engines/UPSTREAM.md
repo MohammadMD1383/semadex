@@ -270,3 +270,6 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
 
 The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, change the pin in `fetch.sh`, apply the patch by hand
 in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.
+
+[debugpy](https://github.com/microsoft/debugpy) 1.8.23, MIT, Copyright Microsoft Corporation, comes with the plugin as published on
+PyPI, without what is only for Windows. `src/debug.rs` talks to it, and `src/py/semadex_debug.py` puts it into each Python process.

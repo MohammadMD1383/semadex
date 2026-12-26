@@ -47,6 +47,10 @@ for e in "$@"; do
         python)
             engines/python/fetch.sh
             build python python semadex-python
+            rm -rf plugins/python/bin/debugpy
+            cp -R engines/python/debugpy plugins/python/bin/debugpy
+            # What Python compiled in tests.
+            find plugins/python/bin/debugpy -name __pycache__ -prune -exec rm -rf {} +
             ;;
         *) echo "unknown engine: $e" >&2; exit 2 ;;
     esac

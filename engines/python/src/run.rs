@@ -440,6 +440,8 @@ pub fn scripts() -> Result<PathBuf, String> {
         ("semadex_unittest.py", include_str!("py/semadex_unittest.py")),
         ("semadex_compile.py", include_str!("py/semadex_compile.py")),
         ("semadex_coverage.py", include_str!("py/semadex_coverage.py")),
+        ("semadex_attach.py", include_str!("py/semadex_attach.py")),
+        ("semadex_debug.py", include_str!("py/semadex_debug.py")),
         ("semadex_profile.py", include_str!("py/semadex_profile.py")),
         ("site/sitecustomize.py", include_str!("py/site/sitecustomize.py")),
     ] {

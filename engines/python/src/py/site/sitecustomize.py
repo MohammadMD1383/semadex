@@ -1,4 +1,4 @@
-"""Starts what `semadex run coverage` and `semadex run profile` need, in every Python that a run starts."""
+"""Starts what coverage, profiles and debugging need, in every Python that a run starts."""
 
 import os
 import sys
@@ -19,6 +19,10 @@ def _start():
             import semadex_coverage
 
             semadex_coverage.start(os.environ["SEMADEX_COVERAGE"], os.environ["SEMADEX_ROOT"])
+        if os.environ.get("SEMADEX_DEBUG"):
+            import semadex_debug
+
+            semadex_debug.start(int(os.environ["SEMADEX_DEBUG"]))
         if os.environ.get("SEMADEX_PROFILE"):
             import semadex_profile
 
