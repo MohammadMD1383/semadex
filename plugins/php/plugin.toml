@@ -10,7 +10,7 @@ notes = [
   '''There is no framework support yet: calls through a Laravel facade or container are mostly not checked.''',
   '''`semadex rename src/Cart.php src/Shop/Cart.php` changes the namespace, the class and every use. Names that a program puts together at run time are not found.''',
   '''`fixes` on a name that nothing declares creates the class, method, property or function, with types taken from its use.''',
-  '''`semadex run affected-tests` names the tests that a change can break. `semadex run unused` leaves out what only a string or a computed name may use; before you delete something that a framework could find by its name or folder, look for it there.''',
+  '''`semadex run tests --affected` runs only the tests that a change can break, and `semadex run affected-tests` names them. `semadex run unused` leaves out what only a string or a computed name may use; before you delete something that a framework could find by its name or folder, look for it there.''',
   '''`semadex run find 'in_array($a, $b)'` finds code by its shape, and `semadex run replace 'count($a) === 0' '$a === []'` rewrites it, by meaning and not as text. Every variable stands for any expression, `...$rest` for any number; `--type 'a=App\Cart'` keeps the calls on one class.''',
   '''The debugger needs Xdebug 3 in the PHP that runs. `semadex debug attach 1234 --at src/Job.php:12` also needs that program to have been started with `XDEBUG_MODE=debug`.''',
 ]
@@ -176,6 +176,27 @@ when = "composer.json"
 command = ["composer", "install", "--no-interaction", "--no-progress"]
 
 [[task]]
+name = "add"
+when = "composer.json"
+about = "VENDOR/NAME[:VERSION].. [--dev]: adds packages, or changes their version"
+command = ["composer", "require", "--no-interaction", "--no-progress", "--no-ansi"]
+show = true
+
+[[task]]
+name = "remove"
+when = "composer.json"
+about = "VENDOR/NAME.. [--dev]: removes packages"
+command = ["composer", "remove", "--no-interaction", "--no-progress", "--no-ansi"]
+show = true
+
+[[task]]
+name = "update"
+when = "composer.json"
+about = "[VENDOR/NAME..] [-W]: newer versions that composer.json allows; -W also of what these need"
+command = ["composer", "update", "--no-interaction", "--no-progress", "--no-ansi"]
+show = true
+
+[[task]]
 name = "packages"
 when = "composer.json"
 command = ["composer", "show", "--no-ansi"]
@@ -208,7 +229,7 @@ show = true
 [[task]]
 name = "coverage"
 engine = "php"
-about = "[PATH..] [--since COMMIT] [-- PHPUNIT-ARGS]: lines that no test runs, or only those changed since a commit; needs PCOV or Xdebug"
+about = "[PATH..] [--since COMMIT] [--all] [-- PHPUNIT-ARGS]: lines that no test runs, or only those changed since a commit; with a path or a commit it runs only the tests that can get there; needs PCOV or Xdebug"
 
 [[task]]
 name = "profile"
@@ -254,3 +275,29 @@ scripts = "composer.json"
 when = "composer.json"
 command = ["composer", "run-script", "--no-ansi", "{script}", "--"]
 problems = ['^(?P<file>[^\s:][^:]*\.php):(?P<line>\d+)(?::(?P<col>\d+))?: ?(?P<message>.+)$']
+
+# Last, so that a script of the same name wins.
+[[task]]
+name = "run"
+when = ["composer.json", "*.php"]
+about = "FILE.php [ARGS..]: runs a script, with every warning told"
+command = ["php", "-d", "display_errors=1", "-d", "log_errors=0", "-d", "error_reporting=-1", "-d", "html_errors=0"]
+problems = ['^(?:PHP )?(?:(?:Parse|Fatal) error|Warning|Notice|Deprecated): +(?P<message>.+) in (?P<file>.+?)(?: on line |:)(?P<line>\d+)$']
+show = true
+
+[[task]]
+name = "fix"
+when = "vendor/bin/rector"
+about = "[PATH..] [--dry-run]: rewrites code by the rules of the project's Rector"
+command = ["php", "vendor/bin/rector", "process", "--no-progress-bar", "--no-ansi"]
+show = true
+
+[[task]]
+name = "tests"
+engine = "php"
+about = "[FILE[:LINE]|FOLDER|NAME..] [--affected] [--since COMMIT] [-- PHPUNIT-ARGS]: runs these tests, or those that a change can break, and tells only what failed"
+
+[[task]]
+name = "package-api"
+engine = "php"
+about = "PACKAGE|FOLDER [NAME..]: the classes and functions that a package offers, or all members of the class `NAME`"

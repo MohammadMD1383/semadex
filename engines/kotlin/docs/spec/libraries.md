@@ -8,7 +8,7 @@ with a sources JAR, or the JDK.
 | source | read how | gives |
 |---|---|---|
 | compiled JAR | its class files, in-process: Java classes from their constant pools and generic signatures, Kotlin classes and top-level declarations from `@kotlin.Metadata`, Kotlin's built-in types from `.kotlin_builtins` | declarations with exact signatures: fully qualified types, nullability, defaults, `vararg`, extension receivers, `suspend` |
-| JDK | `lib/ct.sym`, the `.sig` class files of the project's release (`P` for 25) | the JDK's API, as declarations |
+| JDK | `lib/modules`, its runtime image, for the JDK's own release (only packages that are exported to everyone); `lib/ct.sym`, the `.sig` class files, for an older release (`P` for 25); `rt.jar` of JDK 8 | the JDK's API, as declarations |
 | sources JAR / JDK `src.zip` | one entry at a time, parsed like a workspace file | where a declaration is written (navigation) and its documentation (hover) |
 
 Each archive is indexed once at load: per package, its top-level names and

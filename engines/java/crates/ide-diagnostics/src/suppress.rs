@@ -101,6 +101,7 @@ fn keys(code: DiagnosticCode) -> &'static [&'static str] {
         DuplicateBranches => &["IfStatementWithIdenticalBranches"],
         DuplicateCondition => &["DuplicateCondition"],
         UnmodifiableModified => &["ImmutableCollectionModification", "DataFlowIssue"],
+        NewerApi => &["Since15"],
         SuspiciousDateFormat => &["SuspiciousDateFormat"],
         IndexOutOfBounds => &["DataFlowIssue"],
         MismatchedCase => &["MismatchedStringCase"],

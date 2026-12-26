@@ -57,7 +57,8 @@ impl Selection {
                 return Ok(Some(Selection { picked: Picked::Statements(vec![n]), range: start..f.end(n) }));
             }
             if n.can_have_statements() || matches!(n.kind(), Kind::CaseClause | Kind::DefaultClause) {
-                let touched: Vec<_> = n.statements().iter().copied().filter(|&s| f.end(s) > start && f.start(s) < end).collect();
+                // A `@typedef` in a comment appears as a statement, too.
+                let touched: Vec<_> = n.statements().iter().copied().filter(|&s| !s.flags().intersects(NodeFlags::Reparsed) && f.end(s) > start && f.start(s) < end).collect();
                 if let (Some(&first), Some(&last)) = (touched.first(), touched.last()) {
                     // Braces or a `case` that were selected too stay where they are.
                     let list = n.statement_list().map_or(start..end, |l| super::offset(l.pos())..super::offset(l.end()));
@@ -67,8 +68,16 @@ impl Selection {
                     let before = &f.text[super::offset(first.pos()).min(start)..start];
                     let in_comment = before.rfind("/*").is_some_and(|i| !before[i..].contains("*/")) && start < f.start(first);
                     let start = if in_comment { f.start(first) } else { start };
+                    // The types that comments declare stay, others can use them.
+                    let types = n.statements().iter().filter(|s| s.flags().intersects(NodeFlags::Reparsed)).map(|&s| super::offset(s.end()));
+                    let types = types.filter(|&e| start < e && e < f.start(first)).max();
+                    let start = types.and_then(|e| f.text[e..].find("*/").map(|i| trim(e + i + 2))).filter(|&s| s <= f.start(first)).unwrap_or(start);
                     let whole = start <= f.start(first) && (end >= f.end(last) || f.end(last) == end + 1 && f.text[end..].starts_with(';'));
                     if whole {
+                        let declares = |s: &&P<Node>| s.flags().intersects(NodeFlags::Reparsed) && super::offset(s.pos()) >= start && super::offset(s.end()) <= f.end(last);
+                        if n.statements().iter().any(|s| declares(&s)) {
+                            return Err("a comment in it declares types for the whole file".into());
+                        }
                         let start = with_directive(f, start, first);
                         return Ok(Some(Selection { picked: Picked::Statements(touched), range: start..f.end(last) }));
                     }

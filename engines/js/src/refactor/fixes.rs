@@ -4,6 +4,7 @@
 use super::extract::{import_edit, shorten, type_text};
 use super::scope;
 use super::{Edit, File, bytes, offset, repairs};
+use crate::text;
 use serde_json::{Value, json};
 use std::ops::Range;
 use std::path::Path;
@@ -257,20 +258,48 @@ fn declare_function(f: &mut File, n: P<Node>) -> Option<(String, Vec<Edit>)> {
         let name = if a.kind() == Kind::Identifier && a.text() != "undefined" && !known(a.text()) { a.text().to_owned() } else { format!("arg{i}") };
         let t = f.checker.get_type_at_location(a);
         let t = wide(f, t);
-        let text = if f.js { None } else { Some(written(f, t, statement, &mut imports).unwrap_or_else(|| "unknown".into())) };
+        let text = if f.js { None } else { Some(from_inside(f, t, statement, call, &mut imports).unwrap_or_else(|| "unknown".into())) };
         parameters.push(text.map_or(name.clone(), |t| format!("{name}: {t}")));
     }
     let awaited = call.parent().is_some_and(|p| p.kind() == Kind::AwaitExpression);
     let value = if awaited { call.parent()? } else { call };
-    let returned = if value.parent().is_some_and(|p| p.kind() == Kind::ExpressionStatement) { "void".to_owned() } else { wanted(f, value, statement, &mut imports).unwrap_or_else(|| "unknown".into()) };
+    let returned = if value.parent().is_some_and(|p| p.kind() == Kind::ExpressionStatement) { "void".to_owned() } else {
+        let t = f.checker.get_contextual_type_exported(value, ContextFlags::None).filter(|t| !t.flags().intersects(TypeFlags::AnyOrUnknown));
+        t.and_then(|t| from_inside(f, t, statement, call, &mut imports)).unwrap_or_else(|| "unknown".into())
+    };
     let returned = match (f.js, awaited) {
         (true, _) => String::new(),
         (_, true) => format!(": Promise<{returned}>"),
         _ => format!(": {returned}"),
     };
+    // `T` of the function or class around the call.
+    let mut own: Vec<(&str, &str)> = Vec::new();
+    let mut said = format!("{}{returned}", parameters.join(", "));
+    let around = std::iter::successors(call.parent(), |n| n.parent()).filter(|_| !f.js);
+    for t in around.filter(|n| ast::is_function_like(*n) || ast::is_class_like(*n)).flat_map(|n| n.type_parameters().iter().rev().copied()).collect::<Vec<_>>() {
+        let Some(name) = t.name().map(|n| n.text()) else { continue };
+        if text::mentions(&said, name).next().is_some() && !own.iter().any(|(n, _)| *n == name) {
+            // Without the default: the parameters after it would need one too.
+            let end = f.end(t.as_type_parameter_declaration().constraint.or(t.name()).unwrap_or(t));
+            let text = &f.text[f.start(t)..end];
+            said = format!("{said} {text}");
+            own.insert(0, (name, text));
+        }
+    }
+    let mut own: Vec<&str> = own.into_iter().map(|(_, text)| text).collect();
+    // `make<A>()` says as many as the function has.
+    let given = call.type_arguments().len();
+    if given > 0 && !f.js {
+        let free = ["T", "U", "V", "W", "X", "Y", "Z"].into_iter().filter(|n| text::mentions(&said, n).next().is_none());
+        own = free.take(given).collect();
+        if own.len() < given || said.len() > parameters.join(", ").len() + returned.len() {
+            return None;
+        }
+    }
+    let own = if own.is_empty() { String::new() } else { format!("<{}>", own.join(", ")) };
     let word = if awaited { "async function" } else { "function" };
     let at = f.end(statement);
-    let mut edits = vec![insert(at, format!("\n\n{word} {}({}){returned} {{\n{}{TODO}{}\n}}", n.text(), parameters.join(", "), f.unit, f.semi))];
+    let mut edits = vec![insert(at, format!("\n\n{word} {}{own}({}){returned} {{\n{}{TODO}{}\n}}", n.text(), parameters.join(", "), f.unit, f.semi))];
     edits.extend(import_edit(f, &imports));
     Some((format!("Declare function `{}`", n.text()), edits))
 }
@@ -301,6 +330,12 @@ fn spelling(f: &mut File, mut n: P<Node>, range: &Range<usize>, message: &str) -
     }
     // The first use of a new variable.
     if quote.is_none() && n.parent().is_some_and(|p| p.kind() != Kind::PropertyAccessExpression) && ast::is_expression_node(n) && ast::is_write_access(n) {
+        return Vec::new();
+    }
+    // `const a = a()`, which only a function in between can mean.
+    let own = |p: P<Node>| matches!(p.kind(), Kind::VariableDeclaration | Kind::TypeAliasDeclaration | Kind::InterfaceDeclaration) && p.name().is_some_and(|d| d != n && d.kind() == Kind::Identifier && d.text() == new);
+    let around = ast::find_ancestor(n, |p| own(p) || ast::is_function_like(p));
+    if quote.is_none() && !n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && p.name() == Some(n)) && around.is_some_and(own) {
         return Vec::new();
     }
     let title = format!("Change to {}", if quote.is_some() { text.clone() } else { format!("`{text}`") });
@@ -425,6 +460,12 @@ fn uninitialized(f: &mut File, n: P<Node>) -> Found {
 pub fn written(f: &mut File, t: P<Type>, place: P<Node>, imports: &mut Vec<(String, String)>) -> Option<String> {
     let (text, needed) = type_text(f, t, place, place)?;
     needed.is_empty().then(|| shorten(f, text, place, imports))
+}
+
+/// The same with the type parameters that exist around `at` only.
+fn from_inside(f: &mut File, t: P<Type>, place: P<Node>, at: P<Node>, imports: &mut Vec<(String, String)>) -> Option<String> {
+    let (text, _) = type_text(f, t, place, at)?;
+    Some(shorten(f, text, place, imports))
 }
 
 pub fn wide(f: &mut File, t: P<Type>) -> P<Type> {

@@ -19,10 +19,11 @@ pub fn of_value(f: &mut File, s: &Selection, name: Option<&str>) -> Vec<Refactor
     let Some(e) = value(s).filter(|e| s.first() == *e) else { return Vec::new() };
     let facts = Facts::of(f, s.nodes());
     let mut out = Vec::new();
+    let checks = super::extract::checks_for_later(f, s, false);
     if let Some(function) = function_around(e) {
         let default = unique(f, "newParameter", e);
         let n = name.unwrap_or(&default).to_owned();
-        let outcome = named(f, &n, &[e, function]).and_then(|()| parameter(f, &facts, e, function, &n));
+        let outcome = checks.clone().and_then(|()| named(f, &n, &[e, function])).and_then(|()| parameter(f, &facts, e, function, &n));
         let what = title_of(f, function);
         out.push(Refactoring { title: format!("Extract to parameter{what}"), kind: "refactor.extract.parameter", id: PARAMETER.into(), new_name: Some(n), outcome });
     }
@@ -31,7 +32,7 @@ pub fn of_value(f: &mut File, s: &Selection, name: Option<&str>) -> Vec<Refactor
         let n = name.unwrap_or(default).to_owned();
         if let Some(edits) = field(f, &facts, e, class, member, static_, &n) {
             let what = title_of(f, class);
-            out.push(Refactoring { title: format!("Extract to field{what}"), kind: "refactor.extract.field", id: "field".into(), new_name: Some(n), outcome: edits });
+            out.push(Refactoring { title: format!("Extract to field{what}"), kind: "refactor.extract.field", id: "field".into(), new_name: Some(n), outcome: checks.and(edits) });
         }
     }
     out
@@ -402,14 +403,14 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
             return Err(format!("line {line} changes `{}`", f.slice(p)));
         }
         let symbol = f.checker.get_symbol_at_location_exported(name);
-        if let Some(s) = symbol {
-            let called = p.parent().is_some_and(|c| c.kind() == Kind::CallExpression && c.expression() == Some(p));
-            if called && s.flags().intersects(SymbolFlags::Method) {
-                return Err(format!("`{}` on line {line} is a method, which needs its object", name.text()));
-            }
-            if f.checker.get_references_to_symbol_in_file(f.file, s).into_iter().any(|n| n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && ast::is_write_access(p))) {
-                return Err(format!("`{}` is changed in this file, and a copy would not notice", name.text()));
-            }
+        let called = p.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::TaggedTemplateExpression) && (if c.kind() == Kind::CallExpression { c.expression() == Some(p) } else { c.as_tagged_template_expression().tag == p }));
+        if called && !needs_no_object(d, symbol) {
+            return Err(format!("`{}` on line {line} is called on it and may need its object", name.text()));
+        }
+        if let Some(s) = symbol
+            && f.checker.get_references_to_symbol_in_file(f.file, s).into_iter().any(|n| n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && ast::is_write_access(p)))
+        {
+            return Err(format!("`{}` is changed in this file, and a copy would not notice", name.text()));
         }
         if !names.contains(&name.text()) {
             if !super::is_identifier(name.text()) {
@@ -430,6 +431,29 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
     let pattern = format!("{{ {} }}", names.join(", "));
     edits.push(Edit { at: f.start(n)..f.end(n), text: if bare { format!("({pattern})") } else { pattern } });
     Ok(edits)
+}
+
+/// Whether a function can be called without the object it was taken from. Where only its type is
+/// known, that is so for what a component or a hook gets or gives.
+fn needs_no_object(d: P<Node>, member: Option<P<ast::Symbol>>) -> bool {
+    let Some(of) = member.and_then(|s| s.value_declaration()) else { return false };
+    let code = match of.kind() {
+        Kind::MethodDeclaration | Kind::FunctionDeclaration => Some(of),
+        Kind::PropertyAssignment | Kind::PropertyDeclaration | Kind::VariableDeclaration => of.initializer(),
+        Kind::BinaryExpression => Some(of.as_binary_expression().right.get()),
+        Kind::PropertyAccessExpression => of.parent().filter(|p| p.kind() == Kind::BinaryExpression).map(|p| p.as_binary_expression().right.get()),
+        Kind::MethodSignature => return false,
+        _ => None,
+    };
+    if let Some(code) = code.filter(|c| ast::is_function_like(*c) && c.body().is_some()) {
+        return super::statics::own_this(code).is_none() && !of.parent().is_some_and(|c| ast::is_class_like(c) && of.kind() == Kind::MethodDeclaration);
+    }
+    let hook = |n: P<Node>| {
+        let callee = Some(n).filter(|n| n.kind() == Kind::CallExpression).and_then(|n| n.expression());
+        let name = callee.and_then(|c| if c.kind() == Kind::Identifier { Some(c) } else { c.name().filter(|_| c.kind() == Kind::PropertyAccessExpression) });
+        name.is_some_and(|n| n.text().strip_prefix("use").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase())))
+    };
+    d.kind() == Kind::Parameter || d.initializer().is_some_and(hook)
 }
 
 /// `const a = b.c` is `const { c: a } = b`.

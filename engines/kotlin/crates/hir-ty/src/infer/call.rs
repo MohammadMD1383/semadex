@@ -1288,10 +1288,20 @@ impl<'db> Inferrer<'db> {
             .arguments
             .iter()
             .zip(declared.arguments.iter())
-            .any(|(given, declared)| {
-                matches!((given, declared), (Ty::Class(_), Ty::Class(_)))
-                    && self.types.fits(given, declared) == Fit::No
-                    && self.types.fits(declared, given) == Fit::No
+            .any(|(given, declared)| match (given, declared) {
+                (Ty::Class(_), Ty::Class(_)) => {
+                    self.types.fits(given, declared) == Fit::No
+                        && self.types.fits(declared, given) == Fit::No
+                }
+                // `Option<T>` in a function of `T` isn't an `Option<Boolean>`.
+                (Ty::TypeParameter { parameter, .. }, Ty::Class(class)) => {
+                    let bounds = self.types.type_parameter_bounds(*parameter);
+                    !self.types.is_any(class)
+                        && bounds
+                            .iter()
+                            .all(|bound| self.types.fits(bound, declared) == Fit::No)
+                }
+                _ => false,
             })
     }
 

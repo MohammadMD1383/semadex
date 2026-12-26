@@ -351,7 +351,11 @@ pub(crate) fn is_written(parse: &syntax::Parse, range: TextRange) -> bool {
             "navigation_expression" if syntax::named_children(parent).next() == Some(node) => {
                 return false;
             }
-            "navigation_suffix" | "navigation_expression" | "directly_assignable_expression" => {
+            // semadex: `value` and other words that are names in most places are in one more node.
+            "simple_identifier"
+            | "navigation_suffix"
+            | "navigation_expression"
+            | "directly_assignable_expression" => {
                 node = parent;
             }
             "assignment" => {

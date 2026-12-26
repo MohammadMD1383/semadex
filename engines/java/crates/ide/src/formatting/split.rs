@@ -299,7 +299,7 @@ pub(super) fn joined_line_breaks(
 /// 列表末尾多了逗号（`f(1, )`）：括号是配对的，后面的语句和成员不受影响，不妨碍拆行。
 fn is_trailing_comma_error(root: &SyntaxNode, range: TextRange) -> bool {
     use SyntaxKind::*;
-    root.token_at_offset(range.start())
+    syntax::algo::token_at_offset(root, range.start())
         .right_biased()
         .filter(|t| t.text_range() == range && matches!(t.kind(), R_PAREN | GT))
         .is_some_and(|close| {

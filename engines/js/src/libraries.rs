@@ -1,7 +1,9 @@
 //! The declarations of JavaScript itself and the DOM. tsrs has them inside its binary; on disk
 //! they can be shown and asked about like any other file.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use tsrs_vfs::{FS, bundled};
 
 /// Of tsrs, which decides what is in the files.
@@ -10,6 +12,17 @@ const VERSION: &str = "7.1.0";
 /// The folder with them, written on first use, or tsrs's own when there is no place for it.
 pub fn folder() -> String {
     write().map_or_else(bundled::default_lib_path, |d| d.to_string_lossy().into_owned())
+}
+
+/// Whether a page or a worker has a variable or function of this name.
+pub fn is_of_a_page(name: &str) -> bool {
+    static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let (files, from) = (crate::projects::file_system(), bundled::default_lib_path());
+        let text = ["lib.dom.d.ts", "lib.webworker.d.ts"].iter().filter_map(|f| files.read_file(&format!("{from}/{f}"))).collect::<String>();
+        let names = text.lines().filter_map(|l| ["var ", "function ", "const ", "namespace "].iter().find_map(|k| l.strip_prefix("declare ")?.strip_prefix(k)));
+        names.filter_map(|n| Some(n.split(|c: char| !c.is_alphanumeric() && c != '_').next()?.to_owned())).collect()
+    });
+    NAMES.contains(name)
 }
 
 fn write() -> Option<PathBuf> {

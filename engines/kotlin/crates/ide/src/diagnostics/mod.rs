@@ -2,6 +2,7 @@
 //! stays silent whenever something it would need is unknown (see
 //! `docs/spec/diagnostics.md`).
 
+pub(crate) mod explicit_api;
 mod facts;
 pub(crate) mod imports;
 mod mistakes;
@@ -22,6 +23,8 @@ pub enum Check {
     NonExhaustiveWhen,
     UnusedImport,
     MissingPackage,
+    /// semadex: `explicitApi()`.
+    ExplicitApi,
     UnnecessaryNotNullAssertion,
     UnnecessarySafeCall,
     UselessElvis,
@@ -119,7 +122,7 @@ pub enum Stability {
 }
 
 impl Check {
-    pub const ALL: [Check; 79] = [
+    pub const ALL: [Check; 80] = [
         Check::Syntax,
         Check::UnresolvedReference,
         Check::MissingImport,
@@ -128,6 +131,7 @@ impl Check {
         Check::NonExhaustiveWhen,
         Check::UnusedImport,
         Check::MissingPackage,
+        Check::ExplicitApi,
         Check::UnnecessaryNotNullAssertion,
         Check::UnnecessarySafeCall,
         Check::UselessElvis,
@@ -211,6 +215,7 @@ impl Check {
             Check::NonExhaustiveWhen => "non-exhaustive-when",
             Check::UnusedImport => "unused-import",
             Check::MissingPackage => "missing-package",
+            Check::ExplicitApi => "explicit-api",
             Check::UnnecessaryNotNullAssertion => "unnecessary-not-null-assertion",
             Check::UnnecessarySafeCall => "unnecessary-safe-call",
             Check::UselessElvis => "useless-elvis",
@@ -317,6 +322,7 @@ impl Check {
             | Check::UnresolvedLabel
             | Check::MissingOperator
             | Check::MissingElse
+            | Check::ExplicitApi
             | Check::UninitializedVariable => Severity::Error,
             Check::MissingPackage => Severity::Warning,
             Check::UnnecessaryNotNullAssertion
@@ -378,6 +384,10 @@ impl Check {
     pub fn suppressed_by(self) -> &'static [&'static str] {
         match self {
             Check::MissingPackage => &["PackageDirectoryMismatch"],
+            Check::ExplicitApi => &[
+                "NO_EXPLICIT_VISIBILITY_IN_API_MODE",
+                "NO_EXPLICIT_RETURN_TYPE_IN_API_MODE",
+            ],
             Check::UnusedImport => &["UnusedImport"],
             Check::UnnecessaryNotNullAssertion => &["UNNECESSARY_NOT_NULL_ASSERTION"],
             Check::UnnecessarySafeCall => &["UNNECESSARY_SAFE_CALL"],
@@ -655,6 +665,9 @@ pub(crate) fn diagnostics(
         found.extend(imports::diagnostics(db, source, &parse, config));
         found.extend(facts::diagnostics(db, source, config));
         found.extend(mistakes::diagnostics(db, source, &parse, config));
+        if config.runs(Check::ExplicitApi) {
+            found.extend(explicit_api::diagnostics(db, source, &parse));
+        }
         if config.runs(Check::MissingPackage) {
             found.extend(package::missing_package(db, source, &parse));
         }

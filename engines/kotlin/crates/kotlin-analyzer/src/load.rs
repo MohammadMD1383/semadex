@@ -226,7 +226,8 @@ pub fn index_libraries(
     }
 }
 
-/// The JDK's API (`lib/ct.sym`, for the project's release) and sources
+/// The JDK's API (`lib/ct.sym`, for the project's release; semadex: `lib/modules` for the
+/// JDK's own release, `rt.jar` for Java 8) and sources
 /// (`lib/src.zip`): from the model, else `java`'s (`JAVA_HOME`, or a JDK in
 /// `~/.jdks`; a `java` on `PATH` has no home to read them in).
 fn jdk_library(
@@ -238,9 +239,18 @@ fn jdk_library(
         .as_ref()
         .map(|jdk| jdk.home.clone())
         .or_else(|| java.runtime()?.home().map(Path::to_path_buf))?;
-    let symbols = home.join("lib").join("ct.sym");
-    if !symbols.is_file() {
-        return None;
+    let source_archive = home.join("lib").join("src.zip");
+    let source_archive = [source_archive, home.join("src.zip")]
+        .into_iter()
+        .find(|archive| archive.is_file());
+    // semadex: Java 8 has its classes in a JAR.
+    let classes = [home.join("jre/lib/rt.jar"), home.join("lib/rt.jar")];
+    if let Some(classes) = classes.into_iter().find(|jar| jar.is_file()) {
+        return Some(hir::LibrarySource {
+            archive: classes,
+            kind: hir::ArchiveKind::Jar,
+            sources: source_archive,
+        });
     }
     let declared = declared_jdk_release(model);
     let (release, known) = match declared {
@@ -248,14 +258,23 @@ fn jdk_library(
         None => (java_version(&home)?, hir::JdkRelease::RunningJdk),
     };
     let letter = hir::release_letter(release)?;
-    let source_archive = home.join("lib").join("src.zip");
+    // semadex: `ct.sym` has the releases before the JDK's own.
+    let image = home.join("lib").join("modules");
+    let is_own = java_version(&home).is_none_or(|own| own <= release);
+    let symbols = match is_own && hir::is_runtime_image(&image) {
+        true => image,
+        false => home.join("lib").join("ct.sym"),
+    };
+    if !symbols.is_file() {
+        return None;
+    }
     Some(hir::LibrarySource {
         archive: symbols,
         kind: hir::ArchiveKind::JdkSymbols {
             release: letter,
             known,
         },
-        sources: source_archive.is_file().then_some(source_archive),
+        sources: source_archive,
     })
 }
 

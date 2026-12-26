@@ -20,7 +20,7 @@ pub fn of(pid: u32) -> u64 {
 
 #[cfg(not(target_os = "macos"))]
 mod system {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn read(path: impl AsRef<Path>) -> String {
         std::fs::read_to_string(path).unwrap_or_default()
@@ -54,8 +54,27 @@ mod system {
 
     /// Of the machine, or of the container where that has less.
     pub fn all() -> Option<u64> {
-        let container = read("/sys/fs/cgroup/memory.max").trim().parse::<u64>().map_or(u64::MAX, |b| b >> 20);
+        let container = group(&read("/proc/self/cgroup"), read).unwrap_or(u64::MAX);
         Some(field(&read("/proc/meminfo"), "MemTotal:")?.min(container))
+    }
+
+    /// The least limit of the groups around this process, as containers and services have them, in MB.
+    pub fn group(own: &str, read: impl Fn(PathBuf) -> String) -> Option<u64> {
+        let mut limits = Vec::new();
+        for l in own.lines() {
+            let mut parts = l.splitn(3, ':').skip(1);
+            let (Some(kind), Some(path)) = (parts.next(), parts.next()) else { continue };
+            let (top, name) = match kind {
+                "" => ("/sys/fs/cgroup", "memory.max"),
+                k if k.split(',').any(|k| k == "memory") => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+                _ => continue,
+            };
+            // In a container the path can be that of the machine, and what is at the top belongs to the container.
+            let at = Path::new(top).join(path.trim_start_matches('/'));
+            let around = at.ancestors().take_while(|d| d.starts_with(top));
+            limits.extend(around.filter_map(|d| read(d.join(name)).trim().parse::<u64>().ok()));
+        }
+        limits.into_iter().min().map(|b| b >> 20)
     }
 }
 
@@ -150,6 +169,20 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(limit() >= 1024);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_container_has_less_than_the_machine() {
+        let read = |p: std::path::PathBuf| match p.to_str().unwrap() {
+            "/sys/fs/cgroup/a/memory.max" => (4u64 << 30).to_string(),
+            "/sys/fs/cgroup/a/b/memory.max" => "max".into(),
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes" => (2u64 << 30).to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(system::group("0::/a/b\n", read), Some(4096));
+        assert_eq!(system::group("0::/\n", read), None);
+        assert_eq!(system::group("4:cpu,memory:/of/the/machine\n0::/\n", read), Some(2048));
     }
 
     #[test]

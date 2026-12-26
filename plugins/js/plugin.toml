@@ -17,7 +17,7 @@ notes = [
 [[engine]]
 id = "js"
 command = ["{plugin}/bin/js-engine"]
-languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact" }
+languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact", "package.json" = "json" }
 roots = ["package.json", "tsconfig.json", "jsconfig.json", "deno.json", "deno.jsonc"]
 # tsconfig files can have any name and extend each other; JSON can be imported too.
 watch = ["*.json", "*.jsonc", "deno.lock"]
@@ -91,6 +91,12 @@ engine = "js"
 about = "runs `deno check`"
 
 [[task]]
+name = "verify"
+when = "package.json"
+engine = "js"
+about = "has Node read every JavaScript file, for projects without TypeScript"
+
+[[task]]
 name = "{script}"
 scripts = "package.json"
 when = "pnpm-lock.yaml"
@@ -102,6 +108,27 @@ counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )
 name = "install"
 when = "pnpm-lock.yaml"
 command = ["pnpm", "install"]
+
+[[task]]
+name = "why"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "why"]
+show = true
+
+[[task]]
+name = "add"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "add"]
+
+[[task]]
+name = "remove"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "remove"]
+
+[[task]]
+name = "update"
+when = "pnpm-lock.yaml"
+command = ["pnpm", "update"]
 
 [[task]]
 name = "packages"
@@ -133,6 +160,32 @@ counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )
 name = "install"
 when = "yarn.lock"
 command = ["yarn", "install"]
+
+[[task]]
+name = "why"
+when = "yarn.lock"
+command = ["yarn", "why"]
+show = true
+
+[[task]]
+name = "add"
+when = "yarn.lock"
+command = ["yarn", "add"]
+
+[[task]]
+name = "remove"
+when = "yarn.lock"
+command = ["yarn", "remove"]
+
+[[task]]
+name = "update"
+when = ".yarnrc.yml"
+command = ["yarn", "up"]
+
+[[task]]
+name = "update"
+when = "yarn.lock"
+command = ["yarn", "upgrade"]
 
 # Yarn 2 and later, which has no list of outdated packages.
 [[task]]
@@ -179,6 +232,27 @@ when = "bun.lock"
 command = ["bun", "install"]
 
 [[task]]
+name = "why"
+when = "bun.lock"
+command = ["bun", "why"]
+show = true
+
+[[task]]
+name = "add"
+when = "bun.lock"
+command = ["bun", "add"]
+
+[[task]]
+name = "remove"
+when = "bun.lock"
+command = ["bun", "remove"]
+
+[[task]]
+name = "update"
+when = "bun.lock"
+command = ["bun", "update"]
+
+[[task]]
 name = "packages"
 when = "bun.lock"
 command = ["bun", "pm", "ls"]
@@ -210,6 +284,27 @@ when = "bun.lockb"
 command = ["bun", "install"]
 
 [[task]]
+name = "why"
+when = "bun.lockb"
+command = ["bun", "why"]
+show = true
+
+[[task]]
+name = "add"
+when = "bun.lockb"
+command = ["bun", "add"]
+
+[[task]]
+name = "remove"
+when = "bun.lockb"
+command = ["bun", "remove"]
+
+[[task]]
+name = "update"
+when = "bun.lockb"
+command = ["bun", "update"]
+
+[[task]]
 name = "packages"
 when = "bun.lockb"
 command = ["bun", "pm", "ls"]
@@ -239,6 +334,27 @@ counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )
 name = "install"
 when = "package.json"
 command = ["npm", "install", "--no-fund"]
+
+[[task]]
+name = "why"
+when = "package.json"
+command = ["npm", "explain"]
+show = true
+
+[[task]]
+name = "add"
+when = "package.json"
+command = ["npm", "install"]
+
+[[task]]
+name = "remove"
+when = "package.json"
+command = ["npm", "uninstall"]
+
+[[task]]
+name = "update"
+when = "package.json"
+command = ["npm", "update"]
 
 [[task]]
 name = "packages"
@@ -277,6 +393,21 @@ when = "deno.lock"
 command = ["deno", "install"]
 
 [[task]]
+name = "add"
+when = "deno.lock"
+command = ["deno", "add"]
+
+[[task]]
+name = "remove"
+when = "deno.lock"
+command = ["deno", "remove"]
+
+[[task]]
+name = "update"
+when = "deno.lock"
+command = ["deno", "update"]
+
+[[task]]
 name = "outdated"
 when = "deno.lock"
 command = ["deno", "outdated"]
@@ -311,9 +442,19 @@ engine = "js"
 about = "[FILE[:LINE]..] [--affected] [--since COMMIT] [--name TEXT] [--timeout SECONDS]: runs these tests, or those that a change can break, and tells only what failed"
 
 [[task]]
+name = "dependencies"
+engine = "js"
+about = "[PATH..] [--cycles]: which folders and files use which, how often and where first, and those that need each other; for a file or folder, what it uses, what uses it and its packages. --cycles fails if there are circles"
+
+[[task]]
 name = "import-cycles"
 engine = "js"
 about = "[PATH..]: files that need each other while they are loaded"
+
+[[task]]
+name = "api-diff"
+engine = "js"
+about = "PACKAGE[@VERSION] [PACKAGE@VERSION] [--used]: what breaks between the installed version of a package and the newest, another one, or any two, and where the project uses it; --used shows only that"
 
 [[task]]
 name = "package-api"

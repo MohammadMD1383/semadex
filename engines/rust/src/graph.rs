@@ -703,6 +703,13 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     })
 }
 
+/// A command of Cargo as it works in the project's folder.
+fn as_typed(args: &[String]) -> String {
+    let (first, rest) = args.split_first().map_or(("", args), |(f, r)| (f.as_str(), r));
+    let more = crate::away::get().map(|a| a.option());
+    ["cargo", first].into_iter().chain(more.as_deref()).chain(rest.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
+}
+
 /// The names of the tests which can notice what changed since a commit. None if that is most of them, or if one has
 /// no name that is known, so that all have to run.
 pub fn tests_since(e: &Engine, root: &Path, since: &str) -> Result<Option<Vec<String>>, Value> {
@@ -832,6 +839,13 @@ impl Graph {
         if other > 0 {
             e.left_out(&format!("{other} items are for features or platforms that are off here, so nothing is said about them"));
         }
+        let broken = e.never_built();
+        if !broken.is_empty() {
+            e.left_out(&format!(
+                "what {} use is not known, because they never compiled; `check --all` tells the errors",
+                broken.join(", ")
+            ));
+        }
         if unsure > 0 {
             e.left_out(&format!("{unsure} more may be unused, but lines that could not be followed have the same names"));
         }
@@ -924,7 +938,7 @@ impl Graph {
         for (command, tests) in &groups {
             let whole = self.arguments(command, tests);
             let shown_command = if tests.len() <= NAMED { &whole } else { command };
-            text.push(format!("cargo {}  ({})", shown_command.join(" "), tests.len()));
+            text.push(format!("{}  ({})", as_typed(shown_command), tests.len()));
             for &n in tests.iter().take(left) {
                 let by = self.way(&reached, n).map(|w| format!("  by {w}")).unwrap_or_default();
                 text.push(format!("  {}:{}  {}{by}", shown(e, &self.files[self.nodes[n].file]), self.nodes[n].at.0, self.nodes[n].name));
@@ -943,7 +957,7 @@ impl Graph {
         e.left_out("changes in Cargo.toml, in build scripts and in files that are read when the program runs are not followed, nor are examples in documentation");
         let groups: Vec<Value> = groups
             .iter()
-            .map(|(c, all)| json!({"command": format!("cargo {}", c.join(" ")), "arguments": self.arguments(c, all), "tests": all.iter().map(|&n| json!({"file": shown(e, &self.files[self.nodes[n].file]), "line": self.nodes[n].at.0, "name": self.nodes[n].name, "by": self.way(&reached, n)})).collect::<Vec<_>>()}))
+            .map(|(c, all)| json!({"command": as_typed(c), "arguments": self.arguments(c, all), "tests": all.iter().map(|&n| json!({"file": shown(e, &self.files[self.nodes[n].file]), "line": self.nodes[n].at.0, "name": self.nodes[n].name, "by": self.way(&reached, n)})).collect::<Vec<_>>()}))
             .collect();
         let items: Vec<&str> = changed.iter().map(|&n| self.nodes[n].name.as_str()).collect();
         json!({"ok": true, "text": text.join("\n").trim(), "data": {"count": count, "tests": total, "changed": items, "groups": groups}})
@@ -986,7 +1000,7 @@ impl Graph {
             let (good, bad) = (count(" passed"), count(" failed"));
             (passed, failed) = (passed + good, failed + bad);
             if !ok {
-                text.push(format!("cargo {}:", command.join(" ")));
+                text.push(format!("{}:", as_typed(command)));
                 // What each failed test wrote, or why nothing was built.
                 let parts: Vec<&str> = out.split("\nfailures:\n").skip(1).step_by(2).map(str::trim).collect();
                 let told = if parts.is_empty() { errors.trim().to_owned() } else { parts.join("\n\n") };
@@ -998,7 +1012,7 @@ impl Graph {
                 failed += usize::from(bad == 0);
             }
             let names: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("test ")?.strip_suffix(" ... FAILED")).collect();
-            data.push(json!({"command": format!("cargo {}", command.join(" ")), "ok": ok, "passed": good, "failed": names}));
+            data.push(json!({"command": as_typed(command), "ok": ok, "passed": good, "failed": names}));
         }
         text.push(match (found.groups.is_empty(), failed) {
             (true, _) => format!("no test uses what changed ({} items)", found.changed.len()),

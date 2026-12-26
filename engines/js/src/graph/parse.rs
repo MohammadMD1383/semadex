@@ -838,7 +838,7 @@ fn inert(e: &Expression) -> bool {
 }
 
 fn is_plain(k: &PropertyKey) -> bool {
-    matches!(k, PropertyKey::StaticIdentifier(_) | PropertyKey::PrivateIdentifier(_) | PropertyKey::StringLiteral(_) | PropertyKey::NumericLiteral(_))
+    matches!(k, PropertyKey::StaticIdentifier(_) | PropertyKey::PrivateIdentifier(_) | PropertyKey::StaticStringLiteral(_) | PropertyKey::StaticNumericLiteral(_) | PropertyKey::StringLiteral(_) | PropertyKey::NumericLiteral(_))
 }
 
 fn inert_class(c: &Class) -> bool {

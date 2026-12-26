@@ -17,13 +17,16 @@ mod graph;
 mod guess;
 mod hover;
 mod moves;
+mod nearest;
 mod overriding;
+mod package_api;
 mod patterns;
 mod process;
 mod profile;
 mod project;
 mod refused;
 mod shape;
+mod testing;
 mod text;
 
 use std::future::Future;
@@ -37,7 +40,7 @@ use tower_lsp_server::jsonrpc::{Error, ErrorCode, Request, Response, Result};
 use tower_lsp_server::{ExitedError, LanguageServer, LspService, Server};
 use tower_service::Service;
 
-const RENAMED: [(&str, &str); 11] = [
+const RENAMED: [(&str, &str); 12] = [
     ("textDocument/diagnostic", "semadex/diagnostic"),
     ("workspace/diagnostic", "semadex/workspaceDiagnostic"),
     ("textDocument/hover", "semadex/hover"),
@@ -49,6 +52,7 @@ const RENAMED: [(&str, &str); 11] = [
     ("typeHierarchy/subtypes", "semadex/subtypes"),
     ("textDocument/definition", "semadex/definition"),
     ("textDocument/typeDefinition", "semadex/typeDefinition"),
+    ("textDocument/codeAction", "semadex/codeAction"),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -80,6 +84,7 @@ fn main() -> std::process::ExitCode {
             .custom_method(RENAMED[8].1, built_in::subtypes)
             .custom_method(RENAMED[9].1, built_in::definition)
             .custom_method(RENAMED[10].1, built_in::type_definition)
+            .custom_method(RENAMED[11].1, nearest::code_action)
             .custom_method("semadex/builtIn", built_in::ask)
             .custom_method("semadex/task", task)
             .finish();
@@ -199,6 +204,7 @@ fn finish(b: &Backend, uri: &str, text: &str, found: &mut Vec<Diagnostic>, nativ
     // One mistake, one error.
     let known: Vec<_> = found.iter().filter(|d| d.severity == Some(DiagnosticSeverity::Error)).map(|d| d.range).collect();
     found.extend(compile.into_iter().filter(|d| !known.iter().any(|k| overlap(k, &d.range))));
+    nearest::tell(b, &facts, uri, text, found);
     found.sort_by_key(|d| (d.range.start.line, d.range.start.character));
 }
 
@@ -221,13 +227,15 @@ async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
     let args: Vec<String> = p["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(String::from).collect();
     let cwd = std::path::PathBuf::from(p["cwd"].as_str().unwrap_or("/"));
     let told = match p["task"].as_str() {
-        Some("coverage") => tokio::task::spawn_blocking(move || coverage::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
+        Some("coverage") => coverage::run(b, args, cwd).await,
         Some("profile") => tokio::task::spawn_blocking(move || profile::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
         Some("unused") => graph::run(b, true, args, cwd).await,
         Some("affected-tests") => graph::run(b, false, args, cwd).await,
+        Some("tests") => graph::run_tests(b, args, cwd).await,
         Some("find") => shape::run(b, false, args, cwd).await,
         Some("replace") => shape::run(b, true, args, cwd).await,
         Some("dependencies") => graph::dependencies(b, args, cwd).await,
+        Some("package-api") => tokio::task::spawn_blocking(move || package_api::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),
         Some("api-diff") => api_diff::run(b, args, cwd).await,
         other => Err(format!("no task `{}`", other.unwrap_or(""))),
     };

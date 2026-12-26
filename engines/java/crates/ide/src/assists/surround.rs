@@ -168,7 +168,8 @@ pub(super) fn surround_with(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 /// `if (a && b) { body }`（没有 else）拆成 `if (a) { if (b) { body } }`；
 /// 反过来，只含一个 `if` 的 `if`（都没有 else）合并成 `if (a && b)`。
 pub(super) fn split_or_merge_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(token) = ctx.root.token_at_offset(ctx.range.start()).right_biased() else {
+    let Some(token) = syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased()
+    else {
         return;
     };
     // 只在 `if` 关键字上，或者在 `&&` 上
@@ -415,7 +416,8 @@ fn has_escaping_break(body: &SyntaxNode) -> bool {
 
 /// `if (x == 1) … else if (x == 2) … else …` → `switch (x) { case 1 -> … }`（需要 Java 14+）。
 pub(super) fn replace_if_with_switch(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(token) = ctx.root.token_at_offset(ctx.range.start()).right_biased() else {
+    let Some(token) = syntax::algo::token_at_offset(&ctx.root, ctx.range.start()).right_biased()
+    else {
         return;
     };
     if token.kind() != SyntaxKind::IF_KW {
