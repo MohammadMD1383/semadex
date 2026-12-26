@@ -11,6 +11,7 @@ mod compare;
 mod compile;
 mod coverage;
 mod debug;
+mod embedded;
 mod graph;
 mod guess;
 mod hover;

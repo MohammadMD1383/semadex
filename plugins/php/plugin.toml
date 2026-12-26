@@ -6,6 +6,7 @@ version = "0.1.0"
 notes = [
   '''Without installed packages much stays unknown, so run `semadex run install` first if `vendor` is missing.''',
   '''What depends on a type that only a docblock gives is a warning, not an error.''',
+  '''`check` reads the HTML, CSS, JavaScript and SQL inside PHP files too, but only how they are written: tables and columns in a query are not looked up.''',
   '''There is no framework support yet: calls through a Laravel facade or container are mostly not checked.''',
   '''`semadex rename src/Cart.php src/Shop/Cart.php` changes the namespace, the class and every use. Names that a program puts together at run time are not found.''',
   '''`fixes` on a name that nothing declares creates the class, method, property or function, with types taken from its use.''',

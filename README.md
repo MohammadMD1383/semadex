@@ -319,6 +319,11 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
+- `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
+  named `HTML`, `CSS`, `JS` or `SQL`, and in queries. It tells mistakes in how they are written, and
+  only where nothing that PHP prints there could make them right. It doesn't know the tables of the
+  database, so names in a query are not checked. A script that a browser can't read is an error if no
+  PHP is in it, all else is a warning.
 - `verify` runs the project's PHPStan or Psalm, or `php -l` on every file if it has neither.
 - `run test`, `run lint` and `run format` use the project's own PHPUnit or Pest, and Pint,
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.

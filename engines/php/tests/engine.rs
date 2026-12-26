@@ -445,6 +445,68 @@ fn what_php_refuses_is_an_error() {
     assert_eq!(e.check_all().len(), REFUSED.len());
 }
 
+/// Mistakes in other languages inside PHP, each with the line and a word of what is told.
+const EMBEDDED_WRONG: &[(&str, u64, &str)] = &[
+    ("<script>let x = ;</script>", 1, "javascript_syntax"),
+    ("<script>function f(a { return <?= $a ?>; }</script>", 1, "javascript_syntax"),
+    ("<a onclick=\"go(1;\">x</a>", 1, "javascript_syntax"),
+    ("<style>.a { color: red; .b } p { margin 0; }</style>", 1, "css_syntax"),
+    ("<style>@media (min-width: 3px) { a { color: red; }</style>", 1, "css_syntax"),
+    ("<div class=\"a\" class=\"b\">x</div>", 1, "html_syntax"),
+    ("<html><body><div><span></div></body></html>", 1, "html_syntax"),
+    ("<script type=\"application/json\">{\"a\": 1,}</script>", 1, "json_syntax"),
+    ("<?php\n(new PDO(''))->query(\"SELEC * FROM users\");", 2, "sql_syntax"),
+    ("<?php\n(new PDO(''))->query(\"SELECT * FROM users WHERE\");", 2, "sql_syntax"),
+    ("<?php\n(new PDO(''))->query(\"SELECT a, FROM users WHERE id = $id\");", 2, "sql_syntax"),
+    ("<?php\n(new PDO(''))->prepare('INSERT INTO t (a, b VALUES (?, ?)');", 2, "sql_syntax"),
+    ("<?php\n$sql = 'UPDATE t SET a = 1 WHER id = 3';", 2, "sql_syntax"),
+    ("<?php\n$sql = <<<SQL\n  SELECT id\n  FROM users ORDER id\n  SQL;", 4, "sql_syntax"),
+    ("<?php\n$js = <<<JS\nconst a = [1, 2;\nJS;", 3, "javascript_syntax"),
+];
+
+const EMBEDDED_RIGHT: &[&str] = &[
+    "<html><body <?php if ($x) { ?>class=\"a\"<?php } else { ?>class=\"b\"<?php } ?>><ul><li>one<li>two</ul><br><p>one<p>two</body></html>",
+    "<script>const c = <?= json_encode($a) ?>; f(<?php echo $b; ?>);</script>",
+    "<script><?php if ($x): ?>let y = 1;<?php else: ?>let y = 2;<?php endif; ?></script>",
+    "<script type=\"module\">import a from './a.js'; await a();</script>",
+    "<script type=\"text/template\"><div {x}></script>",
+    "<style>.a { color: <?= $c ?>; width: calc(100% - 3px) } @media print { .b { x: y } } .c { &:hover { color: red } }</style>",
+    "<?php $js = <<<JS\n    import Echo from 'laravel-echo';\n    window.Echo = new Echo({ key: import.meta.env.KEY });\n    JS;\n$js = <<<JS\n    var let = 010; with (a) b();\n    JS;",
+    "<div><?php include 'end.php';",
+    "<?php $db->query('SELECT * FROM `users` WHERE id IN (' . implode(',', $ids) . ')');",
+    "<?php $db->query(\"SELECT * FROM $table WHERE $column = :id LIMIT 5\");",
+    "<?php $db->query('SELECT * FROM users' . ($x ? ' WHERE a = 1' : ''));",
+    "<?php $db->query(sprintf('SELECT %s FROM %s WHERE id = %d', $a, $b, $c));",
+    "<?php $a = 'Select a user from the list'; $b = 'Update your profile'; $c = 'Delete the file from disk?'; $d = 'SELECT ... FROM ...';",
+    "<?php $db->exec('CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARCHAR(20)) ENGINE=InnoDB');",
+    "<?php $db->exec('INSERT INTO t SET a = 1 ON DUPLICATE KEY UPDATE a = 2'); $db->exec('PRAGMA foreign_keys = ON');",
+    "<?php $db->query('SELECT a FROM t FORCE INDEX (i) WHERE a = 1'); $db->query('SHOW TABLES');",
+    "<?php $dom->query('div.a > span'); $x->query('select');",
+    "<?php $h = '<div>' . $x . '</div>'; $i = '<div class=\"'; $j = '</div>';",
+];
+
+#[test]
+fn other_languages_in_php_are_read() {
+    let name = |i: usize, kind: &str| format!("src/{kind}{i:03}.php");
+    let mut files: Vec<(String, &str)> = EMBEDDED_WRONG.iter().enumerate().map(|(i, w)| (name(i, "wrong"), w.0)).collect();
+    files.extend(EMBEDDED_RIGHT.iter().enumerate().map(|(i, code)| (name(i, "right"), *code)));
+    let mut all: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+    all.push(COMPOSER);
+    let mut e = Engine::new("embedded", &all);
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let mut found: Vec<(String, u64, String)> = Vec::new();
+    for f in r["items"].as_array().unwrap() {
+        let file = f["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+        for d in f["items"].as_array().unwrap().iter().filter(|d| d["code"].as_str().is_some_and(|c| c.ends_with("_syntax") || c == "compile_error")) {
+            found.push((format!("src/{file}"), d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"].as_str().unwrap().into()));
+        }
+    }
+    found.dedup();
+    found.sort();
+    let wanted: Vec<_> = EMBEDDED_WRONG.iter().enumerate().map(|(i, (_, line, code))| (name(i, "wrong"), *line, (*code).to_owned())).collect();
+    assert_eq!(found, wanted);
+}
+
 #[test]
 fn what_php_takes_is_no_compile_error() {
     let files: Vec<(String, String)> = TAKEN.iter().enumerate().map(|(i, code)| (format!("src/t{i:03}.php"), format!("<?php\nnamespace N{i};\nuse ArrayObject;\n{code}\n"))).collect();
