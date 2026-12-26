@@ -970,6 +970,30 @@ fn a_large_project_is_checked_in_parts() {
 }
 
 #[test]
+fn tasks_go_by_the_settings_of_each_project() {
+    let library = "[project]\nname = \"core\"\nversion = \"1\"\n[build-system]\nrequires = []\n";
+    let helper = |name: &str| format!("from tests import conf_{name}\n\ndef help_{name}(): ...\n");
+    let (a, b) = (helper("a"), helper("b"));
+    let files = [
+        ("core/pyproject.toml", library), ("core/core/__init__.py", ""),
+        ("core/core/tools.py", "from pyd import build\n\nclass View:\n    def paint(self): ...\n    def _own(self): ...\n\nclass Config:\n    alone = 1\n\ndef offered(): return build(config=Config)\n\ndef used(): ...\n\ndef _unused(): ...\n"),
+        ("core/tests/__init__.py", ""), ("core/tests/helper.py", a.as_str()), ("core/tests/conf_a.py", ""), ("core/tests/test_a.py", "from tests.helper import help_a\n\ndef test_a(): help_a()\n"),
+        ("app/pyproject.toml", "[project]\nname = \"app\"\nversion = \"1\"\n"),
+        ("app/app.py", "from core.tools import used\n\ndef lonely(): ...\n\nif __name__ == '__main__': used()\n"),
+        ("app/tests/__init__.py", ""), ("app/tests/helper.py", b.as_str()), ("app/tests/conf_b.py", "import tests.helper\n"), ("app/tests/test_b.py", "from tests.helper import help_b\nimport app\n\ndef test_b(): help_b()\n"),
+    ];
+    let r = asked("projects", &files, "unused", &[]);
+    let names: Vec<&str> = r["data"]["unused"].as_array().unwrap().iter().map(|u| u["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["lonely", "View._own", "_unused"], "{r:#}");
+    let r = asked("projects2", &files, "affected-tests", &["app/tests/helper.py"]);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("test_b") && !text.contains("test_a"), "{text}");
+    let r = asked("projects3", &files, "import-cycles", &[]);
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("tests.conf_b") && !text.contains("core/tests"), "{text}");
+}
+
+#[test]
 fn says_which_name_was_meant() {
     let code = "from collections import OrderdDict\nimport os.paht\n\ndef total(items): return items\n\nclass Item:\n    def __init__(self, count=1): self.price = count\n\ntotl([1])\nItem().prcie\nItem(cuont=2)\n[].apend(1)\nmaht.pi\nmath.pi\n";
     let mut e = Engine::new("meant", &[("pyproject.toml", PROJECT), ("a.py", code)]);

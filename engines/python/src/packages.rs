@@ -3,6 +3,7 @@
 use crate::env;
 use ruff_db::files::File;
 use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use ty_module_resolver::{PackageSettings, package_around, set_packages};
 use ty_project::{Db as _, ProjectDatabase};
@@ -89,4 +90,35 @@ fn installed(environment: &Path) -> Vec<PathBuf> {
 pub fn home(db: &ProjectDatabase, file: File) -> &SystemPath {
     let path = crate::text::disk_path(db, file);
     path.and_then(package_around).map_or_else(|| db.project().root(db), |p| &p.folder)
+}
+
+/// Modules by name. Each project of a repository may have a `tests.helper`, and means its own by it.
+#[derive(Default)]
+pub struct Modules {
+    by_name: FxHashMap<String, Vec<usize>>,
+    homes: Vec<Option<&'static SystemPath>>,
+}
+
+impl Modules {
+    /// The name of each module and its file, in the order of their numbers.
+    pub fn new<'a>(all: impl Iterator<Item = (Option<&'a str>, &'a SystemPath)>) -> Self {
+        let mut m = Self::default();
+        for (i, (name, path)) in all.enumerate() {
+            m.homes.push(package_around(path).map(|p| p.folder.as_path()));
+            if let Some(name) = name {
+                m.by_name.entry(name.to_string()).or_default().push(i);
+            }
+        }
+        m
+    }
+
+    /// What the module with the number `from` gets by this name.
+    pub fn get(&self, from: usize, name: &str) -> Option<usize> {
+        let all = self.by_name.get(name)?;
+        all.iter().find(|m| self.homes[**m] == self.homes[from]).or(all.first()).copied()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
 }
