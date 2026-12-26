@@ -3,7 +3,7 @@
 
 use super::extract::{import_edit, shorten, type_text};
 use super::scope;
-use super::{Edit, File, bytes, offset};
+use super::{Edit, File, bytes, offset, repairs};
 use serde_json::{Value, json};
 use std::ops::Range;
 use std::path::Path;
@@ -16,6 +16,8 @@ pub struct Fix {
     pub edits: Vec<Edit>,
     /// What it repairs, as the client sent it.
     pub problem: Value,
+    /// The path and text of the file that changes, when it is another one.
+    pub other: Option<(String, &'static str)>,
 }
 
 pub fn offered(f: &mut File, root: &Path, problems: &Value) -> Vec<Fix> {
@@ -28,8 +30,15 @@ pub fn offered(f: &mut File, root: &Path, problems: &Value) -> Vec<Fix> {
         let range = bytes(f.text, &d["range"]);
         let Some(n) = at(f, &range) else { continue };
         let message = d["message"].as_str().unwrap_or("");
-        let found = fixes(f, d["code"].as_i64().unwrap_or(0), message, n, range);
-        out.extend(found.into_iter().map(|(title, edits)| Fix { title, edits, problem: json!([d]) }));
+        let code = d["code"].as_i64().unwrap_or(0);
+        if code == 2459
+            && let Some((title, (path, text, edits))) = repairs::exported(f, message, n)
+        {
+            out.push(Fix { title, edits, problem: json!([d]), other: Some((path, text)) });
+        }
+        let mut found = fixes(f, code, message, n, range.clone());
+        found.extend(repairs::of(f, code, message, n, &range));
+        out.extend(found.into_iter().map(|(title, edits)| Fix { title, edits, problem: json!([d]), other: None }));
     }
     out
 }
@@ -47,7 +56,7 @@ pub fn at(f: &File, range: &Range<usize>) -> Option<P<Node>> {
     Some(n)
 }
 
-type Found = Vec<(String, Vec<Edit>)>;
+pub type Found = Vec<(String, Vec<Edit>)>;
 
 pub fn insert(at: usize, text: impl Into<String>) -> Edit {
     Edit { at: at..at, text: text.into() }
@@ -56,7 +65,7 @@ pub fn insert(at: usize, text: impl Into<String>) -> Edit {
 fn fixes(f: &mut File, code: i64, message: &str, n: P<Node>, range: Range<usize>) -> Found {
     let one = |title: &str, edits: Option<Vec<Edit>>| edits.map(|e| (title.to_owned(), e)).into_iter().collect();
     match code {
-        1308 | 2311 | 1103 => one("Make the function async", make_async(f, n)),
+        1308 | 2311 | 1103 | 2852 => one("Make the function async", make_async(f, n)),
         1484 | 1205 | 1448 => one("Import or export it as a type", type_only(f, n)),
         2377 => one("Call `super()` first", call_super(f, n)),
         2420 | 2515 | 2653..=2656 | 18052 => abstract_members(f, n, code).map(|e| ("Implement the inherited abstract members".to_owned(), e)).into_iter().collect(),
@@ -66,7 +75,11 @@ fn fixes(f: &mut File, code: i64, message: &str, n: P<Node>, range: Range<usize>
         2801 => one("Add `await`", in_async(n).then(|| vec![insert(range.start, "await ")])),
         2739..=2741 | 2322 | 2345 if !message.contains("Did you mean") => missing_properties(f, n, &range),
         2339 => declare_member(f, n),
-        4112 | 4113 | 4117 => one("Remove `override`", remove_override(f, n)),
+        4112 | 4113 | 4117 => {
+            let mut out: Found = one("Remove `override`", remove_override(f, n));
+            out.extend(spelling(f, n, &range, message));
+            out
+        }
         4114 | 4116 => one("Add `override`", add_override(f, n)),
         6133 | 6138 | 6192 | 6196 | 6198 | 6199 => unused(f, n, &range),
         1064 => one("Return a `Promise`", promised(f, n)),
@@ -88,7 +101,7 @@ fn fixes(f: &mut File, code: i64, message: &str, n: P<Node>, range: Range<usize>
 }
 
 /// Code taken out, with its line when nothing else is on it.
-fn gone(f: &File, range: &Range<usize>) -> Edit {
+pub fn gone(f: &File, range: &Range<usize>) -> Edit {
     let (start, end) = (f.line_start(range.start), f.line_end(range.end));
     let alone = f.text[start..range.start].trim().is_empty() && f.text[range.end..end].trim().is_empty();
     let next = f.text[end..].find('\n').map_or(f.text.len(), |i| end + i + 1);
@@ -188,7 +201,7 @@ fn unlabelled(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
 }
 
 /// The types that a parameter gets in this file.
-fn as_called(f: &mut File, n: P<Node>) -> Found {
+pub fn as_called(f: &mut File, n: P<Node>) -> Found {
     let find = |f: &mut File| {
         let p = ast::find_ancestor(n, |n| n.kind() == Kind::Parameter)?;
         let name = p.name().filter(|n| n.kind() == Kind::Identifier && p.type_node().is_none())?;
@@ -269,6 +282,9 @@ fn spelling(f: &mut File, mut n: P<Node>, range: &Range<usize>, message: &str) -
     let Some((_, hint)) = message.rsplit_once("Did you mean ") else { return Vec::new() };
     let hint = hint.trim_start_matches("the static member ").trim_start_matches("the instance member ");
     let Some(new) = hint.strip_prefix('\'').and_then(|h| h.split_once("'?")).map(|(new, _)| new) else { return Vec::new() };
+    if matches!(new, "implements" | "new") {
+        return Vec::new();
+    }
     if new.starts_with('"') {
         // The error stands at the variable that gets the value.
         let Some(v) = value_at(f, n, &range).filter(|v| matches!(v.kind(), Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral)) else { return Vec::new() };
@@ -281,6 +297,10 @@ fn spelling(f: &mut File, mut n: P<Node>, range: &Range<usize>, message: &str) -
         None => new.to_owned(),
     };
     if old == text || quote.is_none() && !old.chars().all(crate::text::is_name_char) {
+        return Vec::new();
+    }
+    // The first use of a new variable.
+    if quote.is_none() && n.parent().is_some_and(|p| p.kind() != Kind::PropertyAccessExpression) && ast::is_expression_node(n) && ast::is_write_access(n) {
         return Vec::new();
     }
     let title = format!("Change to {}", if quote.is_some() { text.clone() } else { format!("`{text}`") });
@@ -310,7 +330,7 @@ fn spelling(f: &mut File, mut n: P<Node>, range: &Range<usize>, message: &str) -
     vec![(title, edits)]
 }
 
-fn type_only(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+pub fn type_only(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
     let s = ast::find_ancestor(n, |n| matches!(n.kind(), Kind::ImportSpecifier | Kind::ExportSpecifier | Kind::ImportClause))?;
     let alone = s.kind() != Kind::ImportClause || s.as_import_clause().named_bindings.is_none();
     alone.then(|| vec![insert(f.start(s), "type ")])
@@ -332,14 +352,14 @@ fn after_modifiers(f: &File, n: P<Node>) -> usize {
     last.map_or_else(|| f.start(n), |m| tsrs_scanner::skip_trivia(f.text, f.end(m) as u32) as usize)
 }
 
-fn in_async(n: P<Node>) -> bool {
+pub fn in_async(n: P<Node>) -> bool {
     match ast::get_containing_function(n) {
         Some(f) => f.modifier_flags().intersects(ModifierFlags::Async),
         None => true,
     }
 }
 
-fn make_async(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
+pub fn make_async(f: &mut File, n: P<Node>) -> Option<Vec<Edit>> {
     let function = ast::get_containing_function(n)?;
     let can = matches!(function.kind(), Kind::FunctionDeclaration | Kind::FunctionExpression | Kind::ArrowFunction | Kind::MethodDeclaration);
     if !can || function.modifier_flags().intersects(ModifierFlags::Async) {
@@ -407,7 +427,7 @@ pub fn written(f: &mut File, t: P<Type>, place: P<Node>, imports: &mut Vec<(Stri
     needed.is_empty().then(|| shorten(f, text, place, imports))
 }
 
-fn wide(f: &mut File, t: P<Type>) -> P<Type> {
+pub fn wide(f: &mut File, t: P<Type>) -> P<Type> {
     let t = f.checker.get_base_type_of_literal_type_exported(t);
     f.checker.get_widened_literal_type_exported(t)
 }
@@ -566,7 +586,7 @@ fn wanted(f: &mut File, e: P<Node>, place: P<Node>, imports: &mut Vec<(String, S
 // Objects
 
 /// The value that is wrong where an error stands at a value or at what it is given to.
-fn value_at(f: &File, n: P<Node>, range: &Range<usize>) -> Option<P<Node>> {
+pub fn value_at(f: &File, n: P<Node>, range: &Range<usize>) -> Option<P<Node>> {
     if f.start(n) == range.start && f.end(n) == range.end && matches!(n.kind(), Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral) {
         return Some(n);
     }
@@ -680,11 +700,22 @@ fn unused(f: &mut File, n: P<Node>, range: &Range<usize>) -> Found {
         Kind::BindingElement => binding(f, d),
         Kind::FunctionDeclaration => first_and_last_overload(f, d),
         Kind::ClassDeclaration | Kind::InterfaceDeclaration | Kind::TypeAliasDeclaration | Kind::EnumDeclaration => Some(statement(f, d)),
+        Kind::TypeParameter => type_parameter(f, d),
         Kind::PropertyDeclaration if d.initializer().is_none_or(scope::is_pure) => Some(statement(f, d)),
         Kind::MethodDeclaration => Some(statement(f, d)),
         _ => None,
     };
     edit.map(|e| (title, vec![e])).into_iter().collect()
+}
+
+fn type_parameter(f: &File, d: P<Node>) -> Option<Edit> {
+    let all = d.parent().filter(|p| p.kind() != Kind::MappedType && p.kind() != Kind::InferType)?.type_parameters();
+    if all.len() > 1 {
+        return element(f, all, d);
+    }
+    let start = f.text[..f.start(d)].rfind('<')?;
+    let end = f.end(d) + f.text[f.end(d)..].find('>')? + 1;
+    Some(Edit { at: start..end, text: String::new() })
 }
 
 fn is_removable(n: P<Node>) -> bool {
@@ -732,7 +763,7 @@ fn element(f: &File, all: &[P<Node>], n: P<Node>) -> Option<Edit> {
     Some(Edit { at, text: String::new() })
 }
 
-fn import(f: &File, n: P<Node>) -> Option<Edit> {
+pub fn import(f: &File, n: P<Node>) -> Option<Edit> {
     let whole = ast::find_ancestor(n, |n| n.kind() == Kind::ImportDeclaration)?;
     let clause = whole.import_clause()?;
     let named = clause.as_import_clause().named_bindings;

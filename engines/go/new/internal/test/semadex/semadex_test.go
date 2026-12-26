@@ -179,7 +179,9 @@ func TestRefactorings(t *testing.T) {
 		{"swap parameters in nested calls", `func (helper)`, "refactor.rewrite.changeSignature", "(b, a int) int",
 			[]string{"func helper(b, a int) int", "helper(helper(3, 2), 1)"}, "", false},
 		{"add a result", `func \(m \*Mem\) (Get)`, "refactor.rewrite.changeSignature", "(id int) (string, bool = false, error)",
-			[]string{"return s, false, nil", "s, _, err := m.Get(3)"}, "", true}, // Use returns the results directly
+			[]string{"return s, false, nil", "s, _, err := m.Get(3)"}, "", false},
+		{"add a result used inside expressions", `func (helper)`, "refactor.rewrite.changeSignature", "(a, b int) (int, bool = true)",
+			[]string{"result, _ := helper(2, 3)\n\tx, _ := helper(1, result)\n"}, "", false},
 		{"remove a parameter that is used", `func (helper)`, "refactor.rewrite.changeSignature", "(b int) int", []string{"`a` is still used at store/store.go:"}, "", true},
 		{"new parameter without a value", `func (helper)`, "refactor.rewrite.changeSignature", "(a, b, c int) int", []string{"needs a value"}, "", true},
 		{"change a method that embedding passes on", `func \(base\) (Mark)`, "refactor.rewrite.changeSignature", "(depth int, on bool = true)", []string{"interface{ Mark(depth int, on bool) }"}, "", false},

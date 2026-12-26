@@ -129,7 +129,8 @@ class Animal {
     String summary() { return describe(); }
 }
 class Dog extends Animal {
-    String own() { return describe() + this.describe() + super.describe(); }
+    String own() { return describe() + this.describe(); }
+    String above() { return super.describe(); }
 }
 class Puppy extends Dog {
     String again() { return describe(); }
@@ -157,18 +158,129 @@ class Zoo {
         let start = usize::from(w.location.range.start());
         text[..start].lines().last().unwrap_or("").trim().to_owned()
     };
-    // `summary()` left in the base and `a.describe()` (static type Animal) break. The calls inside
+    // `summary()` left in the base, `a.describe()` (static type Animal) and `super.` break. The calls inside
     // Dog and Puppy, through a `Dog` variable, and `legs` inside the moved method keep compiling.
     let mut lines: Vec<String> = warnings.iter().map(line_of).collect();
     lines.sort();
     assert_eq!(
         lines,
         [
+            "String above() { return super.",
             "String show(Animal a, Dog d) { return a.",
             "String summary() { return"
         ],
         "{warnings:?}"
     );
+}
+
+#[test]
+fn pull_up_with_type_variables() {
+    let pull = |code: &str| {
+        let fx = fixture(&format!("\n{code}\n"));
+        let at = position_with(&fx, "get");
+        match crate::named_refactorings::change(&fx.db, at, "pull_up", Some("A"))? {
+            crate::NamedChange::Edit(change) => {
+                Ok::<_, String>(text(&apply(&fx, &change), "/Main.java").to_owned())
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let same = pull("class A<T> {\n}\nclass B<T> extends A<T> {\n    T get() { return null; }\n}");
+    let expected = "class A<T> {\n    T get() { return null; }\n}\nclass B<T> extends A<T> {\n}\n";
+    assert_eq!(same.unwrap(), expected);
+    let plain =
+        pull("class A<T> {\n}\nclass B extends A<String> {\n    int get() { return 1; }\n}");
+    assert!(plain.unwrap().starts_with("class A<T> {\n    int get()"));
+    for code in [
+        "class A {} class B<T> extends A { T get() { return null; } }",
+        "class A<K> {} class B<T> extends A<T> { T get() { return null; } }",
+        "class A<T> { T t; } class B extends A<String> { int get() { return t.length(); } }",
+    ] {
+        assert!(pull(code).unwrap_err().contains("类型变量"), "{code}");
+    }
+}
+
+fn push_down(code: &str, name: &str) -> Result<String, String> {
+    let fx = fixture(code);
+    let at = position_with(&fx, name);
+    match crate::named_refactorings::change(&fx.db, at, "push_down", None)? {
+        crate::NamedChange::Edit(change) => Ok(text(&apply(&fx, &change), "/Main.java").to_owned()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn push_down_of_what_subclasses_have_already() {
+    let moved = push_down(
+        r#"
+abstract class Animal<T> {
+    @Deprecated protected abstract void eat(T food, int n);
+    void rest() {}
+}
+class Dog extends Animal<String> {
+    @Override
+    protected void eat(String food, int n) {}
+}
+abstract class Cat<K> extends Animal<java.util.List<K>> implements Eats {
+    @Override protected void eat(java.util.List<K> food, int n) {}
+}
+abstract class Bird<K> extends Animal<K> {
+}
+interface Eats { void rest(); }
+"#,
+        "eat",
+    );
+    assert_eq!(
+        moved.unwrap(),
+        r#"abstract class Animal<T> {
+    void rest() {}
+}
+class Dog extends Animal<String> {
+    protected void eat(String food, int n) {}
+}
+abstract class Cat<K> extends Animal<java.util.List<K>> implements Eats {
+    protected void eat(java.util.List<K> food, int n) {}
+}
+abstract class Bird<K> extends Animal<K> {
+    @Deprecated protected abstract void eat(K food, int n);
+}
+interface Eats { void rest(); }
+"#
+    );
+}
+
+#[test]
+fn push_down_refuses_what_would_not_work_in_a_subclass() {
+    for (code, name, why) in [
+        (
+            "class A { private int n; int get() { return n; } } class B extends A {}",
+            "get",
+            "看不到",
+        ),
+        (
+            "class A { static int n; } class B extends A {} class C extends A {}",
+            "n;",
+            "静态",
+        ),
+        (
+            "class A implements Runnable { public void run() {} } class B extends A {}",
+            "run",
+            "Runnable",
+        ),
+        (
+            "class A<T> { T get() { return null; } } class B extends A {}",
+            "get",
+            "类型变量",
+        ),
+        (
+            "class A { public String toString() { return \"\"; } String get() { return super.toString(); } } class B extends A {}",
+            "get",
+            "super",
+        ),
+    ] {
+        let told = push_down(&format!("\n{code}\n"), name).unwrap_err();
+        assert!(told.contains(why), "{code}: {told}");
+    }
 }
 
 #[test]

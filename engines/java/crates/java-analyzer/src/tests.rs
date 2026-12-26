@@ -7042,10 +7042,10 @@ fn introduce_parameter_object_info_and_edit() {
             .unwrap()
             .ends_with("/ChargeParameter.java")));
 
-    // 可变参数不能收进对象：只返回问题，编辑为 null
+    // 类已经存在：只返回问题，编辑为 null
     let mut params = at(5, 20);
     params["parameters"] = json!(["values"]);
-    params["className"] = json!("Values");
+    params["className"] = json!("Main");
     params["kind"] = json!("class");
     let refused = client.request_raw("java-analyzer/introduceParameterObject", params);
     assert_eq!(refused["edit"], Value::Null);

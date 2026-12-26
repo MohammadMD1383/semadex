@@ -91,10 +91,11 @@ pub(crate) fn offered(db: &dyn Db, position: FilePosition) -> Vec<NamedRefactori
         }
         let several = change_signature::change_signature_info(db, position)
             .is_some_and(|info| info.parameters.len() > 1);
-        let has_body = declaration
+        let is_native = declaration
             .children()
-            .any(|n| n.kind() == SyntaxKind::BLOCK);
-        if several && has_body {
+            .find_map(ast::ModifierList::cast)
+            .is_some_and(|list| list.has(SyntaxKind::NATIVE_KW));
+        if several && !is_native {
             let class = match kind {
                 SyntaxKind::METHOD_DECL => capitalized(&name.text()),
                 _ => name.text().to_string(),
@@ -194,6 +195,8 @@ pub(crate) fn change(
             let moved = move_refactoring::move_edit(db, position, &choice, kind);
             complete(db, moved)?
         }
+        // Not offered: a client that has moved it asks for the rest.
+        "facade" => crate::facade::change(db, position, name)?,
         "push_down" => {
             let members = [own_member(
                 hierarchy_refactor::push_down_info(db, position),

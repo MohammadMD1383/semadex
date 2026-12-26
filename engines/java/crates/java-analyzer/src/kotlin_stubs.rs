@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use base_db::{ProjectGraph, SourceRoot, SourceRootKind};
+use base_db::{ModuleData, ProjectGraph, SourceRoot, SourceRootKind};
 
 pub fn add_source_roots(graph: &mut ProjectGraph, stubs: &Path) {
     // Source sets that are modules of their own, named `project/set`.
@@ -19,10 +19,14 @@ pub fn add_source_roots(graph: &mut ProjectGraph, stubs: &Path) {
             Some((module.root.clone(), set.to_owned()))
         })
         .collect();
+    // One that stands for all modules of a build that couldn't be imported has all their classes.
+    if let [all] = &mut graph.modules[..] {
+        for folder in project_model::module_folders(&all.root) {
+            let sets = source_sets(&folder);
+            add(all, stubs, &folder, sets);
+        }
+    }
     for module in &mut graph.modules {
-        let Ok(root) = module.root.strip_prefix("/") else {
-            continue;
-        };
         let sets = match module.name.split_once('/') {
             Some((_, set)) => vec![set.to_owned()],
             None => source_sets(&module.root)
@@ -34,17 +38,26 @@ pub fn add_source_roots(graph: &mut ProjectGraph, stubs: &Path) {
                 })
                 .collect(),
         };
-        for set in sets {
-            let path = stubs.join(root).join("src").join(&set);
-            if std::fs::create_dir_all(&path).is_err() {
-                continue;
-            }
-            let kind = match set.to_ascii_lowercase().contains("test") {
-                true => SourceRootKind::Test,
-                false => SourceRootKind::Generated,
-            };
-            module.source_roots.push(SourceRoot { path, kind });
+        let folder = module.root.clone();
+        add(module, stubs, &folder, sets);
+    }
+}
+
+/// Makes the stubs of the source sets in `folder` a part of `module`.
+fn add(module: &mut ModuleData, stubs: &Path, folder: &Path, sets: Vec<String>) {
+    let Ok(root) = folder.strip_prefix("/") else {
+        return;
+    };
+    for set in sets {
+        let path = stubs.join(root).join("src").join(&set);
+        if std::fs::create_dir_all(&path).is_err() {
+            continue;
         }
+        let kind = match set.to_ascii_lowercase().contains("test") {
+            true => SourceRootKind::Test,
+            false => SourceRootKind::Generated,
+        };
+        module.source_roots.push(SourceRoot { path, kind });
     }
 }
 
@@ -65,4 +78,52 @@ fn source_sets(module: &Path) -> Vec<String> {
         }
     }
     sets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_that_is_not_imported_has_the_stubs_of_all_its_modules() {
+        let root = std::env::temp_dir().join(format!("semadex-modules-{}", std::process::id()));
+        let stubs = root.join("stubs");
+        for folder in [
+            "app/src/main/java",
+            "libs/core/src/main/kotlin",
+            "app/build/src/x/java",
+        ] {
+            std::fs::create_dir_all(root.join("work").join(folder)).unwrap();
+        }
+        let mut graph = ProjectGraph::default();
+        graph.modules.push(ModuleData {
+            name: "work".to_owned(),
+            root: root.join("work"),
+            source_roots: Vec::new(),
+            compilations: Default::default(),
+            language_level: None,
+            api_release: None,
+            test_language_level: None,
+            preview: false,
+            dependencies: Vec::new(),
+            output_dirs: Vec::new(),
+            encoding: None,
+            replaced_jars: Vec::new(),
+            transitive_dependencies: false,
+        });
+        add_source_roots(&mut graph, &stubs);
+        let mut found: Vec<&Path> = graph.modules[0]
+            .source_roots
+            .iter()
+            .filter(|root| root.kind != SourceRootKind::Test)
+            .map(|found| {
+                let below = stubs.join(root.strip_prefix("/").unwrap()).join("work");
+                found.path.strip_prefix(below).unwrap()
+            })
+            .collect();
+        found.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        let expected = ["app/src/main", "libs/core/src/main", "src/main"];
+        assert_eq!(found, expected.map(Path::new));
+    }
 }

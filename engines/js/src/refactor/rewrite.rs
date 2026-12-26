@@ -5,7 +5,7 @@
 use super::convert::closing;
 use super::fixes::at;
 use super::project::{function_of, name_at};
-use super::scope;
+use super::{promises, scope};
 use super::{Edit, File, Refactoring, Refusal};
 use std::ops::Range;
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags};
@@ -21,6 +21,9 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Vec<Refactoring> {
             Kind::FunctionDeclaration if function.body().is_some() => add("Convert to arrow function", "refactor.rewrite.function.arrow", "arrow", declaration_to_arrow(f, function)),
             Kind::FunctionExpression => add("Convert to arrow function", "refactor.rewrite.function.arrow", "arrow", expression_to_arrow(f, function)),
             _ => {}
+        }
+        if !promises::chains(function).is_empty() {
+            add("Convert to async function", "refactor.rewrite.function.async", "async", promises::convert(f, function));
         }
         if let Some(v) = variable_of(function) {
             add("Convert to function declaration", "refactor.rewrite.function.named", "function", to_declaration(f, function, v));
@@ -66,7 +69,7 @@ fn variable_of(function: P<Node>) -> Option<P<Node>> {
 }
 
 /// What a function takes from the way it is called, which an arrow function does not have.
-fn own_context(function: P<Node>) -> Option<&'static str> {
+pub fn own_context(function: P<Node>) -> Option<&'static str> {
     let mut found = None;
     let mut look = |n: P<Node>| {
         scope::walk(n, &mut |n| {
@@ -120,12 +123,24 @@ fn is_async(function: P<Node>) -> bool {
 
 /// `(a: number): string => {…}` from `function (a: number): string {…}`.
 fn arrow_text(f: &File, function: P<Node>) -> Result<String, Refusal> {
+    match own_context(function) {
+        Some(what) => Err(format!("it uses its own `{what}`")),
+        None => as_arrow(f, function),
+    }
+}
+
+/// The same for a function whose `this` was meant to be the one around it.
+pub fn method_to_arrow(f: &File, function: P<Node>) -> Result<String, Refusal> {
+    match own_context(function) {
+        Some(what) if what != "this" => Err(format!("it uses its own `{what}`")),
+        _ => as_arrow(f, function),
+    }
+}
+
+fn as_arrow(f: &File, function: P<Node>) -> Result<String, Refusal> {
     let what = if function.kind() == Kind::FunctionDeclaration { function.as_function_declaration().asterisk_token() } else { function.as_function_expression().asterisk_token() };
     if what.is_some() {
         return Err("a generator can't be an arrow function".into());
-    }
-    if let Some(what) = own_context(function) {
-        return Err(format!("it uses its own `{what}`"));
     }
     let head = head(f, function)?;
     let mut parts = f.text[head.clone()].trim().to_owned();

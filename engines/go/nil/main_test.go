@@ -180,6 +180,37 @@ func BadClosure() int {
 	return t.N
 }
 
+func GoodLoop(list []*T) int {
+	var last *T
+	for _, t := range list {
+		last = t
+	}
+	return last.N
+}
+
+func BadNever(n int) int {
+	var t *T
+	if n > 3 {
+		return t.N
+	}
+	return 0
+}
+
+func GoodElement(m map[int]*T, n int) int { return m[n].N }
+
+var registered, forgotten *T
+
+func Register(t *T) { registered = t }
+
+func GoodGlobal() int { return registered.N }
+
+func BadGlobal() int { return forgotten.N }
+
+func GoodDropped(n int) int {
+	t, _ := has(n)
+	return t.N
+}
+
 type source interface{ Get() *T }
 
 type none struct{}
@@ -204,9 +235,17 @@ func GoodStub(s source) int { return s.Get().N }
 	found := make(map[string]bool)
 	for line := range strings.Lines(string(out)) {
 		if n, _, ok := strings.Cut(strings.TrimPrefix(line, "m.go:"), ":"); ok && strings.HasPrefix(line, "m.go:") {
-			before := strings.Join(strings.Split(source, "\n")[:number(n)], "\n")
-			name := before[strings.LastIndex(before, "\nfunc ")+6:]
-			found[name[:strings.Index(name, "(")]] = true
+			_, more, _ := strings.Cut(strings.TrimSpace(line), "; the same value is used in line ")
+			for _, n := range append(strings.Split(more, ", "), n) {
+				if n == "" {
+					continue
+				}
+				before := strings.Join(strings.Split(source, "\n")[:number(n)], "\n")
+				name := before[strings.LastIndex(before, "\nfunc ")+6:]
+				if at := strings.Index(name, "("); at > 0 {
+					found[name[:at]] = true
+				}
+			}
 		}
 	}
 	for part := range strings.SplitSeq(source, "\nfunc ") {

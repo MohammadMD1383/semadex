@@ -1,0 +1,71 @@
+[package]
+name = "semadex-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+description = "Python engine of semadex: ty and Ruff in one process, with errors limited to what is certain"
+publish = false
+
+[[bin]]
+name = "semadex-python"
+path = "src/main.rs"
+
+[dependencies]
+# fetch.sh puts the pinned commit of Ruff here, which holds ty too, with ruff.patch applied.
+ruff_db = { path = "ruff/crates/ruff_db", features = ["os", "cache"] }
+ruff_diagnostics = { path = "ruff/crates/ruff_diagnostics" }
+ruff_linter = { path = "ruff/crates/ruff_linter" }
+ruff_notebook = { path = "ruff/crates/ruff_notebook" }
+ruff_python_ast = { path = "ruff/crates/ruff_python_ast" }
+ruff_python_codegen = { path = "ruff/crates/ruff_python_codegen" }
+ruff_python_formatter = { path = "ruff/crates/ruff_python_formatter" }
+ruff_python_index = { path = "ruff/crates/ruff_python_index" }
+ruff_python_parser = { path = "ruff/crates/ruff_python_parser", features = ["stacker"] }
+ruff_python_stdlib = { path = "ruff/crates/ruff_python_stdlib" }
+ruff_python_trivia = { path = "ruff/crates/ruff_python_trivia" }
+ruff_source_file = { path = "ruff/crates/ruff_source_file" }
+ruff_text_size = { path = "ruff/crates/ruff_text_size" }
+ruff_workspace = { path = "ruff/crates/ruff_workspace" }
+ty_ide = { path = "ruff/crates/ty_ide" }
+ty_module_resolver = { path = "ruff/crates/ty_module_resolver" }
+ty_project = { path = "ruff/crates/ty_project", features = ["zstd"] }
+ty_python_core = { path = "ruff/crates/ty_python_core" }
+ty_python_semantic = { path = "ruff/crates/ty_python_semantic" }
+ty_server = { path = "ruff/crates/ty_server" }
+
+anyhow = "1"
+ignore = "0.4"
+libc = "0.2"
+lsp-server = { version = "0.10.0", default-features = false }
+rayon = "1"
+rustc-hash = "2"
+salsa = { version = "0.29.0", default-features = false }
+serde_json = "1"
+similar = "3"
+sha2 = "0.10"
+toml = "1"
+url = "2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tikv-jemallocator = { version = "0.6.0", default-features = false, features = ["background_threads_runtime_support"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# To try things on real projects: nearly as fast, and built in a fraction of the time.
+[profile.try]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+strip = false
+debug = "line-tables-only"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[workspace]
+exclude = ["ruff"]

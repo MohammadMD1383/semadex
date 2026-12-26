@@ -3,7 +3,7 @@
 use base_db::fixture::Fixture;
 use syntax::TextRange;
 
-use crate::Analysis;
+use crate::{Analysis, JavaChange, JavaParameter};
 
 /// The files after the assist `id` on the first place that has the text `selected`; or why not.
 fn after(files: &str, selected: &str, id: &str, name: Option<&str>) -> String {
@@ -15,10 +15,13 @@ fn after(files: &str, selected: &str, id: &str, name: Option<&str>) -> String {
     let text = fixture.vfs.contents(file).unwrap();
     let start = text.find(selected).expect("the selected text is there");
     let range = TextRange::new(start, start + selected.len());
-    let offered = analysis.assists(file, range).unwrap();
+    let offered = analysis.assists(file, range, false).unwrap();
     assert!(offered.iter().any(|a| a.id == id), "offered: {offered:?}");
-    let change = match analysis.resolve_assist(file, range, id, name).unwrap() {
-        Ok(change) => change,
+    let change = match analysis
+        .resolve_assist(file, range, id, name, false)
+        .unwrap()
+    {
+        Ok((change, _)) => change,
         Err(why) => return format!("refused: {why}"),
     };
     applied(&fixture, change)
@@ -322,9 +325,11 @@ val x = 1
             std::path::Path::new("/app/a/Main.kt"),
             path,
             Some(to),
+            false,
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(
         applied(&fixture, change),
         "\
@@ -357,9 +362,11 @@ class Shop(val helper: Helper, val kind: Kind)
             std::path::Path::new("/app/a/Main.kt"),
             path,
             None,
+            false,
         )
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .0;
     let expected = "package a\n\nimport b.Helper\n\n/** Sells. */\nclass Shop(val helper: Helper, val kind: Kind)\n";
     assert_eq!(change.created[0].1, expected);
     assert_eq!(change.edits.len(), 1);
@@ -393,8 +400,8 @@ val x = 1
     let range = TextRange::new(start, start);
     let to = Some(fixture.file("/app/d/Target.kt"));
     let [from, path] = ["/app/a/One.kt", "/app/d/Target.kt"].map(std::path::Path::new);
-    let change = analysis.relocated(file, range, from, path, to);
-    let after = applied(&fixture, change.unwrap().unwrap());
+    let change = analysis.relocated(file, range, from, path, to, false);
+    let after = applied(&fixture, change.unwrap().unwrap().0);
     assert!(after.contains("import a.put\nimport d.put\n"), "{after}");
 }
 
@@ -416,7 +423,11 @@ fn what_an_assignment_writes_is_no_value_and_no_changed_variable() {
     let analysis = Analysis {
         db: fixture.database.clone(),
     };
-    let offered = analysis.assists(fixture.file("/app/a/Main.kt"), TextRange::new(30, 31));
+    let offered = analysis.assists(
+        fixture.file("/app/a/Main.kt"),
+        TextRange::new(30, 31),
+        false,
+    );
     let offered = offered.unwrap();
     assert!(
         offered.iter().all(|a| a.id != "extract.variable"),
@@ -897,4 +908,565 @@ class B : Base() {
         one(&code, "one", "push.down"),
         "refused: line 9 uses it on the class above, not on one below"
     );
+}
+
+#[test]
+fn a_boolean_says_the_opposite_everywhere() {
+    let files = r#"
+//- /app/a/Main.kt
+package a
+interface Door { fun isOpen(): Boolean }
+class Front(var locked: Boolean) : Door {
+    override fun isOpen() = !locked && 1 == 1
+}
+class Back(private val door: Door) : Door {
+    override fun isOpen(): Boolean {
+        if (door.isOpen()) return door.isOpen()
+        listOf(1).forEach { return@forEach }
+        return false
+    }
+}
+//- /app/b/Use.kt
+package b
+import a.*
+fun use(door: Door, front: Front): String {
+    front.locked = !door.isOpen()
+    front.locked = front.locked == true
+    val made = Front(locked = 1 == 2)
+    if (!door.isOpen()) return "${door.isOpen()}"
+    return door.isOpen().toString() + front.locked
+}
+"#;
+    assert_eq!(
+        after(files, "isOpen", "invert", Some("isClosed")),
+        r#"package a
+interface Door { fun isClosed(): Boolean }
+class Front(var locked: Boolean) : Door {
+    override fun isClosed() = !(!locked && 1 == 1)
+}
+class Back(private val door: Door) : Door {
+    override fun isClosed(): Boolean {
+        if (!door.isClosed()) return door.isClosed()
+        listOf(1).forEach { return@forEach }
+        return true
+    }
+}
+package b
+import a.*
+fun use(door: Door, front: Front): String {
+    front.locked = door.isClosed()
+    front.locked = front.locked == true
+    val made = Front(locked = 1 == 2)
+    if (door.isClosed()) return "${!door.isClosed()}"
+    return (!door.isClosed()).toString() + front.locked
+}
+"#
+    );
+    assert_eq!(
+        after(files, "locked", "invert", None),
+        r#"package a
+interface Door { fun isOpen(): Boolean }
+class Front(var notLocked: Boolean) : Door {
+    override fun isOpen() = notLocked && 1 == 1
+}
+class Back(private val door: Door) : Door {
+    override fun isOpen(): Boolean {
+        if (door.isOpen()) return door.isOpen()
+        listOf(1).forEach { return@forEach }
+        return false
+    }
+}
+package b
+import a.*
+fun use(door: Door, front: Front): String {
+    front.notLocked = door.isOpen()
+    front.notLocked = !front.notLocked != true
+    val made = Front(notLocked = 1 != 2)
+    if (!door.isOpen()) return "${door.isOpen()}"
+    return door.isOpen().toString() + !front.notLocked
+}
+"#
+    );
+    let code = "fun f(open: Boolean = true) = \"$open\"\nfun g() = f(open = 1 < 2)\n";
+    assert_eq!(
+        one(code, "open", "invert"),
+        "fun f(notOpen: Boolean = false) = \"${!notOpen}\"\nfun g() = f(notOpen = !(1 < 2))\n"
+    );
+    let code = "class A { val open: Boolean = true }\nfun g(a: A?) = a?.open\n";
+    let why = one(code, "open", "invert");
+    assert!(why.contains("line 3 uses it after `?.`"), "{why}");
+}
+
+#[test]
+fn parameters_become_one_object() {
+    let files = r#"
+//- /app/a/Main.kt
+package a
+/** What is there. */
+open class Shop {
+    class Item
+    open fun find(name: String, from: Int, to: Int = 9, item: Item?): Int = from + to + name.length
+    fun all() = find("a", 1, 2, null) + find("b", find("c", 3, item = null), to = 4, null)
+}
+//- /app/b/Use.kt
+package b
+import a.Shop
+class Small : Shop() {
+    override fun find(name: String, from: Int, to: Int, item: Item?): Int {
+        println("$from")
+        return super.find(name, from - 1, to, item)
+    }
+}
+"#;
+    assert_eq!(
+        after(
+            files,
+            "find",
+            "parameter.object",
+            Some("Range(from, to, item)")
+        ),
+        r#"package a
+data class Range(val from: Int, val to: Int = 9, val item: Shop.Item?)
+
+/** What is there. */
+open class Shop {
+    class Item
+    open fun find(name: String, range: Range): Int = range.from + range.to + name.length
+    fun all() = find("a", Range(1, 2, null)) + find("b", Range(find("c", Range(3, item = null)), 4, null))
+}
+package b
+import a.Shop
+import a.Range
+class Small : Shop() {
+    override fun find(name: String, range: Range): Int {
+        println("${range.from}")
+        return super.find(name, Range(range.from - 1, range.to, range.item))
+    }
+}
+"#
+    );
+    let code = "fun <T> f(a: T, b: Int) = b\n";
+    let why = one(code, "f", "parameter.object");
+    assert!(why.contains("`T` is a type parameter"), "{why}");
+    let code = "fun f(a: Int, b: () -> Int) = b() + a\nfun g() = f(1) { 2 }\n";
+    assert_eq!(
+        one(code, "f", "parameter.object"),
+        "data class FOptions(val a: Int, val b: () -> Int)\n\nfun f(fOptions: FOptions) = fOptions.b() + fOptions.a\nfun g() = f(FOptions(1, { 2 }))\n"
+    );
+}
+
+#[test]
+fn a_type_gets_a_name() {
+    let code = "\
+class Shop {
+    class Item
+    val items: Map<String, List<Item>> = mapOf()
+    fun same(): Map<String, List<Item>>? = items
+}
+";
+    assert_eq!(
+        one(code, "Map<String, List<Item>>", "extract.typealias"),
+        "\
+typealias StringListItemMap = Map<String, List<Shop.Item>>
+
+class Shop {
+    class Item
+    val items: StringListItemMap = mapOf()
+    fun same(): StringListItemMap? = items
+}
+"
+    );
+}
+
+#[test]
+fn a_class_gets_a_superclass() {
+    let code = r#"
+interface Named
+class Store<T>(private val code: Int, val name: String) : Named {
+    private val rows: MutableList<T> = mutableListOf()
+    val half: Int
+        get() = code / 2
+
+    /** All of them. */
+    fun load(key: String): T? {
+        log(key)
+        return rows.first()
+    }
+
+    fun size() = code
+    private fun log(text: String) = println(text)
+    fun total(): Int = size() + rows.size
+}
+"#;
+    assert_eq!(
+        one(code, "Store", "extract.superclass"),
+        r#"
+interface Named
+abstract class BaseStore<T> {
+    protected abstract val code: Int
+    abstract val name: String
+
+    private val rows: MutableList<T> = mutableListOf()
+
+    val half: Int
+        get() = code / 2
+
+    /** All of them. */
+    fun load(key: String): T? {
+        log(key)
+        return rows.first()
+    }
+
+    fun size() = code
+
+    private fun log(text: String) = println(text)
+
+    fun total(): Int = size() + rows.size
+}
+
+class Store<T>(protected override val code: Int, override val name: String) : BaseStore<T>(), Named
+"#
+    );
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    assert_eq!(
+        after(
+            &files,
+            "Store",
+            "extract.superclass",
+            Some("Base(load, abstract size)")
+        ),
+        r#"package a
+
+interface Named
+abstract class Base<T> {
+    abstract fun size(): Int
+
+    protected val rows: MutableList<T> = mutableListOf()
+
+    /** All of them. */
+    fun load(key: String): T? {
+        log(key)
+        return rows.first()
+    }
+
+    private fun log(text: String) = println(text)
+}
+
+class Store<T>(private val code: Int, val name: String) : Base<T>(), Named {
+    val half: Int
+        get() = code / 2
+
+    override fun size() = code
+    fun total(): Int = size() + rows.size
+}
+"#
+    );
+    let code = "open class A\nclass B : A() { fun f() = 1 }\n";
+    let why = one(code, "B", "extract.superclass");
+    assert!(why.contains("extends `A` already"), "{why}");
+    let code = "class B(n: Int) { val twice = n * 2 }\n";
+    let why = one(code, "B", "extract.superclass");
+    assert!(
+        why.contains("uses `n`, which only the constructor"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_property_goes_with_its_accessors() {
+    let code = "\
+open class Base
+class Store(var code: Int) : Base() {
+    /** Half of it. */
+    var half: Int
+        get() = 2
+        set(value) {
+            println(value)
+        }
+
+    fun size() = 1
+}
+";
+    let after = one(code, "half", "pull.up");
+    let expected = "\
+open class Base {
+    /** Half of it. */
+    var half: Int
+        get() = 2
+        set(value) {
+            println(value)
+        }
+}
+class Store(var code: Int) : Base() {
+    fun size() = 1
+}
+";
+    assert_eq!(after, expected);
+    assert_eq!(
+        one(code, "half", "delete"),
+        "open class Base\nclass Store(var code: Int) : Base() {\n    fun size() = 1\n}\n"
+    );
+}
+
+#[test]
+fn a_parameter_is_renamed_where_its_arguments_are_named() {
+    let files = r#"
+//- /app/a/Main.kt
+package a
+fun find(open: Boolean, size: Int = 1) = open
+fun other(open: Boolean) = open
+class Box(open: Boolean) { val shut = open }
+fun use() = find(open = true) || other(open = false)
+//- /app/b/Use.kt
+package b
+import a.*
+fun use(open: Boolean) = find(size = 2, open = open) || other(open = open)
+fun box() = Box(open = true)
+"#;
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let text = fixture.vfs.contents(file).unwrap();
+    let label = text.find("find(open =").unwrap() + "find(".len();
+    let change = analysis.rename(file, label, "shown").unwrap().unwrap();
+    assert_eq!(
+        applied(&fixture, change),
+        r#"package a
+fun find(shown: Boolean, size: Int = 1) = shown
+fun other(open: Boolean) = open
+class Box(open: Boolean) { val shut = open }
+fun use() = find(shown = true) || other(open = false)
+package b
+import a.*
+fun use(open: Boolean) = find(size = 2, shown = open) || other(open = open)
+fun box() = Box(open = true)
+"#
+    );
+    let parameter = text.find("Box(open").unwrap() + "Box(".len();
+    let change = analysis.rename(file, parameter, "shown").unwrap().unwrap();
+    let after = applied(&fixture, change);
+    assert!(after.contains("fun box() = Box(shown = true)"), "{after}");
+}
+
+#[test]
+fn a_member_changes_where_an_object_overrides_it() {
+    let files = r#"
+//- /app/a/Main.kt
+package a
+interface Door { fun isOpen(level: Int): Boolean; val high: Boolean }
+//- /app/b/Use.kt
+package b
+import a.Door
+val door = object : Door {
+    override fun isOpen(level: Int) = level == 1
+    override val high = true
+    fun other() = isOpen(2)
+}
+fun use(): Door {
+    class Local : Door {
+        override fun isOpen(level: Int): Boolean = high
+        override val high = false
+    }
+    return Local()
+}
+"#;
+    let renamed = r#"package a
+interface Door { fun shut(level: Int): Boolean; val high: Boolean }
+package b
+import a.Door
+val door = object : Door {
+    override fun shut(level: Int) = level == 1
+    override val high = true
+    fun other() = shut(2)
+}
+fun use(): Door {
+    class Local : Door {
+        override fun shut(level: Int): Boolean = high
+        override val high = false
+    }
+    return Local()
+}
+"#;
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    for path in ["/app/a/Main.kt", "/app/b/Use.kt"] {
+        let file = fixture.file(path);
+        let text = fixture.vfs.contents(file).unwrap();
+        let at = text.find("isOpen").unwrap();
+        let change = analysis.rename(file, at, "shut").unwrap().unwrap();
+        assert_eq!(applied(&fixture, change), renamed);
+    }
+    let changed = after(
+        files,
+        "isOpen",
+        "signature",
+        Some("name: String = \"a\", level"),
+    );
+    assert_eq!(
+        changed.matches("(name: String, level: Int)").count(),
+        3,
+        "{changed}"
+    );
+    let inverted = after(files, "high", "invert", Some("low"));
+    assert!(inverted.contains("override val low = false"), "{inverted}");
+    assert!(inverted.contains("override val low = true"), "{inverted}");
+    assert!(inverted.contains(": Boolean = !low"), "{inverted}");
+}
+
+#[test]
+fn an_import_stays_for_the_others_of_its_name() {
+    let files = r#"
+//- /app/a/Main.kt
+package a
+fun String.read() = 1
+fun Int.read() = 2
+//- /app/b/Use.kt
+package b
+import a.read
+fun use() = "".read() + 1.read()
+//- /app/c/Use.kt
+package c
+import a.read
+fun use() = 1.read()
+"#;
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let at = fixture.vfs.contents(file).unwrap().find("read").unwrap();
+    let change = analysis.rename(file, at, "load").unwrap().unwrap();
+    assert_eq!(
+        applied(&fixture, change),
+        r#"package a
+fun String.load() = 1
+fun Int.read() = 2
+package b
+import a.read
+import a.load
+fun use() = "".load() + 1.read()
+"#
+    );
+}
+
+/// What the client is told to change in Java code.
+fn in_java(files: &str, at: &str, id: &str, name: Option<&str>) -> Vec<JavaChange> {
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let start = fixture.vfs.contents(file).unwrap().find(at).unwrap();
+    let range = TextRange::new(start, start + at.len());
+    let [from, path] = ["/app/a/Main.kt", name.unwrap_or("")].map(std::path::Path::new);
+    let change = match id {
+        "move" => analysis.relocated(file, range, from, path, None, true),
+        _ => analysis.resolve_assist(file, range, id, name, true),
+    };
+    let all = change.unwrap().unwrap().1;
+    assert!(all.iter().all(|part| part.file == file));
+    all.into_iter().map(|part| part.change).collect()
+}
+
+#[test]
+fn a_client_that_changes_java_is_told_how() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+interface Door {
+    fun isOpen(level: Int, name: String): Boolean
+}
+fun twice(n: Int): Int = n * 2
+private fun hidden(n: Int): Int = n
+//- /app/a/Front.java
+package a;
+class Front implements Door {
+    public boolean isOpen(int level, String name) { return UtilsKt.twice(1) > level; }
+}
+";
+    let signature = |new| in_java(files, "isOpen", "signature", Some(new));
+    let parameter = |name: &str, declared: Option<&str>| JavaParameter {
+        name: name.to_owned(),
+        declared: declared.map(str::to_owned),
+    };
+    let expected = JavaChange::Parameters {
+        old: vec!["level".to_owned(), "name".to_owned()],
+        new: vec![
+            parameter("name", None),
+            parameter("level", Some("long level")),
+            parameter("deep", Some("Integer deep = null")),
+        ],
+        is_overridden: true,
+        has_overloads: false,
+    };
+    assert_eq!(
+        signature("name, level: Long, deep: Int? = null"),
+        [expected]
+    );
+    for new in [
+        "name, level, all: List<Int> = emptyList()",
+        "name, level, n: Int = twice(1)",
+    ] {
+        assert!(
+            matches!(signature(new)[..], [JavaChange::Refused(_)]),
+            "{new}"
+        );
+    }
+    let inverted = JavaChange::Invert {
+        from: "isOpen".to_owned(),
+        to: "isShut".to_owned(),
+    };
+    assert_eq!(
+        in_java(files, "isOpen", "invert", Some("isShut")),
+        [inverted]
+    );
+    let to = |path| in_java(files, "twice", "move", Some(path));
+    assert_eq!(
+        to("/app/a/math.kt"),
+        [JavaChange::Facade("a.MathKt".to_owned())]
+    );
+    assert_eq!(
+        in_java(files, "hidden", "signature", Some("n, m: Int = 1")),
+        []
+    );
+}
+
+#[test]
+fn what_would_not_compile_is_refused() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Box(private val size: Int) {
+    fun total() = size
+    fun put(x: Int) = x
+    fun put(x: Int, y: String) = x
+}
+data class Row(val id: Int)
+fun use(box: Box) = box.total()
+interface Shape { fun area(): Int }
+val square = object : Shape { override fun area() = 1 }
+fun open(x: Shape) = true
+fun open(x: Box) = true
+val both = open(missing())
+";
+    let check = |at, id, name, why: &str| {
+        let after = after(files, at, id, name);
+        assert!(after.contains(why), "{after}");
+    };
+    check("total", "inline", None, "`size`, which is private");
+    let twin = Some("x, y: String = \"\"");
+    check("put", "signature", twin, "line 5 has a `put`");
+    let plain = Some("id, n: Int = 1");
+    check("Row", "signature", plain, "write `val n: Int`");
+    let unsure = "line 13 can be of another `open`";
+    let other = Some("x, n: Int = 1");
+    check("open", "signature", other, unsure);
+    check("open", "invert", None, unsure);
+    let area = "override fun area() = 1";
+    check(area, "delete", None, "it overrides another");
+    check(area, "signature", Some("n: Int = 1"), "it overrides");
 }

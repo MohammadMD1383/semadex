@@ -18,6 +18,7 @@ mod config_file;
 mod doc_comment;
 mod endpoints;
 mod event_markers;
+mod facade;
 mod formatting;
 mod hierarchy;
 mod hierarchy_refactor;

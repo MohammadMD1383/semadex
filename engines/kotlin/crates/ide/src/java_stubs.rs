@@ -171,33 +171,8 @@ impl<'db> Writer<'db> {
         stubs
     }
 
-    /// The class the file's top-level functions are in: `@file:JvmName`'s, or
-    /// `UtilsKt` for `utils.kt`.
     fn facade_name(&self, stem: &str) -> Option<String> {
-        let written = named_children(self.parse.root())
-            .filter(|child| child.kind() == "file_annotation")
-            .find_map(|annotation| {
-                let text = self.parse.text_of(annotation);
-                let rest = text.split_once("JvmName")?.1;
-                let name = rest.split('"').nth(1)?;
-                Some(name.to_owned())
-            });
-        if written.is_some() {
-            return written.filter(|name| is_java_name(name));
-        }
-        let mut name = String::new();
-        for (position, char) in stem.chars().enumerate() {
-            match char {
-                _ if position == 0 && char.is_ascii_digit() => {
-                    name.push('_');
-                    name.push(char);
-                }
-                _ if position == 0 => name.push(char.to_ascii_uppercase()),
-                _ if char.is_alphanumeric() || char == '_' || char == '$' => name.push(char),
-                _ => name.push('_'),
-            }
-        }
-        Some(format!("{name}Kt"))
+        facade_name(&self.parse, stem)
     }
 
     fn location(&self, id: ItemId) -> ItemLocation {
@@ -1885,6 +1860,35 @@ fn starts_with_is(name: &str) -> bool {
     name.strip_prefix("is")
         .and_then(|rest| rest.chars().next())
         .is_some_and(|next| !next.is_ascii_lowercase())
+}
+
+/// The class the top-level functions of a file are in: `@file:JvmName`'s, or `UtilsKt` for
+/// `utils.kt`.
+pub(crate) fn facade_name(parse: &Parse, stem: &str) -> Option<String> {
+    let written = named_children(parse.root())
+        .filter(|child| child.kind() == "file_annotation")
+        .find_map(|annotation| {
+            let text = parse.text_of(annotation);
+            let rest = text.split_once("JvmName")?.1;
+            let name = rest.split('"').nth(1)?;
+            Some(name.to_owned())
+        });
+    if written.is_some() {
+        return written.filter(|name| is_java_name(name));
+    }
+    let mut name = String::new();
+    for (position, char) in stem.chars().enumerate() {
+        match char {
+            _ if position == 0 && char.is_ascii_digit() => {
+                name.push('_');
+                name.push(char);
+            }
+            _ if position == 0 => name.push(char.to_ascii_uppercase()),
+            _ if char.is_alphanumeric() || char == '_' || char == '$' => name.push(char),
+            _ => name.push('_'),
+        }
+    }
+    Some(format!("{name}Kt"))
 }
 
 fn getter_name(property: &str) -> String {

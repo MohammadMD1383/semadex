@@ -1,0 +1,899 @@
+//! Talks to the built engine the way the core does.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{Value, json};
+
+struct Engine {
+    child: Child,
+    to: ChildStdin,
+    from: BufReader<ChildStdout>,
+    root: PathBuf,
+    next: u64,
+}
+
+impl Engine {
+    /// Starts in a new project with these files.
+    fn new(name: &str, files: &[(&str, &str)]) -> Engine {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_semadex-python"))
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let mut e = Engine { child, to, from, root, next: 0 };
+        let uri = e.uri("");
+        e.ask("initialize", json!({"processId": null, "clientInfo": {"name": "semadex"}, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
+            "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"]}}, "window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
+                "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": []}}, "dataSupport": true, "resolveSupport": {"properties": ["edit"]}}, "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
+        e.send(json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+        e
+    }
+
+    fn uri(&self, path: &str) -> String {
+        format!("file://{}", self.root.join(path).display()).trim_end_matches('/').to_owned()
+    }
+
+    fn send(&mut self, v: Value) {
+        let s = v.to_string();
+        write!(self.to, "Content-Length: {}\r\n\r\n{s}", s.len()).unwrap();
+        self.to.flush().unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.try_ask(method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    fn try_ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next += 1;
+        let id = self.next;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(self.from.read_line(&mut line).unwrap(), 0, "the engine stopped");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            self.from.read_exact(&mut body).unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            if v["id"] == json!(id) && v.get("method").is_none() {
+                return match v["error"]["message"].as_str() {
+                    Some(e) => Err(e.to_owned()),
+                    None => Ok(v["result"].clone()),
+                };
+            }
+            // The engine asks for settings and for progress tokens.
+            if v.get("method").is_some() && v.get("id").is_some() {
+                let n = v["params"]["items"].as_array().map_or(0, Vec::len);
+                let result = if v["method"] == "workspace/configuration" { json!(vec![Value::Null; n]) } else { Value::Null };
+                self.send(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}));
+            }
+        }
+    }
+
+    fn open(&mut self, path: &str) {
+        let text = std::fs::read_to_string(self.root.join(path)).unwrap();
+        let uri = self.uri(path);
+        self.send(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": text}}}));
+    }
+
+    /// Changes a file on disk and says so.
+    fn change(&mut self, path: &str, text: &str) {
+        std::fs::write(self.root.join(path), text).unwrap();
+        let uri = self.uri(path);
+        self.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": [{"uri": uri, "type": 2}]}}));
+    }
+
+
+
+    /// Problems of these files as `path:line: message`, of one severity.
+    fn found(&mut self, files: &[&str], severity: u64) -> Vec<String> {
+        let uris: Vec<String> = files.iter().map(|f| self.uri(f)).collect();
+        let r = self.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": uris}));
+        let root = self.uri("") + "/";
+        let mut out: Vec<String> = Vec::new();
+        for f in r["items"].as_array().unwrap() {
+            let path = f["uri"].as_str().unwrap().trim_start_matches(&root);
+            out.extend(lines(&f["items"], severity).iter().map(|l| format!("{path}:{l}")));
+        }
+        out.sort();
+        out
+    }
+
+    /// Asks about the place before which `|` stands in `text`, in a file with that text.
+    fn at(&mut self, method: &str, path: &str, text: &str) -> Value {
+        let before = &text[..text.find('|').expect("a place")];
+        let (line, character) = (before.matches('\n').count(), before.rsplit('\n').next().unwrap().len());
+        std::fs::write(self.root.join(path), text.replacen('|', "", 1)).unwrap();
+        self.open(path);
+        let uri = self.uri(path);
+        self.ask(method, json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}, "context": {"includeDeclaration": true}, "newName": "renamed"}))
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn lines(items: &Value, severity: u64) -> Vec<String> {
+    let list = items.as_array().unwrap().iter().filter(|d| d["severity"] == json!(severity));
+    list.map(|d| format!("{}: {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["message"].as_str().unwrap())).collect()
+}
+
+fn text_of(v: &Value) -> String {
+    v["contents"]["value"].as_str().unwrap_or("").to_owned()
+}
+
+/// Edits of a file, applied to it.
+fn applied(e: &Engine, path: &str, edit: &Value) -> String {
+    let mut text = std::fs::read_to_string(e.root.join(path)).unwrap();
+    let uri = e.uri(path);
+    let edits = match &edit["changes"][&uri] {
+        Value::Null => {
+            let all = edit["documentChanges"].as_array().unwrap();
+            all.iter().find(|c| c["textDocument"]["uri"] == json!(uri)).unwrap_or_else(|| panic!("no change in {path}: {edit}"))["edits"].clone()
+        }
+        e => e.clone(),
+    };
+    let offset = |text: &str, p: &Value| {
+        let start: usize = text.split_inclusive('\n').take(p["line"].as_u64().unwrap() as usize).map(str::len).sum();
+        start + p["character"].as_u64().unwrap() as usize
+    };
+    let mut edits: Vec<Value> = edits.as_array().unwrap().clone();
+    edits.sort_by_key(|x| std::cmp::Reverse(offset(&text, &x["range"]["start"])));
+    for x in edits {
+        let (from, to) = (offset(&text, &x["range"]["start"]), offset(&text, &x["range"]["end"]));
+        text.replace_range(from..to, x["newText"].as_str().unwrap());
+    }
+    text
+}
+
+const PROJECT: &str = "[project]\nname = \"shop\"\nversion = \"1\"\nrequires-python = \">=3.11\"\n";
+const CART: &str = "class Item:\n    def __init__(self, name: str, price: float = 1.0) -> None:\n        self.name = name\n        self.price = price\n\n
+class Cart:\n    \"\"\"What someone buys, by snake_case.\"\"\"\n\n    def __init__(self) -> None:\n        self.items: list[Item] = []\n
+    def add(self, item: Item) -> None:\n        self.items.append(item)\n
+    def total(self) -> float:\n        return sum(i.price for i in self.items)\n";
+
+#[test]
+fn what_fails_in_python_is_an_error() {
+    let code = "\
+from abc import ABC, abstractmethod
+import typing, os
+import nowhere
+from cart import Cart, Basket
+from collections import dictdefault
+
+Cart().add()
+Cart().add(1, 2)
+Cart().totl()
+os.pathh
+typing.Anyy
+undefined
+os.fspath()
+Cart(size=1)
+class Shape(ABC):
+    @abstractmethod
+    def area(self): ...
+Shape()
+";
+    let mut e = Engine::new("errors", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", code)]);
+    let found = e.found(&["a.py", "cart.py"], 1);
+    let lines: Vec<u32> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
+    let mut sorted = lines.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 18], "{found:#?}");
+}
+
+#[test]
+fn what_only_contradicts_types_is_a_warning() {
+    let code = "from __future__ import annotations\n\nfrom cart import Cart\n\nx: int = \"a\"\nCart().add(\"a\")\n\ndef f(a: Undefined) -> int:\n    return \"a\"\n";
+    // Nobody checks types there, so what is only guessed is an info.
+    let guess = "from cart import Cart\n\ndef f(cart):\n    c = Cart() if cart else None\n    return c.total()\n";
+    let mut e = Engine::new("warnings", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", code), ("b.py", guess)]);
+    assert_eq!(e.found(&["a.py"], 1), [""; 0]);
+    let found = e.found(&["a.py"], 2);
+    assert_eq!(e.found(&["b.py"], 2), [""; 0]);
+    assert_eq!(e.found(&["b.py"], 3).len(), 1);
+    for line in [5, 6, 8, 9] {
+        assert!(found.iter().any(|f| f.starts_with(&format!("a.py:{line}:"))), "{line}: {found:#?}");
+    }
+}
+
+/// Each of these was called an error once, in the project named.
+#[test]
+fn what_well_known_projects_write_is_right() {
+    let cases: &[(&str, &str)] = &[
+        // Flask, Django: a test writes the module first.
+        ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
+        // pytest
+        ("raises.py", "import pytest\n\ndef f(a): ...\n\ndef test_a():\n    with pytest.raises(TypeError):\n        f()\n    try:\n        f()\n    except TypeError:\n        pass\n"),
+        // Django: folders that Python can't name.
+        ("migrations/0001_first.py", "from ..models import Thing\nfrom . import helper\n"),
+        ("migrations/helper.py", ""),
+        ("models.py", "class Thing: ...\n"),
+        // SQLAlchemy: a second definition that type checkers don't see.
+        ("twice.py", "from typing import TYPE_CHECKING\n\ndef and_(first, *more): ...\n\nif not TYPE_CHECKING:\n    def and_(*all): ...\n"),
+        ("uses_twice.py", "from twice import and_\n\nand_()\n"),
+        // SQLAlchemy: `__new__` gives an object of another class.
+        ("made.py", "class Base:\n    def __init__(self, for_update=False): ...\n\nclass Default(Base):\n    def __new__(cls, arg, for_update=False):\n        return object.__new__(Other)\n\nclass Other(Default):\n    def __init__(self, arg, for_update=False): ...\n\nDefault(1, for_update=True)\n"),
+        // Django: private parts of the standard library, which stubs leave out.
+        ("private.py", "import unittest\n\nclass R(unittest.TextTestResult):\n    def show(self):\n        self._restoreStdout()\n"),
+        // Django: mixins.
+        ("mixin.py", "from somewhere import View\n\nclass Titled:\n    def head(self):\n        return self.get_title()\n\nclass Page(Titled, View): ...\n"),
+        // A method given a new meaning below.
+        ("static.py", "class A:\n    def f(a): ...\n    f = staticmethod(f)\n\nA().f(1)\n"),
+        // sympy, NumPy: names from `globals()`.
+        ("globals.py", "for n in (\"a\", \"b\"):\n    globals()[n] = 1\nprint(a, b)\n"),
+        // attrs without annotations.
+        ("attrs_.py", "import attr\n\n@attr.s(auto_detect=True)\nclass A:\n    x = attr.ib()\n\nA(1)\n"),
+        ("optional.py", "try:\n    import tomli\nexcept ImportError:\n    tomli = None\n"),
+        // Python 3.14 evaluates them later, and the test runs only there.
+        ("later.py", "import unittest\n\nclass T(unittest.TestCase):\n    @unittest.skipUnless(False, \"3.14\")\n    def test_a(self):\n        def f(a: SomeType): ...\n"),
+        ("local.py", "def f():\n    x: Later = 1\n    return x\n"),
+        ("lazy.py", "import sys\n\ndef __getattr__(name): ...\n"),
+        ("uses_lazy.py", "import lazy\nfrom lazy import anything\n\nlazy.something\n"),
+        ("set.py", "class A:\n    def __init__(self, **k):\n        for n, v in k.items():\n            setattr(self, n, v)\n\n    def f(self):\n        return self.width\n"),
+        ("docs/conf.py", "if tags.has(\"html\"):\n    pass\n"),
+        ("doctest_.py", "class M:\n    def __call__(self, *a): ...\n\ndef f(a, b): ...\n\nf = M()\nf(1)\n"),
+    ];
+    let mut files = vec![("pyproject.toml", "[project]\nname = \"a\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"pytest\", \"attrs\", \"somewhere\"]\n")];
+    files.extend(cases);
+    let mut e = Engine::new("right", &files);
+    let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    assert_eq!(e.found(&names, 1), [""; 0]);
+}
+
+#[test]
+fn a_rule_that_the_project_sets_to_error_is_one() {
+    let config = format!("{PROJECT}\n[tool.ty.rules]\ninvalid-assignment = \"error\"\n");
+    let mut e = Engine::new("configured", &[("pyproject.toml", &config), ("a.py", "x: int = \"a\"\n")]);
+    assert_eq!(e.found(&["a.py"], 1).len(), 1);
+}
+
+#[test]
+fn changes_on_disk_are_seen_and_the_rest_is_unchanged() {
+    let mut e = Engine::new("changes", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", "from cart import Cart\n\nCart().total()\n"), ("b.py", "")]);
+    let uris = [e.uri("a.py"), e.uri("b.py")];
+    let all = e.ask("workspace/diagnostic", json!({"previousResultIds": [], "files": uris}));
+    let previous: Vec<Value> = all["items"].as_array().unwrap().iter().map(|i| json!({"uri": i["uri"], "value": i["resultId"]})).collect();
+    e.change("cart.py", &CART.replace("def total", "def sum"));
+    let now = e.ask("workspace/diagnostic", json!({"previousResultIds": previous, "files": uris}));
+    let kind = |f: &str| now["items"].as_array().unwrap().iter().find(|i| i["uri"].as_str().unwrap().ends_with(f)).unwrap()["kind"].clone();
+    assert_eq!((kind("a.py"), kind("b.py")), (json!("full"), json!("unchanged")));
+    assert!(e.found(&["a.py"], 1)[0].contains("no attribute `total`"));
+}
+
+#[test]
+fn symbols_are_found_by_parts_of_their_name() {
+    let mut e = Engine::new("symbols", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", "class ShoppingCartView: ...\n")]);
+    let mut names = |q: &str| {
+        let r = e.ask("workspace/symbol", json!({"query": q}));
+        r.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert!(names("Cart").contains(&"Cart".to_owned()));
+    assert!(names("CartView").contains(&"ShoppingCartView".to_owned()));
+    assert!(names("OrderedDict").contains(&"OrderedDict".to_owned()));
+    let uri = e.uri("cart.py");
+    let outline = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+    let members: Vec<&str> = outline[1]["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(members, ["__init__", "items", "add", "total"]);
+    assert_eq!(outline[1]["children"][2]["detail"], "(self, item: Item) -> None");
+}
+
+#[test]
+fn members_documentation_and_implementations() {
+    let mut e = Engine::new("asks", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("b.py", "from cart import Cart\n\nclass Big(Cart):\n    def total(self): return 0\n")]);
+    let r = e.at("textDocument/completion", "a.py", "from cart import Cart\nc = Cart()\nc.|\n");
+    let mut items: Vec<(String, String)> = Vec::new();
+    for i in r["items"].as_array().unwrap() {
+        items.push((i["label"].as_str().unwrap().into(), i["detail"].as_str().unwrap_or("").into()));
+    }
+    items.sort();
+    let expected = [("add", "(item: Item) -> None"), ("items", "list[Item]"), ("total", "() -> float")];
+    assert_eq!(items, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    let about = text_of(&e.at("textDocument/hover", "d.py", "from cart import Cart\nCa|rt()\n"));
+    assert!(about.contains("by snake_case."), "{about}");
+    let sub = e.at("textDocument/implementation", "c.py", "from cart import Ca|rt\n");
+    assert_eq!(sub.as_array().unwrap().len(), 1, "{sub}");
+    assert!(sub[0]["uri"].as_str().unwrap().ends_with("b.py"));
+}
+
+fn renamed(name: &str, files: &[(&str, &str)], to: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let (path, marked) = files.iter().find(|(_, t)| t.contains('|')).unwrap();
+    let mut plain: Vec<(&str, String)> = files.iter().map(|(p, t)| (*p, if p == path { t.replacen('|', "", 1) } else { t.to_string() })).collect();
+    plain.push(("pyproject.toml", PROJECT.to_string()));
+    let mut e = Engine::new(name, &plain.iter().map(|(p, t)| (*p, t.as_str())).collect::<Vec<_>>());
+    let before = &marked[..marked.find('|').unwrap()];
+    let at = json!({"line": before.matches('\n').count(), "character": before.len() - before.rfind('\n').map_or(0, |i| i + 1)});
+    let edit = e.try_ask("textDocument/rename", json!({"textDocument": {"uri": e.uri(path)}, "position": at, "newName": to}))?;
+    Ok(changed(&e, &edit))
+}
+
+#[test]
+fn a_rename_follows_overrides_strings_and_docstrings() {
+    let a = "class A:\n    \"\"\"Has :meth:`go` and `A.go`.\"\"\"\n    def |go(self, size=1): return size\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nclass C(B): ...\n\nclass Mix:\n    def go(self): ...\n\nclass D(Mix, C):\n    go = None\n";
+    let b = "from unittest import mock\nfrom a import A, D\n\nD().go, getattr(A(), \"go\"), getattr(3, \"go\")\nmock.patch(\"a.A.go\"), mock.patch.object(A, \"go\")\n";
+    let now = renamed("n1", &[("a.py", a), ("b.py", b)], "run").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("go", "run"));
+    assert_eq!(now["b.py"], b.replace("go", "run").replace("getattr(3, \"run\")", "getattr(3, \"go\")"));
+    let a = "class A:\n    def go(self, |size=1):\n        \"\"\":param size: the size\"\"\"\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nB().go(size=1)\n";
+    let now = renamed("n2", &[("a.py", a)], "width").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width").replace("the width", "the size"));
+    let a = "from functools import partial\n\ndef f(|size): ...\n\ndef g(size): ...\n\npartial(f, size=1), partial(g, size=1)\n";
+    let now = renamed("n12", &[("a.py", a)], "width").unwrap();
+    assert_eq!(now["a.py"], "from functools import partial\n\ndef f(width): ...\n\ndef g(size): ...\n\npartial(f, width=1), partial(g, size=1)\n");
+}
+
+#[test]
+fn a_rename_knows_how_fields_are_reached() {
+    let a = "from dataclasses import dataclass, replace\n\n@dataclass\nclass P:\n    |x: int\n\nreplace(P(x=1), x=2)\nmatch P(1):\n    case P(x=1): pass\n";
+    assert_eq!(renamed("n3", &[("a.py", a)], "left").unwrap()["a.py"], a.replace('|', "").replace("x:", "left:").replace("x=", "left="));
+    let a = "import enum\n\nclass E(enum.Enum):\n    |A = 1\n\nE.A, E[\"A\"]\n";
+    assert_eq!(renamed("n4", &[("a.py", a)], "B").unwrap()["a.py"], a.replace('|', "").replace('A', "B"));
+    let a = "class A:\n    __slots__ = __match_args__ = (\"x\",)\n    def __init__(self): self.|x = 1\n";
+    assert_eq!(renamed("n5", &[("a.py", a)], "y").unwrap()["a.py"], a.replace('|', "").replace("\"x\"", "\"y\"").replace(".x", ".y"));
+}
+
+#[test]
+fn a_rename_follows_fixtures() {
+    let c = "import pytest\n\n@pytest.fixture\ndef |client(): return 1\n\n@pytest.fixture\ndef app(client): return client\n";
+    let t = "import pytest\n\ndef test_a(client): assert client\n\n@pytest.mark.usefixtures(\"client\")\ndef test_b(request): request.getfixturevalue(\"client\")\n";
+    let own = "\n@pytest.mark.parametrize(\"client, n\", [(1, 2)])\ndef test_c(client, n): assert client\n";
+    let now = renamed("n6", &[("conftest.py", c), ("test_a.py", &format!("{t}{own}"))], "browser").unwrap();
+    assert_eq!(now["conftest.py"], c.replace('|', "").replace("client", "browser"));
+    assert_eq!(now["test_a.py"], format!("{}{own}", t.replace("client", "browser")));
+    let now = renamed("n7", &[("test_a.py", "import pytest\n\n@pytest.mark.parametrize(\"a, n\", [(1, 2)])\ndef test_c(a, |n): assert n\n")], "m").unwrap();
+    assert_eq!(now["test_a.py"], "import pytest\n\n@pytest.mark.parametrize(\"a, m\", [(1, 2)])\ndef test_c(a, m): assert m\n");
+}
+
+#[test]
+fn a_rename_follows_exports_and_stubs() {
+    let files = [("a.py", "def |f(): ...\n"), ("p/__init__.py", "from a import f as f, f as k\n"), ("p/b.py", "from . import f\nimport p\nf(), p.f(), p.k()\n")];
+    let now = renamed("n8", &files, "g").unwrap();
+    assert_eq!(now["p/__init__.py"], "from a import g as g, g as k\n");
+    assert_eq!(now["p/b.py"], "from . import g\nimport p\ng(), p.g(), p.k()\n");
+    let a = "def make(x):\n    if x:\n        def |f(): return f.a\n    else:\n        def f(): return 1\n    f = str(f)\n    return f\n";
+    assert_eq!(renamed("n10", &[("a.py", a)], "g").unwrap()["a.py"], "def make(x):\n    if x:\n        def g(): return g.a\n    else:\n        def g(): return 1\n    g = str(g)\n    return g\n");
+    let said = renamed("n11", &[("a.py", "try:\n    import json\nexcept ImportError:\n    |json = None\n")], "g").unwrap_err();
+    assert_eq!(said, "this can't be renamed");
+    let now = renamed("n9", &[("a.pyi", "def |f() -> int: ...\n"), ("a.py", "def f(): return 1\n\nf()\n")], "g").unwrap();
+    assert_eq!((now["a.pyi"].as_str(), now["a.py"].as_str()), ("def g() -> int: ...\n", "def g(): return 1\n\ng()\n"));
+}
+
+#[test]
+fn a_rename_is_refused_where_the_name_is_taken() {
+    let refused = |n: &str, code: &str, to: &str, why: &str| {
+        let said = renamed(n, &[("a.py", code)], to).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    };
+    refused("r1", "|COUNT = 1\n\ndef g():\n    count = 2\n    return COUNT + count\n", "count", "a.py:4: `count` is something else");
+    refused("r2", "|COUNT = 1\n\ndef f(): return COUNT + len(\"\")\n", "len", "a.py:3: `len` means something else");
+    refused("r3", "class A:\n    def |f(self): ...\n\nclass B(A):\n    g = 1\n", "g", "a.py:5: `B` has a `g` already");
+    refused("r4", "import json\n\nclass E(json.JSONEncoder):\n    def |default(self, o): ...\n", "x", "is not part of the project");
+    refused("r5", "def |f(): ...\n", "class", "is not a name");
+    refused("r6", "def f(|a, **kw): ...\n\nf(a=1, b=2)\n", "b", "a.py:3: `b` is passed there already");
+    refused("r7", "class A:\n    def |_f(self): ...\n\nA()._f()\n", "__f", "a.py:4: `__f` can't be reached");
+}
+
+#[test]
+fn a_rename_changes_every_file() {
+    let mut e = Engine::new("rename", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("shop/__init__.py", ""), ("shop/one.py", "import cart\n\ncart.Cart().total()\n")]);
+    let edit = e.at("textDocument/rename", "a.py", "from cart import Cart\n\nCart().to|tal()\n");
+    assert!(applied(&e, "cart.py", &edit).contains("def renamed(self)"));
+    assert!(applied(&e, "shop/one.py", &edit).contains("Cart().renamed()"));
+    // A module with another name takes its imports along.
+    let files = json!([{"oldUri": e.uri("cart.py"), "newUri": e.uri("basket.py")}]);
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": files}));
+    assert!(applied(&e, "a.py", &edit).contains("from basket import Cart"), "{edit}");
+    assert!(applied(&e, "shop/one.py", &edit).contains("import basket\n\nbasket.Cart()"), "{edit}");
+}
+
+/// Every file after the first refactoring whose title contains `title`, at the place of `|`.
+fn refactored(name: &str, files: &[(&str, &str)], title: &str, new_name: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let (path, marked) = files.iter().find(|(_, t)| t.contains('|')).unwrap();
+    let plain: Vec<(&str, String)> = files.iter().map(|(p, t)| (*p, if p == path { t.replace('|', "") } else { t.to_string() })).collect();
+    let plain: Vec<(&str, &str)> = plain.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let mut e = Engine::new(name, &plain);
+    let place = |at: usize| {
+        let before = &marked[..at].replace('|', "");
+        json!({"line": before.matches('\n').count(), "character": before.len() - before.rfind('\n').map_or(0, |i| i + 1)})
+    };
+    let (start, end) = (place(marked.find('|').unwrap()), place(marked.rfind('|').unwrap()));
+    let uri = e.uri(path);
+    let all = e.try_ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": start, "end": end}, "context": {"diagnostics": []}}))?;
+    let mut action = all.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().contains(title)).ok_or_else(|| format!("only offered: {all:#}"))?.clone();
+    if let Some(why) = action["disabled"]["reason"].as_str() {
+        return Err(why.to_string());
+    }
+    if !new_name.is_empty() {
+        action["data"]["newName"] = json!(new_name);
+    }
+    let edit = e.try_ask("codeAction/resolve", action)?["edit"].clone();
+    Ok(changed(&e, &edit))
+}
+
+fn changed(e: &Engine, edit: &Value) -> std::collections::BTreeMap<String, String> {
+    let root = e.uri("") + "/";
+    let mut out = std::collections::BTreeMap::new();
+    for c in edit["documentChanges"].as_array().into_iter().flatten() {
+        let uri = c["textDocument"]["uri"].as_str().or(c["uri"].as_str()).unwrap();
+        let path = uri.trim_start_matches(&root);
+        let text = match c["kind"] == "create" {
+            true => String::new(),
+            // A new file has one edit.
+            false if out.contains_key(path) => c["edits"][0]["newText"].as_str().unwrap().to_string(),
+            false => applied(e, path, edit),
+        };
+        out.insert(path.to_owned(), text);
+    }
+    out
+}
+
+fn assert_files(now: &std::collections::BTreeMap<String, String>, expected: &[(&str, &str)]) {
+    for (path, text) in expected {
+        let found = now.get(*path).map_or("(not changed)", String::as_str);
+        assert_eq!(found, *text, "{path} is now:\n{found}\n");
+    }
+    assert_eq!(now.len(), expected.len(), "{now:#?}");
+}
+
+#[test]
+fn a_class_moves_to_a_new_module() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("shop/__init__.py", "from .cart import Cart\n"),
+        ("shop/tax.py", "RATE = 0.2\n"),
+        ("shop/cart.py", "\"\"\"Carts.\"\"\"\n\nfrom __future__ import annotations\n\nimport json\nimport os\nfrom typing import TYPE_CHECKING\n\nfrom .tax import RATE\n\nif TYPE_CHECKING:\n    from decimal import Decimal\n\nLIMIT = 3\n\n\n# Holds things.\nclass |Cart:\n    total: Decimal\n\n    def dump(self) -> str:\n        from . import tax\n        return json.dumps([RATE, LIMIT, tax.RATE])\n\n\ndef where():\n    return os.getcwd()\n"),
+        ("use.py", "from shop.cart import LIMIT, Cart\nimport shop.cart\n\nshop.cart.Cart, Cart, LIMIT\n"),
+        ("test_it.py", "from unittest import mock\n\n@mock.patch(\"shop.cart.Cart\")\ndef test_a(m): ...\n"),
+    ];
+    let now = refactored("move_class", &files, "Move `Cart`", "shop/core/basket.py").unwrap();
+    assert_files(&now, &[
+        ("shop/__init__.py", "from .core.basket import Cart\n"),
+        ("shop/cart.py", "\"\"\"Carts.\"\"\"\n\nfrom __future__ import annotations\n\nimport os\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    pass\n\nLIMIT = 3\n\n\ndef where():\n    return os.getcwd()\n"),
+        ("shop/core/__init__.py", ""),
+        ("shop/core/basket.py", "from __future__ import annotations\n\nimport json\nfrom typing import TYPE_CHECKING\n\nfrom ..cart import LIMIT\nfrom ..tax import RATE\n\nif TYPE_CHECKING:\n    from decimal import Decimal\n\n\n# Holds things.\nclass Cart:\n    total: Decimal\n\n    def dump(self) -> str:\n        from .. import tax\n        return json.dumps([RATE, LIMIT, tax.RATE])\n"),
+        ("test_it.py", "from unittest import mock\n\n@mock.patch(\"shop.core.basket.Cart\")\ndef test_a(m): ...\n"),
+        ("use.py", "from shop.cart import LIMIT\nfrom shop.core.basket import Cart\nimport shop.cart\nimport shop.core.basket\n\nshop.core.basket.Cart, Cart, LIMIT\n"),
+    ]);
+}
+
+#[test]
+fn a_function_moves_to_a_module_that_uses_it() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("a.py", "import re\n\n\ndef |clean(s):\n    return re.sub(\" \", \"\", s)\n\n\ndef other():\n    return clean(\"x\")\n"),
+        ("b.py", "import a\nfrom a import clean, other\n\nWORDS = [clean(\"a b\")]\n\n\ndef more():\n    return a.clean(\"c\"), other()\n"),
+    ];
+    let why = refactored("move_into", &files, "Move `clean`", "b.py").unwrap_err();
+    assert!(why.contains("circular import"), "{why}");
+    let files = [files[0], (files[1].0, &files[1].1.replace("return clean(\"x\")", "return 1")), files[2]];
+    let now = refactored("move_into2", &files, "Move `clean`", "b").unwrap();
+    assert_files(&now, &[
+        ("a.py", "def other():\n    return 1\n"),
+        ("b.py", "import re\n\nimport a\nfrom a import other\n\n\ndef clean(s):\n    return re.sub(\" \", \"\", s)\n\n\nWORDS = [clean(\"a b\")]\n\n\ndef more():\n    return clean(\"c\"), other()\n"),
+    ]);
+}
+
+#[test]
+fn a_move_of_code_that_would_change_is_refused() {
+    let refused = |name: &str, a: &str, b: &str| refactored(name, &[("pyproject.toml", PROJECT), ("a.py", a), ("b.py", b)], "Move ", "b.py").unwrap_err();
+    let why = refused("m1", "n = 0\n\ndef |f():\n    global n\n    n += 1\n", "");
+    assert!(why.contains("a.py:4") && why.contains("`n`"), "{why}");
+    let why = refused("m2", "def |f(): ...\n", "f = 1\n");
+    assert!(why.contains("b.py:1 has a `f` already"), "{why}");
+    let why = refused("m3", "import json as j\n\ndef |f(): return j\n", "j = 1\n");
+    assert!(why.contains("b.py:1 means something else by `j`"), "{why}");
+    let why = refused("m4", "from os import *\n\ndef |f(): return getcwd()\n", "");
+    assert!(why.contains("`getcwd` may come from"), "{why}");
+}
+
+/// Every file that a move changes, afterwards.
+fn moved(name: &str, files: &[(&str, &str)], from: &str, to: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut e = Engine::new(name, files);
+    let pair = json!([{"oldUri": e.uri(from), "newUri": e.uri(to)}]);
+    let edit = e.try_ask("workspace/willRenameFiles", json!({"files": pair}))?;
+    Ok(changed(&e, &edit))
+}
+
+#[test]
+fn a_module_moves_to_another_package() {
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"shop\"\nversion = \"1\"\n[project.scripts]\nshop = \"shop.cart:main\"\n"),
+        ("shop/__init__.py", "from .cart import Cart\nfrom . import cart, tax\n"),
+        ("shop/tax.py", "RATE = 0.2\n"),
+        ("shop/cart.py", "from . import tax\nfrom .tax import RATE\n\nclass Cart: ...\n\ndef main():\n    return tax.RATE\n"),
+        ("use.py", "import shop.cart\nimport shop.tax\n\nc = shop.cart.Cart()\nr = shop.tax.RATE\n"),
+        ("alias.py", "import shop.cart as k\nfrom shop import cart as c, tax\n\nk.Cart, c.Cart, tax.RATE\n"),
+        ("inner.py", "def f():\n    from shop import cart\n    return cart.Cart()\n"),
+        ("test_it.py", "from unittest import mock\n\nimport shop\n\n@mock.patch(\"shop.cart.Cart\")\ndef test_a(m):\n    shop.cart.main()\n"),
+    ];
+    let now = moved("move", &files, "shop/cart.py", "shop/core/basket.py").unwrap();
+    let expected = [
+        ("alias.py", "import shop.core.basket as k\nfrom shop import tax\nfrom shop.core import basket as c\n\nk.Cart, c.Cart, tax.RATE\n"),
+        ("inner.py", "def f():\n    from shop.core import basket\n    return basket.Cart()\n"),
+        ("pyproject.toml", "[project]\nname = \"shop\"\nversion = \"1\"\n[project.scripts]\nshop = \"shop.core.basket:main\"\n"),
+        ("shop/__init__.py", "from .core.basket import Cart\nfrom . import tax\nfrom .core import basket as cart\n"),
+        ("shop/cart.py", "from .. import tax\nfrom ..tax import RATE\n\nclass Cart: ...\n\ndef main():\n    return tax.RATE\n"),
+        ("shop/core/__init__.py", ""),
+        ("test_it.py", "from unittest import mock\n\nimport shop\nimport shop.core.basket\n\n@mock.patch(\"shop.core.basket.Cart\")\ndef test_a(m):\n    shop.core.basket.main()\n"),
+        ("use.py", "import shop.core.basket\nimport shop.tax\n\nc = shop.core.basket.Cart()\nr = shop.tax.RATE\n"),
+    ];
+    for (path, text) in expected {
+        assert_eq!(now.get(path).map(String::as_str), Some(text), "{path}");
+    }
+    assert_eq!(now.len(), expected.len(), "{now:#?}");
+}
+
+#[test]
+fn a_folder_moves_and_a_module_becomes_a_package() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("app/__init__.py", ""),
+        ("app/net/__init__.py", "from .http import get\n"),
+        ("app/net/http.py", "from ..log import say\nfrom . import tls\n\ndef get(): say(tls)\n"),
+        ("app/net/tls.py", ""),
+        ("app/log.py", "from .net import http\n\ndef say(x): http\n"),
+        ("main.py", "import app.net.http\nfrom app.net import get\nfrom app import net\n\napp.net.http.get(), net.http, app.log\n"),
+    ];
+    let now = moved("folder", &files, "app/net", "lib/web").unwrap();
+    assert_eq!(now["app/net/http.py"], "from app.log import say\nfrom . import tls\n\ndef get(): say(tls)\n");
+    assert_eq!(now["app/log.py"], "from lib.web import http\n\ndef say(x): http\n");
+    assert_eq!(now["main.py"], "import lib.web.http\nfrom lib.web import get\nfrom lib import web\nimport app\n\nlib.web.http.get(), web.http, app.log\n");
+    assert_eq!(now["lib/__init__.py"], "");
+    let now = moved("package", &files, "app/log.py", "app/log/__init__.py").unwrap();
+    assert_eq!(now.len(), 1);
+    assert_eq!(now["app/log.py"], "from ..net import http\n\ndef say(x): http\n");
+}
+
+#[test]
+fn a_move_that_would_break_code_is_refused() {
+    let files = [("pyproject.toml", PROJECT), ("a/__init__.py", ""), ("a/b.py", "x = 1\n"), ("use.py", "import a.b\n\ndef f(core):\n    return a.b.x\n")];
+    let why = moved("taken", &files, "a/b.py", "core/b.py").unwrap_err();
+    assert!(why.contains("use.py:1") && why.contains("`core`"), "{why}");
+    let why = moved("unnamed", &files, "a/b.py", "a/0b.py").unwrap_err();
+    assert!(why.contains("can't import"), "{why}");
+}
+
+/// The one file of a project after its signature changed.
+fn signed(name: &str, code: &str, to: &str) -> Result<String, String> {
+    refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], "signature", to).map(|m| m["a.py"].clone())
+}
+
+#[test]
+fn a_signature_changes_with_its_calls() {
+    let now = signed("s1", "def |f(a, b=2, *, c=3): return a, b, c\n\nf(1)\nf(1, 5)\nf(f(1, 2), b=f(3))\nf(b=1, a=2, c=4)\nf(\n    1,\n    2,\n    c=(yield),\n)\n", "b, a, new: int = 7, *, c=3");
+    assert_eq!(now.unwrap(), "def f(b, a, new: int = 7, *, c=3): return a, b, c\n\nf(2, 1)\nf(5, 1)\nf(f(2, 3), f(2, 1))\nf(b=1, a=2, c=4)\nf(\n    2,\n    1,\n    c=(yield),\n)\n".replace("f(f(2, 3), f(2, 1))", "f(a=f(2, 1), b=f(2, 3))"));
+    let now = signed("s2", "def |f(a, b): return b\n\nf(1, 2)\nf(*[1], b=2)\n", "n=0, b");
+    assert!(now.unwrap_err().contains("a.py:4: `*[1]` gives several"));
+    let now = signed("s3", "def |f(a, b, *more, k, **kw): return b, more, kw\n\nf(1, 2, 3, k=1, z=2)\nf(1, 2, *[4], k=1, **{})\n", "n=0, b, *more, k, **kw -> int");
+    assert!(now.unwrap().ends_with("\n\nf(0, 2, 3, k=1, z=2)\nf(0, 2, *[4], k=1, **{})\n"));
+    let now = signed("s6", "def |f(*a): return a\n\nf(), f(1, 2), f(*[1])\n", "new=None, *a");
+    assert!(now.unwrap().ends_with("\n\nf(), f(None, 1, 2), f(None, *[1])\n"));
+    let now = signed("s7", "def |f(a, *b): return b\n\nf(*[1, 2])\n", "a, new=None, *b");
+    assert!(now.unwrap_err().contains("gives several"));
+    let now = signed("s5", "def |f(a, b=1): return b\n\nf(**{})\n", "b=1");
+    assert!(now.unwrap_err().contains("`**` may give"));
+    let now = signed("s4", "def |f(a, b, *more, k): return b, more\n\nf(1, 2, 3, k=1)\nf((x for x in []), 2, *[4], k=1)\n", "b, a: int, *more, k -> int");
+    assert!(now.unwrap().ends_with("\n\nf(2, 1, 3, k=1)\nf(2, (x for x in []), *[4], k=1)\n"));
+}
+
+#[test]
+fn a_signature_changes_in_overrides_and_constructors() {
+    let code = "class A:\n    def |go(self, x, y): return x\n\nclass B(A):\n    def go(self, first, y, z=1): return super().go(first, y)\n\nclass C(A):\n    def go(self, *args): return super().go(*args)\n\ndef use(b: B, c: C, u):\n    b.go(1, 2)\n    c.go(1, y=2)\n    A.go(b, 1, 2)\n    u.go(1, 2)\n";
+    let now = signed("o1", code, "y, x").unwrap_err();
+    assert!(now.contains("a.py:8: `*args` gives several"), "{now}");
+    let code = code.replace("super().go(*args)", "None");
+    assert_eq!(signed("o2", &code, "y, x").unwrap(), "class A:\n    def go(self, y, x): return x\n\nclass B(A):\n    def go(self, y, first, z=1): return super().go(y, first)\n\nclass C(A):\n    def go(self, *args): return None\n\ndef use(b: B, c: C, u):\n    b.go(2, 1)\n    c.go(2, 1)\n    A.go(b, 2, 1)\n    u.go(1, 2)\n".replace("c.go(2, 1)", "c.go(x=1, y=2)"));
+    let code = "class A:\n    def |__init__(self, x, y=1): self.x = x\n\n    @classmethod\n    def make(cls): return cls(1)\n\nclass B(A): ...\n\nclass C(A):\n    def __init__(self): super().__init__(1, 2)\n\nA(1), B(1, 2), C(), isinstance(1, A)\n";
+    assert_eq!(signed("o3", code, "size=0, x").unwrap(), "class A:\n    def __init__(self, size, x): self.x = x\n\n    @classmethod\n    def make(cls): return cls(0, 1)\n\nclass B(A): ...\n\nclass C(A):\n    def __init__(self): super().__init__(0, 1)\n\nA(0, 1), B(0, 1), C(), isinstance(1, A)\n");
+}
+
+#[test]
+fn an_override_keeps_its_own_types() {
+    let files = [
+        ("a.py", "import typing as t\n\nclass A:\n    def |go(self, x: t.Any) -> t.Any: return x\n"),
+        ("b.py", "from a import A\n\nclass B(A):\n    def go(self, x): return 1\n"),
+        ("c.py", "from a import A\n\nclass C(A):\n    def go(self, x: int) -> int: return 1\n"),
+    ];
+    let now = refactored("o4", &files, "ignature", "self, x: t.Any, y: t.Any = 0 -> t.Any").unwrap();
+    assert_eq!(now["a.py"], "import typing as t\n\nclass A:\n    def go(self, x: t.Any, y: t.Any = 0) -> t.Any: return x\n");
+    assert_eq!(now["b.py"], "from a import A\n\nclass B(A):\n    def go(self, x, y=0): return 1\n");
+    assert_eq!(now["c.py"], "from a import A\nimport typing as t\n\nclass C(A):\n    def go(self, x: int, y: t.Any = 0) -> int: return 1\n");
+}
+
+#[test]
+fn a_signature_that_others_rely_on_is_refused() {
+    let refused = |name: &str, code: &str, to: &str| signed(name, code, to).unwrap_err();
+    let why = refused("r1", "def |f(a): return a\n\nmap(f, [1])\n", "a, b");
+    assert!(why.contains("a.py:3: `f` is not called there but handed on"), "{why}");
+    assert!(signed("r2", "def |f(a): return a\n\nmap(f, [1])\n", "a, b=1").is_ok());
+    let why = refused("r3", "import json\nclass E(json.JSONEncoder):\n    def |default(self, o): return 1\n", "o, more");
+    assert!(why.contains("is not part of the project"), "{why}");
+    let why = refused("r4", "def |f(a, b): return a\n", "b");
+    assert!(why.contains("a.py:1: `a` is still used"), "{why}");
+    let why = refused("r5", "def |f(a): return a\n\nf(1)\n", "a, b");
+    assert!(why.contains("what should be passed for `b`"), "{why}");
+}
+
+/// The one file after the extraction of what stands between `|` and `|`.
+fn extracted(name: &str, title: &str, code: &str, to: &str) -> Result<String, String> {
+    refactored(name, &[("pyproject.toml", PROJECT), ("a.py", code)], title, to).map(|m| m["a.py"].clone())
+}
+
+#[test]
+fn code_becomes_a_function() {
+    let f = |n: &str, code: &str| extracted(n, if code.starts_with("class") { "Extract to a method" } else { "Extract to a function" }, code, "part");
+    let now = f("e1", "def f(a: int, b):\n    total = 0\n|    for i in range(a):\n        # Adds.\n        total += i * b\n    text = \"\"\"x\n  y\"\"\"\n|    return total, text\n").unwrap();
+    assert_eq!(now, "def part(a: int, total, b) -> None:\n    for i in range(a):\n        # Adds.\n        total += i * b\n    text = \"\"\"x\n  y\"\"\"\n    return total, text\n\n\ndef f(a: int, b):\n    total = 0\n    total, text = part(a, total, b)\n    return total, text\n".replace(" -> None", ""));
+    let now = f("e2", "class A:\n    def f(self, x):\n        |if x:\n            return self.y\n        raise ValueError(x)|\n\n    def g(self): ...\n").unwrap();
+    assert_eq!(now, "class A:\n    def f(self, x):\n        return self.part(x)\n\n    def part(self, x):\n        if x:\n            return self.y\n        raise ValueError(x)\n\n    def g(self): ...\n");
+    let now = f("e3", "async def f(xs):\n    return [|await x.get(1)| for x in xs]\n").unwrap();
+    assert_eq!(now, "async def part(x):\n    return await x.get(1)\n\n\nasync def f(xs):\n    return [(await part(x)) for x in xs]\n");
+    let now = f("e4", "n = 0\n\ndef f():\n    global n\n    |n += 1|\n    return n\n").unwrap();
+    assert_eq!(now, "n = 0\n\ndef part():\n    global n\n    n += 1\n\n\ndef f():\n    global n\n    part()\n    return n\n");
+    let now = f("e5", "def f(x):\n    if x:\n        y = 1\n        |yield y\n        y = 2|\n    print(y)\n").unwrap();
+    assert_eq!(now, "def part(y):\n    yield y\n    y = 2\n    return y\n\n\ndef f(x):\n    if x:\n        y = 1\n        y = yield from part(y)\n    print(y)\n");
+    let own = |head: &str| format!("{head}class A:\n    @classmethod\n    def f(cls, x: str) -> None:\n        a = A()\n        |print(a.b, x)|\n");
+    let now = extracted("e9", "Extract to a method", &own(""), "part").unwrap();
+    assert!(now.contains("def part(a, x: str) -> None:"), "{now}");
+    let now = extracted("e10", "Extract to a method", &own("from __future__ import annotations\n"), "part").unwrap();
+    assert!(now.contains("def part(a: A, x: str) -> None:"), "{now}");
+    let why = f("e6", "def f(xs):\n    for x in xs:\n        |if x: break|\n").unwrap_err();
+    assert!(why.contains("a.py:3: `break` leaves a loop"), "{why}");
+    let why = f("e7", "def f(x):\n    |if x: return 1|\n    return 2\n").unwrap_err();
+    assert!(why.contains("a.py:2: `return` ends"), "{why}");
+    let why = f("e8", "def f(x):\n    |if x: y = 1|\n    return y\n").unwrap_err();
+    assert!(why.contains("`y` gets a value only at times"), "{why}");
+}
+
+#[test]
+fn a_value_gets_a_name() {
+    let v = |n: &str, code: &str| extracted(n, "Extract to a variable", code, "v");
+    assert_eq!(v("v1", "def f(a):\n    return g(|(a + 1)| * 2)\n").unwrap(), "def f(a):\n    v = a + 1\n    return g(v * 2)\n");
+    assert_eq!(v("v2", "def f(a):\n    if a and |a.b|:\n        pass\n").unwrap(), "def f(a):\n    if a and (v := a.b):\n        pass\n");
+    assert_eq!(v("v3", "def f(a):\n    |a.b()|\n").unwrap(), "def f(a):\n    v = a.b()\n");
+    let why = v("v4", "f = lambda a: |a + 1|\n").unwrap_err();
+    assert!(why.contains("when the lambda is called"), "{why}");
+    let all = extracted("v5", "for all 2 places", "def f(a):\n    x = |a + 1|\n    if x:\n        return a + 1\n    a = 2\n    return a + 1\n", "v");
+    assert!(all.is_err());
+    let all = extracted("v6", "for all 2 places", "def f(a):\n    x = |a + 1|\n    if x:\n        return a + 1\n", "v").unwrap();
+    assert_eq!(all, "def f(a):\n    v = a + 1\n    x = v\n    if x:\n        return v\n");
+    let c = extracted("v7", "constant", "import re\n\n\n# Waits.\ndef f(a):\n    return a * |60|\n", "MINUTE").unwrap();
+    assert_eq!(c, "import re\n\n\nMINUTE = 60\n\n\n# Waits.\ndef f(a):\n    return a * MINUTE\n");
+    let p = extracted("v8", "parameter", "def f(a, *b) -> int:\n    return a * |60|\n\nf(1, 2)\n", "times").unwrap();
+    assert_eq!(p, "def f(a, *b, times=60) -> int:\n    return a * times\n\nf(1, 2)\n");
+}
+
+#[test]
+fn a_variable_goes_where_it_is_read() {
+    let v = |n: &str, code: &str| extracted(n, "Inline the variable", code, "");
+    assert_eq!(v("i1", "def f(a):\n    |b = a + 1\n    return b * 2, [b]\n").unwrap(), "def f(a):\n    return (a + 1) * 2, [a + 1]\n");
+    assert_eq!(v("i2", "def f(a):\n    b = a.c()\n    if |b:\n        a.d()\n").unwrap(), "def f(a):\n    if a.c():\n        a.d()\n");
+    let why = v("i3", "def f(a):\n    |b = a.c\n    a.d()\n    return b\n").unwrap_err();
+    assert!(why.contains("a.py:3: what happens there"), "{why}");
+    let why = v("i4", "def f(a):\n    |b = a\n    a = 2\n    return b\n").unwrap_err();
+    assert!(why.contains("a.py:3: `a` gets another value"), "{why}");
+    let why = v("i5", "def f(a):\n    |b = a()\n    return b, b\n").unwrap_err();
+    assert!(why.contains("2 times"), "{why}");
+    let why = v("i6", "def f(a):\n    |b = \"x\"\n    return f\"{b}\"\n").unwrap_err();
+    assert!(why.contains("can't stand in the string"), "{why}");
+}
+
+#[test]
+fn a_function_goes_where_it_is_called() {
+    let files = [
+        ("pyproject.toml", PROJECT),
+        ("a.py", "import json\n\n\ndef |area(w, h=2):\n    \"\"\"Doc.\"\"\"\n    return w * h + len(json.dumps(w))\n\n\ndef other(x):\n    return -area(x + 1 if x else 2), area(h=x, w=3)\n"),
+        ("b.py", "from a import area, other\n\nprint(area(2), other)\n"),
+    ];
+    let why = refactored("j1", &files, "Inline `area`", "").unwrap_err();
+    assert!(why.contains("a.py:10: `x + 1 if x else 2` would be computed 2 times"), "{why}");
+    let files = [files[0], (files[1].0, &files[1].1.replace("x + 1 if x else 2", "x")), files[2]];
+    let now = refactored("j2", &files, "Inline `area`", "").unwrap();
+    assert_files(&now, &[
+        ("a.py", "import json\n\n\ndef other(x):\n    return -(x * 2 + len(json.dumps(x))), 3 * x + len(json.dumps(3))\n".replace(", 3 * x + len(json.dumps(3))", ", (3 * x + len(json.dumps(3)))").as_str()),
+        ("b.py", "from a import other\nimport json\n\nprint(2 * 2 + len(json.dumps(2)), other)\n"),
+    ]);
+    let one = |n: &str, code: &str| extracted(n, "Inline `go`", code, "");
+    let now = one("j3", "class A:\n    def |go(self, xs, n=1):\n        total = 0\n        for x in xs:\n            # Adds.\n            total += x * self.k\n        n += 1\n        return total + n\n\n    def use(self, total):\n        if total:\n            y = self.go([total])\n            return y\n").unwrap();
+    assert_eq!(now, "class A:\n    def use(self, total):\n        if total:\n            xs = [total]\n            n = 1\n            total_2 = 0\n            for x in xs:\n                # Adds.\n                total_2 += x * self.k\n            n += 1\n            y = total_2 + n\n            return y\n");
+    let why = one("j4", "def |go(a):\n    print(a)\n    return a\n\nx = go(1) + 1\n").unwrap_err();
+    assert!(why.contains("a.py:5: its code is more than one expression"), "{why}");
+    let why = one("j5", "def |go(a): return a\n\nmap(go, [])\n").unwrap_err();
+    assert!(why.contains("a.py:3: `go` is not called there"), "{why}");
+}
+
+#[test]
+fn members_move_between_classes() {
+    let code = "class A:\n    k = 1\n\n    def go(self): ...\n\n\nclass B(A):\n    n = 2\n\n    # Runs.\n    def |go(self):\n        return self.k\n\n    def last(self):\n        return self.n\n\n\nclass C(A):\n    pass\n";
+    let now = extracted("p1", "Pull `go` up into `A`", code, "").unwrap();
+    assert_eq!(now, "class A:\n    k = 1\n\n    # Runs.\n    def go(self):\n        return self.k\n\n\nclass B(A):\n    n = 2\n\n    def last(self):\n        return self.n\n\n\nclass C(A):\n    pass\n");
+    let why = extracted("p2", "Pull `last`", &code.replace('|', "").replace("def last", "def |last"), "").unwrap_err();
+    assert!(why.contains("a.py:15: `self.n` belongs to `B`"), "{why}");
+    let now = extracted("p3", "Push `k` down", "class A:\n    |k = 1\n\n\nclass B(A):\n    def f(self): return self.k\n\n\nclass C(A): ...\n", "").unwrap();
+    assert_eq!(now, "class A:\n    pass\n\n\nclass B(A):\n    def f(self): return self.k\n    k = 1\n\n\nclass C(A): \n    k = 1\n".replace("self.k\n    k", "self.k\n\n    k"));
+    let why = extracted("p4", "Push `k` down", "class A:\n    |k = 1\n\nclass B(A): ...\n\nA().k\n", "").unwrap_err();
+    assert!(why.contains("a.py:6: `k` is used on `A` itself"), "{why}");
+    let now = extracted("p9", "Extract a superclass", "class A(dict):\n    def |get(self, k):\n        def inner(): return super(A, self).get(k)\n        return inner()\n", "Base").unwrap();
+    assert!(now.starts_with("class Base(dict):\n    def get(self, k):\n        def inner(): return super(Base, self).get(k)\n"), "{}", now);
+    let now = extracted("p10", "Extract a superclass", "class A(dict):\n    def |get(self, k): return 1\n    def two(self): return super().get(2)\n", "Base").unwrap_err();
+    assert!(now.contains("a.py:3: `super().get` would find"), "{now}");
+    let now = extracted("p5", "Extract a superclass", "class A(dict):\n    x = 1\n\n    def |f(self) -> int: return 1\n", "Base").unwrap();
+    assert_eq!(now, "class Base(dict):\n    def f(self) -> int: return 1\n\n\nclass A(Base):\n    x = 1\n");
+    let now = extracted("p6", "Extract a protocol", "class A(dict):\n    async def |f(self, a: int) -> int: return 1\n", "Can").unwrap();
+    assert_eq!(now, "from typing import Protocol\n\nclass Can(Protocol):\n    async def f(self, a: int) -> int: ...\n\n\nclass A(dict):\n    async def f(self, a: int) -> int: return 1\n");
+}
+
+#[test]
+fn only_what_nothing_uses_is_deleted() {
+    let files = [("pyproject.toml", PROJECT), ("a.py", "def |f(): return f\n\n\ndef g(): ...\n"), ("b.py", "from a import f, g\n")];
+    let now = refactored("d1", &files, "Delete `f`", "").unwrap();
+    assert_files(&now, &[("a.py", "def g(): ...\n"), ("b.py", "from a import g\n")]);
+    let why = refactored("d2", &[files[0], files[1], ("b.py", "from a import f\n\nf()\n")], "Delete `f`", "").unwrap_err();
+    assert!(why.contains("b.py:3"), "{why}");
+    let why = refactored("d3", &[files[0], files[1], ("b.py", "import a\n\ngetattr(a, 'f')\n")], "Delete `f`", "").unwrap_err();
+    assert!(why.contains("b.py:3"), "{why}");
+}
+
+fn actions(e: &mut Engine, path: &str, only: &str) -> Vec<Value> {
+    let uri = e.uri(path);
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let mut out = Vec::new();
+    for d in found["items"].as_array().unwrap() {
+        let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": d["range"], "context": {"diagnostics": [d], "only": [only]}}));
+        out.extend(r.as_array().unwrap().iter().cloned());
+    }
+    out
+}
+
+#[test]
+fn fixes_imports_and_format() {
+    let code = "import sys\nfrom os import path\nimport abc\n\nprint( path , abc)\nOrderedDict()\n";
+    let mut e = Engine::new("fixes", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    e.open("a.py");
+    let all = actions(&mut e, "a.py", "quickfix");
+    let titles: Vec<&str> = all.iter().map(|a| a["title"].as_str().unwrap()).collect();
+    assert!(titles.contains(&"Remove unused import: `sys`"), "{titles:?}");
+    assert!(titles.iter().any(|t| t.contains("collections.OrderedDict")), "{titles:?}");
+    assert!(!titles.iter().any(|t| t.contains("Ignore")), "{titles:?}");
+    let remove = all.iter().find(|a| a["title"].as_str().unwrap().contains("`sys`")).unwrap();
+    assert!(applied(&e, "a.py", &remove["edit"]).starts_with("from os import path"));
+    let organized = &actions(&mut e, "a.py", "source.organizeImports")[0];
+    let text = applied(&e, "a.py", &organized["edit"]);
+    assert!(text.starts_with("import abc\nfrom os import path\n"), "{text}");
+    let uri = e.uri("a.py");
+    let edits = e.ask("textDocument/formatting", json!({"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": true}}));
+    assert!(applied(&e, "a.py", &json!({"changes": {uri: edits}})).contains("print(path, abc)\n"));
+}
+
+#[test]
+fn ruff_follows_the_projects_rules() {
+    let code = "import os\n\n\ndef f(l):\n    return l\n";
+    let config = format!("{PROJECT}\n[tool.ruff.lint]\nselect = [\"E741\"]\n");
+    let mut e = Engine::new("ruff", &[("pyproject.toml", &config), ("a.py", code)]);
+    let found = e.found(&["a.py"], 2);
+    assert!(found.len() == 1 && found[0].starts_with("a.py:4: Ambiguous"), "{found:?}");
+}
+
+/// A type that names itself through `global` took ty forever: SQLAlchemy.
+#[test]
+fn a_union_that_contains_itself_ends() {
+    let code = "from typing import Any, Dict, List, Union\n\n_Json = Union[Dict[str, \"_Json\"], List[\"_Json\"], str, int, None]\n\n\ndef f(a: _Json) -> _Json:\n    if isinstance(a, dict):\n        return {k: f(v) for k, v in a.items()}\n    return a\n";
+    let mut e = Engine::new("recursive", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    assert_eq!(e.found(&["a.py"], 1), [""; 0]);
+}
+
+/// What a task prints, in a project with a `python3` and nothing installed.
+fn run(e: &Engine, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_semadex-python")).current_dir(&e.root).arg("run").args(args).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+}
+
+#[test]
+fn tasks_name_the_line_of_a_problem() {
+    let test = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 2)\n\n    def test_b(self):\n        pass\n";
+    let e = Engine::new("tasks", &[("requirements.txt", ""), ("test_a.py", test), ("wrong/bad.py", "x = = 1\n"), ("fails.py", "def f():\n    return 1 / 0\n\n\nf()\n")]);
+    let out = run(&e, &["test"]);
+    assert!(out.contains("@test_a.py:6") && out.contains("1 != 2"), "{out}");
+    let out = run(&e, &["verify"]);
+    assert!(out.contains("@wrong/bad.py:1"), "{out}");
+    let out = run(&e, &["run", "fails.py"]);
+    assert!(out.contains("fails.py:2: error") && out.contains("ZeroDivisionError"), "{out}");
+}
+
+fn asked(name: &str, files: &[(&str, &str)], task: &str, args: &[&str]) -> Value {
+    let mut e = Engine::new(name, files);
+    let cwd = e.root.to_str().unwrap().to_string();
+    e.ask("semadex/task", json!({"task": task, "args": args, "cwd": cwd}))
+}
+
+#[test]
+fn names_what_nothing_uses() {
+    let files = [
+        ("shop/__init__.py", ""),
+        (
+            "shop/cart.py",
+            "import re\nfrom functools import cached_property\nfrom shop import web\n\n_LIMIT = 3\n_old, _new = 1, 2\n_word = re.compile('a')\n\n\nclass Cart:\n    unit = 'x'\n\n    def add(self): return self._check(_LIMIT, _new)\n    def _check(self, *a): return a\n    def _left(self): return self._lost()\n    def _lost(self): return 1\n    def _get_size(self): return 1\n    size = property(_get_size)\n    @cached_property\n    def total(self): return 1\n    def visit_x(self): return 1\n    def go(self, k): return getattr(self, f'visit_{k}')()\n    def by_name(self): return 1\n\n\nclass Big(Cart):\n    def _check(self, *a): return 2\n\n\ndef old():\n    return older()\n\n\ndef older(): ...\n\n\ndef helper(): ...\n\n\n@web.route('/')\ndef page(): ...\n\n\nclass Out:\n    def dumps(self, x): ...\n    def never(self): ...\n\n\nif __name__ == '__main__':\n    c = Big()\n    c.add(), c.size, c.go(1), getattr(c, 'by_name'), c.unit\n    print(1, file=Out())\n",
+        ),
+        ("shop/web.py", "def route(p):\n    return lambda f: f\n"),
+        ("shop/lone.py", "x = 1\n"),
+        ("tests/test_cart.py", "import pytest\nfrom shop.cart import helper\n\n@pytest.fixture\ndef lamp(): return 1\n\n@pytest.fixture\ndef dark(): return 1\n\ndef test_it(lamp): helper()\n"),
+    ];
+    let now = asked("u1", &files, "unused", &[]);
+    let names = |k: &str| now["data"][k].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert_eq!(names("unused"), ["_old", "_word", "Cart._left", "Cart._lost", "Cart.total", "old", "older", "dark"], "{now:#}");
+    assert_eq!(names("onlyTests"), ["helper"]);
+    assert_eq!(now["data"]["files"], json!(["shop/lone.py"]));
+}
+
+#[test]
+fn names_the_tests_that_a_change_can_break() {
+    let files = [
+        ("shop/__init__.py", ""),
+        ("shop/base.py", "RATE = 2\n\ndef double(x): return x * RATE\n\ndef other(): return 1\n"),
+        ("shop/cart.py", "from shop.base import double\n\nclass Cart:\n    def __init__(self): self.n = double(1)\n    def __eq__(self, o): return True\n    def empty(self): return 1\n"),
+        ("tests/conftest.py", "import pytest\nfrom shop.cart import Cart\n\n@pytest.fixture\ndef cart(): return Cart()\n"),
+        ("tests/test_a.py", "from shop.base import other\n\ndef test_cart(cart): assert cart.n\n\ndef test_other(): other()\n\nclass TestEmpty:\n    def test_empty(self, cart): cart.empty()\n"),
+    ];
+    let of = |name: &str, at: &str| {
+        let now = asked(name, &files, "affected-tests", &[at]);
+        now["data"]["tests"].as_array().unwrap().iter().map(|t| format!("{} {}", t["name"].as_str().unwrap(), t["sure"])).collect::<Vec<_>>()
+    };
+    assert_eq!(of("t1", "shop/base.py:1"), ["test_cart true", "TestEmpty.test_empty true"]);
+    assert_eq!(of("t2", "shop/base.py:5"), ["test_other true"]);
+    assert_eq!(of("t3", "shop/cart.py:5"), ["test_cart false", "TestEmpty.test_empty false"]);
+    assert_eq!(of("t4", "shop/cart.py:6"), ["TestEmpty.test_empty false"]);
+}
+
+#[test]
+fn names_circles_of_imports() {
+    let files = [("a.py", "import b\n\nclass A: ...\n"), ("b.py", "from c import C\n"), ("c.py", "from a import A\n\nclass C(A): ...\n"), ("d.py", "def f(): import e\n"), ("e.py", "import d\n")];
+    let now = asked("i1", &files, "import-cycles", &[]);
+    assert_eq!(now["data"][0]["circles"], json!([["a", "b", "c"]]), "{now:#}");
+    assert!(now["text"].as_str().unwrap().contains("b.py:1 imports c"), "{now:#}");
+    assert!(now["data"][0]["failures"][0].as_str().unwrap().contains("c.py:1 needs `A` from `a`"), "{now:#}");
+}
+
+/// The interpreter that the tests run with has no packages, so these projects use `unittest`.
+#[test]
+fn tells_which_lines_no_test_runs_and_where_time_goes() {
+    let files = [
+        ("shop.py", "import typing\n\nif typing.TYPE_CHECKING:\n    import os\n\n\ndef total(a):\n    if a:\n        return 1\n    x = [\n        1,\n    ]\n    return x\n\n\ndef old():  # pragma: no cover\n    return 1\n"),
+        ("lone.py", "x = 1\n"),
+        ("test_shop.py", "import unittest\nimport shop\n\n\nclass T(unittest.TestCase):\n    def test_it(self): self.assertEqual(shop.total(1), 1)\n    def test_bad(self): self.assertEqual(shop.total(1), 2)\n"),
+        ("slow.py", "def busy():\n    s = 0\n    for i in range(2000000): s += i\n    return s\n\nbusy()\n"),
+    ];
+    let mut e = Engine::new("v1", &files);
+    let cwd = e.root.to_str().unwrap().to_string();
+    let now = e.ask("semadex/task", json!({"task": "coverage", "args": ["shop.py", "lone.py"], "cwd": cwd}));
+    let files = now["data"]["files"].as_array().unwrap();
+    let of = |n: &str| files.iter().find(|f| f["file"].as_str().unwrap().ends_with(n)).unwrap();
+    assert_eq!(of("shop.py")["missing"], json!([[10, 13]]), "{now:#}");
+    assert_eq!(of("lone.py")["loaded"], false);
+    assert_eq!(now["data"]["failed"].as_array().unwrap().len(), 1, "{now:#}");
+    let now = e.ask("semadex/task", json!({"task": "profile", "args": ["slow.py"], "cwd": cwd}));
+    let first = &now["data"]["own"][0];
+    assert_eq!((first["name"].as_str(), first["line"].as_u64()), (Some("busy"), Some(1)), "{now:#}");
+}

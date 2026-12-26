@@ -3,13 +3,15 @@
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
 2-core machine with 4 GB of memory. Website: https://mohammadmd1383.github.io/semadex/
 
-> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
+> Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go, Rust and Python work, with the gaps listed below.
 
 ```console
 $ semadex refs 'StringUtils#isBlank'
 $ semadex doc parseAnnotationWhere
 $ semadex complete src/User.java:40:1 --expr 'user.getName().'
 $ semadex check --changed
+$ npm test 2>&1 | semadex trace
+$ semadex history 'Cart#total' --patch
 $ semadex rename 'User#key' keyName --apply
 $ semadex rename src/cart.ts src/shop/cart.ts --apply
 $ semadex verify
@@ -32,7 +34,9 @@ curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/in
 
 This puts the program in `~/.local/bin` and adds the plugins named. Languages come and go with
 `semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
-takes the address or path of an archive or folder. Linux on x86-64 and ARM64, macOS on Apple and Intel
+takes the address or path of an archive or folder. Anyone can write a plugin for another language in a repository of
+their own: `semadex plugin install owner/repository` gets it from there ([how](docs/plugins.md#publishing-a-plugin)).
+[`examples/plugin-cpp`](examples/plugin-cpp) is a sample to copy: C and C++ with clangd. Linux on x86-64 and ARM64, macOS on Apple and Intel
 processors. The tests of all languages run on Linux and on macOS with an Apple processor. No release has been
 published yet, so for now build it:
 
@@ -73,7 +77,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12`, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Go, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
+program that runs already, so far for Go, Python, Node.js, Deno and Chrome, and `debug stop` lets that one go on.
 
 Works for:
 
@@ -81,11 +85,11 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP**, **Go** and **Rust**, see [PHP](#php), [Go](#go) and [Rust](#rust).
+- **PHP**, **Go**, **Rust** and **Python**, see [PHP](#php), [Go](#go), [Rust](#rust) and [Python](#python).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
-  afterwards; worker threads that run already are not seen.
+  afterwards. The worker threads that run already are part of it, but not those that a worker started.
 - **Deno and Bun**, such as `debug start -- deno test` or `debug start -- bun run dev`, and what these start.
   Bun from 1.4.5 on. Attaching works for a Deno that was started with `--inspect`.
 - **Pages in Chrome, Chromium or Edge**: `debug start --at src/App.tsx:27 -- browser http://localhost:5173`
@@ -98,6 +102,31 @@ Works for:
 - **Playwright and Puppeteer**: `debug start --at src/App.tsx:27 -- npx playwright test --timeout 0` stops in
   the test and in the code of the page it drives. The same for `next dev` and other servers, for the code
   that runs in them.
+
+## Several projects in one folder
+
+In a monorepo, or in a build with modules, each result has a `project` in `--json` and `--yaml`: the folder of the
+package or module that its file is in, or `.` for the root. Without the word, all of them are in the root's project.
+
+## Choosing checks
+
+`semadex.toml` in the root of a project says what `check` tells, in the same way for every language. A check
+has the name that `check` prints in brackets, or `*`, alone or at the end, for several. With `java:` or the id of
+another engine before it (`semadex status` lists them), it is that of one language only.
+
+```toml
+[checks]
+unused-import = "off"        # or hint, info, warning, error
+"TS6*" = "hint"
+"java:unused-local" = "error"
+
+[[folder]]                   # patterns as in .gitignore; the last folder that has a file counts
+paths = ["src/generated", "*.gen.ts"]
+checks = { "*" = "off" }
+```
+
+To have a check only in some folders, turn it off in `[checks]` and on in a `[[folder]]`. This is about `check`;
+`verify` and other tasks follow the settings of their own tools.
 
 ## Exit codes
 
@@ -140,24 +169,45 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 | `mappings` | names of obfuscated code, one or all in a stack trace, from Tiny, ProGuard, SRG and TSRG files |
 | `check-mods` | errors in the metadata of Minecraft mods: Fabric, Quilt, Forge, NeoForge and mixins |
 
+## How much `check` finds in Java and Kotlin
+
+`scripts/compare-check.py` plants random mistakes in a real project (a wrong argument, a missing import, another
+return type and so on) and compares `check` with the compiler. This is the sum of three runs with 100 Kotlin or 241 Java
+files each:
+
+| Project | Compiler | Planted mistakes found | All lines with an error found |
+|---|---|---|---|
+| commons-lang 3.20.0 | javac | 815 of 839 (97%) | 2,110 of 2,258 (93%) |
+| Exposed 1.0.0 | kotlinc 2.4.20 | 381 of 439 (87%) | 908 of 1,200 (76%) |
+
+The last column counts the errors that follow from a mistake elsewhere too. What `check` still misses:
+
+- Kotlin: arguments whose type only full inference shows (type parameters, lambdas), "cannot infer type",
+  a call that only a private overload takes, and names, overrides and conditions that follow from another error.
+- Java: lambdas and method references whose target type an error made unknown, checked exceptions in lambdas, and the
+  bounds of inferred types.
+
+`verify` runs the compiler and finds those.
+
 ## Known gaps in Java and Kotlin
 
 - Kotlin code generated by a build step (KSP, protobuf) is unknown until the build ran once. Names that
   may come from it are warnings until then.
 - When a library can't be downloaded, `check` names it and leaves out what may come from it.
-- Kotlin's `check` misses some wrong types that only full type inference shows; `verify` finds them.
 - Formatting Kotlin needs the `ktrs` program on the path.
 - Kotlin refactorings so far: rename, extract to a variable, constant, function, parameter or property,
   inline a variable, property or function, change a signature with all calls, delete what nothing uses,
   move a declaration to another file, implement and override members, and a dozen conversions, such as
-  `if` to `when`, extract an interface, and move members up or down a class. They refuse what would change
+  `if` to `when`, extract an interface or a superclass, move members up or down a class, invert a boolean, put
+  parameters into a class (`--name 'Range(from, to)'`), and give a type a name (`typealias`). They refuse what would change
   the program.
 - `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
   interface, inlines and generates members; `--name` names what it makes.
 - `fixes` on the name of a Java declaration also:
   - changes the signature with all overrides and calls: `--name 'b, a, int count = 1'` keeps the parameters that
     are named, in that order, and gives new ones a value for the calls; `--name 'public long sum(int from)'`
-    writes the whole signature. Or it puts parameters into a record: `--name 'Range(from, to)'`.
+    writes the whole signature. A new checked exception goes into the `throws` of the callers that don't catch it.
+    Or it puts parameters into a record: `--name 'Range(from, to)'`.
   - moves a class to another package or into another class, a static member to another class, an instance
     method to one of its parameters or fields: `--name` is the target.
   - moves members up and down, or into a new superclass: `--name 'Base(id, abstract total)'`.
@@ -167,7 +217,10 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its `package` line and every import. For Java it refuses
   and lists the places that could no longer see each other. `rename com.shop.cart basket` renames a package of
   Java and Kotlin, with the ones below it and its folders in all source roots.
-- A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
+- Kotlin refactorings change the Java code that uses the declaration too: calls and overrides for other parameters, the
+  opposite of a boolean, and imports and `UtilsKt.` for a move. What has no way to be written in Java refuses and names the
+  place there: inlining, a class for the parameters, a new parameter whose value is more than a constant, and a type
+  that isn't a basic one or written with its package. Java refactorings refuse where Kotlin code uses the declaration.
 
 ## JavaScript and TypeScript projects
 
@@ -180,6 +233,7 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `tests` | runs test files, one test (`FILE:LINE`), or only those that a change can break (`--affected`), with the project's own Vitest, Jest, Mocha or `node --test`, and tells just the failures: name, place, message |
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
+| `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
@@ -196,20 +250,34 @@ uses the whole object. It also lists the packages in each
 - `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
   `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
-  unless the project writes `.ts`. A note says what stays and why: functions that build objects with `new` have to
-  become classes by hand, and Flow types are not read. It is one file at a time; untyped parameters stay untyped.
+  unless the project writes `.ts`. Parameters without
+  a comment get the type that calls pass, where all agree. A note says what stays and why; Flow types are not read.
+- `run typescript [PATH..]` does that for a folder or the whole project, each file after those it imports, and
+  first turns functions that build objects (`A.prototype.b = ..`, `util.inherits(A, B)`) into classes. Without
+  `--apply` it only lists them, with what is in the way: a call without `new`, or code that goes through the
+  prototype. For one function there is "Convert to a class" among the refactorings.
+- `run find '$a.indexOf($b) !== -1'` lists code by its shape, however it is laid out. `$a` is one expression, type,
+  statement or name, and `$$$a` any number of arguments, statements or attributes; the same name twice means the
+  same code twice. `run replace '$a.indexOf($b) !== -1' '$a.includes($b)'` shows what it would change, and with
+  `--apply` writes it, with the imports it needs, and reports new errors. Names mean what they mean in the project:
+  `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
+  `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
+  `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
 - Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
   interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable or function, move declarations to another file (`import` and `export`, or CommonJS with
+  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
   `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
   parameters into one object, delete what nothing uses, write out a return type, turn a property
   into a getter and setter, and convert between default and named exports (with every import),
   namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, and arrow functions with and without braces. They
+  function declarations and arrow functions, arrow functions with and without braces, and chains
+  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
   refuse what would change the program. Overloads can't be joined into one signature. In rare
   cases, mostly where a type was inferred from its surroundings, the result needs a type
   annotation; `check` shows where.
-- Quick fixes exist for about 45 of the most common errors, not for all that TypeScript 6 had.
+- Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
+  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
+  a getter for an inherited property, `super` properties, and hints that are not errors.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`; `run unused` lists named
@@ -303,6 +371,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 
 - `check` uses the type checker of the Go team, plus their analyzers and staticcheck's. In our tests
   it found every one of 1,755 planted compile errors.
+- `check` also warns where a result is used although its call failed, so that it is nil, or before
+  anything looked at the error. It reports little, and that is nearly always right.
 - The first `check --all` of a project takes as long as a build (Hugo: 55 s on 2 cores) and is
   remembered; later ones take a second or two.
 - `run test`, `build`, `format`, `lint`, `tidy`, `race`, `cover`, `bench`, `generate`, `fix`, `update`,
@@ -321,9 +391,23 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
 - `rename OLD_PATH NEW_PATH` corrects imports, package names that follow their folder, and relative paths
   in `go.mod` and `go.work`, for other systems too. A single file can go to another package: what it and
   the others use of each other gets the right qualifier. That needs exported names and no import cycle,
-  otherwise it says which name is in the way. Moving between modules is refused.
+  otherwise it says which name is in the way.
+- A repository with several modules needs no `go.work`: where they use each other through `replace` with a
+  folder, references, renames and refactorings reach all of them, and one engine serves them.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
-  place in the comment above `import "C"` or in the C file.
+  place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
+  have is no error.
+- `run find 'fmt.Errorf($*args)'` lists code by its shape, however it is laid out and whatever a file calls the import.
+  `$a` stands for one expression, type, name or statement, `$*a` for any number, and `${a:error}` for an expression of
+  that type. Declarations work too: `func ($_ $t) Close() error { $*body }`. What a pattern leaves out, such as `else`,
+  must be missing in the code.
+  `run replace '${e:error} == ${x:error}' 'errors.Is($e, $x)'` shows what it would change, with the errors that would
+  bring, and `--apply` writes it. Imports, parentheses and comments are taken care of; generated files, and places
+  where a comment would get lost, stay as they are and are listed. A file or folder limits both, and `--at FILE`
+  settles a name such as `rand` that means several packages. Files for other systems and build tags are included.
+- `run dependencies` shows which packages use which, how often and where first, and folders that need each other, which
+  Go allows although packages can't. `--depth 1` sums up folders, `--cycles` shows only the circles. For a package, file
+  or folder it lists what that uses, inside and outside of the project, and what uses it.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
@@ -339,16 +423,18 @@ Known gaps:
 
 - In files that need C for another system, what depends on C names is not checked. In those that merely
   say which systems they are not for, missing names are not reported, since that may be on purpose.
-- Changing a signature refuses where it can't be sure, for example when the result is used inside a
-  larger expression. The message names the place.
+- Changing a signature refuses where it can't be sure, for example when a call whose results change is
+  on the right of `&&` or in the condition of a loop. The message names the place.
+- Moving code to another module adds the libraries it needs to `go.mod`. With a `go.work` file, lines
+  for your own modules are not added, because they find each other without.
 - The debugger runs `go test` of one package, `go run`, and programs that are built already, and
   attaches to running ones. Those are usually optimized, so some variables are missing; build with
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   On macOS it needs Xcode's command line tools, and the system may ask for a password until
   `sudo DevToolsSecurity -enable` has allowed debugging.
-  `eval` can call only functions that the program uses itself, and not on values that live on the
-  stack.
-- Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
+  `eval` can call only functions that the program uses itself, and not those that may keep a pointer
+  to a value on the stack. It says so then.
+- Names of C code are not renamed.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
@@ -457,6 +543,56 @@ Known gaps:
   itself with the arguments it gets.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
+
+## Python
+
+Any project, with or without a `pyproject.toml`. Python itself is needed for tasks only; questions and checks are answered
+by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruff).
+
+- `check` calls something an error only if Python fails on that line whatever the values: a name, module or member
+  that isn't there, a call with too few or too many arguments, code that doesn't parse. A value that contradicts an annotation
+  is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
+  nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
+- `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
+  applies Ruff's fixes and adds missing imports.
+- The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
+  and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
+  `requirements.txt` lists are warnings.
+- Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
+- `rename` changes every use, with the methods that override or are overridden, pytest fixtures, `getattr(x, "name")`,
+  `patch("package.module.name")`, `__all__` and docstrings. It is refused where the new name is taken or would mean something else, and
+  tells the places that it left alone because the type there is unknown. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
+  names in strings and settings that lead to them. A move after which some module couldn't be imported any more, because of a
+  circular import, is refused with the line that would fail.
+- `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its
+  overrides, constructors and calls, extract a function, variable, constant or parameter, inline, pull members up or push
+  them down, extract a superclass or a protocol, and delete what nothing uses. Each does all of it, or refuses and names the place
+  in the way. Where the type before a call is unknown, it tells which calls it left alone.
+- `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
+  `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
+- `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
+  packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used
+  unless you add `--public`. What decorators register, frameworks load by its place, and settings or templates name is left out.
+- `run affected-tests` names the tests that can notice a change: of what git shows as changed, since a commit (`--since main`), or
+  of a file or `FILE:LINE`. It follows calls, fixtures, `conftest.py`, overrides and what decorators register, and tells the tests that
+  surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
+  ran the function was missing.
+- `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
+  can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
+  the time, over all threads and processes. Both need nothing installed.
+- `run import-cycles` lists modules that need each other while they load, and which of them fail when they are imported first.
+- `run test` uses pytest, unittest or `manage.py test`, and names the line in your code where each test failed. Folders that
+  hold packages, such as `src`, are on the search path, so nothing has to be installed first.
+- `verify` runs the type checker that the project is set up for: mypy, Pyright, basedpyright, Pyrefly or ty. Without one, it
+  compiles every file. `run lint` runs the project's flake8, Pylint or Ruff.
+- `imports` and `format` follow the settings of isort, Black and Ruff in `pyproject.toml`.
+- Django, 2,943 files, on 2 cores: the first check of everything takes 8 seconds and 0.9 GB, of which 0.7 stay, and a repeated one about a second.
+- `debug start -- pytest -k total` stops where a test fails, or at `--at src/shop/cart.py:12`. It works for scripts, `python -m`,
+  pytest, unittest, `manage.py`, `uv run`, servers that reload themselves, and what a shell script or Makefile starts, and follows worker
+  processes and forks. Values are shown whole, such as `Cart(items=[Item(name='pen')])`. Steps go over library code, unless a
+  breakpoint is in it. It is [debugpy](https://github.com/microsoft/debugpy), which comes with the plugin, for Python 3.10 and later.
+- `debug attach PID` needs GDB or LLDB before Python 3.14, and a system that lets one program look into another: on Linux
+  `sysctl kernel.yama.ptrace_scope=0`.
 
 ## Reports and contributions
 

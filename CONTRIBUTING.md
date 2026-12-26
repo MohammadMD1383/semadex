@@ -22,7 +22,7 @@ fix code that is right.
 
    ```sh
    cargo build
-   scripts/build-engines.sh js     # the engine you need: java, kotlin, js, php, go or rust
+   scripts/build-engines.sh js     # the engine you need: java, kotlin, js, php, go, rust or python
    ```
 
 4. Add a test that fails without your change, and run the tests of what you touched:

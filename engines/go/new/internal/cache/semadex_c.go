@@ -5,16 +5,23 @@ package cache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"go/ast"
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
@@ -107,12 +114,21 @@ func cErrors(ctx context.Context, msg string, mp *metadata.Package, source file.
 	if strings.HasPrefix(msg, cSilent) && len(mp.Errors) > 1 {
 		return nil, true // another one says why
 	}
-	dir := filepath.Dir(mp.GoFiles[0].Path())
+	out = cMessages(ctx, msg, source, mp.LoadDir, filepath.Dir(mp.GoFiles[0].Path()))
+	if len(out) == 0 {
+		out = append(out, &Diagnostic{URI: mp.GoFiles[0], Severity: protocol.SeverityError, Source: ListError, Message: strings.TrimSpace(msg)})
+	}
+	return out, true
+}
+
+// cMessages finds the errors in the output of a C compiler that ran in one of the folders.
+func cMessages(ctx context.Context, msg string, source file.Source, dirs ...string) (out []*Diagnostic) {
 	for _, m := range cError.FindAllStringSubmatch(msg, -1) {
 		if strings.HasPrefix(m[4], "note: ") || strings.HasPrefix(m[4], "warning: ") {
 			continue
 		}
-		for _, path := range []string{m[1], filepath.Join(mp.LoadDir, m[1]), filepath.Join(dir, m[1])} {
+		for _, dir := range append([]string{""}, dirs...) {
+			path := filepath.Join(dir, m[1])
 			if !filepath.IsAbs(path) {
 				continue
 			}
@@ -137,22 +153,34 @@ func cErrors(ctx context.Context, msg string, mp *metadata.Package, source file.
 			break
 		}
 	}
-	if len(out) == 0 {
-		out = append(out, &Diagnostic{URI: mp.GoFiles[0], Severity: protocol.SeverityError, Source: ListError, Message: strings.TrimSpace(msg)})
-	}
-	return out, true
+	return out
 }
 
 // withoutC hides the contents of large C sources from the go command, which would compile them. That
 // takes 40 seconds for SQLite, each time with other build tags, and the Go types of the C names come
-// from the headers and the comment above import "C" alone. Errors in the hidden sources are left to
-// the real build.
+// from the headers and the comment above import "C" alone. SemadexLargeC checks the hidden ones.
 func (s *Snapshot) withoutC(overlay map[string][]byte) map[string][]byte {
+	for _, sources := range s.largeC() {
+		for _, path := range sources {
+			if _, open := overlay[path]; !open {
+				if overlay == nil {
+					overlay = make(map[string][]byte)
+				}
+				overlay[path] = []byte("\n")
+			}
+		}
+	}
+	return overlay
+}
+
+// largeC returns the C sources in folders with much C code, by folder.
+func (s *Snapshot) largeC() map[string][]string {
 	const much = 500 << 10
 	type folder struct {
 		sources, others []string
 		size            int64
 	}
+	out := make(map[string][]string)
 	for mod := range s.view.workspaceModFiles.All() {
 		folders := make(map[string]*folder)
 		filepath.WalkDir(mod.DirPath(), func(path string, d fs.DirEntry, err error) error {
@@ -198,14 +226,161 @@ func (s *Snapshot) withoutC(overlay map[string][]byte) map[string][]byte {
 			}
 			for _, path := range f.sources {
 				// Some are included by others.
-				if _, open := overlay[path]; !open && !bytes.Contains(all, []byte(filepath.Base(path)+`"`)) {
-					if overlay == nil {
-						overlay = make(map[string][]byte)
-					}
-					overlay[path] = []byte("\n")
+				if !bytes.Contains(all, []byte(filepath.Base(path)+`"`)) {
+					out[dir] = append(out[dir], path)
 				}
 			}
 		}
 	}
-	return overlay
+	return out
+}
+
+// cChecks remembers what the C compiler said about a source, by its command line.
+var cChecks sync.Map // of string to *cCheck
+
+type cCheck struct {
+	said  string
+	files map[string]string // what it read, and the state of each then
+}
+
+func (c *cCheck) current() bool {
+	for path, state := range c.files {
+		if cState(path) != state {
+			return false
+		}
+	}
+	return true
+}
+
+func cState(path string) string {
+	i, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprint(i.Size(), i.ModTime().UnixNano())
+}
+
+// SemadexLargeC returns the errors in the C sources that are hidden from the go command, and an entry
+// without errors for each that is right. The compiler only reads them here and makes no code, which
+// takes a fraction of a second for SQLite.
+func (s *Snapshot) SemadexLargeC(ctx context.Context) (map[protocol.DocumentURI][]*Diagnostic, error) {
+	var mu sync.Mutex
+	out := make(map[protocol.DocumentURI][]*Diagnostic)
+	var g errgroup.Group
+	g.SetLimit(runtime.GOMAXPROCS(0))
+	for dir, sources := range s.largeC() {
+		commands, err := s.cCommands(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range sources {
+			command := commands[filepath.Ext(path)]
+			if command == nil || !slices.Contains(commands["files"], filepath.Base(path)) {
+				continue // not in this build
+			}
+			g.Go(func() error {
+				said, err := cSays(ctx, dir, append(slices.Clone(command), filepath.Base(path)))
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				uri := protocol.URIFromPath(path)
+				out[uri] = append(out[uri], nil...)
+				if strings.Contains(said, "_cgo_export.h") {
+					return nil // cgo writes that one during a build
+				}
+				for _, d := range cMessages(ctx, said, s, dir) {
+					out[d.URI] = append(out[d.URI], d)
+				}
+				return nil
+			})
+		}
+	}
+	return out, g.Wait()
+}
+
+// cCommands returns how the go command would call the compiler in a folder, by the ending of the
+// source, and under "files" the names of the sources in the build.
+func (s *Snapshot) cCommands(ctx context.Context, dir string) (map[string][]string, error) {
+	run := func(verb string, args []string, to any) error {
+		inv, cleanup, err := s.GoCommandInvocation(NoNetwork, dir, verb, args)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		if verb == "env" {
+			inv.BuildFlags = nil
+		}
+		stdout, err := s.view.GoCommandRunner().Run(ctx, *inv)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(stdout.Bytes(), to)
+	}
+	var env struct{ CC, CXX, CGO_CPPFLAGS, CGO_CFLAGS, CGO_CXXFLAGS, PKG_CONFIG string }
+	if err := run("env", []string{"-json", "CC", "CXX", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "PKG_CONFIG"}, &env); err != nil {
+		return nil, err
+	}
+	var p struct{ CFiles, CXXFiles, MFiles, CgoCPPFLAGS, CgoCFLAGS, CgoCXXFLAGS, CgoPkgConfig []string }
+	if err := run("list", []string{"-e", "-find", "-json=CFiles,CXXFiles,MFiles,CgoCPPFLAGS,CgoCFLAGS,CgoCXXFLAGS,CgoPkgConfig", "."}, &p); err != nil {
+		return nil, err
+	}
+	shared := append(strings.Fields(env.CGO_CPPFLAGS), p.CgoCPPFLAGS...)
+	if len(p.CgoPkgConfig) > 0 {
+		cmd := exec.CommandContext(ctx, env.PKG_CONFIG, append([]string{"--cflags", "--"}, p.CgoPkgConfig...)...)
+		cmd.Dir, cmd.Env = dir, append(os.Environ(), s.view.Env()...)
+		found, err := cmd.Output()
+		if err != nil {
+			return nil, nil // the go command says so
+		}
+		shared = append(shared, strings.Fields(string(found))...)
+	}
+	// One mistake near the top of a large source can lead to so many errors that they take minutes.
+	command := func(compiler, user string, flags []string) []string {
+		return slices.Concat(strings.Fields(compiler), []string{"-I", "."}, shared, strings.Fields(user), flags, []string{"-w", "-fsyntax-only", "-fmax-errors=20"})
+	}
+	c, cxx := command(env.CC, env.CGO_CFLAGS, p.CgoCFLAGS), command(env.CXX, env.CGO_CXXFLAGS, p.CgoCXXFLAGS)
+	return map[string][]string{
+		".c": c, ".m": c, ".cc": cxx, ".cpp": cxx, ".cxx": cxx, ".mm": cxx,
+		"files": slices.Concat(p.CFiles, p.CXXFiles, p.MFiles),
+	}, nil
+}
+
+// cSays runs a C compiler, or remembers what it said about the same files.
+func cSays(ctx context.Context, dir string, command []string) (string, error) {
+	key := dir + "\n" + strings.Join(command, "\n")
+	if c, ok := cChecks.Load(key); ok && c.(*cCheck).current() {
+		return c.(*cCheck).said, nil
+	}
+	deps, err := os.CreateTemp("", "semadex-*.d")
+	if err != nil {
+		return "", err
+	}
+	deps.Close()
+	defer os.Remove(deps.Name())
+	cmd := exec.CommandContext(ctx, command[0], append(slices.Clone(command[1:]), "-MD", "-MF", deps.Name())...)
+	cmd.Dir, cmd.Env = dir, append(os.Environ(), "LC_ALL=C")
+	said, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if exit := (*exec.ExitError)(nil); err != nil && !errors.As(err, &exit) {
+		return "", nil // no such compiler; the go command says so
+	}
+	// `name.o: name.c \`, and then one or more files on each line
+	read, _ := os.ReadFile(deps.Name())
+	_, list, ok := strings.Cut(string(read), ": ")
+	if !ok || strings.Contains(list, `\ `) {
+		return string(said), nil // it stopped early, or a name has a space
+	}
+	c := &cCheck{said: string(said), files: make(map[string]string)}
+	for _, name := range strings.Fields(strings.ReplaceAll(list, "\\\n", " ")) {
+		if !filepath.IsAbs(name) {
+			name = filepath.Join(dir, name)
+		}
+		c.files[name] = cState(name)
+	}
+	cChecks.Store(key, c)
+	return c.said, nil
 }

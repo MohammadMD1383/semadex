@@ -27,7 +27,7 @@ struct Tool {
 
 fn schema(props: Value, required: &[&str]) -> Value {
     let mut p = props;
-    p["project"] = json!({"type": "string", "description": "Project folder, if not the server's own"});
+    p["project"] = json!({"type": "string", "description": "Folder of another project"});
     json!({"type": "object", "properties": p, "required": required})
 }
 
@@ -51,7 +51,7 @@ fn flag(about: &str) -> Value {
     json!({"type": "boolean", "description": about})
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool {
         name: "outline",
         about: "Declarations in a file or type, with lines; file#function for its inside.",
@@ -77,8 +77,8 @@ const TOOLS: [Tool; 13] = [
     },
     Tool {
         name: "related",
-        about: "Code related to a symbol: usages (refs), callers, callees, implementations (impl), supertypes (supers), subtypes (subs).",
-        schema: || schema(json!({"at": text(AT), "what": choice(&["refs", "callers", "callees", "impl", "supers", "subs"]), "limit": limit()}), &["at", "what"]),
+        about: "Code related to a symbol: usages (refs), callers, callees, implementations (impl), supertypes (supers), subtypes (subs), commits that changed it (history).",
+        schema: || schema(json!({"at": text(AT), "what": choice(&["refs", "callers", "callees", "impl", "supers", "subs", "history"]), "patch": flag("history with diffs"), "limit": limit()}), &["at", "what"]),
         writes: false,
     },
     Tool {
@@ -98,6 +98,12 @@ const TOOLS: [Tool; 13] = [
                 &[],
             )
         },
+        writes: false,
+    },
+    Tool {
+        name: "trace",
+        about: "The places of a stack trace that are in this project, with their code. Any language.",
+        schema: || schema(json!({"text": text("The trace"), "limit": limit()}), &["text"]),
         writes: false,
     },
     Tool {
@@ -296,7 +302,9 @@ mod tests {
     #[test]
     fn the_tool_list_stays_small() {
         // About 4 characters a token: under 2,000 tokens in every conversation.
-        let n = list().to_string().len();
+        // Annotations are for the client and don't reach the model.
+        let n: usize = TOOLS.iter().map(|t| json!({"name": t.name, "description": t.about, "inputSchema": (t.schema)()}).to_string().len()).sum();
+        println!("{n} characters");
         assert!(n < 8000, "{n} characters");
     }
 

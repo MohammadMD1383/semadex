@@ -60,13 +60,14 @@ func main() {
 
 // A proxy sits between the client and Delve.
 type proxy struct {
-	mu     sync.Mutex // for out, asked and pauses
-	asked  map[int]*dap.EvaluateRequest
-	pauses map[int]bool // not answered yet
-	out    *os.File
-	writes sync.Mutex // for delve
-	delve  net.Conn
-	dir    string // for what it builds
+	mu        sync.Mutex // for out, asked and pauses
+	asked     map[int]*dap.EvaluateRequest
+	optimized bool         // whether the function looked at last is
+	pauses    map[int]bool // not answered yet
+	out       *os.File
+	writes    sync.Mutex // for delve
+	delve     net.Conn
+	dir       string // for what it builds
 }
 
 // requests passes on what the client asks. `launch` and `attach` are translated.
@@ -209,9 +210,12 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 			return m
 		}
 		// Delve runs functions only when told so.
-		if question != nil && strings.Contains(failed.Body.Error.Format, "without using 'call'") {
+		if question != nil && !strings.HasPrefix(question.Arguments.Expression, "call ") && strings.Contains(failed.Body.Error.Format, "without using 'call'") {
 			question.Arguments.Expression = "call " + question.Arguments.Expression
 			if again, err := json.Marshal(question); err == nil {
+				p.mu.Lock()
+				p.asked[question.Seq] = question
+				p.mu.Unlock()
 				go p.pass(again)
 				return nil
 			}
@@ -219,6 +223,11 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 		_, detail, _ := strings.Cut(failed.Body.Error.Format, ": ")
 		if detail != "" {
 			failed.Message += ": " + detail
+			if question != nil {
+				p.mu.Lock()
+				failed.Message += hint(detail, question.Arguments.Expression, p.optimized)
+				p.mu.Unlock()
+			}
 			m, _ = json.Marshal(failed)
 		}
 	case head.Command == "evaluate":
@@ -233,7 +242,33 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 		if answer.Body.Result == "" {
 			answer.Body.Result = "done"
 		}
+		answer.Body.Result = gone.ReplaceAllString(answer.Body.Result, optimizedAway)
 		m, _ = json.Marshal(answer)
+	case head.Command == "scopes":
+		var scopes dap.ScopesResponse
+		if json.Unmarshal(m, &scopes) == nil {
+			p.mu.Lock()
+			for i := range scopes.Body.Scopes {
+				s := &scopes.Body.Scopes[i]
+				if name, ok := strings.CutSuffix(s.Name, " (warning: optimized function)"); ok {
+					p.optimized = true
+					s.Name = name + " (the program is optimized; build it with " + allValues + " to see all of them)"
+				} else if i == 0 {
+					p.optimized = false
+				}
+			}
+			p.mu.Unlock()
+			m, _ = json.Marshal(scopes)
+		}
+	case head.Command == "variables":
+		var list dap.VariablesResponse
+		if json.Unmarshal(m, &list) == nil {
+			for i := range list.Body.Variables {
+				v := &list.Body.Variables[i]
+				v.Value = gone.ReplaceAllString(v.Value, optimizedAway)
+			}
+			m, _ = json.Marshal(list)
+		}
 	case head.Command == "threads":
 		var threads dap.ThreadsResponse
 		if json.Unmarshal(m, &threads) == nil && len(threads.Body.Threads) == 1 && threads.Body.Threads[0].Id <= 0 {
@@ -252,6 +287,29 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 		}
 	}
 	return m
+}
+
+const (
+	allValues     = "-gcflags='all=-N -l'"
+	optimizedAway = "(optimized away)"
+)
+
+// What Delve says when the compiler kept a value nowhere at this place.
+var gone = regexp.MustCompile(`\(unreadable (?:could not find loclist entry at \w+ for address \w+|empty OP stack)\)`)
+
+var called = regexp.MustCompile(`^(?:call )?\s*[\w.]+\(`)
+
+// hint says why Delve could not evaluate an expression, and what can be done.
+func hint(detail, expression string, optimized bool) string {
+	switch {
+	case strings.Contains(detail, "escaping pointer"):
+		return "; the function may keep that pointer, which only values on the heap allow, such as one that the program made with & or new and passed on"
+	case optimized && (strings.Contains(detail, "is not a function") || strings.Contains(detail, "optimized function") || strings.Contains(detail, "could not find symbol")):
+		return "; the program is optimized, so it may only be missing here: build it with " + allValues
+	case called.MatchString(expression) && (strings.Contains(detail, "could not find symbol") || strings.Contains(detail, "has no function")):
+		return "; a function that the program never calls is not in it, even if the source has it"
+	}
+	return ""
 }
 
 // raised counts the calls on top of the place in the project's code: the runtime's own, and after a

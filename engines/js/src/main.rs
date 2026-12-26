@@ -30,6 +30,7 @@ mod syntax;
 mod tasks;
 mod testing;
 mod text;
+mod to_typescript;
 mod uncovered;
 mod untyped;
 mod v8;
@@ -63,6 +64,10 @@ type Answer = Result<Value, Value>;
 pub fn failure(message: impl std::fmt::Display) -> Value {
     // RequestFailed: understood and refused.
     json!({"code": -32803, "message": message.to_string()})
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub struct Engine {
@@ -216,17 +221,7 @@ impl Engine {
                 }
             }
             "workspace/didChangeWatchedFiles" => {
-                let changes = p["changes"].as_array().map_or(&[][..], Vec::as_slice);
-                let mut docs = self.docs.lock().unwrap();
-                for update in docs.refresh(changes) {
-                    self.to_server(&update);
-                }
-                drop(docs);
-                let forgotten = self.projects.lock().unwrap().changed(changes);
-                self.to_server(&m);
-                if forgotten {
-                    self.looked.store(false, Ordering::Release);
-                }
+                self.files_changed(p["changes"].as_array().map_or(&[][..], Vec::as_slice));
             }
             "workspace/symbol"
             | "textDocument/definition"
@@ -332,6 +327,27 @@ impl Engine {
     }
 
     /// Every source file, those of frameworks included.
+    /// Notes that some work on this thread gives, instead of telling them at once.
+    pub fn collecting<R>(&self, work: impl FnOnce() -> R) -> (R, Vec<String>) {
+        NOTES.set(Some(Vec::new()));
+        let out = work();
+        (out, NOTES.take().unwrap_or_default())
+    }
+
+    /// Takes note of files that are new, other or gone on the disk.
+    pub fn files_changed(&self, changes: &[Value]) {
+        let mut docs = self.docs.lock().unwrap();
+        for update in docs.refresh(changes) {
+            self.to_server(&update);
+        }
+        drop(docs);
+        let forgotten = self.projects.lock().unwrap().changed(changes);
+        self.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
+        if forgotten {
+            self.looked.store(false, Ordering::Release);
+        }
+    }
+
     pub fn all_files(&self) -> Vec<PathBuf> {
         self.projects.lock().unwrap().all_files(self.root())
     }
@@ -562,6 +578,10 @@ impl Engine {
 
     /// Tells the reader of an answer what to know about it.
     pub fn note(&self, message: &str) {
+        let kept = NOTES.with_borrow_mut(|n| n.as_mut().map(|n| n.push(message.to_owned())).is_some());
+        if kept {
+            return;
+        }
         self.to_core(&json!({"jsonrpc": "2.0", "method": "semadex/note", "params": {"message": message}}));
     }
 }

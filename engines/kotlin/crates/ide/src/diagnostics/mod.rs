@@ -183,6 +183,7 @@ impl Check {
         match self {
             Check::Syntax
             | Check::UnresolvedReference
+            | Check::MissingImport
             | Check::ArgumentMismatch
             | Check::UnsafeCall
             | Check::NonExhaustiveWhen
@@ -207,7 +208,7 @@ impl Check {
             | Check::MissingOperator
             | Check::MissingElse
             | Check::UninitializedVariable => Severity::Error,
-            Check::MissingImport | Check::MissingPackage => Severity::Warning,
+            Check::MissingPackage => Severity::Warning,
             Check::UnnecessaryNotNullAssertion
             | Check::UnnecessarySafeCall
             | Check::UselessElvis

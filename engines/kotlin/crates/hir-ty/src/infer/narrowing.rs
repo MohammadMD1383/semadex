@@ -650,6 +650,45 @@ impl Inferrer<'_> {
         if !is_own && !self.is_only_for_values(member, receiver_type, self.text(name)) {
             return;
         }
+        self.record_unsafe_receiver(receiver, receiver_type, name, is_own);
+    }
+
+    /// semadex: `size` in `fun List<Int>?.count()`. Only with one receiver:
+    /// another may have the member too.
+    pub(super) fn check_implicit_receiver_not_null(
+        &mut self,
+        name: SyntaxNode<'_>,
+        member: ItemLocation,
+    ) {
+        if self.receivers.len() != 1 {
+            return;
+        }
+        let receiver_type = self.receiver_type(0);
+        let takes_no_null = receiver_type.nullability() == Nullability::Nullable
+            && !matches!(receiver_type, Ty::Nothing { .. })
+            && !NULL_SAFE_MEMBERS.contains(&self.text(name))
+            && (self.is_own_member(member)
+                || self.is_only_for_values(member, &receiver_type, self.text(name)));
+        if takes_no_null
+            && !self.is_unsure(Narrowed::Receiver(0))
+            && !self.in_uncertain_scope()
+            && hir_def::def_map::classpath_complete(self.db, self.file)
+        {
+            self.record_unsafe_call(UnsafeCall {
+                range: TextRange::of(name),
+                receiver: receiver_type,
+            });
+        }
+    }
+
+    /// The end of `check_receiver_not_null`: what `name` is of takes no null.
+    pub(super) fn record_unsafe_receiver(
+        &mut self,
+        receiver: SyntaxNode<'_>,
+        receiver_type: &Ty,
+        name: SyntaxNode<'_>,
+        is_own: bool,
+    ) {
         let call = UnsafeCall {
             range: TextRange::of(name),
             receiver: receiver_type.clone(),

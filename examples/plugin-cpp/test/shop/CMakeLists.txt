@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(shop CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_executable(shop src/main.cpp src/cart.cpp)
+target_include_directories(shop PRIVATE include)
+enable_testing()
+add_test(NAME runs COMMAND shop)

@@ -401,7 +401,7 @@ pub fn needs_parentheses(n: P<Node>, strength: ast::OperatorPrecedence) -> bool 
     match p.kind() {
         Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression | Kind::NewExpression | Kind::NonNullExpression | Kind::TaggedTemplateExpression => {
             // Arguments and indexes are apart; what comes before them is not.
-            let head = p.expression() == Some(n) || p.kind() == Kind::TaggedTemplateExpression && p.as_tagged_template_expression().tag == n;
+            let head = if p.kind() == Kind::TaggedTemplateExpression { p.as_tagged_template_expression().tag == n } else { p.expression() == Some(n) };
             let head_of_new = head && p.kind() == Kind::NewExpression;
             head && (strength < Strength::Member || head_of_new && strength < Strength::Primary) || !head && strength <= Strength::Comma
         }

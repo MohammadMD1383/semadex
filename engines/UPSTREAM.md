@@ -216,7 +216,34 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/hir-ty/src/members.rs`: `MutableList.iterator()` is a `MutableIterator`, and the members of the Java class
   behind a Kotlin collection are used only where Kotlin has none of the name.
 - `kotlin/crates/hir-def/src/resolver.rs`: a class nested in an interface isn't in scope in what implements it.
+- `kotlin/crates/hir-ty/src/infer/`: more errors: calls that two functions take equally well, arguments outside a type
+  parameter's bound, `return` in a lambda with the wrong type, a Java setter given the wrong type, `f.invoke()` and
+  `val (a, b) = …` on what may be null, members of a `this` that may be null, a `when` that needs an `else`, and
+  a setter of a `val`. `a?.b[0]` isn't one: the index belongs to the safe call. A file with a top-level property that has its
+  accessor on a line of its own was taken for a script, where names aren't judged (`declarations.rs`, `is_script`).
+- `kotlin/crates/ide/src/diagnostics/`: a missing import is an error, as for the compiler, except where
+  generated sources are missing.
+- `kotlin/crates/ide/src/assists/{restructure,hierarchy}.rs`: invert a boolean, put parameters into a class, name a
+  type, extract a superclass. A property that moves or goes takes its accessors on their own lines along.
+- `kotlin/crates/ide/src/{references,goto_definition}.rs`: the name before `=` in a call is the parameter, not the function. A
+  rename follows it into other files, reaches what `object : Base { … }` and classes in functions override
+  (`InferenceResult::local_overrides`) and every platform's `actual`, and keeps an import that others of the name need.
 - `java/crates/ide/src/assists.rs`: a generated constructor keeps the one without arguments when something calls it.
+- `kotlin/crates/ide/src/assists/java.rs`, `server/code_actions.rs`: a client that says `experimental.changesJava` gets with a
+  resolved refactoring what Java code needs (`data.java`), instead of a refusal; the core asks the Java engine for it at
+  the stubs. Refactorings refuse a use that can be of another overload, an overload that is there already, and code
+  that is private where it would go.
+- `java/crates/ide/src/facade.rs`: `facade`, a refactoring that isn't offered: what uses a static member finds it in a class
+  that another engine makes. `move_class.rs`: names written in full don't stop a move.
+- `java/crates/ide/src/assists/invert_boolean.rs`: also record components, parameters of methods that override each other,
+  what lambdas return, and `Boolean` that is never `null`. `rename.rs`: a written accessor goes with its component.
+- `java/crates/ide/src/change_signature/{parameter_object,exceptions}.rs`: parameter objects for methods that override each
+  other, lambdas, type variables, nested types and `...`; a new checked exception goes to the callers.
+- `java/crates/ide/src/hierarchy_refactor.rs`: abstract methods and generic classes when pushing down, generic classes when pulling
+  up; what a subclass couldn't see or the class still needs is refused. `move_refactoring.rs`: methods that call themselves,
+  members of generic classes, generic destinations.
+- `java/crates/project-model/src/lib.rs` (`module_folders`), `java-analyzer/src/kotlin_stubs.rs`: when the build can't be
+  imported, the sources and Kotlin classes of its modules are found by their folders.
 
 ## Not a fork: `js/`
 
@@ -269,3 +296,25 @@ Every six weeks. `.github/workflows/new-rust.yml` looks once a week, tries it, a
 4. Run the script again. The driver's tests compile items of every kind and compare what it wrote, so they find what
    changed its meaning and still compiles.
 5. Try some real projects: `semadex check --all`, usages and renames in ripgrep and Tokio give what they gave before.
+
+## Not a fork: `python/`
+
+Our own program around [Ruff](https://github.com/astral-sh/ruff), whose repository also holds the type checker ty (1.5.0), at a
+fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it and applies `ruff.patch`:
+
+- `ty_server/src/extension.rs`: a program around the server can answer requests itself, with the server's databases. All of
+  the project is checked, not only open files.
+- `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
+  what is certain to fail (`python/src/certain.rs`).
+- `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
+  exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
+- `ty_python_semantic/src/types/definition_resolution.rs` and `bound_super.rs`: `super().name` leads to the member of the class that follows,
+  so that usages and renames find it.
+- `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
+- `ty_ide`: some functions are public, and a symbol tells where its name is.
+
+The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, change the pin in `fetch.sh`, apply the patch by hand
+in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.
+
+[debugpy](https://github.com/microsoft/debugpy) 1.8.23, MIT, Copyright Microsoft Corporation, comes with the plugin as published on
+PyPI, without what is only for Windows. `src/debug.rs` talks to it, and `src/py/semadex_debug.py` puts it into each Python process.

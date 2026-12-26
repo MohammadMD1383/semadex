@@ -453,21 +453,16 @@ fn refuses_what_it_cannot_rewrite() {
         &["a"],
         "被赋值",
     );
+    check("class A { native void m$0(int a); }", &["a"], "native");
     check(
-        "class A { void m$0(int a, int... rest) {} }",
-        &["rest"],
-        "可变参数",
-    );
-    check(
-        "abstract class A { abstract void m$0(int a); }",
-        &["a"],
-        "没有方法体",
-    );
-    check("interface A { void m$0(int a); }", &["a"], "没有方法体");
-    check(
-        "class A { <T> void m$0(T a, int b) {} }",
+        "class A<T> { void m$0(T a) {} } class B extends A<String> { void m(String a) {} }",
         &["a"],
         "类型变量",
+    );
+    check(
+        "package p; class A { private class C {} void m$0(C a) {} }",
+        &["a"],
+        "看不到",
     );
     check("class A { void m$0(int a) {} }", &["nope"], "方法没有形参");
     check("class A { void m$0(int a) {} }", &[], "至少选择一个形参");
@@ -494,15 +489,99 @@ fn refuses_what_it_cannot_rewrite() {
 }
 
 #[test]
-fn refuses_overriding_and_overridden_methods() {
-    let messages = problems(
+fn methods_that_override_each_other_and_lambdas() {
+    let applied = introduce(
         r#"
-class A { void m$0(int a) {} }
-class B extends A { void m(int a) {} }
+//- /p/Shape.java
+package p;
+public interface Shape {
+    /** @param a one */
+    void dr$0aw(int a, int b, String c);
+}
+//- /q/Uses.java
+package q;
+import p.Shape;
+class Round implements Shape {
+    public void draw(int a, int other, String c) { System.out.println(a + other + c); }
+}
+class Uses {
+    int params = 3;
+    Shape one = (x, y, z) -> System.out.println(x + y + z);
+    Shape two = (int x, int y, String z) -> { int k = params; one.draw(x, y, z); };
+    Shape three = new Shape() { public void draw(int a, int b, String c) { one.draw(b, a, c); } };
+}
 "#,
-        &request(&["a"], "Args", Kind::Record),
+        &Request {
+            parameter_name: Some("params".to_owned()),
+            ..request(&["a", "b"], "Size", Kind::Record)
+        },
     );
-    assert!(messages[0].contains("覆写"), "{messages:?}");
+    let text = |path: &str| applied.file(path);
+    assert!(
+        text("/p/Shape.java").contains("void draw(Size params, String c);"),
+        "{}",
+        text("/p/Shape.java")
+    );
+    assert_eq!(
+        text("/q/Uses.java"),
+        r#"package q;
+import p.Shape;
+import p.Size;
+class Round implements Shape {
+    public void draw(Size params, String c) { System.out.println(params.a() + params.b() + c); }
+}
+class Uses {
+    int params = 3;
+    Shape one = (params, z) -> System.out.println(params.a() + params.b() + z);
+    Shape two = (Size params2, String z) -> { int k = params; one.draw(new Size(params2.a(), params2.b()), z); };
+    Shape three = new Shape() { public void draw(Size params, String c) { one.draw(new Size(params.b(), params.a()), c); } };
+}
+"#
+    );
+}
+
+#[test]
+fn type_variables_varargs_and_nested_types() {
+    let applied = introduce(
+        r#"
+//- /p/A.java
+package p;
+import java.util.List;
+class A<K extends Comparable<K>> {
+    enum Kind { X }
+    <T extends List<K>> void m$0(T all, Kind kind, int n, String... rest) {
+        for (String s : rest) m(all, kind, n, s, "b");
+        m(all, kind, n);
+        m(all, kind, n, rest);
+    }
+}
+"#,
+        &request(&["all", "kind", "rest"], "Args", Kind::Class),
+    );
+    assert_eq!(
+        applied.files[0].1,
+        r#"package p;
+import java.util.List;
+class A<K extends Comparable<K>> {
+    enum Kind { X }
+    <T extends List<K>> void m(Args<T, K> args, int n) {
+        for (String s : args.getRest()) m(new Args<>(args.getAll(), args.getKind(), s, "b"), n);
+        m(new Args<>(args.getAll(), args.getKind()), n);
+        m(new Args<>(args.getAll(), args.getKind(), args.getRest()), n);
+    }
+}
+"#
+    );
+    let created = &applied.created[0].1;
+    assert!(
+        created.starts_with(
+            "package p;\n\nimport java.util.List;\nimport p.A.Kind;\n\n\
+             public class Args<T extends List<K>, K extends Comparable<K>> {\n    \
+             private final T all;\n    private final Kind kind;\n    private final String[] rest;\n\n    \
+             public Args(T all, Kind kind, String... rest) {\n"
+        ),
+        "{created}"
+    );
 }
 
 #[test]
@@ -568,7 +647,7 @@ class Shop {
         crate::change_signature::introduce_parameter_object_info(&fx.db, position(&fx)).is_none()
     );
 
-    let fx = fixture("abstract class A { abstract void m$0(int a); }");
+    let fx = fixture("class A { native void m$0(int a); }");
     let info =
         crate::change_signature::introduce_parameter_object_info(&fx.db, position(&fx)).unwrap();
     assert_eq!(info.problems.len(), 1);

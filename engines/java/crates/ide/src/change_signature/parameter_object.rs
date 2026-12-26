@@ -18,8 +18,8 @@ use syntax::{
 
 use super::{
     change_signature_edit_with, classes_in, declaration_at, dialog_param_ty, effective_visibility,
-    sig_of, ChangeSignatureParameter, ChangeSignatureParameterEdit, ChangeSignatureRequest,
-    Refactoring, SigParam,
+    in_local_class, sig_of, ChangeSignatureParameter, ChangeSignatureParameterEdit,
+    ChangeSignatureRequest, Refactoring, SigParam,
 };
 use crate::{
     assists::{RefactorProblem, RefactorSeverity},
@@ -67,6 +67,8 @@ pub(super) struct Pack {
     /// 每个被打包的形参对应的访问器调用，比如 `name()` 或 `getName()`
     pub accessors: Vec<String>,
     pub package: String,
+    /// semadex: `new Range(` or `new Range<>(`
+    pub creation: String,
 }
 
 impl Pack {
@@ -125,14 +127,137 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
-fn has_type_param(ty: &Ty) -> bool {
+/// semadex: what the new class writes in its types.
+struct Written<'a> {
+    db: &'a dyn Db,
+    file: base_db::SourceFile,
+    /// The type variables, with their bounds
+    type_params: Vec<(hir::TypeParamId, String)>,
+    /// Classes in other classes, by their names for an import
+    nested: Vec<String>,
+    types: String,
+}
+
+impl Written<'_> {
+    /// Takes the types in `node`, the parameter `name` or a type variable.
+    fn add(&mut self, name: &str, node: &SyntaxNode) -> Result<(), String> {
+        let db = self.db;
+        let scope = Semantics::new(db).type_scope(self.file, node);
+        let types = node.children().filter_map(ast::Type::cast);
+        for written in types {
+            let ty = hir::lower_type_ref(db, &scope, &hir::lower_type(&written));
+            let text = written.syntax().text().to_string();
+            self.types.push_str(&text);
+            self.types.push(' ');
+            let mut classes = Vec::new();
+            classes_in(&ty, &mut classes);
+            for class in classes {
+                self.add_nested(name, class, &text)?;
+            }
+            let mut variables = Vec::new();
+            type_params_in(&ty, &mut variables);
+            for variable in variables {
+                if self.type_params.iter().any(|(known, _)| *known == variable) {
+                    continue;
+                }
+                let source = Definition::TypeParam(variable)
+                    .source(db)
+                    .filter(|source| source.file == self.file);
+                let root = base_db::parse(db, self.file).syntax_node();
+                let declared = source.and_then(|source| {
+                    let element = root.covering_element(source.full_range);
+                    let mut nodes = element.ancestors();
+                    nodes.find(|n| n.kind() == SyntaxKind::TYPE_PARAM)
+                });
+                let Some(declared) = declared else {
+                    return Err(base_db::tr!(
+                        "形参 `{}` 的类型用到了找不到声明的类型变量",
+                        "The type of `{}` uses a type variable that is declared elsewhere",
+                        name
+                    ));
+                };
+                self.type_params
+                    .push((variable, declared.text().to_string()));
+                self.add(name, &declared)?;
+                for bounds in declared.children() {
+                    self.add(name, &bounds)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_nested(&mut self, name: &str, class: hir::ClassId, text: &str) -> Result<(), String> {
+        let db = self.db;
+        let Some(data) = class_data(db, class).filter(|d| d.is_source) else {
+            return Ok(());
+        };
+        if !data.binary_name.contains('$') {
+            return Ok(());
+        }
+        let hidden = || {
+            base_db::tr!(
+                "形参 `{}` 的类型是嵌套类型，新类里看不到它",
+                "The type of `{}` is a nested type that the new class cannot see",
+                name
+            )
+        };
+        let same_package = package_of(&base_db::parse(db, self.file).syntax_node())
+            == data.package().replace('/', ".");
+        let mut outer = Some(class);
+        while let Some(at) = outer {
+            let data = class_data(db, at).ok_or_else(hidden)?;
+            let is_public = data.flags.contains(hir::Modifiers::PUBLIC);
+            let is_private = data.flags.contains(hir::Modifiers::PRIVATE);
+            if is_private || !(is_public || same_package) {
+                return Err(hidden());
+            }
+            outer = data
+                .outer
+                .as_ref()
+                .and_then(|outer| hir::lookup_class(db, hir::Platform::of_class(db, at), outer));
+        }
+        let qualified = class.qualified_name(db);
+        let is_simple = text
+            .split('.')
+            .next()
+            .is_some_and(|first| mentions(first, &data.name));
+        if is_simple && !self.nested.contains(&qualified) {
+            if data.package().is_empty() || in_local_class(db, class) {
+                return Err(hidden());
+            }
+            self.nested.push(qualified);
+        }
+        Ok(())
+    }
+
+    /// `<T extends Number>` for the class and `<T>` for its uses.
+    fn type_params(&self) -> (String, String) {
+        if self.type_params.is_empty() {
+            return Default::default();
+        }
+        let all = self.type_params.iter();
+        let declared: Vec<&str> = all.clone().map(|(_, text)| text.as_str()).collect();
+        let names: Vec<String> = all
+            .map(|(id, _)| hir::type_param_name(self.db, *id).to_string())
+            .collect();
+        (
+            format!("<{}>", declared.join(", ")),
+            format!("<{}>", names.join(", ")),
+        )
+    }
+}
+
+pub(crate) fn type_params_in(ty: &Ty, all: &mut Vec<hir::TypeParamId>) {
     match ty {
-        Ty::TypeParam(_) => true,
-        Ty::Class(_, args) => args.iter().any(has_type_param),
-        Ty::Array(element) => has_type_param(element),
-        Ty::Wildcard(hir::Wildcard::Extends(b) | hir::Wildcard::Super(b)) => has_type_param(b),
-        Ty::Intersection(parts) => parts.iter().any(has_type_param),
-        _ => false,
+        Ty::TypeParam(id) => all.push(*id),
+        Ty::Class(_, args) => args.iter().for_each(|arg| type_params_in(arg, all)),
+        Ty::Array(element) => type_params_in(element, all),
+        Ty::Wildcard(hir::Wildcard::Extends(bound) | hir::Wildcard::Super(bound)) => {
+            type_params_in(bound, all);
+        }
+        Ty::Intersection(parts) => parts.iter().for_each(|part| type_params_in(part, all)),
+        _ => {}
     }
 }
 
@@ -270,10 +395,14 @@ pub(crate) fn introduce_parameter_object_edit(
             "Constructors of records are not supported"
         )));
     }
-    if !decl.children().any(|n| n.kind() == SyntaxKind::BLOCK) {
+    let is_native = decl
+        .children()
+        .find_map(ast::ModifierList::cast)
+        .is_some_and(|list| list.has(SyntaxKind::NATIVE_KW));
+    if is_native {
         return Err(fail(base_db::tr!(
-            "这个方法没有方法体（抽象、接口或 native 方法），暂不支持",
-            "The method has no body (abstract, interface or native); it is not supported"
+            "native 方法没有方法体，不支持",
+            "The method is native: its code is not Java"
         )));
     }
 
@@ -286,13 +415,6 @@ pub(crate) fn introduce_parameter_object_edit(
                 name
             )));
         };
-        if old.params[index].varargs {
-            return Err(fail(base_db::tr!(
-                "可变参数 `{}` 不能收进对象",
-                "The varargs parameter `{}` cannot be moved into the object",
-                name
-            )));
-        }
         if indices.contains(&index) {
             return Err(fail(base_db::tr!(
                 "形参 `{}` 重复",
@@ -310,34 +432,20 @@ pub(crate) fn introduce_parameter_object_edit(
     }
     indices.sort_unstable();
 
-    let scope_node = decl
-        .children()
-        .find(|n| n.kind() == SyntaxKind::PARAM_LIST)
-        .unwrap_or_else(|| decl.clone());
-    let scope = sema.type_scope(file, &scope_node);
+    let mut written = Written {
+        db,
+        file,
+        type_params: Vec::new(),
+        nested: Vec::new(),
+        types: String::new(),
+    };
     for &i in &indices {
         let param = &old.params[i];
-        let ty = hir::lower_type_ref(db, &scope, &hir::lower_param_type(&param.node));
-        if has_type_param(&ty) {
-            return Err(fail(base_db::tr!(
-                "形参 `{}` 的类型用到了类型变量，新类里没有它",
-                "The type of `{}` uses a type variable, which the new class does not declare",
-                param.name
-            )));
-        }
-        let mut classes = Vec::new();
-        classes_in(&ty, &mut classes);
-        let nested_source = classes.iter().any(|c| {
-            class_data(db, *c).is_some_and(|d| d.is_source && d.binary_name.contains('$'))
-        });
-        if nested_source && !param.ty.contains('.') {
-            return Err(fail(base_db::tr!(
-                "形参 `{}` 的类型是嵌套类型，新类里看不到它",
-                "The type of `{}` is a nested type that the new class cannot see",
-                param.name
-            )));
-        }
+        written
+            .add(&param.name, param.node.syntax())
+            .map_err(fail)?;
     }
+    let (declared, arguments) = written.type_params();
 
     let kept = |i: usize| !indices.contains(&i);
     let accessors: Vec<String> = indices
@@ -350,6 +458,10 @@ pub(crate) fn introduce_parameter_object_edit(
         param_name: param_name.clone(),
         accessors,
         package: package.clone(),
+        creation: match written.type_params.is_empty() {
+            true => format!("new {class_name}("),
+            false => format!("new {class_name}<>("),
+        },
     };
 
     let mut parameters = Vec::new();
@@ -357,7 +469,7 @@ pub(crate) fn introduce_parameter_object_edit(
         if i == indices[0] {
             parameters.push(ChangeSignatureParameterEdit {
                 name: param_name.clone(),
-                ty: class_name.to_owned(),
+                ty: format!("{class_name}{arguments}"),
                 default_value: None,
             });
         }
@@ -384,8 +496,9 @@ pub(crate) fn introduce_parameter_object_edit(
         &old.params,
         &indices,
         request.kind,
-        class_name,
+        (class_name, &declared),
         &package,
+        &written,
     );
     change
         .file_creates
@@ -397,7 +510,8 @@ fn accessor(kind: IntroduceParameterObjectKind, param: &SigParam) -> String {
     match kind {
         IntroduceParameterObjectKind::Record => format!("{}()", param.name),
         IntroduceParameterObjectKind::Class => {
-            let prefix = if param.ty == "boolean" { "is" } else { "get" };
+            let is_boolean = param.ty == "boolean" && !param.varargs;
+            let prefix = if is_boolean { "is" } else { "get" };
             format!("{prefix}{}()", capitalize(&param.name))
         }
     }
@@ -408,20 +522,23 @@ fn class_text(
     params: &[SigParam],
     indices: &[usize],
     kind: IntroduceParameterObjectKind,
-    class_name: &str,
+    (class_name, type_params): (&str, &str),
     package: &str,
+    written: &Written<'_>,
 ) -> String {
     let selected: Vec<&SigParam> = indices.iter().map(|&i| &params[i]).collect();
     let components = selected
         .iter()
-        .map(|p| format!("{} {}", p.ty, p.name))
+        .map(|p| {
+            let dots = if p.varargs { "..." } else { "" };
+            format!("{}{dots} {}", p.ty, p.name)
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    let types = selected
-        .iter()
-        .map(|p| p.ty.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let stored = |p: &SigParam| match p.varargs {
+        true => format!("{}[]", p.ty),
+        false => p.ty.clone(),
+    };
 
     // 类型里用到的类，照搬原文件的 import
     let mut imports = Vec::new();
@@ -438,10 +555,17 @@ fn class_text(
                 || qualified
                     .rsplit('.')
                     .next()
-                    .is_some_and(|simple| mentions(&types, simple));
+                    .is_some_and(|simple| mentions(&written.types, simple));
             if used {
                 imports.push(import.syntax().text().to_string().trim().to_owned());
             }
+        }
+    }
+
+    for nested in &written.nested {
+        let import = format!("import {nested};");
+        if !imports.contains(&import) {
+            imports.push(import);
         }
     }
 
@@ -459,13 +583,13 @@ fn class_text(
     match kind {
         IntroduceParameterObjectKind::Record => {
             text.push_str(&format!(
-                "public record {class_name}({components}) {{\n}}\n"
+                "public record {class_name}{type_params}({components}) {{\n}}\n"
             ));
         }
         IntroduceParameterObjectKind::Class => {
-            text.push_str(&format!("public class {class_name} {{\n"));
+            text.push_str(&format!("public class {class_name}{type_params} {{\n"));
             for p in &selected {
-                text.push_str(&format!("    private final {} {};\n", p.ty, p.name));
+                text.push_str(&format!("    private final {} {};\n", stored(p), p.name));
             }
             text.push_str(&format!("\n    public {class_name}({components}) {{\n"));
             for p in &selected {
@@ -475,7 +599,7 @@ fn class_text(
             for p in &selected {
                 text.push_str(&format!(
                     "\n    public {} {} {{\n        return {};\n    }}\n",
-                    p.ty,
+                    stored(p),
                     accessor(kind, p),
                     p.name
                 ));
@@ -506,48 +630,65 @@ impl Refactoring<'_> {
         self.edits.imports.push((file.file_id(self.db), edit));
     }
 
-    /// 签名之外的限制，以及方法体里对被打包形参的读取：`a` 换成 `params.a()`。
-    pub(super) fn rewrite_packed_reads(&mut self, decl: &SyntaxNode) -> Result<(), String> {
+    /// 方法体里对被打包形参的读取：`a` 换成 `params.a()`。
+    /// semadex: also in the methods that it overrides or that override it.
+    pub(super) fn rewrite_packed_reads(
+        &mut self,
+        file: base_db::SourceFile,
+        decl: &SyntaxNode,
+    ) -> Result<(), String> {
         let db = self.db;
         let Some(pack) = self.pack.clone() else {
             return Ok(());
         };
-        if self.family.len() > 1 || self.diamond_overrides_exist() {
+        let has_others = self.family.len() > 1 || self.diamond_overrides_exist();
+        if has_others && pack.creation.contains('<') {
             return Err(base_db::tr!(
-                "这个方法有覆写或被覆写，暂不支持",
-                "The method overrides or is overridden; it is not supported"
+                "形参的类型用到了类型变量，而这个方法有覆写或被覆写",
+                "The types use a type variable, and the method overrides or is overridden"
             ));
         }
-        let Some(body) = decl.children().find(|n| n.kind() == SyntaxKind::BLOCK) else {
+        let (Some(sig), Some(body)) = (
+            super::sig_of(decl),
+            decl.children().find(|n| n.kind() == SyntaxKind::BLOCK),
+        ) else {
             return Ok(());
         };
-        if super::body_local_conflict(
-            db,
-            self.file,
-            decl,
-            self.old,
-            &pack.param_name,
-            pack.indices[0],
-        )
-        .is_some()
-        {
+        let (index, name) = (pack.indices[0], &pack.param_name);
+        if super::body_local_conflict(db, file, decl, &sig, name, index).is_some() {
             return Err(base_db::tr!(
                 "形参名 `{}` 与方法体里的局部变量重名",
                 "The parameter name `{}` is already used by a local variable in the method body",
                 pack.param_name
             ));
         }
+        let params: Vec<ast::Param> = sig.params.iter().map(|p| p.node.clone()).collect();
+        self.rewrite_reads_in(file, &params, &body, name)
+    }
+
+    /// semadex: reads of the packed ones of `params` in `body`, where the object is `object`.
+    pub(super) fn rewrite_reads_in(
+        &mut self,
+        file: base_db::SourceFile,
+        params: &[ast::Param],
+        body: &SyntaxNode,
+        object: &str,
+    ) -> Result<(), String> {
+        let db = self.db;
+        let Some(pack) = self.pack.clone() else {
+            return Ok(());
+        };
+        let is_packed = |name: &str| {
+            let mut packed = pack.indices.iter().filter_map(|&i| params.get(i)?.name());
+            packed.any(|param| param.text() == name)
+        };
         for token in body
             .descendants_with_tokens()
             .filter_map(|e| e.into_token())
             .filter(|t| t.kind() == SyntaxKind::IDENT)
         {
             let name = token.text();
-            let packed = pack
-                .indices
-                .iter()
-                .position(|&i| self.old.params[i].name == name);
-            if packed.is_none() && name != pack.param_name {
+            if !is_packed(name) && name != object {
                 continue;
             }
             let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
@@ -560,25 +701,23 @@ impl Refactoring<'_> {
             else {
                 continue;
             };
-            let target = match self.sema.classify_name_ref(self.file, &name_ref) {
+            let target = match self.sema.classify_name_ref(file, &name_ref) {
                 Some(Definition::Local(local)) => {
                     let decl_range = hir::infer(db, local.body).local(local.id).decl_range;
                     pack.indices.iter().position(|&i| {
-                        self.old.params[i]
-                            .node
-                            .syntax()
-                            .text_range()
-                            .contains_range(decl_range)
+                        params
+                            .get(i)
+                            .is_some_and(|p| p.syntax().text_range().contains_range(decl_range))
                     })
                 }
                 _ => None,
             };
             let Some(k) = target else {
-                if name == pack.param_name {
+                if name == object {
                     return Err(base_db::tr!(
                         "形参名 `{}` 会遮住方法体里同名的符号",
                         "The parameter name `{}` would hide a symbol of the same name in the method body",
-                        pack.param_name
+                        object
                     ));
                 }
                 continue;
@@ -592,9 +731,9 @@ impl Refactoring<'_> {
             }
             self.edits.replace(
                 db,
-                self.file,
+                file,
                 name_expr.text_range(),
-                format!("{}.{}", pack.param_name, pack.accessors[k]),
+                format!("{}.{}", object, pack.accessors[k]),
             );
         }
         Ok(())

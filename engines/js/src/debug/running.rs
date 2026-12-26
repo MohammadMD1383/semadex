@@ -3,7 +3,6 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Where Node listens when a signal opens the inspector.
@@ -26,6 +25,9 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
     if let Some(url) = listening() {
         return Ok((url, false));
     }
+    if program(pid).is_some_and(|n| n.starts_with("bun")) {
+        return Err(format!("process {pid} is Bun, which can't be joined while it runs; start it with `debug start -- bun ..`"));
+    }
     // The signal ends a program that does not expect it.
     if !expects_signal(pid) {
         return Err(format!("process {pid} is not Node.js, or was started with --disable-sigusr1. Deno has to be started with --inspect, a browser with --remote-debugging-port=9222"));
@@ -45,13 +47,18 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
     Err(format!("process {pid} did not open its inspector; it may have its own use for SIGUSR1"))
 }
 
-fn is_node(pid: i32) -> bool {
+/// The name of the file that a process runs.
+fn program(pid: i32) -> Option<String> {
     let name = std::fs::read_link(format!("/proc/{pid}/exe")).ok().or_else(|| {
         let out = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).trim().into())
     });
+    Some(name?.file_name()?.to_str()?.to_owned())
+}
+
+fn is_node(pid: i32) -> bool {
     // A replaced binary is `node (deleted)`.
-    name.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("node"))
+    program(pid).is_some_and(|n| n.starts_with("node"))
 }
 
 fn expects_signal(pid: i32) -> bool {

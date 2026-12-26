@@ -7,7 +7,7 @@ use syntax::{SyntaxNode, TextRange};
 use super::{
     Change, Changes, Context, Offer, ancestors, first_byte, has_word, insert, is_name,
     is_unqualified, long_strings, names, names_of_others, not_in_java, overrides_unknown,
-    reindented,
+    reindented, whole_range, with_accessors,
 };
 use crate::diagnostics::TextEdit;
 use crate::references::references;
@@ -15,6 +15,7 @@ use crate::references::references;
 pub(super) fn offers(context: &Context<'_>) -> Vec<Offer> {
     let mut out = Vec::new();
     out.extend(extract_interface(context));
+    out.extend(extract_superclass(context));
     if let Some(member) = Selected::of(context) {
         out.extend(pull_up(context, &member));
         out.extend(push_down(context, &member));
@@ -123,7 +124,9 @@ fn without_parameters(
     let tree = hir::file_item_tree(context.db, context.source);
     let parameters = &tree.item(member.class.item).type_parameters;
     let used = parameters.iter().find(|p| {
-        syntax::descendants(code)
+        with_accessors(code)
+            .into_iter()
+            .flat_map(syntax::descendants)
             .any(|n| n.kind() == "type_identifier" && context.text(n) == p.name.to_string())
     });
     match used {
@@ -143,7 +146,7 @@ struct Head {
 }
 
 /// `Outer.` for the name of a class inside of `Outer`.
-fn class_around(context: &Context<'_>, name: SyntaxNode<'_>) -> Option<String> {
+pub(super) fn class_around(context: &Context<'_>, name: SyntaxNode<'_>) -> Option<String> {
     let path = hir::Path::new([hir::Name::new(context.text(name))]);
     let found = hir::resolve_type_path(context.db, context.source, &path, name.start_byte());
     let hir::Resolution::Declaration(found) = found else {
@@ -253,7 +256,9 @@ fn head(
         let ItemKind::Property { mutable } = item.kind else {
             return Err("it isn't a property".to_owned());
         };
+        let accessors = with_accessors(node).into_iter().skip(1);
         let hides_setter = syntax::named_children(node)
+            .chain(accessors)
             .find(|n| n.kind() == "setter")
             .is_some_and(|setter| {
                 syntax::descendants(setter).any(|n| n.kind() == "visibility_modifier")
@@ -365,6 +370,35 @@ fn extract_interface(context: &Context<'_>) -> Option<Offer> {
     Some(offer.named(&suggested))
 }
 
+/// The type parameters that a type made from the class `node` needs for `code`: as declared, as
+/// passed on by the class, and what is said of them after `where`.
+fn generics_for(
+    context: &Context<'_>,
+    node: SyntaxNode<'_>,
+    code: &str,
+) -> (String, String, String) {
+    let part = |kind: &'static str| syntax::named_children(node).filter(move |n| n.kind() == kind);
+    let written = part("type_parameters").next();
+    let parameters: Vec<&str> = written
+        .into_iter()
+        .flat_map(syntax::named_children)
+        .filter(|n| n.kind() == "type_parameter")
+        .filter_map(|p| syntax::named_children(p).find(|n| n.kind() == "type_identifier"))
+        .map(|n| context.text(n))
+        .collect();
+    let is_generic = parameters.iter().any(|p| has_word(code, p));
+    match written.filter(|_| is_generic) {
+        Some(written) => (
+            context.text(written).to_owned(),
+            format!("<{}>", parameters.join(", ")),
+            part("type_constraints")
+                .next()
+                .map_or(String::new(), |b| format!(" {}", context.text(b))),
+        ),
+        None => Default::default(),
+    }
+}
+
 fn interface(
     context: &Context<'_>,
     node: SyntaxNode<'_>,
@@ -424,26 +458,8 @@ fn interface(
         return Err("choose at least one member".to_owned());
     }
     let part = |kind: &'static str| syntax::named_children(node).filter(move |n| n.kind() == kind);
-    let written = part("type_parameters").next();
     let everything = lines.join("\n");
-    let parameters: Vec<&str> = written
-        .into_iter()
-        .flat_map(syntax::named_children)
-        .filter(|n| n.kind() == "type_parameter")
-        .filter_map(|p| syntax::named_children(p).find(|n| n.kind() == "type_identifier"))
-        .map(|n| context.text(n))
-        .collect();
-    let is_generic = parameters.iter().any(|p| has_word(&everything, p));
-    let (generics, arguments, bounds) = match written.filter(|_| is_generic) {
-        Some(written) => (
-            context.text(written).to_owned(),
-            format!("<{}>", parameters.join(", ")),
-            part("type_constraints")
-                .next()
-                .map_or(String::new(), |b| format!(" {}", context.text(b))),
-        ),
-        None => Default::default(),
-    };
+    let (generics, arguments, bounds) = generics_for(context, node, &everything);
     let item_visibility = {
         let map = hir::file_item_source_map(context.db, context.source);
         let class = map
@@ -482,6 +498,372 @@ fn interface(
     edits.push(edit);
     edits.extend(context.import_edits(imports));
     Ok(context.change(edits))
+}
+
+/// The names of what an abstract class made from this one can have, and where they are declared.
+fn own_members<'a>(
+    context: &'a Context<'_>,
+    node: SyntaxNode<'a>,
+    class: hir::ItemId,
+) -> Vec<(SyntaxNode<'a>, ItemLocation)> {
+    let map = hir::file_item_source_map(context.db, context.source);
+    let tree = hir::file_item_tree(context.db, context.source);
+    let kinds = [
+        "function_declaration",
+        "property_declaration",
+        "class_parameter",
+    ];
+    let children = tree.item(class).children.iter().copied();
+    children
+        .filter(|item| {
+            matches!(
+                tree.item(*item).kind,
+                ItemKind::Function | ItemKind::Property { .. }
+            )
+        })
+        .filter_map(|item| {
+            let name = context.node_at(map.ranges(item).name_range)?;
+            let declaration = ancestors(name).find(|n| kinds.contains(&n.kind()))?;
+            let is_own = TextRange::of(node).contains_range(TextRange::of(declaration));
+            is_own.then(|| (declaration, ItemLocation::in_file(context.source, item)))
+        })
+        .collect()
+}
+
+fn is_constructor_property(context: &Context<'_>, name: TextRange) -> bool {
+    let parent = context.node_at(name).and_then(|name| name.parent());
+    parent.is_some_and(|parent| parent.kind() == "class_parameter")
+}
+
+/// A class above this one with members of it: `Base(load, abstract total)`.
+fn extract_superclass(context: &Context<'_>) -> Option<Offer> {
+    let name = context.target_name()?;
+    let node = name.parent()?;
+    let is_class = matches!(node.kind(), "class_declaration" | "object_declaration");
+    if !is_class || syntax::has_token(node, "interface") {
+        return None;
+    }
+    let map = hir::file_item_source_map(context.db, context.source);
+    let tree = hir::file_item_tree(context.db, context.source);
+    let class = map.item_at(TextRange::of(node))?;
+    let item = tree.item(class);
+    let can_extend = matches!(
+        item.kind,
+        ItemKind::Class(ClassKind::Class | ClassKind::Object)
+    ) && !item.modifiers.contains(Modifiers::VALUE);
+    let members: Vec<_> = own_members(context, node, class)
+        .into_iter()
+        .filter(|(_, location)| {
+            let modifiers = tree.item(location.item).modifiers;
+            !modifiers.contains(Modifiers::OVERRIDE) && !modifiers.contains(Modifiers::CONST)
+        })
+        .collect();
+    if !can_extend || members.is_empty() {
+        return None;
+    }
+    let suggested = format!("Base{}", context.text(name));
+    let wanted = context.name.as_deref().unwrap_or(&suggested);
+    let change = superclass(context, node, class, &members, wanted);
+    let title = "Extract a superclass, as in `Name` or `Name(member, abstract member)`";
+    let offer = Offer::new("extract.superclass", title, "refactor.extract", change);
+    Some(offer.named(&suggested))
+}
+
+fn superclass(
+    context: &Context<'_>,
+    node: SyntaxNode<'_>,
+    class: hir::ItemId,
+    members: &[(SyntaxNode<'_>, ItemLocation)],
+    wanted: &str,
+) -> Change {
+    let tree = hir::file_item_tree(context.db, context.source);
+    let modifiers = tree.item(class).modifiers;
+    if modifiers.contains(Modifiers::EXPECT) || modifiers.contains(Modifiers::ACTUAL) {
+        return Err("it is `expect` or `actual`, and has to change on each platform".to_owned());
+    }
+    let own = ItemLocation::in_file(context.source, class);
+    let types = Types::new(context.db, context.source);
+    let is_class = |ty: &hir::ClassType| {
+        let tree = hir::item_tree(context.db, ty.class.container);
+        !matches!(
+            tree.item(ty.class.item).kind,
+            ItemKind::Class(ClassKind::Interface)
+        ) && tree.item(ty.class.item).name.as_str() != "Any"
+    };
+    let above = types.all_supertypes(&types.self_type(own));
+    if let Some(above) = above.iter().skip(1).find(|ty| is_class(ty)) {
+        return Err(format!(
+            "it extends `{}` already; `pull.up` moves members there",
+            name_of(context, above.class)
+        ));
+    }
+    let part = |kind: &'static str| syntax::named_children(node).filter(move |n| n.kind() == kind);
+    if part("delegation_specifier").count() > 0 && !types.hierarchy_complete(own) {
+        return Err("it extends something that isn't found".to_owned());
+    }
+    let has_constructors = part("class_body")
+        .flat_map(|body| syntax::children_of_kind(body, "secondary_constructor"))
+        .next()
+        .is_some();
+    if has_constructors && part("primary_constructor").next().is_none() {
+        return Err("it has only constructors in its body, which would have to call it".to_owned());
+    }
+
+    let (name, list) = match wanted.split_once('(') {
+        Some((name, list)) => (name.trim(), list.trim_end().trim_end_matches(')')),
+        None => (wanted.trim(), ""),
+    };
+    if !syntax::names::is_plain_identifier(name) {
+        return Err(format!("`{name}` is no name for a class"));
+    }
+    super::restructure::is_new_class(context, name)?;
+    // The members that move, and those that are only declared above.
+    let mut moving: Vec<Selected<'_>> = Vec::new();
+    let mut declared: Vec<ItemLocation> = Vec::new();
+    let place = |location: &ItemLocation| {
+        let found = members.iter().find(|(_, member)| member == location);
+        found.map(|(node, _)| *node)
+    };
+    let selected = |location: ItemLocation| -> Result<_, String> {
+        let node = place(&location).ok_or("a member isn't readable")?;
+        Ok(Selected {
+            node,
+            location,
+            class_node: node_around(node),
+            class: own,
+        })
+    };
+    let wanted: Vec<(&str, bool)> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| match n.strip_prefix("abstract ") {
+            Some(name) => (name.trim(), true),
+            None => (n, false),
+        })
+        .collect();
+    let all_public = wanted.is_empty();
+    for (member, location) in members {
+        let item = tree.item(location.item);
+        let chosen = wanted
+            .iter()
+            .find(|(name, _)| *name == item.name.as_str())
+            .map(|(_, only_head)| *only_head);
+        let chosen =
+            chosen.or((all_public && item.visibility == Visibility::Public).then_some(false));
+        let Some(only_head) = chosen else {
+            continue;
+        };
+        if only_head || member.kind() == "class_parameter" {
+            declared.push(*location);
+        } else {
+            moving.push(selected(*location)?);
+        }
+    }
+    let known = |name: &str| {
+        members
+            .iter()
+            .any(|(_, location)| tree.item(location.item).name.as_str() == name)
+    };
+    if let Some((unknown, _)) = wanted.iter().find(|(name, _)| !known(name)) {
+        return Err(format!("it has no member `{unknown}` that could move"));
+    }
+    if moving.is_empty() && declared.is_empty() {
+        return Err("choose at least one member".to_owned());
+    }
+    let mut next = 0;
+    while let Some(part) = moving.get(next).copied() {
+        next += 1;
+        gets_its_value_there(context, part.node)?;
+        let mut from_constructor = Vec::new();
+        for needed in needed_of(context, &part, part.node, Some(&mut from_constructor))? {
+            let is_known = declared.contains(&needed.location)
+                || moving.iter().any(|m| m.location == needed.location);
+            if is_known {
+                continue;
+            }
+            let needed_item = tree.item(needed.location.item);
+            if needed_item.modifiers.contains(Modifiers::OVERRIDE) {
+                return Err(format!(
+                    "it needs `{}`, which overrides a member",
+                    needed_item.name
+                ));
+            }
+            moving.push(needed);
+        }
+        for needed in from_constructor {
+            if !declared.contains(&needed) {
+                declared.push(needed);
+            }
+        }
+    }
+    moving.sort_by_key(|m| m.node.start_byte());
+
+    let inner = member_indent(context, node);
+    let indent = context.indent(node.start_byte());
+    let mut edits = Vec::new();
+    let mut imports = Vec::new();
+    let mut heads = Vec::new();
+    let mut codes = Vec::new();
+    declared.sort_by_key(|location| place(location).map(|n| n.start_byte()));
+    for location in &declared {
+        let member = place(location).ok_or("it needs a member that overrides another")?;
+        let item = tree.item(location.item);
+        let head = head(context, context, member, *location)?;
+        let word = match item.visibility {
+            Visibility::Protected | Visibility::Private => "protected abstract ",
+            Visibility::Internal => "internal abstract ",
+            _ => "abstract ",
+        };
+        if item.visibility == Visibility::Private {
+            edits.push(protected(member)?);
+        }
+        let from = context.indent(member.start_byte());
+        let text = head
+            .text
+            .replace(&format!("\n{from}"), &format!("\n{inner}"));
+        heads.push(format!("{inner}{word}{text}"));
+        edits.extend(head.edits);
+        imports.extend(head.imports);
+    }
+    let mut removed: Vec<TextEdit> = Vec::new();
+    for part in &moving {
+        let stays = names(node).any(|n| {
+            let is_moved = moving
+                .iter()
+                .any(|m| whole_range(m.node).contains_range(TextRange::of(n)));
+            !is_moved && context.declaration(n) == Some(part.location)
+        });
+        let start = first_byte(context, part.node);
+        let from = context.indent(part.node.start_byte());
+        let mut code = context.parse.text()[start..whole_range(part.node).end as usize].to_owned();
+        if stays && tree.item(part.location.item).visibility == Visibility::Private {
+            let edit = protected(part.node)?;
+            let at = edit.range.start as usize - start..edit.range.end as usize - start;
+            code.replace_range(at, &edit.new_text);
+        }
+        let accessors = with_accessors(part.node).into_iter().skip(1);
+        let hides_setter = syntax::named_children(part.node).chain(accessors).any(|n| {
+            n.kind() == "setter"
+                && syntax::descendants(n).any(|n| n.kind() == "visibility_modifier")
+        });
+        if hides_setter && stays {
+            return Err(format!(
+                "only the class can set `{}`, and it does so in what stays",
+                tree.item(part.location.item).name
+            ));
+        }
+        let literal = long_strings(context, part.node);
+        codes.push(format!(
+            "{inner}{}",
+            reindented(&code, start, from, &inner, &literal)
+        ));
+        let edit = super::inline::removed(context, part.node);
+        match removed.last_mut() {
+            Some(last) if edit.range.start <= last.range.end => last.range.end = edit.range.end,
+            _ => removed.push(edit),
+        }
+    }
+    // Nothing is left in it.
+    let body = part("class_body").next();
+    let is_empty = |body: &SyntaxNode<'_>| {
+        syntax::named_children(*body).all(|child| {
+            let range = TextRange::of(child);
+            removed.iter().any(|edit| edit.range.contains_range(range))
+        })
+    };
+    if let Some(body) = body.filter(is_empty) {
+        let before = context.parse.text()[..body.start_byte()].trim_end().len();
+        removed = vec![TextEdit {
+            range: TextRange::new(before, body.end_byte()),
+            new_text: String::new(),
+        }];
+    }
+    edits.extend(removed);
+    let mut everything = heads.join("\n");
+    if !heads.is_empty() && !codes.is_empty() {
+        everything.push_str("\n\n");
+    }
+    everything.push_str(&codes.join("\n\n"));
+    let (generics, arguments, bounds) = generics_for(context, node, &everything);
+    let visibility = match tree.item(class).visibility {
+        Visibility::Internal => "internal ",
+        Visibility::Private => "private ",
+        Visibility::Protected => "protected ",
+        _ => "",
+    };
+    let code = format!(
+        "{visibility}abstract class {name}{generics}{bounds} {{\n{everything}\n{indent}}}\n\n{indent}"
+    );
+    edits.push(insert(first_byte(context, node), code));
+    let edit = match part("delegation_specifier").next() {
+        Some(first) => insert(first.start_byte(), format!("{name}{arguments}(), ")),
+        None => {
+            let before = ["primary_constructor", "type_parameters"];
+            let before = before.iter().find_map(|kind| part(kind).next());
+            let before = before.or_else(|| {
+                syntax::named_children(node)
+                    .find(|n| matches!(n.kind(), "type_identifier" | "simple_identifier"))
+            });
+            let before = before.ok_or("the class isn't readable")?;
+            insert(before.end_byte(), format!(" : {name}{arguments}()"))
+        }
+    };
+    edits.push(edit);
+    edits.extend(context.import_edits(imports));
+    Ok(context.change(edits))
+}
+
+fn node_around(member: SyntaxNode<'_>) -> SyntaxNode<'_> {
+    ancestors(member)
+        .skip(1)
+        .find(|n| matches!(n.kind(), "class_declaration" | "object_declaration"))
+        .unwrap_or(member)
+}
+
+/// `protected` instead of the `private` of a member.
+fn protected(member: SyntaxNode<'_>) -> Result<TextEdit, String> {
+    let word = syntax::named_children(member)
+        .find(|n| n.kind() == "modifiers")
+        .and_then(|n| syntax::named_children(n).find(|n| n.kind() == "visibility_modifier"));
+    let word = word.ok_or("it isn't readable")?;
+    Ok(TextEdit {
+        range: TextRange::of(word),
+        new_text: "protected".to_owned(),
+    })
+}
+
+/// Fails for a property that gets its value from the constructor of the class.
+fn gets_its_value_there(context: &Context<'_>, member: SyntaxNode<'_>) -> Result<(), String> {
+    for name in with_accessors(member).into_iter().flat_map(names) {
+        let Some((_, local)) = context.local(name) else {
+            continue;
+        };
+        if !whole_range(member).contains_range(local.name_range) {
+            return Err(format!(
+                "it uses `{}`, which only the constructor of the class has",
+                context.text(name)
+            ));
+        }
+    }
+    let has = |kinds: &[&str]| syntax::named_children(member).any(|n| kinds.contains(&n.kind()));
+    let is_late = syntax::named_children(member)
+        .find(|n| n.kind() == "modifiers")
+        .is_some_and(|n| {
+            ["lateinit", "abstract"]
+                .iter()
+                .any(|w| has_word(context.text(n), w))
+        });
+    let accessor = with_accessors(member).iter().any(|n| n.kind() == "getter");
+    if member.kind() == "property_declaration"
+        && !syntax::has_token(member, "=")
+        && !has(&["property_delegate", "getter"])
+        && !accessor
+        && !is_late
+    {
+        return Err("it is a property that gets its value in an `init`".to_owned());
+    }
+    Ok(())
 }
 
 /// Moves a member, and what it needs, to a class above. An interface gets the declaration only,
@@ -628,7 +1010,7 @@ fn pulled_up(
     while let Some(part) = moving.get(next).copied() {
         next += 1;
         without_parameters(context, member, part.node)?;
-        for needed in needed_of(context, member, part.node)? {
+        for needed in needed_of(context, member, part.node, None)? {
             if moving.iter().all(|m| m.location != needed.location) {
                 let needed_item = tree.item(needed.location.item);
                 if needed_item.modifiers.contains(Modifiers::OVERRIDE) {
@@ -659,13 +1041,13 @@ fn pulled_up(
         let stays = names(member.class_node).any(|n| {
             let is_moved = moving
                 .iter()
-                .any(|m| TextRange::of(m.node).contains_range(TextRange::of(n)));
+                .any(|m| whole_range(m.node).contains_range(TextRange::of(n)));
             !is_moved && context.declaration(n) == Some(part.location)
         });
         let start = first_byte(context, part.node);
         let from = context.indent(part.node.start_byte());
         let literal = long_strings(context, part.node);
-        let mut code = context.parse.text()[start..part.node.end_byte()].to_owned();
+        let mut code = context.parse.text()[start..whole_range(part.node).end as usize].to_owned();
         let is_private = tree.item(part.location.item).visibility == Visibility::Private;
         if is_private && (stays || part.location == member.location) {
             let word = syntax::descendants(part.node).find(|n| {
@@ -688,7 +1070,9 @@ fn pulled_up(
             _ => removed.push(edit),
         }
         if file != context.file() {
-            changes.import_for(context, part.node, file)?;
+            for code in with_accessors(part.node) {
+                changes.import_for(context, code, file)?;
+            }
         }
     }
     for edit in removed {
@@ -706,16 +1090,19 @@ fn without_head_parameters(context: &Context<'_>, member: &Selected<'_>) -> Resu
     Ok(())
 }
 
-/// The other members of the class that the code uses; fails for what can't leave the class.
+/// The other members of the class that the code uses; fails for what can't leave the class. The
+/// properties of its constructor go to `in_constructor`.
 fn needed_of<'a>(
     context: &'a Context<'_>,
     member: &Selected<'a>,
     code: SyntaxNode<'a>,
+    mut in_constructor: Option<&mut Vec<ItemLocation>>,
 ) -> Result<Vec<Selected<'a>>, String> {
     let tree = hir::file_item_tree(context.db, context.source);
     let map = hir::file_item_source_map(context.db, context.source);
     let mut out = Vec::new();
-    for node in syntax::descendants(code) {
+    let code = with_accessors(code);
+    for node in code.iter().copied().flat_map(syntax::descendants) {
         let parent = node.parent().map_or("", |p| p.kind());
         match node.kind() {
             "super_expression" => return Err("it uses `super`".to_owned()),
@@ -738,7 +1125,10 @@ fn needed_of<'a>(
         let Some(found) = found.filter(|d| d.file() == Some(context.source)) else {
             continue;
         };
-        if TextRange::of(code).contains_range(map.ranges(found.item).range) {
+        let is_inside = |code: &SyntaxNode<'_>| {
+            TextRange::of(*code).contains_range(map.ranges(found.item).range)
+        };
+        if code.iter().any(is_inside) {
             continue;
         }
         // Whether it is of this class, or of one inside.
@@ -759,6 +1149,12 @@ fn needed_of<'a>(
         });
         match place.filter(|p| p.class == member.class) {
             Some(place) => out.push(place),
+            // semadex: one of the constructor.
+            None if in_constructor.is_some() && is_constructor_property(context, range) => {
+                if let Some(all) = in_constructor.as_deref_mut() {
+                    all.push(found);
+                }
+            }
             None => {
                 return Err(format!(
                     "it uses `{}` of the class, which can't be moved with it",
@@ -790,7 +1186,7 @@ fn pushed_down(context: &Context<'_>, member: &Selected<'_>, below: &[ItemLocati
     let node = member.node;
     if item.modifiers.contains(Modifiers::ABSTRACT)
         || item.modifiers.contains(Modifiers::OVERRIDE)
-        || hir::override_family(context.db, member.location).len() > 1
+        || super::is_overridden(context, member.location)
     {
         return Err("it is more than one member: it is overridden or overrides another".to_owned());
     }
@@ -798,7 +1194,7 @@ fn pushed_down(context: &Context<'_>, member: &Selected<'_>, below: &[ItemLocati
     not_in_java(context, member.location.item)?;
     without_parameters(context, member, node)?;
     // What is private to the class can't be used from below.
-    for name in names(node) {
+    for name in with_accessors(node).into_iter().flat_map(names) {
         let private = context.declaration(name).filter(|d| {
             let tree = hir::item_tree(context.db, d.container);
             let item = tree.item(d.item);
@@ -821,7 +1217,7 @@ fn pushed_down(context: &Context<'_>, member: &Selected<'_>, below: &[ItemLocati
             }
         })
         .ok_or("it isn't readable")?;
-    let own_range = TextRange::of(node);
+    let own_range = whole_range(node);
     for used in references(context.db, context.file(), name.start_byte(), false) {
         if used.file == context.file() && own_range.contains_range(used.range) {
             continue;
@@ -866,7 +1262,7 @@ fn pushed_down(context: &Context<'_>, member: &Selected<'_>, below: &[ItemLocati
         }
     }
     let start = first_byte(context, node);
-    let code = context.parse.text()[start..node.end_byte()].to_owned();
+    let code = context.parse.text()[start..own_range.end as usize].to_owned();
     let from = context.indent(node.start_byte());
     let literal = long_strings(context, node);
     for class in below {
@@ -878,7 +1274,9 @@ fn pushed_down(context: &Context<'_>, member: &Selected<'_>, below: &[ItemLocati
         let text = reindented(&code, start, from, &inner, &literal);
         changes.edit(file, added(&there, place, &format!("{inner}{text}")));
         if file != context.file() {
-            changes.import_for(context, node, file)?;
+            for code in with_accessors(node) {
+                changes.import_for(context, code, file)?;
+            }
         }
     }
     changes.edit(context.file(), super::inline::removed(context, node));

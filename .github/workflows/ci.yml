@@ -24,3 +24,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # The example for plugins of others, installed as from a release of someone else.
+      - run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
+      - run: examples/plugin-cpp/package.sh
+      - run: examples/plugin-cpp/test/run.sh

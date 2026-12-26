@@ -151,7 +151,16 @@ func TestMove(t *testing.T) {
 				"main.go": {`d "example.com/m/store/flash-disk"`}, "store/store.go": {`"example.com/m/store/flash-disk"`, "disk.Read()"},
 			}},
 			{from: "store/n", to: "n", want: map[string][]string{"go.mod": {"=> ./n\n"}}},
-			{from: "store/disk", to: "store/n/disk", refused: "would belong to the module"},
+			{from: "store/disk", to: "store/n/disk", want: map[string][]string{
+				"main.go": {`d "example.com/m/store/n/disk"`}, "store/store.go": {`"example.com/m/store/n/disk"`},
+				"go.mod": {"example.com/m/store/n v0.0.0", "replace example.com/m/store/n => ./store/n"},
+			}},
+			{from: "nest", to: "store/n/nest", want: map[string][]string{"nest/nest.go": {`"example.com/m/store/n/nest/internal/egg"`}}},
+			{from: "store/disk/plain.go", to: "store/n/plain/plain.go", want: map[string][]string{
+				"store/disk/plain.go": {"package plain\n", `"example.com/m/store/disk"`},
+				"store/n/go.mod":      {"require example.com/m v0.0.0", "replace example.com/m => ../.."},
+				"main.go":             {`"example.com/m/store/n/plain"`}, "go.mod": {"example.com/m/store/n v0.0.0"},
+			}},
 			{from: "store/other.go", to: "store/another.go", want: map[string][]string{}},
 			{from: "store/other.go", to: "store/other_test.go", refused: "undefined: "},
 			{from: "store/disk/disk.go", to: "store/disk/disk_windows.go", refused: "undefined: "},
@@ -191,6 +200,91 @@ func TestMove(t *testing.T) {
 			maps.DeleteFunc(got, func(path, _ string) bool { return test.want[path] != nil })
 			if len(got) > 0 {
 				t.Errorf("%s to %s: also changes %v", test.from, test.to, got)
+			}
+		}
+	})
+}
+
+// Between the modules of a workspace, what the new one lacks is added to its go.mod and go.sum.
+func TestMoveBetweenModules(t *testing.T) {
+	const proxy = `
+-- example.com/lib@v1.2.0/go.mod --
+module example.com/lib
+
+go 1.26
+
+require example.com/deep v1.0.0
+-- example.com/lib@v1.2.0/lib.go --
+package lib
+
+import "example.com/deep"
+
+var V = deep.V
+-- example.com/deep@v1.0.0/go.mod --
+module example.com/deep
+
+go 1.26
+-- example.com/deep@v1.0.0/deep.go --
+package deep
+
+var V = 1
+`
+	const files = `
+-- go.work --
+go 1.26
+
+use (
+	./a
+	./b
+)
+-- a/go.mod --
+module example.com/a
+
+go 1.26
+
+require example.com/lib v1.2.0
+
+require example.com/deep v1.0.0 // indirect
+-- a/main.go --
+package main
+
+import "example.com/a/sub"
+
+func main() { sub.F() }
+-- a/sub/sub.go --
+package sub
+
+import "example.com/lib"
+
+func F() int { return lib.V }
+-- b/go.mod --
+module example.com/b
+
+go 1.26
+-- b/b.go --
+package b
+`
+	WithOptions(options(), ProxyFiles(proxy), WriteGoSum("a")).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("a/main.go")
+		edit, err := env.Editor.Server.WillRenameFiles(env.Ctx, &protocol.RenameFilesParams{Files: []protocol.FileRename{{
+			OldURI: env.Sandbox.Workdir.URI("a/sub"), NewURI: env.Sandbox.Workdir.URI("b/sub"),
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := ""
+		for _, c := range edit.DocumentChanges {
+			if c.CreateFile != nil {
+				all += "create " + env.Sandbox.Workdir.URIToPath(c.CreateFile.URI) + "\n"
+			} else {
+				for _, e := range protocol.AsTextEdits(c.TextDocumentEdit.Edits) {
+					all += e.NewText + "\n"
+				}
+			}
+		}
+		for _, want := range []string{"create b/go.sum", "require example.com/lib v1.2.0", "require example.com/deep v1.0.0 // indirect", "example.com/lib v1.2.0 h1:", "example.com/deep v1.0.0/go.mod h1:"} {
+			if !strings.Contains(all, want) {
+				t.Errorf("no %q in\n%s", want, all)
 			}
 		}
 	})

@@ -317,10 +317,18 @@ impl Check<'_> {
         let property = PropertyDeclaration::new_unchecked(node);
         let modifiers = item.modifiers;
         let initialized = crate::infer::initializer_of(node).is_some();
-        let mut invalid = |message: String| found.add(Rule::InvalidDeclaration, name, message);
         let ItemKind::Property { mutable } = item.kind else {
             return;
         };
+        let setter = property
+            .accessors()
+            .into_iter()
+            .find(|accessor| accessor.kind() == "setter");
+        if let (false, Some(setter)) = (mutable, setter) {
+            let message = format!("`{}` is a `val`: it can't have a setter", item.name);
+            found.add(Rule::InvalidDeclaration, TextRange::of(setter), message);
+        }
+        let mut invalid = |message: String| found.add(Rule::InvalidDeclaration, name, message);
         let has_accessors = !property.accessors().is_empty();
         let delegated = property.is_delegated();
         if modifiers.contains(Modifiers::LATEINIT) {

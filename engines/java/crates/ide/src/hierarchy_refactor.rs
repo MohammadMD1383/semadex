@@ -295,7 +295,7 @@ fn selected_member(class_body: &ast::ClassBody, offset: TextSize) -> Option<Stri
 
 pub(crate) fn target_of(db: &dyn Db, class: ClassId) -> Option<HierarchyTarget> {
     let data = class_data(db, class)?;
-    if !data.is_source || !data.type_params.is_empty() {
+    if !data.is_source {
         return None;
     }
     let qualified_name = data.binary_name.replace(['/', '$'], ".");
@@ -1153,6 +1153,7 @@ pub(crate) fn pull_up_edit(
     let mut imports = Vec::new();
     for (member, abstracted) in moving {
         let own_indent = line_indent(&source.text, member.decl.syntax().text_range().start());
+        check_type_variables(db, &source, target_class, &member, abstracted).map_err(fail)?;
         if abstracted {
             let ast::Member::MethodDecl(method) = &member.decl else {
                 continue;
@@ -1197,6 +1198,107 @@ pub(crate) fn pull_up_edit(
         edits.add(target.file, db, TextEdit::replace(range, text));
     }
     Ok(edits.finish())
+}
+
+/// semadex: whether the type variables that `member` is written with, and those behind what it
+/// uses, are the same ones in `target`.
+fn check_type_variables(
+    db: &dyn Db,
+    source: &ClassAt,
+    target: ClassId,
+    member: &Member,
+    is_abstract: bool,
+) -> Result<(), String> {
+    let sema = Semantics::new(db);
+    let target_params = class_data(db, target)
+        .map(|data| data.type_params.clone())
+        .unwrap_or_default();
+    // What the class passes for each type variable of the target.
+    let passed: Vec<String> = [
+        source.decl.extends_clause().map(|c| c.syntax().clone()),
+        source.decl.implements_clause().map(|c| c.syntax().clone()),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|clause| clause.children().filter_map(ast::ClassType::cast))
+    .find(|ty| {
+        let mut names = ty.syntax().children().filter_map(ast::NameRef::cast);
+        names.any(|name| {
+            matches!(sema.classify_name_ref(source.file, &name), Some(Definition::Class(c)) if c == target)
+        })
+    })
+    .and_then(|ty| ty.syntax().children().find_map(ast::TypeArgList::cast))
+    .map(|list| {
+        let args = list.syntax().children();
+        args.map(|arg| arg.text().to_string()).collect()
+    })
+    .unwrap_or_default();
+    let body = match &member.decl {
+        ast::Member::MethodDecl(method) if is_abstract => method.body(),
+        _ => None,
+    };
+    for name in member
+        .decl
+        .syntax()
+        .descendants()
+        .filter_map(ast::NameRef::cast)
+    {
+        let range = name.syntax().text_range();
+        let stays = body
+            .as_ref()
+            .is_some_and(|body| body.syntax().text_range().contains_range(range));
+        if stays {
+            continue;
+        }
+        let used = match sema.classify_name_ref(source.file, &name) {
+            Some(Definition::TypeParam(param)) => {
+                let is_own = param.owner == hir::GenericOwner::Class(source.class);
+                let same = target_params
+                    .iter()
+                    .zip(&passed)
+                    .any(|(there, here)| there.name == name.text() && *here == name.text());
+                is_own && !same
+            }
+            Some(def @ (Definition::Field(_) | Definition::Method(_))) => {
+                let owner = def.container_class();
+                let types = match &def {
+                    Definition::Field(field) => vec![hir::field_ty(db, *field)],
+                    Definition::Method(method) => {
+                        let sig = hir::method_sig(db, *method);
+                        let params = sig.params.iter().cloned();
+                        params.chain([sig.ret.clone()]).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let is_inherited = owner.is_some_and(|owner| {
+                    owner != source.class && hir::is_subclass_of(db, source.class, owner)
+                });
+                let given = target_params.iter().zip(&passed);
+                let mut given = given.map(|(there, here)| there.name.as_str() == here.as_str());
+                let all_same = target_params.len() == passed.len() && given.all(|same| same);
+                is_inherited
+                    && !all_same
+                    && types.iter().any(|ty| {
+                        let mut variables = Vec::new();
+                        crate::change_signature::type_params_in(ty, &mut variables);
+                        let of_class = |v: &hir::TypeParamId| {
+                            Some(v.owner) == owner.map(hir::GenericOwner::Class)
+                        };
+                        variables.iter().any(of_class)
+                    })
+            }
+            _ => false,
+        };
+        if used {
+            return Err(base_db::tr!(
+                "`{0}` 用到了 `{1}`，它的类型变量在目标类里是别的类型",
+                "`{0}` uses `{1}`, whose type variables are other types in the destination",
+                member.name,
+                name.text()
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,16 +1426,6 @@ pub(crate) fn push_down_edit(
                 make_abstract: true,
             });
         } else {
-            if member.kind == HierarchyMemberKind::Method {
-                if let ast::Member::MethodDecl(method) = &member.decl {
-                    if method.body().is_none() {
-                        return Err(fail(base_db::trs!(
-                            "抽象方法不能下移",
-                            "An abstract method cannot be pushed down"
-                        )));
-                    }
-                }
-            }
             prepared.push(Prepared {
                 member: (*member).clone(),
                 text: member.decl.syntax().text().to_string(),
@@ -1363,6 +1455,7 @@ pub(crate) fn push_down_edit(
             "The subclasses have no source files"
         )));
     }
+    check_push_down(db, &source, &target_classes, &prepared).map_err(fail)?;
     let mut edits = Edits::default();
     for target_class in &target_classes {
         let target_class = *target_class;
@@ -1374,13 +1467,27 @@ pub(crate) fn push_down_edit(
         let mut imports = Vec::new();
         for prepared_member in &prepared {
             let member = &prepared_member.member;
-            if target_has_field(db, target_class, member)
-                || target_has_method(db, target_class, member)
-            {
+            if target_has_field(db, target_class, member) {
                 continue;
             }
-            let mut text = prepared_member.text.clone();
-            if prepared_member.make_abstract {
+            // semadex: also one that overrides it with the types that a generic class is given.
+            let own = own_version(db, target_class, member);
+            if let Some((method, overrides_others)) = own {
+                if !prepared_member.make_abstract && !overrides_others {
+                    if let Some(range) = override_annotation(db, target.file, method) {
+                        edits.add(target.file, db, TextEdit::replace(range, ""));
+                    }
+                }
+                continue;
+            }
+            let is_abstract = has_modifier(&member.decl, SyntaxKind::ABSTRACT_KW);
+            let takes_abstract = class_data(db, target_class)
+                .is_some_and(|data| data.flags.contains(hir::Modifiers::ABSTRACT));
+            if is_abstract && !takes_abstract {
+                continue;
+            }
+            let mut text = with_type_arguments(db, &source, &target, member).map_err(fail)?;
+            if prepared_member.make_abstract && !text.contains("@Override") {
                 text = format!("@Override\n{}{text}", prepared_member.own_indent);
             }
             texts.push(render_member(
@@ -1425,6 +1532,201 @@ pub(crate) fn push_down_edit(
     }
     let warnings = uses_left_behind(db, &source, &target_classes, &prepared);
     Ok((edits.finish(), warnings))
+}
+
+/// semadex: why the members can't work in the subclasses, or the class without them.
+fn check_push_down(
+    db: &dyn Db,
+    source: &ClassAt,
+    targets: &[ClassId],
+    prepared: &[Prepared],
+) -> Result<(), String> {
+    let sema = Semantics::new(db);
+    let is_abstract = class_data(db, source.class)
+        .is_some_and(|data| data.flags.contains(hir::Modifiers::ABSTRACT));
+    let moves = |def: &Definition| {
+        prepared.iter().any(|p| match (def, p.member.method) {
+            (Definition::Method(method), Some(own)) => *method == own,
+            (Definition::Field(_), None) => def.source(db).is_some_and(|at| {
+                let decl = p.member.decl.syntax().text_range();
+                at.file == source.file && decl.contains_range(at.full_range)
+            }),
+            _ => false,
+        })
+    };
+    for member in prepared.iter().map(|p| &p.member) {
+        let name = &member.name;
+        let is_field = member.kind == HierarchyMemberKind::Field;
+        if is_field
+            && targets.len() > 1
+            && has_modifier(&member.decl, SyntaxKind::STATIC_KW)
+            && !has_modifier(&member.decl, SyntaxKind::FINAL_KW)
+        {
+            return Err(base_db::tr!(
+                "`{}` 是静态字段，每个子类会各有一份",
+                "`{}` is static: each subclass would have its own",
+                name
+            ));
+        }
+        if let Some(method) = member.method.filter(|_| !is_abstract) {
+            let above = ide_db::overrides::overridden_methods(db, method);
+            let needed = above.methods.iter().find(|above| {
+                hir::method_flags(db, above.method)
+                    .is_some_and(|flags| flags.contains(hir::Modifiers::ABSTRACT))
+            });
+            if let Some(needed) = needed {
+                return Err(base_db::tr!(
+                    "`{0}` 实现了 `{1}` 要求的方法，这个类不是抽象类",
+                    "`{0}` implements what `{1}` asks for, and the class isn't abstract",
+                    name,
+                    needed.method.class.qualified_name(db)
+                ));
+            }
+        }
+        for name_ref in member
+            .decl
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+        {
+            let Some(def) = sema.classify_name_ref(source.file, &name_ref) else {
+                continue;
+            };
+            let is_member = matches!(
+                def,
+                Definition::Method(_) | Definition::Field(_) | Definition::Class(_)
+            );
+            if !is_member || moves(&def) {
+                continue;
+            }
+            let is_private = def.container_class() == Some(source.class)
+                && ide_db::definition_flags(db, &def).visibility() == hir::Visibility::Private;
+            let hidden = |target: &ClassId| {
+                is_private || !crate::move_refactoring::accessible(db, &def, *target)
+            };
+            if targets.iter().any(hidden) {
+                return Err(base_db::tr!(
+                    "`{0}` 用到了 `{1}`，子类看不到它",
+                    "`{0}` uses `{1}`, which a subclass can't see",
+                    name,
+                    name_ref.text()
+                ));
+            }
+            let calls_super = name_ref
+                .syntax()
+                .parent()
+                .and_then(ast::MethodCall::cast)
+                .is_some_and(|call| matches!(call.receiver(), Some(ast::Expr::SuperExpr(_))));
+            if let (true, Definition::Method(called)) = (calls_super, &def) {
+                let overridden = class_data(db, source.class).is_some_and(|data| {
+                    (0..data.methods.len() as u32).any(|idx| {
+                        let own = hir::MethodId {
+                            class: source.class,
+                            idx,
+                        };
+                        let above = ide_db::overrides::overridden_methods(db, own);
+                        !moves(&Definition::Method(own))
+                            && above.methods.iter().any(|above| above.method == *called)
+                    })
+                });
+                if overridden {
+                    return Err(base_db::tr!(
+                        "`{0}` 里的 `super.{1}` 在子类里是另一个方法",
+                        "`super.{1}` in `{0}` is another method in a subclass",
+                        name,
+                        name_ref.text()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// semadex: the method of `target` that overrides `member`, or stands in its place, and whether
+/// it overrides anything else.
+fn own_version(db: &dyn Db, target: ClassId, member: &Member) -> Option<(hir::MethodId, bool)> {
+    let method = member.method?;
+    let data = class_data(db, target)?;
+    let mut own = (0..data.methods.len() as u32).map(|idx| hir::MethodId { class: target, idx });
+    let found = own.find_map(|own| {
+        let above = ide_db::overrides::overridden_methods(db, own).methods;
+        let overrides = above.iter().any(|above| above.method == method);
+        overrides.then_some((own, above.len() > 1))
+    });
+    found.or_else(|| Some((same_method(db, target, member)?, true)))
+}
+
+/// semadex: `@Override` of `method` with the space behind it.
+fn override_annotation(db: &dyn Db, file: SourceFile, method: hir::MethodId) -> Option<TextRange> {
+    let source = Definition::Method(method).source(db)?;
+    let root = base_db::parse(db, file).syntax_node();
+    let element = root.covering_element(source.full_range);
+    let decl = element.ancestors().find_map(ast::MethodDecl::cast)?;
+    let annotation = decl.modifier_list()?.annotations().find(|annotation| {
+        let name = annotation.name();
+        name.is_some_and(|n| {
+            n.segments()
+                .last()
+                .is_some_and(|s| s.as_str() == "Override")
+        })
+    })?;
+    let range = annotation.syntax().text_range();
+    let rest = &file.text(db)[usize::from(range.end())..];
+    let space = rest.len() - rest.trim_start().len();
+    Some(TextRange::new(
+        range.start(),
+        range.end() + syntax::TextSize::from(space as u32),
+    ))
+}
+
+/// semadex: the text of `member` with what `target` passes for the type variables of its class.
+fn with_type_arguments(
+    db: &dyn Db,
+    source: &ClassAt,
+    target: &ClassAt,
+    member: &Member,
+) -> Result<String, String> {
+    let sema = Semantics::new(db);
+    let decl = member.decl.syntax();
+    let mut text = decl.text().to_string();
+    let start = decl.text_range().start();
+    let given: Vec<String> = target
+        .decl
+        .extends_clause()
+        .and_then(|clause| {
+            let list = clause.syntax().descendants();
+            let mut lists = list.filter_map(ast::TypeArgList::cast);
+            lists.next()
+        })
+        .map(|list| {
+            let args = list.syntax().children();
+            args.map(|arg| arg.text().to_string()).collect()
+        })
+        .unwrap_or_default();
+    let names: Vec<ast::NameRef> = decl.descendants().filter_map(ast::NameRef::cast).collect();
+    for name in names.iter().rev() {
+        let Some(Definition::TypeParam(param)) = sema.classify_name_ref(source.file, name) else {
+            continue;
+        };
+        if param.owner != hir::GenericOwner::Class(source.class) {
+            continue;
+        }
+        let argument = given.get(param.idx as usize).ok_or_else(|| {
+            base_db::tr!(
+                "`{0}` 用到了类型变量 `{1}`，子类没有给它类型",
+                "`{0}` uses the type variable `{1}`, for which a subclass passes no type",
+                member.name,
+                name.text()
+            )
+        })?;
+        let range = name.syntax().text_range() - start;
+        text.replace_range(
+            usize::from(range.start())..usize::from(range.end()),
+            argument,
+        );
+    }
+    Ok(text)
 }
 
 /// Uses of the members pushed down (without an abstract declaration left in the base) that will
@@ -1523,7 +1825,18 @@ fn receives_member(
         }
     });
     match receiver.flatten() {
-        Some(ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_)) | None => {}
+        // semadex: the class above the one that receives it has none any more.
+        Some(ast::Expr::SuperExpr(_)) => {
+            let class = node
+                .ancestors()
+                .find_map(ast::TypeDecl::cast)
+                .and_then(|decl| sema.class_of_decl(file, &decl));
+            return class.is_some_and(|class| {
+                let above = direct_supers(db, class);
+                above.iter().copied().any(receives)
+            });
+        }
+        Some(ast::Expr::ThisExpr(_)) | None => {}
         Some(expr) => {
             return sema
                 .type_of_expr(file, &expr)

@@ -148,6 +148,12 @@ impl BodyFacts<'_, '_> {
         Some(covered)
     }
 
+    /// semadex: whether a `when`'s subject is a value that something tested
+    /// earlier.
+    pub(super) fn is_tested_before(&self, when: SyntaxNode<'_>) -> bool {
+        self.subject_tested_before(when)
+    }
+
     /// Whether the subject was compared or type-checked earlier in the
     /// declaration: then Kotlin's data flow may have excluded cases.
     fn subject_tested_before(&self, node: SyntaxNode<'_>) -> bool {

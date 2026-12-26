@@ -1,8 +1,9 @@
 //! semadex: other parameters for a function or a constructor, and for everything that calls it.
 
-use hir::{FileId, ItemContainer, ItemId, ItemKind, ItemLocation, Modifiers};
+use hir::{FileId, ItemContainer, ItemId, ItemKind, ItemLocation, Modifiers, SourceDatabase};
 use syntax::{SyntaxNode, TextRange};
 
+use super::java::{JavaChange, JavaParameter, tell_java, type_in_java, value_in_java};
 use super::{
     Change, Changes, Context, Offer, ancestors, is_name, names, not_in_java, overrides_unknown,
     replace,
@@ -202,6 +203,16 @@ fn rewrite(
             let tree = hir::file_item_tree(context.db, context.source);
             tree.item(item).modifiers.contains(Modifiers::DATA)
         });
+        let is_property = |text: &str| {
+            let head = text.split(':').next().unwrap_or("");
+            head.split_whitespace().any(|w| matches!(w, "val" | "var"))
+        };
+        if let Some(w) = wanted.iter().find(|w| is_data && !is_property(&w.text)) {
+            return Err(format!(
+                "a data class has only properties; write `val {}`",
+                w.text
+            ));
+        }
         let kept: Vec<usize> = wanted.iter().filter_map(|w| w.old).collect();
         let appended = wanted
             .iter()
@@ -220,18 +231,72 @@ fn rewrite(
                 "it is `expect` or `actual`, and has to change on each platform".to_owned(),
             );
         }
-        not_in_java(context, item)?;
+        let gone = |i: &usize| wanted.iter().all(|w| w.old != Some(*i));
+        for property in (0..old.len()).filter(gone).filter_map(|i| {
+            let map = hir::file_item_source_map(context.db, context.source);
+            map.item_at(old[i].range)
+        }) {
+            let at = map.ranges(property).name_range.start as usize;
+            let mut uses = references(context.db, context.file(), at, false);
+            let own = TextRange::of(declaration);
+            uses.retain(|used| used.file != context.file() || !own.contains_range(used.range));
+            if !uses.is_empty() {
+                let name = &tree.item(property).name;
+                return Err(format!("`{name}` is used outside of the class"));
+            }
+            super::not_in_java(context, property)?;
+        }
+        let own = ItemLocation::in_file(context.source, item);
+        let is_overridden = !is_class
+            && hir::override_family(context.db, own).iter().any(|member| {
+                let ItemContainer::File(file) = member.container else {
+                    return false;
+                };
+                file.language(context.db) == hir::Language::Java
+            });
+        let head = &context.parse.text()[declaration.start_byte()..list.end_byte()];
+        let has_overloads = super::has_word(head, "JvmOverloads");
+        tell_java(
+            context,
+            item,
+            in_java(old, &wanted, is_overridden, has_overloads),
+        )?;
+    }
+
+    if item.is_none() && super::says_override(context, name) {
+        return Err("change the declaration that it overrides, and it follows".to_owned());
+    }
+
+    if !is_class && let Some(line) = twin(context, declaration, name, &wanted) {
+        return Err(format!(
+            "line {line} has a `{}` with these parameters",
+            context.text(name)
+        ));
     }
 
     // A member is one with all it overrides and all that override it.
     let mut family: Vec<(FileId, ItemId)> = Vec::new();
+    let mut local = Vec::new();
+    let mut java = Vec::new();
     if let (Some(item), false) = (item, is_class) {
         overrides_unknown(context, item)?;
         let own = ItemLocation::in_file(context.source, item);
-        for member in hir::override_family(context.db, own) {
+        let members = hir::override_family(context.db, own);
+        let own_name = hir::file_item_tree(context.db, context.source)
+            .item(item)
+            .name;
+        local = crate::references::local_overrides(context.db, &members, own_name.as_str());
+        for member in members {
+            super::on_one_platform(context, member)?;
             match member.container {
                 ItemContainer::File(file) if file.language(context.db) == hir::Language::Kotlin => {
                     family.push((file.file_id(context.db), member.item));
+                }
+                // The client changes it, and here is what Kotlin code calls.
+                ItemContainer::File(file) if context.java.is_some() => {
+                    let map = hir::file_item_source_map(context.db, file);
+                    let name = map.ranges(member.item).name_range;
+                    java.push((file.file_id(context.db), name));
                 }
                 _ => return Err("it overrides a member of a library or of Java".to_owned()),
             }
@@ -252,6 +317,13 @@ fn rewrite(
         redeclare(&there, node, old, &wanted, *file, &mut changes)?;
         declared.push((*file, ranges.name_range));
     }
+    for overriding in &local {
+        let there = changes.context(overriding.file)?;
+        let node = there.node_at(overriding.range).and_then(|n| n.parent());
+        let node = node.ok_or("a function that overrides it isn't readable")?;
+        redeclare(&there, node, old, &wanted, overriding.file, &mut changes)?;
+    }
+    declared.extend(java);
     let mut calls = Vec::new();
     for (file, range) in declared {
         calls.extend(references(context.db, file, range.start as usize, false));
@@ -260,6 +332,10 @@ fn rewrite(
     calls.dedup();
     let mut all: Vec<(FileId, TextRange, TextEdit)> = Vec::new();
     for used in calls {
+        let source = context.db.source_file(used.file);
+        if source.is_some_and(|source| source.language(context.db) == hir::Language::Java) {
+            continue;
+        }
         let there = changes.context(used.file)?;
         let node = there
             .node_at(used.range)
@@ -277,6 +353,7 @@ fn rewrite(
         if is_declaration {
             continue;
         }
+        super::is_settled(&there, node)?;
         match arguments(node) {
             Some(call) => {
                 let edit = pass(&there, call, old, &wanted)
@@ -305,6 +382,98 @@ fn rewrite(
     all.into_iter()
         .for_each(|(file, _, edit)| changes.edit(file, edit));
     Ok(changes.finish())
+}
+
+/// The line of another function beside `declaration` that has the name and takes the same types.
+fn twin(
+    context: &Context<'_>,
+    declaration: SyntaxNode<'_>,
+    name: SyntaxNode<'_>,
+    wanted: &[Wanted],
+) -> Option<usize> {
+    let of = |text: &str| {
+        let ty = text.split_once(':').map_or("", |(_, ty)| ty);
+        let ty = ty.split('=').next().unwrap_or("");
+        (text.contains("vararg "), ty.trim().to_owned())
+    };
+    let types: Vec<_> = wanted.iter().map(|w| of(&w.text)).collect();
+    // What comes before the name, such as `String.`, tells them apart too.
+    let receiver = |function: SyntaxNode<'_>, name: SyntaxNode<'_>| {
+        let before = &context.parse.text()[function.start_byte()..name.start_byte()];
+        let rest = before.rsplit_once("fun").map_or("", |(_, rest)| rest);
+        rest.split_whitespace().collect::<String>()
+    };
+    let own = receiver(declaration, name);
+    let beside = syntax::named_children(declaration.parent()?);
+    let mut others = beside.filter(|n| *n != declaration && n.kind() == "function_declaration");
+    let found = others.find(|other| {
+        let other_name = syntax::named_children(*other).find(|n| is_name(*n));
+        let list = other_name.and_then(list_of);
+        let (Some(other_name), Some(list)) = (other_name, list) else {
+            return false;
+        };
+        let parameters = parameters(context, list);
+        context.text(other_name) == context.text(name)
+            && receiver(*other, other_name) == own
+            && parameters
+                .iter()
+                .map(|p| of(&p.text))
+                .eq(types.iter().cloned())
+    })?;
+    let before = &context.parse.text()[..found.start_byte()];
+    Some(before.matches('\n').count() + 1)
+}
+
+/// What Java code needs with these parameters.
+fn in_java(
+    old: &[Parameter],
+    wanted: &[Wanted],
+    is_overridden: bool,
+    has_overloads: bool,
+) -> JavaChange {
+    let is_last = |text: &str, is_last: bool| is_last || !text.contains("vararg ");
+    let ends = old
+        .iter()
+        .zip(1..)
+        .all(|(p, n)| is_last(&p.text, n == old.len()))
+        && wanted
+            .iter()
+            .zip(1..)
+            .all(|(p, n)| is_last(&p.text, n == wanted.len()));
+    if !ends {
+        return JavaChange::Refused("in Java only the last parameter can be a `vararg`".to_owned());
+    }
+    let mut new = Vec::new();
+    for w in wanted {
+        let is_same = w.old.is_some_and(|i| old[i].text == w.text);
+        let mut declared = None;
+        if !is_same {
+            let ty = w.text.split_once(':').map_or("", |(_, ty)| ty);
+            let ty = ty.split('=').next().unwrap_or("");
+            let Some(ty) = type_in_java(ty) else {
+                return JavaChange::Refused(format!("Java has another word for `{}`", ty.trim()));
+            };
+            let mut text = format!("{ty} {}", w.name);
+            if w.old.is_none() {
+                let Some(value) = value_in_java(&w.value) else {
+                    let why = format!("Java may write `{}` another way", w.value);
+                    return JavaChange::Refused(why);
+                };
+                text.push_str(&format!(" = {value}"));
+            }
+            declared = Some(text);
+        }
+        new.push(JavaParameter {
+            name: w.name.clone(),
+            declared,
+        });
+    }
+    JavaChange::Parameters {
+        old: old.iter().map(|p| p.name.clone()).collect(),
+        new,
+        is_overridden,
+        has_overloads,
+    }
 }
 
 /// The list of one declaration. A function that overrides can have other names for the same.
@@ -503,7 +672,7 @@ pub(super) fn delete(context: &Context<'_>) -> Option<Offer> {
         return None;
     }
     let change = || {
-        let own = TextRange::of(declaration);
+        let own = super::whole_range(declaration);
         let mut uses = references(context.db, context.file(), name.start_byte(), false);
         uses.retain(|u| u.file != context.file() || !own.contains_range(u.range));
         let is_outermost = declaration
@@ -516,13 +685,17 @@ pub(super) fn delete(context: &Context<'_>) -> Option<Offer> {
             return Err("the program starts there".to_owned());
         }
         let map = hir::file_item_source_map(context.db, context.source);
-        if let Some(item) = map.item_at(own) {
+        let item = map.item_at(TextRange::of(declaration));
+        if item.is_none() && super::says_override(context, name) {
+            return Err("it overrides another".to_owned());
+        }
+        if let Some(item) = item {
             not_in_java(context, item)?;
             overrides_unknown(context, item)?;
             let location = ItemLocation::in_file(context.source, item);
             let tree = hir::file_item_tree(context.db, context.source);
             let is_class = matches!(tree.item(item).kind, ItemKind::Class(_));
-            if !is_class && hir::override_family(context.db, location).len() > 1 {
+            if !is_class && super::is_overridden(context, location) {
                 return Err("others override it, or it overrides another".to_owned());
             }
         }

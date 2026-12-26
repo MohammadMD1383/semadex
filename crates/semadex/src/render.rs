@@ -49,6 +49,39 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}  {}", place(i), s(i, "text"));
             }
         }
+        "history" => {
+            if v["uncommitted"] == Value::Bool(true) {
+                o.push_str("has changes that are not committed\n");
+            }
+            let mut path = "";
+            for i in items(v) {
+                if s(i, "path") != path {
+                    path = s(i, "path");
+                    let _ = writeln!(o, "{path}");
+                }
+                let _ = writeln!(o, "  {} {} {}  {}", s(i, "commit"), s(i, "date"), s(i, "author"), s(i, "subject"));
+                if !s(i, "patch").is_empty() {
+                    let hunks = s(i, "patch").lines().skip_while(|l| !l.starts_with("@@"));
+                    hunks.for_each(|l| o.extend([l, "\n"]));
+                }
+            }
+            if v["more"] == Value::Bool(true) {
+                o.push_str("there are older ones; --limit 0 shows all\n");
+            }
+        }
+        "trace" => {
+            for i in items(v) {
+                let name = if s(i, "function").is_empty() { String::new() } else { format!("  in {}", s(i, "function")) };
+                let code = if i["missing"] == Value::Bool(true) { "(no such line: inlined code, or the file has changed)" } else { s(i, "text") };
+                let _ = writeln!(o, "{}  {code}{name}", place(i));
+                for p in i["or"].as_array().into_iter().flatten() {
+                    let _ = writeln!(o, "  or {}:{}", p.as_str().unwrap_or(""), i["line"]);
+                }
+            }
+            if let Some(n) = v["others"].as_u64().filter(|n| *n > 0) {
+                let _ = writeln!(o, "{n} call{} in code from elsewhere left out", if n == 1 { "" } else { "s" });
+            }
+        }
         "refs" => {
             let mut file = "";
             for i in items(v) {
@@ -128,6 +161,9 @@ pub fn text(op: &str, v: &Value) -> String {
             if let Some(n) = v["ignored"].as_u64() {
                 let _ = writeln!(o, "{n} files were left out, such as test data that the language's own tools ignore; name them to check them");
             }
+            if let Some(n) = v["off"].as_u64() {
+                let _ = writeln!(o, "{n} turned off in semadex.toml");
+            }
             if let Some(u) = v["unchecked"].as_array() {
                 let _ = writeln!(o, "{} files have no working plugin and were not checked", u.len());
             }
@@ -204,10 +240,21 @@ pub fn text(op: &str, v: &Value) -> String {
             for i in items(v) {
                 let files: Vec<&str> = i["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let _ = writeln!(o, "{} {}  {}: {}  {}", s(i, "id"), s(i, "version"), s(i, "name"), files.join(" "), s(i, "dir"));
+                if !s(i, "from").is_empty() {
+                    let _ = writeln!(o, "  from {}", s(i, "from"));
+                }
             }
             let more: Vec<&str> = v["available"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !more.is_empty() {
                 let _ = writeln!(o, "to install: {}", more.join(", "));
+            }
+            let outside = v["outside"].as_array().map_or(&[][..], Vec::as_slice);
+            if !outside.is_empty() {
+                let _ = writeln!(o, "by others, not checked by semadex:");
+            }
+            for i in outside {
+                let files: Vec<&str> = i["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let _ = writeln!(o, "  {}  {}: {}", s(i, "repository"), s(i, "about"), files.join(" "));
             }
             for p in v["problems"].as_array().into_iter().flatten() {
                 let _ = writeln!(o, "note: {}", p.as_str().unwrap_or(""));
@@ -215,7 +262,11 @@ pub fn text(op: &str, v: &Value) -> String {
         }
         "installed" => {
             let old = if s(v, "replaced").is_empty() { String::new() } else { format!(", was {}", s(v, "replaced")) };
-            let _ = writeln!(o, "installed {} {}{old} in {}", s(v, "id"), s(v, "version"), s(v, "dir"));
+            let from = if s(v, "from").is_empty() { String::new() } else { format!(" from {}", s(v, "from")) };
+            let _ = writeln!(o, "installed {} {}{from}{old} in {}", s(v, "id"), s(v, "version"), s(v, "dir"));
+            if !s(v, "unchecked").is_empty() {
+                let _ = writeln!(o, "note: the download was not checked: {}", s(v, "unchecked"));
+            }
             if !s(v, "hidden_by").is_empty() {
                 let _ = writeln!(o, "note: the one in {} is found first and stays in use", s(v, "hidden_by"));
             }

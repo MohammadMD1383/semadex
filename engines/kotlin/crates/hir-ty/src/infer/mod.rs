@@ -347,6 +347,8 @@ pub struct InferenceResult {
     /// semadex: what `object : Base { … }` and the classes in functions declare
     /// against their supertypes.
     local_class_findings: Vec<crate::declaration_checks::DeclarationFinding>,
+    /// semadex: what their members override, by the member's name.
+    local_overrides: Vec<(TextRange, Box<[ItemLocation]>)>,
 }
 
 impl InferenceResult {
@@ -425,6 +427,12 @@ impl InferenceResult {
     /// semadex: see [`crate::declaration_checks`].
     pub fn local_class_findings(&self) -> &[crate::declaration_checks::DeclarationFinding] {
         &self.local_class_findings
+    }
+
+    /// semadex: the members of `object : Base { … }` and of classes in
+    /// functions, which have no items, with what they override.
+    pub fn local_overrides(&self) -> &[(TextRange, Box<[ItemLocation]>)] {
+        &self.local_overrides
     }
 
     pub fn missing_operators(&self) -> Vec<&MissingOperator> {

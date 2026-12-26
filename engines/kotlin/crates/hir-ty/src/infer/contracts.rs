@@ -184,10 +184,15 @@ impl Inferrer<'_> {
             ContractCondition::IsNull {
                 subject,
                 negated: true,
-            } => called
-                .subject(*subject)
-                .map(|node| self.not_null_chain(node))
-                .unwrap_or_default(),
+            } => match called.subject(*subject) {
+                Some(node) => self.not_null_chain(node),
+                // semadex: `isNullOrEmpty()` on `this`.
+                None if *subject == ContractSubject::Receiver && self.receivers.len() == 1 => {
+                    let current = self.receiver_type(0);
+                    vec![(Narrowed::Receiver(0), current.non_null())]
+                }
+                None => Vec::new(),
+            },
             ContractCondition::IsInstance {
                 subject,
                 ty,

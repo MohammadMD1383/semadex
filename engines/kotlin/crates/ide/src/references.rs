@@ -67,16 +67,32 @@ enum Target {
 impl Target {
     fn at(db: &RootDatabase, file: FileId, offset: usize) -> Option<(Target, TextRange)> {
         let name = name_at(db, file, offset)?;
+        // semadex: the name of a member of `object : Base { … }` itself.
+        if let Some(overridden) = overridden_at(db, file, name.range) {
+            return Some((Target::Declarations(overridden), name.range));
+        }
         let target = match name.target {
-            NameTarget::Local { local, .. } => Target::Local {
-                file,
+            // semadex: a named argument is a use of a parameter in another file.
+            NameTarget::Local { file, local } => Target::Local {
+                file: file.file_id(db),
                 declared: local.name_range,
                 kind: local.kind,
             },
-            NameTarget::Declarations(declarations) if declarations.is_empty() => return None,
+            NameTarget::Declarations(declarations) if declarations.is_empty() => {
+                Target::Declarations(member_of_object_around(db, file, name.range)?)
+            }
             NameTarget::Declarations(declarations) => Target::Declarations(declarations),
         };
-        Some((target, name.range))
+        Some((target.overridden_by_local(db), name.range))
+    }
+
+    /// semadex: a member of `object : Base { … }` as the one of `Base`.
+    fn overridden_by_local(self, db: &RootDatabase) -> Target {
+        let Target::Local { file, declared, .. } = &self else {
+            return self;
+        };
+        let overridden = overridden_at(db, *file, *declared);
+        overridden.map_or(self, Target::Declarations)
     }
 
     /// The target with the `expect` or `actual` declarations its
@@ -88,8 +104,27 @@ impl Target {
     /// The target with its counterparts and every member its members
     /// override or are overridden by: what renaming one renames.
     fn with_overrides(self, db: &RootDatabase) -> Target {
-        self.with_counterparts(db)
-            .expanded(|declaration| hir::override_family(db, declaration))
+        // semadex: what overrides a member of a class with an `actual` for
+        // each platform goes with that of all the others.
+        let mut target = self;
+        loop {
+            let before = target.clone();
+            target = target
+                .with_counterparts(db)
+                .expanded(|declaration| hir::override_family(db, declaration));
+            if target.has_as_many_as(&before) {
+                return target;
+            }
+        }
+    }
+
+    fn has_as_many_as(&self, other: &Target) -> bool {
+        match (self, other) {
+            (Target::Declarations(ours), Target::Declarations(theirs)) => {
+                ours.len() == theirs.len()
+            }
+            _ => true,
+        }
     }
 
     fn expanded(self, family_of: impl Fn(ItemLocation) -> Vec<ItemLocation>) -> Target {
@@ -130,6 +165,61 @@ impl Target {
             _ => false,
         }
     }
+}
+
+/// semadex: what the member with this name of `object : Base { … }` overrides.
+fn overridden_at(db: &RootDatabase, file: FileId, name: TextRange) -> Option<Vec<ItemLocation>> {
+    let source = db
+        .source_file(file)
+        .filter(|source| source.language(db) == Language::Kotlin)?;
+    let inference = hir::infer_file(db, source);
+    let mut overrides = inference.local_overrides().iter();
+    let (_, overridden) = overrides.find(|(declared, _)| *declared == name)?;
+    Some(overridden.to_vec())
+}
+
+/// semadex: what a name without a meaning is in `object : Base { … }` with members of its own,
+/// whose `this` has no type: `open()` or `this.open()` of the `open` that it overrides.
+fn member_of_object_around(
+    db: &RootDatabase,
+    file: FileId,
+    name: TextRange,
+) -> Option<Vec<ItemLocation>> {
+    let source = db
+        .source_file(file)
+        .filter(|source| source.language(db) == Language::Kotlin)?;
+    let parse = hir::parse(db, source);
+    let (start, end) = (name.start as usize, name.end as usize);
+    let node = parse.root().named_descendant_for_byte_range(start, end)?;
+    if let Some(suffix) = node.parent().filter(|p| p.kind() == "navigation_suffix") {
+        let receiver = suffix
+            .parent()
+            .and_then(|chain| syntax::named_children(chain).next())?;
+        if parse.text_of(receiver) != "this" {
+            return None;
+        }
+    }
+    let inference = hir::infer_file(db, source);
+    let bodies = std::iter::successors(Some(node), |node| node.parent())
+        .filter(|node| node.kind() == "class_body");
+    for body in bodies {
+        let range = TextRange::of(body);
+        let found = inference.local_overrides().iter().find(|(declared, _)| {
+            let is_direct = parse
+                .root()
+                .named_descendant_for_byte_range(declared.start as usize, declared.end as usize)
+                .and_then(|name| {
+                    std::iter::successors(Some(name), |node| node.parent())
+                        .find(|node| node.kind() == "class_body")
+                })
+                .is_some_and(|around| TextRange::of(around) == range);
+            is_direct && parse.text()[declared.as_range()] == parse.text()[name.as_range()]
+        });
+        if let Some((_, overridden)) = found {
+            return Some(overridden.to_vec());
+        }
+    }
+    None
 }
 
 /// The class whose constructor `declaration` is.
@@ -302,10 +392,50 @@ fn target_references(
         found.extend(declarations.iter().copied());
     } else {
         found.retain(|occurrence| !declarations.contains(occurrence));
+        let mut files: Vec<FileId> = found.iter().map(|found| found.file).collect();
+        files.dedup();
+        for file in files {
+            let inference = db
+                .source_file(file)
+                .map(|source| hir::infer_file(db, source));
+            for (name, _) in inference.iter().flat_map(|found| found.local_overrides()) {
+                found.retain(|found| found.file != file || found.range != *name);
+            }
+        }
     }
     found.sort();
     found.dedup();
     found
+}
+
+/// semadex: the members of `object : Base { … }` and of classes in functions that override one
+/// of `members`, which are called `name`.
+pub(crate) fn local_overrides(
+    db: &RootDatabase,
+    members: &[ItemLocation],
+    name: &str,
+) -> Vec<FileRange> {
+    let mut out = Vec::new();
+    for source in db.all_files() {
+        let text = source.text(db);
+        let may_have = source.language(db) == Language::Kotlin
+            && text.contains(name)
+            && text.contains("override")
+            && members.iter().any(|member| hir::sees(db, source, *member));
+        if !may_have {
+            continue;
+        }
+        let file = source.file_id(db);
+        for (range, overridden) in hir::infer_file(db, source).local_overrides() {
+            if overridden.iter().any(|member| members.contains(member)) {
+                out.push(FileRange {
+                    file,
+                    range: *range,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Where `declaration` (with its `expect`/`actual` counterparts) is used,
@@ -350,10 +480,26 @@ pub(crate) fn rename(
     }
     let mut by_file: Vec<(FileId, Vec<TextEdit>)> = Vec::new();
     let name = written_name(db, file, range);
-    for occurrence in target_references(db, &target, std::slice::from_ref(&name), true) {
-        let edit = TextEdit {
-            range: occurrence.range,
-            new_text: new_name.to_owned(),
+    let occurrences = target_references(db, &target, std::slice::from_ref(&name), true);
+    for occurrence in &occurrences {
+        let edit = match import_of_others_too(db, &target, *occurrence) {
+            Some(import) => {
+                // The import is of the ones that keep the name, too.
+                let is_used = occurrences
+                    .iter()
+                    .any(|other| other.file == occurrence.file && other != occurrence);
+                if !is_used {
+                    continue;
+                }
+                TextEdit {
+                    range: TextRange::new(import.end, import.end),
+                    new_text: format!("\n{}{new_name}", import.start),
+                }
+            }
+            None => TextEdit {
+                range: occurrence.range,
+                new_text: new_name.to_owned(),
+            },
         };
         match by_file
             .iter_mut()
@@ -366,6 +512,44 @@ pub(crate) fn rename(
     Ok(SourceChange {
         edits: by_file,
         created: Vec::new(),
+    })
+}
+
+/// semadex: an import by a name that others beside the target have.
+struct SharedImport {
+    /// `import a.b.`
+    start: String,
+    end: usize,
+}
+
+fn import_of_others_too(
+    db: &RootDatabase,
+    target: &Target,
+    occurrence: FileRange,
+) -> Option<SharedImport> {
+    let source = db
+        .source_file(occurrence.file)
+        .filter(|source| source.language(db) == Language::Kotlin)?;
+    let parse = hir::parse(db, source);
+    let (start, end) = (
+        occurrence.range.start as usize,
+        occurrence.range.end as usize,
+    );
+    let node = parse.root().named_descendant_for_byte_range(start, end)?;
+    let header = std::iter::successors(Some(node), |node| node.parent())
+        .find(|node| node.kind() == "import_header")?;
+    let (Target::Declarations(all), _) = Target::at(db, occurrence.file, start)? else {
+        return None;
+    };
+    let is_last = syntax::named_children(header)
+        .next()
+        .is_some_and(|path| path.end_byte() == end);
+    let others = all
+        .iter()
+        .any(|declaration| !target.includes(db, &Target::Declarations(vec![*declaration])));
+    (is_last && others).then(|| SharedImport {
+        start: parse.text()[header.start_byte()..start].to_owned(),
+        end,
     })
 }
 
@@ -423,6 +607,12 @@ fn declaration_ranges(db: &RootDatabase, target: &Target) -> Vec<FileRange> {
 /// local, in every Kotlin file spelling the name otherwise.
 fn occurrences(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileRange> {
     let files: Vec<FileId> = match target {
+        // semadex: other files name it before the arguments of calls.
+        Target::Local {
+            file,
+            declared,
+            kind: LocalKind::Parameter,
+        } => files_with_label(db, *file, *declared, name),
         Target::Local { file, .. } => vec![*file],
         // Only files that can name a declaration are searched: each
         // occurrence found is resolved, and resolving means inferring the
@@ -458,6 +648,49 @@ fn occurrences(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileRange>
                 .collect::<Vec<FileRange>>()
         })
         .collect()
+}
+
+/// semadex: the file of a parameter, and those with `name =` that name its function too.
+fn files_with_label(
+    db: &RootDatabase,
+    own: FileId,
+    declared: TextRange,
+    name: &str,
+) -> Vec<FileId> {
+    let mut out = vec![own];
+    let Some(source) = db.source_file(own) else {
+        return out;
+    };
+    let parse = hir::parse(db, source);
+    let (start, end) = (declared.start as usize, declared.end as usize);
+    let node = parse.root().named_descendant_for_byte_range(start, end);
+    let function = std::iter::successors(node, |node| node.parent())
+        .find(|node| node.kind() == "function_declaration")
+        .and_then(|node| {
+            syntax::named_children(node).find(|child| child.kind() == "simple_identifier")
+        })
+        .map(|name| parse.text_of(name).trim_matches('`').to_owned());
+    let is_label = |text: &str, start: usize| {
+        let after = text[start + name.len()..].trim_start_matches(['`', ' ', '\t', '\n']);
+        after.starts_with('=') && !after.starts_with("==")
+    };
+    out.extend(
+        db.all_files()
+            .into_iter()
+            .filter(|file| *file != source && file.language(db) == Language::Kotlin)
+            .filter(|file| {
+                let text = file.text(db);
+                text.contains(name)
+                    && function
+                        .as_ref()
+                        .is_none_or(|function| text.contains(function.as_str()))
+                    && word_occurrences(text, name)
+                        .into_iter()
+                        .any(|start| is_label(text, start))
+            })
+            .map(|file| file.file_id(db)),
+    );
+    out
 }
 
 /// The occurrences of `name` in `file` that mean the target.

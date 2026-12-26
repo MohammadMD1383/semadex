@@ -465,20 +465,218 @@ class A {
 }
 
 #[test]
-fn refuses_functional_interface_methods_and_anonymous_class_parameters() {
-    let messages = problems(
+fn a_method_that_lambdas_implement() {
+    let files = invert(
         r#"
 interface Check {
     boolean pas$0ses(int n);
 }
 class A {
     Check c = n -> n > 0;
+    Check d = n -> { Check e = m -> true; if (n == 1) return false; return e.passes(n); };
+    Check f = new Check() { public boolean passes(int n) { return !c.passes(n); } };
+}
+"#,
+        "fails",
+    );
+    assert_eq!(
+        text(&files, "/Main.java"),
+        r#"interface Check {
+    boolean fails(int n);
+}
+class A {
+    Check c = n -> n <= 0;
+    Check d = n -> { Check e = m -> false; if (n == 1) return true; return e.fails(n); };
+    Check f = new Check() { public boolean fails(int n) { return !c.fails(n); } };
+}
+"#
+    );
+    let messages = problems(
+        r#"
+interface Check { boolean pas$0ses(int n); }
+class A {
+    static boolean small(int n) { return n < 9; }
+    Check c = A::small;
 }
 "#,
         "fails",
     );
     assert_eq!(messages.len(), 1, "{messages:?}");
+}
 
+#[test]
+fn a_component_of_a_record() {
+    let record = r#"record Door(int id, boolean open) {
+    Door {
+        if (open && id == 0) throw new IllegalArgumentException();
+        open = id > 3;
+    }
+    Door(int id) { this(id, true); }
+    public boolean open() { return open; }
+    boolean used() { return !open || open(); }
+}
+class A {
+    boolean f(Door door) { return new Door(1, door.open()).open() && new Door(1, false).open(); }
+}
+"#;
+    let changed = r#"record Door(int id, boolean shut) {
+    Door {
+        if (!shut && id == 0) throw new IllegalArgumentException();
+        shut = id <= 3;
+    }
+    Door(int id) { this(id, false); }
+    public boolean shut() { return shut; }
+    boolean used() { return shut || !shut(); }
+}
+class A {
+    boolean f(Door door) { return !new Door(1, door.shut()).shut() && !new Door(1, true).shut(); }
+}
+"#;
+    for (from, to) in [
+        ("boolean open) {", "boolean op$0en) {"),
+        ("open &&", "op$0en &&"),
+    ] {
+        let files = invert(&record.replacen(from, to, 1), "shut");
+        assert_eq!(text(&files, "/Main.java"), changed);
+    }
+    let messages = problems(
+        r#"
+record Door(int id, boolean op$0en) {
+    Door(int id, boolean open) { this.id = id; this.open = open; }
+    static boolean f(Object o) { return o instanceof Door(int id, boolean b) && b; }
+}
+"#,
+        "shut",
+    );
+    assert!(
+        messages[0].contains("Door(int id, boolean b)"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_component_with_a_constructor_that_is_written_out() {
+    let files = invert(
+        r#"
+record Door(int id, boolean op$0en) {
+    Door(int id, boolean open) { this.id = id; this.open = open; }
+}
+"#,
+        "shut",
+    );
+    assert_eq!(
+        text(&files, "/Main.java"),
+        r#"record Door(int id, boolean shut) {
+    Door(int id, boolean shut) { this.id = id; this.shut = shut; }
+}
+"#
+    );
+}
+
+#[test]
+fn a_parameter_of_methods_that_override_each_other() {
+    let files = invert(
+        r#"
+interface Lamp { void light(int n, boolean o$0n); }
+class Red implements Lamp {
+    public void light(int n, boolean on) { if (on) light(n, false); }
+}
+class Blue implements Lamp {
+    public void light(int n, boolean isLit) { if (!isLit) new Red().light(1, n > 2); }
+    void many(boolean on, String... names) { many(on, "a", "b"); }
+}
+"#,
+        "off",
+    );
+    assert_eq!(
+        text(&files, "/Main.java"),
+        r#"interface Lamp { void light(int n, boolean off); }
+class Red implements Lamp {
+    public void light(int n, boolean off) { if (!off) light(n, true); }
+}
+class Blue implements Lamp {
+    public void light(int n, boolean isNotLit) { if (isNotLit) new Red().light(1, n <= 2); }
+    void many(boolean on, String... names) { many(on, "a", "b"); }
+}
+"#
+    );
+    for user in [
+        "Lamp l = (n, b) -> {};",
+        "Lamp l = new Lamp() { public void light(int n, boolean on) {} };",
+    ] {
+        let code = format!(
+            "\ninterface Lamp {{ void light(int n, boolean o$0n); }}\nclass A {{ {user} }}\n"
+        );
+        let fx = fixture(&code);
+        match crate::assists::invert_boolean_edit(&fx.db, position(&fx), "off") {
+            Ok(change) => {
+                let files = apply(&fx, &change);
+                assert!(text(&files, "/Main.java").contains("light(int n, boolean off) {}"));
+            }
+            Err(problems) => assert_eq!(problems.len(), 1),
+        }
+    }
+}
+
+#[test]
+fn a_parameter_before_the_last_ones() {
+    let files = invert(
+        r#"
+class A {
+    void many(boolean o$0n, String... names) { many(on, "a", "b"); many(true); }
+}
+"#,
+        "off",
+    );
+    let file = text(&files, "/Main.java");
+    assert!(
+        file.contains("{ many(off, \"a\", \"b\"); many(false); }"),
+        "{file}"
+    );
+}
+
+#[test]
+fn a_boxed_value_that_is_never_null() {
+    let files = invert(
+        r#"
+class A {
+    Boolean o$0n = Boolean.TRUE;
+    void f(java.util.List<Object> all, boolean b) {
+        on = b;
+        all.add(on);
+        if (on && on == b) on = !on;
+    }
+}
+"#,
+        "off",
+    );
+    assert_eq!(
+        text(&files, "/Main.java"),
+        r#"class A {
+    Boolean off = Boolean.FALSE;
+    void f(java.util.List<Object> all, boolean b) {
+        off = !b;
+        all.add(!off);
+        if (!off && !off == b) off = !off;
+    }
+}
+"#
+    );
+    for body in [
+        "Boolean o$0n;",
+        "Boolean o$0n = null;",
+        "Boolean o$0n = true; void f(Boolean b) { on = b; }",
+        "Boolean o$0n = true; boolean f() { return on == null; }",
+        "Boolean o$0n = true; boolean f() { return on.equals(true); }",
+        "interface Get<T> { T get(); } class B implements Get<Boolean> { public Boolean g$0et() { return true; } }",
+    ] {
+        let messages = problems(&format!("\nclass A {{ {body} }}\n"), "off");
+        assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+    }
+}
+
+#[test]
+fn refuses_parameters_of_anonymous_classes() {
     let messages = problems(
         r#"
 class A {

@@ -514,6 +514,31 @@ pub(crate) fn conventional_output_dirs(root: &Path) -> Vec<SourceRoot> {
     dirs
 }
 
+/// semadex: the folders below `root`, some levels deep, that have a `src` with source sets.
+pub fn module_folders(root: &Path) -> Vec<PathBuf> {
+    fn look(folder: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        for sub in subdirs_to_scan(folder) {
+            if sub.file_name().is_some_and(|name| name == "src") {
+                continue;
+            }
+            let has_sources = std::fs::read_dir(sub.join("src")).is_ok_and(|sets| {
+                let mut sets = sets.filter_map(|set| Some(set.ok()?.path()));
+                sets.any(|set| set.join("java").is_dir() || set.join("kotlin").is_dir())
+            });
+            if has_sources {
+                found.push(sub.clone());
+            }
+            if depth > 0 {
+                look(&sub, depth - 1, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    look(root, 3, &mut found);
+    found.sort();
+    found
+}
+
 /// 没有构建文件时按目录约定猜源码根。
 fn plain_graph(root: &Path) -> ProjectGraph {
     let conventional = [
@@ -528,6 +553,15 @@ fn plain_graph(root: &Path) -> ProjectGraph {
         })
         .filter(|r| r.path.is_dir())
         .collect();
+    // semadex: the modules of a build that couldn't be imported.
+    if !source_roots.is_empty() || root.join("src").is_dir() {
+        for module in module_folders(root) {
+            source_roots.extend(conventional.iter().filter_map(|(dir, kind)| {
+                let path = module.join(dir);
+                path.is_dir().then_some(SourceRoot { path, kind: *kind })
+            }));
+        }
+    }
     if source_roots.is_empty() {
         let src = root.join("src");
         let path = if src.is_dir() {

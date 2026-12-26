@@ -291,6 +291,28 @@ impl Imports {
                 }
             }
         }
+        // `const a = exports = module.exports = b`
+        for s in body {
+            let Statement::VariableDeclaration(v) = s else { continue };
+            let [d] = v.declarations.as_slice() else { continue };
+            let (BindingPattern::BindingIdentifier(own), Some(Expression::AssignmentExpression(a))) = (&d.id, &d.init) else { continue };
+            let (mut a, start): (&AssignmentExpression, _) = (a, a.span.start as usize);
+            if !is_module(&a.left) || !matches!(self.whole, Whole::None) || whole.is_some() || self.list {
+                continue;
+            }
+            while let Expression::AssignmentExpression(b) = &a.right && is_module(&b.left) {
+                a = b;
+            }
+            let value = a.right.span().start as usize;
+            done.push(start..value);
+            self.edits.push(Edit { at: start..value, text: String::new() });
+            if matches!(&a.right, Expression::ObjectExpression(o) if o.properties.is_empty()) {
+                self.edits.push(Edit { at: own.span.end as usize..own.span.end as usize, text: OPEN.into() });
+            }
+            self.edits.push(Edit { at: self.end..self.end, text: format!("\n\n{} {}{semi}", if common { "export =" } else { "export default" }, own.name) });
+            self.single = common;
+            self.whole = Whole::Name(own.name.to_string());
+        }
         // `const a = exports.a = b`
         for s in body {
             let Statement::VariableDeclaration(v) = s else { continue };
