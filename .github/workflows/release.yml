@@ -24,9 +24,11 @@ jobs:
   build:
     needs: parts
     strategy:
+      fail-fast: false
       matrix:
-        # The oldest images there are, so the programs run on older systems too.
-        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+        # On Linux the oldest images there are, so the programs run on older systems too. On macOS the compiler
+        # sees to that.
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest, macos-15-intel]
         part: ${{ fromJSON(needs.parts.outputs.parts) }}
     runs-on: ${{ matrix.runner }}
     steps:

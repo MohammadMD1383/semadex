@@ -75,11 +75,27 @@ func init() {
 	syscall.RawSyscall(syscall.SYS_PRCTL, setPtracer, any, 0)
 }
 `,
+	"reads/main.go": `package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+func main() {
+	all, err := io.ReadAll(os.Stdin)
+	fmt.Println(len(all), err)
+}
+`,
 	"broken/main.go": "package main\n\nfunc main() { missing() }\n",
 }
 
 func project(t *testing.T) string {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // the compiler writes real paths
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, text := range files {
 		path := filepath.Join(dir, name)
 		os.MkdirAll(filepath.Dir(path), 0o755)
@@ -151,6 +167,9 @@ func (c *client) until(name string) map[string]any {
 		json.Unmarshal(m, &v)
 		if name == "initialized" && v["success"] == false {
 			c.t.Fatalf("%v: %v", v["command"], v["message"])
+		}
+		if name == "stopped" && v["event"] == "terminated" {
+			c.t.Fatal("the program ended before it stopped")
 		}
 		if v["event"] == name || v["command"] == name {
 			body, _ := v["body"].(map[string]any)
@@ -244,6 +263,15 @@ func TestSession(t *testing.T) {
 					break
 				}
 			}
+		}
+		if r := c.until("exited"); r["exitCode"] != 0.0 {
+			t.Error(r)
+		}
+	})
+	t.Run("input", func(t *testing.T) {
+		c := start(t, program, dir, "go run ./reads")
+		if r := c.until("output"); r["output"] != "0 <nil>\n" {
+			t.Error(r)
 		}
 		if r := c.until("exited"); r["exitCode"] != 0.0 {
 			t.Error(r)

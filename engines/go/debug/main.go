@@ -25,6 +25,8 @@ import (
 func main() {
 	out := os.Stdout
 	os.Stdout = os.Stderr // for anything that prints
+	in := os.Stdin
+	os.Stdin, _ = os.Open(os.DevNull) // the program gets it, and would read what is for us
 	logflags.Setup(false, "", "")
 	// An agent can't click to open a value, so show more levels, and fewer elements of each.
 	delve.DefaultLoadConfig.MaxVariableRecurse = 3
@@ -49,7 +51,7 @@ func main() {
 		p.answers()
 		close(done)
 	}()
-	go p.requests(os.Stdin)
+	go p.requests(in)
 	<-gone
 	server.Stop() // ends the program
 	<-done

@@ -53,7 +53,7 @@ jobs:
       - run: scripts/build-engines.sh go
       - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex ./internal/analysis/unclosed ./internal/server ./internal/golang
         working-directory: engines/go/target/gopls
-      - run: go vet . && go test .
+      - run: go vet . && go test -timeout 4m .
         working-directory: engines/go/debug
-      - run: go vet . && go test .
+      - run: go vet . && go test -timeout 4m .
         working-directory: engines/go/nil
