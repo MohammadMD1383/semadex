@@ -185,9 +185,20 @@ index 0aec859..4f78c9c 100644
  	}
  
 diff --git a/internal/cache/errors.go b/internal/cache/errors.go
-index d7c1ca9..470392c 100644
+index d7c1ca9..d5401f8 100644
 --- a/internal/cache/errors.go
 +++ b/internal/cache/errors.go
+@@ -130,8 +130,8 @@ var unsupportedFeatureRe = regexp.MustCompile(`.*require.* go(\d+\.\d+) or later
+ 
+ func goGetQuickFixes(haveModule bool, uri protocol.DocumentURI, pkg string) []SuggestedFix {
+ 	// Go get only supports module mode for now.
+-	if !haveModule {
+-		return nil
++	if first, _, _ := strings.Cut(pkg, "/"); !haveModule || !strings.Contains(first, ".") {
++		return nil // semadex: such a path is of the standard library or misspelled
+ 	}
+ 	title := fmt.Sprintf("go get package %v", pkg)
+ 	cmd := command.NewGoGetPackageCommand(title, command.GoGetPackageArgs{
 @@ -322,7 +322,7 @@ func toSourceDiagnostic(srcAnalyzer *settings.Analyzer, gobDiag *gobDiagnostic)
  			// Ensure that the analyzer specifies a category for all its no-edit fixes.
  			// This is asserted by analysistest.RunWithSuggestedFixes, but there
@@ -819,7 +830,7 @@ index 6fb8afc..d1845ba 100644
  	if err != nil {
  		return nil, bug.Errorf("parsing modified signature: %v", err)
 diff --git a/internal/golang/codeaction.go b/internal/golang/codeaction.go
-index 29217d2..e58dd30 100644
+index 29217d2..32567ca 100644
 --- a/internal/golang/codeaction.go
 +++ b/internal/golang/codeaction.go
 @@ -323,6 +323,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
@@ -849,6 +860,15 @@ index 29217d2..e58dd30 100644
  				msg := fmt.Sprintf("Declare missing method %s.%s", si.Receiver.Obj().Name(), si.MethodName)
  				req.addApplyFixAction(msg, fixMissingCalledFunction, req.loc)
  			}
+@@ -386,7 +388,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+ 			strings.HasPrefix(msg, "undefined: "):
+ 			cur, _ := req.pgf.Cursor().FindByPos(start, end)
+ 			title := undeclaredFixTitle(cur, msg)
+-			if title != "" {
++			if title != "" && !semadexTorn(req.pgf, start) && semadexCreates(req.pkg, req.pgf, cur) {
+ 				req.addApplyFixAction(title, fixCreateUndeclared, req.loc)
+ 			}
+ 		}
 @@ -511,7 +513,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
  // refactorExtractFunction produces "Extract function" code actions.
  // See [extractFunction] for command implementation.
@@ -879,10 +899,20 @@ index 29217d2..e58dd30 100644
  
  	// Handles case where selection is within struct.
 diff --git a/internal/golang/extract.go b/internal/golang/extract.go
-index d359a1d..a677592 100644
+index d359a1d..735809b 100644
 --- a/internal/golang/extract.go
 +++ b/internal/golang/extract.go
-@@ -950,6 +950,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -596,6 +596,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			safetoken.StartPosition(fset, start), err)
+ 	}
+ 	curEnclosing, curStart, curEnd, curFuncDecl := p.curEnclosing, p.curStart, p.curEnd, p.curFuncDecl
++	if err := semadexBound(pgf, info, curStart, curEnd); err != nil {
++		return nil, nil, err
++	}
+ 
+ 	// Narrow (start, end) to the located nodes.
+ 	start, end = curStart.Node().Pos(), curEnd.Node().End()
+@@ -950,6 +953,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  		if err != nil {
  			return nil, nil, err
  		}
@@ -1178,6 +1208,30 @@ index e4e9dc7..eeec06a 100644
  	}
  	mp := selector(mps)
  	pkgs, err := snapshot.TypeCheck(ctx, mp.ID)
+diff --git a/internal/golang/stub.go b/internal/golang/stub.go
+index 54bea64..9307782 100644
+--- a/internal/golang/stub.go
++++ b/internal/golang/stub.go
+@@ -25,6 +25,7 @@ import (
+ 	"golang.org/x/tools/gopls/internal/util/tokeninternal"
+ 	"golang.org/x/tools/internal/diff"
+ 	"golang.org/x/tools/internal/packagepath"
++	"golang.org/x/tools/internal/versions"
+ )
+ 
+ // stubMissingInterfaceMethodsFixer returns a suggested fix to declare the missing
+@@ -181,6 +182,11 @@ func insertDeclsAfter(ctx context.Context, snapshot *cache.Snapshot, mp *metadat
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	if m := declMeta.Module; m != nil && m.GoVersion != "" && versions.Before("go"+m.GoVersion, "go1.18") { // semadex
++		text := anyName.ReplaceAll(buf.Bytes()[insertOffset:], []byte("interface{}"))
++		buf.Truncate(insertOffset)
++		buf.Write(text)
++	}
+ 	buf.Write(input[insertOffset:])
+ 
+ 	// Re-parse the file.
 diff --git a/internal/golang/stubmethods/stubcalledfunc.go b/internal/golang/stubmethods/stubcalledfunc.go
 index c996b83..bc7c481 100644
 --- a/internal/golang/stubmethods/stubcalledfunc.go
@@ -1207,26 +1261,121 @@ index b4bc7e2..0c0f39c 100644
  				symbols = append(symbols, fs)
  			}
 diff --git a/internal/golang/undeclared.go b/internal/golang/undeclared.go
-index ac98876..0161397 100644
+index ac98876..039f550 100644
 --- a/internal/golang/undeclared.go
 +++ b/internal/golang/undeclared.go
-@@ -140,12 +140,16 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
- 		return nil, nil, err
- 	}
- 	typ := typesutil.FromContext(info, curId)
-+	unknown := typ == nil
- 	if tuple, ok := typ.(*types.Tuple); ok {
- 		typ = tuple.At(0).Type()
- 	} else if typ == nil {
- 		// Default to 0.
- 		typ = types.Typ[types.Int]
- 	}
-+	if (types.IsInterface(typ) || unknown) && strings.HasPrefix(strings.ToLower(ident.Name), "err") {
-+		typ = types.Universe.Lookup("error").Type() // as in `if err != nil`
-+	}
- 	qual := typesinternal.FileQualifier(file, pkg.Types())
- 	decl := fmt.Sprintf("var %s %s\n%s", ident.Name, types.TypeString(typ, qual), indent)
+@@ -22,7 +22,6 @@ import (
+ 	"golang.org/x/tools/gopls/internal/util/typesutil"
+ 	"golang.org/x/tools/internal/astutil"
+ 	"golang.org/x/tools/internal/cursorutil"
+-	"golang.org/x/tools/internal/moreiters"
+ 	"golang.org/x/tools/internal/typesinternal"
+ )
  
+@@ -76,8 +75,7 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
+ 		pos  = start // don't use end
+ 	)
+ 	curId, _ := pgf.Cursor().FindByPos(pos, pos)
+-	ident, ok := curId.Node().(*ast.Ident)
+-	if !ok {
++	if _, ok := curId.Node().(*ast.Ident); !ok {
+ 		return nil, nil, fmt.Errorf("no identifier found")
+ 	}
+ 
+@@ -86,92 +84,7 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
+ 	if curId.ParentEdgeKind() == edge.CallExpr_Fun {
+ 		return newFunctionDeclaration(curId, file, pkg.Types(), info, fset)
+ 	}
+-	// We should insert the new declaration before the
+-	// first occurrence of the undefined ident.
+-	var curFirstRef inspector.Cursor // *ast.Ident
+-
+-	// Search from the innermost enclosing function (FuncDecl or FuncLit)
+-	// to the first use, since := syntax cannot be used outside a function
+-	// and uses in sibling closures are not in scope.
+-	//
+-	// Adds the missing colon under the following conditions:
+-	// 1) parent node must be an *ast.AssignStmt with Tok set to token.ASSIGN.
+-	// 2) ident must not be self assignment.
+-	//
+-	// For example, we should not add a colon when
+-	// a = a + 1
+-	// ^   ^ cursor here
+-	curFunc, ok := moreiters.First(curId.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)))
+-	if !ok {
+-		return nil, nil, fmt.Errorf("no enclosing function found: %v", curId)
+-	}
+-	for curRef := range curFunc.Preorder((*ast.Ident)(nil)) {
+-		n := curRef.Node().(*ast.Ident)
+-		if n.Name == ident.Name && info.ObjectOf(n) == nil {
+-			if curRef.ParentEdgeKind() == edge.AssignStmt_Lhs {
+-				assign := curRef.Parent().Node().(*ast.AssignStmt)
+-				if assign.Tok == token.ASSIGN && !referencesIdent(info, assign, ident) {
+-					// replace = with :=
+-					return fset, &analysis.SuggestedFix{
+-						TextEdits: []analysis.TextEdit{{
+-							Pos:     assign.TokPos,
+-							End:     assign.TokPos,
+-							NewText: []byte(":"),
+-						}},
+-					}, nil
+-				}
+-			}
+-			curFirstRef = curRef
+-			break
+-		}
+-	}
+-
+-	// firstRef should never be nil; at least one ident at cursor
+-	// position should be found. But be defensive.
+-	if !curFirstRef.Valid() {
+-		return nil, nil, fmt.Errorf("no identifier found")
+-	}
+-	insertPos, err := stmtToInsertVarBefore(curFirstRef, nil)
+-	if err != nil {
+-		return nil, nil, fmt.Errorf("could not locate insertion point: %v", err)
+-	}
+-	indent, err := pgf.Indentation(insertPos)
+-	if err != nil {
+-		return nil, nil, err
+-	}
+-	typ := typesutil.FromContext(info, curId)
+-	if tuple, ok := typ.(*types.Tuple); ok {
+-		typ = tuple.At(0).Type()
+-	} else if typ == nil {
+-		// Default to 0.
+-		typ = types.Typ[types.Int]
+-	}
+-	qual := typesinternal.FileQualifier(file, pkg.Types())
+-	decl := fmt.Sprintf("var %s %s\n%s", ident.Name, types.TypeString(typ, qual), indent)
+-
+-	return fset, &analysis.SuggestedFix{
+-		TextEdits: []analysis.TextEdit{
+-			{
+-				Pos:     insertPos,
+-				End:     insertPos,
+-				NewText: []byte(decl),
+-			},
+-		},
+-	}, nil
+-}
+-
+-// referencesIdent checks whether the given undefined ident appears in the right-hand side
+-// of an assign statement
+-func referencesIdent(info *types.Info, assign *ast.AssignStmt, ident *ast.Ident) bool {
+-	for _, rhs := range assign.Rhs {
+-		for n := range ast.Preorder(rhs) {
+-			if id, ok := n.(*ast.Ident); ok &&
+-				id.Name == ident.Name && info.Uses[id] == nil {
+-				return true
+-			}
+-		}
+-	}
+-	return false
++	return semadexDeclare(pkg, pgf, curId)
+ }
+ 
+ // newFunctionDeclaration returns a suggested declaration for the ident identified by curId
 diff --git a/internal/golang/workspace_symbol.go b/internal/golang/workspace_symbol.go
 index 53216fd..e95edb5 100644
 --- a/internal/golang/workspace_symbol.go

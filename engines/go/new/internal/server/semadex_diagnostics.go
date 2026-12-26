@@ -145,7 +145,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if err != nil {
 		return nil, err
 	}
-	ds := advice(ctx, snapshot, uri, append(golang.CombineDiagnostics(types[uri], analysis[uri]), templates.Problems[uri]...))
+	ds := advice(ctx, snapshot, uri, append(golang.CombineDiagnostics(types[uri], unlessTorn(types[uri], analysis[uri])), templates.Problems[uri]...))
 	if rel, err := filepath.Rel(snapshot.View().Root().Path(), uri.Path()); err == nil && mps[0].Name == "main" && ignoredByGo(rel) {
 		// A folder of samples, each a program of its own.
 		ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
@@ -661,7 +661,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 			}
 			for _, uri := range files {
 				if _, done := found[uri]; !done && uri.Path() != "" {
-					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
+					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], unlessTorn(types[uri], analysis[uri])))
 					if _, ok := all[uri]; !ok {
 						all[uri] = nil // checked, and clean so far
 					}
@@ -807,6 +807,15 @@ func missingReplacements(ctx context.Context, snapshot *cache.Snapshot) (out []*
 // withoutC leaves out that C names are unknown, because the C code doesn't compile.
 func withoutC(ds []*cache.Diagnostic) []*cache.Diagnostic {
 	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return strings.HasPrefix(d.Message, "undefined: C.") })
+}
+
+// unlessTorn drops the advice for a file that has a syntax error: its code is not what it looks like.
+// Without the closing brace before it, a function would be unreachable code to remove.
+func unlessTorn(types, advice []*cache.Diagnostic) []*cache.Diagnostic {
+	if slices.ContainsFunc(types, func(d *cache.Diagnostic) bool { return d.Source == cache.ParseError }) {
+		return nil
+	}
+	return advice
 }
 
 func onlySyntax(ds []*cache.Diagnostic) []*cache.Diagnostic {

@@ -433,7 +433,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				if syntaxErrors(mp, found) {
 					ds = onlySyntax(ds)
 				}
-				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, analysis[uri]))
+				ds = advice(ctx, other, uri, golang.CombineDiagnostics(ds, unlessTorn(ds, analysis[uri])))
 				ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return onPurpose(d) || (!b.Named || incomplete) && missing(d) })
 				ds = withoutClashes(ctx, other, mp, notMeant(ctx, snapshot, other, mp, ds))
 				report.own[uri] = withoutUnknownC(ctx, other, mp, ds)
