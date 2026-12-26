@@ -37,7 +37,7 @@ const ELSEWHERE: &str = r#"(?P<file>[^\s:()'"`<>\[\]]+\.\w+)(?::|\(| on line )(?
 const ABOVE: &str = r"^(?:\s*\d+:\s+(?:0x[0-9a-f]+ - )?(?P<rust>\S.*)|(?:created by )?(?P<go>[\w./\-~]+\.[^\s]+?)(?:\([^()]*\))?(?: in goroutine \d+)?)$";
 
 /// Folders that only hold code of others.
-const LIBRARIES: &[&str] = &["node_modules", "site-packages", "dist-packages", "vendor", ".cargo", "rustc", "rustlib", ".pub-cache"];
+pub const LIBRARIES: &[&str] = &["node_modules", "site-packages", "dist-packages", "vendor", ".cargo", "rustc", "rustlib", ".pub-cache"];
 
 struct Frame {
     file: String,

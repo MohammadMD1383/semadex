@@ -189,6 +189,28 @@ fn libraries_are_found_by_name() {
 }
 
 #[test]
+fn a_name_that_is_a_little_wrong_gets_a_hint() {
+    let p = Project::new();
+    p.write("c.toy", "def compute_total\n");
+    let (code, _, err) = p.run(&["refs", "compute_totl"]);
+    assert_eq!(code, 1);
+    assert!(err.starts_with("no symbol `compute_totl`; did you mean one of these?\n  c.toy:1:compute_total"), "{err}");
+    let (_, _, err) = p.run(&["refs", "unrelated"]);
+    assert!(err.contains("`semadex search` finds partial names"), "{err}");
+    let (code, _, err) = p.run(&["ask", "a"]);
+    assert_eq!((code, err.as_str()), (3, "`ask` is a task: semadex run ask\n"));
+}
+
+#[test]
+fn the_projects_own_symbol_goes_before_one_of_a_library_in_its_folder() {
+    let p = Project::new();
+    std::fs::create_dir_all(p.root.join("vendor")).unwrap();
+    p.write("vendor/x.toy", "def one\ndef other\n");
+    assert!(p.ok(&["def", "one"]).starts_with("a.toy:1:"));
+    assert!(p.ok(&["def", "other"]).starts_with("vendor/x.toy:2:"));
+}
+
+#[test]
 fn exit_codes_are_the_contract() {
     let p = Project::new();
     p.write("c.toy", "def two\n");

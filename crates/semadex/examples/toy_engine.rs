@@ -155,7 +155,8 @@ fn main() {
                 let stubs = p["initializationOptions"]["stubs"].as_str().map(PathBuf::from);
                 let lib = root.parent().unwrap().join("lib");
                 library = format!("file://{}/", lib.display());
-                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir())].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
+                let vendor = root.join("vendor");
+                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir()), Some(vendor).filter(|v| v.is_dir())].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
                     if f.path().extension().is_some_and(|e| *e == *extension) {
                         files.load(&format!("file://{}", f.path().display()));
                     }

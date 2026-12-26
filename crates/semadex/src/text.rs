@@ -148,6 +148,46 @@ pub fn indent_at(content: &str, at: usize) -> &str {
     &near[..depth(near)]
 }
 
+/// How many letters to add, drop, change or swap with the next to get from one name to the other.
+pub fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![(0..=b.len()).collect::<Vec<_>>()];
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let mut d = (rows[i - 1][j] + 1).min(row[j - 1] + 1).min(rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(rows[i - 2][j - 2] + 1);
+            }
+            row.push(d);
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
+}
+
+/// The words of a command line, as a shell would split it. Nothing is replaced in them.
+pub fn words(line: &str) -> Vec<String> {
+    let (mut out, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, c) if c.is_whitespace() => out.extend(word.take()),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (Some(q), c) if c == q => quote = None,
+            // Inside quotes a backslash stands for itself, unless it is before what it can escape.
+            (None, '\\') => word.get_or_insert_default().extend(chars.next()),
+            (Some('"'), '\\') if matches!(chars.peek(), Some('"' | '\\')) => word.get_or_insert_default().extend(chars.next()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +208,14 @@ mod tests {
             assert_eq!(from_utf16(l, to_utf16(l, col)), col);
         }
         assert_eq!(to_utf16(l, 3), 3);
+    }
+
+    #[test]
+    fn names_have_a_distance() {
+        assert_eq!(distance("total", "total"), 0);
+        assert_eq!(distance("totl", "total"), 1);
+        assert_eq!(distance("toatl", "total"), 1);
+        assert_eq!(distance("", "abc"), 3);
     }
 
     #[test]
@@ -196,5 +244,11 @@ mod tests {
         let p = Path::new("/a b/ü%/x+y.kt");
         assert_eq!(path_of(&uri(p)).unwrap(), p);
         assert_eq!(path_of("jar:file:///x.jar!/A.class"), None);
+    }
+
+    #[test]
+    fn a_command_line_has_words() {
+        assert_eq!(words(r#"pytest  -k 'a or b' "x \"y\" \d" '' a\ b"#), ["pytest", "-k", "a or b", r#"x "y" \d"#, "", "a b"]);
+        assert!(words("  ").is_empty());
     }
 }

@@ -11,6 +11,8 @@ use crate::generate;
 use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
+use crate::libraries::{self, Question};
+use crate::new_test;
 use crate::plugin::{CoreTask, Coverage};
 use crate::profile;
 use crate::session::{self, Reports, Session};
@@ -21,7 +23,7 @@ use crate::text;
 use crate::unused;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,16 @@ struct View {
     name: Option<String>,
 }
 
+/// Some engines have an error for the callers of what is no function, or the subtypes of what is no
+/// type, where others find nothing.
+fn nothing_if_unfit(answer: Result<Value>) -> Result<Value> {
+    const UNFIT: [&str; 4] = ["is not a function", "not a type", "not a method", "not an interface"];
+    match answer {
+        Err(e) if UNFIT.iter().any(|u| e.message.contains(u)) => Ok(Value::Null),
+        other => other,
+    }
+}
+
 /// The place and message of a problem, and its quick fixes.
 type Fixable = (Value, Vec<Value>);
 
@@ -50,10 +62,12 @@ pub struct Call<'a> {
     pub ws: &'a Workspace,
     pub params: &'a Value,
     settings: OnceCell<Settings>,
+    /// Whether a name can only mean a type.
+    types: Cell<bool>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params, settings: OnceCell::new() };
+    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false) };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
@@ -280,7 +294,7 @@ impl Call<'_> {
 
     /// Resolves `at` and opens its file in the right engine.
     fn at(&self) -> Result<(Arc<Session>, Place, Value)> {
-        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let place = self.ws.locate_kind(self.need("at")?, self.cwd(), if self.types.get() { workspace::is_type } else { |_| true })?;
         let s = self.ws.session_for(&place.path)?;
         s.open(&place.path)?;
         let p = json!({"textDocument": {"uri": text::uri(&place.path)}, "position": text::position(place.line, place.character)});
@@ -593,7 +607,7 @@ impl Call<'_> {
         for v in views.into_iter().filter(|v| v.session.client.supports(provider)) {
             let mut p = v.params;
             more.as_object().into_iter().flatten().for_each(|(k, x)| p[k] = x.clone());
-            match v.session.query(method, p)? {
+            match nothing_if_unfit(v.session.query(method, p))? {
                 Value::Array(a) => all.extend(a),
                 Value::Null => {}
                 one => all.push(one),
@@ -605,7 +619,7 @@ impl Call<'_> {
     fn implementations(&self) -> Result<Value> {
         let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
         let items = self.location_list(&json!(all));
-        some(items, || format!("no result for `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || format!("nothing implements or overrides `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
     fn refs(&self) -> Result<Value> {
@@ -706,7 +720,7 @@ impl Call<'_> {
     /// Asks one operation about one place.
     fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
         let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
-        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.answer(op);
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.answer(op);
         let all = match answer {
             Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
             Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
@@ -732,7 +746,16 @@ impl Call<'_> {
     }
 
     fn complete(&self) -> Result<Value> {
-        let place = self.ws.locate(self.need("at")?, self.cwd())?;
+        let mut place = self.ws.locate(self.need("at")?, self.cwd())?;
+        // In a function given by its name, what counts is what its code can see.
+        if self.str("expr").is_some()
+            && workspace::split_position(self.need("at")?).is_none()
+            && let Ok(body) = self.body()
+            && let (Some(line), Some(code)) = (body["line"].as_u64(), body["code"].as_str())
+            && let Some(inside) = crate::debug::first_statement(code, place.path.extension().and_then(|e| e.to_str()).unwrap_or(""))
+        {
+            place = Place { line: line as usize - 1 + inside, character: 0, ..place };
+        }
         let s = self.ws.session_for(&place.path)?;
         self.require(&s, "completionProvider")?;
         let uri = text::uri(&place.path);
@@ -821,13 +844,14 @@ impl Call<'_> {
     }
 
     fn hierarchy(&self, family: &str, step: &str, side: &str) -> Result<Value> {
+        self.types.set(family == "typeHierarchy");
         let views = self.views()?;
         let provider = format!("{family}Provider");
         self.require(&views[0].session, &provider)?;
         let prepare = format!("textDocument/prepare{}{}", family[..1].to_uppercase(), &family[1..]);
         let mut start = Vec::new();
         for v in views.into_iter().filter(|v| v.session.client.supports(&provider)) {
-            let found = v.session.query(&prepare, v.params)?;
+            let found = nothing_if_unfit(v.session.query(&prepare, v.params))?;
             start.extend(found.as_array().into_iter().flatten().map(|i| (v.session.clone(), i.clone())));
         }
         let mut lines = Lines::default();
@@ -852,7 +876,8 @@ impl Call<'_> {
             }
         }
         sort_locations(&mut items);
-        some(items, || format!("no {} of `{}`", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        let hint = if step == "incomingCalls" { "; `refs` lists all usages" } else { "" };
+        some(items, || format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
     }
 
     /// Files named by the call, those git says changed, or all of them.
@@ -1103,6 +1128,15 @@ impl Call<'_> {
             }
         }
         actions.sort_by_key(|a| !is_quick(a));
+        let at = (start.0 as u64, start.1 as u64);
+        let test = match path.extension().and_then(|e| e.to_str()) {
+            Some("java" | "kt") if start.0 == end.0 => {
+                let (_, content, tree) = self.read(&path)?;
+                new_test::wanted(&self.ws.root, &path, &content, &tree, at).map(|w| (w, content))
+            }
+            _ => None,
+        };
+        actions.extend(test.as_ref().map(|(w, _)| new_test::action(w)));
         let actions = some(actions, || {
             let reasons = refused.iter().map(|a| format!("\n{}: {}", a["title"].as_str().unwrap_or(""), a["disabled"]["reason"].as_str().unwrap_or("")));
             format!("no fixes offered here{}", reasons.collect::<String>())
@@ -1132,6 +1166,9 @@ impl Call<'_> {
             }
             a["data"]["newName"] = json!(name);
         }
+        if let (Some((w, content)), true) = (&test, a["data"]["newTest"] == json!(true)) {
+            a["edit"] = new_test::change(w, content, a["data"]["newName"].as_str().unwrap_or(""))?;
+        }
         let declaration = a["data"]["declaration"].clone();
         if a.get("edit").is_none() {
             a = s.resolve_action(a)?;
@@ -1154,7 +1191,12 @@ impl Call<'_> {
             }
             return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
         }
-        self.finish_checked(Plan::from_workspace_edit(&a["edit"])?, std::slice::from_ref(&s), &path)
+        let mut plan = Plan::from_workspace_edit(&a["edit"])?;
+        plan.drop_unchanged();
+        if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
+            return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
+        }
+        self.finish_checked(plan, std::slice::from_ref(&s), &path)
     }
 
     /// Changes the code of the language that reads the stubs along with a declaration that they are
@@ -1455,6 +1497,12 @@ impl Call<'_> {
         if let Some(from) = self.file_or_folder(self.need("at")?, &to) {
             return self.rename_file(&from, &to);
         }
+        // A bare word that is a folder here, unless the project also has a symbol of that name.
+        let at = self.need("at")?;
+        let own = || self.ws.places(at).is_ok_and(|l| l.iter().any(|p| p.path.starts_with(&self.ws.root)));
+        if !at.contains([':', '#', '/']) && self.cwd().join(at).is_dir() && self.cwd().starts_with(&self.ws.root) && !own() {
+            return self.rename_file(&self.cwd().join(at), &to);
+        }
         if let Some(package) = self.package_named(self.need("at")?) {
             return self.rename_package(&package, &to);
         }
@@ -1638,6 +1686,10 @@ impl Call<'_> {
                 CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Generate => generate::run(self.ws, &args)?,
+                CoreTask::Packages => libraries::run(self.ws, Question::Packages, &args)?,
+                CoreTask::Why => libraries::run(self.ws, Question::Why, &args)?,
+                CoreTask::Outdated => libraries::run(self.ws, Question::Outdated, &args)?,
+                CoreTask::Audit => libraries::run(self.ws, Question::Audit, &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Find => shape::run(self.ws, self.cwd(), false, &args)?.answer,
                 CoreTask::Replace => self.replace_shape(&args)?,
@@ -1673,7 +1725,7 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new() }.finish_checked(plan, engines, near)?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.finish_checked(plan, engines, near)?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {

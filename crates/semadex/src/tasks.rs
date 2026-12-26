@@ -34,13 +34,35 @@ pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>) -> Result<Value> {
         "seconds": (begin.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "problems": problems,
     });
-    if t.show || !out.status.success() && !problems.iter().any(|p| p["severity"] == "error") {
+    if let Some(mut n) = count(&t.counts, &text) {
+        n["of"] = json!(t.counted.as_deref().unwrap_or("tests"));
+        v["counts"] = n;
+    }
+    // A failure that names no place, such as a panic in Go, is explained by what stands around it.
+    let explained = problems.iter().any(|p| p["severity"] == "error" && p["path"].is_string());
+    if t.show || !out.status.success() && !explained {
         // Problems are listed on their own.
         let all = t.show && problems.iter().all(|p| p["severity"] != "error");
         let (lines, kept) = (if all { text.lines().collect() } else { rest }, if t.show { SHOWN } else { TAIL });
         v["output"] = json!(lines[lines.len().saturating_sub(kept)..].join("\n"));
     }
     Ok(v)
+}
+
+/// How many tests ran, so that a filter that fits none doesn't look like a success.
+fn count(patterns: &[String], output: &str) -> Option<Value> {
+    const GROUPS: [&str; 4] = ["passed", "failed", "skipped", "total"];
+    let patterns: Vec<_> = patterns.iter().filter_map(|p| regex_lite::Regex::new(p).ok()).collect();
+    let mut sums = [0u64; 4];
+    let mut any = false;
+    for c in output.lines().filter_map(|l| patterns.iter().find_map(|p| p.captures(l))) {
+        any = true;
+        for (sum, g) in sums.iter_mut().zip(GROUPS) {
+            *sum += c.name(g).map_or(0, |m| m.as_str().parse::<u64>().unwrap_or(1));
+        }
+    }
+    let [passed, failed, skipped, total] = sums;
+    any.then(|| json!({"passed": passed + total.saturating_sub(failed + skipped), "failed": failed, "skipped": skipped}))
 }
 
 /// The problems in what a program printed, and the lines that are about something else.
@@ -88,4 +110,44 @@ fn parse<'a>(ws: &Workspace, t: &TaskSpec, output: &'a str) -> (Vec<Value>, Vec<
         }
     }
     (out, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn tests_are_counted_in_the_output_of_each_runner() {
+        let plugin = |text: &str, task: &str| {
+            let all = crate::plugin::parse(text, Path::new("")).unwrap().tasks;
+            all.into_iter().find(|t| t.name == task && !t.counts.is_empty()).unwrap().counts
+        };
+        let rust = plugin(include_str!("../../../plugins/rust/plugin.toml"), "test");
+        let go = plugin(include_str!("../../../plugins/go/plugin.toml"), "test");
+        let php = plugin(include_str!("../../../plugins/php/plugin.toml"), "test");
+        let js = plugin(include_str!("../../../plugins/js/plugin.toml"), "{script}");
+        let cargo = "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 9 filtered out; finished in 0.00s\n\
+            test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
+        for (patterns, output, expected) in [
+            (&rust, cargo, Some([4, 2, 1])),
+            (&rust, "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s", Some([0, 0, 0])),
+            (&rust, "error: could not compile", None),
+            (&go, "ok  \ta.b/c\t0.003s\nok  \ta.b/d\t(cached)\nFAIL\ta.b/e\t0.1s\nFAIL\n?   \ta.b/f\t[no test files]", Some([2, 1, 0])),
+            (&go, "ok  \ta.b/c\t0.003s [no tests to run]", Some([0, 0, 0])),
+            (&php, "##teamcity[testCount count='5' flowId='1']\n##teamcity[testFailed name='a' message='no']\n##teamcity[testIgnored name='b']", Some([3, 1, 1])),
+            (&php, "No tests executed!", Some([0, 0, 0])),
+            (&js, "Tests:       1 failed, 2 skipped, 12 passed, 15 total", Some([12, 1, 2])),
+            (&js, "      Tests  1 failed | 7 passed (8)", Some([7, 1, 0])),
+            (&js, ". test:spec:       Tests  298 passed (298)", Some([298, 0, 0])),
+            (&js, "      Tests  7 passed | 1 skipped (8)", Some([7, 0, 1])),
+            (&js, "  12 passing (30ms)\n  2 failing", Some([12, 2, 0])),
+            (&js, " 4 pass\n 0 fail\n 9 expect() calls", Some([4, 0, 0])),
+            (&js, "# tests 3\n# pass 2\n# fail 1\n# skipped 0", Some([2, 1, 0])),
+            (&js, "webpack compiled in 30 ms", None),
+        ] {
+            let expected = expected.map(|[p, f, s]| json!({"passed": p, "failed": f, "skipped": s}));
+            assert_eq!(count(patterns, output), expected, "{output}");
+        }
+    }
 }
