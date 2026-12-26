@@ -986,6 +986,25 @@ call_user_func('App\Mail\Mailer::send');
     assert!(!edit.contains("Nope"));
 }
 
+#[test]
+fn a_property_gets_accessors_and_every_use_calls_them() {
+    let class = "<?php\nnamespace App;\nclass P {\n    public int $x = 1;\n    public array $list = [];\n    function own(): int { return $this->x; }\n}\n";
+    let user = "<?php\nnamespace App;\nfunction f(P $p, ?P $q) {\n    $p->x = $q?->x;\n    $p->x += 1 + 2;\n    return \"$p->x {$p->x}\";\n}\n";
+    let other = "<?php\nnamespace App;\nfunction g(P $p) {\n    $p->list[] = 1;\n}\n";
+    let mut e = Engine::new("encapsulate", &[COMPOSER, ("src/P.php", class), ("src/f.php", user), ("src/g.php", other)]);
+    e.open("src/P.php");
+    e.check_all();
+    let x = refactor_range(&mut e, "src/P.php", (3, 16), (3, 16), "Encapsulate '$x'", None).unwrap().join("\n");
+    for expected in [
+        "P.php:4: private", "function getX(): int", "->setX(", "?->getX()", "->setX($p->getX() + (", "->getX()}",
+    ] {
+        assert!(x.contains(expected), "{expected} in {x}");
+    }
+    assert!(!x.contains("P.php:6:"), "{x}");
+    let list = refactor_range(&mut e, "src/P.php", (4, 18), (4, 18), "Encapsulate '$list'", None).unwrap_err();
+    assert!(list.contains("an element of it is written at src/g.php:4"), "{list}");
+}
+
 const MEMBERS: &str = "<?php
 namespace App;
 abstract class Base {

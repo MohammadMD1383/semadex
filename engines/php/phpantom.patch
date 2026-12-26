@@ -890,7 +890,7 @@ index d2f13b9..3a6325a 100644
          let compact: String = rest
              .chars()
 diff --git a/src/code_actions/dispatch.rs b/src/code_actions/dispatch.rs
-index 9927ce0..2ec5270 100644
+index 9927ce0..338a40b 100644
 --- a/src/code_actions/dispatch.rs
 +++ b/src/code_actions/dispatch.rs
 @@ -163,6 +163,9 @@ static COLLECTORS: &[Collector] = &[
@@ -903,17 +903,464 @@ index 9927ce0..2ec5270 100644
      offer(REWRITE, Backend::collect_generate_constructor_actions),
      offer(REFACTOR, Backend::collect_generate_getter_setter_actions),
      offer(REFACTOR, Backend::collect_generate_property_hook_actions),
-@@ -172,6 +175,10 @@ static COLLECTORS: &[Collector] = &[
+@@ -172,6 +175,11 @@ static COLLECTORS: &[Collector] = &[
      offer(INLINE, Backend::collect_inline_variable_actions),
      skip_in_template(INLINE, Backend::collect_inline_method_actions),
      skip_in_template(MOVE, Backend::collect_pull_up_method_actions),
 +    skip_in_template(MOVE, Backend::collect_push_down_actions),
 +    skip_in_template(MOVE, Backend::collect_move_member_actions),
 +    skip_in_template(REWRITE, Backend::collect_make_static_actions),
++    skip_in_template(REWRITE, Backend::collect_encapsulate_actions),
 +    skip_in_template(EXTRACT, Backend::collect_introduce_parameter_actions),
      offer(
          EXTRACT,
          Backend::collect_convert_to_instance_variable_actions,
+diff --git a/src/code_actions/encapsulate.rs b/src/code_actions/encapsulate.rs
+new file mode 100644
+index 0000000..d6f231b
+--- /dev/null
++++ b/src/code_actions/encapsulate.rs
+@@ -0,0 +1,440 @@
++//! **Encapsulate** (`semadex.encapsulate`): a public property becomes private, and what used it from
++//! outside its class calls a getter and a setter.
++//!
++//! A use that has no such form is refused with its place: one by reference, inside `isset()`, a
++//! write to an element of an array it holds, an assignment whose value is used.
++
++use std::collections::{HashMap, HashSet};
++
++use mago_span::HasSpan;
++use mago_syntax::cst::modifier::Modifier;
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::cursor_context::innermost_at;
++use super::extract_variable::path_to;
++use super::generate_getter_setter::{AccessorProperty, build_getter, build_setter, getter_method_name, setter_method_name};
++use super::{CodeActionData, make_code_action_data};
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
++use crate::docblock::{extract_var_type, get_docblock_text_for_node};
++use crate::inheritance::{supertypes, used_traits_deep};
++use crate::parser::{extract_hint_type, with_parsed_program};
++use crate::text_position::{byte_range_to_lsp_range, find_line_end, position_to_byte_offset};
++use crate::types::{ClassInfo, ClassLikeKind};
++
++pub(super) const ENCAPSULATE: &str = "semadex.encapsulate";
++const STALE: &str = "the property changed since this was offered";
++
++/// The public property whose name is at the cursor.
++struct Found {
++    property: AccessorProperty,
++    name_start: usize,
++    /// `public` or `var`.
++    visibility: (usize, usize),
++    /// The end of the constructor that declares it.
++    constructor_end: Option<usize>,
++}
++
++/// `public` or `var`; `None` when the property isn't public both ways, or static.
++fn visibility(modifiers: &Sequence<'_, Modifier<'_>>, var: Option<&Keyword<'_>>) -> Option<(usize, usize)> {
++    let mut public = var.map(|k| k.span);
++    for modifier in modifiers.iter() {
++        match modifier {
++            Modifier::Public(k) => public = Some(k.span),
++            Modifier::Readonly(_) | Modifier::Final(_) => {}
++            _ => return None,
++        }
++    }
++    public.map(|s| (s.start.offset as usize, s.end.offset as usize))
++}
++
++fn found_at(program: &Program<'_>, content: &str, offset: u32) -> Option<Found> {
++    let on = |span: mago_span::Span| span.start.offset <= offset && offset <= span.end.offset;
++    let bare = |name: &[u8]| bytes_to_str(name).trim_start_matches('$').to_owned();
++    let readonly = |modifiers: &Sequence<'_, Modifier<'_>>| modifiers.iter().any(|m| matches!(m, Modifier::Readonly(_)));
++    innermost_at(program, offset, |node| match node {
++        Node::PlainProperty(plain) if plain.items.len() == 1 => {
++            let variable = plain.items.iter().next()?.variable();
++            if !on(variable.span) {
++                return None;
++            }
++            let native = plain.hint.as_ref().map(extract_hint_type);
++            let told = || get_docblock_text_for_node(program.trivia.as_slice(), content, plain).and_then(extract_var_type);
++            Some(Found {
++                visibility: visibility(&plain.modifiers, plain.var.as_ref())?,
++                name_start: variable.span.start.offset as usize + 1,
++                constructor_end: None,
++                property: AccessorProperty {
++                    name: bare(variable.name),
++                    type_from_docblock: native.is_none(),
++                    type_hint: native.or_else(told),
++                    is_readonly: readonly(&plain.modifiers),
++                    is_static: false,
++                },
++            })
++        }
++        Node::Method(method) if method.name.value.eq_ignore_ascii_case(b"__construct") => {
++            let parameter = method.parameter_list.parameters.iter().find(|p| on(p.variable.span))?;
++            if parameter.hooks.is_some() || parameter.ampersand.is_some() {
++                return None;
++            }
++            let native = parameter.hint.as_ref().map(extract_hint_type);
++            Some(Found {
++                visibility: visibility(&parameter.modifiers, None)?,
++                name_start: parameter.variable.span.start.offset as usize + 1,
++                constructor_end: Some(method.span().end.offset as usize),
++                property: AccessorProperty {
++                    name: bare(parameter.variable.name),
++                    type_from_docblock: false,
++                    type_hint: native,
++                    is_readonly: readonly(&parameter.modifiers),
++                    is_static: false,
++                },
++            })
++        }
++        _ => None,
++    })
++}
++
++type Edits = Vec<(usize, usize, String)>;
++
++/// The edits that turn the access whose name is at `offset` into a call. `Ok(None)` for a place that
++/// is no access at all, such as a comment.
++fn call_edits(
++    program: &Program<'_>,
++    content: &str,
++    offset: usize,
++    getter: &str,
++    setter: &str,
++    by_reference: &dyn Fn((usize, usize)) -> bool,
++) -> Result<Option<Edits>, &'static str> {
++    let at = offset as u32;
++    if program.trivia.iter().any(|t| t.kind.is_comment() && t.span.start.offset <= at && at < t.span.end.offset) {
++        return Ok(None);
++    }
++    let path = path_to(program, (at, at + 1));
++    let Some(index) = path.iter().rposition(|n| matches!(n, Node::PropertyAccess(_) | Node::NullSafePropertyAccess(_))) else {
++        return Err("it is no plain access");
++    };
++    let (object, arrow, selector, safe) = match path[index] {
++        Node::PropertyAccess(a) => (a.object, a.arrow, &a.property, false),
++        Node::NullSafePropertyAccess(a) => (a.object, a.question_mark_arrow, &a.property, true),
++        _ => return Err("it is no plain access"),
++    };
++    if !matches!(selector, ClassLikeMemberSelector::Identifier(id) if id.span.start.offset <= at && at < id.span.end.offset) {
++        return Err("it is no plain access");
++    }
++    let bounds = |span: mago_span::Span| (span.start.offset as usize, span.end.offset as usize);
++    let whole = bounds(path[index].span());
++    let arrow = bounds(arrow);
++    let sign = if safe { "?->" } else { "->" };
++    let get = format!("{sign}{getter}()");
++    let read = Ok(Some(vec![(arrow.0, whole.1, get.clone())]));
++
++    // What the value is for, from the inside out.
++    let mut current = whole;
++    let (mut element, mut listed, mut inside) = (false, false, false);
++    for (i, node) in path[..index].iter().enumerate().rev() {
++        let span = bounds(node.span());
++        let is = |e: &Expression<'_>| bounds(e.span()) == current;
++        match node {
++            Node::StringPart(StringPart::Expression(_)) => {
++                return Ok(Some(vec![(whole.0, whole.0, "{".into()), (arrow.0, whole.1, format!("{get}}}"))]));
++            }
++            Node::ArrayAccess(a) if is(a.array) => element = !inside,
++            Node::ArrayAccess(_) => return read,
++            Node::ArrayAppend(_) => element = !inside,
++            Node::PropertyAccess(PropertyAccess { object, .. }) | Node::NullSafePropertyAccess(NullSafePropertyAccess { object, .. }) => {
++                if !is(object) {
++                    return read;
++                }
++                inside = true;
++            }
++            Node::Parenthesized(_) => {}
++            Node::Array(_) | Node::LegacyArray(_) | Node::List(_) => listed = true,
++            Node::KeyValueArrayElement(e) if !is(e.value) => return read,
++            Node::ArrayElement(_) | Node::KeyValueArrayElement(_) | Node::ValueArrayElement(_) => {}
++            Node::IssetConstruct(_) => return Err("`isset()` reads it"),
++            Node::EmptyConstruct(_) => return Err("`empty()` reads it"),
++            Node::Unset(_) => return Err("it is unset"),
++            Node::ForeachValueTarget(_) | Node::ForeachKeyValueTarget(_) if !inside => return Err("a loop writes it"),
++            Node::Foreach(f) if is(f.expression) => {
++                let target = bounds(f.target.span());
++                if content[target.0..target.1].contains('&') && !inside {
++                    return Err("a loop reads it by reference");
++                }
++                return read;
++            }
++            Node::Instantiation(n) if is(n.class) => return Err("`new` takes its class from it"),
++            Node::Binary(b) if matches!(b.operator, BinaryOperator::Instanceof(_)) && is(b.rhs) => {
++                return Err("`instanceof` takes its class from it");
++            }
++            Node::Binary(b) if matches!(b.operator, BinaryOperator::NullCoalesce(_)) && is(b.lhs) => {
++                return Err("`??` reads it");
++            }
++            Node::UnaryPrefix(u) => match u.operator {
++                UnaryPrefixOperator::Reference(_) if !inside => return Err("it is taken by reference"),
++                UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_) if !inside => {
++                    return Err("it is counted up or down in place");
++                }
++                _ => return read,
++            },
++            Node::UnaryPostfix(_) if !inside => return Err("it is counted up or down in place"),
++            Node::Assignment(a) if is(a.lhs) && !inside => {
++                if listed {
++                    return Err("a list writes it");
++                }
++                if element {
++                    return Err("an element of it is written");
++                }
++                let statement = path[..i].iter().rev().find(|n| !matches!(n, Node::Expression(_)));
++                if !matches!(statement, Some(Node::ExpressionStatement(_))) {
++                    return Err("the value of an assignment to it is used");
++                }
++                if matches!(a.rhs, Expression::UnaryPrefix(u) if matches!(u.operator, UnaryPrefixOperator::Reference(_))) {
++                    return Err("it is assigned by reference");
++                }
++                let rhs = bounds(a.rhs.span());
++                let text = match a.operator {
++                    AssignmentOperator::Assign(_) => format!("->{setter}("),
++                    AssignmentOperator::Coalesce(_) => return Err("`??=` writes it"),
++                    _ => {
++                        if !matches!(object, Expression::Variable(Variable::Direct(_))) {
++                            return Err("an operator changes it in place");
++                        }
++                        let operator = bounds(a.operator.span());
++                        let operator = content[operator.0..operator.1].trim_end_matches('=');
++                        let simple = matches!(a.rhs, Expression::Literal(_) | Expression::CompositeString(_) | Expression::Variable(_) | Expression::Call(_) | Expression::Access(_) | Expression::Parenthesized(_));
++                        let object = &content[whole.0..arrow.0];
++                        let open = if simple { "" } else { "(" };
++                        let close = if simple { ")" } else { "))" };
++                        return Ok(Some(vec![
++                            (arrow.0, rhs.0, format!("->{setter}({object}->{getter}() {operator} {open}")),
++                            (rhs.1, rhs.1, close.into()),
++                        ]));
++                    }
++                };
++                return Ok(Some(vec![(arrow.0, rhs.0, text), (rhs.1, rhs.1, ")".into())]));
++            }
++            Node::PositionalArgument(_) | Node::NamedArgument(_) => {
++                return if !inside && by_reference(current) { Err("a call takes it by reference") } else { read };
++            }
++            // The same expression under another name.
++            _ if span == current => {}
++            _ => return read,
++        }
++        current = span;
++    }
++    read
++}
++
++/// Edits that touch become one: the end of a value that is itself a call now, and the `)` after it.
++fn merged(mut edits: Edits) -> Edits {
++    edits.sort_by_key(|e| (e.0, e.1));
++    edits.dedup();
++    let mut out: Edits = Vec::new();
++    for (start, end, text) in edits {
++        match out.last_mut() {
++            Some(last) if last.1 == start => {
++                last.1 = end;
++                last.2.push_str(&text);
++            }
++            _ => out.push((start, end, text)),
++        }
++    }
++    out
++}
++
++impl Backend {
++    pub(crate) fn collect_encapsulate_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if params.range.start != params.range.end || !self.is_editable_uri(uri) {
++            return;
++        }
++        let offset = position_to_byte_offset(content, params.range.start) as u32;
++        let Some(found) = with_parsed_program(content, "encapsulate", |p, text| found_at(p, text, offset)) else { return };
++        if self.class_at_offset(uri, offset).is_none_or(|c| c.kind != ClassLikeKind::Class) {
++            return;
++        }
++        let name = found.property.name;
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title: format!("Encapsulate '${name}' in a getter and a setter"),
++            kind: Some(CodeActionKind::RefactorRewrite),
++            data: Some(make_code_action_data(ENCAPSULATE, uri, &params.range, serde_json::json!({"name": name}))),
++            ..CodeAction::default()
++        }));
++    }
++
++    pub(super) fn encapsulate_edit(&self, data: &CodeActionData, content: &str) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let offset = position_to_byte_offset(content, data.range.start) as u32;
++        let found = with_parsed_program(content, "encapsulate", |p, text| found_at(p, text, offset))
++            .filter(|f| data.extra["name"].as_str() == Some(f.property.name.as_str()))
++            .ok_or(STALE)?;
++        let name = found.property.name.clone();
++        let refuse = |why: String| Err(format!("`${name}` was not encapsulated: {why}"));
++        self.declared_once(uri, found.name_start)?;
++        let class = self.class_at_offset(uri, found.name_start as u32).ok_or(STALE)?;
++        let own = class.fqn();
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++
++        let getter = getter_method_name(&name, found.property.type_hint.as_ref());
++        let setter = setter_method_name(&name);
++        let makes: Vec<&str> = if found.property.is_readonly { vec![&getter] } else { vec![&getter, &setter] };
++        let traits = used_traits_deep(&class.used_traits, &loader);
++        let above: Vec<_> = supertypes(&class, &loader).into_iter().map(|(_, c)| c).chain(traits.into_iter().map(|(_, t)| t)).collect();
++        if let Some(c) = above.iter().find(|c| c.properties.iter().any(|p| p.name == name)) {
++            return refuse(format!("`{}` declares it too", c.name));
++        }
++        let ctx = self.file_context_at(uri, found.name_start as u32);
++        let resolved = self.resolved_class_loader(&ctx);
++        let below = self.find_implementors(crate::util::short_name(&own), &own, &resolved, true, false, false);
++        if let Some(c) = below.iter().find(|c| c.properties.iter().any(|p| p.name == name)) {
++            return refuse(format!("`{}` declares it again", c.name));
++        }
++        for c in above.iter().chain(&below).chain([&class]) {
++            if let Some(m) = c.methods.iter().find(|m| makes.iter().any(|n| m.name.eq_ignore_ascii_case(n))) {
++                return refuse(format!("`{}` has a method `{}` already", c.name, m.name));
++            }
++        }
++
++        let mut changes: HashMap<String, Edits> = HashMap::new();
++        let mut seen: HashSet<(String, u32)> = HashSet::new();
++        let inside = |file: &str, at: usize| {
++            self.class_at_offset(file, at as u32).is_some_and(|c| file == uri && c.start_offset == class.start_offset)
++        };
++        let at = crate::text_position::offset_to_position(content, found.name_start);
++        for place in self.find_references(uri, content, at, false).unwrap_or_default() {
++            let file = place.uri.to_string();
++            let text = if file == uri { content.to_string() } else { self.get_file_content(&file).ok_or(STALE)? };
++            let offset = position_to_byte_offset(&text, place.range.start);
++            let line = place.range.start.line + 1;
++            seen.insert((file.clone(), line));
++            if inside(&file, offset) {
++                continue;
++            }
++            let offset = offset + usize::from(text[offset..].starts_with('$'));
++            let by_reference = |range| self.is_passed_by_reference(&file, &text, range);
++            let edits = with_parsed_program(&text, "encapsulate", |p, text| {
++                Some(call_edits(p, text, offset, &getter, &setter, &by_reference))
++            });
++            let here = || self.listed(&[(file.clone(), line)]);
++            match edits.ok_or(STALE)? {
++                Ok(None) => {}
++                Ok(Some(_)) if !self.is_editable_uri(&file) => return refuse(format!("{} uses it and can't be changed", here())),
++                Ok(Some(edits)) => changes.entry(file.clone()).or_default().extend(edits),
++                Err(why) => return refuse(format!("{why} at {}", here())),
++            }
++        }
++        let missed: Vec<(String, u32)> = self
++            .missed_usages(&class, &name, false)
++            .into_iter()
++            .filter(|m| !inside(&m.uri, m.offset) && !seen.contains(&(m.uri.clone(), m.line)))
++            .map(|m| (m.uri, m.line))
++            .chain(self.reads_by_name(&class, &name))
++            .collect();
++        if !missed.is_empty() {
++            return refuse(format!("it may be used at {}", self.listed(&missed)));
++        }
++
++        let (indent, end) = with_parsed_program(content, "encapsulate", |p, text| {
++            innermost_at(p, found.name_start as u32, |node| {
++                let Node::Class(c) = node else { return None };
++                let last = c.members.iter().filter(|m| matches!(m, ClassLikeMember::Method(_))).last();
++                let end = last.or(c.members.iter().last()).map(|m| m.span().end.offset as usize);
++                Some((super::detect_indent_from_members(&c.members, text), end))
++            })
++        })
++        .ok_or(STALE)?;
++        let end = found.constructor_end.or(end).ok_or(STALE)?;
++        let line_end = find_line_end(content, end);
++        let mut methods = build_getter(&found.property, &indent);
++        if !found.property.is_readonly {
++            methods += &build_setter(&found.property, &indent);
++        }
++        let own_edits = changes.entry(uri.to_owned()).or_default();
++        own_edits.push((found.visibility.0, found.visibility.1, "private".into()));
++        own_edits.push((line_end, line_end, methods));
++
++        let mut by_url = HashMap::new();
++        for (file, edits) in changes {
++            let text = if file == uri { content.to_string() } else { self.get_file_content(&file).ok_or(STALE)? };
++            let edits = merged(edits).into_iter().map(|(start, end, new_text)| TextEdit {
++                range: byte_range_to_lsp_range(&text, start, end),
++                new_text,
++            });
++            by_url.insert(crate::util::parse_url(&file).ok_or(STALE)?, edits.collect());
++        }
++        Ok(super::multi_file_edit(by_url))
++    }
++
++    /// Where a property of `class` may be read by a computed name, or by `array_column()`.
++    fn reads_by_name(&self, class: &ClassInfo, name: &str) -> Vec<(String, u32)> {
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let own = class.fqn().to_ascii_lowercase();
++        let above = |c: &ClassInfo| -> HashSet<String> {
++            let up = supertypes(c, &loader).into_iter().map(|(_, s)| s.fqn().to_ascii_lowercase());
++            up.chain([c.fqn().to_ascii_lowercase()]).collect()
++        };
++        let mine = above(class);
++        let mut out = Vec::new();
++        for file in self.indexed_uris() {
++            if !self.is_editable_uri(&file) {
++                continue;
++            }
++            let Some(text) = self.get_file_content(&file) else { continue };
++            let columns = text.contains("array_column") && text.contains(name);
++            if !columns && !text.contains("->$") && !text.contains("->{") {
++                continue;
++            }
++            let mut found: Vec<(usize, Option<String>)> = Vec::new();
++            with_parsed_program(&text, "encapsulate", |program, text| {
++                crate::parser::walk_nodes(Node::Program(program), |node| {
++                    let slice = |s: mago_span::Span| &text[s.start.offset as usize..s.end.offset as usize];
++                    match node {
++                        Node::PropertyAccess(PropertyAccess { object, property, .. })
++                        | Node::NullSafePropertyAccess(NullSafePropertyAccess { object, property, .. })
++                            if !matches!(property, ClassLikeMemberSelector::Identifier(_)) =>
++                        {
++                            found.push((property.span().start.offset as usize, Some(slice(object.span()).to_owned())));
++                        }
++                        Node::FunctionCall(call) if slice(call.function.span()).trim_start_matches('\\').eq_ignore_ascii_case("array_column") => {
++                            let names = call.argument_list.arguments.iter().any(|a| slice(a.value().span()).trim_matches(['\'', '"']) == name);
++                            if names {
++                                found.push((node.span().start.offset as usize, None));
++                            }
++                        }
++                        _ => {}
++                    }
++                    true
++                });
++            });
++            if found.is_empty() {
++                continue;
++            }
++            let ctx = self.file_context(&file);
++            let _scope = self.enter_request_scope_borrowed(&file, &text);
++            for (at, object) in found {
++                let concerns = object.is_none_or(|object| {
++                    let related = |f: &str| {
++                        let f = f.trim_start_matches('\\').to_ascii_lowercase();
++                        mine.contains(&f) || self.find_or_load_class(&f).is_some_and(|c| above(&c).contains(&own))
++                    };
++                    self.resolve_subject_to_fqns(&object, false, &ctx, at as u32, &text).iter().any(|f| related(f))
++                        && self.class_at_offset(&file, at as u32).is_none_or(|c| !c.fqn().eq_ignore_ascii_case(&own))
++                });
++                if concerns {
++                    out.push((file.clone(), text[..at].matches('\n').count() as u32 + 1));
++                }
++            }
++        }
++        out
++    }
++}
 diff --git a/src/code_actions/extract_constant.rs b/src/code_actions/extract_constant.rs
 index af51621..930dac6 100644
 --- a/src/code_actions/extract_constant.rs
@@ -3226,6 +3673,72 @@ index cacba44..aaf4d45 100644
              let edit_replace = TextEdit {
                  range: crate::text_position::byte_range_to_lsp_range(
                      content,
+diff --git a/src/code_actions/generate_getter_setter.rs b/src/code_actions/generate_getter_setter.rs
+index 17f1b1b..9199bea 100644
+--- a/src/code_actions/generate_getter_setter.rs
++++ b/src/code_actions/generate_getter_setter.rs
+@@ -39,19 +39,19 @@ use crate::text_position::{find_line_end, offset_to_position};
+ // ── Data types ──────────────────────────────────────────────────────────────
+ 
+ /// A property for which getter/setter methods can be generated.
+-struct AccessorProperty {
++pub(super) struct AccessorProperty {
+     /// Property name without the `$` prefix.
+-    name: String,
++    pub(super) name: String,
+     /// Structured type hint, if available (native or docblock).
+-    type_hint: Option<PhpType>,
++    pub(super) type_hint: Option<PhpType>,
+     /// Whether the type hint came from a docblock rather than a native
+     /// type declaration.  When `true`, generated methods use `@return` /
+     /// `@param` tags instead of native type hints.
+-    type_from_docblock: bool,
++    pub(super) type_from_docblock: bool,
+     /// Whether the property has the `readonly` modifier.
+-    is_readonly: bool,
++    pub(super) is_readonly: bool,
+     /// Whether the property has the `static` modifier.
+-    is_static: bool,
++    pub(super) is_static: bool,
+ }
+ 
+ /// Which accessors can be generated for a property, considering what
+@@ -285,7 +285,7 @@ fn collect_existing_method_names<'a>(members: &Sequence<'a, ClassLikeMember<'a>>
+ ///
+ /// Uses `get` + PascalCase. For `bool` properties, uses `is` + PascalCase
+ /// instead.
+-fn getter_method_name(prop_name: &str, type_hint: Option<&PhpType>) -> String {
++pub(super) fn getter_method_name(prop_name: &str, type_hint: Option<&PhpType>) -> String {
+     let pascal = to_pascal_case(prop_name);
+     if is_bool_type(type_hint) {
+         format!("is{pascal}")
+@@ -301,7 +301,7 @@ fn is_method_name(prop_name: &str) -> String {
+ }
+ 
+ /// Compute the setter method name for a property.
+-fn setter_method_name(prop_name: &str) -> String {
++pub(super) fn setter_method_name(prop_name: &str) -> String {
+     let pascal = to_pascal_case(prop_name);
+     format!("set{pascal}")
+ }
+@@ -317,7 +317,7 @@ fn is_bool_type(type_hint: Option<&PhpType>) -> bool {
+ }
+ 
+ /// Build the getter method source text for a property.
+-fn build_getter(prop: &AccessorProperty, indent: &str) -> String {
++pub(super) fn build_getter(prop: &AccessorProperty, indent: &str) -> String {
+     let mut result = String::new();
+     let method_name = getter_method_name(&prop.name, prop.type_hint.as_ref());
+ 
+@@ -373,7 +373,7 @@ fn build_getter(prop: &AccessorProperty, indent: &str) -> String {
+ ///
+ /// The setter returns `$this` (or `static` for static) for fluent chaining,
+ /// with a return type of `self`.
+-fn build_setter(prop: &AccessorProperty, indent: &str) -> String {
++pub(super) fn build_setter(prop: &AccessorProperty, indent: &str) -> String {
+     let mut result = String::new();
+     let method_name = setter_method_name(&prop.name);
+ 
 diff --git a/src/code_actions/helpers.rs b/src/code_actions/helpers.rs
 index 9bcf96f..7e4cbd6 100644
 --- a/src/code_actions/helpers.rs
@@ -4094,18 +4607,19 @@ index 0000000..aa213fb
 +    }
 +}
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..d286f44 100644
+index a8787d0..e943f10 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
-@@ -126,6 +126,7 @@ mod convert_to_closure;
+@@ -126,6 +126,8 @@ mod convert_to_closure;
  mod convert_to_instance_variable;
  mod convert_to_interpolation;
  pub(crate) mod create_missing_view;
 +mod create_from_use;
++mod encapsulate;
  mod create_test;
  pub(crate) mod cursor_context;
  mod data_provider_fixes;
-@@ -151,9 +152,12 @@ pub(crate) mod naming;
+@@ -151,9 +153,12 @@ pub(crate) mod naming;
  mod parent_call_fixes;
  pub(crate) mod phpstan;
  mod promote_constructor_param;
@@ -6035,10 +6549,10 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..3a157b5
+index 0000000..e4d817d
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,807 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -6185,6 +6699,7 @@ index 0000000..3a157b5
 +                    self.extract_named(&data, &content, name)
 +                })
 +            }
++            super::encapsulate::ENCAPSULATE => Some(self.encapsulate_edit(&data, &content)),
 +            super::make_static::MAKE_STATIC => Some(self.make_static_edit(&data, &content)),
 +            super::introduce_parameter::INTRODUCE_PARAMETER => {
 +                let name = raw["newName"].as_str().unwrap_or("");
@@ -6599,6 +7114,17 @@ index 0000000..3a157b5
 +            .map(|s| s.fqn().to_ascii_lowercase())
 +            .chain([own.to_ascii_lowercase()])
 +            .collect();
++        // A type above this class that doesn't have the member: the object there may be of this one.
++        let lacks = |fqn: &str| {
++            let fqn = fqn.trim_start_matches('\\');
++            let has = |c: &ClassInfo| {
++                c.methods.iter().any(|m| method && m.name.eq_ignore_ascii_case(name))
++                    || c.properties.iter().any(|p| !method && p.name == name)
++            };
++            !fqn.eq_ignore_ascii_case(&own)
++                && mine.contains(&fqn.to_ascii_lowercase())
++                && loader(Fqn::new(fqn)).is_some_and(|c| !has(&c) && !supertypes(&c, &loader).iter().any(|(_, s)| has(s)))
++        };
 +        let mut out = Vec::new();
 +        let is_dynamic = |text: &str| ["->$", "->{", "::$", "::{"].iter().any(|s| text.contains(s));
 +        self.ensure_workspace_index_ready_for_request();
@@ -6637,10 +7163,11 @@ index 0000000..3a157b5
 +                        continue;
 +                    };
 +                    let subject = subject_text.as_str(source);
-+                    if *is_method_call == method
-+                        && self.resolve_subject_to_fqns(subject, *is_static, &ctx, span.start, &text).is_empty()
-+                    {
-+                        add(span.start as usize, false);
++                    if *is_method_call == method {
++                        let on = self.resolve_subject_to_fqns(subject, *is_static, &ctx, span.start, &text);
++                        if on.is_empty() || on.iter().any(|f| lacks(f)) {
++                            add(span.start as usize, false);
++                        }
 +                    }
 +                }
 +                for span in map.spans.iter().filter(|_| recased) {
