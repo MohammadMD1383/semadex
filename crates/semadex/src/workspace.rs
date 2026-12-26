@@ -135,6 +135,16 @@ impl Workspace {
         }
     }
 
+    /// Where the engine that answers a task runs: the one that serves all roots of the project, if it has such a one.
+    pub fn root_for_tasks(&self, spec: &EngineSpec) -> PathBuf {
+        let has_mark = |d: &Path| spec.roots.iter().any(|r| d.join(r).exists());
+        if !spec.together || has_mark(&self.root) {
+            return self.root.clone();
+        }
+        let first = crate::session::walk(&self.root, |p| p.file_name().is_some_and(|n| spec.roots.iter().any(|r| n == r.as_str()))).into_iter().next();
+        first.and_then(|f| Some(self.common_root(spec, f.parent()?))).unwrap_or_else(|| self.root.clone())
+    }
+
     /// The innermost folder with all roots of the project for this engine, `root` among them.
     fn common_root(&self, spec: &EngineSpec, root: &Path) -> PathBuf {
         let mut known = self.common_roots.lock().unwrap();
