@@ -175,10 +175,29 @@ pub fn command(program: &str) -> Command {
 
 /// Memory that programs can still get, in MB.
 pub fn available_memory() -> u64 {
+    if cfg!(target_os = "macos") {
+        let o = Command::new("vm_stat").stdin(Stdio::null()).stderr(Stdio::null()).output();
+        return o.ok().and_then(|o| free_pages(&String::from_utf8_lossy(&o.stdout))).unwrap_or(u64::MAX);
+    }
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()))
         .map_or(u64::MAX, |kb| kb / 1024)
+}
+
+/// What `vm_stat` of macOS counts as unused or easy to take back, in MB.
+fn free_pages(text: &str) -> Option<u64> {
+    let size: u64 = text.split_once("page size of ")?.1.split(' ').next()?.parse().ok()?;
+    let pages = |label: &str| text.lines().find_map(|l| l.strip_prefix(label)?.trim().trim_end_matches('.').parse::<u64>().ok());
+    let all = pages("Pages free:")? + pages("Pages inactive:")? + pages("Pages speculative:").unwrap_or(0);
+    Some((all * size) >> 20)
+}
+
+#[test]
+fn free_memory_of_macos_is_read() {
+    let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               64000.\n\
+                Pages active:                            300000.\nPages inactive:                           64000.\nPages speculative:                            0.\n";
+    assert_eq!(free_pages(text), Some(2000));
 }
 
 /// The folder of the Cargo workspace a file belongs to.

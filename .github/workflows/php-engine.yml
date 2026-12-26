@@ -7,13 +7,30 @@ on:
     paths: ["engines/php/**", "plugins/php/**", ".github/workflows/php-engine.yml"]
 permissions:
   contents: read
+# A new push to a pull request ends the checks of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: php -v | grep -q Xdebug || (sudo apt-get update && sudo apt-get install -y php-cli php-xdebug)
+      - if: runner.os == 'Linux'
+        run: php -v | grep -q Xdebug || (sudo apt-get update && sudo apt-get install -y php-cli php-xdebug)
+      - if: runner.os == 'macOS'
+        run: |
+          # Xdebug is not there for the newest PHP yet.
+          brew install php@8.5
+          bin=$(brew --prefix php@8.5)/bin
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/pecl" install xdebug
+          "$bin/php" -v | grep Xdebug
       - run: engines/php/fetch.sh
       - run: cargo test --locked
         working-directory: engines/php

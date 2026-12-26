@@ -27,7 +27,8 @@ impl Engine {
         let mut child = Command::new(env!("CARGO_BIN_EXE_js-engine"))
             .current_dir(&root)
             .env("XDG_CACHE_HOME", root.join(".cache"))
-            .env_remove("DENO_DIR")
+            // The usual place depends on the system.
+            .env("DENO_DIR", root.join(".cache/deno"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

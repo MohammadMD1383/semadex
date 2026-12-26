@@ -32,7 +32,8 @@ curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/in
 
 This puts the program in `~/.local/bin` and adds the plugins named. Languages come and go with
 `semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
-takes the address or path of an archive or folder. Linux on x86-64 and ARM64. No release has been
+takes the address or path of an archive or folder. Linux on x86-64 and ARM64, macOS on Apple and Intel
+processors. The tests of all languages run on Linux and on macOS with an Apple processor. No release has been
 published yet, so for now build it:
 
 ## Build
@@ -336,8 +337,10 @@ Known gaps:
 - The debugger runs `go test` of one package, `go run`, and programs that are built already, and
   attaches to running ones. Those are usually optimized, so some variables are missing; build with
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
+  On macOS it needs Xcode's command line tools, and the system may ask for a password until
+  `sudo DevToolsSecurity -enable` has allowed debugging.
   `eval` can call only functions that the program uses itself, and not on values that live on the
-  stack. It has been tried on Linux only.
+  stack.
 - Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
@@ -406,7 +409,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
-  comes with Xcode's command line tools.
+  comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
+  has allowed debugging.
 - To index other features or another target, put this into `Cargo.toml`:
 
   ```toml
@@ -418,8 +422,6 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 
 Known gaps:
 
-- The debugger and the profiler have never run on a Mac. They compile for it, and what they use there, LLDB and
-  recordings of samply, was tested on Linux.
 - One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
   refuses when the name is mentioned there.
 - About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
