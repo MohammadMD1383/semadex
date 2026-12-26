@@ -31,6 +31,8 @@ pub(super) struct Argument<'tree> {
     trailing: bool,
     /// The value as written, where a mismatch is shown.
     written: Option<SyntaxNode<'tree>>,
+    /// semadex: the `a + b` this is the right side of.
+    operator: Option<SyntaxNode<'tree>>,
 }
 
 enum ArgumentValue<'tree> {
@@ -58,6 +60,7 @@ impl Argument<'_> {
             spread: false,
             trailing: false,
             written: None,
+            operator: None,
         }
     }
 }
@@ -176,27 +179,49 @@ impl<'db> Inferrer<'db> {
             }
             _ => {
                 let callee_type = self.expression(callee, None);
-                self.invoke_value(callee_type, &mut arguments)
+                self.call_value(callee, None, &callee_type, &mut arguments)
             }
         }
     }
 
-    /// semadex: a value called: a function, or what has an `invoke`.
-    fn invoke_value(&mut self, value: Ty, arguments: &mut [Argument<'_>]) -> Ty {
+    /// semadex: a value called: a function, or what has an `invoke`. `None`
+    /// when it has none.
+    fn invoke_value(&mut self, value: Ty, arguments: &mut [Argument<'_>]) -> Option<Ty> {
         let value = match value {
-            Ty::Function(function) => return self.invoke(Some(*function), arguments),
+            Ty::Function(function) => return Some(self.invoke(Some(*function), arguments)),
             other => other,
         };
         if value.is_unknown() {
-            return self.invoke(None, arguments);
+            return Some(self.invoke(None, arguments));
         }
         let levels = self.receiver_levels(&value);
         let name = Name::new("invoke");
         let site = NameSite::Member(value);
-        match self.resolve(None, name, site, levels, arguments, &[], None) {
-            Some(result) => result,
-            None => self.invoke(None, arguments),
+        let result = self.resolve(None, name, site, levels, arguments, &[], None);
+        if result.is_none() {
+            self.invoke(None, arguments);
         }
+        result
+    }
+
+    /// semadex: calls `value`, which `callee` names as `reference`.
+    fn call_value(
+        &mut self,
+        callee: SyntaxNode<'_>,
+        reference: Option<Reference>,
+        value: &Ty,
+        arguments: &mut [Argument<'_>],
+    ) -> Ty {
+        let result = self.invoke_value(value.clone(), arguments);
+        let is_callable = result.is_some();
+        let result = result.unwrap_or(Ty::Unknown);
+        if let Some(reference) = reference {
+            self.record(callee, reference, result.clone());
+        }
+        if !is_callable {
+            self.check_operator(callee, callee, value, "invoke");
+        }
+        result
     }
 
     /// `name(…)`: a local function value, or what the scope levels have.
@@ -226,11 +251,21 @@ impl<'db> Inferrer<'db> {
                 local = None;
             }
         }
+        // semadex: nor is one that can't be called at all (`val index =
+        // index(key)`).
+        if let Some(found) = local
+            && !self.may_be_called(found)
+        {
+            local = None;
+        }
         if let Some(local) = local {
             let local_type = self.local_type(local);
-            let result = self.invoke_value(local_type, arguments);
-            self.record(callee, Reference::Local(local), result.clone());
-            return result;
+            return self.call_value(
+                callee,
+                Some(Reference::Local(local)),
+                &local_type,
+                arguments,
+            );
         }
         let levels = self.simple_levels(name, callee.start_byte());
         // A function and a property of function type may share the name
@@ -260,7 +295,7 @@ impl<'db> Inferrer<'db> {
         if let Typed::Value(ty) = &callee_value
             && !ty.is_unknown()
         {
-            return self.invoke_value(ty.clone(), arguments);
+            return self.call_value(callee, None, ty, arguments);
         }
         self.type_remaining(arguments);
         match callee_value {
@@ -268,6 +303,19 @@ impl<'db> Inferrer<'db> {
             Typed::Value(Ty::Error) => Ty::Error,
             _ => Ty::Unknown,
         }
+    }
+
+    /// semadex: whether a local is a function, has an `invoke`, or isn't
+    /// known.
+    fn may_be_called(&mut self, local: LocalId) -> bool {
+        let ty = self.local_type(local);
+        if matches!(ty, Ty::Function(_)) || ty.is_unknown() {
+            return true;
+        }
+        let invoke = Name::new("invoke");
+        self.receiver_levels(&ty)
+            .iter()
+            .any(|level| !self.level_candidates(level, invoke).is_empty())
     }
 
     /// The innermost implicit receiver's property `name`, when its type is
@@ -399,9 +447,8 @@ impl<'db> Inferrer<'db> {
         // semadex: a property with an `invoke`: `theme.danger(text)`.
         let receiver_type = self.value_of(receiver.clone());
         if let Some((location, ty)) = self.property_of(&receiver_type, name) {
-            let result = self.invoke_value(ty, arguments);
-            self.record(name_node, Reference::Declaration(location), result.clone());
-            return result;
+            let reference = Reference::Declaration(location);
+            return self.call_value(name_node, Some(reference), &ty, arguments);
         }
         if let Some((local, function)) = self.local_extension(receiver, name) {
             let result = self.invoke(Some(function), arguments);
@@ -535,6 +582,7 @@ impl<'db> Inferrer<'db> {
             spread: false,
             trailing: false,
             written: Some(right),
+            operator: None,
         }];
         if receiver.is_unknown() {
             self.type_remaining(&mut arguments);
@@ -585,6 +633,28 @@ impl<'db> Inferrer<'db> {
     pub(super) fn has_nullable_extension(&mut self, receiver: &Ty, name: &str) -> bool {
         let level = Level::NullableReceiverExtensions(receiver.clone());
         !self.level_candidates(&level, Name::new(name)).is_empty()
+    }
+
+    /// semadex: `left + right`: judges the right side against what the
+    /// operator takes.
+    pub(super) fn binary_operator_result<'tree>(
+        &mut self,
+        operation: SyntaxNode<'tree>,
+        left: &Ty,
+        function: &str,
+        right: SyntaxNode<'tree>,
+        right_type: Ty,
+    ) -> Option<Ty> {
+        if left.is_unknown() {
+            return None;
+        }
+        let name = Name::new(function);
+        let mut argument = Argument::typed(right_type);
+        argument.written = Some(right);
+        argument.operator = Some(operation);
+        let levels = self.receiver_levels(left);
+        let site = NameSite::Member(left.clone());
+        self.resolve(None, name, site, levels, &mut [argument], &[], None)
     }
 
     /// `componentN()` of a workspace data class: its N-th constructor
@@ -1122,6 +1192,16 @@ impl<'db> Inferrer<'db> {
                 return None;
             };
             self.mark_call_certainty(call.name_node, !self.receiver_is_guessed(&only));
+            // semadex: `print(listOf(1))` where strings are wanted.
+            for (argument, index) in arguments.iter().zip(&only.parameter_of) {
+                let declared = &only.candidate.signature.parameters[*index].ty;
+                if let Some(written) = argument.written
+                    && !declared.has_type_parameter()
+                    && !self.is_multiplatform(only.candidate.callable.location())
+                {
+                    self.check_elements(written, declared);
+                }
+            }
             self.record_chosen(call, &only, arguments, &result);
             return Some(result);
         }
@@ -1262,7 +1342,8 @@ impl<'db> Inferrer<'db> {
                     this.surely_rejects(&shaped.candidate, &shaped.parameter_of, arguments)
                 })
         };
-        if let Some(name_node) = call.name_node
+        let operator = arguments.first().and_then(|argument| argument.operator);
+        if let Some(name_node) = call.name_node.or(operator)
             && lookup_certain
             && (no_shape_fits || none_fits(self))
         {
@@ -2039,6 +2120,7 @@ impl<'db> Inferrer<'db> {
                             spread: false,
                             trailing: true,
                             written: Some(lambda),
+                            operator: None,
                         });
                     }
                 }
@@ -2076,6 +2158,7 @@ impl<'db> Inferrer<'db> {
             spread,
             trailing: false,
             written: Some(value),
+            operator: None,
         })
     }
 

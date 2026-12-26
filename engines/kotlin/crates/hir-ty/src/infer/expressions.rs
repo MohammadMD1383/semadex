@@ -1035,7 +1035,8 @@ impl Inferrer<'_> {
         let right_type = self.expression(right, None);
         match reassociation::operator_function(node) {
             Some(function) => {
-                let result = self.operator_result(&left_type, function, vec![right_type]);
+                let result =
+                    self.binary_operator_result(node, &left_type, function, right, right_type);
                 if result.is_none() {
                     self.check_operator(node, left, &left_type, function);
                 }

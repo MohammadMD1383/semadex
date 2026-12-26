@@ -20,7 +20,7 @@ use super::declarations::Inferrer;
 use super::expressions::Typed;
 use super::fit::Fit;
 use super::narrowing::NullKnowledge;
-use super::{MismatchSite, TypeMismatch};
+use super::{MismatchSite, Reference, TypeMismatch};
 use crate::ty::{ClassType, Nullability, Ty};
 use hir_def::item_tree::Variance;
 
@@ -241,6 +241,9 @@ impl Inferrer<'_> {
         actual: &Ty,
         expected: &Ty,
     ) {
+        if self.check_elements(value, expected) {
+            return;
+        }
         let mismatch = self.is_certain_mismatch(value, actual, expected);
         let finding = mismatch.then(|| TypeMismatch {
             site,
@@ -249,6 +252,86 @@ impl Inferrer<'_> {
             actual: actual.clone(),
         });
         self.record_type_mismatch(value.start_byte() as u32, finding);
+    }
+
+    /// semadex: records what `wrong_element` finds; `false` when it finds
+    /// nothing.
+    pub(super) fn check_elements(&mut self, value: SyntaxNode<'_>, expected: &Ty) -> bool {
+        let Some((element, actual, expected)) = self.wrong_element(value, expected) else {
+            return false;
+        };
+        let finding = TypeMismatch {
+            site: MismatchSite::Argument,
+            range: TextRange::of(element),
+            expected,
+            actual,
+        };
+        self.record_type_mismatch(element.start_byte() as u32, Some(finding));
+        true
+    }
+
+    /// semadex: the literal in `listOf(1)` that can't be an element of the
+    /// `List<String>` it goes to, with its type and the element's. For any
+    /// function that takes a `T` and gives a class of `T`s.
+    fn wrong_element<'tree>(
+        &self,
+        value: SyntaxNode<'tree>,
+        expected: &Ty,
+    ) -> Option<(SyntaxNode<'tree>, Ty, Ty)> {
+        if value.kind() != "call_expression" || self.in_uncertain_scope() {
+            return None;
+        }
+        let Ty::Class(expected_class) = expected else {
+            return None;
+        };
+        let mut parts = named_children(value);
+        let callee = parts
+            .next()
+            .filter(|callee| callee.kind() == "simple_identifier")?;
+        let suffix = parts.next()?;
+        if named_children(suffix).any(|part| part.kind() == "type_arguments") {
+            return None;
+        }
+        let Reference::Declaration(location) = self.recorded_at(callee)?.reference else {
+            return None;
+        };
+        let signature = self
+            .types
+            .signature(crate::signature::Callable::Function(location))?;
+        let ([parameter], [_]) = (&signature.parameters[..], &signature.type_parameters[..]) else {
+            return None;
+        };
+        let element = &parameter.ty;
+        if !matches!(element, Ty::TypeParameter { .. }) || signature.java {
+            return None;
+        }
+        let given = self
+            .types
+            .as_supertype(&signature.result, expected_class.class)?;
+        let [required] = given
+            .arguments
+            .iter()
+            .zip(&expected_class.arguments)
+            .filter(|(argument, _)| *argument == element)
+            .map(|(_, required)| required)
+            .collect::<Vec<_>>()[..]
+        else {
+            return None;
+        };
+        named_children(suffix)
+            .filter(|part| part.kind() == "value_arguments")
+            .flat_map(named_children)
+            .filter_map(|argument| named_children(argument).next())
+            .find_map(|literal| {
+                let ty = self.types.builtin(match literal.kind() {
+                    "string_literal" => "String",
+                    "boolean_literal" => "Boolean",
+                    "integer_literal" => "Int",
+                    _ => return None,
+                });
+                let is_wrong = self.is_certain_mismatch(literal, &ty, required);
+                is_wrong.then(|| (literal, ty, required.clone()))
+            })
     }
 
     /// Whether `value`, of type `actual`, surely can't go where `expected` does.

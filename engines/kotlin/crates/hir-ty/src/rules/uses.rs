@@ -16,6 +16,7 @@ use crate::members::{Types, is_java};
 pub(super) fn check(db: &dyn SourceDatabase, file: SourceFile, found: &mut Findings) {
     let parse = base_db::parse(db, file);
     labels(&parse, found);
+    instances(&parse, found);
     let inference = infer_file(db, file);
     uninitialized(&parse, &inference, found);
     let uses = Uses {
@@ -145,6 +146,7 @@ impl Uses<'_> {
         if called.is_some() {
             self.constructed(name, declaration, item, found);
             self.suspending(name, item, found);
+            self.recursive(name, declaration, item, found);
         }
         if let ItemKind::Property { mutable } = item.kind
             && is_assigned(name)
@@ -304,6 +306,22 @@ impl Uses<'_> {
         if is_supertype {
             return;
         }
+        // Called through its `invoke`, the name would mean that function.
+        let is_object = matches!(kind, ClassKind::Object)
+            && item.kind != ItemKind::Constructor
+            && self.types.hierarchy_complete(class)
+            && hir_def::def_map::classpath_complete(self.db, self.file);
+        if is_object {
+            found.add(
+                Rule::InvalidConstruction,
+                range,
+                format!(
+                    "`{}` is an object: it has no constructor and no `invoke()`",
+                    class_item.name
+                ),
+            );
+            return;
+        }
         let abstract_class = kind == ClassKind::Class
             && (class_item.modifiers.contains(Modifiers::ABSTRACT)
                 || class_item.modifiers.contains(Modifiers::SEALED));
@@ -384,6 +402,52 @@ impl Uses<'_> {
 
     /// A suspending function called where the code around surely doesn't
     /// suspend: not in a lambda, which may be a coroutine's.
+    /// `fun depth(n: Int) = depth(n - 1)`: a result that is only what the
+    /// function itself gives has to be written.
+    fn recursive(
+        &self,
+        name: SyntaxNode<'_>,
+        declaration: ItemLocation,
+        item: &Item,
+        found: &mut Findings,
+    ) {
+        let hir_def::item_tree::Signature::Function {
+            return_type: None, ..
+        } = &item.signature
+        else {
+            return;
+        };
+        if declaration.container != ItemContainer::File(self.file) {
+            return;
+        }
+        let Some(function) = around(name).find(|node| {
+            matches!(
+                node.kind(),
+                "function_declaration" | "anonymous_function" | "class_body"
+            )
+        }) else {
+            return;
+        };
+        let declared = item_source_map(self.db, declaration.container)
+            .ranges(declaration.item)
+            .range;
+        let is_itself =
+            function.kind() == "function_declaration" && TextRange::of(function) == declared;
+        let gives_expression = named_children(function).any(|part| {
+            part.kind() == "function_body" && self.parse.text_of(part).starts_with('=')
+        });
+        if is_itself && gives_expression {
+            found.add(
+                Rule::InvalidDeclaration,
+                TextRange::of(name),
+                format!(
+                    "`{}` calls itself: the type it returns has to be written",
+                    item.name
+                ),
+            );
+        }
+    }
+
     fn suspending(&self, name: SyntaxNode<'_>, item: &Item, found: &mut Findings) {
         if item.kind != ItemKind::Function || !item.modifiers.contains(Modifiers::SUSPEND) {
             return;
@@ -526,6 +590,48 @@ fn is_assigned(name: SyntaxNode<'_>) -> bool {
         }
     }
     false
+}
+
+/// `this` and `super` where nothing around is an instance: in a plain
+/// function outside a class. A lambda may have a receiver, a script is one.
+fn instances(parse: &Parse, found: &mut Findings) {
+    let of_top_level = |declaration: SyntaxNode<'_>| {
+        declaration
+            .parent()
+            .is_some_and(|parent| parent.kind() == "source_file")
+    };
+    for name in syntax::descendants(parse.root()) {
+        let keyword = match name.kind() {
+            "this_expression" => "this",
+            "super_expression" => "super",
+            _ => continue,
+        };
+        if parse.text_of(name) != keyword {
+            continue;
+        }
+        let has_instance = around(name).any(|node| {
+            matches!(
+                node.kind(),
+                "lambda_literal"
+                    | "anonymous_function"
+                    | "class_declaration"
+                    | "object_declaration"
+                    | "object_literal"
+                    | "ERROR"
+            ) || named_children(node).any(|part| part.kind() == "receiver_type")
+        });
+        let in_declaration = around(name).any(|node| {
+            of_top_level(node)
+                && matches!(node.kind(), "function_declaration" | "property_declaration")
+        });
+        if in_declaration && !has_instance {
+            found.add(
+                Rule::UnresolvedLabel,
+                TextRange::of(name),
+                format!("`{keyword}` has no instance to mean here"),
+            );
+        }
+    }
 }
 
 /// `break` outside a loop, `break@name` and `return@name` for a label

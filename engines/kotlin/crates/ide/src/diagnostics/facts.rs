@@ -27,7 +27,12 @@ pub(super) fn diagnostics(
         for mismatch in inference.argument_mismatches() {
             let name = file.text(db)[mismatch.range.start as usize..mismatch.range.end as usize]
                 .to_owned();
+            // semadex: `a + b` whole: the operator's name isn't written.
+            let is_name = name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_`$ ".contains(c));
             let message = match mismatch.candidates.len() {
+                _ if !is_name => format!("The operator doesn't take the right side of `{name}`"),
                 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),
             };
@@ -126,15 +131,12 @@ fn missing_parts(
         fixes: Vec::new(),
     };
     let operators = inference.missing_operators().into_iter().map(|missing| {
-        error(
-            Check::MissingOperator,
-            missing.range,
-            format!(
-                "`{}` has no `{}()`, which this needs",
-                hir::display_type(db, &missing.receiver),
-                missing.function
-            ),
-        )
+        let receiver = hir::display_type(db, &missing.receiver);
+        let message = match missing.function.as_str() {
+            "invoke" => format!("`{receiver}` can't be called: it has no `invoke()`"),
+            function => format!("`{receiver}` has no `{function}()`, which this needs"),
+        };
+        error(Check::MissingOperator, missing.range, message)
     });
     let incomplete = inference.incomplete_expressions().iter().map(|range| {
         error(

@@ -159,6 +159,12 @@ fn whole<'a>(context: &'a Context<'_>, range: TextRange) -> Option<SyntaxNode<'a
     is_expression(node).then_some(node)
 }
 
+/// Whether `value` has to be a constant: a call can't be written there.
+fn in_annotation(value: SyntaxNode<'_>) -> bool {
+    std::iter::successors(value.parent(), |node| node.parent())
+        .any(|node| node.kind() == "annotation")
+}
+
 fn other_type(context: &Context<'_>, mismatch: &hir::TypeMismatch) -> Vec<Offer> {
     let mut out = Vec::new();
     let Some(value) = whole(context, mismatch.range) else {
@@ -205,7 +211,9 @@ fn other_type(context: &Context<'_>, mismatch: &hir::TypeMismatch) -> Vec<Offer>
             KIND,
             change,
         ));
-    } else if let Some(code) = converted {
+    } else if let Some(code) = converted
+        && !in_annotation(value)
+    {
         let title = format!("Convert it: `{code}`");
         let change = Ok(context.change(vec![replace(value, code)]));
         out.push(Offer::new("fix.convert", &title, KIND, change));

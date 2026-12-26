@@ -6041,6 +6041,68 @@ fun use(o: Owner) {
 }
 
 #[test]
+fn what_is_called_operated_on_or_annotated_wrongly() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+annotation class Sized(val size: Int, val name: String = "")
+@Sized fun a() {}
+@Sized("s") fun b() {}
+@Sized(1, name = "b") fun c() {}
+object Plain
+object Callable { operator fun invoke() = 1 }
+fun use(n: Int) {
+    Plain()
+    Callable()
+    n()
+    n + "x"
+    "x" + n
+    1 + null
+}
+fun index(key: String) = key.length
+fun shadow(): Int { val index = index("a"); return index }
+fun outside() = this
+fun String.inside() = this
+class Has { fun here() = this }
+fun depth(n: Int) = if (n > 0) depth(n + 1) else 0
+fun typed(n: Int): Int = typed(n + 1)
+"#,
+        expect![[r#"
+            [argument-mismatch] 3: No `Sized` takes these arguments
+            [type-mismatch] 4: Argument type mismatch: expected `Int`, actual `String`
+            [invalid-construction] 9: `Plain` is an object: it has no constructor and no `invoke()`
+            [missing-operator] 11: `Int` can't be called: it has no `invoke()`
+            [type-mismatch] 12: Argument type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 14: Argument type mismatch: expected `Int`, actual `Nothing?`
+            [unresolved-label] 18: `this` has no instance to mean here
+            [invalid-declaration] 21: `depth` calls itself: the type it returns has to be written"#]],
+    );
+}
+
+#[test]
+fn a_literal_that_is_no_element() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Box<out T>
+fun <T> boxOf(vararg values: T): Box<T> = Box()
+fun take(box: Box<String>) {}
+val a: Box<String> = boxOf("a", 1)
+val b: Box<Any> = boxOf("a", 1)
+val c: Box<Long> = boxOf(1)
+fun d(): Box<Int> = boxOf(true)
+fun e() { take(boxOf("a")); take(boxOf(1)) }
+"#,
+        expect![[r#"
+            [type-mismatch] 5: Argument type mismatch: expected `String`, actual `Int`
+            [type-mismatch] 8: Argument type mismatch: expected `Int`, actual `Boolean`
+            [type-mismatch] 9: Argument type mismatch: expected `String`, actual `Int`"#]],
+    );
+}
+
+#[test]
 fn a_private_member_leaves_its_name_to_others() {
     check_errors(
         r#"

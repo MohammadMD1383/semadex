@@ -450,7 +450,10 @@ impl Types<'_> {
         if !matches!(
             item.kind,
             ItemKind::Class(
-                hir_def::item_tree::ClassKind::Class | hir_def::item_tree::ClassKind::Enum
+                hir_def::item_tree::ClassKind::Class
+                    | hir_def::item_tree::ClassKind::Enum
+                    // semadex: made with `@Name(…)`, and called like a class.
+                    | hir_def::item_tree::ClassKind::Annotation
             )
         ) {
             return Vec::new();

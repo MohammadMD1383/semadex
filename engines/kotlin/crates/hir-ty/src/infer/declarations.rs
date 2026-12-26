@@ -948,8 +948,15 @@ impl<'db> Inferrer<'db> {
             .filter(|node| node.kind() == "annotation")
             .filter(|node| within.contains_range(TextRange::of(*node)))
             .collect();
+        let mut written = Vec::new();
         self.enter_uncertain_scope();
         for annotation in annotations {
+            // semadex: `@Name` without arguments.
+            if let Some(name) = named_children(annotation).find(|child| child.kind() == "user_type")
+                && let Some(class) = self.written_type(name).class().map(|class| class.class)
+            {
+                written.push((name, class, Vec::new()));
+            }
             let Some(invocation) =
                 named_children(annotation).find(|child| child.kind() == "constructor_invocation")
             else {
@@ -958,6 +965,7 @@ impl<'db> Inferrer<'db> {
             let class = named_children(invocation)
                 .find(|child| child.kind() == "user_type")
                 .and_then(|written| self.written_type(written).class().map(|class| class.class));
+            let mut given = Vec::new();
             for arguments in
                 named_children(invocation).filter(|child| child.kind() == "value_arguments")
             {
@@ -970,12 +978,84 @@ impl<'db> Inferrer<'db> {
                         self.annotation_label(class, children[0]);
                     }
                     if let Some(value) = children.last() {
-                        self.expression(*value, None);
+                        let ty = self.expression(*value, None);
+                        given.push((is_named.then(|| self.name(children[0])), *value, ty));
                     }
                 }
             }
+            if let Some(class) = class
+                && let Some(name) =
+                    named_children(invocation).find(|child| child.kind() == "user_type")
+            {
+                written.push((name, class, given));
+            }
         }
         self.leave_uncertain_scope();
+        for (name, class, given) in written {
+            self.check_annotation(name, class, &given);
+        }
+    }
+
+    /// semadex: whether a Kotlin annotation gets what it needs, and values
+    /// of the right type where they are written down as literals.
+    fn check_annotation(
+        &mut self,
+        annotation: SyntaxNode<'_>,
+        class: ItemLocation,
+        given: &[(Option<Name>, SyntaxNode<'_>, Ty)],
+    ) {
+        if crate::members::is_java(self.db, class) || self.is_expect(class) {
+            return;
+        }
+        let constructors = self.types.constructors(class);
+        let [constructor] = &constructors[..] else {
+            return;
+        };
+        let Some(signature) = self.types.signature(*constructor) else {
+            return;
+        };
+        let mut missing: Vec<bool> = signature
+            .parameters
+            .iter()
+            .map(|parameter| !parameter.has_default && !parameter.vararg)
+            .collect();
+        let mut position = 0;
+        let mut fits = true;
+        for (name, value, ty) in given {
+            let index = match name {
+                Some(name) => signature
+                    .parameters
+                    .iter()
+                    .position(|parameter| parameter.name == *name),
+                None => Some(position).filter(|index| *index < signature.parameters.len()),
+            };
+            let Some(index) = index else {
+                fits = false;
+                break;
+            };
+            let parameter = &signature.parameters[index];
+            missing[index] = false;
+            if name.is_none() && !parameter.vararg {
+                position += 1;
+            }
+            let is_array = parameter.vararg && name.is_some();
+            if value.kind().ends_with("literal")
+                && value.kind() != "collection_literal"
+                && !is_array
+            {
+                self.check_value(super::MismatchSite::Argument, *value, ty, &parameter.ty);
+            }
+        }
+        if !fits || missing.contains(&true) {
+            let range = named_children(annotation)
+                .filter(|part| part.kind() == "type_identifier")
+                .last()
+                .map_or(TextRange::of(annotation), TextRange::of);
+            self.record_argument_mismatch(ArgumentMismatch {
+                range,
+                candidates: Box::new([class]),
+            });
+        }
     }
 
     /// `name` of `@Annotation(name = …)`: the annotation's member (a Java
