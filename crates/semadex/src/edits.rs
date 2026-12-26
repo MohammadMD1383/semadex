@@ -237,7 +237,9 @@ impl Merged {
 
     pub fn into_workspace_edit(self) -> Value {
         let edits = self.edits.into_iter().map(|(u, e)| json!({"textDocument": {"uri": u}, "edits": e}));
-        json!({"documentChanges": edits.chain(self.files).collect::<Vec<_>>()})
+        // A new file has to be there before its text, and one that moves is edited where it was.
+        let (new, others): (Vec<Value>, Vec<Value>) = self.files.into_iter().partition(|f| f["kind"] == "create");
+        json!({"documentChanges": new.into_iter().chain(edits).chain(others).collect::<Vec<_>>()})
     }
 }
 

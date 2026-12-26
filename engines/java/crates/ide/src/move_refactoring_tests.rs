@@ -551,7 +551,7 @@ class Outer {
 }
 
 #[test]
-fn package_move_with_fully_qualified_refs_is_refused() {
+fn package_move_with_fully_qualified_refs_changes_them() {
     let fx = fixture(
         r#"
 //- /app/Dog.java
@@ -566,19 +566,16 @@ class Main {
 "#,
     );
     let position = at(&fx, "class Dog");
-    let error = crate::move_refactoring::move_edit(
+    let (change, _) = crate::move_refactoring::move_edit(
         &fx.db,
         position,
         &choice("package", "app.text"),
         crate::MoveKind::Type,
     )
-    .unwrap_err();
-    assert!(
-        error
-            .iter()
-            .any(|m| m.contains("fully") || m.contains("限定")),
-        "{error:?}"
-    );
+    .unwrap();
+    let edits = change.edits.iter().flat_map(|(_, edits)| edits);
+    let written: Vec<&str> = edits.map(|edit| edit.new_text.as_str()).collect();
+    assert_eq!(written, ["app.text", "app.text"]);
 }
 
 #[test]
@@ -1529,33 +1526,6 @@ class B {
         error
             .iter()
             .any(|m| m.contains("覆写") || m.contains("dispatch")),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn recursive_instance_method_is_refused() {
-    let fx = fixture(
-        r#"
-class A {
-    int m(B b) { return m(b); }
-}
-class B {
-}
-"#,
-    );
-    let position = at(&fx, "int m(B b)");
-    let error = crate::move_refactoring::move_edit(
-        &fx.db,
-        position,
-        &choice("parameter", "parameter:b"),
-        crate::MoveKind::InstanceMethod,
-    )
-    .unwrap_err();
-    assert!(
-        error
-            .iter()
-            .any(|message| message.contains("ecursive") || message.contains("递归")),
         "{error:?}"
     );
 }

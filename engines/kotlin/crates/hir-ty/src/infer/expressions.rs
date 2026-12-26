@@ -317,6 +317,7 @@ impl Inferrer<'_> {
                     hidden = hidden.or(Some((location, ty)));
                     continue;
                 }
+                self.check_implicit_receiver_not_null(node, location);
                 let root = Self::implicit_root(index);
                 let ty = self.read_property(node, root, location, ty);
                 self.record(node, Reference::Declaration(location), ty.clone());
@@ -971,6 +972,14 @@ impl Inferrer<'_> {
             }
             return result.unwrap_or(operand_type);
         }
+        // semadex: `+x` gives what `unaryPlus` does.
+        if has_token(node, "+") && !operand.kind().ends_with("_literal") {
+            let result = self.operator_result(&operand_type, "unaryPlus", Vec::new());
+            if result.is_none() {
+                self.check_operator(node, operand, &operand_type, "unaryPlus");
+            }
+            return result.unwrap_or(operand_type);
+        }
         operand_type
     }
 
@@ -1139,7 +1148,9 @@ impl Inferrer<'_> {
             self.check_index(access, receiver, &receiver_type, given);
         }
         let element = self.operator_result(&receiver_type, "get", indices);
-        if element.is_none() || receiver_type.nullability() == Nullability::Nullable {
+        if (element.is_none() || receiver_type.nullability() == Nullability::Nullable)
+            && !self.is_null_by_safe_call(receiver)
+        {
             self.check_operator(node, receiver, &receiver_type, "get");
         }
         let element = element.unwrap_or(Ty::Unknown);
@@ -1150,6 +1161,38 @@ impl Inferrer<'_> {
         } else {
             element
         }
+    }
+
+    /// semadex: whether `value` is `holder?.tags`, null only when `holder` is:
+    /// `holder?.tags[0]` then doesn't look at an element.
+    fn is_null_by_safe_call(&self, value: SyntaxNode<'_>) -> bool {
+        let navigation = match value.kind() {
+            "call_expression" => named_children(value).next(),
+            _ => Some(value),
+        };
+        navigation
+            .filter(|navigation| navigation.kind() == "navigation_expression")
+            .filter(|navigation| {
+                named_children(*navigation)
+                    .last()
+                    .is_some_and(|suffix| has_token(suffix, "?."))
+            })
+            .and_then(super::type_operations::last_name)
+            .and_then(|name| match self.recorded_at(name)?.reference {
+                Reference::Declaration(location) => Some(location),
+                _ => None,
+            })
+            .is_some_and(|location| {
+                let tree = hir_def::item_tree(self.db, location.container);
+                let declared = match tree.item(location.item).kind {
+                    ItemKind::Function => self
+                        .types
+                        .signature(crate::signature::Callable::Function(location))
+                        .map(|signature| signature.result.clone()),
+                    _ => Some(self.types.property_type(location)),
+                };
+                declared.is_none_or(|ty| ty.nullability() != Nullability::Nullable)
+            })
     }
 
     fn assignment(&mut self, node: SyntaxNode<'_>) {
@@ -1576,7 +1619,15 @@ impl Inferrer<'_> {
         if branches.is_empty() || !exhaustive_enough && subject_type.is_none() {
             return self.types.builtin("Unit");
         }
-        self.types.common_type(&branches)
+        let ty = self.types.common_type(&branches);
+        // semadex: every branch leaves, but none may run.
+        let falls_through = !has_else
+            && matches!(ty, Ty::Nothing { nullable: false })
+            && self.facts().needs_else(node, subject_type.as_ref());
+        if falls_through {
+            return self.types.builtin("Unit");
+        }
+        ty
     }
 
     /// `when (x)` or `when (val y = …)`: the local the subject is (to

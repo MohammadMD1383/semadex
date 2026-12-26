@@ -119,6 +119,19 @@ impl Workspace {
             .last()
     }
 
+    /// The folder of the innermost project that a file of this workspace belongs to, such as a package of a
+    /// monorepo or a module of Gradle; `.` for the root.
+    pub fn project_of(&self, file: &Path) -> Option<String> {
+        let marks: Vec<&String> = match self.spec_for(file) {
+            Some(spec) => spec.roots.iter().collect(),
+            None => self.specs().flat_map(|e| &e.roots).collect(),
+        };
+        let mut above = file.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).peekable();
+        above.peek()?;
+        let dir = above.find(|d| marks.iter().any(|m| d.join(m).exists())).filter(|d| *d != self.root);
+        Some(dir.map_or_else(|| ".".to_owned(), |d| self.shown(d)))
+    }
+
     pub(crate) fn handles(&self, spec: &EngineSpec, file: &Path) -> bool {
         let shared = || file.extension().is_some_and(|e| spec.shared.iter().any(|s| e == s.as_str()));
         spec.language_of(file).is_some() && (!shared() || self.marked_root(spec, file).is_some())
@@ -137,8 +150,8 @@ impl Workspace {
         let spec = self.spec_for(file).ok_or_else(|| {
             Error::new(
                 Kind::NoEngine,
-                match crate::install::plugin_for(file) {
-                    Some(id) => format!("no installed plugin handles {}; `semadex plugin install {id}` gets one", self.shown(file)),
+                match crate::install::advice_for(file) {
+                    Some(how) => format!("no installed plugin handles {}; {how}", self.shown(file)),
                     None => format!("no installed plugin handles {}; `semadex plugin list` lists them", self.shown(file)),
                 },
             )
@@ -158,7 +171,7 @@ impl Workspace {
 
     pub(crate) fn running(&self, spec: &EngineSpec, root: &Path) -> Option<Arc<Session>> {
         let all = self.sessions.lock().unwrap();
-        all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.client.alive()).cloned()
+        all.iter().find(|s| s.spec.id == spec.id && s.root == root && s.current()).cloned()
     }
 
     /// Tells an engine of all that changed on disk.
@@ -169,6 +182,12 @@ impl Workspace {
     }
 
     pub(crate) fn session(&self, spec: &EngineSpec, root: &Path) -> Result<Arc<Session>> {
+        let s = self.started(spec, root)?;
+        self.catch_up(&s)?;
+        if s.current() {
+            return Ok(s);
+        }
+        // Too much changed for this one. A new one reads the project as it is now.
         let s = self.started(spec, root)?;
         self.catch_up(&s)?;
         Ok(s)
@@ -191,8 +210,13 @@ impl Workspace {
                             .map_or(std::process::Stdio::null(), Into::into);
                         let s = Arc::new(Session::start(spec, root, log)?);
                         let mut all = self.sessions.lock().unwrap();
-                        all.retain(|s| s.client.alive());
+                        let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|s| s.current());
+                        *all = keep;
                         all.push(s.clone());
+                        drop(all);
+                        // Ending one takes a moment.
+                        drop(old);
+                        s.open_first()?;
                         Ok(s)
                     }
                 }

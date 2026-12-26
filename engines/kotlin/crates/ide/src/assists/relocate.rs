@@ -3,10 +3,11 @@
 
 use std::path::Path;
 
-use hir::{FileId, ItemLocation, SourceDatabase, Visibility};
+use hir::{FileId, ItemKind, ItemLocation, SourceDatabase, Visibility};
 use syntax::{SyntaxNode, TextRange};
 
-use super::{Change, Changes, Context, ancestors, first_byte, not_in_java, whole_lines};
+use super::java::{JavaChange, tell_java};
+use super::{Change, Changes, Context, ancestors, first_byte, whole_lines};
 use crate::diagnostics::TextEdit;
 use crate::references::declaration_occurrences;
 
@@ -71,15 +72,45 @@ pub(super) fn relocate(
     };
     let new = qualified(&new_package);
 
-    let own_range = TextRange::of(node);
+    let own_range = super::whole_range(node);
     let mut uses = declaration_occurrences(context.db, location);
     uses.retain(|used| used.file != own || !own_range.contains_range(used.range));
     let is_private = item.visibility == Visibility::Private;
     if is_private && uses.iter().any(|used| Some(used.file) != to) {
         return Err(format!("`{name}` is private and used in its file"));
     }
-    if moves {
-        not_in_java(context, location.item)?;
+    if matches!(item.kind, ItemKind::Class(_)) {
+        if moves {
+            tell_java(
+                context,
+                location.item,
+                JavaChange::Package(new_package.clone()),
+            )?;
+        }
+    } else if !matches!(item.kind, ItemKind::TypeAlias) {
+        // Java finds it in a class with the name of the file.
+        let facade = |parse: &syntax::Parse, path: &Path, package: &str| {
+            let stem = path.file_stem()?.to_string_lossy();
+            let class = crate::java_stubs::facade_name(parse, &stem)?;
+            let parts = [package, &class].into_iter().filter(|p| !p.is_empty());
+            Some(parts.collect::<Vec<_>>().join("."))
+        };
+        let old = facade(&context.parse, from, &old_package);
+        let new = match to {
+            Some(file) => facade(&changes.context(file)?.parse, path, &new_package),
+            None => facade(
+                &syntax::parse("".into(), syntax::Language::Kotlin),
+                path,
+                &new_package,
+            ),
+        };
+        if old != new {
+            let change = match new {
+                Some(new) => JavaChange::Facade(new),
+                None => JavaChange::Refused("the file has no class for Java".to_owned()),
+            };
+            tell_java(context, location.item, change)?;
+        }
     }
     if moves {
         // Another declaration of the name stays in the package.
@@ -157,11 +188,13 @@ pub(super) fn relocate(
     let removed = super::inline::removed(context, node);
     let text = context.parse.text();
     let start = first_byte(context, node);
-    let code = text[start..node.end_byte()].to_owned();
+    let code = text[start..own_range.end as usize].to_owned();
     changes.edit(own, removed);
     match to {
         Some(file) => {
-            changes.import_for(context, node, file)?;
+            for part in super::with_accessors(node) {
+                changes.import_for(context, part, file)?;
+            }
             let there = changes.context(file)?;
             let end = there.parse.text().trim_end().len();
             let range = TextRange::new(end, there.parse.text().len());
@@ -184,7 +217,12 @@ pub(super) fn relocate(
             }
         }
         None => {
-            let imports = changes.imports_of(context, node, &new_package)?;
+            let mut imports = Vec::new();
+            for part in super::with_accessors(node) {
+                imports.extend(changes.imports_of(context, part, &new_package)?);
+            }
+            imports.sort();
+            imports.dedup();
             let mut out = String::new();
             if !new_package.is_empty() {
                 out.push_str(&format!(
