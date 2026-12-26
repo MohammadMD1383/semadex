@@ -5,12 +5,15 @@ use crate::{Engine, LIMIT, cargo, child::Server, failure, is_use, text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 /// More workspaces than this are not loaded for one question.
 const MOST: usize = 8;
-/// A workspace of more packages takes minutes and gigabytes to index, too much for a question about another one.
+/// A workspace of more packages takes minutes to index. Questions go on without it until that is done.
 const LARGE: usize = 200;
+/// After a failure, so long nothing is tried again.
+const RETRY: Duration = Duration::from_secs(60);
 /// So many places with the right name are looked at in one workspace.
 const PLACES: usize = 50;
 
@@ -31,7 +34,12 @@ pub struct Nested {
     members: Mutex<Option<(BTreeSet<PathBuf>, HashSet<PathBuf>)>>,
     /// Loaded workspaces, and whether code outside of them changed since they were indexed.
     loaded: Mutex<BTreeMap<PathBuf, bool>>,
+    /// Large workspaces whose first index is being made, or why and when that failed.
+    growing: Mutex<BTreeMap<PathBuf, Option<(String, Instant)>>>,
 }
+
+/// How an answer says that a workspace is not ready.
+const FIRST: &str = "being indexed for the first time";
 
 impl Nested {
     fn packages(&self, root: &Path, generation: u64) -> Arc<Vec<Package>> {
@@ -86,7 +94,7 @@ impl Nested {
 }
 
 /// Where `name` stands as a whole word.
-fn words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub fn words<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     text.match_indices(name)
         .map(|(i, _)| i)
         .filter(move |i| !text[..*i].ends_with(text::is_name_char) && !text[i + name.len()..].starts_with(text::is_name_char))
@@ -103,16 +111,16 @@ fn declares(text: &str, accept: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-fn uri_of(l: &Value) -> &Value {
+pub fn uri_of(l: &Value) -> &Value {
     if l["targetUri"].is_string() { &l["targetUri"] } else { &l["uri"] }
 }
 
-fn start_of(l: &Value) -> &Value {
+pub fn start_of(l: &Value) -> &Value {
     let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
     &r["start"]
 }
 
-fn first(v: &Value) -> &Value {
+pub fn first(v: &Value) -> &Value {
     if v.is_array() { &v[0] } else { v }
 }
 
@@ -137,7 +145,56 @@ impl Engine {
         Ok(!known["roots"].as_array().into_iter().flatten().any(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == w)))
     }
 
+    /// Makes the first index of a large workspace on the side, and says so until it is there.
+    fn grow(&self, ridx: &Server, w: &Path) -> Result<(), String> {
+        let shown = w.strip_prefix(self.root()).unwrap_or(w).display().to_string();
+        let mut growing = self.nested.growing.lock().unwrap_or_else(|e| e.into_inner());
+        let size = match growing.get(w) {
+            Some(Some((why, at))) if at.elapsed() < RETRY => return Err(why.clone()),
+            // Being made, whatever is on the disk already.
+            Some(None) => packages_locked(w).unwrap_or(0),
+            _ => {
+                let size = packages_locked(w).or_else(|| packages_locked(self.root())).unwrap_or(0);
+                let there = w.join("target/ridx/ridx_manifest.json").is_file();
+                if size <= LARGE || there || !self.needs_loading(ridx, w).unwrap_or(false) {
+                    return Ok(());
+                }
+                let Some(e) = self.me.get().and_then(Weak::upgrade) else { return Ok(()) };
+                let (w, shown) = (w.to_owned(), shown.clone());
+                growing.insert(w.clone(), None);
+                std::thread::spawn(move || {
+                    let _turn = e.turn.lock().unwrap_or_else(|e| e.into_inner());
+                    let token = format!("{}/{shown}", crate::LOADING);
+                    e.progress(&token, json!({"kind": "begin", "title": format!("Indexing {shown}")}));
+                    let flags = e.workspace(&w.join("Cargo.toml")).map(|o| o.settings().flags()).unwrap_or_default();
+                    let made = e.index(&w, &flags, "ridx", &token);
+                    e.progress(&token, json!({"kind": "end"}));
+                    let mut growing = e.nested.growing.lock().unwrap_or_else(|e| e.into_inner());
+                    growing.remove(&w);
+                    if !w.join("target/ridx/ridx_manifest.json").is_file() {
+                        let why = made.err().map(|e| format!(": {e}")).unwrap_or_default();
+                        growing.insert(w, Some((format!("{shown} could not be indexed{why}"), Instant::now())));
+                    }
+                });
+                size
+            }
+        };
+        Err(format!("{shown} is a workspace of its own with {size} packages, and is {FIRST}; ask again when that is done"))
+    }
+
+    /// The same for a question that can't be answered without it.
+    pub fn load_patiently(&self, ridx: &Server, w: &Path) -> Result<(), String> {
+        let end = Instant::now() + LIMIT;
+        loop {
+            match self.load_workspace(ridx, w) {
+                Err(m) if m.contains(FIRST) && Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+                other => return other,
+            }
+        }
+    }
+
     pub fn load_workspace(&self, ridx: &Server, w: &Path) -> Result<(), String> {
+        self.grow(ridx, w)?;
         let mut loaded = self.nested.loaded.lock().unwrap_or_else(|e| e.into_inner());
         match loaded.insert(w.to_owned(), false) {
             None if w != self.root() => {
@@ -214,7 +271,7 @@ impl Engine {
 
         let mut out = Vec::new();
         if asked.as_ref() != Some(&home_root) {
-            self.load_workspace(ridx, &home_root).map_err(failure)?;
+            self.load_patiently(ridx, &home_root).map_err(failure)?;
             out.push(Site { workspace: home_root.clone(), ask: json!({"textDocument": {"uri": home}, "position": line}) });
         }
         let mut mentions: BTreeMap<PathBuf, Vec<(PathBuf, String)>> = BTreeMap::new();
@@ -241,19 +298,9 @@ impl Engine {
         }
         for (i, (w, files)) in mentions.into_iter().enumerate() {
             let shown = w.strip_prefix(main).unwrap_or(&w).display();
-            let size = packages_locked(&w).or_else(|| packages_locked(main)).unwrap_or(0);
-            let large = size > LARGE && !w.join("target/ridx/ridx_manifest.json").is_file() && self.needs_loading(ridx, &w)?;
-            let loaded = if large {
-                Err(format!(
-                    "{shown} is a workspace of its own with {size} packages and has no index yet; a query about one of its files makes it"
-                ))
-            } else if i < MOST {
-                self.load_workspace(ridx, &w)
-            } else {
-                Err(format!("{shown} was not looked at"))
-            };
+            let loaded = if i < MOST { self.load_workspace(ridx, &w) } else { Err(format!("{shown} was not looked at")) };
             if let Err(m) = loaded {
-                if whole && (large || m.contains("still being indexed")) {
+                if whole && (m.contains(FIRST) || m.contains("still being indexed")) {
                     return Err(failure(format!("{m}. `{name}` is mentioned there")));
                 }
                 self.left_out(&format!(
@@ -373,7 +420,7 @@ impl Engine {
 }
 
 /// Adds what is not there yet, told apart by `key`.
-fn add(to: &mut Value, more: Value, key: impl Fn(&Value) -> Value) {
+pub fn add(to: &mut Value, more: Value, key: impl Fn(&Value) -> Value) {
     if !to.is_array() {
         *to = if to.is_object() { json!([to.take()]) } else { json!([]) };
     }
@@ -401,7 +448,7 @@ pub fn document_changes(edit: &Value) -> Vec<Value> {
     all.map(|(uri, edits)| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits})).collect()
 }
 
-fn merge_edits(to: &mut Value, more: &Value) {
+pub fn merge_edits(to: &mut Value, more: &Value) {
     let mut all = document_changes(to);
     for m in document_changes(more) {
         if all.contains(&m) {

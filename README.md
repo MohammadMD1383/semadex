@@ -356,7 +356,7 @@ Known gaps:
 
 ## Rust
 
-Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.100.0
+Any project with a `Cargo.toml`, with the toolchain it asks for. The plugin also needs Rust 1.101.0
 with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is written by that compiler.
 
 - `check` is `cargo check` for all targets, with the compiler's own suggestions as `fixes`. It says so
@@ -373,7 +373,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `clean` are Cargo's. `run why -- CRATE` tells who needs a crate, `run info -- CRATE` its versions and features. `semadex expand` shows the code a macro makes.
 - The first query in a project builds an index, which takes as long as a clean `cargo check` or a bit
   more; it is kept in `target/ridx`. Refactorings start rust-analyzer for as long as they are asked for,
-  which needs 1 to 2.5 GB. After `--apply`, `fixes` reports the errors the change brought.
+  which needs 1 to 2.5 GB. Each is compiled before you see it, in a mirror of the project inside `target/semadex`:
+  imports it lacks are added, and one that would break the code is refused with the compiler's reason. The first time
+  this compiles your own crates once more (14 s for Tokio), later only what the change touches.
+- The first index takes as long as compiling the project. Meanwhile `check`, `outline` and searching for a name of the
+  project answer already, and what has to wait says how far the index is.
 - `fixes` on the name of a function where it is declared changes its signature, in its trait and all `impl`s too, with
   all calls: `--name "b, a, c: u8 = 1 -> String"` puts `b` first, adds `c`, for which callers pass 1, and changes the
   result. It refuses, and names the place, where a removed parameter is still used, the function is passed on as a
@@ -393,8 +397,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
-  folder after the pattern limits it, and `--at FILE` settles a name that means several things. Arguments of
-  `assert!`, `println!`, `vec!` and similar macros are searched, other macros are not.
+  folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
+  code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
+  this build leaves out, as long as the pattern has no names to look up.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
@@ -408,35 +413,50 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
   use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
   and through programs that a test starts.
+- `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
+  each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
+  inside of it may use each other, and what only tests use makes no circle. Code of the bodies of `macro_rules!` counts
+  only where the index can tell what a name means.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
   that neither the code of their package nor a macro mentions. `run outdated` lists crates with a newer version.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
-  callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
+  callers and implementations include them. One with more than 200 packages is indexed on the side. Until that is
+  done, answers say that it is missing if it mentions the name, and a rename is refused.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
-  has allowed debugging.
-- To index other features or another target, put this into `Cargo.toml`:
+  has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
+- Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
+  them, usages and definitions come from all of them, and a rename changes them together:
 
   ```toml
   [workspace.metadata.semadex]    # or package.metadata.semadex
   features = "all"                # or a list
   no-default-features = false
-  target = "wasm32-unknown-unknown"
+  target = "x86_64-unknown-linux-gnu"
+  builds = [                      # besides the one above
+    { target = "x86_64-pc-windows-gnu" },
+    { features = "all" },
+  ]
   ```
+
+  Each build has an index of its own in `target`, which takes as long as the first one. For another platform,
+  `rustup target add` is needed once for the project's toolchain and once with `--toolchain 1.101.0`; answers say
+  which one is missing. Without `builds`, usages and renames name the places in code that is left out.
 
 Known gaps:
 
-- One set of features and one platform at a time. Code that `cfg` leaves out is not indexed, and a rename
-  refuses when the name is mentioned there.
-- About one in five refactorings from rust-analyzer needs a touch afterwards. Inlining a function does
-  not import what it used, and extracting code can run into the borrow checker.
-- The debugger follows one program and doesn't step into closures that the standard library calls. With LLDB the
-  program writes to a terminal, so it may color its output.
-- Projects that need a compiler newer than 1.100 can't be indexed. Those on a nightly compiler can, as far as
-  1.100 knows the unstable features they use.
+- Refactorings other than a rename see one set of features and one platform. They are compiled for all `builds` before
+  they are shown, and refused if one of them breaks.
+- About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
+  are not known at the new place. The refusal has the compiler's words.
+- The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
+  itself with the arguments it gets.
+- Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
+  that version knows the unstable features they use. The plugin moves on with each release of Rust.
 
 ## Licence
 

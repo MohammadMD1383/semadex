@@ -12,7 +12,10 @@ use crate::cargo;
 use crate::child::{read, write};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::BufReader;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -56,6 +59,9 @@ struct Debugger {
     counts: Mutex<HashMap<u64, u64>>,
 }
 
+/// How long after the end of the program its output is waited for.
+const LAST_WORDS: Duration = Duration::from_millis(150);
+
 /// A breakpoint that is decided here and not by the debugger.
 #[derive(Clone)]
 struct Special {
@@ -85,8 +91,17 @@ struct Session {
     /// It stopped because of a panic.
     panicked: AtomicBool,
     stepping: AtomicBool,
+    /// Breakpoints for the step under way.
+    armed: Mutex<HashSet<u64>>,
+    is_armed: AtomicBool,
+    /// The step under way, and the function and line where it began.
+    step: Mutex<(String, Option<(String, u64)>)>,
+    /// How often this step was led out of the standard library.
+    outs: AtomicU64,
     scope: AtomicU64,
     ended: AtomicBool,
+    /// The program ran before we came, and goes on after us.
+    attached: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -165,6 +180,28 @@ impl Debugger {
         r["error"].as_str().map_or(Ok(r.clone()), |e| Err(e.to_owned()))
     }
 
+    fn top(&self, thread: &Value, levels: usize) -> Vec<Value> {
+        let r = self.request("stackTrace", json!({"threadId": thread, "startFrame": 0, "levels": levels})).unwrap_or_default();
+        r["stackFrames"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Runs one of our helpers for steps: `arm`, `out` or `disarm`. Gives the numbers of the breakpoints it made, and
+    /// nothing if it can't.
+    fn steps(&self, what: &str, thread: &Value) -> Option<HashSet<u64>> {
+        if !self.lldb {
+            let arguments = if what == "disarm" { String::new() } else { thread.to_string() };
+            // Its own breakpoints have numbers below zero.
+            let r =
+                self.request("evaluate", json!({"expression": format!("python semadex_{what}({arguments})"), "context": "repl"})).ok()?;
+            let done = what != "out" || r["result"].as_str().is_some_and(|t| t.contains("armed"));
+            return done.then(HashSet::new);
+        }
+        // The command wants a frame.
+        let r = self.command(&format!("semadex-{what}"), &self.top(thread, 1).first()?["id"], "").ok()?;
+        let ids: HashSet<u64> = r["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        (what != "out" || !ids.is_empty()).then_some(ids)
+    }
+
     fn evaluate(&self, code: &str, frame: &Value) -> Result<Value, String> {
         if self.lldb {
             return value::evaluate(code, &|c| self.command("semadex-eval", frame, &ascii(c)), None);
@@ -204,18 +241,23 @@ pub fn main() {
         state: Default::default(),
         panicked: AtomicBool::new(false),
         stepping: AtomicBool::new(false),
+        armed: Default::default(),
+        is_armed: AtomicBool::new(false),
+        step: Default::default(),
+        outs: AtomicU64::new(0),
         scope: AtomicU64::new(OURS),
         ended: AtomicBool::new(false),
+        attached: AtomicBool::new(false),
     });
     let mut input = std::io::stdin().lock();
     while let Some(m) = read(&mut input) {
         let command = m["command"].as_str().unwrap_or("").to_owned();
         match command.as_str() {
             // Takes as long as cargo does. Meanwhile the user may give up.
-            "launch" => {
+            "launch" | "attach" => {
                 let s = s.clone();
                 std::thread::spawn(move || {
-                    let r = s.launch(&m["arguments"]);
+                    let r = if m["command"] == json!("attach") { s.attach(&m["arguments"]) } else { s.launch(&m["arguments"]) };
                     let failed = r.is_err();
                     s.answer(&m, r);
                     if failed {
@@ -267,6 +309,20 @@ impl Session {
     fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
         let Some(d) = self.debugger.get() else { return };
+        if self.attached.load(Ordering::SeqCst) {
+            // A debugger that is killed leaves its breakpoints in the program, which would die of them.
+            let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": false})), Duration::from_secs(5));
+            let mut c = lock(&d.child);
+            for _ in 0..500 {
+                if !matches!(c.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+            return;
+        }
         let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": true})), Duration::from_millis(400));
         if let Some(p) = lock(&self.state).process {
             // With what it started: both debuggers give it a group of its own.
@@ -293,16 +349,34 @@ impl Session {
         let program = installed()?;
         self.event("progressStart", json!({"progressId": "build", "title": "Building"}));
         let t = target::find(&command, &cwd, &env, |l| self.event("progressUpdate", json!({"progressId": "build", "message": l})));
-        let ready = t.and_then(|t| self.start(&program, &cwd, t, env));
+        let ready = t.and_then(|t| self.start(&program, &cwd, t, env, None));
         self.event("progressEnd", json!({"progressId": "build"}));
         ready?;
         self.event("initialized", json!({}));
         Ok(json!({}))
     }
 
+    fn attach(self: &Arc<Self>, p: &Value) -> Result<Value, String> {
+        let pid = p["pid"].as_u64().ok_or("`pid` is missing")?;
+        let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or("."));
+        let program = target::running(pid).ok_or_else(|| format!("there is no process {pid}, or it belongs to another user"))?;
+        self.attached.store(true, Ordering::SeqCst);
+        let t = target::Target { program, cwd: cwd.clone(), ..Default::default() };
+        self.start(&installed()?, &cwd, t, std::env::vars().collect(), Some(pid)).map_err(may_not)?;
+        self.event("initialized", json!({}));
+        Ok(json!({}))
+    }
+
     /// Starts the debugger with the program loaded, so that breakpoints find their place. The program runs
     /// from `configurationDone` on.
-    fn start(self: &Arc<Self>, backend: &Backend, cwd: &Path, t: target::Target, mut env: Vec<(String, String)>) -> Result<(), String> {
+    fn start(
+        self: &Arc<Self>,
+        backend: &Backend,
+        cwd: &Path,
+        t: target::Target,
+        mut env: Vec<(String, String)>,
+        pid: Option<u64>,
+    ) -> Result<(), String> {
         if self.ended.load(Ordering::SeqCst) {
             return Err("ended".into());
         }
@@ -319,6 +393,7 @@ impl Session {
         env.extend(t.env);
         let mut launch = json!({"program": t.program, "args": t.args, "cwd": t.cwd});
         let mut files = None;
+        let mut pipes = Vec::new();
         if lldb {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let script = dir.path().join("lldb_rust.py");
@@ -331,6 +406,19 @@ impl Session {
             launch["sourceMap"] = mapped.iter().map(|(from, to)| json!([from, to])).collect();
             // Each version takes the list, only later ones an object.
             launch["env"] = env.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+            if let Some(pid) = pid {
+                launch["pid"] = json!(pid);
+                launch["stopOnEntry"] = json!(false);
+            } else {
+                // By itself LLDB gives the program a terminal, where it writes colors and mixes both kinds of output.
+                let commands = launch["initCommands"].as_array_mut().expect("just made");
+                commands.push(json!("settings set target.input-path /dev/null"));
+                for (category, setting) in [("stdout", "output"), ("stderr", "error")] {
+                    let path = dir.path().join(category);
+                    pipes.push((category, pipe(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+                    commands.push(json!(format!("settings set target.{setting}-path \"{}\"", path.display())));
+                }
+            }
             files = Some(dir);
         } else {
             c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
@@ -351,6 +439,9 @@ impl Session {
             }
             c.args(["-i", "dap"]).arg(&t.program);
             launch["env"] = env.into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
+            if let Some(pid) = pid {
+                launch = json!({"pid": pid});
+            }
         }
         let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
@@ -368,6 +459,10 @@ impl Session {
         let _ = self.debugger.set(d);
         let d = self.debugger()?;
         let (events, heard) = channel::<Value>();
+        for (category, from) in pipes {
+            let events = events.clone();
+            std::thread::spawn(move || copy_output(from, category, &events));
+        }
         let me = self.clone();
         std::thread::spawn(move || {
             let mut out = BufReader::new(stdout);
@@ -390,7 +485,7 @@ impl Session {
         let mut refused = None;
         if lldb {
             // It gets ready once it knows the program.
-            refused = Some(d.begin("launch", launch));
+            refused = Some(d.begin(if pid.is_some() { "attach" } else { "launch" }, launch));
         } else {
             let _ = LAUNCH.set(launch);
         }
@@ -412,7 +507,15 @@ impl Session {
                     *lock(&d.launched) = refused;
                     let me = self.clone();
                     std::thread::spawn(move || {
-                        for m in heard {
+                        let is = |m: &Value, name: &str| m["event"] == json!(name);
+                        let mut later = std::collections::VecDeque::new();
+                        while let Some(m) = later.pop_front().or_else(|| heard.recv().ok()) {
+                            // The end may be told before the last words.
+                            while (is(&m, "exited") || is(&m, "terminated"))
+                                && let Ok(next) = heard.recv_timeout(LAST_WORDS)
+                            {
+                                if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
+                            }
                             me.heard(m);
                         }
                     });
@@ -444,8 +547,17 @@ impl Session {
                 if d.lldb {
                     d.request(command, json!({}))?;
                     if let Some(l) = lock(&d.launched).take() {
-                        d.finish(l, LIMIT)?;
+                        d.finish(l, LIMIT).map_err(may_not)?;
                     }
+                    return Ok(json!({}));
+                }
+                if self.attached.load(Ordering::SeqCst) {
+                    let there = d.begin("attach", LAUNCH.get().cloned().unwrap_or_default());
+                    let _ = d.begin(command, json!({}));
+                    d.finish(there, LIMIT).map_err(may_not)?;
+                    // It stopped for that, and is to go on.
+                    let threads = d.request("threads", json!({}))?;
+                    d.request("continue", json!({"threadId": threads["threads"][0]["id"].as_u64().unwrap_or(1)}))?;
                     return Ok(json!({}));
                 }
                 // Some versions of GDB run the program on `launch`, and later ones here. Both have the breakpoints by now.
@@ -459,6 +571,14 @@ impl Session {
                 self.panicked.store(false, Ordering::SeqCst);
                 lock(&self.state).scopes.clear();
                 lock(&d.counts).clear();
+                self.outs.store(0, Ordering::SeqCst);
+                if command != "continue" {
+                    *lock(&self.step) = (command.to_owned(), d.top(&p["threadId"], 1).first().map(place_of));
+                }
+                if command == "stepIn" {
+                    *lock(&self.armed) = d.steps("arm", &p["threadId"]).unwrap_or_default();
+                    self.is_armed.store(true, Ordering::SeqCst);
+                }
                 lock(&d.frames).clear();
                 d.request(command, p.clone())
             }
@@ -471,7 +591,7 @@ impl Session {
                     && let Some(all) = r["stackFrames"].as_array_mut()
                 {
                     // The panic's own machinery is not where it happened.
-                    let own = |f: &Value| f["source"]["path"].as_str().is_some_and(|p| !p.contains("/library/") && Path::new(p).is_file());
+                    let own = |f: &Value| f["source"]["path"].as_str().is_some_and(is_own);
                     all.drain(..all.iter().position(own).unwrap_or(0));
                 }
                 Ok(r)
@@ -614,7 +734,54 @@ impl Session {
         if let Some(b) = body.as_object_mut() {
             b.remove("description");
         }
-        let hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        if body["reason"] == json!("attach") {
+            return;
+        }
+        let mut hit: Vec<u64> = body["hitBreakpointIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+        if self.stepping.load(Ordering::SeqCst)
+            && let Ok(d) = self.debugger()
+        {
+            let armed = std::mem::take(&mut *lock(&self.armed));
+            let any = !hit.is_empty() || body["hitBreakpointIds"].as_array().is_some_and(|h| !h.is_empty());
+            hit.retain(|h| !armed.contains(h));
+            if self.is_armed.swap(false, Ordering::SeqCst) {
+                d.steps("disarm", &body["threadId"]);
+            }
+            if hit.is_empty() && (any || body["reason"] == json!("step")) {
+                body["reason"] = json!("step");
+                if let Some(b) = body.as_object_mut() {
+                    b.remove("hitBreakpointIds");
+                }
+                let stack = d.top(&body["threadId"], 100);
+                let mut own = stack.iter().map(|f| f["source"]["path"].as_str().is_some_and(is_own));
+                let outs = self.outs.load(Ordering::SeqCst);
+                let (command, from) = lock(&self.step).clone();
+                let thread = json!({"threadId": body["threadId"]});
+                if own.next() == Some(false) && own.any(|o| o) {
+                    // At the end of a closure or function that the library called, the step ends in the library.
+                    if outs < 20
+                        && let Some(armed) = d.steps("out", &body["threadId"])
+                    {
+                        *lock(&self.armed) = armed;
+                        self.is_armed.store(true, Ordering::SeqCst);
+                        self.outs.store(outs + 1, Ordering::SeqCst);
+                        if d.request("continue", thread).is_ok() {
+                            return;
+                        }
+                    }
+                } else if (1..20).contains(&outs) && stack.first().map(place_of) == from {
+                    // Back in the middle of the line where it began.
+                    self.outs.store(outs + 1, Ordering::SeqCst);
+                    if command == "stepIn" {
+                        *lock(&self.armed) = d.steps("arm", &body["threadId"]).unwrap_or_default();
+                        self.is_armed.store(true, Ordering::SeqCst);
+                    }
+                    if d.request(&command, thread).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
         let (panic, special) = {
             let s = lock(&self.state);
             (hit.iter().any(|h| s.panics.contains(h)), hit.iter().map(|h| s.special.get(h).cloned()).collect::<Vec<_>>())
@@ -622,7 +789,11 @@ impl Session {
         if panic {
             self.panicked.store(true, Ordering::SeqCst);
             body["reason"] = json!("exception");
-            body["text"] = json!(self.panic_message());
+            body["text"] = json!(if self.attached.load(Ordering::SeqCst) {
+                "panic; its message is where the program writes its errors".to_owned()
+            } else {
+                self.panic_message()
+            });
             return self.event("stopped", body);
         }
         self.panicked.store(false, Ordering::SeqCst);
@@ -676,6 +847,53 @@ impl Session {
             std::thread::sleep(Duration::from_millis(30));
         }
         "panic".into()
+    }
+}
+
+/// Makes a named pipe that the program writes to. It is open for writing here too, so that neither side waits for
+/// the other and it doesn't end between two writers.
+fn pipe(path: &Path) -> std::io::Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` is a string that ends in a zero byte.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    File::options().read(true).write(true).open(path)
+}
+
+/// Passes on what the program writes, without cutting characters in two.
+fn copy_output(mut from: File, category: &str, events: &Sender<Value>) {
+    let (mut buffer, mut text) = ([0; 8192], Vec::new());
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        text.extend_from_slice(&buffer[..n]);
+        let whole = match std::str::from_utf8(&text) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => text.len(),
+        };
+        let rest = text.split_off(whole);
+        let out = String::from_utf8_lossy(&std::mem::replace(&mut text, rest)).into_owned();
+        if !out.is_empty() && events.send(json!({"event": "output", "body": {"category": category, "output": out}})).is_err() {
+            return;
+        }
+    }
+}
+
+fn place_of(frame: &Value) -> (String, u64) {
+    (frame["name"].as_str().unwrap_or("").to_owned(), frame["line"].as_u64().unwrap_or(0))
+}
+
+/// Whether a source file is no part of the standard library.
+fn is_own(path: &str) -> bool {
+    !path.contains("/library/") && Path::new(path).is_file()
+}
+
+/// Adds how to allow it to the system's refusal to debug a process.
+fn may_not(why: String) -> String {
+    let refused = ["not permitted", "ermission denied", "not allowed", "attach failed"].iter().any(|w| why.contains(w));
+    match () {
+        _ if !refused => why,
+        _ if cfg!(target_os = "macos") => format!("{why}; `sudo DevToolsSecurity -enable` allows debugging"),
+        _ => format!("{why}; Linux may allow this only to root, or to all after `sudo sysctl kernel.yama.ptrace_scope=0`"),
     }
 }
 

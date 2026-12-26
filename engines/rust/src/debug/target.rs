@@ -17,6 +17,17 @@ pub struct Target {
     pub note: Option<String>,
 }
 
+/// The program of a process.
+pub fn running(pid: u64) -> Option<PathBuf> {
+    if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        // It was built again since. What runs is still there under this name.
+        return Some(if p.is_file() { p } else { format!("/proc/{pid}/exe").into() });
+    }
+    let o = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
+    let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+    p.is_file().then_some(p)
+}
+
 /// Options of cargo that are followed by a value.
 const VALUED: [&str; 24] = [
     "-p",
