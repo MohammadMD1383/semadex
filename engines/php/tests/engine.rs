@@ -551,6 +551,67 @@ function g(array $list, Box $b, bool $c) {
 }
 
 #[test]
+fn phpstorm_metadata_says_what_a_container_gives() {
+    let text = r#"<?php
+namespace App;
+interface Container { function get(string $id); }
+class Box implements Container, \ArrayAccess {
+    const ONE = 1;
+    function get(string $id) {}
+    static function same($x) {}
+    function first(array $list) {}
+    static function stop() { exit; }
+    function mode(int $mode) {}
+    function offsetExists(mixed $o): bool { return true; }
+    function offsetGet(mixed $o): mixed { return null; }
+    function offsetSet(mixed $o, mixed $v): void {}
+    function offsetUnset(mixed $o): void {}
+}
+class Mailer {}
+class Logger {}
+function run(Box $b, Container $c, string $any) {
+    $b->get('mail')->a();
+    $c->get('mail')->b();
+    $c->get(Logger::class)->c();
+    $c->get($any)->fine();
+    $c->get('other')->fine();
+    $b['mail']->d();
+    $b[Logger::class]->e();
+    $b['other']->fine();
+    Box::same(new Mailer)->f();
+    $b->first([new Logger])->g();
+    service('mail')->h();
+}
+/** @return mixed */
+function service(string $id) {}
+function ends(): int { Box::stop(); }
+"#;
+    let meta = r#"<?php
+namespace PHPSTORM_META {
+    override(\App\Container::get(0), map(['' => '@', 'mail' => \App\Mailer::class]));
+    override(new \App\Box, map(['' => '@', 'mail' => \App\Mailer::class]));
+    override(\App\Box::same(0), type(0));
+    override(\App\Box::first(0), elementType(0));
+    override(\App\service(0), map(['mail' => \App\Mailer::class]));
+    exitPoint(\App\Box::stop());
+    expectedArguments(\App\Box::mode(), 0, \App\Box::ONE);
+}
+"#;
+    let mut e = Engine::new("meta", &[COMPOSER, ("src/a.php", text), (".phpstorm.meta.php", meta)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let report = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let found: Vec<_> = report["items"].as_array().unwrap().iter()
+        .filter(|d| ["unknown_member", "missing_return"].contains(&d["code"].as_str().unwrap_or("")))
+        .map(|d| d["message"].as_str().unwrap().split_whitespace().nth(1).unwrap().to_owned())
+        .collect();
+    assert_eq!(found, [
+        "App\\Mailer::a()", "App\\Mailer::b()", "App\\Logger::c()", "App\\Mailer::d()", "App\\Logger::e()",
+        "App\\Mailer::f()", "App\\Logger::g()", "App\\Mailer::h()",
+    ]);
+}
+
+#[test]
 fn a_member_leads_to_its_type() {
     let text = "<?php\nnamespace App;\nclass Place {}\nclass Own {\n    /** @var Place|null */\n    private $loose;\n    private ?Place $typed;\n    /** @return Place */\n    function told() {}\n    function got(): Place {}\n    private int $number;\n}\n";
     let mut e = Engine::new("typedef", &[COMPOSER, ("src/a.php", text)]);
