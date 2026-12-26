@@ -5,6 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+# A new push to a pull request ends the checks of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
 jobs:
   core:
     strategy:
