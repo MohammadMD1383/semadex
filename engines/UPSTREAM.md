@@ -190,6 +190,11 @@ List every change to engine code here, so upstream fixes can still be merged.
   calls through method references, `super` calls of overrides, visibility after a move, Javadoc references, blank finals,
   imports of nested classes, abstract members that subclasses would lack. Three of upstream's own tests moved a method
   that others then could not see; their methods are `public` now.
+- `java/crates/ide/src/lost_visibility.rs`: when semadex moves files, `java-analyzer/src/handlers.rs`
+  (`will_rename_files`) refuses and names each use that the new package would hide, overrides of
+  package-private methods too.
+- `kotlin/crates/hir-ty/src/infer/type_operations.rs`: a chain of calls is judged once for each call. Each call
+  asked twice about the one before, which took forever from about 30 calls on.
 - `kotlin/crates/hir-ty/src/infer/`: more errors: the parts of `val (a, b) = …`, arguments of generic functions, a class
   where a function goes and the reverse, nullable results of `as?`. A property of function type is called when the
   function of its name doesn't take the arguments, and a class has no `this` in its superclass's arguments.

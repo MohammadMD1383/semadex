@@ -318,6 +318,26 @@ roots = ["other.toml"]"#;
 }
 
 #[test]
+fn a_task_of_a_language_that_is_not_here_is_refused() {
+    let p = Project::new();
+    for file in ["toy.root", "a.toy", "b.toy"] {
+        std::fs::remove_file(p.root.join(file)).unwrap();
+    }
+    for name in ["ask", "toy:ask"] {
+        let (code, _, err) = p.run(&["run", name, "--", "a"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("is for Toy, and there is none of it here"), "{err}");
+    }
+    p.write("a.toy", "");
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    std::fs::remove_file(p.root.join("a.toy")).unwrap();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, text.replace("engine = \"toy\"", "engine = \"toy\"\nanywhere = true")).unwrap();
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+}
+
+#[test]
 fn a_wait_can_be_limited() {
     let p = Project::new();
     let (code, _, err) = p.run(&["run", "ask", "--within", "1", "--", "slowly"]);
@@ -534,6 +554,34 @@ fn two_languages_see_each_other() {
     // What the other language no longer has is an error in this one.
     p.write("c.tic", "def four\n");
     assert!(p.run(&["check", "d.toy"]).1.contains("`tree` is not declared"));
+}
+
+#[test]
+fn a_package_moves_with_its_folders_in_every_source_root() {
+    let p = Project::new();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replacen("roots =", "packages = true\nroots =", 1)).unwrap();
+    for (dir, package) in [("main/shop/cart", "shop.cart"), ("test/shop/cart", "shop.cart"), ("test/shop/cart/big", "shop.cart.big"), ("main/shop/cartoon", "shop.cartoon")] {
+        std::fs::create_dir_all(p.root.join(dir)).unwrap();
+        p.write(&format!("{dir}/x.toy"), &format!("package {package}\n"));
+    }
+    assert!(p.run(&["rename", "shop.cart", "shop.cartoon"]).2.contains("main/shop/cartoon already exists"));
+    p.ok(&["rename", "main/shop/cart/x.toy:1:cart", "basket", "--apply"]);
+    let has = |f: &str| p.root.join(f).exists();
+    assert!(has("main/shop/basket/x.toy") && has("test/shop/basket/big/x.toy") && has("main/shop/cartoon/x.toy"));
+    assert!(!has("main/shop/cart") && !has("test/shop/cart"));
+    // The engine would have changed these.
+    for (file, package) in [("main/shop/basket/x.toy", "shop.basket"), ("test/shop/basket/x.toy", "shop.basket"), ("test/shop/basket/big/x.toy", "shop.basket.big")] {
+        p.write(file, &format!("package {package}\n"));
+    }
+    // On a part of the name it is the package around.
+    p.ok(&["rename", "main/shop/basket/x.toy:1:shop", "store.all", "--apply"]);
+    assert!(has("test/store/all/basket/big/x.toy") && has("main/store/all/cartoon/x.toy"));
+    p.write("a.toy", "package shop.lost\n");
+    let (code, _, err) = p.run(&["rename", "shop.lost", "found"]);
+    assert_eq!(code, 3);
+    assert!(err.contains("a.toy says `package shop.lost` but is not in a folder of that name"), "{err}");
 }
 
 #[test]
