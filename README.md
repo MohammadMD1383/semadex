@@ -1,7 +1,7 @@
 # semadex
 
 An IDE for AI agents: compiler-grade code intelligence over a CLI and MCP, light enough for a
-2-core machine with 4 GB of memory.
+2-core machine with 4 GB of memory. Website: https://mohammadmd1383.github.io/semadex/
 
 > Early. Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust work, with the gaps listed below.
 
@@ -81,7 +81,7 @@ Works for:
   `debug start -- ./gradlew test --tests CartTest`. A test that fails stops where it fails, without any
   breakpoint. Kotlin's inline functions and lambdas are stepped through as written, and `eval` takes
   Java expressions, in Kotlin code also `item?.price`, `list[0]`, `a == b` and extension receivers.
-- **PHP** and **Go**, see below.
+- **PHP**, **Go** and **Rust**, see [PHP](#php), [Go](#go) and [Rust](#rust).
 - **Node.js**: plain JavaScript, TypeScript run directly, and compiled or bundled code with source
   maps, also in processes that the command starts, and in worker threads, such as those of test
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
