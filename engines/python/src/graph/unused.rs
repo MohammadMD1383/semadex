@@ -145,8 +145,12 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         }
     }
     let root = db.project().root(db).to_path_buf();
-    let library = is_library(&root);
     let g = Graph::new(db);
+    // Each project of a repository has settings of its own.
+    let homes: Vec<&SystemPath> = g.modules.iter().map(|m| crate::packages::home(db, m.file)).collect();
+    let libraries: FxHashSet<&SystemPath> = homes.iter().copied().collect::<FxHashSet<_>>().into_iter().filter(|h| is_library(h)).collect();
+    let is_public_in = |m: usize| !public && libraries.contains(homes[m]);
+    let library = !libraries.is_empty();
     let words = Words::read(&root);
     let count = g.nodes.len();
     // A member that is used through one class above or below is no leftover in the others.
@@ -183,13 +187,11 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
     }
     let mut offered: BTreeSet<usize> = BTreeSet::new();
     if library && !public {
-        offered.extend((0..count).filter(|i| g.is_offered(&g.nodes[*i])));
+        offered.extend((0..count).filter(|i| is_public_in(g.nodes[*i].file) && g.is_offered(&g.nodes[*i])));
         // `from ._impl import Thing` in a package that others import.
-        for m in g.modules.iter().filter(|m| m.is_init && !m.is_test) {
-            let Some(package) = &m.name else { continue };
+        for (i, m) in g.modules.iter().enumerate().filter(|(i, m)| m.is_init && !m.is_test && m.name.is_some() && is_public_in(*i)) {
             for (name, _) in &m.imports {
-                let _ = package;
-                offered.extend(g.called(name));
+                offered.extend(g.called(i, name));
             }
         }
         for m in &g.modules {
@@ -214,7 +216,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
     for (i, m) in g.modules.iter().enumerate() {
         let Some(name) = &m.name else { continue };
         let last = imports::last(name);
-        let is_public = library && !public && g.is_offered(&g.nodes[m.nodes[0]]);
+        let is_public = is_public_in(i) && g.is_offered(&g.nodes[m.nodes[0]]);
         if !g.is_entry(i) && !is_public && !imported.contains(name.as_str()) && !in_strings.iter().any(|s| s.contains(last)) && !words.all.contains(last) && m.nodes.len() > 1 {
             lone.insert(i);
         }
@@ -267,7 +269,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
     section("Nothing uses", unused.iter().map(line).collect());
     section("Only tests use", only_tests.iter().map(line).collect());
     section("Nothing imports these files", files.clone());
-    let found = if paths.is_empty() { packages::compare(&g, &root, &words) } else { packages::Packages::default() };
+    let found = if paths.is_empty() { packages::compare(&g, &root, &homes, &words) } else { packages::Packages::default() };
     let undeclared: Vec<String> = found.undeclared.iter().map(|(p, m, l)| format!("{p}, imported in {}:{l}", shown(&g.modules[*m].path, cwd))).collect();
     section("Nothing imports these packages, which the project asks for", found.unused.clone());
     section("Imported, but the project doesn't ask for them", undeclared);
@@ -275,7 +277,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         out.push("Everything here is used.".into());
     }
     if library && !public {
-        out.push("Others can install this project, so its public names count as used; `--public` lists them too.".into());
+        out.push(if homes.iter().all(|h| libraries.contains(h)) { "Others can install this project, so its public names count as used; `--public` lists them too." } else { "Others can install some of the projects here, whose public names count as used; `--public` lists them too." }.into());
     }
     let item = |i: &usize| {
         let n = &g.nodes[*i];
