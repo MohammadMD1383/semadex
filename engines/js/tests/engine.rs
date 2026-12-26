@@ -1279,6 +1279,39 @@ fn the_old_file_keeps_exporting_what_cannot_follow() {
     assert!(move_to(&cycle, "a.ts", "b =", "b.ts").unwrap_err().contains("while they load"));
 }
 
+/// Issue 265.
+#[test]
+fn strings_that_name_a_property_are_usages_of_it() {
+    let a = "export interface T { four: number; five?: string }\nexport interface U { four: number }\nexport type P = Pick<T, \"four\" | \"five\">;\nexport type O = Omit<T, 'four'>;\nexport type Not = Omit<U, 'four'>;\nexport const k: keyof T = \"four\";\nexport const s: string = \"four\";\ntype Mine<A, K extends keyof A> = A[K];\nexport type M = Mine<T, \"four\">;\nexport type X = Exclude<keyof T, \"four\">;\n";
+    let b = "import type { T, U } from \"./a.js\";\ndeclare const t: T;\ndeclare const u: U;\nfunction get<A, K extends keyof A>(from: A, key: K): A[K] { return from[key]; }\nget(t, \"four\");\nget(u, \"four\");\nexport function f(k: keyof T) {\n  if (k === \"four\") return 1;\n  switch (k) { case \"four\": return 2; }\n  return \"four\" in t ? [\"four\"] : (\"four\" as keyof T);\n}\nexport const all: (keyof T)[] = [\"five\", \"four\"];\n";
+    let mut e = Engine::on(&[("tsconfig.json", "{}"), ("package.json", r#"{"type": "module"}"#), ("a.ts", a), ("b.ts", b)]);
+    e.open("a.ts");
+    let at = json!({"textDocument": {"uri": e.uri("a.ts")}, "position": {"line": 0, "character": 22}, "context": {"includeDeclaration": true}});
+    let found = e.ask("textDocument/references", at.clone());
+    let mut lines: Vec<String> = found.as_array().unwrap().iter().map(|l| format!("{}:{}", l["uri"].as_str().unwrap().rsplit('/').next().unwrap(), l["range"]["start"]["line"].as_u64().unwrap() + 1)).collect();
+    lines.sort_by_key(|l| (l.as_bytes()[0], l[5..].parse::<u32>().unwrap()));
+    assert_eq!(lines, ["a.ts:1", "a.ts:3", "a.ts:4", "a.ts:6", "a.ts:9", "a.ts:10", "b.ts:5", "b.ts:8", "b.ts:9", "b.ts:10", "b.ts:10", "b.ts:12"]);
+    let edit = e.ask("textDocument/rename", json!({"textDocument": at["textDocument"], "position": at["position"], "newName": "six"}));
+    let count = edit.to_string().matches("\"newText\":\"six\"").count();
+    assert_eq!(count, lines.len(), "{edit}");
+}
+
+/// Issue 268.
+#[test]
+fn a_changed_signature_is_one_that_is_allowed() {
+    let code = "interface I {\n  run(a: number, b?: string, ...rest: number[]): void;\n}\nclass C implements I {\n  run(a: number, b?: string, ...rest: number[]) {}\n}\nexport const o: I = { run(a: number, b = \"x\", ...rest: number[]) {} };\nexport function f(i: I) {\n  i.run(1);\n  i.run(1, \"s\", 2, 3);\n  new C().run(4);\n}\n";
+    let change = |list: &str| across(&[("a.ts", code)], "a.ts", "run", "Change signature", list).map(|mut o| o.remove("a.ts").unwrap());
+    let has = |out: &str, all: &[&str]| all.iter().for_each(|a| assert!(out.contains(a), "{a} in {out}"));
+    let out = change("b, a, ...rest").unwrap();
+    has(&out, &["I {\n  run(b: string | undefined, a: number, ...rest: number[]): void;", "I {\n  run(b: string | undefined, a: number, ...rest: number[]) {}", "{ run(b = \"x\", a: number, ...rest: number[]) {} }", "i.run(undefined, 1);", "i.run(\"s\", 1, 2, 3);"]);
+    let out = change("b: string = \"d\", a, ...rest").unwrap();
+    has(&out, &["I {\n  run(b: string | undefined, a: number, ...rest: number[]): void;", "I {\n  run(b: string = \"d\", a: number, ...rest: number[]) {}"]);
+    let out = change("a, b = \"d\"").unwrap();
+    has(&out, &["run(a: number, b?: string): void;", "I {\n  run(a: number, b = \"d\") {}", "i.run(1, \"s\");"]);
+    let out = change("a?, b, ...rest").unwrap();
+    has(&out, &["run(a?: number, b?: string, ...rest: number[]): void;"]);
+}
+
 #[test]
 fn a_changed_signature_reaches_callers() {
     let files = [
