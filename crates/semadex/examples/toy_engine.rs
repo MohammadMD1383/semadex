@@ -120,6 +120,9 @@ fn main() {
     while let Some(m) = receive() {
         let p = &m["params"];
         let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_owned();
+        if m["method"] == "textDocument/diagnostic" && !files.0.contains_key(&uri) {
+            files.load(&uri); // one of those it only checks
+        }
         let words = files.words();
         let here = words.iter().find(|w| w.uri == uri && json!(w.line) == p["position"]["line"]);
         let named = |declares: bool| words.iter().filter(move |w| here.is_some_and(|h| h.name == w.name) && w.declares == declares);

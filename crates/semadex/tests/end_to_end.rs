@@ -544,6 +544,21 @@ fn shared_extensions_need_a_root() {
 }
 
 #[test]
+fn some_files_are_only_checked() {
+    let p = with_two_languages();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replacen("roots =", "checks = [\"raw\"]\nroots =", 1)).unwrap();
+    p.write("e.raw", "use nowhere\n");
+    for args in [&["check", "e.raw"][..], &["check", "--all"], &["check", "."]] {
+        assert!(p.run(args).1.contains("e.raw:1:5: error: `nowhere` is not declared"), "{args:?}: {:?}", p.run(args));
+    }
+    assert!(p.run(&["outline", "e.raw"]).2.contains("no installed plugin handles e.raw"));
+    std::fs::remove_file(p.root.join("toy.root")).unwrap();
+    assert!(!p.run(&["check", "--all"]).1.contains("e.raw"));
+}
+
+#[test]
 fn two_languages_see_each_other() {
     let p = with_two_languages();
     assert!(p.ok(&["check", "d.toy"]).starts_with("0 errors"));

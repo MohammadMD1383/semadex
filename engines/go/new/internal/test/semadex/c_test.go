@@ -117,3 +117,76 @@ func TestC(t *testing.T) {
 		check("num.go:9 could not determine what C.sub refers to")
 	})
 }
+
+// The go command would compile a source like this one each time, so the engine asks the C compiler
+// itself.
+func TestLargeC(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	long := strings.Repeat("// A line that makes this source as large as those of some libraries are.\n", 8000)
+	files := `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- wide.h --
+typedef struct { int x; } point;
+int width(point p);
+-- wide.c --
+#include "wide.h"
+#ifdef WIDE
+int width(point p) { return p.x + WIDE; }
+#endif
+` + long + `
+-- wide.go --
+package m
+
+// #cgo CFLAGS: -DWIDE=2
+// #include "wide.h"
+import "C"
+
+func Width() int { return int(C.width(C.point{x: 1})) }
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		check := func(want string) {
+			t.Helper()
+			report, err := env.Editor.Server.DiagnosticWorkspace(env.Ctx, &protocol.WorkspaceDiagnosticParams{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			seen := false
+			for _, item := range report.Items {
+				if full, ok := item.Value.(protocol.WorkspaceFullDocumentDiagnosticReport); ok {
+					name := env.Sandbox.Workdir.URIToPath(full.URI)
+					seen = seen || name == "wide.c"
+					for _, d := range full.Items {
+						got = append(got, fmt.Sprintf("%s:%d", name, d.Range.Start.Line+1))
+					}
+				}
+			}
+			if !seen || strings.Join(got, " ") != want {
+				t.Errorf("got %q, want %q; wide.c checked: %v", got, want, seen)
+			}
+		}
+		write := func(name, old, new string) {
+			t.Helper()
+			uri := env.Sandbox.Workdir.URI(name)
+			text, err := os.ReadFile(uri.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(uri.Path(), []byte(strings.Replace(string(text), old, new, 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			env.Editor.Server.DidChangeWatchedFiles(env.Ctx, &protocol.DidChangeWatchedFilesParams{Changes: []protocol.FileEvent{{URI: uri, Type: protocol.Changed}}})
+		}
+		check("")
+		write("wide.c", "p.x + WIDE", "p.y + WIDE")
+		check("wide.c:3")
+		check("wide.c:3") // remembered
+		write("wide.h", "int x;", "int x, y;")
+		check("")
+	})
+}

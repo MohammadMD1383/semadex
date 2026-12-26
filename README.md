@@ -323,7 +323,8 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   the others use of each other gets the right qualifier. That needs exported names and no import cycle,
   otherwise it says which name is in the way. Moving between modules is refused.
 - With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
-  place in the comment above `import "C"` or in the C file.
+  place in the comment above `import "C"` or in the C file. A tag that asks for a C library you don't
+  have is no error.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
@@ -339,16 +340,18 @@ Known gaps:
 
 - In files that need C for another system, what depends on C names is not checked. In those that merely
   say which systems they are not for, missing names are not reported, since that may be on purpose.
-- Changing a signature refuses where it can't be sure, for example when the result is used inside a
-  larger expression. The message names the place.
+- Changing a signature refuses where it can't be sure, for example when a call whose results change is
+  on the right of `&&` or in the condition of a loop. The message names the place.
+- Moving code to another module adds the libraries it needs to `go.mod`. With a `go.work` file, lines
+  for your own modules are not added, because they find each other without.
 - The debugger runs `go test` of one package, `go run`, and programs that are built already, and
   attaches to running ones. Those are usually optimized, so some variables are missing; build with
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   On macOS it needs Xcode's command line tools, and the system may ask for a password until
   `sudo DevToolsSecurity -enable` has allowed debugging.
-  `eval` can call only functions that the program uses itself, and not on values that live on the
-  stack.
-- Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
+  `eval` can call only functions that the program uses itself, and not those that may keep a pointer
+  to a value on the stack. It says so then.
+- Names of C code are not renamed.
 - Names that Go declares are renamed in assembly too, for all processors. Changing the signature of a
   function written in assembly is refused, and so is renaming what only assembly knows.
 - Templates are checked only where the code shows how they are loaded, so not behind the loaders of web

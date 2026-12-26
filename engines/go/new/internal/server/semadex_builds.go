@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -412,10 +413,24 @@ func withoutUnknownC(ctx context.Context, snapshot *cache.Snapshot, mp *metadata
 		return ds
 	}
 	library := mp != nil && snapshot.SemadexLacksC(ctx, mp)
-	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
-		return library && missing(d) || strings.Contains(d.Message, "invalid type") || strings.Contains(d.Message, "build constraints exclude all Go files")
+	failed := mp != nil && cache.SemadexCFailed(mp)
+	ds = slices.Clone(ds)
+	for i, d := range ds {
+		// Build tags often ask for a C library that only some have installed.
+		if d.Source == cache.ListError && notInstalled.MatchString(d.Message) {
+			here := *d
+			here.Severity = protocol.SeverityInformation
+			here.Message += "; what depends on it was not checked"
+			ds[i] = &here
+		}
+	}
+	return slices.DeleteFunc(ds, func(d *cache.Diagnostic) bool {
+		return failed && strings.HasPrefix(d.Message, "undefined: C.") || library && missing(d) || strings.Contains(d.Message, "invalid type") || strings.Contains(d.Message, "build constraints exclude all Go files")
 	})
 }
+
+// What gcc, clang and pkg-config say of a library that is not there.
+var notInstalled = regexp.MustCompile(`No such file or directory|file not found|pkg-config|cannot find -l`)
 
 // declaredInGo turns a rename that starts in an assembly file into one of the Go declaration.
 func declaredInGo(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, at protocol.TextDocumentPositionParams) (file.Handle, protocol.TextDocumentPositionParams, error) {

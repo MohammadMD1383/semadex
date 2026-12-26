@@ -46,6 +46,7 @@ watch = ["go.sum", "*.tmpl"]              # further files the engine must hear a
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
 shared = ["html"]                         # extensions in `languages` that count only below one of `roots`
+checks = ["c", "h"]                       # other files below a root in which `check` finds errors, and nothing more
 check = "complete"                        # default "certain", see Diagnostics
 load-timeout = 300                        # seconds
 ignore-progress = ["some-token"]          # progress that doesn't mean "busy"
