@@ -473,7 +473,7 @@ impl Adapter {
         let pid = self.guest.expect("asked before").0;
         let (url, opened) = running::inspector(pid)?;
         self.guest = Some((pid, opened));
-        let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let words = running::started(pid).0;
         let argv: Vec<String> = words.split(|b| *b == 0).skip(1).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
         self.attach(&json!({"url": url, "browser": url.contains("/devtools/browser/"), "pid": pid, "argv": argv}));
         if self.processes.is_empty() { Err(format!("the inspector of process {pid} does not answer")) } else { Ok(()) }

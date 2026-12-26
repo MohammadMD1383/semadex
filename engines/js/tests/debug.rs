@@ -294,7 +294,9 @@ fn bun_is_debugged() {
 
 #[test]
 fn a_page_is_debugged() {
-    if !has("google-chrome") && !Path::new("/opt/pw-browsers/chromium").exists() {
+    // An application there, which is not in PATH.
+    let mac = cfg!(target_os = "macos");
+    if !mac && !Path::new("/opt/pw-browsers/chromium").exists() && !has("google-chrome") {
         return;
     }
     let page = "<button id=b>More</button>\n<script src=built/app.js></script>\n<script>\n  add(2);\n</script>\n";
@@ -303,7 +305,7 @@ fn a_page_is_debugged() {
     let source = "let count: number = 0;\nfunction add(n: number) {\n  count += n;\n  console.log('now', { count });\n}\ndocument.querySelector('#b').onclick = () => add(1);\n";
     let map = json!({"version": 3, "sources": ["../app.ts"], "sourcesContent": [source], "names": [], "mappings": ";AAAA;AACA;EACE;EACA;AACF;AACA"});
     let mut a = Adapter::on(&[("index.html", page), ("built/app.js", built), ("built/app.js.map", &map.to_string()), ("app.ts", source)]);
-    let browser = if Path::new("/opt/pw-browsers/chromium").exists() { "/opt/pw-browsers/chromium" } else { "google-chrome" };
+    let browser = if Path::new("/opt/pw-browsers/chromium").exists() { "/opt/pw-browsers/chromium" } else if mac { "browser" } else { "google-chrome" };
     a.run(&[browser, "index.html"], "app.ts", json!([{"line": 3}]));
     let (stop, _) = a.next();
     assert_eq!(a.place(&stop), ("add app.ts:3".into(), json!({"n": "2"})));

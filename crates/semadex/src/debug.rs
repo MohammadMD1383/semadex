@@ -411,7 +411,11 @@ fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint]) -> Result<&'a Deb
 
 /// What a process was started with, where the system tells.
 fn started_with(pid: u64) -> String {
-    let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let words = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_else(|_| {
+        // Systems without /proc.
+        let ps = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output();
+        ps.map(|o| o.stdout.trim_ascii().to_owned()).unwrap_or_default()
+    });
     let words = String::from_utf8_lossy(&words).trim_end_matches('\0').replace('\0', " ");
     if words.is_empty() { format!("process {pid}") } else { format!("process {pid}: {}", short(&words)) }
 }

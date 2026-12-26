@@ -1,30 +1,8 @@
 //! What engines need of the machine's memory, and what to do when it is too much.
 
-use std::path::Path;
-
-fn read(path: impl AsRef<Path>) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
-}
-
-/// `1234 kB` after a label, in MB.
-fn field(text: &str, label: &str) -> Option<u64> {
-    let kb: u64 = text.lines().find_map(|l| l.strip_prefix(label))?.trim().split(' ').next()?.parse().ok()?;
-    Some(kb / 1024)
-}
-
 /// Memory of a process and everything it started, in MB.
 pub fn of_tree(pid: u32) -> u64 {
-    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let stat = read(e.path().join("stat"));
-            // The name in the middle can hold spaces and parentheses.
-            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
-            Some((e.file_name().to_str()?.parse().ok()?, parent))
-        })
-        .collect();
+    let parents = system::parents();
     let mut tree = vec![pid];
     let mut i = 0;
     while i < tree.len() {
@@ -37,8 +15,88 @@ pub fn of_tree(pid: u32) -> u64 {
 
 /// Without the files a process has mapped: the system takes those back when it needs to.
 pub fn of(pid: u32) -> u64 {
-    let status = read(format!("/proc/{pid}/status"));
-    field(&status, "RssAnon:").unwrap_or(0) + field(&status, "RssShmem:").unwrap_or(0)
+    system::of(pid).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "macos"))]
+mod system {
+    use std::path::Path;
+
+    fn read(path: impl AsRef<Path>) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// `1234 kB` after a label, in MB.
+    fn field(text: &str, label: &str) -> Option<u64> {
+        let kb: u64 = text.lines().find_map(|l| l.strip_prefix(label))?.trim().split(' ').next()?.parse().ok()?;
+        Some(kb / 1024)
+    }
+
+    /// Every process, with the one that started it.
+    pub fn parents() -> Vec<(u32, u32)> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let stat = read(e.path().join("stat"));
+                // The name in the middle can hold spaces and parentheses.
+                let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+                Some((e.file_name().to_str()?.parse().ok()?, parent))
+            })
+            .collect()
+    }
+
+    pub fn of(pid: u32) -> Option<u64> {
+        let status = read(format!("/proc/{pid}/status"));
+        Some(field(&status, "RssAnon:")? + field(&status, "RssShmem:").unwrap_or(0))
+    }
+
+    /// Of the machine, or of the container where that has less.
+    pub fn all() -> Option<u64> {
+        let container = read("/sys/fs/cgroup/memory.max").trim().parse::<u64>().map_or(u64::MAX, |b| b >> 20);
+        Some(field(&read("/proc/meminfo"), "MemTotal:")?.min(container))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use std::mem::{size_of, zeroed};
+
+    pub fn parents() -> Vec<(u32, u32)> {
+        // Some more than there are now, for those that start in between.
+        // SAFETY: without a buffer it only counts.
+        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize + 64;
+        let mut pids = vec![0i32; n];
+        // SAFETY: the buffer is as large as said.
+        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (n * size_of::<i32>()) as i32) }.max(0) as usize;
+        pids.truncate(n);
+        let parent = |pid: i32| {
+            // SAFETY: plain numbers, for which zeros are good, and a buffer as large as said.
+            unsafe {
+                let mut i: libc::proc_bsdinfo = zeroed();
+                let size = size_of::<libc::proc_bsdinfo>() as i32;
+                (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut i).cast(), size) == size).then_some(i.pbi_ppid)
+            }
+        };
+        pids.iter().filter_map(|p| Some((*p as u32, parent(*p)?))).collect()
+    }
+
+    /// What Activity Monitor shows as its memory.
+    pub fn of(pid: u32) -> Option<u64> {
+        // SAFETY: the structure is the one that this version of the call fills.
+        unsafe {
+            let mut i: libc::rusage_info_v2 = zeroed();
+            (libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V2, (&raw mut i).cast()) == 0).then_some(i.ri_phys_footprint >> 20)
+        }
+    }
+
+    pub fn all() -> Option<u64> {
+        let (mut bytes, mut size) = (0u64, size_of::<u64>());
+        // SAFETY: the value has eight bytes, and there is room for them.
+        let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut size, std::ptr::null_mut(), 0) };
+        (r == 0).then_some(bytes >> 20)
+    }
 }
 
 /// What the engines of one project may use together, in MB: `SEMADEX_MEMORY_MB`, else half of the
@@ -47,9 +105,7 @@ pub fn limit() -> u64 {
     if let Some(mb) = std::env::var("SEMADEX_MEMORY_MB").ok().and_then(|v| v.parse().ok()) {
         return mb;
     }
-    let machine = field(&read("/proc/meminfo"), "MemTotal:").unwrap_or(8192);
-    let container = read("/sys/fs/cgroup/memory.max").trim().parse::<u64>().map_or(u64::MAX, |b| b >> 20);
-    (machine.min(container) / 2).max(1024)
+    (system::all().unwrap_or(8192) / 2).max(1024)
 }
 
 /// An engine, for the choice of the one to stop.
@@ -88,6 +144,8 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         assert!(of(me) >= 8);
         assert!(of_tree(me) >= of(me));
+        assert!(system::parents().contains(&(child.id(), me)));
+        assert!(system::all() > Some(256));
         drop(mine);
         child.kill().unwrap();
         child.wait().unwrap();

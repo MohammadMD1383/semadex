@@ -16,7 +16,9 @@ if ! grep " [ *]$name\$" "$work/SHA256SUMS" > "$work/sum"; then
     exit 1
 fi
 curl -fsSL "$base/$name" -o "$work/$name"
-(cd "$work" && sha256sum -c sum > /dev/null)
+sum=sha256sum
+command -v $sum > /dev/null || sum='shasum -a 256' # macOS
+(cd "$work" && $sum -c sum > /dev/null)
 tar -xzf "$work/$name" -C "$work"
 mkdir -p "$bin"
 install -m 755 "$work/semadex" "$bin/semadex"

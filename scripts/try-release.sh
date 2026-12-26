@@ -1,45 +1,34 @@
 #!/bin/sh
-# Installs everything from the packages in a folder, as a user would, and lets each language find one error:
+# Installs what is in a folder of downloads (./dist) as a user would, away from this checkout, and
+# asks every plugin named for the mistake in a small project. CI runs it on every system.
 #
-#   scripts/try-release.sh dist
+#   scripts/try-release.sh dist jvm js
 set -eu
 dist=$(cd "$1" && pwd)
-here=$(cd "$(dirname "$0")/.." && pwd)
+shift
 work=$(mktemp -d)
-python3 -m http.server 8931 --bind 127.0.0.1 --directory "$dist" 2> /dev/null &
-server=$!
-trap 'kill $server; "$work/bin/semadex" stop > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
-until python3 -c 'import socket; socket.create_connection(("127.0.0.1", 8931))' 2> /dev/null; do sleep 0.2; done
-
-export XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
-export SEMADEX_PLUGINS_URL=http://127.0.0.1:8931 SEMADEX_BIN="$work/bin" no_proxy=127.0.0.1
-mkdir -p "$work/project/src/main/kotlin" "$work/project/src/main/java" "$work/project/src/bin"
+trap '"$work/bin/semadex" stop > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+export SEMADEX_PLUGINS_URL="file://$dist" SEMADEX_BIN="$work/bin" XDG_DATA_HOME="$work/data"
+sh "$dist/install.sh" "$@"
+mkdir "$work/project"
 cd "$work/project"
-plugins=$(for p in $(ls "$here/plugins"); do [ ! -f "$dist/semadex-plugin-$p-$(uname -m)-linux.tar.gz" ] || echo "$p"; done)
-# shellcheck disable=SC2086
-sh "$here/scripts/install.sh" $plugins
-
-echo 'class A { int a = "x"; }' > src/main/java/A.java
-echo 'class B { val b: C = B() }; class C' > src/main/kotlin/B.kt
-echo 'export const c: number = "x"' > c.ts
-echo '<?php function d(): int { return new DateTime(); }' > d.php
-printf 'module e\n\ngo 1.21\n' > go.mod
-printf 'package main\n\nvar e int = "x"\n\nfunc main() {}\n' > e.go
-printf '[package]\nname = "f"\nversion = "1.0.0"\nedition = "2021"\n' > Cargo.toml
-echo 'fn main() { let _f: i32 = "x"; }' > src/main.rs
-found=$("$work/bin/semadex" check --all --severity error) || true
-echo "$found"
-for p in $plugins; do
-    case $p in
-        jvm) files="A.java B.kt" ;;
-        js) files=c.ts ;;
-        php) files=d.php ;;
-        go) files=e.go ;;
-        rust) files=main.rs ;;
-        *) echo "no example for $p"; exit 1 ;;
+failed=
+for plugin; do
+    case $plugin in
+        js) file=a.ts; echo '{}' > tsconfig.json; echo 'export const wrong: number = "text";' > $file ;;
+        php) file=a.php; printf '<?php\nfunction f(int $n): int { return $n; }\nf();\n' > $file ;;
+        go) file=a.go; echo 'module example.com/a' > go.mod; printf 'package a\n\nvar wrong int = "text"\n' > $file ;;
+        jvm) file=A.java; echo 'class A { int wrong = "text"; }' > $file ;;
+        rust)
+            file=src/lib.rs
+            mkdir src
+            printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2024"\n' > Cargo.toml
+            echo 'pub static WRONG: u32 = "text";' > $file
+            ;;
     esac
-    for f in $files; do
-        echo "$found" | grep -q "$f:.*error" || { echo "no error found in $f"; exit 1; }
-    done
+    echo "== $plugin"
+    out=$("$SEMADEX_BIN/semadex" check "$file" 2>&1) || true
+    echo "$out"
+    case $out in *"$file:"*error*) ;; *) failed="$failed $plugin" ;; esac
 done
-echo "all of these work: $plugins"
+[ -z "$failed" ] || { echo "not found by:$failed" >&2; exit 1; }

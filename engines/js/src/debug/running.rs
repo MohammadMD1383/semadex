@@ -19,7 +19,7 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
     // The program's own servers are not to get a request from us.
     let asked = started_with_inspector(pid);
     let listening = || ports(pid).into_iter().filter(|p| asked || *p == PORT).find_map(address);
-    if has(&started(pid, "cmdline"), b"--remote-debugging-port") {
+    if has(&started(pid).0, b"--remote-debugging-port") {
         let url = ports(pid).into_iter().find_map(|p| ask(p, "/json/version").map(|v| (p, v))).and_then(|(p, v)| here(p, &v, 3));
         return url.map(|u| (u, false)).ok_or_else(|| format!("browser {pid} does not answer at its debugging port; it is the first process of the browser that listens there"));
     }
@@ -59,17 +59,54 @@ fn expects_signal(pid: i32) -> bool {
         let mask = s.lines().find_map(|l| l.strip_prefix("SigCgt:"))?;
         u64::from_str_radix(mask.trim(), 16).ok()
     });
-    is_node(pid) && caught.is_none_or(|m| m & (1 << (libc::SIGUSR1 - 1)) != 0)
+    let refuses = || asked_for(pid, b"--disable-sigusr1");
+    is_node(pid) && caught.map_or_else(|| !refuses(), |m| m & (1 << (libc::SIGUSR1 - 1)) != 0)
 }
 
 /// Whether `--inspect`, which can name any port, is among its arguments or in NODE_OPTIONS.
 fn started_with_inspector(pid: i32) -> bool {
-    let asks = |b: &[u8]| has(b, b"--inspect");
-    asks(&started(pid, "cmdline")) || started(pid, "environ").split(|b| *b == 0).any(|v| v.starts_with(b"NODE_OPTIONS=") && asks(v))
+    asked_for(pid, b"--inspect")
 }
 
-fn started(pid: i32, with: &str) -> Vec<u8> {
-    std::fs::read(format!("/proc/{pid}/{with}")).unwrap_or_default()
+fn asked_for(pid: i32, option: &[u8]) -> bool {
+    let (arguments, environment) = started(pid);
+    has(&arguments, option) || environment.split(|b| *b == 0).any(|v| v.starts_with(b"NODE_OPTIONS=") && has(v, option))
+}
+
+/// The arguments, with the program first, and the environment of a process, each ended by a zero.
+#[cfg(not(target_os = "macos"))]
+pub fn started(pid: i32) -> (Vec<u8>, Vec<u8>) {
+    let read = |with: &str| std::fs::read(format!("/proc/{pid}/{with}")).unwrap_or_default();
+    (read("cmdline"), read("environ"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn started(pid: i32) -> (Vec<u8>, Vec<u8>) {
+    let mut all = vec![0u8; 1 << 20];
+    let (mut size, mut name) = (all.len(), [libc::CTL_KERN, libc::KERN_PROCARGS2, pid]);
+    // SAFETY: the name has three parts, and the buffer is as large as said.
+    let r = unsafe { libc::sysctl(name.as_mut_ptr(), 3, all.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    all.truncate(if r == 0 { size } else { 0 });
+    split(&all).unwrap_or_default()
+}
+
+/// How many arguments, the path of the program, zeros, the arguments, the environment.
+#[cfg(any(target_os = "macos", test))]
+fn split(all: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (count, rest) = all.split_first_chunk::<4>()?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
+    let mut ends = rest.iter().enumerate().filter(|(_, b)| **b == 0).map(|(i, _)| i + 1);
+    let end = ends.nth((u32::from_ne_bytes(*count) as usize).checked_sub(1)?)?;
+    Some((rest[..end].to_vec(), rest[end..].to_vec()))
+}
+
+#[test]
+fn arguments_and_environment_are_told_apart() {
+    let mut all = 2u32.to_ne_bytes().to_vec();
+    all.extend(b"/bin/node\0\0\0node\0a.js\0NODE_OPTIONS=--inspect\0HOME=/\0");
+    assert_eq!(split(&all), Some((b"node\0a.js\0".to_vec(), b"NODE_OPTIONS=--inspect\0HOME=/\0".to_vec())));
+    assert_eq!(split(b""), None);
 }
 
 fn has(all: &[u8], part: &[u8]) -> bool {
@@ -79,9 +116,10 @@ fn has(all: &[u8], part: &[u8]) -> bool {
 /// The TCP ports a process listens on.
 fn ports(pid: i32) -> Vec<u16> {
     let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { 
-        // Without /proc, whether anything answers at Node's port has to do.
-        let there = is_node(pid) && TcpStream::connect(("127.0.0.1", PORT)).is_ok();
-        return if there { vec![PORT] } else { Vec::new() };
+        // `n127.0.0.1:9229` and `n*:80`, one for each socket.
+        let o = std::process::Command::new("lsof").args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid.to_string()]).output();
+        let text = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        return text.lines().filter_map(|l| l.strip_prefix('n')?.rsplit(':').next()?.parse().ok()).collect();
     };
     let links = open.flatten().filter_map(|f| std::fs::read_link(f.path()).ok());
     let sockets: Vec<String> = links.filter_map(|l| Some(l.to_str()?.strip_prefix("socket:[")?.trim_end_matches(']').to_owned())).collect();

@@ -76,21 +76,34 @@ func attach(ctx context.Context, arguments []byte) (map[string]any, error) {
 	config := map[string]any{
 		"mode": "local", "processId": r.Pid, "hideSystemGoroutines": true, "stackTraceDepth": 200,
 	}
-	// Elsewhere Delve finds the program itself, and says what is wrong with it.
-	if runtime.GOOS == "linux" {
-		b := &build{ctx: ctx, cwd: r.Cwd}
-		path := fmt.Sprintf("/proc/%d/exe", r.Pid)
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("no process %d is running", r.Pid)
-		} else if err != nil {
-			return nil, fmt.Errorf("process %d belongs to someone else: %w", r.Pid, err)
-		}
-		if err := b.inspect(path, fmt.Sprintf("process %d", r.Pid)); err != nil {
-			return nil, err
-		}
-		config["substitutePath"] = b.sources
+	path, err := programOf(ctx, r.Pid)
+	if err != nil {
+		return nil, err
 	}
+	b := &build{ctx: ctx, cwd: r.Cwd}
+	if err := b.inspect(path, fmt.Sprintf("process %d", r.Pid)); err != nil {
+		return nil, err
+	}
+	config["substitutePath"] = b.sources
 	return config, nil
+}
+
+// programOf finds the file that a process runs.
+func programOf(ctx context.Context, pid int) (string, error) {
+	path := fmt.Sprintf("/proc/%d/exe", pid)
+	if runtime.GOOS == "linux" {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("no process %d is running", pid)
+		} else if err != nil {
+			return "", fmt.Errorf("process %d belongs to someone else: %w", pid, err)
+		}
+		return path, nil
+	}
+	out, err := exec.CommandContext(ctx, "ps", "-o", "comm=", "-p", fmt.Sprint(pid)).Output()
+	if path = strings.TrimSpace(string(out)); err != nil || path == "" {
+		return "", fmt.Errorf("no process %d is running", pid)
+	}
+	return exec.LookPath(path)
 }
 
 // A build turns a command into a program for Delve.

@@ -5,16 +5,28 @@ on:
   pull_request:
 permissions:
   contents: read
+# A new push to a pull request ends the checks of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
 jobs:
   core:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
   js-engine:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
       run:
@@ -27,7 +39,11 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
   go-engine:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -37,7 +53,7 @@ jobs:
       - run: scripts/build-engines.sh go
       - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex ./internal/analysis/unclosed ./internal/server ./internal/golang
         working-directory: engines/go/target/gopls
-      - run: go vet . && go test .
+      - run: go vet . && go test -timeout 4m .
         working-directory: engines/go/debug
-      - run: go vet . && go test .
+      - run: go vet . && go test -timeout 4m .
         working-directory: engines/go/nil
