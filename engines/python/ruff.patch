@@ -1,3 +1,10 @@
+diff --git a/.semadex-stamp b/.semadex-stamp
+new file mode 100644
+index 0000000..58a6989
+--- /dev/null
++++ b/.semadex-stamp
+@@ -0,0 +1 @@
++650cd513d4cb3f50c2694b68a895e2a5e86854f1 1359430272 29116
 diff --git a/crates/ty_ide/src/all_symbols.rs b/crates/ty_ide/src/all_symbols.rs
 index 29cb91a..629f530 100644
 --- a/crates/ty_ide/src/all_symbols.rs
@@ -112,6 +119,27 @@ index 6435c9c..e133a29 100644
          {
              visitor.visit(db, self, type_mapping, map)
          } else {
+diff --git a/crates/ty_python_semantic/src/types/bound_super.rs b/crates/ty_python_semantic/src/types/bound_super.rs
+index 3ff609e..b0e926c 100644
+--- a/crates/ty_python_semantic/src/types/bound_super.rs
++++ b/crates/ty_python_semantic/src/types/bound_super.rs
+@@ -934,6 +934,16 @@ impl<'db> BoundSuperType<'db> {
+         Ok(Self::build_from_owner(db, pivot_class, owner))
+     }
+ 
++    /// The classes that a member is looked up in.
++    pub(super) fn mro_after_pivot(
++        self,
++        db: &'db dyn Db,
++        env: &ProgramEnvironment<'db>,
++    ) -> Vec<ClassBase<'db>> {
++        self.skip_until_after_pivot(db, env, self.owner(db).iter_mro(db, env))
++            .collect()
++    }
++
+     /// Skips elements in the MRO up to and including the pivot class.
+     ///
+     /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
 index 0000000..f58f033
@@ -444,6 +472,49 @@ index 3dc16d4..36c3f51 100644
          if !self.has_decorators(db) {
              return &[];
          }
+diff --git a/crates/ty_python_semantic/src/types/definition_resolution.rs b/crates/ty_python_semantic/src/types/definition_resolution.rs
+index 68b465f..2654453 100644
+--- a/crates/ty_python_semantic/src/types/definition_resolution.rs
++++ b/crates/ty_python_semantic/src/types/definition_resolution.rs
+@@ -383,8 +383,14 @@ pub(crate) fn definitions_for_attribute<'db>(
+             continue;
+         }
+ 
+-        // Prevent lookup on BoundSuper proxy object
+-        if matches!(ty, Type::BoundSuper(_)) {
++        // `super().name` is looked up in the classes that follow the one where it stands.
++        if let Type::BoundSuper(bound_super) = ty {
++            resolved.extend(definitions_for_attribute_in_mro(
++                db,
++                env,
++                bound_super.mro_after_pivot(db, env),
++                name_str,
++            ));
+             continue;
+         }
+ 
+@@ -448,10 +454,19 @@ fn definitions_for_attribute_in_class_hierarchy<'db>(
+     env: &ProgramEnvironment<'db>,
+     class_literal: &ClassLiteral<'db>,
+     attribute_name: &str,
++) -> Vec<ResolvedDefinition<'db>> {
++    definitions_for_attribute_in_mro(db, env, class_literal.iter_mro(db), attribute_name)
++}
++
++fn definitions_for_attribute_in_mro<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    mro: impl IntoIterator<Item = ClassBase<'db>>,
++    attribute_name: &str,
+ ) -> Vec<ResolvedDefinition<'db>> {
+     let mut resolved = Vec::new();
+-    'scopes: for ancestor in class_literal
+-        .iter_mro(db)
++    'scopes: for ancestor in mro
++        .into_iter()
+         .filter_map(ClassBase::into_class)
+         .filter_map(|cls: ClassType<'db>| cls.static_class_literal(db))
+     {
 diff --git a/crates/ty_python_semantic/src/types/infer.rs b/crates/ty_python_semantic/src/types/infer.rs
 index f50b940..6e90fc6 100644
 --- a/crates/ty_python_semantic/src/types/infer.rs

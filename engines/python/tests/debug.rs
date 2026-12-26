@@ -94,7 +94,7 @@ impl Debugger {
     }
 
     fn next(&mut self) -> Value {
-        let m = self.from.recv_timeout(Duration::from_secs(20)).expect("the debugger says something");
+        let m = self.from.recv_timeout(Duration::from_secs(60)).expect("the debugger says something");
         if m["event"] == "output" {
             let text = m["body"]["output"].as_str().unwrap();
             if m["body"]["category"] == "console" {

@@ -488,7 +488,9 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
   `requirements.txt` lists are warnings.
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
-- `rename` changes every use. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
+- `rename` changes every use, with the methods that override or are overridden, pytest fixtures, `getattr(x, "name")`,
+  `patch("package.module.name")`, `__all__` and docstrings. It is refused where the new name is taken or would mean something else, and
+  tells the places that it left alone because the type there is unknown. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
   names in strings and settings that lead to them. A move after which some module couldn't be imported any more, because of a
   circular import, is refused with the line that would fail.
 - `fixes` on a name or a selection refactors: move functions, classes and variables to another module, change a signature with its

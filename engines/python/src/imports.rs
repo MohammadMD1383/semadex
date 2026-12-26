@@ -54,7 +54,8 @@ impl<'db> Source<'db> {
     /// `path:line` for a message.
     pub fn place(&self, at: TextSize) -> String {
         let line = self.text.as_str()[..at.to_usize()].matches('\n').count() + 1;
-        format!("{}:{line}", crate::text::disk_path(self.db, self.file).map_or("", |p| p.as_str()))
+        let path = crate::text::disk_path(self.db, self.file).map_or("", |p| p.strip_prefix(ty_project::Db::project(self.db).root(self.db)).unwrap_or(p).as_str());
+        format!("{path}:{line}")
     }
 
     pub fn line_start(&self, at: TextSize) -> TextSize {

@@ -10,7 +10,7 @@ use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_body};
 use crate::text;
-use ruff_python_ast::{AnyNodeRef, Expr, PythonVersion, Stmt};
+use ruff_python_ast::{self as ast, AnyNodeRef, Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::Module;
@@ -475,6 +475,17 @@ fn subclasses<'db>(db: &'db dyn Db, word: Word<'db>) -> Vec<(Name, Vec<Name>)> {
     out
 }
 
+/// Classes of the project that name this one as a base, whatever it is called there.
+pub fn named_as_base(db: &ProjectDatabase, base: &str) -> Vec<(File, String)> {
+    let mut out = Vec::new();
+    for f in &db.project().files(db) {
+        let names = names(db, db.program_file(f));
+        let is_it = |b: &Name| b == base || names.aliases.iter().any(|(alias, of)| alias == b && of == base);
+        out.extend(names.classes_with_bases.iter().filter(|(_, bases)| bases.iter().any(is_it)).map(|(class, _)| (f, class.to_string())));
+    }
+    out
+}
+
 /// Whether the project has more than one function of this name.
 #[salsa::tracked]
 fn is_defined_more_than_once<'db>(db: &'db dyn Db, word: Word<'db>) -> bool {
@@ -499,6 +510,8 @@ struct Names {
     /// Classes that others have as a base.
     bases: FxHashSet<Name>,
     classes_with_bases: Vec<(Name, Vec<Name>)>,
+    /// `import a as b` and `b = a`: first `b`, then `a`.
+    aliases: Vec<(Name, Name)>,
     /// Methods, one entry for each time they are defined.
     functions: Vec<Name>,
     classes: usize,
@@ -530,6 +543,14 @@ impl<'a> SourceOrderVisitor<'a> for Names {
                         Stmt::ClassDef(c) => _ = self.attributes.insert(c.name.id.clone()),
                         _ => {}
                     }
+                }
+            }
+            AnyNodeRef::Alias(a) => self.aliases.extend(a.asname.as_ref().map(|n| (n.id.clone(), a.name.id.clone()))),
+            AnyNodeRef::StmtAssign(a) => {
+                if let ([Expr::Name(n)], Expr::Name(ast::ExprName { id: of, .. }) | Expr::Attribute(ast::ExprAttribute { attr: ast::Identifier { id: of, .. }, .. })) = (a.targets.as_slice(), &*a.value)
+                    && of.starts_with(char::is_uppercase)
+                {
+                    self.aliases.push((n.id.clone(), of.clone()));
                 }
             }
             AnyNodeRef::ExprAttribute(a) if !a.ctx.is_load() => _ = self.attributes.insert(a.attr.id.clone()),

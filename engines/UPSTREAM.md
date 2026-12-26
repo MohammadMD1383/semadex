@@ -281,6 +281,8 @@ fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it
   what is certain to fail (`python/src/certain.rs`).
 - `ty_python_semantic/src/types.rs` and `types/infer.rs`: a union that contains itself, such as a type for JSON, no longer takes
   exponential time, and gives up after 50 rounds. Without this, ty never finished on SQLAlchemy.
+- `ty_python_semantic/src/types/definition_resolution.rs` and `bound_super.rs`: `super().name` leads to the member of the class that follows,
+  so that usages and renames find it.
 - `ty_project/src/metadata/options.rs`: folders with packages can be named in `SEMADEX_SOURCE_ROOTS`.
 - `ty_ide`: some functions are public, and a symbol tells where its name is.
 

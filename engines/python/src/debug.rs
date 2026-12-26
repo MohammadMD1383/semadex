@@ -37,6 +37,8 @@ enum Event {
     Exited(Option<i64>),
     /// What debugpy said when it could not get into a program that runs already.
     NotAttached(String),
+    /// What the system's debugger printed. Whether it worked shows when the program connects.
+    AttachSaid(String),
 }
 
 struct Breakpoint {
@@ -208,9 +210,13 @@ impl Adapter {
 
     fn serve(&mut self, events: &Receiver<Event>) {
         let mut attached_by = None;
+        let mut said = String::new();
         loop {
             let e = match attached_by {
-                Some(end) => events.recv_timeout(Instant::saturating_duration_since(&end, Instant::now())).unwrap_or(Event::NotAttached("the program doesn't answer; it may be busy in code that isn't Python".into())),
+                Some(end) => events.recv_timeout(Instant::saturating_duration_since(&end, Instant::now())).unwrap_or_else(|_| {
+                    let more = if said.is_empty() { String::new() } else { format!(". The debugger said:\n{said}") };
+                    Event::NotAttached(format!("the program doesn't answer; it may be busy in code that isn't Python{more}"))
+                }),
                 None => match events.recv() {
                     Ok(e) => e,
                     Err(_) => return,
@@ -246,6 +252,7 @@ impl Adapter {
                     self.event("terminated", json!({}));
                     return;
                 }
+                Event::AttachSaid(text) => said = text,
                 Event::NotAttached(why) => {
                     if let Some(request) = self.start.take() {
                         self.answer(&request, Err(why));
@@ -504,7 +511,12 @@ impl Adapter {
                 child.wait_with_output()
             });
             let why = match said {
-                Ok(o) if o.status.success() => return,
+                Ok(o) if o.status.success() => {
+                    let lines = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+                    let errors: Vec<&str> = lines.lines().filter(|l| l.contains("error:") || l.contains("Error")).collect();
+                    let _ = to.send(Event::AttachSaid(errors.join("\n")));
+                    return;
+                }
                 Ok(o) => {
                     let said = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
                     let refused = ["ptrace: Operation not permitted", "PermissionError", "Could not attach"].iter().any(|w| said.contains(w));

@@ -23,6 +23,7 @@ mod members;
 mod moving;
 mod profile;
 mod relocate;
+mod rename;
 mod run;
 mod scopes;
 mod signature;
@@ -58,6 +59,7 @@ const HANDLED: &[&str] = &[
     "textDocument/codeAction",
     "codeAction/resolve",
     "textDocument/formatting",
+    "textDocument/rename",
     "textDocument/completion",
     "textDocument/hover",
     "textDocument/implementation",
@@ -117,6 +119,13 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         "textDocument/hover" => asks::about(db, file, at()),
         "textDocument/implementation" => asks::implementations(db, file, at()),
         "typeHierarchy/supertypes" => asks::supertypes(db, file, text::offset(db, file, &params["item"]["selectionRange"]["start"])),
+        "textDocument/rename" => {
+            let (change, note) = salsa::attach(db, || rename::done(db, file, at(), params["newName"].as_str().unwrap_or(""))).map_err(refuse)?;
+            if let Some(note) = note {
+                context.notify("semadex/note", json!({"message": note}));
+            }
+            change.into_edit(db)
+        }
         "textDocument/formatting" => text::replace_all(db, file, &lint::format(db, file).map_err(refuse)?),
         _ => return Err(refuse(format!("{method} is not known"))),
     })

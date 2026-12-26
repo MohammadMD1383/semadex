@@ -356,7 +356,7 @@ pub fn family(db: &ProjectDatabase, s: &Source, f: &Found) -> Result<Family, Str
     let name = f.function.name.as_str();
     let start = Place { file: s.file, name: class.name.range() };
     let item = |i: ty_ide::TypeHierarchyItem| Place { file: i.file, name: i.selection_range };
-    let below = |c: &Place| -> Vec<Place> { ty_ide::type_hierarchy_subtypes(db, db.program_file(c.file), c.name.start()).into_iter().map(item).collect() };
+    let below = |c: &Place| -> Vec<Place> { crate::members::below(db, c).into_iter().map(|(_, p)| p).collect() };
     let is_ours = |c: &Place| text::disk_path(db, c.file).is_some_and(|p| p.extension() == Some("py")) && is_of_project(db, c.file);
     if name == "__init__" {
         let mut built = vec![start.clone()];
@@ -652,7 +652,8 @@ fn call_at(s: &Source, range: TextRange, plan: &Plan, builds: bool, is_easy: boo
             // A class has many uses that make no object.
             let is_handed_on = match parent {
                 Some(AnyNodeRef::Keyword(k)) => k.value.range() == own.range(),
-                Some(AnyNodeRef::Decorator(_)) => true,
+                Some(AnyNodeRef::Decorator(_) | AnyNodeRef::StmtReturn(_) | AnyNodeRef::StmtAssign(_)) => true,
+                Some(AnyNodeRef::StmtAnnAssign(a)) => a.value.as_ref().is_some_and(|v| v.range() == own.range()),
                 Some(AnyNodeRef::Arguments(_)) => match around.next() {
                     Some(AnyNodeRef::ExprCall(c)) => {
                         let f = s.str(c.func.range());
@@ -924,7 +925,14 @@ fn rewrite_definition(s: &Source, f: &Found, plan: &Plan, result: Option<&String
     Ok(edits)
 }
 
-/// `x.name(…)` where nothing tells what `x` is.
+pub fn is_fixture(f: &ast::StmtFunctionDef) -> bool {
+    f.decorator_list.iter().any(|d| {
+        let e = if let Expr::Call(c) = &d.expression { &c.func } else { &d.expression };
+        matches!(e, Expr::Name(n) if n.id.ends_with("fixture")) || matches!(e, Expr::Attribute(a) if a.attr.ends_with("fixture"))
+    })
+}
+
+/// `x.name` where nothing tells what `x` is, or where it has no such member.
 pub fn unknown_receivers(db: &ProjectDatabase, name: &str, known: &FxHashSet<(File, TextRange)>) -> Vec<String> {
     struct Finder<'a, 's, 'db> {
         s: &'s Source<'db>,
@@ -935,7 +943,7 @@ pub fn unknown_receivers(db: &ProjectDatabase, name: &str, known: &FxHashSet<(Fi
         fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
             if let AnyNodeRef::ExprAttribute(a) = node
                 && a.attr.as_str() == self.name
-                && a.value.inferred_type(&self.s.model).is_none_or(|t| matches!(t, Type::Dynamic(_)))
+                && [a.value.inferred_type(&self.s.model), a.inferred_type(&self.s.model)].iter().any(|t| t.is_none_or(|t| matches!(t, Type::Dynamic(_) | Type::Never)))
             {
                 self.found.push(a.attr.range());
             }

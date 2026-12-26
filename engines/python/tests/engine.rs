@@ -319,6 +319,76 @@ fn members_documentation_and_implementations() {
     assert!(sub[0]["uri"].as_str().unwrap().ends_with("b.py"));
 }
 
+fn renamed(name: &str, files: &[(&str, &str)], to: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let (path, marked) = files.iter().find(|(_, t)| t.contains('|')).unwrap();
+    let mut plain: Vec<(&str, String)> = files.iter().map(|(p, t)| (*p, if p == path { t.replacen('|', "", 1) } else { t.to_string() })).collect();
+    plain.push(("pyproject.toml", PROJECT.to_string()));
+    let mut e = Engine::new(name, &plain.iter().map(|(p, t)| (*p, t.as_str())).collect::<Vec<_>>());
+    let before = &marked[..marked.find('|').unwrap()];
+    let at = json!({"line": before.matches('\n').count(), "character": before.len() - before.rfind('\n').map_or(0, |i| i + 1)});
+    let edit = e.try_ask("textDocument/rename", json!({"textDocument": {"uri": e.uri(path)}, "position": at, "newName": to}))?;
+    Ok(changed(&e, &edit))
+}
+
+#[test]
+fn a_rename_follows_overrides_strings_and_docstrings() {
+    let a = "class A:\n    \"\"\"Has :meth:`go` and `A.go`.\"\"\"\n    def |go(self, size=1): return size\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nclass C(B): ...\n\nclass Mix:\n    def go(self): ...\n\nclass D(Mix, C):\n    go = None\n";
+    let b = "from unittest import mock\nfrom a import A, D\n\nD().go, getattr(A(), \"go\"), getattr(3, \"go\")\nmock.patch(\"a.A.go\"), mock.patch.object(A, \"go\")\n";
+    let now = renamed("n1", &[("a.py", a), ("b.py", b)], "run").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("go", "run"));
+    assert_eq!(now["b.py"], b.replace("go", "run").replace("getattr(3, \"run\")", "getattr(3, \"go\")"));
+    let a = "class A:\n    def go(self, |size=1):\n        \"\"\":param size: the size\"\"\"\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nB().go(size=1)\n";
+    let now = renamed("n2", &[("a.py", a)], "width").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width").replace("the width", "the size"));
+}
+
+#[test]
+fn a_rename_knows_how_fields_are_reached() {
+    let a = "from dataclasses import dataclass, replace\n\n@dataclass\nclass P:\n    |x: int\n\nreplace(P(x=1), x=2)\nmatch P(1):\n    case P(x=1): pass\n";
+    assert_eq!(renamed("n3", &[("a.py", a)], "left").unwrap()["a.py"], a.replace('|', "").replace("x:", "left:").replace("x=", "left="));
+    let a = "import enum\n\nclass E(enum.Enum):\n    |A = 1\n\nE.A, E[\"A\"]\n";
+    assert_eq!(renamed("n4", &[("a.py", a)], "B").unwrap()["a.py"], a.replace('|', "").replace('A', "B"));
+    let a = "class A:\n    __slots__ = __match_args__ = (\"x\",)\n    def __init__(self): self.|x = 1\n";
+    assert_eq!(renamed("n5", &[("a.py", a)], "y").unwrap()["a.py"], a.replace('|', "").replace("\"x\"", "\"y\"").replace(".x", ".y"));
+}
+
+#[test]
+fn a_rename_follows_fixtures() {
+    let c = "import pytest\n\n@pytest.fixture\ndef |client(): return 1\n\n@pytest.fixture\ndef app(client): return client\n";
+    let t = "import pytest\n\ndef test_a(client): assert client\n\n@pytest.mark.usefixtures(\"client\")\ndef test_b(request): request.getfixturevalue(\"client\")\n";
+    let own = "\n@pytest.mark.parametrize(\"client, n\", [(1, 2)])\ndef test_c(client, n): assert client\n";
+    let now = renamed("n6", &[("conftest.py", c), ("test_a.py", &format!("{t}{own}"))], "browser").unwrap();
+    assert_eq!(now["conftest.py"], c.replace('|', "").replace("client", "browser"));
+    assert_eq!(now["test_a.py"], format!("{}{own}", t.replace("client", "browser")));
+    let now = renamed("n7", &[("test_a.py", "import pytest\n\n@pytest.mark.parametrize(\"a, n\", [(1, 2)])\ndef test_c(a, |n): assert n\n")], "m").unwrap();
+    assert_eq!(now["test_a.py"], "import pytest\n\n@pytest.mark.parametrize(\"a, m\", [(1, 2)])\ndef test_c(a, m): assert m\n");
+}
+
+#[test]
+fn a_rename_follows_exports_and_stubs() {
+    let files = [("a.py", "def |f(): ...\n"), ("p/__init__.py", "from a import f as f, f as k\n"), ("p/b.py", "from . import f\nimport p\nf(), p.f(), p.k()\n")];
+    let now = renamed("n8", &files, "g").unwrap();
+    assert_eq!(now["p/__init__.py"], "from a import g as g, g as k\n");
+    assert_eq!(now["p/b.py"], "from . import g\nimport p\ng(), p.g(), p.k()\n");
+    let now = renamed("n9", &[("a.pyi", "def |f() -> int: ...\n"), ("a.py", "def f(): return 1\n\nf()\n")], "g").unwrap();
+    assert_eq!((now["a.pyi"].as_str(), now["a.py"].as_str()), ("def g() -> int: ...\n", "def g(): return 1\n\ng()\n"));
+}
+
+#[test]
+fn a_rename_is_refused_where_the_name_is_taken() {
+    let refused = |n: &str, code: &str, to: &str, why: &str| {
+        let said = renamed(n, &[("a.py", code)], to).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    };
+    refused("r1", "|COUNT = 1\n\ndef g():\n    count = 2\n    return COUNT + count\n", "count", "a.py:4: `count` is something else");
+    refused("r2", "|COUNT = 1\n\ndef f(): return COUNT + len(\"\")\n", "len", "a.py:3: `len` means something else");
+    refused("r3", "class A:\n    def |f(self): ...\n\nclass B(A):\n    g = 1\n", "g", "a.py:5: `B` has a `g` already");
+    refused("r4", "import json\n\nclass E(json.JSONEncoder):\n    def |default(self, o): ...\n", "x", "is not part of the project");
+    refused("r5", "def |f(): ...\n", "class", "is not a name");
+    refused("r6", "def f(|a, **kw): ...\n\nf(a=1, b=2)\n", "b", "a.py:3: `b` is passed there already");
+    refused("r7", "class A:\n    def |_f(self): ...\n\nA()._f()\n", "__f", "a.py:4: `__f` can't be reached");
+}
+
 #[test]
 fn a_rename_changes_every_file() {
     let mut e = Engine::new("rename", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("shop/__init__.py", ""), ("shop/one.py", "import cart\n\ncart.Cart().total()\n")]);

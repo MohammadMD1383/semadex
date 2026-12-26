@@ -6,7 +6,7 @@ use crate::imports::{Edits, ProjectFiles, Source, is_docstring};
 use crate::inline::{whole_lines, without_function, without_import};
 use crate::moving::{self, Change, is_init, module_at};
 use crate::signature::{self, Place, decorators};
-use crate::{cycles, imports, relocate, scopes, text};
+use crate::{certain, cycles, imports, relocate, scopes, text};
 use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_python_ast::find_node::covering_node;
@@ -80,11 +80,38 @@ pub fn above(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
     ty_ide::type_hierarchy_supertypes(db, db.program_file(c.file), c.name.start()).into_iter().map(place).filter(|(n, _)| n != "object").collect()
 }
 
-fn below(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
-    ty_ide::type_hierarchy_subtypes(db, db.program_file(c.file), c.name.start()).into_iter().map(place).collect()
+pub fn below(db: &ProjectDatabase, c: &Place) -> Vec<(String, Place)> {
+    // ty would look at every class of the project, for each class anew.
+    let name = source_text(db, c.file).as_str()[c.name].to_string();
+    let mut files: Vec<(File, Vec<String>)> = Vec::new();
+    for (file, class) in certain::named_as_base(db, &name) {
+        match files.last_mut().filter(|(f, _)| *f == file) {
+            Some((_, all)) => all.push(class),
+            None => files.push((file, vec![class])),
+        }
+    }
+    struct Finder<'a>(&'a [String], Vec<(String, TextRange)>);
+    impl<'n> SourceOrderVisitor<'n> for Finder<'_> {
+        fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+            if let AnyNodeRef::StmtClassDef(c) = node
+                && self.0.iter().any(|n| *n == *c.name)
+            {
+                self.1.push((c.name.to_string(), c.name.range()));
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    let found = imports::in_each(db, files.iter().map(|(f, _)| *f).collect(), |db, file| {
+        let s = Source::new(db, file);
+        let mut f = Finder(files.iter().find(|(f, _)| *f == file).map_or(&[], |(_, names)| names), vec![]);
+        s.body().iter().for_each(|b| f.visit_stmt(b));
+        let all = f.1.into_iter().map(|(n, r)| (n, Place { file, name: r }));
+        all.filter(|(_, p)| above(db, p).iter().any(|(_, a)| a.file == c.file && a.name == c.name)).collect::<Vec<_>>()
+    });
+    found.into_iter().flatten().collect()
 }
 
-fn is_ours(db: &ProjectDatabase, file: File) -> bool {
+pub fn is_ours(db: &ProjectDatabase, file: File) -> bool {
     text::disk_path(db, file).is_some_and(|p| p.extension() == Some("py")) && db.project_files().any(|f| f == file)
 }
 
