@@ -1507,3 +1507,26 @@ fn reads_and_changes_notebooks() {
     let expected = [cells[0], cells[1], "!ls\ndisplay(cart.totl())\nx = later + 1", cells[3], cells[4]];
     assert_eq!(now["a.ipynb"], notebook(&expected));
 }
+
+#[test]
+fn compares_a_package_with_a_commit() {
+    let shop = "def load(path): return path\n";
+    let mut e = Engine::new("api", &[("pyproject.toml", PROJECT), ("shop/__init__.py", "from .store import load\n"), ("shop/store.py", shop)]);
+    let git = |args: &[&str]| {
+        let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@b.c"]).args(args).current_dir(&e.root).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "a"]);
+    git(&["tag", "-m", "b", "v1"]);
+    std::fs::write(e.root.join("shop/store.py"), "def load(path, kind): return path\n").unwrap();
+    let cwd = e.root.clone();
+    for args in [json!([]), json!(["v1"]), json!(["v1", "."])] {
+        let now = e.ask("semadex/task", json!({"task": "api-diff", "args": args, "cwd": cwd}));
+        assert_eq!(now["data"]["breaks_callers"], json!([{"name": "shop.load()", "what": "new parameter `kind` needs a value"}]), "{now}");
+        assert_eq!(now["ok"], true);
+    }
+    let now = e.ask("semadex/task", json!({"task": "api-diff", "args": ["--fail-on", "breaking"], "cwd": cwd}));
+    assert_eq!(now["ok"], false);
+}
