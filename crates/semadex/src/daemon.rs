@@ -5,9 +5,10 @@ use crate::error::{Error, Kind, Result};
 use crate::ops;
 use crate::workspace::{Workspace, find_root};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -227,39 +228,74 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
             }
         });
     }
+    let waiting = Arc::new(Waiting::default());
     for stream in listener.incoming().flatten() {
-        let (ws, busy, last, sock) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned());
+        let (ws, busy, last, sock, waiting) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned(), waiting.clone());
         busy.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            let stop = answer(&ws, &stream);
+            answer(&ws, &sock, &stream, &waiting);
             *last.lock().unwrap() = Instant::now();
             busy.fetch_sub(1, Ordering::SeqCst);
-            drop(stream);
-            if stop {
-                leave(&ws, &sock);
-            }
         });
     }
     Ok(())
 }
 
+/// Who waits for an answer. Without one they would start another daemon and ask again.
+#[derive(Default)]
+struct Waiting(Mutex<HashMap<RawFd, Arc<Mutex<UnixStream>>>>);
+
+impl Waiting {
+    fn add(&self, stream: &UnixStream) {
+        self.0.lock().unwrap().extend(stream.try_clone().map(|s| (stream.as_raw_fd(), Arc::new(Mutex::new(s)))));
+    }
+
+    /// Answers one of them. A slow reader holds up nobody else.
+    fn reply(&self, mut stream: &UnixStream, reply: &str) {
+        let own = self.0.lock().unwrap().get(&stream.as_raw_fd()).cloned();
+        let _writing = own.as_ref().map(|o| o.lock().unwrap());
+        self.0.lock().unwrap().remove(&stream.as_raw_fd());
+        let _ = stream.write_all(reply.as_bytes());
+    }
+
+    /// Tells all of them that no answer will come. Nobody is answered while the result is held.
+    fn stop(&self) -> std::sync::MutexGuard<'_, HashMap<RawFd, Arc<Mutex<UnixStream>>>> {
+        let all = self.0.lock().unwrap();
+        let reply = json!({"ok": false, "error": Error::internal("stopped by `semadex stop`").to_json()}).to_string();
+        for s in all.values() {
+            if let Ok(mut s) = s.try_lock() {
+                let _ = s.write_all(reply.as_bytes());
+            }
+        }
+        all
+    }
+}
+
 fn leave(ws: &Workspace, sock: &Path) -> ! {
     let _ = std::fs::remove_file(sock);
-    ws.stop_idle(Duration::ZERO);
+    ws.stop_all();
     std::process::exit(0)
 }
 
-/// Answers one request. True when it asked the daemon to stop.
-fn answer(ws: &Workspace, stream: &UnixStream) -> bool {
+/// Answers one request.
+fn answer(ws: &Workspace, sock: &Path, stream: &UnixStream, waiting: &Waiting) {
     let mut line = String::new();
     if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
-        return false;
+        return;
     }
     let request: Value = serde_json::from_str(&line).unwrap_or_default();
     let op = request["op"].as_str().unwrap_or("");
-    let result = if op == "stop" {
-        Ok(json!({"stopped": true}))
-    } else {
+    if op == "stop" {
+        // Held to the end, so nothing is answered twice.
+        let _all = waiting.stop();
+        let _ = std::fs::remove_file(sock);
+        ws.stop_all();
+        let mut out = stream;
+        let _ = out.write_all(json!({"ok": true, "result": {"stopped": true}}).to_string().as_bytes());
+        std::process::exit(0);
+    }
+    waiting.add(stream);
+    let result = {
         // Debugging waits for the program, which must not hold up the engines.
         let run = || if op == "debug" { crate::debug::run(ws, &request["params"]) } else { ops::run(ws, op, &request["params"]) };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
@@ -269,7 +305,5 @@ fn answer(ws: &Workspace, stream: &UnixStream) -> bool {
         Ok(v) => json!({"ok": true, "result": v}),
         Err(e) => json!({"ok": false, "error": e.to_json()}),
     };
-    let mut out = stream;
-    let _ = out.write_all(reply.to_string().as_bytes());
-    op == "stop"
+    waiting.reply(stream, &reply.to_string());
 }

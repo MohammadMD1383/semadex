@@ -8,13 +8,15 @@ use phpantom_lsp::Backend;
 use tower_lsp_server::gen_lsp_types::*;
 use tower_lsp_server::jsonrpc::Result;
 
-pub async fn diagnostic(b: &Backend, _: WorkspaceDiagnosticParams) -> Result<WorkspaceDiagnosticReport> {
+/// `files` isn't in the protocol: the files that matter to who asks. Without it, all do.
+pub async fn diagnostic(b: &Backend, asked: serde_json::Value) -> Result<WorkspaceDiagnosticReport> {
     let items = Mutex::new(Vec::new());
     if !b.project_ready().await {
         return Err(tower_lsp_server::jsonrpc::Error::request_cancelled());
     }
+    let only = asked["files"].as_array().map(|f| f.iter().filter_map(|uri| uri.as_str()).map(crate::graph::path_of).collect());
     tokio::task::block_in_place(|| {
-        b.check_whole_project(&|d| crate::certainty::may_be_certain(b, d), &|file| {
+        b.check_whole_project(only.as_ref(), &|d| crate::certainty::may_be_certain(b, d), &|file| {
             let mut found = file.found;
             crate::finish(b, file.uri, file.text, &mut found, &file.native);
             let Ok(uri) = file.uri.parse() else { return };
