@@ -57,6 +57,14 @@ impl Inferrer<'_> {
                 None => Narrowing::default(),
             },
             "prefix_expression" if has_token(node, "!") => match named_children(node).last() {
+                // semadex: a class can have an operator `not`.
+                Some(operand) if is_leaf_condition(operand) => {
+                    let ty = self.expression(operand, None);
+                    if self.operator_result(&ty, "not", Vec::new()).is_none() {
+                        self.check_condition(operand, &ty);
+                    }
+                    self.leaf_narrowing(operand).negated()
+                }
                 Some(operand) => self.condition(operand).negated(),
                 None => Narrowing::default(),
             },
@@ -106,26 +114,43 @@ impl Inferrer<'_> {
             "equality_expression" => self.null_check(node),
             "check_expression" => self.type_check(node),
             "comparison_expression" => {
-                for operand in named_children(node) {
-                    self.expression(operand, None);
+                let operands: Vec<SyntaxNode<'_>> = named_children(node).collect();
+                let types: Vec<Ty> = operands
+                    .iter()
+                    .map(|operand| self.expression(*operand, None))
+                    .collect();
+                // semadex: `a < b` needs `compareTo`.
+                let compares = ["<", ">", "<=", ">="]
+                    .into_iter()
+                    .any(|token| has_token(node, token));
+                if let ([left, _], [left_type, right_type], true) =
+                    (&operands[..], &types[..], compares)
+                    && self
+                        .operator_result(left_type, "compareTo", vec![right_type.clone()])
+                        .is_none()
+                {
+                    self.check_operator(node, *left, left_type, "compareTo");
                 }
                 Narrowing::default()
             }
-            "call_expression" => {
-                self.expression(node, None);
-                self.contract_condition(node)
-            }
-            // `val ready = x != null; if (ready) x.f()`.
-            "simple_identifier" => {
-                self.expression(node, None);
-                self.lookup_value_local(self.name(node))
-                    .and_then(|local| self.condition_aliases.get(&local).cloned())
-                    .unwrap_or_default()
-            }
             _ => {
-                self.expression(node, None);
-                Narrowing::default()
+                let ty = self.expression(node, None);
+                self.check_condition(node, &ty);
+                self.leaf_narrowing(node)
             }
+        }
+    }
+
+    /// What a condition that is a value, inferred before, says of others.
+    fn leaf_narrowing(&self, node: SyntaxNode<'_>) -> Narrowing {
+        match node.kind() {
+            "call_expression" => self.contract_condition(node),
+            // `val ready = x != null; if (ready) x.f()`.
+            "simple_identifier" => self
+                .lookup_value_local(self.name(node))
+                .and_then(|local| self.condition_aliases.get(&local).cloned())
+                .unwrap_or_default(),
+            _ => Narrowing::default(),
         }
     }
 
@@ -637,6 +662,16 @@ impl Inferrer<'_> {
                 Some(super::Reference::Local(_))
             );
         let is_call = value.kind() == "call_expression";
+        // semadex: `x?.name` is null when `x` is.
+        if value.kind() == "navigation_expression"
+            && let (Some(receiver), Some(suffix)) =
+                (named_children(value).next(), named_children(value).last())
+            && has_token(suffix, "?.")
+            && self.null_knowledge(receiver) == NullKnowledge::Followed
+            && self.examinable(value)
+        {
+            return NullKnowledge::Followed;
+        }
         let property_name = match value.kind() {
             "simple_identifier" => Some(value),
             "navigation_expression" => property_name(value),
@@ -677,6 +712,14 @@ impl Inferrer<'_> {
         );
         item.parent.is_some() && !is_extension
     }
+}
+
+/// semadex: whether a condition is a value, not made of others.
+fn is_leaf_condition(node: SyntaxNode<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "simple_identifier" | "navigation_expression" | "call_expression" | "indexing_expression"
+    )
 }
 
 /// Whether a chain of calls and properties has a safe call in it.

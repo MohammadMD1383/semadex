@@ -151,6 +151,7 @@ impl Inferrer<'_> {
     }
 
     fn typed_by_kind(&mut self, node: SyntaxNode<'_>, expected: Option<&Ty>) -> Typed {
+        self.at = node.start_byte() as u32;
         let value = match node.kind() {
             "simple_identifier" => return self.identifier(node),
             "navigation_expression" => return self.navigation(node),
@@ -167,7 +168,12 @@ impl Inferrer<'_> {
                     CallEnd::Never => Ty::Nothing { nullable: false },
                 }
             }
-            "integer_literal" | "hex_literal" | "bin_literal" => self.types.builtin("Int"),
+            // semadex: a number too large for an `Int` is a `Long`.
+            "integer_literal" | "hex_literal" | "bin_literal" => {
+                let number = super::type_mismatches::integer(self.text(node));
+                let is_long = number.is_some_and(|number| number > i32::MAX as u128);
+                self.types.builtin(if is_long { "Long" } else { "Int" })
+            }
             "long_literal" => self.types.builtin("Long"),
             "real_literal" => {
                 let text = self.text(node);
@@ -300,9 +306,15 @@ impl Inferrer<'_> {
             self.record(node, Reference::Local(local), ty.clone());
             return Typed::Value(ty);
         }
+        let mut hidden = None;
         for index in (0..self.receivers.len()).rev() {
             let receiver = self.receiver_type(index);
             if let Some((location, ty)) = self.property_of(&receiver, name) {
+                // semadex: a private one of another class is passed over.
+                if self.is_private_elsewhere(location) {
+                    hidden = hidden.or(Some((location, ty)));
+                    continue;
+                }
                 let root = Self::implicit_root(index);
                 let ty = self.read_property(node, root, location, ty);
                 self.record(node, Reference::Declaration(location), ty.clone());
@@ -355,6 +367,10 @@ impl Inferrer<'_> {
         }
         if hir_def::def_map::package_prefix_exists(self.db, self.file, &path) {
             return Typed::Package(path);
+        }
+        if let Some((location, ty)) = hidden {
+            self.record(node, Reference::Declaration(location), ty.clone());
+            return Typed::Value(ty);
         }
         // A function's name where a value goes: a reference Kotlin rejects —
         // or a call the parser split (`returns mockk<T> { … }`). Either way
@@ -460,19 +476,34 @@ impl Inferrer<'_> {
                 (member.location, ty)
             })
             .collect();
+        // semadex: a private one of another class gives way to an extension.
+        if let [(location, _), ..] = &properties[..]
+            && self.is_private_elsewhere(*location)
+            && let Some(other) = self
+                .java_getter(receiver, name)
+                .or_else(|| self.extension_property(receiver, name))
+        {
+            return Some(other);
+        }
         if let Some((location, _)) = properties.first() {
             return Some((*location, self.intersection_override_type(&properties)));
         }
-        if let Some(getter) = self.types.java_getters(receiver, name).into_iter().next() {
-            let ty = self
-                .types
-                .signature(Callable::Function(getter.location))
-                .map(|signature| signature.result.substitute(&getter.substitution))
-                .unwrap_or(Ty::Unknown);
-            return Some((getter.location, ty));
+        if let Some(getter) = self.java_getter(receiver, name) {
+            return Some(getter);
         }
         self.extension_property(receiver, name)
             .or_else(|| self.hidden_java_property(receiver, name))
+    }
+
+    /// `getName()` of a Java class, as the property `name`.
+    fn java_getter(&self, receiver: &Ty, name: Name) -> Option<(ItemLocation, Ty)> {
+        let getter = self.types.java_getters(receiver, name).into_iter().next()?;
+        let ty = self
+            .types
+            .signature(Callable::Function(getter.location))
+            .map(|signature| signature.result.substitute(&getter.substitution))
+            .unwrap_or(Ty::Unknown);
+        Some((getter.location, ty))
     }
 
     /// semadex: a getter only the Java class behind a Kotlin one has:
@@ -931,9 +962,11 @@ impl Inferrer<'_> {
         }
         let operand_type = self.expression(operand, expected);
         if has_token(node, "-") {
-            return self
-                .operator_result(&operand_type, "unaryMinus", Vec::new())
-                .unwrap_or(operand_type);
+            let result = self.operator_result(&operand_type, "unaryMinus", Vec::new());
+            if result.is_none() {
+                self.check_operator(node, operand, &operand_type, "unaryMinus");
+            }
+            return result.unwrap_or(operand_type);
         }
         operand_type
     }
@@ -954,6 +987,15 @@ impl Inferrer<'_> {
             let not_null = self.not_null_chain(operand);
             self.narrow(&not_null);
             return operand_type.non_null();
+        }
+        for (token, function) in [("++", "inc"), ("--", "dec")] {
+            if has_token(node, token)
+                && self
+                    .operator_result(&operand_type, function, Vec::new())
+                    .is_none()
+            {
+                self.check_operator(node, operand, &operand_type, function);
+            }
         }
         operand_type
     }
@@ -992,9 +1034,13 @@ impl Inferrer<'_> {
         let left_type = self.expression(left, None);
         let right_type = self.expression(right, None);
         match reassociation::operator_function(node) {
-            Some(function) => self
-                .operator_result(&left_type, function, vec![right_type])
-                .unwrap_or(Ty::Unknown),
+            Some(function) => {
+                let result = self.operator_result(&left_type, function, vec![right_type]);
+                if result.is_none() {
+                    self.check_operator(node, left, &left_type, function);
+                }
+                result.unwrap_or(Ty::Unknown)
+            }
             None => Ty::Unknown,
         }
     }
@@ -1076,9 +1122,11 @@ impl Inferrer<'_> {
         let indices: Vec<Ty> = named_children(suffix)
             .map(|index| self.expression(index, None))
             .collect();
-        let element = self
-            .operator_result(&receiver_type, "get", indices)
-            .unwrap_or(Ty::Unknown);
+        let element = self.operator_result(&receiver_type, "get", indices);
+        if element.is_none() || receiver_type.nullability() == Nullability::Nullable {
+            self.check_operator(node, receiver, &receiver_type, "get");
+        }
+        let element = element.unwrap_or(Ty::Unknown);
         // `holder?.tags[0]` is in the safe call's chain: null when `holder`
         // is.
         if receiver_type.nullability() == Nullability::Nullable {
@@ -1189,6 +1237,7 @@ impl Inferrer<'_> {
     /// The left side of an assignment: a name, `receiver.name`, or
     /// `receiver[index]`.
     fn assignable(&mut self, node: SyntaxNode<'_>) -> Ty {
+        self.at = node.start_byte() as u32;
         let children: Vec<SyntaxNode<'_>> = named_children(node).collect();
         let Some((suffix, before)) = children.split_last() else {
             return Ty::Unknown;
@@ -1667,8 +1716,13 @@ impl Inferrer<'_> {
         // Past the `try`, one of its ways went on; then `finally` ran.
         self.flow = self.merge(ends);
         if let Some(finally) = finally {
+            let mut jumps = false;
             for part in named_children(finally) {
-                self.block(part);
+                jumps |= matches!(self.block(part), Ty::Nothing { nullable: false });
+            }
+            // semadex: `finally { return x }`: nothing goes on past it.
+            if jumps {
+                return Ty::Nothing { nullable: false };
             }
         }
         if branches.is_empty() {
@@ -1690,6 +1744,11 @@ impl Inferrer<'_> {
         if let Some(name) = named_children(node).find(|child| child.kind() == "simple_identifier") {
             let local = self.declare_node(name, exception.clone(), LocalKind::Parameter);
             self.mark_certain_if_known(local, &exception);
+        }
+        // semadex: only a `Throwable` can be caught.
+        if let Some(written) = self.type_child(node) {
+            let throwable = self.types.builtin("Throwable");
+            self.check_written(super::MismatchSite::Caught, written, &exception, &throwable);
         }
         let mut ty = self.types.builtin("Unit");
         for child in named_children(node) {
@@ -1729,6 +1788,9 @@ impl Inferrer<'_> {
             Some(iterated) => self.expression(iterated, None),
             None => Ty::Unknown,
         };
+        if let Some(iterated) = iterated {
+            self.check_iterated(iterated, &iterated_type);
+        }
         let element = self.element_type(&iterated_type);
         let reassigned = self.reassigned_in(node);
         self.forget_reassigned(&reassigned);
@@ -2050,7 +2112,8 @@ impl Inferrer<'_> {
         };
         self.return_targets
             .push(super::declarations::ReturnTarget::Lambda);
-        let body_type = self.lambda_body(body, expected_result);
+        let requirement = self.lambda_requirement.take();
+        let body_type = self.lambda_body(body, expected_result, requirement);
         self.return_targets.pop();
         body_type
     }
@@ -2083,7 +2146,12 @@ impl Inferrer<'_> {
     /// A lambda's statements; the last one's value is the lambda's — unless
     /// a labelled `return@…` gives it another, whose type isn't followed:
     /// then unknown.
-    fn lambda_body(&mut self, node: SyntaxNode<'_>, expected_result: Option<&Ty>) -> Ty {
+    fn lambda_body(
+        &mut self,
+        node: SyntaxNode<'_>,
+        expected_result: Option<&Ty>,
+        requirement: Option<super::type_mismatches::Requirement>,
+    ) -> Ty {
         let statements: Vec<SyntaxNode<'_>> = named_children(node).collect();
         let Some((&last, leading)) = statements.split_last() else {
             return self.types.builtin("Unit");
@@ -2091,7 +2159,12 @@ impl Inferrer<'_> {
         for statement in leading {
             self.statement(*statement);
         }
-        let last_type = self.last_statement(last, expected_result);
+        let last_type = match requirement {
+            Some(requirement) if super::type_mismatches::is_value_statement(last) => {
+                self.required(last, expected_result, requirement)
+            }
+            _ => self.last_statement(last, expected_result),
+        };
         if self.has_labelled_return(node) {
             return Ty::Unknown;
         }
@@ -2138,6 +2211,16 @@ impl Inferrer<'_> {
                 } else {
                     frame.continues.push(way);
                 }
+            }
+            return;
+        }
+        // semadex: only a `Throwable` can be thrown.
+        if keyword.starts_with("throw") {
+            let throwable = self.types.builtin("Throwable");
+            let requirement =
+                super::type_mismatches::Requirement::new(super::MismatchSite::Thrown, &throwable);
+            if let Some(thrown) = named_children(node).last() {
+                self.required(thrown, None, requirement);
             }
             return;
         }

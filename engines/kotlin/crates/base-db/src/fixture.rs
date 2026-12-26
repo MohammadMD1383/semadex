@@ -320,7 +320,9 @@ class String : CharSequence, Comparable<String> {
     fun plus(other: Any?): String = TODO()
 }
 interface CharSequence
-interface Comparable<in T>
+interface Comparable<in T> {
+    fun compareTo(other: T): Int
+}
 fun interface Comparator<T> {
     fun compare(a: T, b: T): Int
 }
@@ -328,6 +330,9 @@ class Int : Number(), Comparable<Int> {
     fun plus(other: Int): Int = TODO()
 }
 class Long : Number()
+class Double : Number()
+class Float : Number()
+class Byte : Number()
 annotation class Suppress(vararg val names: String)
 abstract class Number
 class Boolean
@@ -391,7 +396,12 @@ package kotlin.jvm
 annotation class JvmName(val name: String)
 //- /lib/kotlin/collections/Collections.kt
 package kotlin.collections
-interface Iterable<out T>
+interface Iterable<out T> {
+    fun iterator(): Iterator<T>
+}
+interface Iterator<out T> {
+    fun next(): T
+}
 interface Collection<out E> : Iterable<E> {
     val size: Int
 }

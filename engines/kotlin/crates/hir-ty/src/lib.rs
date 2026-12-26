@@ -11,6 +11,7 @@ pub mod lower;
 pub mod members;
 pub mod opt_in;
 pub mod overrides;
+pub mod rules;
 pub mod signature;
 pub mod ty;
 pub mod type_references;

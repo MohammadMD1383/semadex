@@ -5764,3 +5764,300 @@ fun Recorder.batch(where: Recorder.() -> Int) = where { 1 }.last()
         expect![[""]],
     );
 }
+
+/// semadex: every error of `fixture`'s `/app/b/Use.kt`, no lints.
+fn check_errors(fixture: &str, expected: Expect) {
+    let only = crate::Check::ALL
+        .into_iter()
+        .filter(|check| check.severity() == crate::Severity::Error)
+        .collect();
+    let config = crate::DiagnosticsConfig {
+        only,
+        ..crate::DiagnosticsConfig::default()
+    };
+    check_diagnostics(fixture, config, expected);
+}
+
+#[test]
+fn literals_conditions_and_lambdas_are_values_of_a_type() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+fun values(n: Int, s: String?) {
+    val a: Double = 1
+    val b: Int = 1.5
+    val c: String = 'c'
+    val d: Long = 5
+    val e: Byte = 300
+    val f: Int = if (n > 1) "a" else 2
+    val g: String = when (n) { 1 -> 2; else -> "x" }
+    val h: () -> Int = { "x" }
+    val i: () -> Unit = { "x" }
+    var j: String = ""
+    j = null
+    if (n) {}
+    while (s) {}
+    for (x in n) {}
+    throw s
+}
+fun nothing() { return 1 }
+fun <T> generic(value: T): T = 1
+fun bytes(b: Byte = 1, c: Long = 0xFF, d: Float = 1f) {}
+"#,
+        expect![[r#"
+            [type-mismatch] 3: Initializer type mismatch: expected `Double`, actual `Int`
+            [type-mismatch] 4: Initializer type mismatch: expected `Int`, actual `Double`
+            [type-mismatch] 7: Initializer type mismatch: expected `Byte`, actual `Int`
+            [type-mismatch] 8: Initializer type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 9: Initializer type mismatch: expected `String`, actual `Int`
+            [return-type-mismatch] 10: Return type mismatch: expected `Int`, actual `String`
+            [type-mismatch] 13: Assignment type mismatch: expected `String`, actual `Nothing?`
+            [type-mismatch] 14: Condition type mismatch: expected `Boolean`, actual `Int`
+            [type-mismatch] 15: Condition type mismatch: expected `Boolean`, actual `String?`
+            [type-mismatch] 16: `for` can't go through a `Int`: it has no `iterator()`
+            [return-type-mismatch] 19: Return type mismatch: expected `Unit`, actual `Int`
+            [return-type-mismatch] 20: Return type mismatch: expected `T`, actual `Int`"#]],
+    );
+}
+
+#[test]
+fn operators_and_components_a_type_does_not_have() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Plain
+class Money { operator fun plus(other: Money) = this; operator fun component1() = 1 }
+operator fun Money.unaryMinus() = this
+fun use(p: Plain, m: Money) {
+    p + p
+    p[0]
+    -p
+    p < p
+    m + m
+    -m
+    val (a, b) = p
+    val (c) = m
+    val (d, e) = m
+}
+"#,
+        expect![[r#"
+            [missing-operator] 6: `Plain` has no `plus()`, which this needs
+            [missing-operator] 7: `Plain` has no `get()`, which this needs
+            [missing-operator] 8: `Plain` has no `unaryMinus()`, which this needs
+            [missing-operator] 9: `Plain` has no `compareTo()`, which this needs
+            [missing-operator] 12: `Plain` has no `component1()`, which this needs
+            [missing-operator] 12: `Plain` has no `component2()`, which this needs
+            [missing-operator] 14: `Money` has no `component2()`, which this needs"#]],
+    );
+}
+
+#[test]
+fn type_arguments_and_bounds_decide_what_an_argument_is() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Box<T : Number>(val value: T)
+class Two<A, B>
+fun <T> same(value: T): T = value
+fun <T : Any> put(value: T?) {}
+fun use(text: String?) {
+    Box("x")
+    Box(1)
+    same<String>(1)
+    same<Any>(1)
+    put(null)
+    put(text)
+    val a: Box<String>? = null
+    val b: Two<Int>? = null
+    val c: Two? = null
+}
+"#,
+        expect![[r#"
+            [type-mismatch] 7: Argument type mismatch: expected `Number`, actual `String`
+            [type-mismatch] 9: Argument type mismatch: expected `String`, actual `Int`
+            [type-arguments] 13: `T` has to be a `Number`, which `String` isn't
+            [type-arguments] 14: `Two` takes 2 type arguments
+            [type-arguments] 15: `Two` takes 2 type arguments"#]],
+    );
+}
+
+#[test]
+fn a_value_needs_every_way_to_give_one() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+fun use(n: Int, flag: Boolean) {
+    val a = if (flag) 1
+    val b = when (n) { 1 -> 2 }
+    val c = when { flag -> 1 }
+    val d = when (flag) { true -> 1; false -> 2 }
+    if (flag) println("x")
+    when (n) { 1 -> println("x") }
+    val e: Int
+    println(e)
+    val f: Int
+    if (flag) f = 1 else f = 2
+    println(f)
+}
+"#,
+        expect![[r#"
+            [missing-else] 3: An `if` whose value is used needs an `else`
+            [non-exhaustive-when] 4: A `when` whose value is used needs an `else` branch | Add an `else` branch: "; else -> TODO()"
+            [non-exhaustive-when] 5: A `when` whose value is used needs an `else` branch | Add an `else` branch: "; else -> TODO()"
+            [uninitialized-variable] 10: `e` has no value yet"#]],
+    );
+}
+
+#[test]
+fn rules_of_declarations() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class NoBody { fun f(); val x: Int }
+class AbstractIn { abstract fun f() }
+class Late { lateinit var c: Int; lateinit val d: String; lateinit var ok: String }
+class Twice { val a = 1; val a = 2 }
+fun twice(a: Int) {}
+fun twice(b: Int) {}
+fun twice(b: String) {}
+class Same
+class Same
+data class Empty()
+data class Unnamed(a: Int)
+class Second(val a: Int) { constructor(s: String) { }
+    constructor(b: Boolean) : this(1) }
+private class Secret
+class Shows { fun make(): Secret? = null; private fun hidden(): Secret? = null }
+internal class Inner
+fun shown(inner: Inner) {}
+internal fun fine(inner: Inner) {}
+"#,
+        expect![[r#"
+            [invalid-declaration] 2: Function `f` needs a body, or to be abstract
+            [invalid-declaration] 2: Property `x` needs a value, or to be abstract
+            [abstract-member-not-implemented] 3: Class `AbstractIn` isn't abstract and doesn't implement abstract member `f` of `AbstractIn`
+            [invalid-declaration] 3: `f` is abstract, but its class `AbstractIn` isn't
+            [invalid-declaration] 4: `lateinit` isn't allowed for primitive types
+            [invalid-declaration] 4: `lateinit` property `d` has to be a `var`
+            [conflicting-declarations] 5: There is another property of this name: `a`
+            [conflicting-declarations] 5: There is another property of this name: `a`
+            [conflicting-declarations] 6: There is another function of this name and parameters: `twice`
+            [conflicting-declarations] 7: There is another function of this name and parameters: `twice`
+            [conflicting-declarations] 9: There is another declaration of this name: `Same`
+            [conflicting-declarations] 10: There is another declaration of this name: `Same`
+            [invalid-declaration] 11: A data class needs a parameter in its primary constructor
+            [invalid-declaration] 12: The parameters of a data class have to be properties: add `val` or `var`
+            [invalid-declaration] 13: This constructor has to call the primary one: `: this(…)`
+            [invalid-declaration] 16: `make` is seen where its type `Secret` isn't, which is private
+            [invalid-declaration] 18: `shown` is seen where its type `Inner` isn't, which is internal"#]],
+    );
+}
+
+#[test]
+fn rules_of_supertypes() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+open class Base { open fun a() = 1; fun fixed() {}; open fun r(): Int = 1; open val p: Int = 1 }
+open class Other
+interface Face { fun f() {} }
+class Final
+class A : Base() { override fun fixed() {} }
+class B : Base() { override fun r(): String = "" }
+class C : Base() { private override fun a() = 2 }
+class D : Base(), Other()
+class E : Final()
+class F : Base
+class G : Face()
+class H : I()
+open class I : H()
+class Good : Base(), Face { override fun a() = 3; override fun r() = 4 }
+"#,
+        expect![[r#"
+            [invalid-override] 6: `fixed` is final in `Base` and can't be overridden
+            [invalid-override] 7: `r` gives a `String`, but overrides one of `Base` that gives a `Int`
+            [invalid-override] 8: `a` can't be less visible than in `Base`
+            [invalid-supertype] 9: A class can extend only one class
+            [invalid-supertype] 10: `Final` is final and can't be extended
+            [invalid-supertype] 11: `Base` is a class: call its constructor, `Base(…)`
+            [invalid-supertype] 12: `Face` is an interface: it has no constructor
+            [invalid-supertype] 13: `I` extends this class itself
+            [invalid-supertype] 14: `H` is final and can't be extended
+            [invalid-supertype] 14: `H` extends this class itself"#]],
+    );
+}
+
+#[test]
+fn rules_of_uses() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Owner { private val x = 1; protected val y = 2; private fun f() {}; val ok = 1 }
+class Closed private constructor()
+abstract class Shape
+interface Face
+enum class Color { RED }
+class Outer { inner class In; class Nest }
+suspend fun wait() {}
+suspend fun waits() { wait() }
+fun use(o: Owner) {
+    o.x
+    o.y
+    o.f()
+    o.ok
+    Closed()
+    Shape()
+    Face()
+    Color()
+    Outer.In()
+    Outer().In()
+    Outer.Nest()
+    wait()
+    for (i in listOf(1)) { break@nowhere }
+    for (i in listOf(1)) { break }
+    break
+}
+"#,
+        expect![[r#"
+            [invisible-member] 11: `x` is private in `Owner`
+            [invisible-member] 12: `y` is protected in `Owner`
+            [invisible-member] 13: `f` is private in `Owner`
+            [invisible-member] 15: The constructor of `Closed` is private
+            [invalid-construction] 16: `Shape` is abstract: no instance of it can be made
+            [invalid-construction] 17: `Face` is an interface: it has no constructor
+            [invalid-construction] 18: `Color` is an enum: no instance of it can be made
+            [invalid-construction] 19: `In` is an inner class: it is made on an instance of the class around it
+            [suspend-call] 22: `wait` suspends: it can only be called from a coroutine or another `suspend` function
+            [unresolved-label] 23: No loop around has the label `nowhere`
+            [unresolved-label] 25: `break` is only for loops"#]],
+    );
+}
+
+#[test]
+fn a_private_member_leaves_its_name_to_others() {
+    check_errors(
+        r#"
+//- /app/b/Use.kt
+package b
+class Owner {
+    private val size = 1
+    private fun name(): Int = 1
+    fun own(): Int = size + name()
+}
+val Owner.size: String get() = ""
+fun Owner.name(): String = ""
+fun use(o: Owner) {
+    val a: String = o.size
+    val b: String = o.name()
+}
+"#,
+        expect![[""]],
+    );
+}

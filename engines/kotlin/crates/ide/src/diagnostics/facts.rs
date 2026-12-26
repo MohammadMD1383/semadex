@@ -21,6 +21,8 @@ pub(super) fn diagnostics(
     let mut found = Vec::new();
     found.extend(body_errors(&inference, config));
     found.extend(declaration_errors(db, file, config));
+    found.extend(rules(db, file, config));
+    found.extend(missing_parts(db, file, config));
     if config.runs(Check::ArgumentMismatch) {
         for mismatch in inference.argument_mismatches() {
             let name = file.text(db)[mismatch.range.start as usize..mismatch.range.end as usize]
@@ -56,14 +58,17 @@ pub(super) fn diagnostics(
                 check: Check::NonExhaustiveWhen,
                 severity: Check::NonExhaustiveWhen.severity(),
                 range: when.range,
-                message: format!(
-                    "`when` must be exhaustive: add the missing {} or an `else` branch",
-                    when.missing
-                        .iter()
-                        .map(|case| format!("`{case}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                message: match when.missing.is_empty() {
+                    true => "A `when` whose value is used needs an `else` branch".to_owned(),
+                    false => format!(
+                        "`when` must be exhaustive: add the missing {} or an `else` branch",
+                        when.missing
+                            .iter()
+                            .map(|case| format!("`{case}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                },
                 fixes: fill_when(&hir::parse(db, file), when).into_iter().collect(),
             });
         }
@@ -78,6 +83,10 @@ pub(super) fn diagnostics(
             MismatchSite::Initializer => (Check::TypeMismatch, "Initializer"),
             MismatchSite::Assignment => (Check::TypeMismatch, "Assignment"),
             MismatchSite::Argument => (Check::TypeMismatch, "Argument"),
+            MismatchSite::Condition => (Check::TypeMismatch, "Condition"),
+            MismatchSite::Thrown => (Check::TypeMismatch, "`throw`"),
+            MismatchSite::Iterated => (Check::TypeMismatch, "`for`"),
+            MismatchSite::Caught => (Check::TypeMismatch, "`catch`"),
         };
         if config.runs(check) {
             let expected = hir::display_type(db, &mismatch.expected);
@@ -86,7 +95,12 @@ pub(super) fn diagnostics(
                 check,
                 severity: check.severity(),
                 range: mismatch.range,
-                message: format!("{what} type mismatch: expected `{expected}`, actual `{actual}`"),
+                message: match mismatch.site {
+                    MismatchSite::Iterated => {
+                        format!("`for` can't go through a `{actual}`: it has no `iterator()`")
+                    }
+                    _ => format!("{what} type mismatch: expected `{expected}`, actual `{actual}`"),
+                },
                 fixes: Vec::new(),
             });
         }
@@ -94,6 +108,75 @@ pub(super) fn diagnostics(
     found.extend(type_operations(db, file, config));
     found.extend(when_findings(db, file, config));
     found
+}
+
+/// semadex: operators that a type doesn't have, and an `if` without `else`
+/// whose value is used.
+fn missing_parts(
+    db: &RootDatabase,
+    file: SourceFile,
+    config: &DiagnosticsConfig,
+) -> Vec<Diagnostic> {
+    let inference = hir::infer_file(db, file);
+    let error = |check: Check, range: TextRange, message: String| Diagnostic {
+        check,
+        severity: check.severity(),
+        range,
+        message,
+        fixes: Vec::new(),
+    };
+    let operators = inference.missing_operators().into_iter().map(|missing| {
+        error(
+            Check::MissingOperator,
+            missing.range,
+            format!(
+                "`{}` has no `{}()`, which this needs",
+                hir::display_type(db, &missing.receiver),
+                missing.function
+            ),
+        )
+    });
+    let incomplete = inference.incomplete_expressions().iter().map(|range| {
+        error(
+            Check::MissingElse,
+            *range,
+            "An `if` whose value is used needs an `else`".to_owned(),
+        )
+    });
+    operators
+        .chain(incomplete)
+        .filter(|diagnostic| config.runs(diagnostic.check))
+        .collect()
+}
+
+/// semadex: what the declarations and the uses of them break.
+fn rules(db: &RootDatabase, file: SourceFile, config: &DiagnosticsConfig) -> Vec<Diagnostic> {
+    hir::rule_findings(db, file)
+        .into_iter()
+        .map(|finding| {
+            let check = match finding.rule {
+                hir::Rule::InvisibleMember => Check::InvisibleMember,
+                hir::Rule::ConflictingDeclarations => Check::ConflictingDeclarations,
+                hir::Rule::InvalidDeclaration => Check::InvalidDeclaration,
+                hir::Rule::InvalidOverride => Check::InvalidOverride,
+                hir::Rule::InvalidSupertype => Check::InvalidSupertype,
+                hir::Rule::TypeArguments => Check::TypeArguments,
+                hir::Rule::SuspendCall => Check::SuspendCall,
+                hir::Rule::InvalidConstruction => Check::InvalidConstruction,
+                hir::Rule::UnresolvedLabel => Check::UnresolvedLabel,
+                hir::Rule::UninitializedVariable => Check::UninitializedVariable,
+                hir::Rule::ValReassignment => Check::ValReassignment,
+            };
+            Diagnostic {
+                check,
+                severity: check.severity(),
+                range: finding.range,
+                message: finding.message,
+                fixes: Vec::new(),
+            }
+        })
+        .filter(|diagnostic| config.runs(diagnostic.check))
+        .collect()
 }
 
 /// The language version from which the compiler reports useless casts,
@@ -410,6 +493,13 @@ fn fill_when(parse: &Parse, when: &NonExhaustiveWhen) -> Option<Fix> {
     if !has_token(node, "}") {
         return None;
     }
+    let (label, cases) = match when.missing.is_empty() {
+        true => ("Add an `else` branch", vec!["else".to_owned()]),
+        false => (
+            "Add the missing branches",
+            when.missing.iter().map(ToString::to_string).collect(),
+        ),
+    };
     let text = parse.text();
     let close = node.end_byte() - 1;
     let line_start = text[..close].rfind('\n').map_or(0, |newline| newline + 1);
@@ -417,8 +507,7 @@ fn fill_when(parse: &Parse, when: &NonExhaustiveWhen) -> Option<Fix> {
     let edit = if before_brace.trim().is_empty() {
         // `}` on its own line: branches go above it, indented one level in.
         let indent = format!("{before_brace}    ");
-        let branches: String = when
-            .missing
+        let branches: String = cases
             .iter()
             .map(|case| format!("{indent}{case} -> TODO()\n"))
             .collect();
@@ -427,8 +516,7 @@ fn fill_when(parse: &Parse, when: &NonExhaustiveWhen) -> Option<Fix> {
             new_text: branches,
         }
     } else {
-        let branches: String = when
-            .missing
+        let branches: String = cases
             .iter()
             .map(|case| format!("; {case} -> TODO()"))
             .collect();
@@ -439,7 +527,7 @@ fn fill_when(parse: &Parse, when: &NonExhaustiveWhen) -> Option<Fix> {
         }
     };
     Some(Fix {
-        label: "Add the missing branches".to_owned(),
+        label: label.to_owned(),
         edits: vec![edit],
     })
 }
