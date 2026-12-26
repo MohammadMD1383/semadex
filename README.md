@@ -382,6 +382,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
 - `doc array_map`, `doc 'DateTimeImmutable#modify'`, `refs`, `impl Countable` and `search` also
   know what PHP and its extensions bring.
+- For a misspelled function, class, member, constant, variable or named argument `check` tells the name
+  that was probably meant, and `fixes` puts it there.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
 - `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
@@ -394,8 +396,13 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   PHP-CS-Fixer, PHP_CodeSniffer or Mago.
 - `run packages`, `run outdated`, `run audit`, `run why PACKAGE` and `run why-not PACKAGE VERSION` ask
   Composer; each script in `composer.json` is a task too.
+- `run add monolog/monolog`, `run remove`, `run update` and `run install` change the packages; `run package-api psr/log`
+  lists what a package offers, and `run package-api psr/log LoggerInterface` all members of one class.
+- `run run bin/import.php` runs a script and tells every warning with its place; `run fix` runs the project's Rector.
+- `run tests tests/CartTest.php:12` runs one test, `run tests CartTest` those of a class, and `run tests --affected`
+  those that can notice what changed. It tells only what failed: the place, the name and the message.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
-  changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
+  changed since then. With a path or a commit it runs only the tests that can get there; `--all` runs all. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or
   `--since main`, or that use the files you give, or the line in `src/Cart.php:42`, with the command for
   each test file. Calls are followed

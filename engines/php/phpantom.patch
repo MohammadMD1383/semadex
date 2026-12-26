@@ -5185,6 +5185,228 @@ index cacba44..a149a2f 100644
              let edit_replace = TextEdit {
                  range: crate::text_position::byte_range_to_lsp_range(
                      content,
+diff --git a/src/code_actions/generate_constructor.rs b/src/code_actions/generate_constructor.rs
+index 782d6d3..399ab7e 100644
+--- a/src/code_actions/generate_constructor.rs
++++ b/src/code_actions/generate_constructor.rs
+@@ -119,12 +119,15 @@ impl Backend {
+         ) else {
+             return;
+         };
++        let Some((props, inherited)) = self.fitted_to_parents(uri, cursor_offset, props) else {
++            return;
++        };
+ 
+         let insert_pos = offset_to_position(content, insert_offset);
+ 
+         // ── Traditional constructor ─────────────────────────────────────
+         {
+-            let constructor_text = build_constructor(&props, &indent);
++            let constructor_text = build_constructor_below(&inherited, &props, &indent);
+ 
+             let edit = TextEdit {
+                 range: Range {
+@@ -151,8 +154,8 @@ impl Backend {
+         }
+ 
+         // ── Promoted constructor ────────────────────────────────────────
+-        {
+-            let constructor_text = build_promoted_constructor(&props, &indent);
++        if self.php_version() >= crate::types::PhpVersion::new(8, 0) && props.iter().all(QualifyingProperty::is_promotable) {
++            let constructor_text = build_promoted_constructor_below(&inherited, &props, &indent);
+ 
+             // Build the list of edits: one deletion per property
+             // declaration, plus one insertion for the constructor.
+@@ -204,6 +207,95 @@ impl Backend {
+     }
+ }
+ 
++/// What the constructor of a parent asks for.
++#[derive(Default)]
++struct Inherited {
++    required: Vec<String>,
++    optional: Vec<String>,
++    /// `parent::__construct($a);`
++    call: Option<String>,
++}
++
++impl Inherited {
++    /// All parameters in the order that keeps calls with the parent's working: the parent's first,
++    /// but none that is needed after one that isn't.
++    fn around(&self, props: &[QualifyingProperty], own: Vec<String>) -> Vec<String> {
++        let needed = props.iter().filter(|p| p.default_value.is_none()).count();
++        let (needed, rest) = own.split_at(needed);
++        [&self.required, needed, &self.optional, rest].concat()
++    }
++}
++
++impl QualifyingProperty {
++    fn is_promotable(&self) -> bool {
++        !self.type_hint.as_ref().is_some_and(|t| {
++            t.to_string().trim_start_matches('?').eq_ignore_ascii_case("callable")
++        })
++    }
++}
++
++impl Backend {
++    /// The properties without those a parent declares too, which it takes care of, and what its
++    /// constructor needs. `None` if no constructor can be written.
++    fn fitted_to_parents(
++        &self,
++        uri: &str,
++        offset: u32,
++        mut props: Vec<QualifyingProperty>,
++    ) -> Option<(Vec<QualifyingProperty>, Inherited)> {
++        let ctx = self.file_context_at(uri, offset);
++        let Some(class) = crate::class_lookup::find_class_at_offset(&ctx.classes, offset) else {
++            return Some((props, Inherited::default()));
++        };
++        let loader = self.resolved_class_loader(&ctx);
++        let parents = crate::inheritance::ancestors(class, &loader);
++        let own = crate::inheritance::used_traits_deep(&class.used_traits, &loader);
++        if own.iter().any(|(_, t)| t.get_method_ci("__construct").is_some()) {
++            return None;
++        }
++        let mut constructor = None;
++        for (_, parent) in parents {
++            let traits = crate::inheritance::used_traits_deep(&parent.used_traits, &loader);
++            for owner in std::iter::once(&parent).chain(traits.iter().map(|(_, t)| t)) {
++                let inherits = |name: &str| {
++                    owner.properties.iter().any(|p| {
++                        p.visibility != crate::types::Visibility::Private
++                            && p.name.trim_start_matches('$') == name
++                    })
++                };
++                props.retain(|p| !inherits(&p.name));
++                if constructor.is_none() {
++                    constructor = owner.get_method_ci("__construct").map(|m| (m.clone(), owner.clone(), parent.clone()));
++                }
++            }
++        }
++        if props.is_empty() {
++            return None;
++        }
++        let Some((method, owner, holder)) = constructor.filter(|(m, ..)| !m.is_abstract) else {
++            return Some((props, Inherited::default()));
++        };
++        let clashes = method.parameters.iter().any(|p| {
++            p.is_variadic || props.iter().any(|own| own.name == p.name.trim_start_matches('$'))
++        });
++        if method.is_final || method.visibility == crate::types::Visibility::Private || clashes {
++            return None;
++        }
++        let (method, _) = self.as_inherited(&method, &owner, &holder, &ctx.use_map, &ctx.namespace);
++        let mut inherited = Inherited::default();
++        let mut given = Vec::new();
++        for p in method.parameters.iter() {
++            given.push(format!("${}", p.name.trim_start_matches('$')));
++            let mut one = method.clone();
++            one.parameters = vec![p.clone()].into();
++            let text = crate::signature_render::format_params(&one, &ctx.use_map, &ctx.namespace);
++            if p.default_value.is_some() { &mut inherited.optional } else { &mut inherited.required }.push(text);
++        }
++        inherited.call = Some(format!("parent::__construct({});", given.join(", ")));
++        Some((props, inherited))
++    }
++}
++
+ // ── Helpers ─────────────────────────────────────────────────────────────────
+ 
+ /// Check whether the class already has a `__construct` method.
+@@ -275,7 +367,7 @@ fn collect_qualifying_properties<'a>(
+                 // Only use docblock type if it's a single, non-compound type.
+                 // Skip complex types like `array{key: value}` or `int|string`.
+                 if is_simple_php_type(doc_type) {
+-                    Some(doc_type.clone())
++                    doc_type.to_native_hint_typed()
+                 } else {
+                     None::<PhpType>
+                 }
+@@ -292,6 +384,10 @@ fn collect_qualifying_properties<'a>(
+                 None
+             };
+ 
++            // A docblock often leaves out that nothing is there at first.
++            let is_null = default_value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("null"));
++            let type_hint = if is_null && native_hint.is_none() { type_hint.map(|t| t.or_null()) } else { type_hint };
++
+             result.push(QualifyingProperty {
+                 name: bare_name.to_string(),
+                 type_hint,
+@@ -370,7 +466,13 @@ fn find_insertion_offset<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, conten
+ /// Build the traditional constructor source text from the qualifying
+ /// properties.  Each property becomes a parameter with matching type
+ /// hint and an assignment in the body.
++#[cfg(test)]
+ fn build_constructor(props: &[QualifyingProperty], indent: &str) -> String {
++    build_constructor_below(&Inherited::default(), props, indent)
++}
++
++/// The same for a class whose parent has a constructor.
++fn build_constructor_below(above: &Inherited, props: &[QualifyingProperty], indent: &str) -> String {
+     let mut result = String::new();
+ 
+     result.push('\n');
+@@ -385,10 +487,14 @@ fn build_constructor(props: &[QualifyingProperty], indent: &str) -> String {
+         Some(ref hint) => format!("{hint} ${}", prop.name),
+         None => format!("${}", prop.name),
+     });
++    let params = above.around(props, params);
+     result.push_str(&params.join(", "));
+     result.push_str(")\n");
+     result.push_str(indent);
+     result.push_str("{\n");
++    if let Some(call) = &above.call {
++        result.push_str(&format!("{indent}{indent}{call}\n"));
++    }
+ 
+     // Build assignment body — use declaration order for assignments,
+     // not the reordered parameter order.
+@@ -433,7 +539,13 @@ fn required_first_params(
+ /// Build the promoted constructor source text.  Each property becomes a
+ /// promoted parameter (`visibility [readonly] type $name [= default]`)
+ /// and the property declarations are removed by the caller.
++#[cfg(test)]
+ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> String {
++    build_promoted_constructor_below(&Inherited::default(), props, indent)
++}
++
++/// The same for a class whose parent has a constructor.
++fn build_promoted_constructor_below(above: &Inherited, props: &[QualifyingProperty], indent: &str) -> String {
+     let mut result = String::new();
+ 
+     result.push('\n');
+@@ -442,10 +554,7 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
+ 
+     // Parameters with default values must come after required parameters.
+     let params = required_first_params(props, |prop| {
+-        let mut param = format!(
+-            "{indent}{indent}{} {}",
+-            prop.visibility, prop.set_visibility
+-        );
++        let mut param = format!("{} {}", prop.visibility, prop.set_visibility);
+         if prop.is_readonly {
+             param.push_str("readonly ");
+         }
+@@ -457,11 +566,15 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
+         param.push_str(&prop.name);
+         param
+     });
+-    result.push_str(&params.join(",\n"));
+-    result.push_str(",\n");
++    for param in above.around(props, params) {
++        result.push_str(&format!("{indent}{indent}{param},\n"));
++    }
+ 
+     result.push_str(indent);
+-    result.push_str(") {}\n");
++    match &above.call {
++        Some(call) => result.push_str(&format!(") {{\n{indent}{indent}{call}\n{indent}}}\n")),
++        None => result.push_str(") {}\n"),
++    }
+ 
+     result
+ }
 diff --git a/src/code_actions/generate_getter_setter.rs b/src/code_actions/generate_getter_setter.rs
 index 17f1b1b..9199bea 100644
 --- a/src/code_actions/generate_getter_setter.rs
@@ -5251,6 +5473,21 @@ index 17f1b1b..9199bea 100644
      let mut result = String::new();
      let method_name = setter_method_name(&prop.name);
  
+diff --git a/src/code_actions/generate_property_hooks.rs b/src/code_actions/generate_property_hooks.rs
+index 79d8a7c..3cc3ae3 100644
+--- a/src/code_actions/generate_property_hooks.rs
++++ b/src/code_actions/generate_property_hooks.rs
+@@ -177,6 +177,10 @@ impl Backend {
+         params: &CodeActionParams,
+         out: &mut Vec<CodeActionResponse>,
+     ) {
++        if self.php_version() < crate::types::PhpVersion::new(8, 4) {
++            return;
++        }
++
+         let doc_uri: Uri = match uri.parse() {
+             Ok(u) => u,
+             Err(_) => return,
 diff --git a/src/code_actions/helpers.rs b/src/code_actions/helpers.rs
 index 9bcf96f..7e4cbd6 100644
 --- a/src/code_actions/helpers.rs
@@ -5275,6 +5512,202 @@ index 9bcf96f..7e4cbd6 100644
  }
  
  /// A deferred `quickfix` for `diagnostics`: no edit, and a `data` payload
+diff --git a/src/code_actions/implement_methods.rs b/src/code_actions/implement_methods.rs
+index 954c8f2..13ad3ac 100644
+--- a/src/code_actions/implement_methods.rs
++++ b/src/code_actions/implement_methods.rs
+@@ -6,6 +6,7 @@
+ //! for all missing methods.
+ 
+ use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
+ 
+ use tower_lsp_server::gen_lsp_types::*;
+ 
+@@ -51,9 +52,9 @@ impl Backend {
+         // and interface methods.
+         let class_loader = self.resolved_class_loader(&ctx);
+ 
+-        let missing = collect_missing_methods(current_class, &class_loader);
++        let found = missing_methods(current_class, &class_loader);
+ 
+-        if missing.is_empty() {
++        if found.is_empty() {
+             return;
+         }
+ 
+@@ -61,8 +62,20 @@ impl Backend {
+         let use_map: HashMap<String, String> = ctx.use_map.clone();
+         let file_namespace = ctx.namespace.clone();
+ 
++        let mut by_ref = Vec::new();
++        let mut missing = Vec::new();
++        for (method, owner, holder) in found {
++            let (method, reference) = match holder {
++                // `self` of a trait that the class itself uses is the class.
++                None => (method, false),
++                Some(holder) => self.as_inherited(&method, &owner, &holder, &use_map, &file_namespace),
++            };
++            missing.push(method);
++            by_ref.push(reference);
++        }
++
+         let stub_text =
+-            build_method_stubs(&missing, &use_map, &file_namespace, content, current_class);
++            build_method_stubs(&missing, &by_ref, &use_map, &file_namespace, content, current_class);
+ 
+         // Insert position: just before the closing brace of the class.
+         // `end_offset` points one byte past the `}`, so `end_offset - 1`
+@@ -113,6 +126,14 @@ pub(crate) fn collect_missing_methods(
+     class: &ClassInfo,
+     class_loader: &ResolvedClassLoader<'_>,
+ ) -> Vec<MethodInfo> {
++    missing_methods(class, class_loader).into_iter().map(|(m, ..)| m).collect()
++}
++
++/// The same with what declares each method and with what `self` means there, which is `None` where
++/// it means `class`.
++type Missing = (MethodInfo, Arc<ClassInfo>, Option<Arc<ClassInfo>>);
++
++fn missing_methods(class: &ClassInfo, class_loader: &ResolvedClassLoader<'_>) -> Vec<Missing> {
+     use crate::inheritance::{ancestors, supertypes, used_traits_deep};
+ 
+     // The concrete methods already available on this class: its own, its
+@@ -176,9 +197,9 @@ pub(crate) fn collect_missing_methods(
+     let is_implicit_enum_contract =
+         |name: &str| is_enum && matches!(name.trim_start_matches('\\'), "BackedEnum" | "UnitEnum");
+ 
+-    let mut missing: Vec<MethodInfo> = Vec::new();
++    let mut missing: Vec<Missing> = Vec::new();
+     let mut seen: HashSet<String> = HashSet::new();
+-    let mut require = |source: &ClassInfo, every_method: bool| {
++    let mut require = |source: &Arc<ClassInfo>, holder: Option<&Arc<ClassInfo>>, every_method: bool| {
+         for method in &source.methods {
+             if !every_method && !method.is_abstract {
+                 continue;
+@@ -187,7 +208,7 @@ pub(crate) fn collect_missing_methods(
+             if implemented.contains(&lower) || !seen.insert(lower) {
+                 continue;
+             }
+-            missing.push((**method).clone());
++            missing.push(((**method).clone(), source.clone(), holder.cloned()));
+         }
+     };
+ 
+@@ -197,7 +218,7 @@ pub(crate) fn collect_missing_methods(
+         if is_implicit_enum_contract(&supertype.fqn()) {
+             continue;
+         }
+-        require(&supertype, supertype.kind == ClassLikeKind::Interface);
++        require(&supertype, Some(&supertype), supertype.kind == ClassLikeKind::Interface);
+     }
+ 
+     // So does an abstract method of a trait the class or a parent uses.
+@@ -208,11 +229,11 @@ pub(crate) fn collect_missing_methods(
+         .copied()
+         .collect();
+     for (_, used) in used_traits_deep(&own_traits, class_loader) {
+-        require(&used, false);
++        require(&used, None, false);
+     }
+     for (_, parent) in ancestors(class, class_loader) {
+         for (_, used) in used_traits_deep(&parent.used_traits, class_loader) {
+-            require(&used, false);
++            require(&used, Some(&parent), false);
+         }
+     }
+ 
+@@ -225,6 +246,7 @@ pub(crate) fn collect_missing_methods(
+ /// type hints and defaults, return type, and an empty body.
+ fn build_method_stubs(
+     methods: &[MethodInfo],
++    by_ref: &[bool],
+     use_map: &HashMap<String, String>,
+     file_namespace: &Option<String>,
+     content: &str,
+@@ -234,7 +256,8 @@ fn build_method_stubs(
+ 
+     let mut result = String::new();
+ 
+-    for method in methods {
++    for (i, method) in methods.iter().enumerate() {
++        let reference = if by_ref.get(i) == Some(&true) { "&" } else { "" };
+         result.push('\n');
+ 
+         // Visibility — interface methods become public, abstract methods
+@@ -252,8 +275,8 @@ fn build_method_stubs(
+ 
+         result.push_str(&indent);
+         result.push_str(&format!(
+-            "{} {}function {}({}){}\n",
+-            vis, static_kw, method.name, params, return_type,
++            "{} {}function {}{}({}){}\n",
++            vis, static_kw, reference, method.name, params, return_type,
+         ));
+         result.push_str(&indent);
+         result.push_str("{\n");
+@@ -270,7 +293,6 @@ mod tests {
+     use crate::class_lookup::Fqn;
+     use crate::php_type::PhpType;
+     use crate::types::{ParameterInfo, Visibility};
+-    use std::sync::Arc;
+ 
+     // ── collect_missing_methods tests ───────────────────────────────────
+ 
+@@ -489,7 +511,7 @@ mod tests {
+             ..Default::default()
+         };
+ 
+-        let result = build_method_stubs(&methods, &HashMap::new(), &None, content, &class);
++        let result = build_method_stubs(&methods, &[], &HashMap::new(), &None, content, &class);
+         assert!(result.contains("public function render(): string"));
+     }
+ 
+@@ -510,7 +532,7 @@ mod tests {
+             ..Default::default()
+         };
+ 
+-        let result = build_method_stubs(&methods, &HashMap::new(), &None, content, &class);
++        let result = build_method_stubs(&methods, &[], &HashMap::new(), &None, content, &class);
+         assert!(result.contains("public static function init(): void"));
+     }
+ 
+@@ -535,7 +557,7 @@ mod tests {
+             ..Default::default()
+         };
+ 
+-        let result = build_method_stubs(&methods, &HashMap::new(), &None, content, &class);
++        let result = build_method_stubs(&methods, &[], &HashMap::new(), &None, content, &class);
+         // No return type hint should be present.
+         assert!(
+             !result.contains(": array<"),
+@@ -562,7 +584,7 @@ mod tests {
+             ..Default::default()
+         };
+ 
+-        let result = build_method_stubs(&methods, &HashMap::new(), &None, content, &class);
++        let result = build_method_stubs(&methods, &[], &HashMap::new(), &None, content, &class);
+         assert!(result.contains("protected function doWork()"));
+     }
+ 
+@@ -581,7 +603,7 @@ mod tests {
+             ..Default::default()
+         };
+ 
+-        let result = build_method_stubs(&methods, &HashMap::new(), &None, content, &class);
++        let result = build_method_stubs(&methods, &[], &HashMap::new(), &None, content, &class);
+         assert!(result.contains("public function doWork()"));
+     }
+ 
+@@ -632,7 +654,7 @@ mod tests {
+             ..Default::default()
+         };
+ 
+-        let result = build_method_stubs(&methods, &HashMap::new(), &None, content, &class);
++        let result = build_method_stubs(&methods, &[], &HashMap::new(), &None, content, &class);
+         assert!(
+             result.contains("public function process(string $name, array $options = []): void")
+         );
 diff --git a/src/code_actions/inline_method/call_site.rs b/src/code_actions/inline_method/call_site.rs
 index b9535fa..1da5e40 100644
 --- a/src/code_actions/inline_method/call_site.rs
@@ -5288,7 +5721,7 @@ index b9535fa..1da5e40 100644
              })
              .collect();
 diff --git a/src/code_actions/inline_method/callee.rs b/src/code_actions/inline_method/callee.rs
-index 083bde6..dcb08d5 100644
+index 083bde6..cc21eba 100644
 --- a/src/code_actions/inline_method/callee.rs
 +++ b/src/code_actions/inline_method/callee.rs
 @@ -105,6 +105,8 @@ impl Callee {
@@ -5325,7 +5758,7 @@ index 083bde6..dcb08d5 100644
          let mut seen_names: Vec<&str> = Vec::new();
          for access in &scope.accesses {
 +            // `self`, `static` and `parent` are listed too.
-+            if !access.name.starts_with('$') {
++            if !access.name.starts_with('$') || crate::diagnostics::helpers::SUPERGLOBALS.contains(&access.name.as_str()) {
 +                continue;
 +            }
              if access.name != "$this" && !seen_names.contains(&access.name.as_str()) {
@@ -8244,10 +8677,10 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..17dc2ac
+index 0000000..ec32387
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,928 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -8263,7 +8696,7 @@ index 0000000..17dc2ac
 +use mago_syntax::cst::class_like::member::ClassLikeMember;
 +use mago_syntax::cst::class_like::property::Property;
 +use mago_syntax::cst::{
-+    Access, Argument, ClassLikeMemberSelector, Expression, Node, Program, Sequence, Statement, Variable,
++    Access, Argument, ClassLikeMemberSelector, Expression, Identifier, Node, Program, Sequence, Statement, Variable,
 +};
 +use tower_lsp_server::gen_lsp_types::*;
 +
@@ -8277,6 +8710,7 @@ index 0000000..17dc2ac
 +use crate::diagnostics::unused_private_members::{item_removal, line_removal};
 +use crate::class_lookup::Fqn;
 +use crate::inheritance::{ancestors, supertypes, used_traits_deep};
++use crate::php_type::PhpType;
 +use crate::scope_collector::ByRefCallKind;
 +use crate::signature_render::{detect_class_indent, format_params, format_return_type};
 +use crate::symbol_map::SymbolKind;
@@ -8623,7 +9057,10 @@ index 0000000..17dc2ac
 +                    {
 +                        continue;
 +                    }
-+                    let text = override_of(m, class, content, &ctx.use_map, &ctx.namespace);
++                    let (mut m, by_ref) = self.as_inherited(m, owner, &parent, &ctx.use_map, &ctx.namespace);
++                    // What only a docblock promises may not be what the parent returns.
++                    m.return_type = None;
++                    let text = override_of(&m, by_ref, class, content, &ctx.use_map, &ctx.namespace);
 +                    let edit = TextEdit { range: Range::new(at, at), new_text: text };
 +                    out.push(CodeActionResponse::CodeAction(CodeAction {
 +                        title: format!("Override '{}' of {}", m.name, parent.name),
@@ -8956,11 +9393,126 @@ index 0000000..17dc2ac
 +pub(super) fn is_whole_string(text: &str, start: usize, end: usize) -> bool {
 +    let Some(quote @ (b'\'' | b'"')) = text.as_bytes().get(end) else { return false };
 +    let before = &text.as_bytes()[..start];
-+    before.last() == Some(quote) || before.ends_with(b"::") || before.ends_with(b"\\")
++    before.last() == Some(quote) || before.ends_with(b":") || before.ends_with(b"\\")
++}
++
++impl Backend {
++    /// The signature of `m` in words that say the same in another class of another file, and whether
++    /// the method returns a reference. `owner` declares it, and `holder` is what `self` means there:
++    /// the class that uses the trait, or `owner` itself.
++    pub(super) fn as_inherited(
++        &self,
++        m: &MethodInfo,
++        owner: &ClassInfo,
++        holder: &ClassInfo,
++        use_map: &HashMap<String, String>,
++        namespace: &Option<String>,
++    ) -> (MethodInfo, bool) {
++        let mut m = m.clone();
++        let mut own = HashMap::from([("self".to_owned(), PhpType::named(crate::atom::atom(&holder.fqn())))]);
++        if let Some(above) = &holder.parent_class {
++            own.insert("parent".to_owned(), PhpType::named(*above));
++        }
++        let uri = self.symbols.fqn_uri_index.read().get(owner.fqn().as_str()).cloned();
++        let there = uri.as_deref().map(|u| self.file_context(u));
++        let class = |name: &str| {
++            let Some(there) = &there else { return name.to_owned() };
++            let (first, rest) = name.split_at(name.find('\\').unwrap_or(name.len()));
++            if let Some(full) = crate::names::lookup_import(&there.use_map, first) {
++                return crate::names::shorten_class_fqn(&format!("{full}{rest}"), use_map, namespace);
++            }
++            let full = PhpType::parse(name);
++            let full = crate::names::qualify_written_type_names(&full, there.namespace.as_deref(), &there.use_map).to_string();
++            crate::names::shorten_class_fqn(&full, use_map, namespace)
++        };
++        let constant = |name: &str| {
++            let there = there.as_ref().and_then(|t| t.namespace.as_deref())?;
++            let full = format!("{there}\\{name}");
++            self.constant_exists(&[&full]).then(|| format!("\\{full}"))
++        };
++        let parameters = m.parameters.iter().map(|p| {
++            let mut p = p.clone();
++            p.native_type_hint = p.native_type_hint.map(|t| t.substitute(&own));
++            p.default_value = p.default_value.map(|v| respelled(&v, holder, &class, &constant).into());
++            p
++        });
++        let parameters: Vec<_> = parameters.collect();
++        m.parameters = parameters.into();
++        m.native_return_type = m.native_return_type.map(|t| t.substitute(&own));
++        let text = uri.and_then(|u| self.get_file_content(&u));
++        let by_ref = text.as_deref().and_then(|t| t.get(..m.name_offset as usize)).is_some_and(|t| t.trim_end().ends_with('&'));
++        (m, by_ref)
++    }
++}
++
++/// The default value of a parameter for a class below `holder` in another file.
++fn respelled(
++    value: &str,
++    holder: &ClassInfo,
++    class: &dyn Fn(&str) -> String,
++    constant: &dyn Fn(&str) -> Option<String>,
++) -> String {
++    const START: &str = "<?php ";
++    let source = format!("{START}{value};");
++    let mut edits: Vec<(usize, usize, String)> = crate::parser::with_parsed_program(&source, "default_value", |program, source| {
++        let mut edits = Vec::new();
++        let mut todo = vec![Node::Program(program)];
++        while let Some(node) = todo.pop() {
++            let mut put = |s: Span, new: String| edits.push((s.start.offset as usize, s.end.offset as usize, new));
++            match node {
++                Node::ClassConstantAccess(a) => {
++                    let name = &source[a.constant.span().start.offset as usize..a.constant.span().end.offset as usize];
++                    match a.class {
++                        Expression::Identifier(id) if !matches!(id, Identifier::FullyQualified(_)) => {
++                            put(id.span(), class(bytes_to_str(id.value())));
++                        }
++                        Expression::Self_(k) if name.eq_ignore_ascii_case("class") => {
++                            put(k.span(), class(&format!("\\{}", holder.fqn())));
++                        }
++                        Expression::Self_(_) => {
++                            let c = holder.constants.iter().find(|c| c.name == name && c.visibility == Visibility::Private);
++                            if let Some(v) = c.and_then(|c| c.value.as_deref()) {
++                                put(a.span(), respelled(v, holder, class, constant));
++                            }
++                        }
++                        _ => {}
++                    }
++                    continue;
++                }
++                Node::Instantiation(i) => {
++                    if let Expression::Identifier(id) = i.class {
++                        if !matches!(id, Identifier::FullyQualified(_)) {
++                            put(id.span(), class(bytes_to_str(id.value())));
++                        }
++                    }
++                    todo.extend(i.argument_list.as_ref().map(Node::ArgumentList));
++                    continue;
++                }
++                Node::ConstantAccess(a) => {
++                    if let Identifier::Local(_) = a.name {
++                        if let Some(full) = constant(bytes_to_str(a.name.value())) {
++                            put(a.span(), full);
++                        }
++                    }
++                    continue;
++                }
++                _ => {}
++            }
++            node.visit_children(|c| todo.push(c));
++        }
++        edits
++    });
++    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
++    let mut out = source;
++    for (from, to, new) in edits {
++        out.replace_range(from..to, &new);
++    }
++    out[START.len()..out.len() - 1].to_owned()
 +}
 +
 +fn override_of(
 +    m: &MethodInfo,
++    by_ref: bool,
 +    class: &ClassInfo,
 +    content: &str,
 +    use_map: &HashMap<String, String>,
@@ -8978,7 +9530,8 @@ index 0000000..17dc2ac
 +        .map(|p| format!("{}${}", if p.is_variadic { "..." } else { "" }, p.name.trim_start_matches('$')))
 +        .collect();
 +    format!(
-+        "\n{indent}{visibility} {is_static}function {}({}){returns}\n{indent}{{\n{indent}{indent}{}parent::{}({});\n{indent}}}\n",
++        "\n{indent}{visibility} {is_static}function {}{}({}){returns}\n{indent}{{\n{indent}{indent}{}parent::{}({});\n{indent}}}\n",
++        if by_ref { "&" } else { "" },
 +        m.name,
 +        format_params(m, use_map, namespace),
 +        if silent { "" } else { "return " },
@@ -9058,10 +9611,10 @@ index 0000000..17dc2ac
 +}
 diff --git a/src/code_actions/visibility.rs b/src/code_actions/visibility.rs
 new file mode 100644
-index 0000000..cf97aa5
+index 0000000..26100ee
 --- /dev/null
 +++ b/src/code_actions/visibility.rs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,252 @@
 +//! **Make public / protected / private** when it is applied: refused where something that uses the
 +//! member could not do so any more.
 +
@@ -9246,6 +9799,21 @@ index 0000000..cf97aa5
 +        }
 +        if method && own_life && name.eq_ignore_ascii_case("__construct") {
 +            used.extend(self.made_below(class, uri, private));
++            // `new $name()` where the name comes from `Foo::class`.
++            let word = content[class.keyword_offset as usize..].find(char::is_whitespace);
++            let name = word.map(|w| class.keyword_offset as usize + w + 1).filter(|n| content[*n..].starts_with(&*class.name));
++            let named = name.and_then(|n| self.find_references(uri, content, offset_to_position(content, n), false));
++            for l in named.unwrap_or_default() {
++                let at_uri = l.uri.as_str();
++                let Some(text) = self.get_file_content(at_uri) else { continue };
++                let end = position_to_byte_offset(&text, l.range.end);
++                let start = position_to_byte_offset(&text, l.range.start);
++                let line = &text[text[..start].rfind('\n').map_or(0, |i| i + 1)..start];
++                let only_compares = ["instanceof", "InstanceOf(", "@", "is_a(", "is_subclass_of(", "#["].iter().any(|w| line.contains(w));
++                if text[end..].starts_with("::class") && !only_compares && blocks(at_uri, start) {
++                    used.push((at_uri.to_owned(), l.range.start.line + 1));
++                }
++            }
 +        }
 +        for m in self.missed_usages(class, name, method) {
 +            if blocks(&m.uri, m.offset) {
@@ -9261,7 +9829,7 @@ index 0000000..cf97aa5
 +                        let before = text[..i - 1].trim_end();
 +                        before.ends_with(',') && text[i + name.len() + 1..].trim_start().starts_with([']', ')'])
 +                    };
-+                    if is_whole_string(&text, i, i + name.len()) && callable() && blocks(&at_uri, i) {
++                    if is_whole_string(&text, i, i + name.len()) && (text[..i].ends_with(':') || callable()) && blocks(&at_uri, i) {
 +                        used.push((at_uri.clone(), text[..i].matches('\n').count() as u32 + 1));
 +                    }
 +                }
@@ -9459,6 +10027,19 @@ index c8b9399..f182dbf 100644
          let line_idx = position.line as usize;
          let mut result = String::with_capacity(content.len() + 2);
  
+diff --git a/src/completion/variable/completion.rs b/src/completion/variable/completion.rs
+index 731c801..2da4eb3 100644
+--- a/src/completion/variable/completion.rs
++++ b/src/completion/variable/completion.rs
+@@ -232,7 +232,7 @@ impl Backend {
+ ///
+ /// The returned set contains variable names including the `$` prefix
+ /// (e.g. `"$user"`, `"$this"`).
+-fn collect_variables_from_symbol_map(
++pub(crate) fn collect_variables_from_symbol_map(
+     symbol_map: Option<&SymbolMap>,
+     cursor_offset: u32,
+ ) -> HashSet<String> {
 diff --git a/src/definition/global_symbols.rs b/src/definition/global_symbols.rs
 index b1b4770..f922da5 100644
 --- a/src/definition/global_symbols.rs
@@ -9588,7 +10169,7 @@ index a4a155e..86e6e21 100644
              | SymbolKind::NamespaceDeclaration { .. }
              | SymbolKind::StringKey { .. }
 diff --git a/src/diagnostics/argument_count.rs b/src/diagnostics/argument_count.rs
-index 4bbb319..5a0c15a 100644
+index 4bbb319..a5b12cb 100644
 --- a/src/diagnostics/argument_count.rs
 +++ b/src/diagnostics/argument_count.rs
 @@ -216,10 +216,44 @@ fn overload_min_args(name: &str) -> Option<u32> {
@@ -9715,6 +10296,25 @@ index 4bbb319..5a0c15a 100644
          let loader = self.resolved_class_loader(file_ctx);
          let Some(class) = loader(crate::class_lookup::Fqn::new(owner)) else {
              return false;
+@@ -561,12 +613,16 @@ impl Backend {
+             ) else {
+                 continue;
+             };
+-            out.push(make_diagnostic(
++            let mut unknown = make_diagnostic(
+                 range,
+                 DiagnosticSeverity::Error,
+                 UNKNOWN_NAMED_ARGUMENT_CODE,
+                 format!("Unknown named parameter ${name}"),
+-            ));
++            );
++            let given = |p: &str| call_site.named_arg_names.iter().any(|n| n == p);
++            let free = params.iter().map(|p| p.name.trim_start_matches('$')).filter(|p| !given(p));
++            unknown.data = Some(serde_json::json!({"parameters": free.collect::<Vec<_>>()}));
++            out.push(unknown);
+         }
+     }
+ }
 diff --git a/src/diagnostics/collect.rs b/src/diagnostics/collect.rs
 index 369e276..d322308 100644
 --- a/src/diagnostics/collect.rs
@@ -10776,6 +11376,50 @@ index 8bf7bde..c92c8c9 100644
              return_description: info.and_then(docblock::extract_return_description_from_info),
              links: info
                  .map(docblock::extract_link_urls_from_info)
+diff --git a/src/parser/file_declarations.rs b/src/parser/file_declarations.rs
+index 25b57c7..38aa25d 100644
+--- a/src/parser/file_declarations.rs
++++ b/src/parser/file_declarations.rs
+@@ -243,19 +243,29 @@ impl Backend {
+                 namespace: namespace.clone(),
+             };
+         let func_doc_ctx = doc_ctx_with(&decls.use_map, &decls.namespace);
+-        let multi_block = decls.namespace_spans.len() > 1;
++        if decls.namespace_spans.len() < 2 {
++            Self::extract_functions_from_statements(
++                program.statements.iter(),
++                &mut functions,
++                &decls.namespace,
++                Some(&func_doc_ctx),
++            );
++            return functions;
++        }
++        // Statements outside the blocks are taken together: each call goes
++        // through all functions found so far.
+         let mut block_index = 0;
+-        for statement in program.statements.iter() {
+-            let block = match statement {
+-                Statement::Namespace(_) if multi_block => {
+-                    block_index += 1;
+-                    Some(&decls.namespace_spans[block_index - 1])
+-                }
+-                _ => None,
+-            };
++        let statements: Vec<_> = program.statements.iter().collect();
++        for group in statements.chunk_by(|a, b| {
++            !matches!(a, Statement::Namespace(_)) && !matches!(b, Statement::Namespace(_))
++        }) {
++            let block = matches!(group[0], Statement::Namespace(_)).then(|| {
++                block_index += 1;
++                &decls.namespace_spans[block_index - 1]
++            });
+             let block_doc_ctx = block.map(|span| doc_ctx_with(&span.use_map, &span.namespace));
+             Self::extract_functions_from_statements(
+-                std::iter::once(statement),
++                group.iter().copied(),
+                 &mut functions,
+                 &decls.namespace,
+                 Some(block_doc_ctx.as_ref().unwrap_or(&func_doc_ctx)),
 diff --git a/src/parser/functions.rs b/src/parser/functions.rs
 index b68c653..d733232 100644
 --- a/src/parser/functions.rs
@@ -14764,10 +15408,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..d72f213
+index 0000000..ae26456
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,474 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -14812,6 +15456,23 @@ index 0000000..d72f213
 +    pub file: usize,
 +    pub extension: &'static str,
 +    pub source: &'static str,
++}
++
++/// A member that a class has itself or from above.
++#[derive(Clone, Debug)]
++pub struct NamedMember {
++    /// Without `$`.
++    pub name: String,
++    pub kind: MemberKind,
++    pub is_static: bool,
++    pub is_public: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MemberKind {
++    Method,
++    Property,
++    Constant,
 +}
 +
 +thread_local! {
@@ -14862,6 +15523,68 @@ index 0000000..d72f213
 +                self.ensure_workspace_indexed();
 +                true
 +            })
++    }
++
++    /// The full names of all functions of the project, its packages and PHP.
++    pub fn function_names(&self) -> Vec<String> {
++        let own = self.symbols.global_functions.read();
++        let packages = self.symbols.autoload_function_index.read();
++        let built_in = self.stub_function_index.read();
++        own.keys().chain(packages.keys()).chain(built_in.keys()).map(str::to_owned).collect()
++    }
++
++    /// The full names of all classes of the project, its packages and PHP.
++    pub fn class_names(&self) -> Vec<String> {
++        let own = self.symbols.fqn_uri_index.read();
++        let built_in = self.stub_index.read();
++        own.keys().chain(built_in.keys()).map(str::to_owned).collect()
++    }
++
++    /// The full names of all constants outside classes.
++    pub fn constant_names(&self) -> Vec<String> {
++        let own = self.symbols.global_defines.read();
++        let packages = self.symbols.autoload_constant_index.read();
++        let built_in = self.stub_constant_index.read();
++        let built_in = built_in.keys().map(|n| (*n).to_owned());
++        own.keys().chain(packages.keys()).cloned().chain(built_in).collect()
++    }
++
++    /// The classes that a file imports: the short name and the full one.
++    pub fn imports(&self, uri: &str) -> Vec<(String, String)> {
++        self.file_context(uri).use_map.into_iter().collect()
++    }
++
++    /// The variables that a place in a file knows, with `$`.
++    pub fn variables_at(&self, uri: &str, offset: u32) -> Vec<String> {
++        let map = self.symbol_map_for(uri);
++        let known = crate::completion::variable::completion::collect_variables_from_symbol_map;
++        known(map.as_deref(), offset).into_iter().collect()
++    }
++
++    /// All members that a class has, but what is private above it.
++    pub fn members_of(&self, class: &str) -> Vec<NamedMember> {
++        let mut todo = std::collections::VecDeque::from([(class.to_owned(), true)]);
++        let mut seen = std::collections::HashSet::new();
++        let mut found = Vec::new();
++        while let Some((name, own)) = todo.pop_front() {
++            if !seen.insert(name.to_ascii_lowercase()) {
++                continue;
++            }
++            let Some(c) = self.class_named(&name) else { continue };
++            let mut add = |name: &str, kind, is_static, v: crate::types::Visibility| {
++                if own || v != crate::types::Visibility::Private {
++                    let name = name.trim_start_matches('$').to_owned();
++                    let is_public = v == crate::types::Visibility::Public;
++                    found.push(NamedMember { name, kind, is_static, is_public });
++                }
++            };
++            c.methods.iter().for_each(|m| add(&m.name, MemberKind::Method, m.is_static, m.visibility));
++            c.properties.iter().for_each(|p| add(&p.name, MemberKind::Property, p.is_static, p.visibility));
++            c.constants.iter().for_each(|k| add(&k.name, MemberKind::Constant, true, k.visibility));
++            todo.extend(c.used_traits.iter().map(|n| (n.to_string(), own)));
++            todo.extend(c.parent_class.iter().chain(&c.interfaces).map(|n| (n.to_string(), false)));
++        }
++        found
 +    }
 +
 +    /// The class of this full name, wherever it is declared.
@@ -15215,6 +15938,55 @@ index 6340b2a..dcb9a5e 100644
          }
          Ok(outcome.edit)
      }
+diff --git a/src/signature_render.rs b/src/signature_render.rs
+index 89de9aa..b1f85bc 100644
+--- a/src/signature_render.rs
++++ b/src/signature_render.rs
+@@ -27,7 +27,7 @@ pub(crate) fn format_params(
+         // promoting a docblock type (e.g. `string`) onto an untyped parent
+         // parameter would illegally narrow the override.
+         if let Some(ref hint) = param.native_type_hint {
+-            let shortened = shorten_php_type_direct(hint, use_map, file_namespace);
++            let shortened = shorten_native_type(hint, use_map, file_namespace);
+             if !shortened.is_empty() {
+                 s.push_str(&shortened);
+                 s.push(' ');
+@@ -98,7 +98,7 @@ pub(crate) fn format_return_type(
+ ) -> String {
+     // Prefer native return type (the actual PHP source-level type hint).
+     if let Some(ref native) = method.native_return_type {
+-        let shortened = shorten_php_type_direct(native, use_map, file_namespace);
++        let shortened = shorten_native_type(native, use_map, file_namespace);
+         if !shortened.is_empty() {
+             return format!(": {}", shortened);
+         }
+@@ -122,7 +122,7 @@ pub(crate) fn docblock_return_hint(method: &MethodInfo) -> Option<PhpType> {
+     // `@return $this` has no native spelling; `static` is the hint PHP
+     // itself uses for fluent returns.
+     let ret = replace_this_with_static(method.return_type.as_ref()?);
+-    is_valid_native_hint(&ret, method.template_params()).then_some(ret)
++    is_valid_native_hint(&ret, method.template_params()).then(|| ret.to_native_hint_typed())?
+ }
+ 
+ /// Whether the hint [`format_return_type`] generates expresses `method`'s
+@@ -190,6 +190,17 @@ fn shorten_type(
+         .to_string()
+ }
+ 
++/// Like [`shorten_php_type_direct`] for a type that PHP itself reads, where
++/// every name is a class and a global one needs its `\\` in a namespace.
++fn shorten_native_type(
++    ty: &PhpType,
++    use_map: &HashMap<String, String>,
++    file_namespace: &Option<String>,
++) -> String {
++    ty.resolve_names(&|name| crate::names::shorten_class_fqn(name, use_map, file_namespace))
++        .to_string()
++}
++
+ /// Shorten a [`PhpType`] directly, without round-tripping through a string.
+ fn shorten_php_type_direct(
+     ty: &PhpType,
 diff --git a/src/stub_patches/functions.rs b/src/stub_patches/functions.rs
 index e44b5db..3b97321 100644
 --- a/src/stub_patches/functions.rs
