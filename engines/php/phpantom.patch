@@ -923,6 +923,506 @@ index 9927ce0..0ff7350 100644
      skip_in_template(REFACTOR, Backend::collect_create_test_actions),
      offer_in_resource(QUICKFIX, Backend::collect_create_missing_view_actions),
      offer_in_resource(QUICKFIX, Backend::collect_fix_magento_module_name_actions),
+diff --git a/src/code_actions/effects.rs b/src/code_actions/effects.rs
+new file mode 100644
+index 0000000..ccb427e
+--- /dev/null
++++ b/src/code_actions/effects.rs
+@@ -0,0 +1,494 @@
++//! What evaluating an expression does besides giving a value, so that a
++//! refactoring can tell whether two of them may change places.
++
++use std::cell::RefCell;
++use std::collections::HashSet;
++
++use mago_span::HasSpan;
++use mago_syntax::cst::*;
++
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::text_position::{offset_to_position, position_to_byte_offset};
++
++/// Calls followed into calls.
++const DEPTH: usize = 5;
++
++/// Functions of PHP that do nothing but give a value and that the stubs do
++/// not mark `#[Pure]`.
++const QUIET: &[&str] = &[
++    "array_chunk",
++    "assert",
++    "class_exists",
++    "compact",
++    "date",
++    "func_get_args",
++    "get_class",
++    "get_debug_type",
++    "gettype",
++    "hash",
++    "hrtime",
++    "iterator_count",
++    "json_decode",
++    "json_encode",
++    "max",
++    "method_exists",
++    "microtime",
++    "min",
++    "preg_grep",
++    "preg_quote",
++    "preg_replace",
++    "preg_split",
++    "serialize",
++    "strtotime",
++    "time",
++    "unserialize",
++];
++
++/// Functions of PHP that write to arguments they take by reference, and do
++/// nothing else, with where those are; each says how many come before.
++const WRITES_ARGUMENT: &[(&str, usize)] = &[
++    ("array_multisort", 0),
++    ("array_pop", 0),
++    ("array_push", 0),
++    ("array_shift", 0),
++    ("array_splice", 0),
++    ("array_unshift", 0),
++    ("array_walk", 0),
++    ("arsort", 0),
++    ("asort", 0),
++    ("end", 0),
++    ("krsort", 0),
++    ("ksort", 0),
++    ("natcasesort", 0),
++    ("natsort", 0),
++    ("next", 0),
++    ("preg_match", 2),
++    ("preg_match_all", 2),
++    ("prev", 0),
++    ("reset", 0),
++    ("rsort", 0),
++    ("settype", 0),
++    ("shuffle", 0),
++    ("similar_text", 2),
++    ("sort", 0),
++    ("str_ireplace", 3),
++    ("str_replace", 3),
++    ("uasort", 0),
++    ("uksort", 0),
++    ("usort", 0),
++];
++
++/// Functions of PHP that do what the callback they are given does.
++const CALLS_BACK: &[&str] = &[
++    "array_all",
++    "array_any",
++    "array_filter",
++    "array_find",
++    "array_find_key",
++    "array_map",
++    "array_reduce",
++    "array_walk",
++    "preg_replace_callback",
++    "uasort",
++    "uksort",
++    "usort",
++];
++
++/// Where such a function takes its callback.
++fn callback_at(name: &str) -> usize {
++    usize::from(!matches!(name, "array_map"))
++}
++
++/// What evaluating an expression reads and changes outside the variables
++/// of the code around it.
++#[derive(Default, Debug)]
++struct Effects {
++    /// The first thing that may change something, as it is written.
++    changes: Option<String>,
++    /// It runs code that can't be read, which may change any property.
++    unknown: bool,
++    /// The first thing that reads what a call can change, as it is written.
++    reads: Option<String>,
++    /// Properties read in the expression itself.
++    properties_read: Vec<String>,
++    /// Properties the code it runs is known to write.
++    properties_written: Vec<String>,
++}
++
++impl Effects {
++    fn change(&mut self, what: &str) {
++        self.changes.get_or_insert_with(|| what.to_string());
++    }
++
++    fn read(&mut self, what: &str) {
++        self.reads.get_or_insert_with(|| what.to_string());
++    }
++
++    /// Code that can't be read, or isn't known.
++    fn unknown(&mut self, what: &str) {
++        self.unknown = true;
++        self.change(what);
++    }
++
++    /// Whether running `self` can change what `other` reads.
++    fn disturbs(&self, other: &Self) -> bool {
++        self.changes.is_some() && (other.changes.is_some() || other.reads.is_some())
++            || self.unknown && !other.properties_read.is_empty()
++            || self.properties_written.iter().any(|name| other.properties_read.contains(name))
++    }
++}
++
++/// Code being read: a file, and whether `$this` is an object being made.
++struct Code<'a> {
++    uri: &'a str,
++    content: &'a str,
++    new_object: bool,
++    depth: usize,
++    /// The expression itself, not the body of something it calls.
++    outer: bool,
++}
++
++impl Backend {
++    /// What runs before the expression at `selection` in the statement that
++    /// starts at `from` and may not run after it, as it is written.
++    pub(super) fn runs_before(
++        &self,
++        uri: &str,
++        content: &str,
++        from: usize,
++        selection: (usize, usize),
++    ) -> Option<String> {
++        let selection = (selection.0 as u32, selection.1 as u32);
++        crate::parser::with_parsed_program(content, "effects", |program, _| {
++            let path = super::extract_variable::path_to(program, selection);
++            let selected = path
++                .iter()
++                .rposition(|node| super::extract_variable::span_of(node) == selection)?;
++            let visited = RefCell::new(HashSet::new());
++            let code = Code { uri, content, new_object: false, depth: 0, outer: true };
++            let mut of_selection = Effects::default();
++            self.note_effects(path[selected], &code, &visited, &mut of_selection);
++            if of_selection.changes.is_none() && of_selection.reads.is_none() && of_selection.properties_read.is_empty() {
++                return None;
++            }
++            // Whatever hangs off the way down to the selection, left of it.
++            let mut before: Vec<Node<'_, '_>> = Vec::new();
++            for node in &path[..selected] {
++                if (node.start_offset() as usize) < from {
++                    continue;
++                }
++                node.visit_children(|child| {
++                    let span = super::extract_variable::span_of(&child);
++                    if span.1 <= selection.0 {
++                        before.push(child);
++                    }
++                });
++            }
++            for node in before {
++                let visited = RefCell::new(HashSet::new());
++                let mut of_node = Effects::default();
++                self.note_effects(node, &code, &visited, &mut of_node);
++                if of_node.disturbs(&of_selection) || of_selection.disturbs(&of_node) {
++                    let span = node.span();
++                    let text = content.get(span.start.offset as usize..span.end.offset as usize)?;
++                    return Some(of_node.changes.or(of_node.reads).unwrap_or_else(|| text.to_string()));
++                }
++            }
++            None
++        })
++    }
++
++    fn note_effects(
++        &self,
++        node: Node<'_, '_>,
++        code: &Code<'_>,
++        visited: &RefCell<HashSet<(String, usize)>>,
++        out: &mut Effects,
++    ) {
++        let span = node.span();
++        let text = || {
++            code.content
++                .get(span.start.offset as usize..span.end.offset as usize)
++                .unwrap_or("a call")
++        };
++        match node {
++            // Runs only when it is called.
++            Node::Closure(_) | Node::ArrowFunction(_) | Node::AnonymousClass(_) => return,
++            Node::Function(_) | Node::Class(_) if !code.outer => return,
++            Node::FunctionCall(call) => self.note_function_call(call, text(), code, visited, out),
++            Node::MethodCall(call) => self.note_named_call(&call.method, text(), code, visited, out),
++            Node::NullSafeMethodCall(call) => self.note_named_call(&call.method, text(), code, visited, out),
++            Node::StaticMethodCall(call) => self.note_named_call(&call.method, text(), code, visited, out),
++            Node::Instantiation(new) => match new.class {
++                Expression::Identifier(class) => {
++                    self.note_declaration(class.span().end.offset as usize, text(), true, code, visited, out);
++                }
++                Expression::AnonymousClass(_) => {}
++                _ => out.unknown(text()),
++            },
++            Node::Assignment(assignment) => self.note_write(assignment.lhs, text(), code, out),
++            Node::UnaryPostfix(unary) => self.note_write(unary.operand, text(), code, out),
++            Node::UnaryPrefix(unary) if unary.operator.is_increment_or_decrement() => {
++                self.note_write(unary.operand, text(), code, out);
++            }
++            Node::PropertyAccess(access) if code.outer => match &access.property {
++                ClassLikeMemberSelector::Identifier(name) => {
++                    out.properties_read.push(bytes_to_str(name.value).to_string());
++                }
++                _ => out.read(text()),
++            },
++            // The fields of an object being made are its own.
++            Node::PropertyAccess(_) if !code.new_object => out.read(text()),
++            Node::StaticPropertyAccess(_) if !code.outer => out.read(text()),
++            Node::StaticPropertyAccess(access) => {
++                if let Variable::Direct(name) = &access.property {
++                    out.properties_read
++                        .push(bytes_to_str(name.name).trim_start_matches('$').to_string());
++                }
++            }
++            Node::Yield(_)
++            | Node::Clone(_)
++            | Node::Pipe(_)
++            | Node::Echo(_)
++            | Node::EchoTag(_)
++            | Node::Inline(_)
++            | Node::Global(_)
++            | Node::Static(_)
++            | Node::Unset(_)
++            | Node::IncludeConstruct(_)
++            | Node::IncludeOnceConstruct(_)
++            | Node::RequireConstruct(_)
++            | Node::RequireOnceConstruct(_)
++            | Node::EvalConstruct(_)
++            | Node::PrintConstruct(_)
++            | Node::ExitConstruct(_)
++            | Node::DieConstruct(_)
++            | Node::ShellExecuteString(_) => out.change(text()),
++            _ => {}
++        }
++        node.visit_children(|child| self.note_effects(child, code, visited, out));
++    }
++
++    /// What a write to `target` changes; one to a variable stays in the code
++    /// that makes it.
++    fn note_write(&self, target: &Expression<'_>, text: &str, code: &Code<'_>, out: &mut Effects) {
++        match target {
++            Expression::Parenthesized(inner) => self.note_write(inner.expression, text, code, out),
++            // The one that extracts looks at what is written in the
++            // statement itself.
++            Expression::Variable(_) => {}
++            Expression::ArrayAccess(access) => self.note_write(access.array, text, code, out),
++            Expression::ArrayAppend(append) => self.note_write(append.array, text, code, out),
++            Expression::Array(_) | Expression::List(_) if !text.contains("->") && !text.contains("::") => {}
++            Expression::Access(Access::Property(access)) => {
++                let of_new = code.new_object
++                    && matches!(access.object, Expression::Variable(Variable::Direct(v)) if v.name == b"$this");
++                if of_new {
++                    return;
++                }
++                if let ClassLikeMemberSelector::Identifier(name) = &access.property {
++                    out.properties_written.push(bytes_to_str(name.value).to_string());
++                }
++                out.change(text);
++            }
++            Expression::Access(Access::StaticProperty(access)) => {
++                if let Variable::Direct(name) = &access.property {
++                    out.properties_written
++                        .push(bytes_to_str(name.name).trim_start_matches('$').to_string());
++                }
++                out.change(text);
++            }
++            _ => out.change(text),
++        }
++    }
++
++    fn note_function_call(
++        &self,
++        call: &FunctionCall<'_>,
++        text: &str,
++        code: &Code<'_>,
++        visited: &RefCell<HashSet<(String, usize)>>,
++        out: &mut Effects,
++    ) {
++        let Expression::Identifier(id) = call.function else {
++            return out.unknown(text);
++        };
++        let name = bytes_to_str(id.value()).trim_start_matches('\\').to_ascii_lowercase();
++        let arguments = || call.argument_list.arguments.iter();
++        let written = WRITES_ARGUMENT.iter().find(|(function, _)| *function == name);
++        if let Some(argument) = written.and_then(|(_, at)| arguments().nth(*at)) {
++            self.note_write(argument.value(), text, code, out);
++        }
++        if CALLS_BACK.contains(&name.as_str()) {
++            match arguments().nth(callback_at(&name)).map(|argument| argument.value()) {
++                Some(Expression::Closure(closure)) => {
++                    self.note_effects(Node::Block(&closure.body), code, visited, out);
++                }
++                Some(Expression::ArrowFunction(arrow)) => {
++                    self.note_effects(Node::Expression(arrow.expression), code, visited, out);
++                }
++                Some(Expression::Literal(Literal::String(function))) => {
++                    let function = function.value.map(bytes_to_str).unwrap_or_default().to_ascii_lowercase();
++                    match self.stub_function_index.read().get(function.as_str()) {
++                        Some(stub) if marked_pure(stub, &function).is_some() => {}
++                        _ => out.unknown(text),
++                    }
++                }
++                Some(Expression::Literal(_)) | None => {}
++                Some(_) => out.unknown(text),
++            }
++            return;
++        }
++        if written.is_some() {
++            return;
++        }
++        if QUIET.contains(&name.as_str()) {
++            return;
++        }
++        let stub = self.stub_function_index.read().get(name.as_str()).copied();
++        if let Some(stub) = stub {
++            match marked_pure(stub, &name) {
++                Some(true) => {}
++                Some(false) => out.read(text),
++                None => out.change(text),
++            }
++            return;
++        }
++        self.note_declaration(id.span().end.offset as usize, text, false, code, visited, out);
++    }
++
++    fn note_named_call(
++        &self,
++        name: &ClassLikeMemberSelector<'_>,
++        text: &str,
++        code: &Code<'_>,
++        visited: &RefCell<HashSet<(String, usize)>>,
++        out: &mut Effects,
++    ) {
++        match name {
++            ClassLikeMemberSelector::Identifier(id) => {
++                self.note_declaration(id.span.end.offset as usize, text, false, code, visited, out);
++            }
++            _ => out.unknown(text),
++        }
++    }
++
++    /// The effects of the body declared for the name that ends at
++    /// `name_end`: a function, a method, or with `new_object` a constructor.
++    fn note_declaration(
++        &self,
++        name_end: usize,
++        text: &str,
++        new_object: bool,
++        code: &Code<'_>,
++        visited: &RefCell<HashSet<(String, usize)>>,
++        out: &mut Effects,
++    ) {
++        if code.depth >= DEPTH {
++            return out.unknown(text);
++        }
++        let position = offset_to_position(code.content, name_end.saturating_sub(1));
++        let locations = self.resolve_definition(code.uri, code.content, position);
++        let uri = match locations.as_slice() {
++            [location] => location.uri.to_string(),
++            _ => String::new(),
++        };
++        // One of PHP's exceptions only notes where it was made.
++        if new_object && is_exception(code.content, name_end) && !uri.starts_with("file:") {
++            return;
++        }
++        let Some(location) = locations.first().filter(|_| !uri.is_empty()) else {
++            return out.unknown(text);
++        };
++        let Some(content) = self.get_file_content(&uri) else {
++            return out.unknown(text);
++        };
++        let at = position_to_byte_offset(&content, location.range.start);
++        if !visited.borrow_mut().insert((uri.clone(), at)) {
++            return;
++        }
++        let mut called = Effects::default();
++        let known = crate::parser::with_parsed_program(&content, "effects_callee", |program, _| {
++            let path = super::extract_variable::path_to(program, (at as u32, at as u32 + 1));
++            let body = path.iter().rev().find_map(|node| match node {
++                Node::Method(method) if !new_object || method.name.value.eq_ignore_ascii_case(b"__construct") => {
++                    Some(match &method.body {
++                        MethodBody::Concrete(block) => Some(Node::Block(block)),
++                        MethodBody::Abstract(_) => None,
++                    })
++                }
++                Node::Function(function) => Some(Some(Node::Block(&function.body))),
++                Node::Class(class) => Some(new_object.then_some(()).and_then(|()| {
++                    let constructor = class.members.iter().find_map(|member| match member {
++                        ClassLikeMember::Method(m) if m.name.value.eq_ignore_ascii_case(b"__construct") => Some(m),
++                        _ => None,
++                    });
++                    match constructor.map(|m| &m.body) {
++                        Some(MethodBody::Concrete(block)) => Some(Node::Block(block)),
++                        Some(MethodBody::Abstract(_)) => None,
++                        // One of a parent, or none at all.
++                        None => Some(Node::Class(class)),
++                    }
++                })),
++                _ => None,
++            });
++            match body.flatten() {
++                Some(Node::Class(class)) => {
++                    let parent = class.extends.as_ref().and_then(|extends| extends.types.iter().next());
++                    if let Some(parent) = parent {
++                        let inner = Code { uri: &uri, content: &content, new_object, depth: code.depth + 1, outer: false };
++                        self.note_declaration(parent.span().end.offset as usize, text, true, &inner, visited, &mut called);
++                    }
++                    true
++                }
++                Some(body) => {
++                    let inner = Code {
++                        uri: &uri,
++                        content: &content,
++                        new_object,
++                        depth: code.depth + 1,
++                        outer: false,
++                    };
++                    self.note_effects(body, &inner, visited, &mut called);
++                    let overridable = path.iter().any(|node| {
++                        matches!(node, Node::Method(m) if !new_object
++                            && !m.modifiers.iter().any(|x| matches!(x, Modifier::Private(_) | Modifier::Final(_))))
++                    });
++                    let name = path.iter().rev().find_map(|node| match node {
++                        Node::Method(m) => Some(bytes_to_str(m.name.value).to_string()),
++                        _ => None,
++                    });
++                    !overridable || name.is_none_or(|name| !self.is_overridden(&uri, at, &name))
++                }
++                None => false,
++            }
++        });
++        out.properties_written.append(&mut called.properties_written);
++        if !known || called.reads.is_some() {
++            out.read(text);
++        }
++        if !known || called.unknown {
++            out.unknown(text);
++        } else if called.changes.is_some() {
++            out.change(text);
++        }
++    }
++}
++
++/// Whether the name that ends at `end` is that of an exception of PHP.
++fn is_exception(content: &str, end: usize) -> bool {
++    let name = content.get(..end).unwrap_or_default();
++    ["Exception", "Error"].iter().any(|kind| name.ends_with(kind))
++}
++
++/// Whether the stub marks the function `#[Pure]`, or `#[Pure(true)]` for
++/// one that reads something besides its arguments; `None` for neither.
++fn marked_pure(stub: &str, name: &str) -> Option<bool> {
++    let lower = stub.to_ascii_lowercase();
++    let at = lower.find(&format!("function {name}("))?;
++    let head = &lower[..at];
++    let head = &head[head.rfind(['}', ';']).map_or(0, |end| end + 1)..];
++    let mark = head.rfind("#[pure")?;
++    Some(!head[mark..].starts_with("#[pure(true"))
++}
 diff --git a/src/code_actions/encapsulate.rs b/src/code_actions/encapsulate.rs
 new file mode 100644
 index 0000000..d6f231b
@@ -4090,7 +4590,7 @@ index 0000000..4fe299d
 +    })
 +}
 diff --git a/src/code_actions/extract_variable.rs b/src/code_actions/extract_variable.rs
-index cacba44..aaf4d45 100644
+index cacba44..a149a2f 100644
 --- a/src/code_actions/extract_variable.rs
 +++ b/src/code_actions/extract_variable.rs
 @@ -8,7 +8,7 @@
@@ -4263,10 +4763,19 @@ index cacba44..aaf4d45 100644
  /// Whether the last node of `path` is a place that is written to, or that
  /// must stay a variable (the operand of `isset()`, `unset()`, `empty()`,
  /// the left of `??`, a `&` reference, the array a `foreach` walks by
-@@ -629,6 +739,69 @@ fn declaration_edit(content: &str, insert_at: usize, name: &str, rhs: &str) -> T
+@@ -629,6 +739,78 @@ fn declaration_edit(content: &str, insert_at: usize, name: &str, rhs: &str) -> T
      }
  }
  
++fn runs_first(other: &str) -> String {
++    let line = other.lines().next().unwrap_or_default();
++    let dots = if line.len() < other.len() { "…" } else { "" };
++    format!(
++        "`{line}{dots}` runs before it in the statement and would run after it, and one may change \
++         what the other sees; extract `{line}{dots}` first"
++    )
++}
++
 +const BY_REFERENCE: &str = "the call it is passed to changes it";
 +
 +/// Whether the expression at `selection` still has the value at `place`
@@ -4333,7 +4842,7 @@ index cacba44..aaf4d45 100644
  // ─── Scope map building ─────────────────────────────────────────────────────
  
  /// Build a `ScopeMap` for the file by walking the AST.
-@@ -772,9 +945,11 @@ impl Backend {
+@@ -772,9 +954,11 @@ impl Backend {
          let base_name = generate_variable_name(selected_text);
          let scope_map = build_scope_map(content, start_offset as u32);
          let existing_vars = scope_map.variables_in_scope(start_offset as u32);
@@ -4347,7 +4856,7 @@ index cacba44..aaf4d45 100644
          let replacement_text = format!("${}", var_name);
  
          let doc_uri: Uri = match data.uri.parse() {
-@@ -819,6 +994,23 @@ impl Backend {
+@@ -819,6 +1003,28 @@ impl Backend {
                  }
                  kept.push((start, end));
              }
@@ -4368,10 +4877,15 @@ index cacba44..aaf4d45 100644
 +                .map(|site| site.insert_at)
 +                .min()
 +                .unwrap_or(anchor.insert_at);
++
++            let first = kept.iter().copied().min().unwrap_or(selection);
++            if let Some(other) = self.runs_before(&data.uri, content, insert_at, first) {
++                return super::semadex::refuse(runs_first(&other));
++            }
  
              let mut edits = vec![declaration_edit(content, insert_at, &var_name, rhs)];
              edits.extend(crate::code_actions::replace_spans_edits(
-@@ -831,6 +1023,12 @@ impl Backend {
+@@ -831,6 +1037,15 @@ impl Backend {
          } else {
              // ── Single occurrence mode ──────────────────────────────
              let site = extraction_sites(content, &[selection])[0]?;
@@ -4380,6 +4894,9 @@ index cacba44..aaf4d45 100644
 +            }
 +            if !same_value(content, &scope_map, selection, selection, site.insert_at as u32) {
 +                return super::semadex::refuse("the statement changes its value before it reads it");
++            }
++            if let Some(other) = self.runs_before(&data.uri, content, site.insert_at, selection) {
++                return super::semadex::refuse(runs_first(&other));
 +            }
              let edit_replace = TextEdit {
                  range: crate::text_position::byte_range_to_lsp_range(
@@ -4531,9 +5048,18 @@ index 083bde6..dcb08d5 100644
                  seen_names.push(&access.name);
              }
 diff --git a/src/code_actions/inline_method/mod.rs b/src/code_actions/inline_method/mod.rs
-index e026ddf..37537d7 100644
+index e026ddf..578c49d 100644
 --- a/src/code_actions/inline_method/mod.rs
 +++ b/src/code_actions/inline_method/mod.rs
+@@ -219,7 +219,7 @@ impl Backend {
+     /// Whether a subclass declares its own `method` of the class declared
+     /// around `offset` in `uri`.  Waits for the workspace index, so that
+     /// every subclass is seen.
+-    fn is_overridden(&self, uri: &str, offset: usize, method: &str) -> bool {
++    pub(super) fn is_overridden(&self, uri: &str, offset: usize, method: &str) -> bool {
+         let Some(class) = self.class_at_offset(uri, offset as u32) else {
+             return true;
+         };
 @@ -238,6 +238,23 @@ impl Backend {
              })
      }
@@ -5318,19 +5844,20 @@ index 0000000..aa213fb
 +    }
 +}
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..6ba5d88 100644
+index a8787d0..b5fe52f 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
-@@ -126,6 +126,8 @@ mod convert_to_closure;
+@@ -126,6 +126,9 @@ mod convert_to_closure;
  mod convert_to_instance_variable;
  mod convert_to_interpolation;
  pub(crate) mod create_missing_view;
 +mod create_from_use;
++mod effects;
 +mod encapsulate;
  mod create_test;
  pub(crate) mod cursor_context;
  mod data_provider_fixes;
-@@ -133,6 +135,7 @@ pub(crate) mod explicit_nullable;
+@@ -133,6 +136,7 @@ pub(crate) mod explicit_nullable;
  mod extract_constant;
  mod extract_function;
  mod extract_interface;
@@ -5338,7 +5865,7 @@ index a8787d0..6ba5d88 100644
  mod extract_variable;
  mod fix_class_case;
  mod fix_class_name;
-@@ -151,9 +154,12 @@ pub(crate) mod naming;
+@@ -151,9 +155,12 @@ pub(crate) mod naming;
  mod parent_call_fixes;
  pub(crate) mod phpstan;
  mod promote_constructor_param;
@@ -7277,16 +7804,17 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..6c812b1
+index 0000000..d35e2e8
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,810 @@
+@@ -0,0 +1,811 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
 +//! They are offered for a cursor, not a selection: a whole line would list every method a class
 +//! inherits.
 +
++use std::borrow::Cow;
 +use std::cell::RefCell;
 +use std::collections::{HashMap, HashSet};
 +use std::path::Path;
@@ -7326,7 +7854,7 @@ index 0000000..6c812b1
 +    /// What the refactoring that is resolved here should call the thing it makes.
 +    static GIVEN: RefCell<Option<String>> = const { RefCell::new(None) };
 +    /// Why the refactoring that is resolved here has no edit.
-+    static REFUSED: RefCell<Option<&'static str>> = const { RefCell::new(None) };
++    static REFUSED: RefCell<Option<Cow<'static, str>>> = const { RefCell::new(None) };
 +}
 +
 +/// Whether an action makes something the client can name with `newName`.
@@ -7343,8 +7871,8 @@ index 0000000..6c812b1
 +}
 +
 +/// No edit, and why.
-+pub(super) fn refuse<T>(reason: &'static str) -> Option<T> {
-+    REFUSED.set(Some(reason));
++pub(super) fn refuse<T>(reason: impl Into<Cow<'static, str>>) -> Option<T> {
++    REFUSED.set(Some(reason.into()));
 +    None
 +}
 +
@@ -7422,7 +7950,7 @@ index 0000000..6c812b1
 +                let name = raw["newName"].as_str().unwrap_or("").trim().trim_start_matches('$');
 +                Some(if name.is_empty() {
 +                    REFUSED.set(None);
-+                    self.extract(&data, &content).ok_or_else(|| REFUSED.take().unwrap_or(STALE).into())
++                    self.extract(&data, &content).ok_or_else(|| REFUSED.take().unwrap_or(STALE.into()).into())
 +                } else {
 +                    self.extract_named(&data, &content, name)
 +                })
@@ -8624,10 +9152,25 @@ index 3f28181..da5255c 100644
  /// before it, so pulls sent on every keystroke while the worker is
  /// still debouncing never pile up in tower-lsp's concurrency slots.
 diff --git a/src/diagnostics/type_errors/arguments.rs b/src/diagnostics/type_errors/arguments.rs
-index 466d203..6535a48 100644
+index 466d203..3afabe3 100644
 --- a/src/diagnostics/type_errors/arguments.rs
 +++ b/src/diagnostics/type_errors/arguments.rs
-@@ -857,6 +857,12 @@ impl<'a> ArgumentCheck<'a> {
+@@ -826,6 +826,14 @@ impl<'a> ArgumentCheck<'a> {
+         }
+ 
+         let native = param.enforced_type();
++        // `array_map(null, $a, $b)` pairs the arrays up. The hint that says
++        // what the callback takes leaves the `null` of PHP's own out.
++        if arg_type.is_null()
++            && param.name == "$callback"
++            && native.as_ref().is_some_and(|native| native.accepts_null())
++        {
++            return;
++        }
+         if self.docblock_types {
+             // Skip the declared type of a parameter whose substituted type
+             // came solely from resolving this very argument (e.g. PHPUnit's
+@@ -857,6 +865,12 @@ impl<'a> ArgumentCheck<'a> {
                  return;
              }
          }
@@ -9395,6 +9938,74 @@ index 8583cb7..73f751c 100644
      let digits = key.strip_prefix('-').unwrap_or(key);
      !digits.is_empty()
          && digits.bytes().all(|b| b.is_ascii_digit())
+diff --git a/src/php_type/transform.rs b/src/php_type/transform.rs
+index e9d945e..e071fa3 100644
+--- a/src/php_type/transform.rs
++++ b/src/php_type/transform.rs
+@@ -589,10 +589,63 @@ impl PhpType {
+                     *order,
+                 )
+             }
++            TypeKind::Union(_) => self
++                .map_children(&|t| t.resolve_names(resolver))
++                .with_mocks_intersected(&|| resolver("X").starts_with("PHPUnit\\")),
+             _ => self.map_children(&|t| t.resolve_names(resolver)),
+         }
+     }
+ 
++    /// `Mailer|MockObject` as `Mailer&MockObject`.  Tests write the union
++    /// from the time before intersection types, and mean one object that is
++    /// both.  Only PHPUnit's own code means a union.
++    fn with_mocks_intersected(self, in_phpunit: &dyn Fn() -> bool) -> PhpType {
++        let TypeKind::Union(members) = self.kind() else {
++            return self;
++        };
++        let (mocks, others): (Vec<&PhpType>, Vec<&PhpType>) =
++            members.iter().partition(|member| member.is_mock_interface());
++        let is_class = |ty: &PhpType| {
++            matches!(ty.kind(), TypeKind::Named(name) if !is_keyword_type(name))
++                || matches!(ty.kind(), TypeKind::Generic(g) if !is_keyword_type(&g.name))
++        };
++        if mocks.is_empty() || !others.iter().any(|ty| is_class(ty)) || in_phpunit() {
++            return self;
++        }
++        PhpType::union(
++            others
++                .into_iter()
++                .map(|other| {
++                    if !is_class(other) {
++                        return other.clone();
++                    }
++                    let mut parts = vec![other.clone()];
++                    parts.extend(mocks.iter().map(|mock| (*mock).clone()));
++                    PhpType::intersection(parts)
++                })
++                .collect(),
++        )
++    }
++
++    /// Whether this is what every mock of PHPUnit or Mockery is, whatever
++    /// class it stands in for.
++    pub(crate) fn is_mock_interface(&self) -> bool {
++        matches!(self.kind(), TypeKind::Named(name) if matches!(
++            name.trim_start_matches('\\'),
++            "PHPUnit\\Framework\\MockObject\\MockObject"
++                | "PHPUnit\\Framework\\MockObject\\Stub"
++                | "Mockery\\MockInterface"
++                | "Mockery\\LegacyMockInterface"
++        ))
++    }
++
++    /// Whether this is a mock whose class is known (`Mailer&MockObject`).
++    pub(crate) fn is_mock_of_class(&self) -> bool {
++        matches!(self.kind(), TypeKind::Intersection(members)
++            if members.iter().any(PhpType::is_mock_interface)
++                && members.iter().any(|member| !member.is_mock_interface()))
++    }
++
+     /// Return the short (unqualified) name from a potentially
+     /// namespace-qualified type name. Returns only the part after the
+     /// last `\`. Non-class types pass through unchanged.
 diff --git a/src/phpstorm_meta.rs b/src/phpstorm_meta.rs
 new file mode 100644
 index 0000000..392a142
@@ -12545,6 +13156,62 @@ index 6314042..fba133e 100644
  /// Build a lookup table mapping class/interface/trait short names to their
  /// embedded PHP source code.
  ///
+diff --git a/src/symbol_map/extraction/class_like.rs b/src/symbol_map/extraction/class_like.rs
+index f411a32..8cde54d 100644
+--- a/src/symbol_map/extraction/class_like.rs
++++ b/src/symbol_map/extraction/class_like.rs
+@@ -397,21 +397,21 @@ pub(super) fn extract_from_class_member<'a>(
+             // so that go-to-definition works on method names and trait
+             // references inside `as` alias and `insteadof` declarations.
+             if let TraitUseSpecification::Concrete(spec) = &trait_use.specification {
+-                // Collect trait names from the `use` list so we can use the
+-                // first one as a fallback subject for unqualified method
+-                // references (e.g. `method as alias` without `Trait::method`).
+-                let first_trait_name: Option<String> = trait_use
++                // An unqualified `method as alias` names the method of
++                // whichever trait of the list has it.
++                let trait_names: Vec<&str> = trait_use
+                     .trait_names
+                     .iter()
+-                    .next()
+-                    .map(|id| bytes_to_str(id.value()).to_string());
++                    .map(|id| bytes_to_str(id.value()))
++                    .collect();
++                let trait_names = trait_names.join("|");
+ 
+                 for adaptation in spec.adaptations.iter() {
+                     match adaptation {
+                         TraitUseAdaptation::Alias(alias_adapt) => {
+                             extract_from_trait_alias_adaptation(
+                                 alias_adapt,
+-                                first_trait_name.as_deref(),
++                                &trait_names,
+                                 ctx,
+                             );
+                         }
+@@ -456,18 +456,18 @@ pub(super) fn extract_from_class_member<'a>(
+ ///     `resolve_trait_alias` maps it back to the original method
+ ///
+ /// For unqualified `method as alias`:
+-///   - `method` gets a `MemberAccess` span using the first trait in the
+-///     `use` list as the subject (or `self` as fallback)
++///   - `method` gets a `MemberAccess` span with every trait in the `use`
++///     list as the subject, written `TraitA|TraitB`
+ ///   - `alias` gets a `MemberAccess` span (subject = `self`)
+ pub(super) fn extract_from_trait_alias_adaptation<'a>(
+     alias_adapt: &'a TraitUseAliasAdaptation<'a>,
+-    first_trait_name: Option<&str>,
++    trait_names: &str,
+     ctx: &mut ExtractionCtx<'a>,
+ ) {
+     match &alias_adapt.method_reference {
+         TraitUseMethodReference::Absolute(abs) => extract_absolute_method_reference(abs, ctx),
+         TraitUseMethodReference::Identifier(ident) => {
+-            let subject = first_trait_name.unwrap_or("self").to_string();
++            let subject = trait_names.to_string();
+             let method_name = crate::atom::atom_bytes(ident.value);
+             ctx.spans.push(SymbolSpan {
+                 start: ident.span.start.offset,
 diff --git a/src/symbol_map/extraction/expressions/calls.rs b/src/symbol_map/extraction/expressions/calls.rs
 index a020809..46b1b58 100644
 --- a/src/symbol_map/extraction/expressions/calls.rs
@@ -12783,6 +13450,87 @@ index 181425f..20580b6 100644
          .flat_map(|(_, classes)| classes.iter())
          .map(|class| (class.fqn().to_string(), class.as_ref()));
      toposort_classes(iter)
+diff --git a/src/type_engine/call_resolution/array_callable.rs b/src/type_engine/call_resolution/array_callable.rs
+index 2be1827..7f33510 100644
+--- a/src/type_engine/call_resolution/array_callable.rs
++++ b/src/type_engine/call_resolution/array_callable.rs
+@@ -7,6 +7,7 @@
+ use std::sync::Arc;
+ 
+ use super::OutParamCallee;
++use crate::atom::Atom;
+ use crate::php_type::{PhpType, ShapeEntry, TypeKind};
+ use crate::type_engine::resolver::{FileCtx, FunctionLoaderFn};
+ use crate::types::{ClassInfo, MethodInfo};
+@@ -31,16 +32,34 @@ pub(crate) fn array_callable_return_type(
+         current_class_fqn,
+         resolved_class_cache,
+         |owner, method| {
++            let returned = method.return_type.as_ref()?;
+             Some(
+-                method
+-                    .return_type
+-                    .as_ref()?
+-                    .replace_self_bound(&owner.fqn(), None),
++                without_open_templates(returned, method.template_params(), |name| {
++                    method.template_param_bounds().get(name).cloned()
++                })
++                .replace_self_bound(&owner.fqn(), None),
+             )
+         },
+     )
+ }
+ 
++/// `returned` with its own templates at their bounds. The callable is only
++/// named here, so no argument says what they are.
++fn without_open_templates(
++    returned: &PhpType,
++    templates: &[Atom],
++    bound: impl Fn(&Atom) -> Option<PhpType>,
++) -> PhpType {
++    if templates.is_empty() || !returned.references_any_name(templates) {
++        return returned.clone();
++    }
++    let subs = templates
++        .iter()
++        .map(|name| (name.to_string(), bound(name).unwrap_or_else(PhpType::mixed)))
++        .collect();
++    returned.substitute(&subs)
++}
++
+ /// The return type of what the callable string `callable` names: the
+ /// function `'strlen'`, or the static method `'Foo::bar'`, with `self` and
+ /// `static` bound to the class it is called on.
+@@ -51,14 +70,22 @@ pub(crate) fn string_callable_return_type(
+     resolved_class_cache: Option<&ResolvedClassCache>,
+ ) -> Option<PhpType> {
+     match string_callee(callable, file, function_loader, resolved_class_cache)? {
+-        OutParamCallee::Function(function) => function.return_type,
+-        OutParamCallee::Method(class, name) => Some(
+-            class
+-                .get_method(&name)?
+-                .return_type
+-                .as_ref()?
++        OutParamCallee::Function(function) => Some(without_open_templates(
++            function.return_type.as_ref()?,
++            &function.template_params,
++            |name| function.template_param_bounds.get(name).cloned(),
++        )),
++        OutParamCallee::Method(class, name) => {
++            let method = class.get_method(&name)?;
++            Some(
++                without_open_templates(
++                    method.return_type.as_ref()?,
++                    method.template_params(),
++                    |name| method.template_param_bounds().get(name).cloned(),
++                )
+                 .replace_self_bound(&class.fqn(), None),
+-        ),
++            )
++        }
+     }
+ }
+ 
 diff --git a/src/type_engine/call_resolution/callable_target.rs b/src/type_engine/call_resolution/callable_target.rs
 index 10bd865..69abb04 100644
 --- a/src/type_engine/call_resolution/callable_target.rs
@@ -12827,11 +13575,120 @@ index 10bd865..69abb04 100644
                      reads_func_args: func.reads_func_args,
                      binds_named_args: !func.from_unbundled_extension,
                      no_discard: func.is_no_discard,
+diff --git a/src/type_engine/call_resolution/magic_call.rs b/src/type_engine/call_resolution/magic_call.rs
+new file mode 100644
+index 0000000..83f9d03
+--- /dev/null
++++ b/src/type_engine/call_resolution/magic_call.rs
+@@ -0,0 +1,95 @@
++//! Calls that `__call()` answers although the class declares the method.
++//!
++//! PHP hands a call to a method the caller can't see to `__call()`.
++//! `Router::prefix()` of Laravel is protected and returns a string, but
++//! `$router->prefix('api')` outside it is the `prefix()` of the class the
++//! router forwards to, which a `@method` or `@mixin` tag names.
++
++use std::collections::HashSet;
++use std::sync::Arc;
++
++use crate::atom::Atom;
++use crate::class_lookup::{Fqn, ResolvedClassLoader};
++use crate::types::{ClassInfo, MethodInfo, Visibility};
++use crate::virtual_members::{ResolvedClassCache, resolve_class_fully_maybe_cached};
++
++fn magic_name(is_static: bool) -> &'static str {
++    if is_static { "__callStatic" } else { "__call" }
++}
++
++/// Whether a call written in `current_class` can't see `method` of `merged`
++/// and so runs the class's `__call()` or `__callStatic()`.
++pub(crate) fn goes_to_magic_call(
++    merged: &Arc<ClassInfo>,
++    method: &MethodInfo,
++    is_static: bool,
++    current_class: Option<&ClassInfo>,
++    class_loader: &ResolvedClassLoader<'_>,
++) -> bool {
++    method.visibility != Visibility::Public
++        && !method.is_virtual
++        && !method.has_scope_attribute
++        && merged.get_method_ci(magic_name(is_static)).is_some()
++        && !crate::diagnostics::member_visibility::call_site_reaches_method(
++            merged,
++            &method.name,
++            method.visibility,
++            is_static,
++            current_class,
++            class_loader,
++        )
++}
++
++/// What describes such a call: the `@method` tag of the class or of one it
++/// extends, or the public method of a `@mixin`.
++pub(crate) fn behind_magic_call(
++    merged: &Arc<ClassInfo>,
++    method_name: &str,
++    is_static: bool,
++    class_loader: &ResolvedClassLoader<'_>,
++    cache: Option<&ResolvedClassCache>,
++) -> Option<Arc<MethodInfo>> {
++    let mut seen: HashSet<Atom> = HashSet::new();
++    let mut next = Some(Arc::clone(merged));
++    while let Some(class) = next.filter(|class| seen.insert(class.fqn())) {
++        let tag = class.doc_members.as_deref().and_then(|doc| {
++            doc.methods
++                .iter()
++                .find(|m| m.name.eq_ignore_ascii_case(method_name) && m.is_static == is_static)
++        });
++        if let Some(tag) = tag {
++            return Some(Arc::clone(tag));
++        }
++        for mixin in &class.mixins {
++            let Some(mixin) = class_loader(Fqn::new(mixin)) else {
++                continue;
++            };
++            let mixin = resolve_class_fully_maybe_cached(&mixin, class_loader, cache);
++            let found = mixin.methods.iter().find(|m| {
++                m.name.eq_ignore_ascii_case(method_name) && m.visibility == Visibility::Public
++            });
++            if let Some(found) = found {
++                let mut found = MethodInfo::clone(found);
++                // It returns the object it runs on, which is the mixin's.
++                found.return_type = found.return_type.map(|ty| ty.replace_self(&mixin.fqn()));
++                return Some(Arc::new(found));
++            }
++        }
++        next = class
++            .parent_class
++            .as_ref()
++            .and_then(|parent| class_loader(Fqn::new(parent)));
++    }
++    None
++}
++
++/// Whether the file asks `method_exists()` for `method_name`: a subclass may
++/// then declare it, so what `__call` returns says nothing about the call.
++pub(crate) fn checks_for_method(content: &str, method_name: &str) -> bool {
++    content.match_indices("method_exists").any(|(at, _)| {
++        let arguments = content[at..].split([')', ';']).next().unwrap_or_default();
++        ['\'', '"']
++            .iter()
++            .any(|quote| arguments.contains(&format!("{quote}{method_name}{quote}")))
++    })
++}
 diff --git a/src/type_engine/call_resolution/mod.rs b/src/type_engine/call_resolution/mod.rs
-index 01adbed..60db9fd 100644
+index 01adbed..e82f47a 100644
 --- a/src/type_engine/call_resolution/mod.rs
 +++ b/src/type_engine/call_resolution/mod.rs
-@@ -93,6 +93,7 @@ mod return_types;
+@@ -85,6 +85,7 @@ mod closure_returns;
+ mod constant_operands;
+ mod facade_owner;
+ mod if_this_is;
++mod magic_call;
+ pub(crate) mod mockery;
+ mod named_arguments;
+ mod out_param;
+@@ -93,6 +94,7 @@ mod return_types;
  pub(crate) mod static_write_store;
  pub(crate) mod static_writes;
  mod target_cache;
@@ -12839,6 +13696,79 @@ index 01adbed..60db9fd 100644
  #[cfg(feature = "magento")]
  pub(crate) use return_types::first_literal_text_arg;
  pub(crate) use target_cache::declaration_param_types;
+@@ -101,6 +103,7 @@ pub(crate) use target_cache::with_declaration_arguments;
+ mod template_binding;
+ mod template_subs;
+ 
++pub(crate) use magic_call::{behind_magic_call, checks_for_method, goes_to_magic_call};
+ pub(crate) use named_arguments::NamedArgumentDeclaration;
+ pub(crate) use out_param::{
+     OutParamCall, OutParamCallee, effective_out_type, resolve_out_type_for_call,
+diff --git a/src/type_engine/call_resolution/return_types.rs b/src/type_engine/call_resolution/return_types.rs
+index 4c1e051..529f681 100644
+--- a/src/type_engine/call_resolution/return_types.rs
++++ b/src/type_engine/call_resolution/return_types.rs
+@@ -86,6 +86,8 @@ pub(crate) struct MethodReturnCtx<'a> {
+     /// Resolves a class a call-site argument names as written; see
+     /// [`ConditionalClassContext::written_class`](crate::type_engine::conditional_resolution::ConditionalClassContext::written_class).
+     pub written_class: Option<&'a dyn Fn(&str) -> String>,
++    /// The text of the file the call is in.
++    pub content: &'a str,
+     /// Whether the call is a static method call (`Class::method()`).
+     ///
+     /// When `true`, the magic-method fallback checks `__callStatic`
+@@ -130,6 +132,7 @@ impl<'a> MethodReturnCtx<'a> {
+             cache: ctx.resolved_class_cache,
+             calling_class_name: ctx.current_class.map(|c| c.fqn().as_str()),
+             written_class: Some(written_class),
++            content: ctx.file.content,
+             is_static,
+             call_args: None,
+         }
+@@ -749,6 +752,31 @@ impl Backend {
+             "__call"
+         };
+ 
++        // A method the caller can't see is not the one that runs.
++        if let Some(method) = merged.get_method(method_name)
++            && method.visibility != crate::types::Visibility::Public
++            && let calling = mr_ctx
++                .calling_class_name
++                .filter(|name| !name.is_empty())
++                .and_then(|name| class_loader(Fqn::new(name)))
++            && super::goes_to_magic_call(
++                &merged,
++                method,
++                mr_ctx.is_static,
++                calling.as_deref(),
++                class_loader,
++            )
++            && let Some(answers) = super::behind_magic_call(
++                &merged,
++                method_name,
++                mr_ctx.is_static,
++                class_loader,
++                mr_ctx.cache,
++            )
++        {
++            return resolve_method(&answers);
++        }
++
+         // First check the class itself. Skip this fast path when the
+         // declared return type is self-like: a Laravel/Mockery patch may
+         // rewrite a bare `self`/`static`/`$this` return to a different
+@@ -879,7 +907,10 @@ impl Backend {
+         {
+             return resolve_method(&MethodInfo::virtual_method_typed(method_name, Some(&ret)));
+         }
+-        if let Some(magic) = magic_method {
++        if let Some(magic) = magic_method
++            && (merged.get_method(method_name).is_some()
++                || !super::checks_for_method(mr_ctx.content, method_name))
++        {
+             let result = resolve_method(magic);
+             if !result.is_empty() {
+                 return result;
 diff --git a/src/type_engine/call_resolution/static_write_store.rs b/src/type_engine/call_resolution/static_write_store.rs
 index 7549172..0b399b4 100644
 --- a/src/type_engine/call_resolution/static_write_store.rs
@@ -13083,6 +14013,48 @@ index f9e1448..989977d 100644
  /// Package a segment-walked array access type as `ResolvedType`s.
  ///
  /// The walk in [`crate::completion::source::helpers::try_chained_array_access_with_candidates`]
+diff --git a/src/type_engine/resolver/mod.rs b/src/type_engine/resolver/mod.rs
+index bacf6a0..7e74197 100644
+--- a/src/type_engine/resolver/mod.rs
++++ b/src/type_engine/resolver/mod.rs
+@@ -296,6 +296,13 @@ fn resolve_target_classes_expr_inner(
+             super::type_resolution::resolved_types_for_hint(ty, "", all_classes, class_loader)
+         }
+ 
++        // ── The traits of `use A, B { method as alias; }` ───────
++        SubjectExpr::ClassName(names) if names.contains('|') => names
++            .split('|')
++            .filter_map(|name| class_loader(Fqn::new(&ctx.written_names().resolve_class(name))))
++            .map(ResolvedType::from_arc)
++            .collect(),
++
+         // ── A bare class name, and `new ClassName` without trailing
+         //    call parens, are the same reference written two ways ──
+         SubjectExpr::ClassName(name) | SubjectExpr::NewExpr { class_name: name } => {
+@@ -737,6 +744,23 @@ fn resolve_property_chain_subject(
+                 ),
+                 None => Vec::new(),
+             };
++            if let Some(hint) = &hint {
++                let mocks = crate::type_engine::variable::forward_walk::assigned_mocks(
++                    ctx.file.backend,
++                    cls,
++                    property,
++                    hint,
++                    class_loader,
++                );
++                if !mocks.is_empty() {
++                    hints.push(ResolvedType::types_joined(&mocks));
++                    ClassInfo::extend_unique_arc(
++                        &mut arc_results,
++                        ResolvedType::into_arced_classes(mocks),
++                    );
++                    continue;
++                }
++            }
+             if resolved.is_empty() {
+                 let assigned =
+                     crate::type_engine::variable::forward_walk::assigned_classes_of_vague_property(
 diff --git a/src/type_engine/subject_expr.rs b/src/type_engine/subject_expr.rs
 index 3c654ec..e0a6da6 100644
 --- a/src/type_engine/subject_expr.rs
@@ -13136,7 +14108,7 @@ index b816e8e..82f8e6a 100644
          scope.set(YII_PARAMS, vec![ResolvedType::from_type_string(ty)]);
      }
 diff --git a/src/type_engine/variable/forward_walk/by_ref_builtins.rs b/src/type_engine/variable/forward_walk/by_ref_builtins.rs
-index 9ecd23c..fa2c231 100644
+index 9ecd23c..296393d 100644
 --- a/src/type_engine/variable/forward_walk/by_ref_builtins.rs
 +++ b/src/type_engine/variable/forward_walk/by_ref_builtins.rs
 @@ -321,7 +321,7 @@ pub(super) fn widen_every_local(scope: &mut ScopeState) {
@@ -13148,6 +14120,68 @@ index 9ecd23c..fa2c231 100644
      let names: Vec<String> = scope
          .locals
          .keys()
+@@ -658,12 +658,61 @@ pub(super) fn seed_by_ref_parameters<'b>(
+ 
+     for (var_name, rewrite) in &written {
+         forget_overwritten_variable(var_name, *rewrite, scope);
++        if *rewrite == ArrayRewrite::Revalued
++            && !bound
++                .get(1)
++                .is_some_and(|callback| callback.is_some_and(takes_value_by_copy))
++        {
++            forget_values(var_name, scope);
++        }
+     }
+     for (target, key) in &offsets {
+         super::array_assignment::write_offset_back(target, key, scope, ctx);
+     }
+ }
+ 
++/// Whether a callback written in place takes its first parameter by value,
++/// so that calling it leaves the array alone.
++fn takes_value_by_copy(callback: &Expression<'_>) -> bool {
++    let parameters = match crate::parser::unwrap_parens(callback) {
++        Expression::Closure(closure) => &closure.parameter_list,
++        Expression::ArrowFunction(arrow) => &arrow.parameter_list,
++        _ => return false,
++    };
++    parameters
++        .parameters
++        .first()
++        .is_none_or(|param| param.ampersand.is_none())
++}
++
++/// Keep the keys of the array `var_name` and nothing of its values.
++fn forget_values(var_name: &str, scope: &mut ScopeState) {
++    let held = scope.get(var_name);
++    if held.is_empty() {
++        return;
++    }
++    let held = ResolvedType::types_joined(held);
++    if !held.is_array_like() {
++        return;
++    }
++    let forgotten = match held.shape_entries() {
++        Some(entries) => PhpType::array_shape(
++            entries
++                .iter()
++                .map(|entry| ShapeEntry {
++                    value_type: PhpType::mixed(),
++                    ..entry.clone()
++                })
++                .collect(),
++        ),
++        None => PhpType::generic_array(
++            held.iterable_key_type().unwrap_or_else(|| PhpType::parse("array-key")),
++            PhpType::mixed(),
++        ),
++    };
++    scope.set(var_name, vec![ResolvedType::from_type_string(forgotten)]);
++}
++
+ /// What `call`, made by `expr`, binds the templates a `@param-out` of its
+ /// callee may name to, and the type its `static` stands for.
+ fn out_type_bindings(
 diff --git a/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs b/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
 index 0528a7f..297116d 100644
 --- a/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
@@ -13826,6 +14860,75 @@ index f8bc8c1..ef478d9 100644
 +    });
 +    Some(Arc::new(left))
  }
+diff --git a/src/type_engine/variable/forward_walk/mod.rs b/src/type_engine/variable/forward_walk/mod.rs
+index 17d58d0..c0952fc 100644
+--- a/src/type_engine/variable/forward_walk/mod.rs
++++ b/src/type_engine/variable/forward_walk/mod.rs
+@@ -115,7 +115,7 @@ pub(crate) use loop_control::*;
+ pub(crate) use loops::*;
+ pub(crate) use param_seeding::*;
+ pub(crate) use property_assignments::{
+-    PropertyAssignmentMemoGuard, assigned_classes_of_vague_property, declares_no_class,
++    PropertyAssignmentMemoGuard, assigned_classes_of_vague_property, assigned_mocks, declares_no_class,
+     property_assignments_in_progress, set_property_assignments_aside,
+     with_property_assignment_memo,
+ };
+diff --git a/src/type_engine/variable/forward_walk/property_assignments.rs b/src/type_engine/variable/forward_walk/property_assignments.rs
+index d7211fd..0c0da53 100644
+--- a/src/type_engine/variable/forward_walk/property_assignments.rs
++++ b/src/type_engine/variable/forward_walk/property_assignments.rs
+@@ -91,6 +91,51 @@ pub(crate) fn declares_no_class(declared: Option<&PhpType>) -> bool {
+         .any(|member| member.is_mixed() || member.is_object())
+ }
+ 
++/// The mocks a test case assigns to its property `prop_name`, declared as
++/// `declared`.  `private Mailer $mailer` or `private MockObject $mailer`
++/// that `setUp()` fills with `$this->createMock(Mailer::class)` is both.
++///
++/// Nothing unless every assignment is a mock of a class.
++pub(crate) fn assigned_mocks(
++    backend: Option<&Backend>,
++    owner: &ClassInfo,
++    prop_name: &str,
++    declared: &PhpType,
++    class_loader: &ResolvedClassLoader<'_>,
++) -> Vec<ResolvedType> {
++    let Some(backend) = backend else {
++        return Vec::new();
++    };
++    if !declared
++        .union_members()
++        .iter()
++        .any(|member| member.base_name().is_some() && !member.is_array_like())
++        || !is_test_case(owner, class_loader)
++    {
++        return Vec::new();
++    }
++    let mut assigned = assigned_property_classes(backend, owner, prop_name, class_loader);
++    if !assigned.iter().all(|rt| rt.type_string.is_mock_of_class()) {
++        return Vec::new();
++    }
++    if !assigned.is_empty() && declared.accepts_null() {
++        assigned.push(ResolvedType::from_type_string(PhpType::null()));
++    }
++    assigned
++}
++
++fn is_test_case(class: &ClassInfo, class_loader: &ResolvedClassLoader<'_>) -> bool {
++    let mut parent = class.parent_class;
++    for _ in 0..16 {
++        let Some(name) = parent else { return false };
++        if name.eq_ignore_ascii_case("PHPUnit\\Framework\\TestCase") {
++            return true;
++        }
++        parent = class_loader(Fqn::new(&name)).and_then(|class| class.parent_class);
++    }
++    false
++}
++
+ /// The classes the methods of `owner` and its ancestors assign to its
+ /// property `prop_name`, when `declared`, the type a read of it has by its
+ /// declaration, can hold an object but names no class (see
 diff --git a/src/type_engine/variable/forward_walk/scope_state/merge.rs b/src/type_engine/variable/forward_walk/scope_state/merge.rs
 index 7206ceb..2579a49 100644
 --- a/src/type_engine/variable/forward_walk/scope_state/merge.rs
@@ -14013,6 +15116,23 @@ index 17fb2f0..0f4eac8 100644
  /// The return type of `offsetGet()` on the generic class instance `base`,
  /// with the instance's arguments substituted, when it is a concrete answer.
  /// `None` when the class does not implement `ArrayAccess`, or its
+diff --git a/src/type_engine/variable/rhs_resolution/calls.rs b/src/type_engine/variable/rhs_resolution/calls.rs
+index fe37339..d6750d7 100644
+--- a/src/type_engine/variable/rhs_resolution/calls.rs
++++ b/src/type_engine/variable/rhs_resolution/calls.rs
+@@ -890,6 +890,12 @@ pub(crate) fn infer_closure_literal_type_seeded(
+                     (Some(declared), _) => declared,
+                     (None, seed) => seed?.clone(),
+                 };
++                // `int ...$ids` holds all of them.
++                let ty = if param.ellipsis.is_some() {
++                    PhpType::list(ty)
++                } else {
++                    ty
++                };
+                 let name = bytes_to_str(param.variable.name).to_string();
+                 Some((name, resolve_return_type(ty, ctx)))
+             })
 diff --git a/src/type_engine/variable/rhs_resolution/mod.rs b/src/type_engine/variable/rhs_resolution/mod.rs
 index 528eddf..037be14 100644
 --- a/src/type_engine/variable/rhs_resolution/mod.rs
@@ -14026,6 +15146,86 @@ index 528eddf..037be14 100644
  };
  pub(crate) use assignment_value::{
      assignment_value, coalesce_assign_value, compound_assignment_result,
+diff --git a/src/type_engine/variable/rhs_resolution/owner_method_call.rs b/src/type_engine/variable/rhs_resolution/owner_method_call.rs
+index ff6004c..45f6c71 100644
+--- a/src/type_engine/variable/rhs_resolution/owner_method_call.rs
++++ b/src/type_engine/variable/rhs_resolution/owner_method_call.rs
+@@ -492,7 +492,26 @@ pub(super) fn resolve_owner_method_call(
+     // `@implements Collection<string, User>`), and when the call's
+     // template values would be substituted into a copy of the method that
+     // already holds them.
++    let hidden = merged_method.or(owner_method).filter(|method| {
++        crate::type_engine::call_resolution::goes_to_magic_call(
++            &merged,
++            method,
++            is_static,
++            Some(ctx.current_class),
++            ctx.file.class_loader,
++        )
++    });
++    let answers = hidden.and_then(|_| {
++        crate::type_engine::call_resolution::behind_magic_call(
++            &merged,
++            method_name,
++            is_static,
++            ctx.file.class_loader,
++            ctx.resolved_class_cache,
++        )
++    });
+     let method_ref = match (owner_method, merged_method) {
++        _ if answers.is_some() => answers.as_deref(),
+         (Some(om), Some(mm))
+             if crate::type_engine::call_resolution::answers_with_merged_method(om, mm)
+                 || crate::type_engine::call_resolution::template_values_name_own_templates(
+@@ -505,9 +524,11 @@ pub(super) fn resolve_owner_method_call(
+         (Some(om), _) => Some(om),
+         (None, Some(mm)) => Some(mm),
+         // Method not found — fall back to the magic method's return type.
+-        (None, None) => magic_accessor
+-            .as_ref()
+-            .or_else(|| merged.get_method_ci(if is_static { "__callStatic" } else { "__call" })),
++        (None, None) => magic_accessor.as_ref().or_else(|| {
++            merged
++                .get_method_ci(if is_static { "__callStatic" } else { "__call" })
++                .filter(|_| !crate::type_engine::call_resolution::checks_for_method(ctx.file.content, method_name))
++        }),
+     };
+     // A method that returns `$this` hands back the object as the call left
+     // it, which is what its `@phpstan-self-out` type says.
+@@ -697,6 +718,7 @@ pub(super) fn resolve_owner_method_call(
+         cache: ctx.resolved_class_cache,
+         calling_class_name: Some(ctx.current_class.fqn().as_str()),
+         written_class: Some(&written),
++        content: ctx.file.content,
+         is_static,
+         call_args: Some(&call_args),
+     };
+diff --git a/src/type_engine/variable/rhs_resolution/property_access.rs b/src/type_engine/variable/rhs_resolution/property_access.rs
+index e54497e..62b80d0 100644
+--- a/src/type_engine/variable/rhs_resolution/property_access.rs
++++ b/src/type_engine/variable/rhs_resolution/property_access.rs
+@@ -698,8 +698,20 @@ fn with_assigned_classes(
+     ctx: &VarResolutionCtx<'_>,
+ ) -> Vec<ResolvedType> {
+     use crate::type_engine::variable::forward_walk::{
+-        assigned_classes_of_vague_property, declares_no_class,
++        assigned_classes_of_vague_property, assigned_mocks, declares_no_class,
+     };
++    if !declared.is_empty() {
++        let mocks = assigned_mocks(
++            ctx.file.backend,
++            owner,
++            prop_name,
++            &ResolvedType::types_joined(&declared),
++            ctx.file.class_loader,
++        );
++        if !mocks.is_empty() {
++            return mocks;
++        }
++    }
+     let vague = match declared.as_slice() {
+         [] => None,
+         types
 diff --git a/src/types/function.rs b/src/types/function.rs
 index 6e9d745..da96d98 100644
 --- a/src/types/function.rs

@@ -36,3 +36,25 @@ jobs:
         working-directory: engines/php
       - run: cargo clippy --locked --all-targets -p semadex-php -- -D warnings
         working-directory: engines/php
+      # The oldest and the newest PHP, Xdebug, PCOV, PHPUnit and Pest that are supported.
+      - if: runner.os == 'Linux'
+        uses: shivammathur/setup-php@v2
+        with: { php-version: "7.4", extensions: xdebug-3.0.4, coverage: xdebug, tools: composer }
+      - if: runner.os == 'Linux'
+        run: scripts/test-php-versions.sh xdebug phpunit/phpunit:^8.5 phpunit/phpunit:^9.6 pestphp/pest:^1
+      - if: runner.os == 'Linux'
+        uses: shivammathur/setup-php@v2
+        with: { php-version: "7.4", coverage: pcov, tools: composer }
+      - if: runner.os == 'Linux'
+        run: scripts/test-php-versions.sh pcov phpunit/phpunit:^8.5 pestphp/pest:^1
+      - if: runner.os == 'Linux'
+        uses: shivammathur/setup-php@v2
+        with: { php-version: "8.6", extensions: xdebug-3.6.0alpha1, coverage: xdebug, tools: composer }
+      - if: runner.os == 'Linux'
+        run: scripts/test-php-versions.sh xdebug phpunit/phpunit pestphp/pest
+      - if: runner.os == 'Linux'
+        uses: shivammathur/setup-php@v2
+        # PCOV 1.0.12 does not build for PHP 8.6.
+        with: { php-version: "8.5", coverage: pcov, tools: composer }
+      - if: runner.os == 'Linux'
+        run: scripts/test-php-versions.sh pcov phpunit/phpunit pestphp/pest

@@ -258,7 +258,8 @@ type (
 	execution struct {
 		set, name, data expression            // name is empty for Execute
 		bound           map[string]expression // what the parameters of the functions around it are
-		test            bool
+		test            bool                  // whether it may fail on purpose
+		works           bool                  // whether the test says that it must not fail
 	}
 	templates struct {
 		ctx        context.Context
@@ -459,11 +460,11 @@ func (a *templates) collect(pkg *cache.Package) {
 					}
 				case "Execute":
 					if len(n.Args) == 2 {
-						a.executions = append(a.executions, execution{set: expression{pkg, receiver, 0}, data: expression{pkg, n.Args[1], 0}, test: test})
+						a.executions = append(a.executions, execution{set: expression{pkg, receiver, 0}, data: expression{pkg, n.Args[1], 0}, test: test && !works(pgf, n), works: test && works(pgf, n)})
 					}
 				case "ExecuteTemplate":
 					if len(n.Args) == 3 {
-						a.executions = append(a.executions, execution{set: expression{pkg, receiver, 0}, name: expression{pkg, n.Args[1], 0}, data: expression{pkg, n.Args[2], 0}, test: test})
+						a.executions = append(a.executions, execution{set: expression{pkg, receiver, 0}, name: expression{pkg, n.Args[1], 0}, data: expression{pkg, n.Args[2], 0}, test: test && !works(pgf, n), works: test && works(pgf, n)})
 					}
 				case "Parse", "ParseFiles", "ParseGlob", "ParseFS", "Funcs", "Delims", "AddParseTree":
 					// t.New("a").Parse(text) changes t.
@@ -602,7 +603,8 @@ func (a *templates) expand() (out []execution) {
 				}
 			}
 			if pgf, err := c.pkg.FileEnclosing(c.call.Pos()); err == nil && isTest(pgf.URI) {
-				y.test = true
+				y.works = y.works || works(pgf, c.call)
+				y.test = !y.works
 			}
 			expand(y, depth+1)
 		}
@@ -1370,7 +1372,7 @@ func (a *templates) execute() {
 		trees := make(map[string][]*tree)
 		broken := false
 		for i := range s.sources {
-			ts, ok := a.parse(&s.sources[i], s, x.test)
+			ts, ok := a.parse(&s.sources[i], s, x)
 			broken = broken || !ok
 			for _, t := range ts {
 				trees[t.Name] = append(trees[t.Name], t)
@@ -1386,7 +1388,7 @@ func (a *templates) execute() {
 				names[n] = x.name
 			}
 		}
-		w := &walker{a: a, set: s, trees: trees, test: x.test, visited: make(map[string]bool)}
+		w := &walker{a: a, set: s, trees: trees, test: x.test, works: x.works, visited: make(map[string]bool)}
 		for n, e := range names {
 			for _, t := range trees[n] {
 				if e.e != nil && x.name.e != nil {
@@ -1434,7 +1436,7 @@ func (a *templates) nameInGo(e expression, t *tree) {
 }
 
 // parse returns the templates in a text, and reports an error in it.
-func (a *templates) parse(src *source, s *templateSet, test bool) ([]*tree, bool) {
+func (a *templates) parse(src *source, s *templateSet, x execution) ([]*tree, bool) {
 	left, right := s.left, s.right
 	if left == "" {
 		left = "{{"
@@ -1447,7 +1449,7 @@ func (a *templates) parse(src *source, s *templateSet, test bool) ([]*tree, bool
 	p.Mode = parse.SkipFuncCheck
 	set := make(map[string]*parse.Tree)
 	if _, err := p.Parse(src.text, left, right, set); err != nil {
-		if test || isTest(src.uri) {
+		if x.test || isTest(src.uri) && !x.works {
 			return nil, false
 		}
 		// template: name:12: message
@@ -1603,7 +1605,8 @@ type walker struct {
 	a       *templates
 	set     *templateSet
 	trees   map[string][]*tree
-	test    bool
+	test    bool // whether it may fail on purpose
+	works   bool // whether the test says that it must not fail
 	visited map[string]bool
 	stack   int
 
@@ -1723,7 +1726,7 @@ func (w *walker) template(n *parse.TemplateNode, v value) {
 }
 
 func (w *walker) fail(loc protocol.Location, format string, args ...any) {
-	if w.test || isTest(loc.URI) {
+	if w.test || isTest(loc.URI) && !w.works {
 		return
 	}
 	o := w.a.problem(loc, format, args...)
@@ -1991,7 +1994,7 @@ func (w *walker) function(n *parse.IdentifierNode, given []value) value {
 	if !ok {
 		kind, ok := templateBuiltins[n.Ident]
 		if !ok {
-			if w.set.allFuncs && loc.URI != "" && !w.test && !isTest(loc.URI) {
+			if w.set.allFuncs && loc.URI != "" && !w.test && (w.works || !isTest(loc.URI)) {
 				w.a.problem(loc, "function %q is not defined", n.Ident).bad++
 			}
 			return value{}
@@ -2047,4 +2050,72 @@ func (w *walker) function(n *parse.IdentifierNode, given []value) value {
 		return value{}
 	}
 	return value{t: sig.Results().At(0).Type(), fixed: true, pkg: f.pkg}
+}
+
+// works reports whether a test fails if a call returns an error. Others may want the error.
+func works(pgf *parsego.File, call *ast.CallExpr) bool {
+	cur, ok := pgf.Cursor().FindByPos(call.Pos(), call.End())
+	for ok && cur.Node() != call {
+		cur, ok = cur.FirstChild()
+	}
+	if !ok {
+		return false
+	}
+	called := func(e ast.Expr) string {
+		if c, ok := ast.Unparen(e).(*ast.CallExpr); ok {
+			switch f := ast.Unparen(c.Fun).(type) {
+			case *ast.Ident:
+				return f.Name
+			case *ast.SelectorExpr:
+				return f.Sel.Name
+			}
+		}
+		return ""
+	}
+	wantsNone := func(name string) bool {
+		switch name = strings.TrimSuffix(strings.ToLower(name), "f"); name {
+		case "must", "noerror", "noerr", "nilerror", "nil", "check", "checkerror", "checkerr", "fatalif", "fatalonerror":
+			return true
+		}
+		return false
+	}
+	fails := func(s *ast.IfStmt, err string) bool {
+		c, ok := ast.Unparen(s.Cond).(*ast.BinaryExpr)
+		if !ok || c.Op != token.NEQ {
+			return false
+		}
+		x, ok := c.X.(*ast.Ident)
+		y, isNil := c.Y.(*ast.Ident)
+		return ok && isNil && x.Name == err && y.Name == "nil" && slices.ContainsFunc(s.Body.List, func(s ast.Stmt) bool {
+			e, ok := s.(*ast.ExprStmt)
+			return ok && slices.Contains([]string{"Fatal", "Fatalf", "Fatalln", "Error", "Errorf", "Fail", "FailNow", "panic", "Panic", "Panicf", "Exit"}, called(e.X))
+		})
+	}
+	switch p := cur.Parent().Node().(type) {
+	case *ast.CallExpr:
+		return wantsNone(called(p))
+	case *ast.AssignStmt:
+		id, ok := p.Lhs[len(p.Lhs)-1].(*ast.Ident)
+		if !ok {
+			return false
+		}
+		if s, ok := cur.Parent().Parent().Node().(*ast.IfStmt); ok && s.Init == p {
+			return fails(s, id.Name)
+		}
+		next, ok := cur.Parent().NextSibling()
+		if !ok {
+			return false
+		}
+		switch s := next.Node().(type) {
+		case *ast.IfStmt:
+			return s.Init == nil && fails(s, id.Name)
+		case *ast.ExprStmt:
+			c, ok := s.X.(*ast.CallExpr)
+			return ok && wantsNone(called(c)) && slices.ContainsFunc(c.Args, func(e ast.Expr) bool {
+				x, ok := e.(*ast.Ident)
+				return ok && x.Name == id.Name
+			})
+		}
+	}
+	return false
 }
