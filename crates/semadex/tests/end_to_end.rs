@@ -317,6 +317,26 @@ roots = ["other.toml"]"#;
 }
 
 #[test]
+fn a_task_of_a_language_that_is_not_here_is_refused() {
+    let p = Project::new();
+    for file in ["toy.root", "a.toy", "b.toy"] {
+        std::fs::remove_file(p.root.join(file)).unwrap();
+    }
+    for name in ["ask", "toy:ask"] {
+        let (code, _, err) = p.run(&["run", name, "--", "a"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("is for Toy, and there is none of it here"), "{err}");
+    }
+    p.write("a.toy", "");
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+    std::fs::remove_file(p.root.join("a.toy")).unwrap();
+    let manifest = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, text.replace("engine = \"toy\"", "engine = \"toy\"\nanywhere = true")).unwrap();
+    assert_eq!(p.ok(&["run", "ask", "--", "a"]), "a\n");
+}
+
+#[test]
 fn a_wait_can_be_limited() {
     let p = Project::new();
     let (code, _, err) = p.run(&["run", "ask", "--within", "1", "--", "slowly"]);

@@ -107,6 +107,9 @@ pub struct TaskSpec {
     /// The engine can do it before it has loaded the project.
     #[serde(default)]
     pub early: bool,
+    /// The engine can do it where the project has nothing of its language, such as a question about a library.
+    #[serde(default)]
+    pub anywhere: bool,
     /// What it does and takes, for the list of tasks.
     #[serde(default)]
     pub about: Option<String>,

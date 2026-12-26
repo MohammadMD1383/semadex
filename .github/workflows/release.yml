@@ -51,6 +51,7 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cp ../scripts/install.sh . && cat SHA256SUMS
+      - run: scripts/try-release.sh dist
       - uses: actions/upload-artifact@v4
         with:
           name: release

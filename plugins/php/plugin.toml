@@ -211,6 +211,7 @@ about = "SCRIPT|COMMAND [ARGS..]: runs it and tells which functions and lines ta
 [[task]]
 name = "api-diff"
 engine = "php"
+anywhere = true
 about = "[OLD] NEW [--used] [--all]: what changed for callers and subclasses between two versions of a package, and where your code uses it; each a folder, `vendor/name` as installed, or `vendor/name:version` to download; OLD is the installed one if left out"
 
 # Composer's scripts, those of the names above aside.
