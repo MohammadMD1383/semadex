@@ -6704,6 +6704,314 @@ object Basic {
 "#,
         ),
         (
+            "a property of the file named after `::`",
+            r#"
+//- /app/Use.kt
+package app
+val top: Int get() = 77
+fun <T> every(vararg found: T): T = TODO()
+class Holder {
+    fun use() {
+        every(::top)
+        every<Any>(::top)
+    }
+}
+"#,
+        ),
+        (
+            "a value whose type parameter is a function",
+            r#"
+//- /app/Use.kt
+package app
+class Slot<T : Any>(val captured: T)
+fun <T : () -> R, R> Slot<T>.call(): R = captured.invoke()
+fun <T : (A) -> R, R, A> Slot<T>.call(given: A): R = captured(given)
+"#,
+        ),
+        (
+            "a property of an object that overrides without a type",
+            r#"
+//- /app/Use.kt
+package app
+interface Counter { val value: Int; fun increment(): Int }
+fun counter() = object : Counter {
+    override var value = 0
+    override fun increment(): Int { value = 2; return value }
+}
+"#,
+        ),
+        (
+            "context parameters",
+            r#"
+//- /app/Use.kt
+package app
+class Logger { fun log(text: String) {} }
+context(logger: Logger) val tag: Int get() { logger.log(""); return 1 }
+fun <R> within(logger: Logger, block: context(Logger) () -> R): R = block(logger)
+fun use() { within(Logger()) { 1 } }
+"#,
+        ),
+        (
+            "infix functions of a body",
+            r#"
+//- /app/Use.kt
+package app
+fun use() {
+    infix fun String.should(other: String) = println(other)
+    "a" should "b"
+}
+"#,
+        ),
+        (
+            "a parameter called on a receiver before a function of the name",
+            r#"
+//- /app/Use.kt
+package app
+fun String.change(): Int = 1
+fun use(text: String?, change: String.() -> String): String? = text?.change()
+"#,
+        ),
+        (
+            "an object that extends two and is an argument",
+            r#"
+//- /app/Use.kt
+package app
+interface Runs<T> { val statement: T }
+abstract class Statement(val type: Int)
+fun <T> run(given: T): T = given
+fun use() {
+    run(object : Statement(1), Runs<Statement> {
+        override val statement: Statement
+            get() = this
+    })
+}
+"#,
+        ),
+        (
+            "infix `get` after a lambda",
+            r#"
+//- /app/Use.kt
+package app
+class Found { infix fun get(key: Int): Int = key }
+fun insert(block: (Int) -> Unit): Found = Found()
+fun use(): Int {
+    val id = insert {
+        println(it)
+    } get (1)
+    return id
+}
+"#,
+        ),
+        (
+            "a nested class of what an object extends",
+            r#"
+//- /app/Tables.kt
+package tables
+open class Table {
+    inner class PrimaryKey(vararg val columns: Any)
+    open val primaryKey: PrimaryKey? = null
+}
+abstract class IdTable<T : Any> : Table()
+//- /app/Use.kt
+package app
+import tables.IdTable
+fun use(): Any {
+    val inferred = object : IdTable<String>() {
+        override val primaryKey = PrimaryKey(1)
+    }
+    return object : IdTable<String>() {
+        override val primaryKey: PrimaryKey = PrimaryKey(inferred)
+    }
+}
+"#,
+        ),
+        (
+            "a class with the name of what it extends inside",
+            r#"
+//- /app/Use.kt
+package app
+interface Browser { fun go() }
+class Web : Browser {
+    override fun go() {}
+    private enum class Browser { FIRST }
+}
+"#,
+        ),
+        (
+            "a nested class further out than one of the name",
+            r#"
+//- /app/Use.kt
+package app
+class Content {
+    class Meta
+    class Part {
+        class Content
+        val meta: app.Content.Meta? = null
+        val same: Content.Meta? = null
+    }
+}
+"#,
+        ),
+        (
+            "a class whose property has its name",
+            r#"
+//- /app/Use.kt
+package app
+enum class Kind { ALL, ONE }
+class Projection(val names: List<String>, val Kind: Kind) {
+    companion object { fun all(names: List<String>): Projection = Projection(names, Kind.ALL) }
+}
+class Nested(val Kind: Kind) {
+    object Defaults { val all = Kind.ALL }
+}
+"#,
+        ),
+        (
+            "a class that is a function",
+            r#"
+//- /app/Use.kt
+package app
+interface Ready : () -> Int { val name: String }
+fun use(all: List<Ready>): List<Int> = all.map { check -> check() }
+"#,
+        ),
+        (
+            "a member of an object's generic superclass, imported",
+            r#"
+//- /app/Json.kt
+package json
+class Lens<T> { fun <R> map(block: (T) -> R): Lens<R> = TODO() }
+class Body { companion object }
+open class Json<NODE : Any> {
+    fun Body.Companion.json(): Lens<NODE> = TODO()
+}
+class Node { val isArray: Boolean = TODO() }
+object Jackson : Json<Node>()
+//- /app/Use.kt
+package app
+import json.Body
+import json.Jackson.json
+fun use(): Any = Body.json().map { node -> node.isArray }
+"#,
+        ),
+        (
+            "a class and a function imported under one name",
+            r#"
+//- /app/First.kt
+package first
+class Text
+class Assistant(val contents: List<Text> = emptyList())
+//- /app/Second.kt
+package second
+class Part
+class Message { companion object { fun Assistant(contents: List<Part>, name: String? = null): Message = Message() } }
+//- /app/Use.kt
+package app
+import first.Assistant
+import second.Message
+import second.Message.Companion.Assistant
+import second.Part
+fun use(parts: List<Part>): Message = Assistant(parts)
+fun named(parts: List<Part>): Message = Assistant(parts, "a")
+"#,
+        ),
+        (
+            "a function that gives way to every other",
+            r#"
+//- /app/Use.kt
+package app
+annotation class LowPriorityInOverloadResolution
+open class Column<T>
+class Money<T> : Column<T>() { val amount: Int = 1 }
+open class Table {
+    @LowPriorityInOverloadResolution
+    fun <T : Any, C : Column<T>> C.nullable(): Column<T?> = TODO()
+}
+fun <T> Money<T>.nullable(): Money<T?> = TODO()
+object Account : Table() { val money = Money<Int>().nullable() }
+fun use(): Int = Account.money.amount
+"#,
+        ),
+        (
+            "an object of a class that needs opting in",
+            r#"
+//- /app/Use.kt
+package app
+@RequiresOptIn annotation class Internal
+@Internal abstract class Databases { fun primary(): Int = 1 }
+class Manager {
+    @OptIn(Internal::class)
+    private val databases = object : Databases() {}
+    fun own(): Int = databases.primary()
+}
+"#,
+        ),
+        (
+            "a private constructor beside another one",
+            r#"
+//- /app/Model.kt
+package app
+class Value private constructor(val a: Int) {
+    constructor(b: String) : this(1)
+    constructor(b: List<Int>) : this(2)
+}
+//- /app/Use.kt
+package app
+import com.missing.Thing
+fun use(thing: Thing): Value = Value(thing)
+"#,
+        ),
+        (
+            "a missing library's class that Kotlin has one of",
+            r#"
+//- /app/Use.kt
+package app
+import com.missing.Comparator
+import com.missing.Pair
+fun use(): Pair<Int> = Pair(1)
+fun other(): Comparator = Comparator("a", 1)
+"#,
+        ),
+        (
+            "an `else` with a guard",
+            r#"
+//- /app/Use.kt
+package app
+fun ready(): Boolean = TODO()
+fun use(type: String?): Int = when (type) {
+    "a" -> 1
+    else if ready() -> 2
+    else -> 3
+}
+"#,
+        ),
+        (
+            "a function of a body beside one of the name further out",
+            r#"
+//- /app/Use.kt
+package app
+fun row(first: String, second: String): Int = 1
+fun use(): Int {
+    fun row(given: Int): Int = row("a", "b")
+    return row(1)
+}
+"#,
+        ),
+        (
+            "a private property whose getter a Java class has",
+            r#"
+//- /app/Model.kt
+package app
+class Own : com.missing.Settings() {
+    private var names = "a"
+    override fun getNames(): String = names
+}
+//- /app/Use.kt
+package app
+fun use(own: Own): String = own.names
+"#,
+        ),
+        (
             "a script for a shell",
             r##"
 //- /app/tool.kt

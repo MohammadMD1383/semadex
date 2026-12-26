@@ -179,7 +179,19 @@ impl Uses<'_> {
         let may_be_another = call_of(name).is_some()
             && matches!(item.kind, ItemKind::Property { .. })
             && !hir_def::def_map::classpath_complete(self.db, self.file);
-        let judged = !self.sees_invisible && !may_be_another;
+        // `private var names` beside `override fun getNames()` of a Java class:
+        // elsewhere `names` is the Java one.
+        let is_getters_field = matches!(item.kind, ItemKind::Property { .. })
+            && item.parent.is_some_and(|class| {
+                let name = item.name.as_str();
+                let mut rest = name.chars();
+                let first = rest.next().map(|first| first.to_uppercase().to_string());
+                let getter = format!("get{}{}", first.unwrap_or_default(), rest.as_str());
+                tree.named(Some(class), intern::Name::new(&getter))
+                    .iter()
+                    .any(|getter| tree.item(*getter).modifiers.contains(Modifiers::OVERRIDE))
+            });
+        let judged = !self.sees_invisible && !may_be_another && !is_getters_field;
         if judged && !self.is_visible(name, declaration, item, item.visibility) {
             let owner = item
                 .parent
@@ -353,7 +365,7 @@ impl Uses<'_> {
                 "constructor_invocation" | "delegation_specifier" | "enum_entry"
             )
         });
-        if is_supertype {
+        if is_supertype || is_supertype_in_arguments(name) {
             return;
         }
         // Called through its `invoke`, the name would mean that function.
@@ -441,7 +453,12 @@ impl Uses<'_> {
             .is_some_and(|constructor| says(parse.text(), constructor.syntax(), "private"));
         let inside =
             file == self.file && class_range.start <= range.start && range.end <= class_range.end;
-        if is_private && !inside {
+        // Which one is called isn't always known.
+        let has_others = class_item
+            .children
+            .iter()
+            .any(|child| tree.item(*child).kind == ItemKind::Constructor);
+        if is_private && !inside && !has_others {
             found.add(
                 Rule::InvisibleMember,
                 range,
@@ -486,7 +503,7 @@ impl Uses<'_> {
         let gives_expression = named_children(function).any(|part| {
             part.kind() == "function_body" && self.parse.text_of(part).starts_with('=')
         });
-        if is_itself && gives_expression {
+        if is_itself && gives_expression && self.is_only_one(declaration, item) {
             found.add(
                 Rule::InvalidDeclaration,
                 TextRange::of(name),
@@ -496,6 +513,38 @@ impl Uses<'_> {
                 ),
             );
         }
+    }
+
+    /// Whether no other function has the name of `item` where it is declared or
+    /// in what its class inherits: a call of the name is one of it.
+    fn is_only_one(&self, declaration: ItemLocation, item: &Item) -> bool {
+        let tree = item_tree(self.db, declaration.container);
+        let is_other = |id: &ItemId| {
+            let other = tree.item(*id);
+            *id != declaration.item && other.name == item.name && other.kind == ItemKind::Function
+        };
+        let Some(parent) = item.parent else {
+            return hir_def::def_map::classpath_complete(self.db, self.file)
+                && hir_def::def_map::visible_top_level(
+                    self.db,
+                    self.file,
+                    &tree.package,
+                    item.name,
+                )
+                .into_iter()
+                .all(|other| other == declaration);
+        };
+        let class = ItemLocation {
+            container: declaration.container,
+            item: parent,
+        };
+        !tree.item(parent).children.iter().any(is_other)
+            && self.types.hierarchy_complete(class)
+            && self
+                .types
+                .members_named(&Ty::Class(self.types.self_type(class)), item.name)
+                .iter()
+                .all(|member| member.location == declaration)
     }
 
     fn suspending(&self, name: SyntaxNode<'_>, item: &Item, found: &mut Findings) {
@@ -526,6 +575,23 @@ impl Uses<'_> {
         );
     }
 
+    /// Whether an object made in place around `name` overrides the property
+    /// with a `var`: `object : Counter { override var value = 0 }`.
+    fn is_var_of_object(&self, name: SyntaxNode<'_>) -> bool {
+        let spelled = self.parse.text_of(name);
+        around(name)
+            .filter(|node| node.kind() == "object_literal")
+            .filter_map(|object| named_children(object).find(|part| part.kind() == "class_body"))
+            .flat_map(named_children)
+            .filter_map(PropertyDeclaration::cast)
+            .any(|property| {
+                property.is_mutable()
+                    && syntax::descendants(property.syntax())
+                        .find(|part| part.kind() == "simple_identifier")
+                        .is_some_and(|declared| self.parse.text_of(declared) == spelled)
+            })
+    }
+
     /// `x.name = …` of a `val`, or of a `var` whose setter isn't visible.
     fn assigned(
         &self,
@@ -554,7 +620,7 @@ impl Uses<'_> {
                 )
             }) && class_of(self.db, declaration)
                 .is_some_and(|class| self.classes_around(name).contains(&class));
-            if !first {
+            if !first && !self.is_var_of_object(name) {
                 found.add(
                     Rule::ValReassignment,
                     range,
@@ -850,4 +916,16 @@ fn is_passed_to(parse: &Parse, lambda: SyntaxNode<'_>, label: &str) -> bool {
     };
     let head = &parse.text()[call.start_byte()..lambda.start_byte()];
     head.contains(label)
+}
+
+/// Whether `name` is a supertype of an object that is an argument, which the
+/// grammar takes for the next one: `f(object : A(), B { … })`.
+fn is_supertype_in_arguments(name: SyntaxNode<'_>) -> bool {
+    let Some(argument) = around(name).find(|node| node.kind() == "value_argument") else {
+        return false;
+    };
+    std::iter::successors(syntax::previous_named_sibling(argument), |argument| {
+        syntax::previous_named_sibling(*argument)
+    })
+    .any(|before| syntax::ast::kotlin::object_continued(before).contains(&argument))
 }

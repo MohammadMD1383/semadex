@@ -122,6 +122,37 @@ pub fn generated_sources_missing(db: &dyn SourceDatabase, from: SourceFile) -> b
     })
 }
 
+/// semadex: whether `location` is outside every class.
+pub fn is_top_level(db: &dyn SourceDatabase, location: ItemLocation) -> bool {
+    crate::item_tree(db, location.container)
+        .item(location.item)
+        .parent
+        .is_none()
+}
+
+/// semadex: whether the package of `from` isn't one of its source set's own but
+/// lies in what others publish: `io.cloudevents.core` in a source set of
+/// `org.http4k` code. A library that is missing may have more of it.
+pub fn package_may_be_a_librarys(db: &dyn SourceDatabase, from: SourceFile) -> bool {
+    let start = |package: &Path| -> Vec<Name> {
+        let segments = package.segments();
+        segments[..segments.len().min(2)].to_vec()
+    };
+    let Some(source_set) = source_set_input(db, from) else {
+        return false;
+    };
+    let own = start(&file_item_tree(db, from).package);
+    let map = source_set_def_map(db, source_set);
+    let (mut same, mut others) = (0, 0);
+    for package in map.packages.keys() {
+        match start(package) == own {
+            true => same += 1,
+            false => others += 1,
+        }
+    }
+    same < others
+}
+
 /// The top-level declarations named `name` in `package` that `from` sees.
 ///
 /// Workspace sources first: its source set's and the source sets it depends

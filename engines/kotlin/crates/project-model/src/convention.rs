@@ -51,6 +51,7 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
     module_directories.sort();
     module_directories.dedup_by(|first, second| first.0 == second.0);
 
+    let generating = crate::generators::modules_with_generators(root, &module_directories);
     let mut modules = Vec::new();
     let mut source_sets: Vec<SourceSet> = Vec::new();
     for (directory, name) in module_directories {
@@ -60,6 +61,14 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
         // semadex: files that lie anywhere.
         if by_convention.is_empty() && without_build {
             by_convention.push(("main".to_owned(), vec![directory.clone()]));
+        }
+        // semadex: what the build writes, or would when it ran.
+        if generating.contains(&directory)
+            && let Some((_, directories)) = by_convention
+                .iter_mut()
+                .find(|(name, _)| matches!(name.as_str(), "main" | "commonMain"))
+        {
+            directories.push(Module::default_build_directory(&directory).join("generated"));
         }
         for (name, directories) in by_convention {
             let id = SourceSetId(source_sets.len() as u32);
@@ -94,6 +103,18 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
         .iter()
         .map(|source_set| (source_set.id, source_set.kind, is_common(&source_set.name)))
         .collect();
+    // semadex: a platform's tests are built on the common tests of their module.
+    let common_tests = |id: SourceSetId| -> Vec<SourceSetId> {
+        let of_module = modules
+            .iter()
+            .find(|module| module.source_sets.contains(&id));
+        kinds
+            .iter()
+            .filter(|(_, kind, common)| *common && *kind == SourceSetKind::Test)
+            .map(|(id, _, _)| *id)
+            .filter(|id| of_module.is_some_and(|module| module.source_sets.contains(id)))
+            .collect()
+    };
     for source_set in &mut source_sets {
         let sees_fixtures = source_set.kind == SourceSetKind::Test;
         let sees_only_common = is_common(&source_set.name);
@@ -107,6 +128,10 @@ pub(crate) fn discover(root: &Path) -> ProjectModel {
             })
             .map(|(id, _, _)| *id)
             .collect();
+        if sees_fixtures && !sees_only_common {
+            let seen = common_tests(source_set.id);
+            source_set.dependencies.extend(seen);
+        }
     }
     ProjectModel::new(
         root.to_path_buf(),
@@ -208,6 +233,50 @@ mod tests {
         assert_eq!(
             model.source_set_of(&root.join("api/build/generated/B.kt")),
             None
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn modules_with_generators_say_where_their_build_writes() {
+        let root = std::env::temp_dir().join(format!("ka-generators-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        touch(&root.join("settings.gradle.kts"));
+        for (module, text) in [
+            ("client", "plugins { id(\"org.example.client\") }"),
+            ("own", "plugins { id(\"com.google.devtools.ksp\") }"),
+            ("plain", "// kspoon"),
+        ] {
+            touch(&root.join(format!("{module}/src/main/kotlin/A.kt")));
+            std::fs::write(root.join(module).join("build.gradle.kts"), text).unwrap();
+        }
+        let plugins = root.join("buildSrc/src/main/kotlin/org/example");
+        touch(&plugins.join("client.gradle.kts"));
+        std::fs::write(
+            plugins.join("client.gradle.kts"),
+            "plugins { id(\"org.example.base\") }",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins.join("base.gradle.kts"),
+            "apply(plugin = \"kotlin-kapt\")",
+        )
+        .unwrap();
+
+        let model = discover(&root);
+        let generated: Vec<PathBuf> = model
+            .source_sets
+            .iter()
+            .flat_map(|source_set| source_set.directories.iter())
+            .filter(|directory| directory.ends_with("build/generated"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            generated,
+            [
+                root.join("client/build/generated"),
+                root.join("own/build/generated")
+            ]
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -321,6 +390,8 @@ mod tests {
         assert!(!ios_sees.contains(&set_of("commonTest")));
         let common_test_sees = model.visible_source_sets(set_of("commonTest"));
         assert!(common_test_sees.contains(&set_of("commonMain")));
+        let unit_test_sees = model.visible_source_sets(set_of("androidUnitTest"));
+        assert!(unit_test_sees.contains(&set_of("commonTest")));
         // Common code doesn't see the platforms built on it.
         let common_sees = model.visible_source_sets(set_of("commonMain"));
         assert!(!common_sees.contains(&set_of("iosMain")));

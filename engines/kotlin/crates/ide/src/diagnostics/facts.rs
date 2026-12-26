@@ -3,6 +3,7 @@
 //! on values that can't be null, unused locals and `var`s that could be
 //! `val`s.
 
+use crate::Severity;
 use hir::{
     DeclarationFinding, DeprecationLevel, KotlinVersion, LocalFinding, MismatchSite,
     NonExhaustiveWhen, NullCheckKind, OptInLevel, RootDatabase, SourceFile, TypeOperationKind,
@@ -41,9 +42,18 @@ pub(super) fn diagnostics(
                 0 | 1 => format!("No `{name}` takes these arguments"),
                 count => format!("None of the {count} `{name}` overloads takes these arguments"),
             };
+            // semadex: a build that hasn't run may write the function that does.
+            let unbuilt = hir::generated_sources_missing(db, file)
+                && mismatch
+                    .candidates
+                    .iter()
+                    .all(|candidate| hir::is_top_level(db, *candidate));
             found.push(Diagnostic {
                 check: Check::ArgumentMismatch,
-                severity: Check::ArgumentMismatch.severity(),
+                severity: match unbuilt {
+                    true => Severity::Warning,
+                    false => Check::ArgumentMismatch.severity(),
+                },
                 range: mismatch.range,
                 message,
                 fixes: Vec::new(),

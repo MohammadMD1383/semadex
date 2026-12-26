@@ -93,13 +93,24 @@ impl Types<'_> {
     fn is_never_a_function(&self, class: &ClassType) -> bool {
         let tree = hir_def::item_tree(self.db, class.class.container);
         let item = tree.item(class.class.item);
-        let package = tree.package.to_string();
-        let may_be_function_type = item.name.as_str().contains("Function")
-            || matches!(&*package, "kotlin.reflect" | "kotlin.jvm.functions");
         matches!(item.kind, ItemKind::Class(_))
             && !crate::members::is_java(self.db, class.class)
             && !item.modifiers.contains(Modifiers::FUN_INTERFACE)
-            && !may_be_function_type
+            && !self.may_be_function_type(class)
+    }
+
+    /// semadex: whether `class` can be what Kotlin's function types are
+    /// (`Function1`, `KFunction`).
+    pub(crate) fn may_be_function_type(&self, class: &ClassType) -> bool {
+        let tree = hir_def::item_tree(self.db, class.class.container);
+        tree.item(class.class.item)
+            .name
+            .as_str()
+            .contains("Function")
+            || matches!(
+                &*tree.package.to_string(),
+                "kotlin.reflect" | "kotlin.jvm.functions"
+            )
     }
 
     fn class_fits(&self, value: &ClassType, expected: &ClassType) -> Fit {
@@ -121,11 +132,34 @@ impl Types<'_> {
         {
             return Fit::Yes;
         }
+        // semadex: `java.lang.String`, written so, is a `String` to Kotlin's
+        // functions, near enough.
+        let view = crate::lower::kotlin_view(self.db, self.from, value.class);
+        if view != value.class {
+            let seen = ClassType {
+                class: view,
+                ..value.clone()
+            };
+            if self.class_fits(&seen, expected) != Fit::No {
+                return Fit::Unknown;
+            }
+        }
         // A supertype that didn't resolve may be the expected one.
-        if !self.hierarchy_complete(value.class) {
+        // semadex: but nothing extends a final class.
+        if !self.hierarchy_complete(value.class) && !self.is_final(expected.class) {
             return Fit::Unknown;
         }
         Fit::No
+    }
+
+    /// semadex: whether nothing can extend `class`: one of Kotlin's own.
+    fn is_final(&self, class: hir_def::ItemLocation) -> bool {
+        let tree = hir_def::item_tree(self.db, class.container);
+        let name = tree.item(class.item).name;
+        matches!(
+            name.as_str(),
+            "String" | "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" | "Boolean" | "Char"
+        ) && tree.package.to_string() == "kotlin"
     }
 
     /// `kotlin.collections.List` for `MutableList` (and so on).

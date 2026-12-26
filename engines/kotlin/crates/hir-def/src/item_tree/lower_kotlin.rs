@@ -609,6 +609,9 @@ impl<'parse> Lowering<'parse> {
                     if deprecated {
                         kept.insert(Modifiers::DEPRECATED);
                     }
+                    if text.contains("LowPriorityInOverloadResolution") {
+                        kept.insert(Modifiers::LOW_PRIORITY);
+                    }
                 }
                 _ => {
                     if let Some(modifier) = Modifiers::from_keyword(text) {
@@ -700,6 +703,13 @@ impl<'parse> Lowering<'parse> {
                 .find(|child| syntax::ast::kotlin::is_type(*child))
                 .map(|inner| self.type_ref(inner))
                 .unwrap_or(TypeRef::Unreadable),
+            // semadex: `context(Logger) () -> Unit` takes the logger as an
+            // argument, too, or finds it by itself: not modelled.
+            "function_type"
+                if named_children(node).any(|child| child.kind() == "context_parameters") =>
+            {
+                TypeRef::Unreadable
+            }
             "function_type" => {
                 let function = FunctionType::new_unchecked(node);
                 TypeRef::Function {

@@ -8,6 +8,7 @@
 
 mod builds;
 mod convention;
+mod generators;
 pub mod gradle;
 pub mod jdk;
 pub mod launcher;

@@ -201,13 +201,32 @@ impl<'db> Inferrer<'db> {
         }
     }
 
+    /// semadex: the function that a value of `ty` is, also by the bound of a
+    /// type parameter (`<T : () -> R>`).
+    fn as_function(&self, ty: &Ty) -> Option<FunctionType> {
+        match ty {
+            Ty::Class(class) if self.types.members_named(ty, Name::new("invoke")).is_empty() => {
+                self.types.function_supertype(class)
+            }
+            Ty::Function(function) => Some((**function).clone()),
+            Ty::TypeParameter { parameter, .. } => self
+                .types
+                .type_parameter_bounds(*parameter)
+                .iter()
+                .find_map(|bound| match bound {
+                    Ty::Function(function) => Some((**function).clone()),
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
     /// semadex: a value called: a function, or what has an `invoke`. `None`
     /// when it has none.
     fn invoke_value(&mut self, value: Ty, arguments: &mut [Argument<'_>]) -> Option<Ty> {
-        let value = match value {
-            Ty::Function(function) => return Some(self.invoke(Some(*function), arguments)),
-            other => other,
-        };
+        if let Some(function) = self.as_function(&value) {
+            return Some(self.invoke(Some(function), arguments));
+        }
         if value.is_unknown() {
             return Some(self.invoke(None, arguments));
         }
@@ -259,8 +278,11 @@ impl<'db> Inferrer<'db> {
         let mut local = self.lookup_local(name);
         if let Some(found) = local
             && let Ty::Function(function) = self.local_type(found)
-            && self.local_kind(found) != LocalKind::Function
-            && function.parameters.len() != arguments.len()
+            && match self.local_kind(found) {
+                // Its parameters may have defaults.
+                LocalKind::Function => function.parameters.len() < arguments.len(),
+                _ => function.parameters.len() != arguments.len(),
+            }
         {
             let levels = self.simple_levels(name, callee.start_byte());
             if self.any_shape_fits(&levels, name, arguments) {
@@ -387,7 +409,7 @@ impl<'db> Inferrer<'db> {
     /// known.
     fn may_be_called(&mut self, local: LocalId) -> bool {
         let ty = self.local_type(local);
-        if matches!(ty, Ty::Function(_)) || ty.is_unknown() {
+        if self.as_function(&ty).is_some() || ty.is_unknown() {
             return true;
         }
         let invoke = Name::new("invoke");
@@ -534,7 +556,7 @@ impl<'db> Inferrer<'db> {
             let reference = Reference::Declaration(location);
             return self.call_value(name_node, Some(reference), &ty, arguments);
         }
-        if let Some((local, function)) = self.local_extension(receiver, name) {
+        if let Some((local, function)) = self.local_extension(receiver, false, name) {
             let result = self.invoke(Some(function), arguments);
             self.record(name_node, Reference::Local(local), result.clone());
             return result;
@@ -575,16 +597,27 @@ impl<'db> Inferrer<'db> {
         }
         let name = self.name(name_node);
         // `block.invoke(…)` / `block?.invoke(…)` calls the function value.
-        if let Typed::Value(Ty::Function(function)) = &receiver
+        if let Typed::Value(value) = &receiver
             && name.as_str() == "invoke"
+            && let Some(function) = self.as_function(value)
         {
-            let result = self.invoke(Some((**function).clone()), arguments);
+            let result = self.invoke(Some(function), arguments);
             return if safe { result.nullable() } else { result };
         }
         let Some(levels) = self.qualified_levels(&receiver, safe, name) else {
             self.type_remaining(arguments);
             return Ty::Unknown;
         };
+        // semadex: a local comes before what is declared outside:
+        // `text.transform()` of a parameter `transform: String.() -> String`.
+        if let Some((local, function)) = self.local_extension(&receiver, safe, name)
+            && function.parameters.len() == arguments.len()
+            && !self.any_shape_fits(members_down_to(&levels, 0), name, arguments)
+        {
+            let result = self.invoke(Some(function), arguments);
+            self.record(name_node, Reference::Local(local), result.clone());
+            return if safe { result.nullable() } else { result };
+        }
         // A member property of function type is called before an extension
         // function of the name (`builder.test(scope, client)` for `var
         // test: suspend Scope.(Client) -> Unit`, its receiver the first
@@ -684,9 +717,10 @@ impl<'db> Inferrer<'db> {
             None,
         ) {
             Some(result) => result,
+            // semadex: also a local function: `infix fun Int.over(…)`.
             None => {
-                self.type_remaining(&mut arguments);
-                self.record_unresolved(function, NameSite::Member(receiver))
+                let receiver = Typed::Value(receiver);
+                self.member_call_fallback(function, &receiver, name, &mut arguments)
             }
         }
     }
@@ -773,9 +807,20 @@ impl<'db> Inferrer<'db> {
     /// class the name means; top-level functions.
     fn simple_levels(&mut self, name: Name, offset: usize) -> Vec<Level> {
         let mut levels = Vec::new();
+        let mut out_of_reach = Vec::new();
         for index in (0..self.receivers.len()).rev() {
             let receiver = self.receiver_type(index);
+            // semadex: the instance around a class that isn't `inner`.
+            if self.is_out_of_reach(index) {
+                if let Some(class) = receiver.class() {
+                    levels.push(Level::InheritedStatics(class.class));
+                }
+                out_of_reach.push(Level::Members(receiver));
+                continue;
+            }
             levels.push(Level::Members(receiver.clone()));
+            // semadex: an object made in place has them by what it extends.
+            levels.push(Level::InnerConstructors(receiver.clone()));
             if let Some(class) = receiver.class() {
                 levels.push(Level::InheritedStatics(class.class));
             }
@@ -792,6 +837,14 @@ impl<'db> Inferrer<'db> {
             levels.push(Level::InheritedStatics(*class));
         }
         match self.resolve_type_path_at(&Path::new([name]), offset) {
+            // semadex: among the functions imported or declared beside it.
+            Resolution::Declaration(class)
+                if self.top_level(name).iter().any(|declarations| {
+                    declarations.contains(&class)
+                        && declarations
+                            .iter()
+                            .any(|other| self.item_kind(*other) == ItemKind::Function)
+                }) => {}
             Resolution::Declaration(class) => levels.push(Level::Constructors(class)),
             Resolution::Ambiguous(classes) => {
                 for class in classes {
@@ -806,6 +859,7 @@ impl<'db> Inferrer<'db> {
         for index in (0..self.receivers.len()).rev() {
             levels.push(Level::JavaMembers(self.receiver_type(index)));
         }
+        levels.extend(out_of_reach);
         levels
     }
 
@@ -842,14 +896,22 @@ impl<'db> Inferrer<'db> {
         receiver_fits.then_some((location, function))
     }
 
-    fn local_extension(&self, receiver: &Typed, name: Name) -> Option<(LocalId, FunctionType)> {
-        let receiver_type = &self.value_of(receiver.clone());
+    fn local_extension(
+        &self,
+        receiver: &Typed,
+        safe: bool,
+        name: Name,
+    ) -> Option<(LocalId, FunctionType)> {
+        let mut receiver_type = self.value_of(receiver.clone());
+        if safe {
+            receiver_type = receiver_type.without_question_mark();
+        }
         let local = self.lookup_local(name)?;
         let Ty::Function(function) = self.local_type(local) else {
             return None;
         };
         let declared_receiver = function.receiver.as_ref()?;
-        let receiver_fits = self.types.fits(receiver_type, declared_receiver) != Fit::No;
+        let receiver_fits = self.types.fits(&receiver_type, declared_receiver) != Fit::No;
         receiver_fits.then_some((local, *function))
     }
 
@@ -1071,7 +1133,7 @@ impl<'db> Inferrer<'db> {
                     candidates.push(Candidate {
                         callable: Callable::Function(*location),
                         signature,
-                        substitution: Substitution::default(),
+                        substitution: self.imported_substitution(*location),
                         receiver: None,
                         dispatch: None,
                     });
@@ -1137,11 +1199,26 @@ impl<'db> Inferrer<'db> {
         match self.types.fits(receiver, declared) {
             Fit::No => false,
             Fit::Yes => true,
-            Fit::Unknown => {
-                !matches!((receiver, declared), (Ty::Class(receiver), Ty::Class(declared))
-                if self.types.unaliased(receiver.class) != self.types.unaliased(declared.class)
-                    && !self.types.hierarchy_complete(receiver.class))
-            }
+            Fit::Unknown => match (receiver, declared) {
+                (Ty::Class(receiver), Ty::Class(declared)) => {
+                    self.types.unaliased(receiver.class) == self.types.unaliased(declared.class)
+                        || self.types.hierarchy_complete(receiver.class)
+                }
+                // Only a function type has a function's extensions: no
+                // `fun interface` is made of a receiver.
+                (Ty::Function(_), Ty::Class(declared)) => self.types.may_be_function_type(declared),
+                // A type parameter has the extensions of its bounds.
+                (Ty::TypeParameter { parameter, .. }, Ty::Class(_)) => {
+                    let bounds = self.types.type_parameter_bounds(*parameter);
+                    bounds.iter().any(|bound| match bound {
+                        Ty::Class(_) | Ty::Function(_) | Ty::TypeParameter { .. } => {
+                            bound != receiver && self.may_extend(bound, declared)
+                        }
+                        _ => true,
+                    })
+                }
+                _ => true,
+            },
         }
     }
 
@@ -1166,10 +1243,27 @@ impl<'db> Inferrer<'db> {
         Some(Candidate {
             callable: Callable::Function(location),
             signature,
-            substitution: Substitution::default(),
+            substitution: self.imported_substitution(location),
             receiver: Some(value),
             dispatch: None,
         })
+    }
+
+    /// semadex: a function imported from an object may be of a generic class
+    /// that the object extends: nothing says what its type parameters are.
+    fn imported_substitution(&self, function: ItemLocation) -> Substitution {
+        let tree = hir_def::item_tree(self.db, function.container);
+        let Some(class) = tree.item(function.item).parent else {
+            return Substitution::default();
+        };
+        let mut class = self.types.self_type(ItemLocation {
+            container: function.container,
+            item: class,
+        });
+        for argument in &mut class.arguments {
+            *argument = Ty::Unknown;
+        }
+        crate::members::class_substitution(&class)
     }
 
     /// `Name(…)` of an object, or of a class with a companion, that has an
@@ -1280,13 +1374,16 @@ impl<'db> Inferrer<'db> {
         arguments: &mut [Argument<'_>],
     ) -> Option<Ty> {
         let mut progress = ResolutionProgress::default();
-        // semadex: private ones of other classes only when nothing else fits.
+        // semadex: private ones of other classes only when nothing else fits, and
+        // so those that say it of themselves.
         let mut private = Vec::new();
         for level in &levels {
             let shaped = self.shaped_candidates(level, call, arguments, &mut progress.seen);
-            let (hidden, shaped): (Vec<Shaped>, Vec<Shaped>) = shaped
-                .into_iter()
-                .partition(|one| self.is_private_elsewhere(one.candidate.callable.location()));
+            let (hidden, shaped): (Vec<Shaped>, Vec<Shaped>) =
+                shaped.into_iter().partition(|one| {
+                    let location = one.candidate.callable.location();
+                    self.is_private_elsewhere(location) || self.gives_way(location)
+                });
             if !hidden.is_empty() {
                 private.push(hidden);
             }
@@ -1306,6 +1403,14 @@ impl<'db> Inferrer<'db> {
             return None;
         }
         Some(self.resolve_failed(call, &site, arguments, progress))
+    }
+
+    /// semadex: whether every other function is preferred to this one.
+    fn gives_way(&self, location: ItemLocation) -> bool {
+        hir_def::item_tree(self.db, location.container)
+            .item(location.item)
+            .modifiers
+            .contains(Modifiers::LOW_PRIORITY)
     }
 
     /// A level's candidates the arguments' shape fits (their count, names,
@@ -1421,6 +1526,8 @@ impl<'db> Inferrer<'db> {
                         own == other
                             || !own.has_type_parameter()
                                 && !other.has_type_parameter()
+                                // `List<Int>` isn't told from `List<String>`.
+                                && other.class().is_none_or(|other| other.arguments.is_empty())
                                 && self.types.fits(own, other) == Fit::Yes
                     })
                 });
@@ -2370,9 +2477,16 @@ impl<'db> Inferrer<'db> {
                     }
                 }
                 "value_arguments" => {
+                    // semadex: the rest of an object's supertypes, which the
+                    // grammar takes for arguments, comes with the object.
+                    let mut rest = Vec::new();
                     for argument in
                         named_children(part).filter(|child| child.kind() == "value_argument")
                     {
+                        if rest.contains(&argument) {
+                            continue;
+                        }
+                        rest.extend(syntax::ast::kotlin::object_continued(argument));
                         if let Some(parsed) = self.argument(argument) {
                             arguments.push(parsed);
                         }
@@ -2645,7 +2759,8 @@ impl<'db> Inferrer<'db> {
                 return Some(found);
             }
         }
-        None
+        // semadex: `::topLevel`
+        self.top_level_property(name)
     }
 
     fn first_level_locations(&mut self, levels: &[Level], name: Name) -> Vec<ItemLocation> {
@@ -2673,7 +2788,17 @@ impl<'db> Inferrer<'db> {
         let Some(signature) = self.types.signature(Callable::Function(location)) else {
             return Ty::Unknown;
         };
-        let erase_all = |ty: &Ty| erase(ty, &signature.type_parameters);
+        // semadex: `storage::get` of a `Storage<String>` gives a `String`.
+        let name = hir_def::item_tree(self.db, location.container)
+            .item(location.item)
+            .name;
+        let substitution = receiver
+            .into_iter()
+            .flat_map(|receiver| self.types.members_named(receiver, name))
+            .find(|member| member.location == location)
+            .map(|member| member.substitution)
+            .unwrap_or_default();
+        let erase_all = |ty: &Ty| erase(&ty.substitute(&substitution), &signature.type_parameters);
         Ty::Function(Box::new(FunctionType {
             receiver: receiver
                 .cloned()

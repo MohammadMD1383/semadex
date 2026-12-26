@@ -701,3 +701,40 @@ impl<'tree> FunctionType<'tree> {
             .any(|modifiers| crate::descendants(modifiers).any(|node| has_token(node, "suspend")))
     }
 }
+
+/// semadex: the arguments after `argument` that belong to the object it is:
+/// the grammar takes `object : A(), B { … }` between parentheses for an object
+/// `A()` and a call of `B`.
+pub fn object_continued(argument: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+    let object = named_children(argument).last();
+    let is_open = object.is_some_and(|object| {
+        object.kind() == "object_literal"
+            && named_children(object).any(|part| part.kind() == "delegation_specifier")
+            && !named_children(object).any(|part| part.kind() == "class_body")
+    });
+    let mut found = Vec::new();
+    let mut next = crate::next_named_sibling(argument).filter(|_| is_open);
+    while let Some(argument) = next {
+        found.push(argument);
+        let value = named_children(argument).last();
+        match value.map(|value| (value.kind(), value)) {
+            Some(("simple_identifier", _)) => {}
+            Some(("call_expression", call)) => {
+                let suffix = named_children(call).last();
+                let parts: Vec<_> = suffix
+                    .into_iter()
+                    .flat_map(named_children)
+                    .map(|part| part.kind())
+                    .collect();
+                let has_body = parts.contains(&"annotated_lambda");
+                if has_body && !parts.contains(&"value_arguments") {
+                    return found;
+                }
+                return Vec::new();
+            }
+            _ => return Vec::new(),
+        }
+        next = crate::next_named_sibling(argument);
+    }
+    Vec::new()
+}

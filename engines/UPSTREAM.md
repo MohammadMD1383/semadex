@@ -161,6 +161,23 @@ List every change to engine code here, so upstream fixes can still be merged.
   - `kotlin/crates/hir-def/src/{resolver,expect_actual}.rs`: Kotlin's own `List`, `String` and the like win over
     `import java.util.*`; of the source sets above, the nearest `expect` counts.
   - `kotlin/crates/project-model/src/{lib,convention}.rs`: without an export from Gradle a local standard library is used.
+  - From Kafka, in `java/crates/hir-ty/src/`: the fields of an anonymous class before those of its superclass
+    (`own_field_of_local_class`), lambdas whose result the target widens (`widen_to_target`), `collect(toList())` as
+    an argument of an argument (`collects_wider`), overloads that differ only in classes of missing libraries
+    (`members.rs`, `same_signature`).
+  - From mockk, Exposed, http4k and kotest, in `kotlin/crates/`: `hir-ty/src/infer/`: `::topLevel`, values of a type parameter
+    that is a function, classes that extend a function type (`members.rs`, `function_supertype`), local infix
+    functions, parameters called on a receiver, context parameters, `var`s of an object literal, members imported
+    from an object of a generic class, a class and functions imported under one name, instances out of reach
+    (`is_out_of_reach`), `@LowPriorityInOverloadResolution`, and Gradle's `Action` lambdas that name their
+    parameter. `opt_in.rs`: members reached through a subclass. `rules/uses.rs`: recursion only where one
+    function has the name. `hir-def/src/resolver.rs`: a missing import keeps its name, supertypes are read outside
+    their class, nested classes of what an object in a body extends, `Outer.Nested` further out.
+    `syntax/src/{lib,ast/kotlin}.rs`: infix `get` and `set`, an object literal with several supertypes as an argument,
+    `else if ready() ->` in a `when`.
+    `project-model/src/generators.rs`: modules whose build writes sources, for a build that can't be asked;
+    `convention.rs`: platform tests see `commonTest`. `ide/src/diagnostics/`: names that a missing library or an
+    unbuilt source may have.
 - `kotlin/crates/hir-ty/src/infer/call.rs` (`value_before_reference`): the bare name in `name::function` can be a value, so a
   rename and a search for usages see it.
 - `java/crates/java-analyzer/src/handlers.rs` (`diagnostics_of_all`): the check of a whole project uses up to four threads.

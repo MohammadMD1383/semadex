@@ -1021,6 +1021,17 @@ pub fn resolve_call(
                     || more_specific(db, platform, candidate, other, args)
             })
         });
+        // semadex: parameters of classes that are missing don't tell overloads apart.
+        let unsure = unsure
+            || most_specific.is_some_and(|best| {
+                in_phase.iter().any(|other| {
+                    other.call.method != best.call.method
+                        && other.call.sig.ret != best.call.sig.ret
+                        && other.params.iter().any(Ty::contains_unknown)
+                        && best.params.iter().any(Ty::contains_unknown)
+                        && more_specific(db, platform, other, best, args)
+                })
+            });
         return Some(match most_specific {
             Some(best) if unsure => {
                 let mut call = best.call.clone();
