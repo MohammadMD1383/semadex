@@ -36,6 +36,17 @@ fn inconvertible(db: &dyn Db, platform: hir::Platform, a: &Ty, b: &Ty) -> bool {
     if is_subclass_of(db, a, b) || is_subclass_of(db, b, a) {
         return false;
     }
+    // semadex: any two lists are equal with the same elements, whatever their classes are.
+    // The interface says so by declaring `equals()`.
+    let shares_a_contract = hir::all_supers(db, a).iter().any(|it| {
+        is_interface(db, *it)
+            && is_subclass_of(db, b, *it)
+            && hir::class_data(db, *it)
+                .is_some_and(|it| it.methods_named("equals").next().is_some())
+    });
+    if shares_a_contract {
+        return false;
+    }
     match (is_interface(db, a), is_interface(db, b)) {
         (false, false) => true,
         (true, false) => is_final(db, b),

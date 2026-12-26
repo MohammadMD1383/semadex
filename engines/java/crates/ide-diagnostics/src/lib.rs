@@ -33,6 +33,7 @@ mod boxing;
 mod bug_patterns;
 mod collections;
 mod constructor_rules;
+mod control;
 mod dead_stores;
 mod declaration_syntax;
 mod diamond;
@@ -45,11 +46,15 @@ mod jumps;
 mod lambda_rules;
 mod lambdas;
 mod language_level;
+mod leaks;
 mod literals;
 mod lombok_rules;
 mod loops;
 mod map_api;
 mod may_be_static;
+mod mistakes;
+#[cfg(test)]
+mod mistakes_tests;
 mod module_access;
 mod module_info;
 mod nullness;
@@ -63,6 +68,7 @@ mod raw_types;
 mod recursion;
 mod redundancy;
 mod redundant_modifiers;
+mod regexes;
 mod simplifiable_calls;
 mod spring;
 mod suppress;
@@ -319,6 +325,86 @@ pub enum DiagnosticCode {
     PackageMismatch,
     /// `module-info.java` 里重复的模块指令或重复的指令目标
     DuplicateModuleDirective,
+    /// semadex: A collection that can't be changed is changed
+    UnmodifiableModified,
+    /// semadex: A date pattern with the wrong letter
+    SuspiciousDateFormat,
+    /// semadex: An index that is always outside
+    IndexOutOfBounds,
+    /// semadex: `toLowerCase()` compared with a text that has upper case letters
+    MismatchedCase,
+    /// semadex: `remove(i)` in a loop that goes on to `i + 1`
+    RemoveInLoop,
+    /// semadex: A collection changed in the loop that goes through it
+    ModifiedWhileIterated,
+    /// semadex: `{}` and values of a log message that don't fit
+    LoggerArguments,
+    /// semadex: `Set.of(a, a)`
+    DuplicateElement,
+    /// semadex: The same key set twice in a row
+    OverwrittenKey,
+    /// semadex: `array.hashCode()`
+    ArrayHashCode,
+    /// semadex: `x.equals(null)`
+    EqualsNull,
+    /// semadex: `String.class.getClass()`
+    ClassOfClass,
+    /// semadex: `BigDecimal.divide()` without a rounding mode
+    DivisionWithoutRounding,
+    /// semadex: `Arrays.asList(new int[] {1})`
+    PrimitiveArrayAsElement,
+    /// semadex: An array that can't hold what is copied to it
+    SuspiciousArrayCopy,
+    /// semadex: A regular expression that `Pattern` throws on
+    InvalidRegex,
+    /// semadex: `split(".")`
+    SuspiciousRegex,
+    /// semadex: A static member behind an object
+    StaticThroughInstance,
+    /// semadex: `new BigDecimal(0.1)`
+    InexactDecimal,
+    /// semadex: `new StringBuilder('a')`
+    CharAsCapacity,
+    /// semadex: `x << 32`
+    ShiftOutOfRange,
+    /// semadex: `x / 0`
+    DivisionByZero,
+    /// semadex: Constants of which the result doesn't fit
+    NumericOverflow,
+    /// semadex: `x * 1`
+    PointlessArithmetic,
+    /// semadex: `x =+ 1`
+    SuspiciousAssignment,
+    /// semadex: `null` as an `Optional`
+    NullForOptional,
+    /// semadex: `(int) Math.random()`
+    RandomCast,
+    /// semadex: A comparison that ignores one of the two
+    SuspiciousComparator,
+    /// semadex: `equals(Foo)` without `equals(Object)`
+    CovariantEquals,
+    /// semadex: A getter of another field
+    SuspiciousAccessor,
+    /// semadex: `return` in `finally`
+    AbruptFinally,
+    /// semadex: `catch (E e) { throw e; }`
+    CatchRethrows,
+    /// semadex: A loop without a second round
+    LoopRunsOnce,
+    /// semadex: `for (i = 0; i < n; i--)`
+    WrongLoopDirection,
+    /// semadex: `synchronized` on a string or a number
+    SyncOnSharedValue,
+    /// semadex: Double-checked locking without `volatile`
+    DoubleCheckedLocking,
+    /// semadex: `wait()` that isn't in a loop
+    WaitOutsideLoop,
+    /// semadex: `unlock()` that isn't in `finally`
+    LockNotReleased,
+    /// semadex: `assert i++ > 0`
+    AssertionSideEffect,
+    /// semadex: A file or connection that is never closed
+    ResourceNotClosed,
 }
 
 impl DiagnosticCode {
@@ -480,6 +566,46 @@ impl DiagnosticCode {
             DiagnosticCode::ConstructorPrologue => "constructor-prologue",
             DiagnosticCode::PackageMismatch => "package-mismatch",
             DiagnosticCode::DuplicateModuleDirective => "duplicate-module-directive",
+            DiagnosticCode::UnmodifiableModified => "unmodifiable-modified",
+            DiagnosticCode::SuspiciousDateFormat => "suspicious-date-format",
+            DiagnosticCode::IndexOutOfBounds => "index-out-of-bounds",
+            DiagnosticCode::MismatchedCase => "mismatched-case",
+            DiagnosticCode::RemoveInLoop => "remove-in-loop",
+            DiagnosticCode::ModifiedWhileIterated => "modified-while-iterated",
+            DiagnosticCode::LoggerArguments => "logger-arguments",
+            DiagnosticCode::DuplicateElement => "duplicate-element",
+            DiagnosticCode::OverwrittenKey => "overwritten-key",
+            DiagnosticCode::ArrayHashCode => "array-hash-code",
+            DiagnosticCode::EqualsNull => "equals-null",
+            DiagnosticCode::ClassOfClass => "class-of-class",
+            DiagnosticCode::DivisionWithoutRounding => "division-without-rounding",
+            DiagnosticCode::PrimitiveArrayAsElement => "primitive-array-as-element",
+            DiagnosticCode::SuspiciousArrayCopy => "suspicious-array-copy",
+            DiagnosticCode::InvalidRegex => "invalid-regex",
+            DiagnosticCode::SuspiciousRegex => "suspicious-regex",
+            DiagnosticCode::StaticThroughInstance => "static-through-instance",
+            DiagnosticCode::InexactDecimal => "inexact-decimal",
+            DiagnosticCode::CharAsCapacity => "char-as-capacity",
+            DiagnosticCode::ShiftOutOfRange => "shift-out-of-range",
+            DiagnosticCode::DivisionByZero => "division-by-zero",
+            DiagnosticCode::NumericOverflow => "numeric-overflow",
+            DiagnosticCode::PointlessArithmetic => "pointless-arithmetic",
+            DiagnosticCode::SuspiciousAssignment => "suspicious-assignment",
+            DiagnosticCode::NullForOptional => "null-for-optional",
+            DiagnosticCode::RandomCast => "random-cast",
+            DiagnosticCode::SuspiciousComparator => "suspicious-comparator",
+            DiagnosticCode::CovariantEquals => "covariant-equals",
+            DiagnosticCode::SuspiciousAccessor => "suspicious-accessor",
+            DiagnosticCode::AbruptFinally => "abrupt-finally",
+            DiagnosticCode::CatchRethrows => "catch-rethrows",
+            DiagnosticCode::LoopRunsOnce => "loop-runs-once",
+            DiagnosticCode::WrongLoopDirection => "wrong-loop-direction",
+            DiagnosticCode::SyncOnSharedValue => "sync-on-shared-value",
+            DiagnosticCode::DoubleCheckedLocking => "double-checked-locking",
+            DiagnosticCode::WaitOutsideLoop => "wait-outside-loop",
+            DiagnosticCode::LockNotReleased => "lock-not-released",
+            DiagnosticCode::AssertionSideEffect => "assertion-side-effect",
+            DiagnosticCode::ResourceNotClosed => "resource-not-closed",
         }
     }
 }
@@ -2620,6 +2746,10 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     timing::timed("probable_bugs::probable_bugs", || {
         probable_bugs::probable_bugs(view, out)
     });
+    // semadex: only where all of the project is known.
+    timing::timed("mistakes::mistakes", || mistakes::mistakes(view, out));
+    timing::timed("control::control_flow", || control::control_flow(view, out));
+    timing::timed("leaks::leaks", || leaks::leaks(view, out));
     timing::timed("may_be_static::methods_may_be_static", || {
         may_be_static::methods_may_be_static(view, out)
     });
@@ -5983,6 +6113,11 @@ class Cond {
 }
 "#,
         );
+        // `x.value` is a static field on purpose.
+        let diags: Vec<_> = diags
+            .into_iter()
+            .filter(|it| it.0 != DiagnosticCode::StaticThroughInstance)
+            .collect();
         assert!(diags.is_empty(), "{diags:?}");
     }
 
@@ -22516,10 +22651,24 @@ import java.util.*;
 interface Into<T, R> { }
 interface Source<T> { <R> R collect(Into<? super T, R> into); }
 class Main {
-    static <T> Optional<T> of(T given) { return null; }
+    static <T> Optional<T> of(T given) { return Optional.empty(); }
     static <T> Into<T, List<T>> list() { return null; }
     static void take(Optional<Collection<Object>> all) { }
     void run(Source<String> names) { take(of(names.collect(list()))); }
+}
+"#,
+            ),
+            (
+                "the overload that a generic call fits once it is asked for its type",
+                r#"
+import java.util.*;
+class Main {
+    static <K, V> Map<K, V> single(K key, V value) { return new HashMap<>(); }
+    static void take(String text) { take(single("a", text)); }
+    static int take(Map<String, Object> all) { return 1; }
+    static int given = take(single("a", "b"));
+    static void put(Map<String, Main> all, String by) { put(Optional.of(new HashMap<>()), by); }
+    static void put(Optional<Map<String, Main>> all, String by) { }
 }
 "#,
             ),

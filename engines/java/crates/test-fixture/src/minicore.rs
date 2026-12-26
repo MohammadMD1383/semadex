@@ -39,6 +39,11 @@ public final class String implements CharSequence, Comparable<String> {
     public String substring(int beginIndex, int endIndex) { return this; }
     public String trim() { return this; }
     public String toUpperCase() { return this; }
+    public String toLowerCase() { return this; }
+    public boolean equals(Object other) { return false; }
+    public boolean matches(String regex) { return false; }
+    public String replaceAll(String regex, String replacement) { return this; }
+    public String[] split(String regex) { return null; }
     public boolean startsWith(String prefix) { return false; }
     public static String valueOf(Object obj) { return null; }
     public static String valueOf(int i) { return null; }
@@ -192,11 +197,14 @@ public final class Math {
     public static int max(int a, int b) { return a; }
     public static int min(int a, int b) { return a; }
     public static int abs(int a) { return a; }
+    public static double random() { return 0; }
 }
 //- /minicore/java/lang/StringBuilder.java
 package java.lang;
 public final class StringBuilder implements CharSequence {
     public StringBuilder() {}
+    public StringBuilder(int capacity) {}
+    public StringBuilder(String s) {}
     public StringBuilder append(String s) { return this; }
     public StringBuilder append(int i) { return this; }
     public StringBuilder append(Object o) { return this; }
@@ -244,12 +252,16 @@ public interface Collection<E> extends Iterable<E> {
     boolean contains(Object o);
     boolean add(E e);
     java.util.stream.Stream<E> stream();
+    boolean remove(Object o);
+    void clear();
+    <T> T[] toArray(T[] a);
 }
 //- /minicore/java/util/List.java
 package java.util;
 public interface List<E> extends Collection<E> {
     E get(int index);
     E set(int index, E element);
+    E remove(int index);
     static <T> List<T> of(T... elements) { return null; }
 }
 //- /minicore/java/util/ArrayList.java
@@ -264,12 +276,18 @@ public class ArrayList<E> implements List<E> {
     public boolean add(E e) { return true; }
     public E get(int index) { return null; }
     public E set(int index, E element) { return null; }
+    public E remove(int index) { return null; }
+    public boolean remove(Object o) { return false; }
+    public void clear() {}
+    public <T> T[] toArray(T[] a) { return a; }
     public Iterator<E> iterator() { return null; }
     public java.util.stream.Stream<E> stream() { return null; }
 }
 //- /minicore/java/util/Set.java
 package java.util;
-public interface Set<E> extends Collection<E> {}
+public interface Set<E> extends Collection<E> {
+    static <T> Set<T> of(T... elements) { return null; }
+}
 //- /minicore/java/util/Map.java
 package java.util;
 public interface Map<K, V> {
