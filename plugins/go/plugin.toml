@@ -24,6 +24,7 @@ languages = { go = "go", mod = "go.mod", work = "go.work", s = "go.s", tmpl = "t
 shared = ["tmpl", "gotmpl", "gohtml", "html"]
 checks = ["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "m", "mm"]
 roots = ["go.work", "go.mod"]
+whole = ["go.work"]
 # Modules of one repository often use each other through `replace`.
 together = true
 load-timeout = 1800 # the first check of a program with thousands of dependencies on a small machine

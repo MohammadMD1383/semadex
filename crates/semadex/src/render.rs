@@ -246,9 +246,18 @@ pub fn text(op: &str, v: &Value) -> String {
             let folders: Vec<&Value> = v["folders"].as_array().into_iter().flatten().collect();
             if let Some(first) = folders.first() {
                 let _ = writeln!(o, "\nIn folders, run as `{}:{}`:", s(first, "dir"), first["tasks"][0].as_str().unwrap_or(""));
+                // Folders with the same tasks share a line.
+                let mut kinds: Vec<(String, Vec<&str>)> = Vec::new();
                 for f in &folders {
                     let names: Vec<&str> = f["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    let _ = writeln!(o, "{}  {}", s(f, "dir"), names.join(", "));
+                    let names = names.join(", ");
+                    match kinds.iter_mut().find(|k| k.0 == names) {
+                        Some(k) => k.1.push(s(f, "dir")),
+                        None => kinds.push((names, vec![s(f, "dir")])),
+                    }
+                }
+                for (names, dirs) in kinds {
+                    let _ = writeln!(o, "{}  {names}", dirs.join(" "));
                 }
                 if let Some(more) = v["more_folders"].as_u64().filter(|n| *n > 0) {
                     let _ = writeln!(o, "({more} more folders; --limit 0 shows all)");

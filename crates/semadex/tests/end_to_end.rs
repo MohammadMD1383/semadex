@@ -117,6 +117,7 @@ fn queries_answer_in_text_json_and_yaml() {
     assert_eq!(p.ok(&["outline", "a.toy"]), "1 function one\n");
     assert_eq!(p.ok(&["def", "a.toy:2:two"]), "b.toy:1:5  def two\n");
     assert_eq!(p.ok(&["refs", "one"]), "b.toy\n  2:5  use one\n");
+    assert_eq!(p.ok(&["refs", "a.toy:one"]), "b.toy\n  2:5  use one\n");
     assert_eq!(p.ok(&["refs", "a.toy#one", "--yaml"]).lines().next(), Some("items:"));
     let v: Value = serde_json::from_str(&p.ok(&["search", "o", "--json", "--limit", "1"])).unwrap();
     assert_eq!((v["total"].clone(), v["items"].as_array().unwrap().len()), (json!(2), 1));
@@ -1059,7 +1060,7 @@ fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
         task("build"),
         task("test")
     );
-    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    std::fs::write(other.join("plugin.toml"), &manifest).unwrap();
     std::fs::create_dir_all(p.root.join("svc/deep")).unwrap();
     p.write("svc/other.toml", "");
     let (code, _, err) = p.run(&["run", "build"]);
@@ -1070,6 +1071,14 @@ fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
     assert!(inside("build").starts_with("other build\nsvc:build ok in "));
     assert!(inside("test").starts_with("other test\nsvc:test ok in "));
     assert!(p.run(&["run", "test"]).1.contains("a.toy:1"));
+    // A project below one of the same language is its own, unless the outer one says that it is a part.
+    p.write("other.toml", "");
+    assert!(inside("test").starts_with("other test\nsvc:test ok in "));
+    std::fs::write(other.join("plugin.toml"), manifest.replace("roots =", "whole = [\"other.toml: [parts]\"]\nroots =")).unwrap();
+    assert!(inside("test").starts_with("other test\nsvc:test ok in "));
+    p.write("other.toml", "[parts]\n");
+    assert!(inside("test").starts_with("other test\ntest ok in "));
+    assert!(!p.ok(&["tasks"]).contains("svc"));
 }
 
 #[test]

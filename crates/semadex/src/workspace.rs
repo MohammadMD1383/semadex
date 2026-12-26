@@ -402,28 +402,21 @@ impl Workspace {
         out
     }
 
-    /// Folders below the root with scripts of their own, such as the packages of a monorepo, or with a project of
-    /// a language that has none in the root, and the names of their tasks.
+    /// Folders below the root with scripts of their own, such as the packages of a monorepo, or with a project
+    /// that is no part of one above it, and the names of their tasks.
     pub fn folders_with_tasks(&self) -> Vec<(String, Vec<String>)> {
         let scripts: Vec<&TaskSpec> = self.plugins.iter().flat_map(|p| &p.tasks).filter(|t| t.scripts.is_some()).collect();
-        let away: Vec<&Plugin> = self.plugins.iter().filter(|p| !p.engines.iter().any(|e| self.has_project_of(&e.id))).collect();
         let named = |f: &Path, name: &str| f.file_name().is_some_and(|n| n == name);
         let of_script = |f: &Path| scripts.iter().any(|t| t.scripts.as_deref().and_then(|s| s.split('#').next()).is_some_and(|s| named(f, s)));
-        let of_away = |f: &Path| away.iter().any(|p| p.engines.iter().any(|e| e.roots.iter().any(|r| named(f, r))));
-        let mut dirs: Vec<PathBuf> = session::walk(&self.root, |f| of_script(f) || of_away(f)).iter().filter_map(|f| f.parent()).map(Path::to_owned).collect();
+        let of_project = |f: &Path| self.specs().any(|e| e.roots.iter().any(|r| named(f, r)));
+        let mut dirs: Vec<PathBuf> = session::walk(&self.root, |f| of_script(f) || of_project(f)).iter().filter_map(|f| f.parent()).map(Path::to_owned).collect();
         dirs.sort();
         dirs.dedup();
-        // The modules of a project have what it has.
-        let mut outer: Vec<(&str, PathBuf)> = Vec::new();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         for dir in dirs.iter().filter(|d| **d != self.root) {
             let mut names: Vec<String> = scripts.iter().flat_map(|t| t.in_project(&self.root, dir)).map(|t| t.name).collect();
-            for p in &away {
-                let inside = outer.iter().any(|(id, d)| *id == p.id && dir.starts_with(d));
-                if !inside && has_project(p, dir) {
-                    outer.push((&p.id, dir.clone()));
-                    names.extend(self.own_tasks(p, dir).into_iter().map(|t| t.name));
-                }
+            for p in self.plugins.iter().filter(|p| self.is_own_project(p, dir)) {
+                names.extend(self.own_tasks(p, dir).into_iter().map(|t| t.name));
             }
             let mut seen = std::collections::HashSet::new();
             names.retain(|n| seen.insert(n.clone()));
@@ -436,7 +429,9 @@ impl Workspace {
 
     /// The tasks of a plugin that run in a folder, and not in the whole project.
     fn own_tasks(&self, p: &Plugin, dir: &Path) -> Vec<TaskSpec> {
-        self.tasks_in(dir).into_iter().filter(|t| t.plugin == p.id && t.engine.is_none() && t.core.is_none()).collect()
+        // `./gradlew` is only where it lies.
+        let is_there = |t: &TaskSpec| t.command.first().is_none_or(|c| !c.starts_with("./") || dir.join(c).exists());
+        self.tasks_in(dir).into_iter().filter(|t| t.plugin == p.id && t.engine.is_none() && t.core.is_none() && is_there(t)).collect()
     }
 
     /// The folder of the Gradle or Maven build that is meant: the root, else the one around the asker, else the only one.
@@ -465,18 +460,30 @@ impl Workspace {
         }
     }
 
-    /// Where the asker is in a project of its own below the root, that one's task: `test` of the Go service in a
-    /// folder, though the root has none or is of another language.
+    /// Whether a folder has a project of this language that belongs to no other above it.
+    fn is_own_project(&self, p: &Plugin, dir: &Path) -> bool {
+        has_project(p, dir)
+            && dir.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).filter(|d| has_project(p, d)).all(|above| {
+                // A `docs/requirements.txt` below a `pyproject.toml` is none.
+                let alike = p.engines.iter().any(|e| e.roots.iter().any(|r| above.join(r).exists() && dir.join(r).exists()));
+                alike && !p.engines.iter().any(|e| e.is_whole(above))
+            })
+    }
+
+    /// Where the asker is in a project of its own below the root, that one's task: `test` of the Go module in a
+    /// folder, though the root is another module, or of another language.
     fn task_around(&self, name: &str, cwd: &Path) -> Option<TaskSpec> {
-        cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)).find_map(|dir| {
-            let p = self.plugins.iter().find(|p| has_project(p, dir))?;
-            // A module of a project in the root belongs to that.
-            if p.engines.iter().any(|e| self.has_project_of(&e.id)) {
-                return None;
+        let task = |dir: &Path, t: TaskSpec| TaskSpec { name: format!("{}:{name}", self.shown(dir)), dir: Some(dir.to_owned()), ..t };
+        for dir in cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)) {
+            let Some(p) = self.plugins.iter().find(|p| has_project(p, dir)) else { continue };
+            let is_own = self.is_own_project(p, dir);
+            // A package of a workspace has scripts of its own.
+            let found = self.own_tasks(p, dir).into_iter().find(|t| t.name == name && (is_own || t.scripts.is_some()));
+            if is_own || found.is_some() {
+                return found.map(|t| task(dir, t));
             }
-            let t = self.own_tasks(p, dir).into_iter().find(|t| t.name == name)?;
-            Some(TaskSpec { name: format!("{}:{name}", self.shown(dir)), dir: Some(dir.to_owned()), ..t })
-        })
+        }
+        None
     }
 
     /// Whether the root holds a project of an engine.
@@ -562,6 +569,10 @@ impl Workspace {
     pub fn locate_kind(&self, given: &str, cwd: &Path, fits: fn(u64) -> bool) -> Result<Place> {
         // Candidates carry their signature after two spaces; pasted back whole they still work.
         let given = given.split("  ").next().unwrap_or(given);
+        // `src/cart.py:total` is meant as `src/cart.py#total`.
+        let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).is_ok_and(|p| p.is_file()));
+        let as_member = in_file.filter(|_| split_position(given).is_none()).map(|(file, name)| format!("{file}#{name}"));
+        let given = as_member.as_deref().unwrap_or(given);
         if let Some((file, line, last)) = split_position(given) {
             let path = self.resolve_path(file, cwd)?;
             let content = session::read(&path)?;

@@ -81,6 +81,7 @@ roots = ["go.work", "go.mod"]             # the outermost folder with one of the
 watch = ["go.sum", "*.tmpl"]              # further files the engine must hear about
 packages = true                           # optional: files say `package a.b` and lie in a/b; `rename` moves those folders
 exclude = ['/testdata/']                  # regex on /path/in/project: not source, left out of --all
+whole = ["go.work", "Cargo.toml: [workspace]"]  # optional: a file, or a file with a text, that says that projects below are parts of this one. Tasks asked for in a part are those of the whole
 together = true                           # optional: one engine for all roots of a project, started in the innermost folder with all of them
 generated = ["build/generated"]            # folders beside each file of `roots` where builds write source: the engine hears of it although git ignores it
 restart = ["build/compile_commands.json"]  # paths below the root that the engine reads only when it starts: a change starts a new one

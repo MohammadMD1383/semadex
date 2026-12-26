@@ -50,9 +50,18 @@ pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>, within: Option<Dura
         // Problems are listed on their own.
         let all = t.show && problems.iter().all(|p| p["severity"] != "error");
         let (lines, kept) = (if all { text.lines().collect() } else { rest }, if t.show { SHOWN } else { TAIL });
+        let lines = without_repeats(&lines);
         v["output"] = json!(lines[lines.len().saturating_sub(kept)..].join("\n"));
     }
     Ok(v)
+}
+
+/// Lines that say the same one after the other, once and with their number.
+fn without_repeats(lines: &[&str]) -> Vec<String> {
+    lines.chunk_by(|a, b| a == b).flat_map(|same| match same.len() {
+        n @ 3.. if !same[0].trim().is_empty() => vec![format!("{}  ({n} times)", same[0])],
+        n => vec![same[0].to_owned(); n],
+    }).collect()
 }
 
 /// How a program ended.
@@ -195,6 +204,11 @@ fn parse<'a>(ws: &Workspace, t: &TaskSpec, output: &'a str) -> (Vec<Value>, Vec<
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_line_that_repeats_is_shown_once() {
+        assert_eq!(without_repeats(&["a", "b", "b", "b", "c", "c", "", "", ""]), ["a", "b  (3 times)", "c", "c", "", "", ""]);
+    }
 
     #[test]
     fn tests_are_counted_in_the_output_of_each_runner() {
