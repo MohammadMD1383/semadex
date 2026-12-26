@@ -11,7 +11,7 @@ use crate::{Answer, Engine, commonjs, failure, text};
 use serde_json::{Value, json};
 use std::ops::Range;
 use tsrs_ast::{self as ast, Kind, Node};
-use tsrs_checker::ContextFlags;
+use tsrs_checker::{ContextFlags, Type, TypeFlags};
 use tsrs_core::P;
 
 pub const DELETE: &str = "delete";
@@ -172,6 +172,13 @@ pub fn deletion(f: &mut File, n: P<Node>) -> Option<Result<Vec<Edit>, Refusal>> 
     let decorated = d.modifiers().is_some_and(|m| m.nodes().iter().any(|m| m.kind() == Kind::Decorator));
     if decorated {
         return Some(Err("its decorator can use it in ways that are not visible here".into()));
+    }
+    // `createSlice({ reducers: { add: { reducer() {}, prepare() {} } } })`: whoever gets the object uses it.
+    if let Some(object) = d.parent().filter(|o| o.kind() == Kind::ObjectLiteralExpression)
+        && let Some(wanted) = asked_of(f, object)
+        && f.checker.get_property_of_type_exported(wanted, n.text()).is_some_and(|p| p.declarations().iter().any(|o| *o != d))
+    {
+        return Some(Err("the place where its object is given to asks for it by name".into()));
     }
     let impure = |v: Option<P<Node>>| v.is_some_and(|v| !scope::is_pure(v));
     let all = |f: &File, n: P<Node>| {
@@ -483,6 +490,12 @@ fn relist(f: &File, all: &[P<Node>], start: usize, list: Vec<String>) -> Edit {
     Edit { at: f.start(first)..end, text: list.join(&gap) }
 }
 
+/// The type that the place of an object asks for, whatever the object has. For `T extends Action` it is `Action`.
+fn asked_of(f: &mut File, object: P<Node>) -> Option<P<Type>> {
+    let wanted = f.checker.get_contextual_type_exported(object, ContextFlags::IgnoreNodeInferences)?;
+    if wanted.flags().intersects(TypeFlags::TypeParameter) { f.checker.get_base_constraint_of_type_exported(wanted) } else { Some(wanted) }
+}
+
 /// Something else than this declaration says what the parameters are.
 pub fn is_fixed(f: &mut File, function: P<Node>) -> Result<(), Refusal> {
     let line = f.line(f.start(function));
@@ -505,7 +518,7 @@ pub fn is_fixed(f: &mut File, function: P<Node>) -> Result<(), Refusal> {
     // `createSlice({ reducers: { add(state, action) {} } })`: whoever gets the object calls it.
     let member = if function.kind() == Kind::MethodDeclaration { Some(function) } else { ast::walk_up_parenthesized_expressions(function.parent()).filter(|p| p.kind() == Kind::PropertyAssignment) };
     if let Some(object) = member.and_then(|m| m.parent()).filter(|o| o.kind() == Kind::ObjectLiteralExpression)
-        && let Some(wanted) = f.checker.get_contextual_type_exported(object, ContextFlags::None)
+        && let Some(wanted) = asked_of(f, object)
     {
         let name = member.and_then(|m| m.name()).map_or("", |n| f.slice(n));
         // What this project declares elsewhere is changed along.
