@@ -2632,7 +2632,7 @@ fn a_fresh_clone_has_no_errors_of_its_own_making() {
         ("src/made.ts", "import { a } from './schema.js';\nimport { b } from './gone.js';\nexport const c = [a, b];\n"),
         ("run.mjs", "await import(import.meta.url);\n"),
         // `no-misused-promises` of tsrs fails on it.
-        ("src/key.tsx", "declare const k: string;\nexport const o: { [n: string]: () => void } = { [k]: async () => {} };\nexport const p: number = '';\n"),
+        ("src/key.tsx", "declare const k: string;\nexport const o: { [n: string]: () => void } = { [k]: async () => {} };\nexport function f() { await 1; }\n"),
         ("test/node_modules/broken/index.js", "module.exports = {;\n"),
     ]);
     let files = ["src/names.ts", "src/made.ts", "run.mjs", "src/key.tsx", "test/node_modules/broken/index.js"].map(|f| e.uri(f));
@@ -2644,5 +2644,5 @@ fn a_fresh_clone_has_no_errors_of_its_own_making() {
         assert!(name != "index.js" || i["kind"] == "unchanged");
     }
     found.sort();
-    assert_eq!(found, ["key.tsx 2322", "made.ts 2307"]);
+    assert_eq!(found, ["key.tsx 1308", "made.ts 2307"]);
 }
