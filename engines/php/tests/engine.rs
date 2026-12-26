@@ -808,3 +808,56 @@ fn what_a_new_version_breaks_is_told_with_its_usages() {
     assert_eq!(told["data"]["breaks_callers"], json!(callers), "{told}");
     assert_eq!(told["data"]["breaks_subclasses"], json!([row("Acme\\Job::run()", "returns void, was anything", &["src/Work.php:4"])]), "{told}");
 }
+
+#[test]
+fn files_and_folders_move_with_what_names_them() {
+    let doc = "<?php\nnamespace App\\Comment;\nclass Doc extends \\App\\Comment { const DATA = __DIR__ . '/../../data/x.json'; }\n";
+    let page = "<?php\nnamespace App;\n\nuse App\\Comment\\Doc;\n\nclass Page {\n    function f(?Comment\\Doc $a, Doc $b): Comment { return new Comment\\Doc; }\n}\n";
+    let files = [
+        ("composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}, \"files\": [\"lib/f.php\"]}, \"autoload-dev\": {\"psr-4\": {\"App\\\\\": \"tests/\"}}}"),
+        ("lib/f.php", "<?php\nfunction f(): int { return 1; }\n"),
+        ("data/x.json", "{}"),
+        ("src/Comment.php", "<?php\nnamespace App;\nclass Comment {}\n"),
+        ("src/Comment/Doc.php", doc),
+        ("src/Page.php", page),
+        ("tests/Comment/DocTest.php", "<?php\nnamespace App\\Comment;\nclass DocTest { function f(): Doc { return new Doc; } }\n"),
+        ("index.php", "<?php\nrequire __DIR__ . '/lib/f.php';\nrequire dirname(__FILE__) . '/src/' . $x;\n"),
+    ];
+    let mut e = Engine::new("moves", &files);
+    let mut moved = |from: &str, to: &str| {
+        let (old, new) = (e.uri(from), e.uri(to));
+        let edit = e.try_ask("workspace/willRenameFiles", json!({"files": [{"oldUri": old, "newUri": new}]}))?;
+        let mut texts = std::collections::BTreeMap::new();
+        for (uri, edits) in edit["changes"].as_object().into_iter().flatten() {
+            let path = uri.rsplit_once("/moves/").unwrap().1.to_string();
+            let text = files.iter().find(|(p, _)| *p == path).unwrap().1;
+            let offset = |p: &Value| text.split_inclusive('\n').take(p["line"].as_u64().unwrap() as usize).map(str::len).sum::<usize>() + p["character"].as_u64().unwrap() as usize;
+            let mut edits: Vec<_> = edits.as_array().unwrap().iter().map(|e| (offset(&e["range"]["start"]), offset(&e["range"]["end"]), e["newText"].as_str().unwrap())).collect();
+            edits.sort();
+            let mut new = text.to_string();
+            edits.iter().rev().for_each(|(from, to, with)| new.replace_range(from..to, with));
+            texts.insert(path, new);
+        }
+        Ok::<_, String>(texts)
+    };
+
+    // `Comment` is a class and a folder, and only one of the two folders of the namespace moves.
+    let all = moved("src/Comment", "src/Text/Note").unwrap();
+    assert_eq!(all["src/Comment/Doc.php"], doc.replace("namespace App\\Comment", "namespace App\\Text\\Note").replace("/../../data", "/../../../data"));
+    assert_eq!(all["src/Page.php"], page.replace("Comment\\Doc", "Text\\Note\\Doc"));
+    let test = &all["tests/Comment/DocTest.php"];
+    assert!(test.contains("namespace App\\Comment;") && test.contains("use App\\Text\\Note\\Doc;"), "{test}");
+    assert_eq!(all.len(), 3);
+
+    let all = moved("src/Comment.php", "src/Text/Remark.php").unwrap();
+    assert!(all["src/Comment.php"].contains("namespace App\\Text;\nclass Remark"), "{all:?}");
+    assert!(all["src/Page.php"].contains("f(?Comment\\Doc $a, Doc $b): Remark"), "{all:?}");
+    assert!(all["src/Comment/Doc.php"].contains("extends \\App\\Text\\Remark"), "{all:?}");
+
+    let all = moved("lib", "src/lib").unwrap();
+    assert!(all["composer.json"].contains("[\"src/lib/f.php\"]"), "{all:?}");
+    assert!(all["index.php"].contains("__DIR__ . '/src/lib/f.php'"), "{all:?}");
+    assert_eq!(all.len(), 2);
+
+    assert!(moved("src/Page.php", "src/no-name/Page.php").unwrap_err().contains("is no namespace"));
+}

@@ -44,6 +44,9 @@ List every change to engine code here, so upstream fixes can still be merged.
   variable or a hidden constructor would change.
   `code_actions/create_from_use.rs` creates what is used and not declared. `indexing/watch.rs`: a change on
   disk to an open file counts as its save, so the open files that depend on it are checked again.
+  `rename/namespace/names.rs` decides for each name of a file what it becomes in a move, for classes and
+  folders alike, also where a class and a namespace share a name or only part of a namespace moves. A
+  move that can't be made whole is an error, not a warning beside it.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
   Everything else is in `php/src`.
 - `java/crates/java-analyzer/src/kotlin_stubs.rs`, `config.rs`, `global_state.rs`, `handlers.rs`: the option
