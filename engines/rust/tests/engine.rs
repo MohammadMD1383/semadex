@@ -857,6 +857,102 @@ fn a_module_moves_with_its_file() {
 }
 
 #[test]
+fn what_a_change_breaks_for_users_is_told() {
+    let manifest =
+        |features: &str| format!("[package]\nname = \"offer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\n{features}\n");
+    let mut e = Engine::on(&[
+        ("Cargo.toml", &manifest("a = []\nb = []")),
+        (".gitignore", "target\n"),
+        (
+            "src/lib.rs",
+            "mod inner;\npub use inner::{Kept, Open, Shut};\n\
+             pub fn same<T: Clone>(a: &T) -> Vec<T> { vec![a.clone()] }\n\
+             pub fn less(a: u8, b: u8) -> u8 { a + b }\n\
+             pub fn text(a: &str) -> usize { a.len() }\n\
+             pub fn gone() {}\n\
+             pub const fn fixed() -> u8 { 1 }\n\
+             pub fn bound<T>(_: T) {}\n\
+             pub trait Shape { fn area(&self) -> u8; fn name(&self) -> String { String::new() } }\n\
+             macro_rules! make { ($n:ident) => { pub struct $n; impl $n { pub fn hello(&self) {} } } }\nmake!(Made);\n\
+             #[macro_export]\nmacro_rules! list { () => {} }\n",
+        ),
+        (
+            "src/inner.rs",
+            "#[derive(Debug, Clone, PartialEq)]\npub struct Kept { pub a: u8, pub b: u8 }\nimpl Kept { pub fn new() -> Self { Kept { a: 1, b: 2 } } pub fn turn(&mut self) {} }\n\
+             pub enum Open { One, Two }\n#[non_exhaustive]\npub enum Shut { One }\n",
+        ),
+    ]);
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.args(["-c", "user.name=a", "-c", "user.email=a@b", "-c", "commit.gpgsign=false"]).args(args).current_dir(&e.root);
+        assert!(c.output().unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "first"]);
+    git(&["-c", "tag.gpgsign=false", "tag", "v0.1.0"]);
+    let write = |f: &str, t: &str| std::fs::write(e.root.join(f), t).unwrap();
+    write("Cargo.toml", &manifest("a = []\nc = []"));
+    write(
+        "src/lib.rs",
+        "mod other;\npub use other::{Kept, Open, Shut};\n\
+         pub fn same<U>(b: &U) -> std::vec::Vec<U> where U: std::clone::Clone { vec![b.clone()] }\n\
+         pub fn less(a: u8) -> u8 { a }\n\
+         pub fn text(a: impl AsRef<str>) -> usize { a.as_ref().len() }\n\
+         pub fn fixed() -> u8 { 1 }\n\
+         pub fn bound<T: Send>(_: T) {}\n\
+         pub trait Shape { fn area(&self) -> u8; fn name(&self) -> String; fn edges(&self) -> u8; }\n\
+         macro_rules! make { ($n:ident) => { pub struct $n; impl $n { pub fn hello(&self, _: u8) {} } } }\nmake!(Made);\n",
+    );
+    write(
+        "src/other.rs",
+        "#[derive(Debug, PartialEq)]\npub struct Kept { pub a: u16, pub b: u8, pub c: u8 }\nimpl Kept { pub fn new() -> Kept { Kept { a: 1, b: 2, c: 3 } } #[deprecated] pub fn turn(&self) {} }\n\
+         pub enum Open { One, Two, Three }\n#[non_exhaustive]\npub enum Shut { One, Two }\n",
+    );
+    let r = e.ask("semadex/task", json!({"task": "api-diff", "cwd": e.root, "args": ["--all"]}));
+    let of = |k: &str| -> Vec<String> {
+        r["data"][k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| format!("{} {}", c["name"].as_str().unwrap(), c["what"].as_str().unwrap()).trim().to_owned())
+            .collect()
+    };
+    let mut callers = of("breaks_callers");
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "offer/b the feature is gone",
+            "offer::Kept new: `c`, which code that writes or takes apart all of it lacks",
+            "offer::Kept no longer has `Clone`",
+            "offer::Kept.a is `u16`, was `u8`",
+            "offer::Made::hello takes `(_: u8)`, was `()`",
+            "offer::Open::Three new variant, which a `match` without `_` has to handle",
+            "offer::bound needs `T: Send` now",
+            "offer::fixed is no longer `const`",
+            "offer::gone the function is gone",
+            "offer::less takes `(a: u8)`, was `(a: u8, b: u8)`",
+            "offer::list! the macro is gone",
+        ],
+        "{r}"
+    );
+    assert_eq!(
+        of("breaks_implementors"),
+        ["offer::Shape::name has no default any more", "offer::Shape::edges the method has to be defined"]
+    );
+    assert_eq!(
+        of("maybe"),
+        ["offer::text `a` takes `impl AsRef<str>`, was `&str`", "offer::Kept::turn takes `&self` now, was `&mut self`"]
+    );
+    assert_eq!(of("deprecated"), ["offer::Kept::turn"]);
+    assert_eq!(of("added"), ["offer/c feature", "offer::Shut::Two variant"]);
+    assert!(r["text"].as_str().unwrap().starts_with("v0.1.0 → the files here\n"), "{r}");
+    let r = e.answer("semadex/task", json!({"task": "api-diff", "cwd": e.root, "args": ["nothing"]}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("is no commit"), "{r}");
+}
+
+#[test]
 fn a_manifest_is_checked_and_its_features_renamed() {
     let good = "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2024\"\nreadme = \"NONE.md\"\nlicence = \"MIT\"\n\n[dependencies]\npart = { path = \"part\", features = [\"fast\"] }\nonly = { path = \"only\" }\n\n[features]\nquick = [\"part/fast\"]\nidle = []\n\n[workspace]\n";
     let mut e = Engine::on(&[

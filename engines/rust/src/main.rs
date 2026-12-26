@@ -7,6 +7,8 @@
 //!   (`analyzer.rs`).
 
 mod analyzer;
+mod api;
+mod api_diff;
 mod audit;
 mod cargo;
 mod child;
@@ -433,6 +435,7 @@ impl Engine {
             "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests" | "dependencies")) => {
                 return graph::run(self, &p);
             }
+            "semadex/task" if p["task"] == "api-diff" => return api_diff::run(self, &p),
             "semadex/task" if p["task"] == "audit" => return audit::run(self, &p),
             "semadex/task" if p["task"] == "profile" => return profile::run(self, &p),
             "semadex/task" => return shape::run(self, &p),

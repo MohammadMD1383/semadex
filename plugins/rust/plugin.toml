@@ -145,6 +145,11 @@ early = true
 about = "[--offline]: known vulnerabilities in the crates of Cargo.lock, who needs them and what mends them"
 
 [[task]]
+name = "api-diff"
+engine = "rust"
+about = "[NAME@VERSION | COMMIT] [--used] [--all] [--fail-on breaking]: what changed for those who use a library. Alone it compares the last tag with the files here; `serde@1.0.100` compares with the installed version and tells where your code uses what changed (--used: only that); two versions or two commits compare those"
+
+[[task]]
 name = "coverage"
 engine = "rust"
 about = "[PATH..] [--since COMMIT] [-- CARGO-TEST-ARGS]: lines that no test runs, or only those changed since a commit"

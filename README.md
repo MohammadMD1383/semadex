@@ -567,6 +567,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
   code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
   this build leaves out, as long as the pattern has no names to look up.
+- `run api-diff` tells what the files here break for those who use the library, compared with its last tag or a commit that
+  you name: functions, fields, variants, traits and what they need, features, the version of Rust. `--fail-on breaking`
+  makes it a check for CI. `run api-diff clap@4.0.32` compares with the version in `Cargo.lock` and tells where your code
+  uses what changed; `--used` shows only that. It reads what rustdoc knows, so names that macros make or that come from
+  another crate count, and takes as long as `cargo doc` for that crate.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
