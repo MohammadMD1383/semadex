@@ -240,6 +240,11 @@ The last column counts the errors that follow from a mistake elsewhere too. What
 
 `verify` runs the compiler and finds those.
 
+Beyond what a compiler says, `check` warns about code that never does what it says: about 40 kinds of mistakes in Java and
+36 in Kotlin, such as an element removed in the loop over its list, `trim()` whose result nobody takes, `equals` without
+`hashCode`, a pattern that throws, a file that is never closed, `return` in `finally`, or an `async` that nobody awaits.
+What nothing uses is a hint (`check --severity hint`). `@Suppress` and `@SuppressWarnings` with IntelliJ's names count.
+
 ## Known gaps in Java and Kotlin
 
 - Code that a build step writes (KSP, annotation processors, protobuf, OpenAPI) is unknown until that ran. Names that may come from
@@ -365,7 +370,9 @@ uses the whole object. It also lists the packages in each
 PHP 7.4 to 8.6, with or without a `composer.json`.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
-  depends on a value or on a type that only a docblock gives is a warning or an info.
+  depends on a value or on a type that only a docblock gives is a warning or an info. It knows the rules
+  for overriding methods, properties and constants, also those that only a newer PHP than yours has,
+  which are warnings.
 - `check` also finds code that runs but can't do what it was written for: a key, case or condition given
   twice, `=` where `===` was meant, a format or pattern that PHP can't read, an exception that is made
   and not thrown, an attribute in the wrong place, a value that nothing uses.
@@ -373,6 +380,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
   on what is never null.
 - `check` knows how many arguments PHP's own functions and methods take, and tells constants that nothing
   defines. When the packages of `composer.json` aren't installed, it says so once per file.
+- `doc array_map`, `doc 'DateTimeImmutable#modify'`, `refs`, `impl Countable` and `search` also
+  know what PHP and its extensions bring.
 - Reads `.phpstorm.meta.php` of the project and its packages: what a container gives for a name, the
   type of an argument handed back, the values an argument takes or a call gives, calls that never return.
 - `check` also reads the HTML, CSS, JavaScript and SQL in a PHP file: around the PHP code, in heredocs
@@ -388,7 +397,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `run coverage` tells for each file which lines no test runs, and with `--since main` only the lines
   changed since then. It needs PCOV or Xdebug, and PHPUnit 8 or Pest 1 or later.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or
-  `--since main`, or that use the files you give, with the command for each test file. Calls are followed
+  `--since main`, or that use the files you give, or the line in `src/Cart.php:42`, with the command for
+  each test file. Calls are followed
   through interfaces, traits, callbacks and data providers, but not through data files that a test reads.
 - `run unused` lists classes, functions, methods, properties and constants that nothing uses, and those
   only tests use. What a library offers counts as used; `--public` lists that as well. What a string, a
@@ -589,22 +599,33 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   `--name src/cart.rs` or `--name crate::shop::cart`, new or not. Paths and imports follow in every file, private
   parts that are still used become `pub(crate)`, and a public item stays reachable from its old module when the
   new one is private. It refuses when a name would mean something else there.
+- `fixes` on the trait's name in `impl Trait for Type` overrides default members: `--name "size_hint, count"`. Without
+  names it lists what there is.
+- `fixes` on the name of a function writes a test for it, where the module has its tests or in a new `mod tests`. The test
+  makes what the function takes, an object with `new` or `default` for a method, and leaves a `todo!` for what it should
+  give and for values that nobody can guess. It compiles, and `--name` gives it another name.
 - `fixes` on a method pulls it up. From `impl Type` it goes into a trait that the type implements in the same file: the
   trait declares it, its code goes to `impl Trait for Type`, and the trait is imported where the method is called. From
   `impl Trait for Type` its body goes into the trait, for every implementor. It refuses and names the place when another
   implementor would lack something, or `dyn Trait` would no longer work.
 - When `semadex rename` moves the file or folder of a module, its `mod` line, all paths and imports, the `super` paths
   in it and `include_str!` follow, `net/` goes along with `net.rs`, and what it could see only because of its place
-  becomes `pub(crate)`. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
+  becomes `pub(crate)`. Where the new folder has no module yet, `mod shop;` and `src/shop.rs` are made, or `mod.rs` where
+  the project does it so. The folder of a whole crate moves too: the paths in `Cargo.toml` files change. It refuses
   where the new parent is compiled under other conditions, or `#[macro_use]` or `#[path]` ties the module to its place.
 - `run find '$a.unwrap()'` lists code by its shape, however it is laid out; `$a` stands for any expression or type.
   `run replace '$a.len() == 0' '$a.is_empty()'` shows what it would change, and with `--apply` writes it and reports
   new errors. Names mean what they mean in the project: `old::sum($a, $b)` leaves another `sum` alone. A file or
-  folder after the pattern limits it, and `--at FILE` settles a name that means several things. The
-  code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
+  folder after the pattern limits it, `--where a=Vec` keeps places where `$a` is of that type or a reference to it,
+  and `--at FILE` settles a name that means several things. The code between the brackets of macros such as `assert!`, `select!` or your own is searched too, and so are files that
   this build leaves out, as long as the pattern has no names to look up.
+- `run api-diff` tells what the files here break for those who use the library, compared with its last tag or a commit that
+  you name: functions, fields, variants, traits and what they need, features, the version of Rust. `--fail-on breaking`
+  makes it a check for CI. `run api-diff clap@4.0.32` compares with the version in `Cargo.lock` and tells where your code
+  uses what changed; `--used` shows only that. It reads what rustdoc knows, so names that macros make or that come from
+  another crate count, and takes as long as `cargo doc` for that crate.
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
-  looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
+  looks only at the lines that changed, and runs only the tests that can get there. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
 - `run profile run -- ARGS` runs the program optimized and tells where its time goes: the lines and functions of the
   project with what they call, and all functions by their own time, with threads, inlined functions, time in the
@@ -614,12 +635,14 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   it uses [samply](https://github.com/mstange/samply) (`cargo install --locked samply`) and tells neither memory nor
   the system's share.
 - `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
-  use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
-  and through programs that a test starts.
+  use the files you give or a line of one (`src/size.rs:52`), nearest first, with the `cargo test` command for each group
+  and the way from the test to the change. Calls are followed through traits and macros, and through programs that a
+  test starts. With `--run` it runs just those and tells what fails; what follows `--` goes to `cargo test`.
 - `run dependencies` shows which packages of a workspace use which, how often and where first, and modules that need
   each other, by the shortest circle. For a file or folder it lists what that uses and what uses it. A module and one
   inside of it may use each other, and what only tests use makes no circle. Code of the bodies of `macro_rules!` counts
-  only where the index can tell what a name means.
+  only where the index can tell what a name means. `run dependencies --cycles` shows only the circles and fails if
+  there are any, for CI.
 - `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
   Public items of a library that can be published count as used; `--public` lists those as well. It says how many
   items it leaves out because a line with their name could not be followed. It also names dependencies in `Cargo.toml`
@@ -630,7 +653,8 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
-  has allowed debugging. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:
@@ -656,8 +680,8 @@ Known gaps:
   they are shown, and refused if one of them breaks.
 - About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
   are not known at the new place. The refusal has the compiler's words.
-- The debugger follows one program. To look into one that it starts, use `debug attach PID`, or start that program
-  itself with the arguments it gets.
+- LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
+  the arguments it gets. GDB follows both.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
 

@@ -502,8 +502,8 @@ def unsized(v, name, deep):
     if t.GetByteSize() == 1 and rust_name(t.GetName()) == "u8" and ("<str" in kind(v) or "<u8[]" in kind(v)):
         data = memory(v, address, min(count, LONG))
         try:
-            data.decode()
-            return "%s(%s)" % (name, quote(data, count > LONG))
+            if "<str" in kind(v) or all(c.isprintable() or c in "\n\r\t\x1b" for c in data.decode()):
+                return "%s(%s)" % (name, quote(data, count > LONG))
         except UnicodeDecodeError:
             pass
     if t.GetByteSize() == 0:

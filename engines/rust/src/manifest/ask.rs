@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// What a place means.
 #[derive(Debug, PartialEq)]
@@ -71,12 +70,7 @@ struct Known(Value);
 
 impl Known {
     fn new(root: &Path) -> Known {
-        let o = cargo::command("cargo")
-            .args(["metadata", "--all-features", "--offline", "--format-version=1", "--manifest-path"])
-            .arg(root.join(NAME))
-            .stderr(Stdio::null())
-            .output();
-        Known(o.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default())
+        Known(cargo::everything(root))
     }
 
     fn packages(&self) -> &[Value] {

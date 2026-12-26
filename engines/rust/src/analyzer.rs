@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use syn::spanned::Spanned;
 
 pub const IDLE: Duration = Duration::from_secs(90);
 const LOAD: Duration = Duration::from_secs(50);
@@ -18,14 +19,25 @@ const LIMIT: Duration = Duration::from_secs(45);
 
 /// Assists that make something new, which the agent may want to name.
 const NAMING: [&str; 9] = [
-    "extract_variable", "extract_constant", "extract_static", "extract_function", "extract_module", "extract_type_alias",
-    "extract_struct_from_enum_variant", "generate_fn_type_alias_named", "generate_fn_type_alias_unnamed",
+    "extract_variable",
+    "extract_constant",
+    "extract_static",
+    "extract_function",
+    "extract_module",
+    "extract_type_alias",
+    "extract_struct_from_enum_variant",
+    "generate_fn_type_alias_named",
+    "generate_fn_type_alias_unnamed",
 ];
 
 /// Assists that are left out: the compiler knows unused imports better, and the others mostly break the
 /// code around them, only change comments about it, or leave a blank for a person to fill in.
 const LEFT_OUT: [&str; 6] = [
-    "remove_unused_imports", "convert_from_to_tryfrom", "extract_static", "generate_trait_impl", "replace_let_with_if_let",
+    "remove_unused_imports",
+    "convert_from_to_tryfrom",
+    "extract_static",
+    "generate_trait_impl",
+    "replace_let_with_if_let",
     "wrap_unwrap_cfg_attr",
 ];
 
@@ -154,7 +166,15 @@ impl Analyzer {
         Ok(r)
     }
 
-    pub fn ask(&mut self, workspace: &Path, settings: impl FnOnce() -> Settings, file: &Path, content: &str, method: &str, params: Value) -> Answer {
+    pub fn ask(
+        &mut self,
+        workspace: &Path,
+        settings: impl FnOnce() -> Settings,
+        file: &Path,
+        content: &str,
+        method: &str,
+        params: Value,
+    ) -> Answer {
         let r = self.with(workspace, settings, file, content)?;
         let a = r.server.request_settled(method, params, LIMIT);
         r.used = Instant::now();
@@ -162,7 +182,14 @@ impl Analyzer {
     }
 
     /// Code actions, each with the change it makes or with what `resolve` needs.
-    pub fn actions(&mut self, workspace: &Path, settings: impl FnOnce() -> Settings, file: &Path, content: &str, params: &Value) -> Result<Vec<Value>, Value> {
+    pub fn actions(
+        &mut self,
+        workspace: &Path,
+        settings: impl FnOnce() -> Settings,
+        file: &Path,
+        content: &str,
+        params: &Value,
+    ) -> Result<Vec<Value>, Value> {
         let r = self.with(workspace, settings, file, content)?;
         let ask = json!({"textDocument": params["textDocument"], "range": params["range"], "context": {"diagnostics": [], "only": params["context"]["only"]}});
         let found = r.server.request_settled("textDocument/codeAction", ask, LIMIT)?;
@@ -176,9 +203,14 @@ impl Analyzer {
             if id == "extract_module" && !can_be_module(content.get(here("start")..here("end")).unwrap_or("")) {
                 continue;
             }
-            let mut mine = json!({"title": a["title"], "kind": a["kind"], "data": {"analyzer": a, "id": id, "file": params["textDocument"]["uri"]}});
+            let mut mine =
+                json!({"title": a["title"], "kind": a["kind"], "data": {"analyzer": a, "id": id, "file": params["textDocument"]["uri"]}});
             if a.get("group").is_some() {
                 mine["group"] = a["group"].clone();
+            }
+            if id == OVERRIDE {
+                mine["title"] = json!("Override default members of the trait: --name \"size_hint, count\" takes these");
+                mine["data"]["newName"] = json!("");
             }
             if NAMING.contains(&id.as_str())
                 && let Ok(full) = r.server.request_settled("codeAction/resolve", a.clone(), LIMIT)
@@ -206,7 +238,28 @@ impl Analyzer {
         }
         let old = made_name(&edit);
         edit = plain_edits(edit);
-        if let (Some(old), Some(new)) = (old, action["data"]["newName"].as_str())
+        if !content.contains("[const]") {
+            // The standard library's own way to declare what works at compile time, which only it may use.
+            for e in edit["documentChanges"].as_array_mut().into_iter().flatten().flat_map(|c| c["edits"].as_array_mut()).flatten() {
+                if let Value::String(t) = &mut e["newText"]
+                    && t.contains("[const]")
+                {
+                    *t = t.replace("[const] ", "");
+                    for path in ["core::marker::Destruct", "std::marker::Destruct", "Destruct"] {
+                        *t = t.replace(&format!(" + {path}"), "").replace(&format!(": {path}"), ": Sized");
+                    }
+                }
+            }
+        }
+        let wanted = action["data"]["newName"].as_str();
+        if action["data"]["id"] == json!(OVERRIDE) {
+            let changes = edit["documentChanges"].as_array_mut().into_iter().flatten();
+            for t in changes.flat_map(|c| c["edits"].as_array_mut()).flatten().filter_map(|e| e.get_mut("newText")) {
+                *t = json!(
+                    chosen(t.as_str().unwrap_or(""), wanted.unwrap_or(""), action["data"]["library"] == json!(true)).map_err(failure)?
+                );
+            }
+        } else if let (Some(old), Some(new)) = (old, wanted)
             && old != new
         {
             if !is_name(new) {
@@ -225,6 +278,52 @@ impl Analyzer {
         out["edit"] = edit;
         Ok(out)
     }
+}
+
+pub const OVERRIDE: &str = "add_impl_default_members";
+/// Default members that are written without being asked for by name.
+const FEW: usize = 8;
+
+/// Of the default members in an edit those that are named, or all if there are few. The code of a library reaches what
+/// is private there, so only the heads of its functions are taken.
+fn chosen(edit: &str, names: &str, library: bool) -> Result<String, String> {
+    const HEAD: &str = "impl T {";
+    // What is around the members may close the block or open it.
+    let trimmed = edit.trim();
+    let (before, inner) = trimmed.strip_prefix('{').map_or(("", trimmed), |i| ("{", i));
+    let (inner, after) = if before.is_empty() { (inner, "") } else { (inner.strip_suffix('}').unwrap_or(inner), "\n}") };
+    let code = format!("{HEAD}{inner}\n}}");
+    let Ok(parsed) = syn::parse_str::<syn::ItemImpl>(&code) else { return Ok(edit.to_owned()) };
+    let name = |i: &syn::ImplItem| match i {
+        syn::ImplItem::Fn(f) => f.sig.ident.to_string(),
+        syn::ImplItem::Const(c) => c.ident.to_string(),
+        syn::ImplItem::Type(t) => t.ident.to_string(),
+        _ => String::new(),
+    };
+    let all: Vec<String> = parsed.items.iter().map(name).collect();
+    let wanted: Vec<&str> = names.split([',', ' ']).filter(|n| !n.is_empty()).collect();
+    if wanted.is_empty() && all.len() > FEW {
+        return Err(format!("this would write {} members; name those you want with --name: {}", all.len(), all.join(", ")));
+    }
+    if let Some(n) = wanted.iter().find(|n| !all.iter().any(|a| a == *n)) {
+        return Err(format!("the trait has no default member `{n}` that is left to write; there are: {}", all.join(", ")));
+    }
+    let taken: Vec<String> = parsed
+        .items
+        .iter()
+        .zip(&all)
+        .filter(|(_, n)| wanted.is_empty() || wanted.contains(&n.as_str()))
+        .map(|(i, _)| match i {
+            syn::ImplItem::Fn(f) if library => {
+                let open = if f.sig.generics.where_clause.is_some() { "\n    {" } else { " {" };
+                format!("{}{open}\n        todo!()\n    }}", &code[f.sig.span().byte_range()])
+            }
+            i => code[i.span().byte_range()].to_owned(),
+        })
+        .collect();
+    let start = &edit[..edit.len() - edit.trim_start().len()];
+    let end = &edit[edit.trim_end().len()..];
+    Ok(format!("{start}{before}{}{}{after}{end}", if before.is_empty() { "" } else { "\n    " }, taken.join("\n\n    ")))
 }
 
 pub fn is_name(s: &str) -> bool {
@@ -271,7 +370,8 @@ fn rename_made(edits: &mut [Value], content: &str, old: &str, new: &str, functio
     whole.push_str(content.get(done..).unwrap_or(""));
     // What the new variable stands for is code that was there before.
     let declared = whole.match_indices(old).map(|(i, _)| i).find(|&i| {
-        ["let ", "let mut ", "const ", "type "].iter().any(|w| whole[..i].ends_with(w)) && edits.iter().zip(&starts).any(|(e, s)| (*s..=s + e["newText"].as_str().unwrap_or("").len()).contains(&i))
+        ["let ", "let mut ", "const ", "type "].iter().any(|w| whole[..i].ends_with(w))
+            && edits.iter().zip(&starts).any(|(e, s)| (*s..=s + e["newText"].as_str().unwrap_or("").len()).contains(&i))
     });
     let moved = declared.filter(|_| !function).map(|i| i + old.len()..i + statement(&whole[i..]));
     for (e, start) in edits.iter_mut().zip(starts) {
@@ -295,7 +395,8 @@ fn rename_made(edits: &mut [Value], content: &str, old: &str, new: &str, functio
 
 /// Whether this is a list of items, and moving them would leave no files of modules behind.
 fn can_be_module(items: &str) -> bool {
-    syn::parse_file(items).is_ok_and(|f| !f.items.is_empty()) && !items.lines().any(|l| l.trim_end().ends_with(';') && l.split_whitespace().rev().nth(1) == Some("mod"))
+    syn::parse_file(items).is_ok_and(|f| !f.items.is_empty())
+        && !items.lines().any(|l| l.trim_end().ends_with(';') && l.split_whitespace().rev().nth(1) == Some("mod"))
 }
 
 /// rust-analyzer also offers constants for values that only exist while the program runs.
@@ -455,6 +556,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn members_are_chosen_by_name() {
+        let edit = "\n\n    #[inline]\n    fn a(&self) -> u32 {\n        private()\n    }\n\n    fn b(&self) {}";
+        assert_eq!(chosen(edit, "a", true).unwrap(), "\n\n    fn a(&self) -> u32 {\n        todo!()\n    }");
+        assert_eq!(chosen(edit, "", false).unwrap(), edit);
+        assert_eq!(chosen("{\n    fn b(&self) {}\n}", "b", false).unwrap(), "{\n    fn b(&self) {}\n}");
+        assert!(chosen(edit, "c", false).unwrap_err().ends_with("there are: a, b"));
+    }
+
+    #[test]
     fn snippets_lose_their_stops() {
         for (s, t, n) in [
             ("let $0len = a.len();", "let len = a.len();", vec!["len"]),
@@ -487,7 +597,11 @@ mod tests {
     #[test]
     fn edits_that_cut_a_name_off_its_dot() {
         let at = |a: u32, b: u32| json!({"start": {"line": 0, "character": a}, "end": {"line": 0, "character": b}});
-        let mut e = [json!({"range": at(2, 6), "newText": "trim()"}), json!({"range": at(0, 0), "newText": "let trim = "}), json!({"range": at(9, 10), "newText": "trim"})];
+        let mut e = [
+            json!({"range": at(2, 6), "newText": "trim()"}),
+            json!({"range": at(0, 0), "newText": "let trim = "}),
+            json!({"range": at(9, 10), "newText": "trim"}),
+        ];
         rename_made(&mut e, "s.skip();x", "trim", "new", false);
         let texts: Vec<&str> = e.iter().map(|e| e["newText"].as_str().unwrap()).collect();
         assert_eq!(texts, ["trim()", "let new = ", "new"]);

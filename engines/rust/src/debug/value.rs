@@ -84,7 +84,8 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
             },
         };
     }
-    if kind.starts_with(['*', '&']) {
+    let slice = kind.trim_start_matches("&mut ").trim_start_matches('&').starts_with('[');
+    if kind.starts_with(['*', '&']) && !(slice && text.contains("size=")) {
         let all = parts(reference, 2);
         return match &all[..] {
             [one] if !matches!(one["type"].as_str(), None | Some("()")) => format!("&{}", at(one, parts, deep)),
@@ -102,6 +103,15 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
     let map = name.ends_with("Map");
     let set = name.ends_with("Set");
     if deep == 0 {
+        // Which variant it is stands in its only part.
+        let one = parts(reference, 2);
+        if let [one] = &one[..]
+            && let (Some(n), Some(t)) = (one["name"].as_str(), one["type"].as_str())
+            && t.strip_prefix(kind).is_some_and(|r| r.strip_prefix("::") == Some(n))
+        {
+            let within = one["variablesReference"].as_u64().unwrap_or(0);
+            return if within == 0 || parts(within, 1).is_empty() { n.to_owned() } else { format!("{n} {{…}}") };
+        }
         return match size {
             Some(0) => {
                 if map || set {
@@ -116,6 +126,7 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         };
     }
     let list = kind.starts_with('[') || size.is_some();
+    let name = if name.starts_with("{closure_env") { "closure" } else { name };
     let all = parts(reference, if map { 2 * MANY } else { MANY } + 1);
     if list {
         let more = |shown: usize| {
@@ -138,7 +149,8 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         }
         let items: Vec<String> = all.iter().take(MANY).map(|p| at(p, parts, deep - 1)).collect();
         let (open, close) = if set { ('{', '}') } else { ('[', ']') };
-        return format!("{open}{}{}{close}", items.join(", "), more(items.len()));
+        let by = if slice && kind.starts_with('&') { "&" } else { "" };
+        return format!("{by}{open}{}{}{close}", items.join(", "), more(items.len()));
     }
     let field = |n: &str| all.iter().find(|p| p["name"] == json!(n));
     // Wrappers whose own fields say nothing.
@@ -147,12 +159,16 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         "Mutex" | "RwLock" => field("data"),
         "MaybeDangling" | "ManuallyDrop" => field("value").or(field("__0")),
         "NonNull" | "Unique" => field("pointer"),
+        "PathBuf" | "Path" | "OsString" | "OsStr" => field("inner"),
         n if n.starts_with("Atomic") => field("v").or(field("inner")),
         _ => None,
     };
     if let Some(i) = inner {
         let value = at(i, parts, deep);
-        return if matches!(name, "Atomic" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique") {
+        return if matches!(
+            name,
+            "Atomic" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique" | "PathBuf" | "Path" | "OsString" | "OsStr"
+        ) {
             value
         } else {
             format!("{name}({value})")
@@ -176,7 +192,9 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
     if fields.is_empty() {
         return if text.is_empty() { name.to_owned() } else { text.to_owned() };
     }
-    let items: Vec<String> = fields.iter().map(|p| format!("{}: {}", p["name"].as_str().unwrap_or(""), at(p, parts, deep - 1))).collect();
+    // What a closure holds by reference is called `_ref__name`.
+    let called = |p: &Value| p["name"].as_str().unwrap_or("").trim_start_matches("_ref__").to_owned();
+    let items: Vec<String> = fields.iter().map(|p| format!("{}: {}", called(p), at(p, parts, deep - 1))).collect();
     format!("{name} {{ {}{cut} }}", items.join(", "))
 }
 
@@ -185,8 +203,8 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
 enum Step<'a> {
     Field(&'a str),
     Index(usize),
-    /// `len` or `is_empty`.
-    Size(&'a str),
+    /// `len`, `is_empty`, `is_some` and the like.
+    Ask(&'a str),
 }
 
 /// A variable and the way into it, starting at an offset, and where it ends.
@@ -205,8 +223,8 @@ fn path(text: &str, from: usize) -> Option<(&str, Vec<Step<'_>>, usize)> {
         if let Some(r) = rest.strip_prefix('.')
             && let Some((name, stop)) = word(end + 1)
         {
-            if text[stop..].starts_with("()") && matches!(name, "len" | "is_empty") {
-                steps.push(Step::Size(name));
+            if text[stop..].starts_with("()") && matches!(name, "len" | "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err") {
+                steps.push(Step::Ask(name));
                 end = stop + 2;
             } else if text[stop..].starts_with("()")
                 && matches!(name, "unwrap" | "borrow" | "as_ref" | "as_str" | "iter" | "clone" | "lock")
@@ -244,7 +262,15 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
             let kind = v["type"].as_str().unwrap_or("").to_owned();
             let reference = v["variablesReference"].as_u64().unwrap_or(0);
             let text = v["value"].as_str().or(v["result"].as_str()).unwrap_or("");
-            if let Step::Size(what) = s {
+            if let Step::Ask(what) = s
+                && let Some(wanted) = ["some", "none", "ok", "err"].into_iter().find(|w| what.strip_prefix("is_") == Some(w))
+            {
+                let shown = at(&v, parts, 0).to_lowercase();
+                if matches!(bare(&kind), "Option" | "Result") {
+                    let is = shown.split(|c: char| !c.is_alphanumeric()).next() == Some(wanted);
+                    break json!({"value": is.to_string(), "type": "bool", "variablesReference": 0});
+                }
+            } else if let Step::Ask(what) = s {
                 let of_string = text.starts_with('"').then(|| serde_json::from_str::<String>(text).map(|s| s.len()).ok()).flatten();
                 let of_list = text.split_once("size=").and_then(|(_, n)| n.split([')', ',', ' ']).next()?.parse().ok());
                 let of_array = || kind.starts_with('[').then(|| kind.rsplit_once("; ")?.1.trim_end_matches(']').parse().ok()).flatten();
@@ -262,10 +288,10 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
                 match s {
                     Step::Field(f) => n == *f || n.strip_prefix("__") == Some(f),
                     Step::Index(i) => (kind.starts_with('[') || text.contains("size=")) && n.trim_matches(['[', ']']).parse() == Ok(*i),
-                    Step::Size(_) => false,
+                    Step::Ask(_) => false,
                 }
             };
-            let many = if let Step::Index(i) = s { i + 1 } else { 200 };
+            let many = if let Step::Index(i) = s { (i + 1).max(MANY) } else { 200 };
             let mut all = parts(reference, many);
             if let Some(i) = all.iter().position(wanted) {
                 break all.swap_remove(i);
@@ -301,9 +327,18 @@ pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: 
         Some((v, end))
     };
     let stars = code.len() - code.trim_start_matches(['*', '&']).len();
-    if let Some((v, end)) = resolve(stars)
+    if let Some((mut v, end)) = resolve(stars)
         && end == code.len()
     {
+        for _ in code[..stars].chars().filter(|c| *c == '*') {
+            let within =
+                v["variablesReference"].as_u64().filter(|r| *r > 0 && v["type"].as_str().is_some_and(|t| t.starts_with(['&', '*'])));
+            let (Some(parts), Some(r)) = (parts, within) else { break };
+            match &parts(r, 2)[..] {
+                [one] => v = one.clone(),
+                _ => break,
+            }
+        }
         return Ok(v);
     }
     // Parts of it are; plain ones are written into it.

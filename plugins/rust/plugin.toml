@@ -9,7 +9,7 @@ notes = [
   '''`semadex run find '$a.unwrap()'` finds code by its shape, and `semadex run replace '$a.len() == 0' '$a.is_empty()'` rewrites it, by meaning and not as text.''',
   '''To change a signature, use `fixes` on the function's name: `semadex fixes 'src/cart.rs:12:total' --pick 1 --name 'b, a, c: u8 = 1 -> String'` swaps two parameters, adds one, for which callers pass 1, and changes the result.''',
   '''To move an item to another module, use `fixes` on its name with `--name src/shop.rs`. Moving the file of a module with `semadex rename src/net.rs src/io/net.rs` corrects `mod` lines and paths.''',
-  '''Code that `cfg` leaves out is not checked, unless the project names further builds in `Cargo.toml` under `[workspace.metadata.semadex]`: `builds = [{ target = "x86_64-pc-windows-gnu" }]`. Usages in such code are named in a note.''',
+  '''Code that `cfg` leaves out is not checked, unless `Cargo.toml` names those builds: `[workspace.metadata.semadex]` with `builds = [{ target = "x86_64-pc-windows-gnu" }, { features = "all" }]`.''',
   '''`Cargo.toml` is understood too: `semadex doc 'Cargo.toml#serde'` tells a dependency's version and features.''',
 ]
 
@@ -102,6 +102,31 @@ command = ["cargo", "add"]
 show = true
 
 [[task]]
+name = "remove"
+when = "Cargo.toml"
+command = ["cargo", "remove"]
+
+# Downloads what Cargo.lock names, and makes it if there is none.
+[[task]]
+name = "install"
+when = "Cargo.toml"
+command = ["cargo", "fetch"]
+
+# The crates that each package asks for itself.
+[[task]]
+name = "packages"
+when = "Cargo.toml"
+command = ["cargo", "tree", "--workspace", "--depth", "1"]
+show = true
+
+# What `cargo publish` would upload, built once from that.
+[[task]]
+name = "package"
+when = "Cargo.toml"
+command = ["cargo", "package"]
+show = true
+
+[[task]]
 name = "update"
 when = "Cargo.toml"
 command = ["cargo", "update"]
@@ -146,6 +171,11 @@ early = true
 about = "[--offline]: known vulnerabilities in the crates of Cargo.lock, who needs them and what mends them"
 
 [[task]]
+name = "api-diff"
+engine = "rust"
+about = "[NAME@VERSION | COMMIT] [--used] [--all] [--fail-on breaking]: what changed for those who use a library. Alone it compares the last tag with the files here; `serde@1.0.100` compares with the installed version and tells where your code uses what changed (--used: only that); two versions or two commits compare those"
+
+[[task]]
 name = "coverage"
 engine = "rust"
 about = "[PATH..] [--since COMMIT] [-- CARGO-TEST-ARGS]: lines that no test runs, or only those changed since a commit"
@@ -158,12 +188,12 @@ about = "[--seconds N] run|test|bench [CARGO-OPTIONS] [NAME] [-- ARGS], or a pro
 [[task]]
 name = "affected-tests"
 engine = "rust"
-about = "[FILE..] [--since COMMIT]: tests that can notice a change, by default what git shows as changed"
+about = "[FILE[:LINE]..] [--since COMMIT] [--run [-- CARGO-TEST-ARGS]]: tests that can notice a change, by default what git shows as changed, nearest first; --run runs them and tells what fails"
 
 [[task]]
 name = "dependencies"
 engine = "rust"
-about = "[PATH..]: which packages use which and modules that need each other; for a file or folder what it uses and what uses it"
+about = "[PATH..] [--cycles]: which packages use which and modules that need each other; for a file or folder what it uses and what uses it; --cycles tells only circles, and fails if there are any"
 
 [[task]]
 name = "unused"
@@ -174,9 +204,9 @@ about = "[PATH..] [--public]: code that nothing uses, or only tests; --public co
 [[task]]
 name = "find"
 engine = "rust"
-about = "'PATTERN' [PATH..] [--at FILE]: code of a shape, such as '$a.unwrap()' or 'Vec<$t>'"
+about = "'PATTERN' [PATH..] [--where a=TYPE] [--at FILE]: code of a shape, such as '$a.unwrap()' or 'Vec<$t>'"
 
 [[task]]
 name = "replace"
 engine = "rust"
-about = "'PATTERN' 'NEW' [PATH..] [--at FILE] [--apply]: rewrite code of a shape, such as '$a.wrapping_add($b)' '$a + $b'"
+about = "'PATTERN' 'NEW' [PATH..] [--where a=TYPE] [--at FILE] [--apply]: rewrite code of a shape, such as '$a.wrapping_add($b)' '$a + $b'"

@@ -257,7 +257,17 @@ impl Report {
     fn stopped_by(mut self, stderr: &str, root: &Path, meta: &Value) -> Result<Report, Value> {
         let said = manifest::said(stderr, root, meta);
         let first = said.iter().flat_map(|(f, l)| l.iter().map(move |p| (f, p))).find(|(_, p)| p.lsp["severity"] == json!(1));
-        let Some((f, p)) = first else { return Err(failure(complaint(stderr))) };
+        let Some((f, p)) = first else {
+            // No file is to blame, such as for a wrong flag in Cargo's configuration. Other workspaces go on.
+            let manifest = root.join("Cargo.toml");
+            let why = complaint(stderr);
+            let why = why.strip_prefix("error: ").unwrap_or(&why).to_owned();
+            let head = why.lines().next().unwrap_or("Cargo failed").to_owned();
+            let p = manifest::problem(manifest::top(), true, why, Vec::new());
+            self.stopped = Some((manifest.clone(), format!("1:1: {head}")));
+            self.problems.entry(manifest).or_default().push(p);
+            return Ok(self);
+        };
         let at = &p.lsp["range"]["start"];
         let place = |k: &str| at[k].as_u64().unwrap_or(0) + 1;
         let why = p.head.lines().next().unwrap_or("");
@@ -287,6 +297,13 @@ impl Report {
 pub fn is_nightly(root: &Path) -> bool {
     let o = command("rustc").arg("--version").current_dir(root).stderr(Stdio::null()).output();
     o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nightly"))
+}
+
+/// Whether a workspace is the package of `cargo fuzz`.
+fn is_fuzz(root: &Path) -> bool {
+    let toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let mark = |l: &str| l.split_once('=').is_some_and(|(k, v)| k.trim() == "cargo-fuzz" && v.trim().starts_with("true"));
+    toml.lines().any(mark)
 }
 
 pub fn command(program: &str) -> Command {
@@ -341,6 +358,26 @@ pub fn workspace_of(file: &Path) -> Option<PathBuf> {
     Some(if found.is_absolute() { found } else { &manifest }.parent()?.to_owned())
 }
 
+/// What Cargo knows about a workspace and all it needs, as far as it is on disk.
+pub fn everything(root: &Path) -> Value {
+    let ask = |more: &[&str]| -> Option<Value> {
+        let o = command("cargo")
+            .args(["metadata", "--all-features", "--offline", "--format-version=1"])
+            .args(more)
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .stderr(Stdio::null())
+            .output();
+        o.ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice(&o.stdout).ok())
+    };
+    // What only other platforms need was perhaps never loaded.
+    let host = || {
+        let o = command("rustc").arg("-vV").current_dir(root).output().ok()?;
+        String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.strip_prefix("host: ")).map(str::to_owned)
+    };
+    ask(&[]).or_else(|| ask(&["--filter-platform", &host()?])).unwrap_or_default()
+}
+
 pub fn packages(root: &Path) -> Vec<Value> {
     let o = command("cargo")
         .args(["metadata", "--no-deps", "--offline", "--format-version=1", "--manifest-path"])
@@ -366,12 +403,7 @@ pub struct Dependency {
 /// it may call. Those that only tests name are there too, if they are not among those of tests.
 pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
     // With the crates themselves, whose names may differ from those of their packages.
-    let o = command("cargo")
-        .args(["metadata", "--all-features", "--offline", "--format-version=1", "--manifest-path"])
-        .arg(root.join("Cargo.toml"))
-        .stderr(Stdio::null())
-        .output();
-    let known: Value = o.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    let known = everything(root);
     let all = known["packages"].as_array().map_or(&[][..], Vec::as_slice);
     let members = known["workspace_members"].as_array().map_or(&[][..], Vec::as_slice);
     let nodes = known["resolve"]["nodes"].as_array().map_or(&[][..], Vec::as_slice);
@@ -697,6 +729,10 @@ impl Workspace {
     pub fn check_command(&self, settings: &Settings, at: &Path) -> Command {
         let mut c = command("cargo");
         c.args(["check", "--workspace", "--all-targets", "--keep-going", "--message-format=json"]).args(settings.flags()).current_dir(at);
+        // `cargo fuzz` builds its package with this, and what the targets call may be there only then.
+        if is_fuzz(at) {
+            c.args(["--config", "build.rustflags=[\"--cfg\", \"fuzzing\"]"]);
+        }
         if available_memory() < 2500 {
             c.arg("--jobs=1");
         }
@@ -933,6 +969,7 @@ impl Collector<'_> {
             r.broken.remove(b);
             r.problems.remove(b);
         }
+        r.broken.extend(manifest::all_given_up(stderr, meta));
         if !success && r.broken.is_empty() && r.nightly.is_empty() {
             return self.report.stopped_by(stderr, self.root, meta);
         }

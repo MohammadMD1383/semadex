@@ -79,7 +79,7 @@ pub fn parse(text: Arc<str>, language: Language) -> Parse {
             let text =
                 without_leading_parentheses(with_infix_accessors(soft_keywords_as_names(&text)));
             with_separated_declarations(with_joined_constructors(with_joined_loops(
-                with_joined_arrows(with_guarded_else(text)),
+                with_joined_arrows(with_separated_blocks(with_guarded_else(text))),
             )))
         }
         Language::Java => std::borrow::Cow::Borrowed(&*text),
@@ -258,6 +258,62 @@ fn with_joined_arrows(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, s
     let mut replaced = text.into_owned();
     for at in found {
         replaced.replace_range(at..at + 1, " ");
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
+/// semadex: `text` with a `;` for the line break between a value and a block
+/// below it (`val scope = this`, `{ … }`), which the grammar takes for a call
+/// of the value with the block.
+fn with_separated_blocks(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    // With these the block belongs to the line above.
+    const OPENS_BLOCK: &[&str] = &[
+        "object",
+        "fun",
+        "if",
+        "else",
+        "when",
+        "try",
+        "finally",
+        "do",
+        "get",
+        "set",
+        "by",
+        "class",
+        "interface",
+        "where",
+        "for",
+        "while",
+    ];
+    let mut found = Vec::new();
+    for (open, _) in text.match_indices('{') {
+        let before = &text[..open];
+        let above = before.trim_end();
+        let gap = &before[above.len()..];
+        let Some(line_break) = gap.find('\n') else {
+            continue;
+        };
+        let line = above[above.rfind('\n').map_or(0, |at| at + 1)..].trim_start();
+        let has_value = line.starts_with("return ")
+            || (line.starts_with("val ") || line.starts_with("var ")) && line.contains(" = ");
+        let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+        let ends_with_value =
+            |c: char| c.is_alphanumeric() || matches!(c, '_' | '`' | '"' | '\'' | ']');
+        if has_value
+            && above.ends_with(ends_with_value)
+            && !line.contains("//")
+            && !is_inside_string(line)
+            && !words.any(|word| OPENS_BLOCK.contains(&word))
+        {
+            found.push(above.len() + line_break);
+        }
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for at in found {
+        replaced.replace_range(at..at + 1, ";");
     }
     std::borrow::Cow::Owned(replaced)
 }
@@ -774,6 +830,32 @@ mod tests {
             .filter(|node| node.kind() == "secondary_constructor")
             .count();
         assert_eq!(constructors, 2);
+    }
+
+    #[test]
+    fn a_block_below_a_value_is_its_own() {
+        let calls = |text: &str| {
+            let parse = parse(text.into(), Language::Kotlin);
+            assert!(parse.errors().is_empty(), "{text}");
+            descendants(parse.root())
+                .filter(|node| node.kind() == "annotated_lambda")
+                .count()
+        };
+        assert_eq!(
+            calls("fun f() = make {\n    val scope = this\n    { g(scope) }\n}"),
+            1
+        );
+        assert_eq!(calls("fun f() {\n    val a = b\n    { 1 }\n}"), 0);
+        for whole in [
+            "val a = object : Any()\n{\n}",
+            "val a = object : List\n{\n}",
+            "val a = if (b) c else\n{\n    d\n}",
+            "fun f(): Int\n{\n    return 1\n}",
+            "class A : B\n{\n}",
+            "val a = fun(): Int\n{\n    return 1\n}",
+        ] {
+            assert_eq!(calls(whole), 0, "{whole}");
+        }
     }
 
     #[test]
