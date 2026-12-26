@@ -505,6 +505,32 @@ fn formatting_what_changed_leaves_the_other_lines() {
 }
 
 #[test]
+fn another_worktree_inside_the_project_is_left_alone() {
+    let p = Project::new();
+    p.write("a.toy", "def one\n");
+    p.write("b.toy", "use one\n");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=Toy", "-c", "user.email=toy@localhost", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").args(who).args(args).current_dir(&p.root).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    git(&["worktree", "add", "-q", "trees/fix"]);
+    let refs = p.ok(&["refs", "a.toy:1:one"]);
+    assert!(refs.contains("b.toy") && !refs.contains("trees"), "{refs}");
+    p.ok(&["rename", "a.toy:1:one", "two", "--apply"]);
+    assert_eq!((p.read("b.toy"), p.read("trees/fix/b.toy")), ("use two\n".into(), "use one\n".into()));
+    for at in ["trees/fix/a.toy:1:one", "trees/fix/a.toy#one", "trees/fix/a.toy:one"] {
+        let (code, _, err) = p.run(&["refs", at]);
+        assert_eq!(code, 3);
+        assert!(err.contains("is in another worktree of this repository; ask in that one: `-C "), "{err}");
+    }
+    let there = p.ok(&["-C", "trees/fix", "refs", "a.toy:1:one"]);
+    assert!(there.contains("b.toy"), "{there}");
+}
+
+#[test]
 fn a_task_of_a_language_that_is_not_here_is_refused() {
     let p = Project::new();
     for file in ["toy.root", "a.toy", "b.toy"] {

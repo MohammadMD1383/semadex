@@ -138,10 +138,13 @@ impl Workspace {
     pub fn resolve_path(&self, given: &str, cwd: &Path) -> Result<PathBuf> {
         let g = Path::new(given);
         let tries = if g.is_absolute() { vec![g.to_owned()] } else { vec![cwd.join(g), self.root.join(g)] };
-        tries
-            .iter()
-            .find_map(|t| t.canonicalize().ok().filter(|c| c.is_file()))
-            .ok_or_else(|| Error::not_found(format!("no such file: {given}")))
+        let found = tries.iter().find_map(|t| t.canonicalize().ok().filter(|c| c.is_file()));
+        let path = found.ok_or_else(|| Error::not_found(format!("no such file: {given}")))?;
+        // What is asked here would be answered for the files of this one.
+        match crate::worktrees::inside(&self.root).into_iter().filter(|w| path.starts_with(w)).max() {
+            Some(w) => Err(Error::usage(format!("{given} is in another worktree of this repository; ask in that one: `-C {}`, or `project` through MCP", w.display()))),
+            None => Ok(path),
+        }
     }
 
     fn engine_root(&self, spec: &EngineSpec, file: &Path) -> PathBuf {
@@ -674,7 +677,7 @@ impl Workspace {
         // Candidates carry their signature after two spaces; pasted back whole they still work.
         let given = given.split("  ").next().unwrap_or(given);
         // `src/cart.py:total` is meant as `src/cart.py#total`.
-        let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).is_ok_and(|p| p.is_file()));
+        let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).map_or_else(|e| e.kind == Kind::Usage, |p| p.is_file()));
         let as_member = in_file.filter(|_| split_position(given).is_none()).map(|(file, name)| format!("{file}#{name}"));
         let given = as_member.as_deref().unwrap_or(given);
         // `package.json:9:test:unit` has a name with a colon.
@@ -698,6 +701,7 @@ impl Workspace {
         // `src/a.ts#Foo.bar`: a symbol of one file, for languages without qualified names.
         let (file, name) = match given.split_once('#').map(|(f, n)| (self.resolve_path(f, cwd), n)) {
             Some((Ok(path), name)) => (Some(path), name),
+            Some((Err(e), _)) if e.kind == Kind::Usage => return Err(e),
             _ => (None, given),
         };
         let mut found = match &file {
