@@ -127,6 +127,20 @@ fn stand_in(path: &str) -> Option<String> {
     Some(format!("export * from \"{up}{stem}.{ending}\";\n{default}"))
 }
 
+/// tsrs reads `exports` when a package imports itself by name, also where the settings say that
+/// nobody does. `geist` adds to its own modules that way, and to none if they are not found.
+fn without_exports(path: &str, text: &str) -> Option<String> {
+    if !crate::compat::has_node10() || !path.contains("/node_modules/") || !text.contains("\"exports\"") {
+        return None;
+    }
+    let json: Value = serde_json::from_str(text).ok()?;
+    let types = json["types"].as_str().or(json["typings"].as_str())?;
+    let types = std::fs::read_to_string(Path::new(path).parent()?.join(types)).ok()?;
+    let own = json["name"].as_str()?;
+    let own = types.lines().filter_map(|l| l.strip_prefix("declare module ")).any(|l| l[1..].strip_prefix(own).is_some_and(|r| r.starts_with(['/', '"', '\''])));
+    own.then(|| text.replacen("\"exports\"", "\"_exports\"", 1))
+}
+
 pub struct WithSources(pub Arc<dyn FS>);
 
 impl FS for WithSources {
@@ -150,7 +164,7 @@ impl FS for WithSources {
 
     fn read_file(&self, path: &str) -> Option<String> {
         let Some(text) = self.0.read_file(path) else { return stand_in(path) };
-        Some(if path.ends_with("/package.json") { read(path, &text).unwrap_or(text) } else { text })
+        Some(if path.ends_with("/package.json") { read(path, &text).or_else(|| without_exports(path, &text)).unwrap_or(text) } else { text })
     }
 
     fn get_accessible_entries(&self, path: &str) -> Entries {

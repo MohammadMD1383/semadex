@@ -101,7 +101,7 @@ fn opened(f: &File, c: &Chosen) -> Vec<P<Node>> {
 fn asks_above(e: &Engine, f: &mut File, n: P<Node>, own: (&str, usize), below: &[(String, usize)]) -> Option<String> {
     let here = Some(place(e, f, n));
     let p = n.parent()?;
-    if ast::is_declaration(p) && p.name() == Some(n) && p.parent().is_some_and(|c| ast::is_class_like(c)) {
+    if ast::is_declaration(p) && p.name() == Some(n) && p.parent().is_some_and(ast::is_class_like) {
         return None;
     }
     if p.kind() != Kind::PropertyAccessExpression || p.name() != Some(n) {

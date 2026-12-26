@@ -28,7 +28,7 @@ pub fn offered(f: &mut File, range: &Range<usize>) -> Option<Refactoring> {
 }
 
 /// `this` or `super` of the method itself.
-fn own_this(m: P<Node>) -> Option<P<Node>> {
+pub fn own_this(m: P<Node>) -> Option<P<Node>> {
     let mut found = None;
     scope::walk(m, &mut |n| {
         if matches!(n.kind(), Kind::ThisKeyword | Kind::ThisType | Kind::SuperKeyword) {
@@ -225,8 +225,10 @@ fn chain(n: P<Node>) -> bool {
     }
 }
 
-/// The method, its overloads and its class.
-fn found(f: &mut File, start: &Value) -> Option<(P<Node>, P<Node>, Vec<P<Node>>)> {
+/// A method, its class, and its overloads.
+type Found = (P<Node>, P<Node>, Vec<P<Node>>);
+
+fn found(f: &mut File, start: &Value) -> Option<Found> {
     let at = text::offset(f.text, start);
     let n = name_at(f, &(at..at))?;
     let m = n.parent()?;

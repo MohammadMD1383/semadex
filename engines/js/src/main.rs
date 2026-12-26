@@ -618,6 +618,11 @@ impl Engine {
             items.retain(|d| !matches!(d["code"].as_i64(), Some(2568 | 2570)));
             refactor::plain::leave_out_used(self, uri, items);
         }
+        // What Flow means by it, tsrs can't say. A slip in the syntax would be no different from a type.
+        if commonjs::is_js(uri) && self.text(uri).is_some_and(|t| refactor::plain::is_flow(&t)) {
+            r["items"] = json!([]);
+            absent::leave_out_flow();
+        }
         let serious = |d: &Value| d["severity"].as_i64().unwrap_or(1) <= 2;
         let Some(items) = r["items"].as_array_mut().filter(|a| a.iter().any(serious)) else { return Ok(r) };
         let file = text::path_of(uri).unwrap_or_default();

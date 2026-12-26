@@ -192,10 +192,8 @@ impl<'a> Visit<'a> for Leaves {
                     self.found.push((b.span, "break"));
                 }
             }
-            Statement::ContinueStatement(c) => {
-                if c.label.as_ref().map_or(self.loops == 0, |l| !self.labels.iter().any(|n| l.name == n.as_str())) {
-                    self.found.push((c.span, "continue"));
-                }
+            Statement::ContinueStatement(c) if c.label.as_ref().map_or(self.loops == 0, |l| !self.labels.iter().any(|n| l.name == n.as_str())) => {
+                self.found.push((c.span, "continue"));
             }
             _ => {}
         }
@@ -617,7 +615,7 @@ impl<'a> Visit<'a> for Finder<'_> {
             let escaped = before.len() - before.trim_end_matches('\\').len();
             // Not within another class, as in `[[]]`.
             let open = before.rfind('[').is_some_and(|o| !before[o..].contains(']') && !before[..o].ends_with('\\'));
-            escaped % 2 == 0 && !open
+            escaped.is_multiple_of(2) && !open
         });
         if empty && !r.regex.flags.contains(RegExpFlags::V) {
             self.add("no-empty-character-class", r.span, "`[]` in it matches nothing".to_owned());

@@ -10,6 +10,7 @@ use oxc_span::{GetSpan, SourceType};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 use tsrs_core::arena::Region;
@@ -178,6 +179,13 @@ fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     if set.is_empty() { None } else { with_settings(text, &set) }
 }
 
+static NODE10: AtomicBool = AtomicBool::new(false);
+
+/// Whether a config of the project has the old way to find modules.
+pub fn has_node10() -> bool {
+    NODE10.load(Ordering::Relaxed)
+}
+
 /// The options to write into a config whose own and inherited ones are `options`.
 fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
     let mut set = Map::new();
@@ -197,6 +205,7 @@ fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, V
         || old && commonjs && options.module_resolution == ModuleResolutionKind::UNKNOWN;
     if node10 && options.resolve_package_json_exports.is_unknown() {
         set.insert("resolvePackageJsonExports".into(), false.into());
+        NODE10.store(true, Ordering::Relaxed);
     }
     if old {
         // Also what is already so: a config that extends two others gets it from the right one.

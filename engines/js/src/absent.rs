@@ -7,6 +7,7 @@ use crate::manifests::Repository;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,7 +199,7 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
             all.iter().find(|a| a.unbuilt.contains_key(&name) || a.missing.contains(&name) || a.missing.contains(&types))
         });
         // Without most of what it stands on nothing about types is known.
-        let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed || a.listed > 0 && a.missing.len() == a.listed).filter(|_| !is_sure(d));
+        let most = || all.iter().find(|a| a.missing.len() > 2 && a.missing.len() * 2 > a.listed || a.missing.len() == a.listed && a.missing.iter().any(|m| m != "typescript")).filter(|_| !is_sure(d));
         let platform = || matches!(c, 2304 | 2552) && message.split('\'').nth(1).is_some_and(is_of_a_platform);
         // `vite/client` and the like say what an import of these is.
         let asset = || module().is_some_and(|m| [".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".webp"].iter().any(|e| m.ends_with(e)));
@@ -217,11 +218,21 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(told.into_iter().cloned());
 }
 
+/// Whether there were files with Flow types since the last time.
+static FLOW: AtomicBool = AtomicBool::new(false);
+
+pub fn leave_out_flow() {
+    FLOW.store(true, Ordering::Relaxed);
+}
+
 static GENERATED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static PENDING: Mutex<Vec<Arc<Absent>>> = Mutex::new(Vec::new());
 
 /// Tells what was left out since the last time, with one note for all that one command installs.
 pub fn tell(e: &Engine) {
+    if FLOW.swap(false, Ordering::Relaxed) {
+        e.note("files with Flow types were not checked: that is another language, with its own `flow check`");
+    }
     let mut all = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     all.sort_by(|a, b| a.dir.cmp(&b.dir));
     all.dedup_by(|a, b| a.dir == b.dir);

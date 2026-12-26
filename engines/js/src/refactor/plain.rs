@@ -82,7 +82,7 @@ impl Words {
         let wanted = |p: &PathBuf| (settings(p) || code(p)) && !p.to_string_lossy().contains(".min.") && p.metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
         let files: Vec<PathBuf> = walk.flatten().map(ignore::DirEntry::into_path).filter(wanted).collect();
         let next = AtomicUsize::new(0);
-        let work = || {
+        let work = &|| {
             let mut known = FxHashMap::default();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +93,7 @@ impl Words {
             }
         };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let parts: Vec<_> = std::thread::scope(|s| (0..threads).map(|_| s.spawn(&work)).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()).collect());
+        let parts: Vec<_> = std::thread::scope(|s| (0..threads).map(|_| s.spawn(work)).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()).collect());
         let mut parts = parts.into_iter();
         let mut known: FxHashMap<u64, Word> = parts.next().unwrap_or_default();
         for (h, w) in parts.flatten() {
@@ -252,8 +252,30 @@ pub fn leave_out_used(e: &crate::Engine, uri: &str, items: &mut Vec<Value>) {
     items.retain(|_| !used.next().unwrap_or(false));
 }
 
+/// Flow is another language, whose types tsrs reads as mistakes. The mark stands in the first comment.
+pub fn is_flow(text: &str) -> bool {
+    let mark = |t: &str| t.split("@flow").skip(1).any(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+    let mut rest = text.trim_start();
+    if rest.starts_with("#!") {
+        rest = rest.split_once('\n').map_or("", |r| r.1).trim_start();
+    }
+    loop {
+        let (comment, after) = if rest.starts_with("//") {
+            rest.split_once('\n').unwrap_or((rest, ""))
+        } else if rest.starts_with("/*") {
+            rest.split_once("*/").unwrap_or((rest, ""))
+        } else {
+            return false;
+        };
+        if mark(comment) {
+            return true;
+        }
+        rest = after.trim_start();
+    }
+}
+
 pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
-    if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || f.text.contains("@flow") {
+    if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || is_flow(f.text) {
         return Vec::new();
     }
     let mut all = f.checker.get_diagnostics_exported(&Context::background(), f.file);

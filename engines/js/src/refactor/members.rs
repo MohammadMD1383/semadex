@@ -402,14 +402,14 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
             return Err(format!("line {line} changes `{}`", f.slice(p)));
         }
         let symbol = f.checker.get_symbol_at_location_exported(name);
-        if let Some(s) = symbol {
-            let called = p.parent().is_some_and(|c| c.kind() == Kind::CallExpression && c.expression() == Some(p));
-            if called && s.flags().intersects(SymbolFlags::Method) {
-                return Err(format!("`{}` on line {line} is a method, which needs its object", name.text()));
-            }
-            if f.checker.get_references_to_symbol_in_file(f.file, s).into_iter().any(|n| n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && ast::is_write_access(p))) {
-                return Err(format!("`{}` is changed in this file, and a copy would not notice", name.text()));
-            }
+        let called = p.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::TaggedTemplateExpression) && (c.expression() == Some(p) || c.kind() == Kind::TaggedTemplateExpression && c.as_tagged_template_expression().tag == p));
+        if called && !needs_no_object(d, symbol) {
+            return Err(format!("`{}` on line {line} is called on it and may need its object", name.text()));
+        }
+        if let Some(s) = symbol
+            && f.checker.get_references_to_symbol_in_file(f.file, s).into_iter().any(|n| n.parent().is_some_and(|p| p.kind() == Kind::PropertyAccessExpression && ast::is_write_access(p)))
+        {
+            return Err(format!("`{}` is changed in this file, and a copy would not notice", name.text()));
         }
         if !names.contains(&name.text()) {
             if !super::is_identifier(name.text()) {
@@ -430,6 +430,29 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
     let pattern = format!("{{ {} }}", names.join(", "));
     edits.push(Edit { at: f.start(n)..f.end(n), text: if bare { format!("({pattern})") } else { pattern } });
     Ok(edits)
+}
+
+/// Whether a function can be called without the object it was taken from. Where only its type is
+/// known, that is so for what a component or a hook gets or gives.
+fn needs_no_object(d: P<Node>, member: Option<P<ast::Symbol>>) -> bool {
+    let Some(of) = member.and_then(|s| s.value_declaration()) else { return false };
+    let code = match of.kind() {
+        Kind::MethodDeclaration | Kind::FunctionDeclaration => Some(of),
+        Kind::PropertyAssignment | Kind::PropertyDeclaration | Kind::VariableDeclaration => of.initializer(),
+        Kind::BinaryExpression => Some(of.as_binary_expression().right.get()),
+        Kind::PropertyAccessExpression => of.parent().filter(|p| p.kind() == Kind::BinaryExpression).map(|p| p.as_binary_expression().right.get()),
+        Kind::MethodSignature => return false,
+        _ => None,
+    };
+    if let Some(code) = code.filter(|c| ast::is_function_like(*c) && c.body().is_some()) {
+        return super::statics::own_this(code).is_none() && !of.parent().is_some_and(|c| ast::is_class_like(c) && of.kind() == Kind::MethodDeclaration);
+    }
+    let hook = |n: P<Node>| {
+        let callee = n.expression().filter(|_| n.kind() == Kind::CallExpression);
+        let name = callee.and_then(|c| if c.kind() == Kind::Identifier { Some(c) } else { c.name().filter(|_| c.kind() == Kind::PropertyAccessExpression) });
+        name.is_some_and(|n| n.text().strip_prefix("use").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase())))
+    };
+    d.kind() == Kind::Parameter || d.initializer().is_some_and(hook)
 }
 
 /// `const a = b.c` is `const { c: a } = b`.

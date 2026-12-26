@@ -395,6 +395,16 @@ fn a_project_is_read_as_its_own_typescript_does() {
     assert_eq!(errors(&mut e, "src/b.ts"), Vec::<String>::new());
     assert_eq!(errors(&mut e, "src/lib/a.ts"), Vec::<String>::new());
     assert_eq!(references(&mut e, "src/lib/a.ts", "a = 1"), ["src/b.ts:4"]);
+    // `geist` adds to its own modules by its name.
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"devDependencies": {"typescript": "^5.4.0"}}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "node"}}"#),
+        ("node_modules/font/package.json", r#"{"name": "font", "version": "1.0.0", "types": "./font.d.ts", "exports": {"./font/sans": {"types": "./dist/index.d.ts"}}}"#),
+        ("node_modules/font/font.d.ts", "declare module \"font/font/sans\" {\n  export const Sans: string;\n}\nexport {};\n"),
+        ("node_modules/font/font/sans.d.ts", "export * from '../font';\n"),
+        ("a.ts", "import { Sans } from 'font/font/sans';\nexport const s: number = Sans;\n"),
+    ]);
+    assert_eq!(errors(&mut e, "a.ts"), ["2 2322"]);
     let mut e = Engine::on(&files(r#"{"devDependencies": {"typescript": "~6.0.3"}}"#));
     assert_eq!(errors(&mut e, "src/b.ts"), ["4 2304", "5 2322"], "strict, and no types unless asked for");
 }
@@ -1307,6 +1317,13 @@ fn an_object_is_taken_apart_where_only_its_members_are_read() {
     let refused = |code: &str| refactor("a.ts", code, "Destructure 'o'").unwrap_err();
     assert!(refused("export function f(«»o: { a: number }) {\n  console.log(o);\n  return o.a;\n}\n").contains("as a whole"));
     assert!(refused("export function f(«»o: { a: number }) {\n  o.a = 2;\n  return o.a;\n}\n").contains("changes"));
+    // What is called on it may need its object: `app.listen` of Express does.
+    assert!(refused("declare function app(): { get: (a: string) => void };\nconst «»o = app();\no.get('a');\n").contains("may need its object"));
+    assert!(refused("const «»o = { b: 1, get() { return this.b; } };\no.get();\n").contains("may need its object"));
+    let out = refactor("a.ts", "const «»o = { a: (n: number) => n, b() { return 2; } };\no.a(o.b());\n", "Destructure 'o'").unwrap();
+    assert!(out.starts_with("const { a, b } = ") && out.ends_with("a(b());\n"), "{out}");
+    let out = refactor("a.ts", "declare function useQuery(): { data: 1; refetch: () => void };\nconst «»q = useQuery();\nq.refetch();\n", "Destructure 'q'").unwrap();
+    assert!(out.contains("const { refetch } = useQuery();\nrefetch();"), "{out}");
     let out = refactor("a.ts", "declare const o: { a: { b: number } };\nexport const «»c = o.a.b;\n", "Convert to object destructuring").unwrap();
     assert!(out.ends_with("export const { b: c } = o.a;\n"), "{out}");
 }
@@ -1882,6 +1899,7 @@ fn what_surely_fails_in_plain_javascript_is_found() {
             const k = 1;\nk = 2;\ncnsole.log(told, app, FROM_CONFIG, __dirname, typeof maybe);\nfoo(1);\nobj.two;\nobj.added = 1;\nobj.added;\n\
             new Cart().remove();\nnew Open().some;\nMath.flor(1);\nall.nope;\n// eslint-disable-next-line no-undef\nquiet();\nfunction F() { this.a = 1; }\nnew F().b;\nwindow.anything;\n"),
         ("near.js", "/** @private */\nexport class Pool { run() {}\n/** @private */ size() {}\n/** @private */ lost() {} }\nfunction helper(c) { return helperr(c); }\nundefinedFn(helper);\nnull.x;\n"),
+        ("flow.js", "/**\n * @flow strict\n */\nexport type A = {| a: ?string |};\nexport function g(a: A): %checks { return a.b; }\n"),
         ("user.js", "import { Pool } from './near.js';\nnew Pool().size();\n"),
     ]);
     let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
@@ -1899,6 +1917,7 @@ fn what_surely_fails_in_plain_javascript_is_found() {
     assert_eq!(found(&of("/other.js"), "other.js"), ["3 2304 warning"]);
     let one = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("a.js")}}));
     assert_eq!(found(&one["items"], "a.js"), wanted);
+    assert_eq!(of("/flow.js"), json!([]));
     // Like another name, which TypeScript only hints at.
     let near = of("/near.js");
     assert_eq!(found(&near, "near.js"), ["5 2552 error", "6 2304 error", "7 18050 error"]);
