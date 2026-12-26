@@ -3,6 +3,7 @@
 
 pub mod parse;
 mod roots;
+pub use roots::is_config;
 
 pub use parse::{Export, TESTS, Wanted, When, is_mixed, script_ranges};
 use parse::{Import, Parsed, Passed};

@@ -182,6 +182,19 @@ fn unused(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     if !only_here.is_empty() {
         text += &format!("{} used in their own file only, so `export` can go. JSON output lists them.\n", count(only_here.len(), "export"));
     }
+    let packages: Vec<_> = crate::packages::unused(g.root()).into_iter().filter(|u| folders.is_empty() || folders.iter().any(|f| u.file.starts_with(f))).collect();
+    let place = |u: &crate::packages::Unused| u.file.strip_prefix(g.root()).unwrap_or(&u.file).display().to_string();
+    if !packages.is_empty() {
+        text += &format!("Packages that a package.json lists and no file names ({}):\n", packages.len());
+        for u in packages.iter().take(SHOWN) {
+            let by = u.brought_by.as_ref().map(|b| format!("  ({b} brings it anyway)")).unwrap_or_default();
+            text += &format!("  {}:{} {} in {}{by}\n", place(u), u.line, u.name, u.section);
+        }
+        text += &more(packages.len());
+        if packages.iter().any(|u| u.guessed) {
+            text += "  Not everything is installed. Packages that others need beside them can be in this list by mistake.\n";
+        }
+    }
     if text.is_empty() {
         text = format!("Everything in {} is used.\n", count(all, "file"));
     }
@@ -203,6 +216,7 @@ fn unused(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     let data = json!({
         "unused": list(&dead), "used_by_unused_files": list(&only_dead), "used_by_tests": list(&only_tests),
         "used_in_own_file": list(&only_here), "files": files.iter().map(|i| g.name(*i)).collect::<Vec<_>>(),
+        "packages": packages.iter().map(|u| json!({"file": place(u), "line": u.line, "section": u.section, "name": u.name, "brought_by": u.brought_by, "guessed": u.guessed})).collect::<Vec<_>>(),
     });
     answer(text, data)
 }

@@ -156,7 +156,8 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
-Exports of CommonJS files are not counted in `unused`, only the files.
+Exports of CommonJS files are not counted in `unused`, only the files. It also lists the packages in each
+`package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
 
 ## Known gaps in JavaScript and TypeScript
 
