@@ -129,6 +129,11 @@ pub enum CoreTask {
     Profile,
     /// Has the build write its sources.
     Generate,
+    /// Of the build's libraries: which there are, who needs one, newer versions, known vulnerabilities.
+    Packages,
+    Why,
+    Outdated,
+    Audit,
     /// Code by its shape.
     Find,
     Replace,
@@ -140,7 +145,8 @@ impl CoreTask {
     /// Whether it runs programs of the project, which see the caller's environment, or needs no engine. The
     /// others ask an engine that is loaded already.
     pub fn is_of_caller(self) -> bool {
-        matches!(self, CoreTask::Coverage | CoreTask::Profile | CoreTask::Generate | CoreTask::Duplicates)
+        use CoreTask::*;
+        matches!(self, Coverage | Profile | Generate | Packages | Why | Outdated | Audit | Duplicates)
     }
 }
 

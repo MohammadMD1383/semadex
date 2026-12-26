@@ -11,6 +11,7 @@ use crate::generate;
 use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
+use crate::libraries::{self, Question};
 use crate::plugin::{CoreTask, Coverage};
 use crate::profile;
 use crate::session::{self, Reports, Session};
@@ -1629,6 +1630,10 @@ impl Call<'_> {
                 CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Generate => generate::run(self.ws, &args)?,
+                CoreTask::Packages => libraries::run(self.ws, Question::Packages, &args)?,
+                CoreTask::Why => libraries::run(self.ws, Question::Why, &args)?,
+                CoreTask::Outdated => libraries::run(self.ws, Question::Outdated, &args)?,
+                CoreTask::Audit => libraries::run(self.ws, Question::Audit, &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Find => shape::run(self.ws, self.cwd(), false, &args)?.answer,
                 CoreTask::Replace => self.replace_shape(&args)?,
