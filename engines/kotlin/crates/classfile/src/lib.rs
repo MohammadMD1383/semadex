@@ -468,6 +468,8 @@ pub enum LibraryType {
     TypeParameter {
         name: Name,
         nullable: bool,
+        /// semadex: `T & Any`.
+        definite: bool,
     },
     /// `suspend R.(A) -> B` — Kotlin's `FunctionN` types read as such.
     Function {

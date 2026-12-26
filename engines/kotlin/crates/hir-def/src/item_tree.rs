@@ -433,7 +433,12 @@ pub enum TypeRef {
         nullable: bool,
     },
     /// A type parameter, as compiled code records it.
-    TypeParameter { name: Name, nullable: bool },
+    TypeParameter {
+        name: Name,
+        nullable: bool,
+        /// semadex: `T & Any`.
+        definite: bool,
+    },
     /// A Java primitive or `void`: `int`, `boolean`.
     Primitive { name: Name },
     /// A Java array: `String[]`.

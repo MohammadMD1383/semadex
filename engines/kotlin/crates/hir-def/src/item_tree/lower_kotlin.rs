@@ -682,7 +682,21 @@ impl<'parse> Lowering<'parse> {
                     None => TypeRef::Unreadable,
                 }
             }
-            "parenthesized_type" | "not_nullable_type" => named_children(node)
+            // semadex: `T & Any` is written of a type parameter only.
+            "not_nullable_type" => {
+                let inner = named_children(node).find(|child| syntax::ast::kotlin::is_type(*child));
+                match inner.map(|inner| self.type_ref(inner)) {
+                    Some(TypeRef::Named { segments, .. }) if segments.len() == 1 => {
+                        TypeRef::TypeParameter {
+                            name: segments[0].name,
+                            nullable: false,
+                            definite: true,
+                        }
+                    }
+                    other => other.unwrap_or(TypeRef::Unreadable),
+                }
+            }
+            "parenthesized_type" => named_children(node)
                 .find(|child| syntax::ast::kotlin::is_type(*child))
                 .map(|inner| self.type_ref(inner))
                 .unwrap_or(TypeRef::Unreadable),

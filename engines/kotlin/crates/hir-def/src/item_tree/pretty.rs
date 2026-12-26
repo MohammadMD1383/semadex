@@ -246,7 +246,12 @@ pub fn type_text(type_ref: &TypeRef) -> String {
             }
             format!("{}{}", segments.join("."), if *nullable { "?" } else { "" })
         }
-        TypeRef::TypeParameter { name, nullable } => {
+        TypeRef::TypeParameter {
+            name,
+            definite: true,
+            ..
+        } => format!("{name} & Any"),
+        TypeRef::TypeParameter { name, nullable, .. } => {
             format!("{name}{}", if *nullable { "?" } else { "" })
         }
         TypeRef::Primitive { name } => name.to_string(),

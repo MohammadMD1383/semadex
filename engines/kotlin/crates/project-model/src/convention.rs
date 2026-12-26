@@ -236,12 +236,13 @@ mod tests {
         let note = model.missing_libraries_note().unwrap();
         assert!(note.contains("Kotlin's standard library"), "{note}");
 
-        // A build says itself which one, once it is exported.
+        // A build says itself which one, but only once it is exported.
         touch(&root.join("build.gradle.kts"));
         touch(&root.join("src/main/kotlin/B.kt"));
         let mut model = discover(&root);
-        model.set_standard_library(|| Some(library));
-        assert_eq!(model.source_sets[0].libraries, []);
+        model.set_standard_library(|| Some(library.clone()));
+        assert_eq!(model.source_sets[0].libraries, [library]);
+        assert_eq!(model.source_sets[0].classpath, Classpath::Partial);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

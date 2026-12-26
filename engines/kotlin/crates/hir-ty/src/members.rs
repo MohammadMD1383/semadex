@@ -87,6 +87,8 @@ pub struct Types<'db> {
     hierarchies: RefCell<FxHashMap<ItemLocation, Arc<[ClassType]>>>,
     complete_hierarchies: RefCell<FxHashMap<ItemLocation, bool>>,
     qualified_names: RefCell<FxHashMap<ItemLocation, QualifiedName>>,
+    /// Each `expect` class's `actual`.
+    actuals: RefCell<FxHashMap<ItemLocation, ItemLocation>>,
     /// What `members_named` found, by receiver and name: an unqualified
     /// call asks it of every receiver for every level.
     members_by_name: RefCell<FxHashMap<(Ty, Name), Vec<Member>>>,
@@ -110,6 +112,7 @@ impl<'db> Types<'db> {
             hierarchies: RefCell::default(),
             complete_hierarchies: RefCell::default(),
             qualified_names: RefCell::default(),
+            actuals: RefCell::default(),
             members_by_name: RefCell::default(),
             signatures: RefCell::default(),
             builtins: RefCell::default(),
@@ -156,6 +159,13 @@ impl<'db> Types<'db> {
 
     fn seen_by(&self, ty: Ty, here: SourceSet) -> Ty {
         match ty {
+            // Common code's `expect` is this source set's `actual`.
+            Ty::Class(class)
+                if matches!(class.class.container, ItemContainer::File(_))
+                    && self.actual_of(class.class) != class.class =>
+            {
+                Ty::Class(self.seen_as_actual(&class))
+            }
             Ty::Class(class) => Ty::Class(ClassType {
                 class: match class.class.container {
                     ItemContainer::Library(_) => class_seen_from(self.db, here, class.class),
@@ -243,6 +253,13 @@ impl<'db> Types<'db> {
             ) {
                 direct.push(enum_type);
             }
+        }
+        // semadex: Kotlin's and Java's annotations are `Annotation`s.
+        if matches!(item.kind, ItemKind::Class(ClassKind::Annotation))
+            && let Ty::Class(annotation) = self.builtin("Annotation")
+            && direct.iter().all(|one| one.class != annotation.class)
+        {
+            direct.push(annotation);
         }
         if let Ty::Class(any) = self.builtin("Any")
             && any.class != class
@@ -365,11 +382,22 @@ impl<'db> Types<'db> {
         match ty {
             Ty::Class(class) => vec![self.seen_as_actual(class)],
             Ty::TypeParameter { parameter, .. } => {
-                let bounds: Vec<ClassType> = self
-                    .type_parameter_bounds(*parameter)
-                    .iter()
-                    .filter_map(|bound| bound.class().cloned())
-                    .collect();
+                // semadex: `C : T, T : Base<T>` has what `Base` has.
+                let mut bounds: Vec<ClassType> = Vec::new();
+                let mut seen = vec![*parameter];
+                let mut next = 0;
+                while let Some(parameter) = seen.get(next).copied() {
+                    next += 1;
+                    for bound in self.type_parameter_bounds(parameter).iter() {
+                        match bound {
+                            Ty::Class(class) => bounds.push(class.clone()),
+                            Ty::TypeParameter { parameter, .. } if !seen.contains(parameter) => {
+                                seen.push(*parameter);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if bounds.is_empty() {
                     self.builtin("Any").class().cloned().into_iter().collect()
                 } else {
@@ -697,7 +725,8 @@ impl<'db> Types<'db> {
         let Some(first) = spelled.chars().next() else {
             return Vec::new();
         };
-        // semadex: a Java annotation's values are properties.
+        // semadex: a Java annotation's values are properties, and so are the
+        // components of a record.
         let values: Vec<Member> = self
             .members_named(receiver, name)
             .into_iter()
@@ -706,7 +735,8 @@ impl<'db> Types<'db> {
                 let owner = tree.item(member.location.item).parent;
                 is_java_getter(self.db, member.location)
                     && owner.is_some_and(|owner| {
-                        tree.item(owner).kind == ItemKind::Class(ClassKind::Annotation)
+                        let owner = tree.item(owner);
+                        owner.kind == ItemKind::Class(ClassKind::Annotation) || is_record(owner)
                     })
             })
             .collect();
@@ -737,7 +767,11 @@ impl<'db> Types<'db> {
             // semadex: a Java getter that a Kotlin class overrides still is one.
             let overriding: Vec<Member> = named
                 .into_iter()
-                .filter(|member| self.overrides_java_getter(receiver, member, likely_getter))
+                .filter(|member| {
+                    // `ContentType` isn't what `getContentType()` gives.
+                    getter_property_name(likely_getter.as_str()).as_deref() == Some(spelled)
+                        && self.overrides_java_getter(receiver, member, likely_getter)
+                })
                 .collect();
             if !overriding.is_empty() {
                 return overriding;
@@ -774,28 +808,58 @@ impl<'db> Types<'db> {
         found
     }
 
+    /// semadex: [`actual_seen_from`](hir_def::expect_actual::actual_seen_from),
+    /// remembered: it goes through all files of the module.
+    fn actual_of(&self, class: ItemLocation) -> ItemLocation {
+        use hir_def::expect_actual::{Side, actual_seen_from, side_of};
+        if let Some(known) = self.actuals.borrow().get(&class) {
+            return *known;
+        }
+        if side_of(self.db, class) != Side::Expect {
+            return class;
+        }
+        let actual = actual_seen_from(self.db, self.from, class);
+        self.actuals.borrow_mut().insert(class, actual);
+        actual
+    }
+
     /// An `expect` class as the asking file sees it: its `actual` when that
     /// is visible (a type a common declaration gives, used from the JVM),
     /// through a type alias to what the alias names.
     fn seen_as_actual(&self, class: &ClassType) -> ClassType {
-        let actual = hir_def::expect_actual::actual_seen_from(self.db, self.from, class.class);
+        let actual = self.actual_of(class.class);
         if actual == class.class {
             return class.clone();
         }
         let tree = item_tree(self.db, actual.container);
-        let Signature::TypeAlias { target } = &tree.item(actual.item).signature else {
-            return ClassType {
+        match matches!(
+            tree.item(actual.item).signature,
+            Signature::TypeAlias { .. }
+        ) {
+            false => ClassType {
                 class: actual,
                 ..class.clone()
-            };
-        };
-        let scope = crate::lower::TypeScope::of_declaration(self.db, self.from, actual);
-        match crate::lower::lower_type(self.db, scope, target) {
-            Ty::Class(expanded) => ClassType {
-                nullability: class.nullability,
-                ..expanded
             },
-            _ => class.clone(),
+            true => match self.aliased_class(actual) {
+                Some(expanded) => ClassType {
+                    nullability: class.nullability,
+                    ..expanded
+                },
+                None => class.clone(),
+            },
+        }
+    }
+
+    /// semadex: the class a type alias stands for.
+    pub fn aliased_class(&self, alias: ItemLocation) -> Option<ClassType> {
+        let tree = item_tree(self.db, alias.container);
+        let Signature::TypeAlias { target } = &tree.item(alias.item).signature else {
+            return None;
+        };
+        let scope = crate::lower::TypeScope::of_declaration(self.db, self.from, alias);
+        match crate::lower::lower_type(self.db, scope, target) {
+            Ty::Class(class) => Some(class),
+            _ => None,
         }
     }
 
@@ -896,6 +960,22 @@ pub fn class_substitution(class_type: &ClassType) -> Substitution {
         );
     }
     substitution
+}
+
+/// semadex: whether a Java class is a record.
+fn is_record(class: &hir_def::item_tree::Item) -> bool {
+    let Signature::Class {
+        supertypes,
+        primary_constructor,
+    } = &class.signature
+    else {
+        return false;
+    };
+    primary_constructor.is_some()
+        || supertypes.iter().any(|supertype| {
+            matches!(&**supertype, hir_def::item_tree::TypeRef::Qualified { classes, .. }
+                if classes.last().is_some_and(|class| class.name.as_str() == "Record"))
+        })
 }
 
 fn is_java_getter(db: &dyn SourceDatabase, location: ItemLocation) -> bool {

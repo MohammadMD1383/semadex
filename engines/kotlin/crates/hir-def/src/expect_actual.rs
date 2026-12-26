@@ -167,7 +167,6 @@ fn shape_of(tree: &ItemTree, item: ItemId) -> Shape {
     let mut names: Vec<Name> = tree
         .ancestors(item)
         .iter()
-        .rev()
         .map(|ancestor| tree.item(*ancestor).name)
         .collect();
     let declared = tree.item(item);

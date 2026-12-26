@@ -17,6 +17,9 @@ pub enum Nullability {
     Nullable,
     /// A Java type: Kotlin doesn't know (`String!`).
     Platform,
+    /// semadex: only written in a type parameter, `T & Any`: not null
+    /// whatever `T` is. [`Ty::nullability`] tells it as not null.
+    Definite,
 }
 
 impl Nullability {
@@ -68,6 +71,23 @@ pub struct FunctionType {
     pub result: Ty,
     pub suspend: bool,
     pub nullability: Nullability,
+}
+
+impl FunctionType {
+    /// semadex: it called with `count` arguments: a receiver may be the first.
+    pub(crate) fn taking(self, count: usize) -> Option<FunctionType> {
+        if self.parameters.len() == count {
+            return Some(self);
+        }
+        let receiver = self.receiver.clone()?;
+        (self.parameters.len() + 1 == count).then(|| FunctionType {
+            receiver: None,
+            parameters: std::iter::once(receiver)
+                .chain(self.parameters.iter().cloned())
+                .collect(),
+            ..self
+        })
+    }
 }
 
 impl Ty {
@@ -151,6 +171,10 @@ impl Ty {
     pub fn nullability(&self) -> Nullability {
         match self {
             Ty::Class(class) => class.nullability,
+            Ty::TypeParameter {
+                nullability: Nullability::Definite,
+                ..
+            } => Nullability::NotNull,
             Ty::TypeParameter { nullability, .. } => *nullability,
             Ty::Function(function) => function.nullability,
             Ty::Nothing { nullable } => Nullability::of(*nullable),
@@ -165,6 +189,10 @@ impl Ty {
                 nullability,
                 ..class
             }),
+            Ty::TypeParameter {
+                nullability: Nullability::Definite,
+                ..
+            } if nullability == Nullability::NotNull => self,
             Ty::TypeParameter { parameter, .. } => Ty::TypeParameter {
                 parameter,
                 nullability,
@@ -189,14 +217,14 @@ impl Ty {
     pub fn without_question_mark(self) -> Ty {
         match self.nullability() {
             Nullability::Nullable => self.non_null(),
-            Nullability::NotNull | Nullability::Platform => self,
+            Nullability::NotNull | Nullability::Platform | Nullability::Definite => self,
         }
     }
 
     /// `T?` — unless already nullable or unknown.
     pub fn nullable(self) -> Ty {
         match self.nullability() {
-            Nullability::NotNull | Nullability::Platform => {
+            Nullability::NotNull | Nullability::Platform | Nullability::Definite => {
                 self.with_nullability(Nullability::Nullable)
             }
             Nullability::Nullable => self,
@@ -228,6 +256,12 @@ impl Ty {
                         && replaced.nullability() == Nullability::NotNull;
                     match nullability {
                         Nullability::Nullable => replaced.nullable(),
+                        Nullability::Definite => match &replaced {
+                            Ty::TypeParameter { .. } => {
+                                replaced.with_nullability(Nullability::Definite)
+                            }
+                            _ => replaced.non_null(),
+                        },
                         _ if keeps_platform => replaced.with_nullability(Nullability::Platform),
                         _ => replaced,
                     }

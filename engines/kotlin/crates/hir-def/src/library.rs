@@ -580,9 +580,14 @@ fn lowered_type(library_type: &LibraryType) -> TypeRef {
                 nullable: *nullable,
             }
         }
-        LibraryType::TypeParameter { name, nullable } => TypeRef::TypeParameter {
+        LibraryType::TypeParameter {
+            name,
+            nullable,
+            definite,
+        } => TypeRef::TypeParameter {
             name: *name,
             nullable: *nullable,
+            definite: *definite,
         },
         LibraryType::Function {
             receiver,

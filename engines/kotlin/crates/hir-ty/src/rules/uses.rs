@@ -29,8 +29,8 @@ pub(super) fn check(db: &dyn SourceDatabase, file: SourceFile, found: &mut Findi
         sees_invisible: parse.text().contains("\"INVISIBLE_"),
     };
     let with_value = with_value(&parse, &inference);
-    for (start, resolved) in inference.names() {
-        let start = start as usize;
+    for (resolved_start, resolved) in inference.names() {
+        let start = resolved_start as usize;
         let Some(name) = parse
             .root()
             .named_descendant_for_byte_range(start, start + 1)
@@ -39,6 +39,7 @@ pub(super) fn check(db: &dyn SourceDatabase, file: SourceFile, found: &mut Findi
             continue;
         };
         let declaration = match resolved.reference {
+            Reference::Declaration(_) if inference.is_uncertain(resolved_start) => continue,
             Reference::Declaration(declaration) => declaration,
             Reference::Local(local) => {
                 // The others are `local_findings`' (`ide`).
@@ -174,7 +175,12 @@ impl Uses<'_> {
         let tree = item_tree(self.db, declaration.container);
         let item = tree.item(declaration.item);
         let range = TextRange::of(name);
-        if !self.sees_invisible && !self.is_visible(name, declaration, item, item.visibility) {
+        // `source.buffer()` may call an extension of a library that is missing.
+        let may_be_another = call_of(name).is_some()
+            && matches!(item.kind, ItemKind::Property { .. })
+            && !hir_def::def_map::classpath_complete(self.db, self.file);
+        let judged = !self.sees_invisible && !may_be_another;
+        if judged && !self.is_visible(name, declaration, item, item.visibility) {
             let owner = item
                 .parent
                 .map(|parent| format!(" in `{}`", tree.item(parent).name))
@@ -658,9 +664,10 @@ fn is_changed(name: SyntaxNode<'_>, ty: &Ty, types: &Types<'_>) -> bool {
                 .into_iter()
                 .any(|token| has_token(assignment, token))
         });
-    adds && ["Int", "Long", "Double", "Float", "Short", "Byte", "String"]
-        .into_iter()
-        .any(|name| types.builtin(name) == *ty)
+    adds && !ty.is_unknown()
+        && ["Int", "Long", "Double", "Float", "Short", "Byte", "String"]
+            .into_iter()
+            .any(|name| types.builtin(name) == *ty)
 }
 
 fn is_assigned(name: SyntaxNode<'_>) -> bool {

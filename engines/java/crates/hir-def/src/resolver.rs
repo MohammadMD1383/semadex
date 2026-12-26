@@ -358,7 +358,9 @@ fn resolve_in_file(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId>
             } else {
                 resolve_qualified_class_visible(db, file, &import.segments)
             };
-            if found.is_some() {
+            // semadex: an import whose library is missing still names the class: it isn't the
+            // one of the same name in this package.
+            if found.is_some() || !import.is_static {
                 return found;
             }
         }

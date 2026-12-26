@@ -123,7 +123,10 @@ impl Inferrer<'_> {
         // `require(this is T); this as T`: to the compiler `this` is
         // `Any & T` there, which this model doesn't keep.
         let to_type_parameter = matches!(target, Ty::TypeParameter { .. });
-        if !to_type_parameter && self.is_useless_cast(&value, target, safe) {
+        // semadex: `x as java.lang.annotation.Annotation` gives Java's
+        // members, though both are the same class here.
+        let to_java = self.parse.text()[operand.end_byte()..node.end_byte()].contains(" java.");
+        if !to_type_parameter && !to_java && self.is_useless_cast(&value, target, safe) {
             let removable = TextRange::new(operand.end_byte(), node.end_byte());
             return Some(TypeOperationKind::UselessCast { removable });
         }

@@ -284,21 +284,36 @@ impl Check {
                 "NOT_A_LOOP_LABEL",
                 "BREAK_OR_CONTINUE_OUTSIDE_A_LOOP",
             ],
-            Check::Syntax
-            | Check::UnresolvedReference
-            | Check::MissingImport
-            | Check::ArgumentMismatch
-            | Check::UnsafeCall
-            | Check::NonExhaustiveWhen
-            | Check::ReturnTypeMismatch
-            | Check::TypeMismatch
-            | Check::ValReassignment
-            | Check::MissingReturn
-            | Check::NothingToOverride
-            | Check::MissingOverride
-            | Check::MissingOperator
-            | Check::MissingElse
-            | Check::AbstractMemberNotImplemented => &[],
+            // semadex: libraries turn off errors too, where they know better.
+            Check::UnresolvedReference | Check::MissingImport => &["UNRESOLVED_REFERENCE"],
+            Check::ArgumentMismatch => &[
+                "NONE_APPLICABLE",
+                "ARGUMENT_TYPE_MISMATCH",
+                "TYPE_MISMATCH",
+                "NO_VALUE_FOR_PARAMETER",
+                "TOO_MANY_ARGUMENTS",
+                "NAMED_PARAMETER_NOT_FOUND",
+            ],
+            Check::UnsafeCall => &["UNSAFE_CALL", "UNSAFE_OPERATOR_CALL"],
+            Check::NonExhaustiveWhen => &["NO_ELSE_IN_WHEN"],
+            Check::ReturnTypeMismatch => &["RETURN_TYPE_MISMATCH", "TYPE_MISMATCH"],
+            Check::TypeMismatch => &[
+                "TYPE_MISMATCH",
+                "ARGUMENT_TYPE_MISMATCH",
+                "ASSIGNMENT_TYPE_MISMATCH",
+                "INITIALIZER_TYPE_MISMATCH",
+                "NULL_FOR_NONNULL_TYPE",
+            ],
+            Check::ValReassignment => &["VAL_REASSIGNMENT"],
+            Check::MissingReturn => &["NO_RETURN_IN_FUNCTION_WITH_BLOCK_BODY"],
+            Check::NothingToOverride => &["NOTHING_TO_OVERRIDE"],
+            Check::MissingOverride => &["VIRTUAL_MEMBER_HIDDEN"],
+            Check::MissingElse => &["INVALID_IF_AS_EXPRESSION"],
+            Check::AbstractMemberNotImplemented => &[
+                "ABSTRACT_MEMBER_NOT_IMPLEMENTED",
+                "ABSTRACT_CLASS_MEMBER_NOT_IMPLEMENTED",
+            ],
+            Check::Syntax | Check::MissingOperator => &[],
             Check::UninitializedVariable => &["UNINITIALIZED_VARIABLE"],
         }
     }

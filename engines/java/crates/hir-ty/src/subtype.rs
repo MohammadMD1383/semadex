@@ -30,9 +30,14 @@ pub fn all_super_tys(db: &dyn Db, platform: hir_def::Platform, ty: &Ty) -> Vec<T
                 if !seen.insert(*class) {
                     continue;
                 }
+                let raw = is_raw(db, *class, args);
                 let subst = Subst::for_class(db, platform, *class, args);
                 for sup in class_supertypes(db, *class).iter() {
-                    queue.push_back(sup.subst(&subst));
+                    // semadex: the supertypes of a raw type are raw (JLS 4.8)
+                    queue.push_back(match sup {
+                        Ty::Class(sup_class, _) if raw => Ty::class(*sup_class),
+                        _ => sup.subst(&subst),
+                    });
                 }
                 res.push(current);
             }

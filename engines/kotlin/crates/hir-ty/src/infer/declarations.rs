@@ -92,6 +92,9 @@ pub(crate) struct Inferrer<'db> {
     pub(super) receivers: Vec<ImplicitReceiver>,
     result: InferenceResult,
     pub(super) depth: u32,
+    /// semadex: the classes declared in function bodies so far, and where
+    /// their names mean them.
+    local_classes: Vec<(Name, TextRange)>,
     /// How many scopes of unknown shape enclose the walk.
     uncertain_scopes: u32,
     /// semadex: what the plain `return`s of the function around gave.
@@ -191,6 +194,7 @@ impl<'db> Inferrer<'db> {
             // A script's implicit receivers (Gradle's DSL) aren't modelled.
             static_scopes: Vec::new(),
             returned: Vec::new(),
+            local_classes: Vec::new(),
             uncertain_scopes: u32::from(is_whole_file && is_script(parse)),
             probe: None,
             return_targets: Vec::new(),
@@ -314,7 +318,26 @@ impl<'db> Inferrer<'db> {
 
     /// A type written in this file.
     pub(super) fn written_type(&self, node: SyntaxNode<'_>) -> Ty {
+        if self.names_local_class(node) {
+            return Ty::Unknown;
+        }
         self.facts().written_type(node)
+    }
+
+    fn is_local_class(&self, name: Name, offset: usize) -> bool {
+        self.local_classes
+            .iter()
+            .any(|(local, block)| *local == name && block.contains(offset))
+    }
+
+    /// semadex: whether the type written at `node` mentions a class of the
+    /// function around, which isn't modelled: it isn't the class of the same
+    /// name that the file imports.
+    fn names_local_class(&self, node: SyntaxNode<'_>) -> bool {
+        !self.local_classes.is_empty()
+            && syntax::descendants(node)
+                .filter(|part| part.kind() == "type_identifier")
+                .any(|part| self.is_local_class(self.name(part), part.start_byte()))
     }
 
     /// What the type name `path` written at `offset` of the walked text
@@ -324,6 +347,10 @@ impl<'db> Inferrer<'db> {
         path: &intern::Path,
         offset: usize,
     ) -> hir_def::resolver::Resolution {
+        let first = path.segments().first();
+        if first.is_some_and(|first| self.is_local_class(*first, offset)) {
+            return hir_def::resolver::Resolution::Unresolved;
+        }
         self.placement
             .resolve_type_path(self.db, self.file, path, offset)
     }
@@ -347,6 +374,19 @@ impl<'db> Inferrer<'db> {
     // --- recording ------------------------------------------------------
 
     pub(super) fn record(&mut self, name: SyntaxNode<'_>, reference: Reference, ty: Ty) {
+        let start = name.start_byte() as u32;
+        let is_qualified = name
+            .parent()
+            .is_some_and(|parent| parent.kind() == "navigation_suffix");
+        // A lambda inferred again overwrites what was said of its names.
+        if matches!(reference, Reference::Declaration(_))
+            && !is_qualified
+            && (self.in_uncertain_scope() || !self.receivers_known())
+        {
+            self.result.uncertain_names.insert(start);
+        } else {
+            self.result.uncertain_names.remove(&start);
+        }
         self.result
             .names
             .insert(name.start_byte() as u32, ResolvedName { reference, ty });
@@ -361,7 +401,11 @@ impl<'db> Inferrer<'db> {
     /// value is an error.
     pub(super) fn record_unresolved(&mut self, name: SyntaxNode<'_>, site: NameSite) -> Ty {
         let spelled = self.name(name);
-        let certainty = self.lookup_certainty(spelled, &site);
+        let certainty = if self.is_of_unsure(name) {
+            Certainty::Uncertain
+        } else {
+            self.lookup_certainty(spelled, &site)
+        };
         self.result.unresolved.push(UnresolvedName {
             range: TextRange::of(name),
             name: spelled,
@@ -369,6 +413,19 @@ impl<'db> Inferrer<'db> {
             certainty,
         });
         Ty::Error
+    }
+
+    /// semadex: whether `name` is a member of a value that is more than its
+    /// type here says (after `x is Int || x is Long`, a `Number`).
+    fn is_of_unsure(&self, name: SyntaxNode<'_>) -> bool {
+        let receiver = name
+            .parent()
+            .filter(|suffix| suffix.kind() == "navigation_suffix")
+            .and_then(|suffix| suffix.parent())
+            .and_then(|navigation| named_children(navigation).next());
+        receiver
+            .and_then(|receiver| self.narrowable(receiver))
+            .is_some_and(|narrowed| self.is_unsure(narrowed))
     }
 
     pub(super) fn record_missing_operator(&mut self, missing: super::MissingOperator) {
@@ -468,7 +525,8 @@ impl<'db> Inferrer<'db> {
     /// hierarchy resolved, and not a name compiler plugins generate.
     pub(super) fn lookup_certainty(&self, name: Name, site: &NameSite) -> Certainty {
         let generated_by_plugin = PLUGIN_GENERATED_NAMES.contains(&name.as_str());
-        if self.uncertain_scopes > 0 || generated_by_plugin {
+        let is_local_class = self.local_classes.iter().any(|(local, _)| *local == name);
+        if is_local_class || self.uncertain_scopes > 0 || generated_by_plugin {
             return Certainty::Uncertain;
         }
         let receivers_known = self
@@ -760,6 +818,33 @@ impl<'db> Inferrer<'db> {
             }
             _ => true,
         }
+    }
+
+    /// semadex: whether `location` is protected and no class around has it.
+    pub(super) fn is_protected_elsewhere(&self, location: ItemLocation) -> bool {
+        let tree = hir_def::item_tree(self.db, location.container);
+        let item = tree.item(location.item);
+        let Some(owner) = item.parent else {
+            return false;
+        };
+        let owner = ItemLocation {
+            container: location.container,
+            item: owner,
+        };
+        item.visibility == hir_def::item_tree::Visibility::Protected
+            && !self.receivers.iter().any(|receiver| {
+                // The receiver of a lambda is no class around.
+                let SuperOf::Class(around) = receiver.super_of else {
+                    return false;
+                };
+                around == owner
+                    || !self.types.hierarchy_complete(around)
+                    || self
+                        .types
+                        .all_supertypes(&self.types.self_type(around))
+                        .iter()
+                        .any(|above| above.class == owner)
+            })
     }
 
     /// semadex: where a local's name is declared.
@@ -1213,6 +1298,7 @@ impl<'db> Inferrer<'db> {
         // semadex: a local class's members aren't modelled.
         let is_local = pushed == 0;
         if is_local {
+            self.remember_local_class(node);
             self.enter_uncertain_scope();
         }
         self.push_scope_of(ScopeKind::ConstructorParameters);
@@ -1230,6 +1316,14 @@ impl<'db> Inferrer<'db> {
         }
         for _ in 0..pushed {
             self.pop_receiver();
+        }
+    }
+
+    fn remember_local_class(&mut self, class: SyntaxNode<'_>) {
+        let name = named_children(class).find(|child| child.kind() == "type_identifier");
+        if let (Some(name), Some(block)) = (name, class.parent()) {
+            let name = self.name(name);
+            self.local_classes.push((name, TextRange::of(block)));
         }
     }
 
@@ -1688,7 +1782,15 @@ impl<'db> Inferrer<'db> {
                 "variable_declaration" | "multi_variable_declaration" => after_variable = true,
                 "property_delegate" => {
                     let delegate = named_children(child).last()?;
-                    let delegate_type = self.expression(delegate, None);
+                    let given = self.expression(delegate, None);
+                    // semadex: `provideDelegate` makes what the property reads.
+                    let delegate_type = self
+                        .operator_result(
+                            &given,
+                            "provideDelegate",
+                            vec![Ty::Nothing { nullable: true }, Ty::Unknown],
+                        )
+                        .unwrap_or(given);
                     let function = "getValue";
                     if !matches!(delegate_type, Ty::Function(_))
                         && self
@@ -1982,8 +2084,8 @@ impl<'db> Inferrer<'db> {
 }
 
 /// A script (`.kts`): statements at the top level, which a regular file
-/// can't have.
-pub(super) fn is_script(parse: &Parse) -> bool {
+/// can't have, or a first line that says what runs it.
+pub fn is_script(parse: &Parse) -> bool {
     named_children(parse.root()).any(|child| {
         !matches!(
             child.kind(),
@@ -1991,7 +2093,6 @@ pub(super) fn is_script(parse: &Parse) -> bool {
                 | "import_list"
                 | "import_header"
                 | "file_annotation"
-                | "shebang_line"
                 | "line_comment"
                 | "multiline_comment"
                 | "class_declaration"

@@ -478,9 +478,10 @@ impl Inferrer<'_> {
                 (member.location, ty)
             })
             .collect();
-        // semadex: a private one of another class gives way to an extension.
+        // semadex: a private one of another class gives way to an extension,
+        // and Java's `protected long time` to `getTime()`.
         if let [(location, _), ..] = &properties[..]
-            && self.is_private_elsewhere(*location)
+            && (self.is_private_elsewhere(*location) || self.is_protected_elsewhere(*location))
             && let Some(other) = self
                 .java_getter(receiver, name)
                 .or_else(|| self.extension_property(receiver, name))
@@ -569,11 +570,7 @@ impl Inferrer<'_> {
                 let Some(declared_receiver) = self.types.property_receiver(*location) else {
                     continue;
                 };
-                if self
-                    .types
-                    .fits(&receiver.clone().non_null(), &declared_receiver)
-                    == super::Fit::No
-                {
+                if !self.may_extend(&receiver.clone().non_null(), &declared_receiver) {
                     continue;
                 }
                 let parameters: Vec<crate::ty::TypeParameterId> =
@@ -1276,7 +1273,14 @@ impl Inferrer<'_> {
                         ..
                     }
                 );
-                written.then(|| self.types.property_type(location))
+                let ty = written.then(|| self.types.property_type(location))?;
+                // What a type parameter of the class stands for on this
+                // receiver isn't told apart from a smart cast.
+                let its_own = !ty.has_type_parameter()
+                    || self
+                        .recorded_at(name)
+                        .is_some_and(|resolved| resolved.ty == ty);
+                its_own.then_some(ty)
             }
             _ => None,
         }
@@ -1568,11 +1572,13 @@ impl Inferrer<'_> {
     ) -> WhenBranch {
         let mut conditions: Vec<super::narrowing::Narrowing> = Vec::new();
         let mut body = None;
+        let mut guard = None;
         for child in named_children(node) {
             match child.kind() {
                 "when_condition" => {
                     conditions.push(self.when_condition(child, subject));
                 }
+                "guard_condition" => guard = named_children(child).next(),
                 "control_structure_body" => body = Some(child),
                 _ => {}
             }
@@ -1580,15 +1586,27 @@ impl Inferrer<'_> {
         let is_else = conditions.is_empty();
         // The branch runs when any condition holds: what they all say. The
         // branches after it see every condition false.
-        let when_true = conditions
+        let mut when_true = conditions
             .iter()
             .map(|condition| condition.when_true.clone())
             .reduce(|known, next| self.join_narrowings(&known, &next))
             .unwrap_or_default();
-        let when_false: Vec<(Narrowed, Ty)> = conditions
+        let mut when_false: Vec<(Narrowed, Ty)> = conditions
             .iter()
             .flat_map(|condition| condition.when_false.iter().cloned())
             .collect();
+        // semadex: a guard (`is A if a.ready ->`) runs where the condition
+        // holds, and the branch where both do. The branches after it don't
+        // know which of the two was false.
+        if let Some(guard) = guard {
+            let (narrowing, end) = self.fork(|this| {
+                this.narrow(&when_true);
+                this.condition(guard)
+            });
+            when_true.extend(self.learned(&end));
+            when_true.extend(narrowing.when_true);
+            when_false.clear();
+        }
         let (ty, end) = self.fork(|this| {
             this.push_scope();
             this.narrow(&when_true);
@@ -1618,14 +1636,17 @@ impl Inferrer<'_> {
         let conditions: Vec<SyntaxNode<'_>> = named_children(entry)
             .filter(|child| child.kind() == "when_condition")
             .collect();
-        // `null ->` (without a guard): later branches see the subject
+        // `null ->`: later branches see the subject
         // not null.
         let names_null = conditions.iter().any(|condition| {
             named_children(*condition)
                 .next()
                 .is_some_and(|value| value.kind() == "null_literal")
         });
-        if names_null && !syntax::ast::kotlin::has_guard(entry) {
+        if syntax::ast::kotlin::has_guard(entry) {
+            return Vec::new();
+        }
+        if names_null {
             let subject_local = subject
                 .local
                 .map(|local| (local, self.narrowed_type(local).non_null()));

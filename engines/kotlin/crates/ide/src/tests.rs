@@ -2497,6 +2497,64 @@ fun icon(): Any = R.drawable.icon
 }
 
 #[test]
+fn an_actual_is_what_common_code_expects_and_keeps_its_defaults() {
+    let fixture = r#"
+//- /shared/common/a/Sink.kt module=:shared set=commonMain
+package a
+expect interface Sink {
+    fun write()
+}
+class Buffered(val sink: Sink)
+fun Sink.buffer(): Buffered = Buffered(this)
+interface Socket {
+    val sink: Sink
+}
+expect class Path {
+    companion object {
+        fun String.toPath(normalize: Boolean = false): Path
+    }
+}
+//- /shared/jvm/a/Sink.jvm.kt module=:shared set=jvmMain deps=:shared/commonMain
+package a
+actual interface Sink {
+    actual fun write()
+    fun flush()
+}
+actual class Path {
+    actual companion object {
+        actual fun String.toPath(normalize: Boolean): Path = TODO()
+    }
+}
+//- /shared/jvm/b/Use.kt module=:shared set=jvmMain deps=:shared/commonMain
+package b
+
+import a.Buffered
+import a.Path
+import a.Path.Companion.toPath
+import a.Sink
+import a.Socket
+import a.buffer
+
+class Plain(override val sink: Sink) : Socket
+fun use(sink: Sink): Buffered = sink.buffer()
+fun path(): Path = "a".toPath()
+"#;
+    let fixture = Fixture::with_mini_stdlib(fixture);
+    let found = analysis(&fixture)
+        .diagnostics(
+            fixture.file("/shared/jvm/b/Use.kt"),
+            &crate::DiagnosticsConfig::default(),
+        )
+        .unwrap();
+    expect![[""]].assert_eq(
+        &found
+            .iter()
+            .map(|diagnostic| format!("{}\n", diagnostic.message))
+            .collect::<String>(),
+    );
+}
+
+#[test]
 fn platform_code_calls_the_actual_typealiases_chains_receiver_values_and_member_extensions() {
     let fixture = r#"
 //- /lib/java/net/SocketTimeout.java module=:shared set=jvmMain deps=:app

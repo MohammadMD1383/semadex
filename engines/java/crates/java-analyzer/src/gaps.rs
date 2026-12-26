@@ -11,6 +11,35 @@ use base_db::{DependencyTarget, ModuleId, ProjectGraph};
 use project_model::{LoadedProject, ProjectKind};
 use rustc_hash::FxHashSet;
 
+/// Methods newer than Java 17 that are used where a build asks for a JDK that isn't here, and the
+/// version that brought them.
+const NEW_METHODS: &[(&str, u32)] = &[
+    ("addFirst", 21),
+    ("addLast", 21),
+    ("clamp", 21),
+    ("firstEntry", 21),
+    ("gather", 24),
+    ("getFirst", 21),
+    ("getLast", 21),
+    ("indexOf", 21),
+    ("isEmoji", 21),
+    ("isVirtual", 21),
+    ("lastEntry", 21),
+    ("newVirtualThreadPerTaskExecutor", 21),
+    ("ofPlatform", 21),
+    ("ofVirtual", 21),
+    ("putFirst", 21),
+    ("putLast", 21),
+    ("readAllAsString", 25),
+    ("readAllLines", 25),
+    ("removeFirst", 21),
+    ("removeLast", 21),
+    ("repeat", 21),
+    ("reversed", 21),
+    ("splitWithDelimiters", 21),
+    ("startVirtualThread", 21),
+];
+
 #[derive(Default)]
 pub struct Gaps {
     graph: ProjectGraph,
@@ -30,7 +59,15 @@ impl Gaps {
             guessed: project.guessed,
             has_build: project.kind != ProjectKind::Plain,
             modules: project.incomplete_modules(),
-            missing: project.missing_dependencies(),
+            missing: project
+                .missing_dependencies()
+                .into_iter()
+                .map(|dependency| match dependency.as_str() {
+                    // As the Kotlin engine names it.
+                    "android:sdk" => "the Android SDK".to_owned(),
+                    _ => dependency,
+                })
+                .collect(),
         }
     }
 
@@ -54,6 +91,18 @@ impl Gaps {
     /// Takes out of a file's diagnostics what isn't certain.
     pub fn leave_out(&self, path: &Path, diagnostics: &mut Vec<ide::Diagnostic>) {
         let module = self.graph.source_root_of(path).map(|(module, _)| module);
+        // What Java a file is written in, when its build says.
+        let level = module.filter(|_| !self.guessed).map(|module| {
+            let module = self.graph.module(module);
+            module.language_level.max(module.test_language_level)
+        });
+        let level_known = level.is_some() || !(self.guessed || self.has_build);
+        let jdk = self.graph.jdk.as_ref().map(|jdk| jdk.version);
+        let is_jdk_too_old = !level_known
+            || level
+                .flatten()
+                .zip(jdk)
+                .is_some_and(|(level, jdk)| level > jdk);
         let is_open = self.guessed
             || match module {
                 Some(module) => self.modules.contains(&module),
@@ -67,16 +116,43 @@ impl Gaps {
                 .iter()
                 .any(|dep| !matches!(dep.target, DependencyTarget::Library(_)))
         });
+        let text = std::cell::OnceCell::new();
+        let named = |diagnostic: &ide::Diagnostic| {
+            let text = text.get_or_init(|| std::fs::read_to_string(path).unwrap_or_default());
+            text.get(diagnostic.range.start().into()..diagnostic.range.end().into())
+                .unwrap_or("")
+                .to_owned()
+        };
+        // A file the build doesn't compile may stand for one of the same name in it (GWT's
+        // `super` sources), so nothing it refers to is known to be what it means.
+        let is_compiled = module.is_some() || !self.has_build || self.guessed;
         diagnostics.retain(|diagnostic| {
+            if !is_compiled && diagnostic.severity == ide::Severity::Error {
+                return diagnostic.code.as_str() == "syntax-error";
+            }
             let is_missing_class = match diagnostic.code.as_str() {
                 "unresolved-module" => return !is_open && !has_projects,
                 "unresolved-import" | "unresolved-type" => true,
                 // A variable is in the file, a class needn't be.
-                "unresolved-name" => std::fs::read_to_string(path).is_ok_and(|text| {
-                    let start = usize::from(diagnostic.range.start());
-                    let mut name = text.get(start..).unwrap_or("").chars();
-                    name.next().is_some_and(char::is_uppercase)
-                }),
+                // `com.acme.Missing`, too.
+                "unresolved-name" => {
+                    let name = named(diagnostic);
+                    let is_qualified = diagnostic
+                        .message
+                        .split('`')
+                        .nth(1)
+                        .is_some_and(|name| name.contains('.'));
+                    is_qualified || name.starts_with(char::is_uppercase)
+                }
+                "feature-not-available" => return level_known,
+                // Two modules may each have one.
+                "duplicate-class" => return level_known,
+                "unresolved-method" if is_jdk_too_old => {
+                    let name = named(diagnostic);
+                    return !NEW_METHODS
+                        .iter()
+                        .any(|(new, since)| *new == name && jdk.is_none_or(|jdk| jdk < *since));
+                }
                 _ => false,
             };
             !(is_open && is_missing_class)

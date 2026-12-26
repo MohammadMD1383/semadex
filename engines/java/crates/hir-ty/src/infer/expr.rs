@@ -2591,7 +2591,12 @@ impl InferCtx<'_> {
                 let can_report = self.can_report_missing_member(&ty)
                     || matches!(&ty, Ty::Class(class, _)
                         if !ty.contains_unknown() && self.can_report_missing_field(*class, &name));
-                if can_report {
+                let is_guess = name_ref
+                    .syntax()
+                    .parent()
+                    .and_then(|access| access.first_child())
+                    .is_some_and(|from| self.guessed_receivers.contains(&from.text_range()));
+                if can_report && !is_guess {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -2671,7 +2676,7 @@ impl InferCtx<'_> {
     // ---- 诊断的前提条件 ----
 
     /// 类及其所有祖先的声明父类型是否都解析成功。
-    fn hierarchy_is_resolved(&self, class: ClassId) -> bool {
+    pub(super) fn hierarchy_is_resolved(&self, class: ClassId) -> bool {
         hierarchy_resolved(self.db, base_db::workspace(self.db), class)
     }
 
@@ -2861,14 +2866,17 @@ impl InferCtx<'_> {
             outer = self.outer_class(class);
         }
         // 有解析不了的 static import 时，名字可能就来自它
-        self.file_scope.static_imports().all(|import| {
-            let class_path = if import.is_on_demand {
-                &import.segments[..]
-            } else {
-                &import.segments[..import.segments.len().saturating_sub(1)]
-            };
-            resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
-                .is_some()
+        // semadex: asked for every unqualified name, and the same in the whole body.
+        *self.static_imports_resolve.get_or_init(|| {
+            self.file_scope.static_imports().all(|import| {
+                let class_path = if import.is_on_demand {
+                    &import.segments[..]
+                } else {
+                    &import.segments[..import.segments.len().saturating_sub(1)]
+                };
+                resolve_qualified_class_from(self.db, self.platform, self.scope.file, class_path)
+                    .is_some()
+            })
         })
     }
 
@@ -3087,7 +3095,13 @@ impl InferCtx<'_> {
                 Some(ty) => self.can_report_missing_method(ty, &name),
                 None => self.can_report_unqualified(true),
             };
-            if can_report {
+            // semadex: Kotlin adds the module to the names of `internal` members, which the stubs
+            // of its classes leave out: `getFactories$moshi()`.
+            let is_guess = receiver_expr.as_ref().is_some_and(|receiver| {
+                self.guessed_receivers
+                    .contains(&receiver.syntax().text_range())
+            });
+            if can_report && !is_guess && !name.contains('$') {
                 let receiver = receiver_ty.map(|ty| ty.display(db));
                 self.diagnostic(
                     name_range,
@@ -3263,6 +3277,20 @@ impl InferCtx<'_> {
                         if receiver && standalone.contains_unknown() {
                             if let Some(by_bounds) = resolved.return_ty_by_bounds(db, self.platform)
                             {
+                                // semadex: an argument whose type isn't known would have said
+                                // what it is (`subscribeWith(new Missing()).await()`).
+                                let is_guess = (0..constraining.len()).any(|idx| {
+                                    resolved
+                                        .formal_param_ty(idx)
+                                        .mentions_params_where(&|param| {
+                                            param.owner == GenericOwner::Method(resolved.method)
+                                                && !resolved.inference.bindings.contains(param)
+                                        })
+                                });
+                                if is_guess {
+                                    let range = call.syntax().text_range();
+                                    self.guessed_receivers.insert(range);
+                                }
                                 return by_bounds;
                             }
                         }
@@ -4998,6 +5026,10 @@ impl InferCtx<'_> {
             if expected.is_some_and(|expected| expected.mentions_params_where(&|p| p == param)) {
                 continue;
             }
+            // semadex: `Stream<Function<A, B>>` where the library of `Function` is missing
+            if expected.is_some_and(|expected| expected.contains_unknown()) {
+                continue;
+            }
             if let Some(expected) = expected {
                 // 按完整的目标类型试一次：`? extends X` 虽然只给上界，也可能让 X 成为
                 // lambda 的目标（`List<? extends Runnable> l = List.of(() -> {});` 合法）。
@@ -5966,7 +5998,7 @@ impl InferCtx<'_> {
         let args_simple = args.iter().zip(arg_exprs).all(|(arg, expr)| match arg {
             Arg::Ty(ty) => {
                 self.is_simple_ty(ty)
-                    || matches!(ty, Ty::Class(..))
+                    || matches!(ty, Ty::Class(class, _) if self.hierarchy_is_resolved(*class))
                         && !ty.contains_unknown()
                         && has_declared_type(expr)
             }
@@ -8728,7 +8760,11 @@ impl InferCtx<'_> {
                                 &Ty::INT,
                             );
                         let result_ok = *fn_ret == Ty::Void
-                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret);
+                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret)
+                            // semadex: a missing library may make it one
+                            || receiver
+                                .as_class()
+                                .is_some_and(|class| !self.hierarchy_is_resolved(class));
                         if !index_ok {
                             self.diagnostic(
                                 range,
@@ -8828,7 +8864,11 @@ impl InferCtx<'_> {
                         );
                     } else if let Some((_, fn_ret)) = &functional {
                         let result_ok = *fn_ret == Ty::Void
-                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret);
+                            || crate::subtype::is_assignable(db, self.platform, &receiver, fn_ret)
+                            // semadex: a missing library may make it one
+                            || receiver
+                                .as_class()
+                                .is_some_and(|class| !self.hierarchy_is_resolved(class));
                         if !result_ok {
                             self.diagnostic(
                                 range,

@@ -217,8 +217,65 @@ impl<'parse> Lowering<'parse> {
             let members_in_interface = matches!(kind, ClassKind::Interface | ClassKind::Annotation);
             self.members(body, index, members_in_interface, &mut children);
         }
+        if node.kind() == "record_declaration" {
+            self.record_accessors(node, index, &mut children);
+        }
         self.builder.set_children(index, children);
         Some(index)
+    }
+
+    /// semadex: the `name()` of each component of a record that doesn't
+    /// declare it itself.
+    fn record_accessors(
+        &mut self,
+        node: SyntaxNode<'_>,
+        record: ItemId,
+        children: &mut Vec<ItemId>,
+    ) {
+        let declared: Vec<Name> = node
+            .child_by_field_name("body")
+            .into_iter()
+            .flat_map(named_children)
+            .filter(|member| member.kind() == "method_declaration")
+            .filter(|method| {
+                method
+                    .child_by_field_name("parameters")
+                    .is_some_and(|parameters| named_children(parameters).next().is_none())
+            })
+            .filter_map(|method| method.child_by_field_name("name"))
+            .map(|name| self.name(name))
+            .collect();
+        let components = node
+            .child_by_field_name("parameters")
+            .into_iter()
+            .flat_map(named_children);
+        for component in components {
+            let (Some(name_node), Some(type_node)) = (
+                component.child_by_field_name("name"),
+                component.child_by_field_name("type"),
+            ) else {
+                continue;
+            };
+            let name = self.name(name_node);
+            if declared.contains(&name) {
+                continue;
+            }
+            let signature = Signature::Function {
+                receiver: None,
+                parameters: Default::default(),
+                return_type: Some(self.interned_type(type_node)),
+            };
+            children.push(self.push(
+                name,
+                ItemKind::Function,
+                name_node,
+                component,
+                Some(record),
+                (Visibility::Public, Modifiers::FINAL),
+                Box::new([]),
+                signature,
+            ));
+        }
     }
 
     fn members(

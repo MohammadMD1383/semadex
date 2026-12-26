@@ -160,5 +160,6 @@ fn write_nullability(nullability: Nullability, out: &mut impl TypeText) {
         Nullability::NotNull => {}
         Nullability::Nullable => out.text("?"),
         Nullability::Platform => out.text("!"),
+        Nullability::Definite => out.text(" & Any"),
     }
 }

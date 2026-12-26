@@ -425,8 +425,12 @@ def multiplatformExport = { project ->
             // commonTest, commonMain — not jvmMain because jvmTest tests it.
             def tested = null
             compilations.each { compilation ->
-                def main = compilation.target.compilations.findByName("main")?.allKotlinSourceSets?.collect { it.name } ?: []
-                tested = tested == null ? main : tested.intersect(main)
+                // semadex: Android has a `debug` for `debugUnitTest`, no `main`.
+                def names = ["main", compilation.name.replaceAll(/(UnitTest|AndroidTest|InstrumentedTest|HostTest|DeviceTest|Test)$/, "")]
+                def main = names.findResult { compilation.target.compilations.findByName(it) }
+                if (main == null || main == compilation) return
+                def sets = main.allKotlinSourceSets.collect { it.name }
+                tested = tested == null ? sets : tested.intersect(sets)
             }
             (tested ?: []).each { addDependency(moduleDependencies, modulePath(project), it) }
         }

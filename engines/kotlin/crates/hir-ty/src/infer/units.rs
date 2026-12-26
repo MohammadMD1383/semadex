@@ -627,6 +627,8 @@ impl InferenceResult {
             });
             self.type_mismatches.insert(offset(*start), placed);
         }
+        self.uncertain_names
+            .extend(unit.uncertain_names.iter().map(|start| offset(*start)));
         self.incomplete_expressions.extend(
             unit.incomplete_expressions
                 .iter()

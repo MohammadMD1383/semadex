@@ -302,6 +302,8 @@ allprojects { p ->
                     // BuildConfig). Take the first variant that yields any, so the same class
                     // is not declared in two different directories.
                     def generatedTaken = false
+                    // semadex: classes that aren't found may be in what isn't here.
+                    def isWhole = boot.any { new File(it).isFile() } && !variants.isEmpty()
                     variants.each { v ->
                         try {
                             def jc = v.javaCompileProvider.get()
@@ -325,6 +327,7 @@ allprojects { p ->
                                 generatedTaken = srcDirsAll.size() > before
                             }
                         } catch (Throwable ignored) {
+                            isWhole = false
                         }
                     }
                     // Fallback source dirs from the well-known AGP layout when variant sourceSets
@@ -344,7 +347,7 @@ allprojects { p ->
                         classpath  : agpCp,
                         outputDirs : [],
                         coordinates: [:],
-                        unresolved : [],
+                        unresolved : isWhole ? [] : ['android:sdk'],
                     ]
                 }
 
@@ -371,6 +374,19 @@ allprojects { p ->
                                         coordinates[path] = "${id.group}:${id.module}:${id.version}".toString()
                                     }
                                 } catch (Throwable ignored) {
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        // semadex: known to the repository, but its jar couldn't be fetched.
+                        try {
+                            configuration.incoming.artifactView { lenient = true }.artifacts.failures.each { failure ->
+                                for (def cause = failure; cause != null; cause = cause.cause) {
+                                    def found = (cause.message ?: '') =~ /\(([^():\s]+):([^():\s]+):[^()\s]+\)/
+                                    while (found.find()) {
+                                        def coordinate = "${found.group(1)}:${found.group(2)}".toString()
+                                        if (!unresolved.contains(coordinate)) unresolved << coordinate
+                                    }
                                 }
                             }
                         } catch (Throwable ignored) {
@@ -1364,6 +1380,9 @@ fn run_export(
         .arg(format!("-DjavaAnalyzer.output={}", output.display()))
         .args(extra)
         .args(EXPORT_ARGS)
+        // semadex: a daemon this starts would stay for three hours, with a gigabyte of
+        // memory, for nothing. One that already runs is used as it is.
+        .arg("-Dorg.gradle.daemon.idletimeout=20000")
         .output()
 }
 

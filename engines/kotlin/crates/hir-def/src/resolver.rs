@@ -280,9 +280,21 @@ pub fn top_level_levels(
     levels.into()
 }
 
-/// semadex: `Array` stays Kotlin's under `import java.lang.reflect.*`.
+/// semadex: `Array` stays Kotlin's under `import java.lang.reflect.*`, and so
+/// do the classes that Kotlin has its own of (`Map` under `java.util.*`).
 fn gives_way(package: &Path, name: Name) -> bool {
-    name.as_str() == "Array" && package.to_string() == "java.lang.reflect"
+    match name.as_str() {
+        "Array" => package.to_string() == "java.lang.reflect",
+        "Iterator" | "Collection" | "List" | "Set" | "Map" | "ListIterator" => {
+            package.to_string() == "java.util"
+        }
+        "Iterable" | "String" | "CharSequence" | "Throwable" | "Cloneable" | "Number"
+        | "Comparable" | "Enum" | "Byte" | "Short" | "Long" | "Float" | "Double" | "Boolean" => {
+            package.to_string() == "java.lang"
+        }
+        "Annotation" => package.to_string() == "java.lang.annotation",
+        _ => false,
+    }
 }
 
 fn classifiers_in_package(
