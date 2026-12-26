@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod memory;
 pub mod ops;
 pub mod plugin;
+pub mod profile;
 pub mod render;
 pub mod session;
 pub mod settings;

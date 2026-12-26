@@ -11,6 +11,7 @@ use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
 use crate::plugin::{CoreTask, Coverage};
+use crate::profile;
 use crate::session::{self, Session};
 use crate::settings::{Level, Settings};
 use crate::stubs;
@@ -1568,6 +1569,7 @@ impl Call<'_> {
                 CoreTask::Dependencies => dependencies::run(self.ws, self.cwd(), &args)?,
                 CoreTask::AffectedTests => affected::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Coverage => coverage::run(self.ws, self.cwd(), &args)?,
+                CoreTask::Profile => profile::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Unused => unused::run(self.ws, self.cwd(), &args)?,
                 CoreTask::Duplicates => duplicates::run(self.ws, self.cwd(), &args, self.limit())?,
             };

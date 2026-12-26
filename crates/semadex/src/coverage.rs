@@ -127,12 +127,26 @@ impl Source {
 }
 
 /// A folder that goes away with this value.
-struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+impl Scratch {
+    pub fn new(what: &str) -> Result<Scratch> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("semadex-{what}-{}-{now}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| Error::io(dir.display(), e))?;
+        Ok(Scratch(dir))
+    }
+}
+
+/// The program `java`, of the JDK that is set or found.
+pub fn jdk(program: &str) -> PathBuf {
+    std::env::var_os("JAVA_HOME").map(|h| Path::new(&h).join("bin").join(program)).filter(|j| j.exists()).unwrap_or_else(|| program.into())
 }
 
 pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
@@ -149,9 +163,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
     }
 
     let (agent, reader) = (AGENT.get()?, READER.get()?);
-    let dir = std::env::temp_dir().join(format!("semadex-coverage-{}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
-    std::fs::create_dir(&dir).map_err(|e| Error::io(dir.display(), e))?;
-    let scratch = Scratch(dir);
+    let scratch = Scratch::new("coverage")?;
     let counts = scratch.0.join("counts.exec");
     let agent = format!("-javaagent:{}=destfile={},append=true{}", agent.display(), counts.display(), included(&sources));
 
@@ -236,7 +248,7 @@ fn included(sources: &[Source]) -> String {
 }
 
 /// `test`, and `jvmTest` of multiplatform modules.
-fn gradle_tasks(ws: &Workspace) -> BTreeSet<String> {
+pub fn gradle_tasks(ws: &Workspace) -> BTreeSet<String> {
     let of = |f: &PathBuf| {
         let shown = ws.shown(f);
         let task = affected::task_of(&shown);
@@ -282,7 +294,7 @@ fn gradle(command: &[String], agent: &str, scratch: &Path) -> Result<Command> {
 }
 
 /// A text of Groovy that means itself.
-fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
@@ -292,7 +304,7 @@ fn count(reader: &Path, counts: &Path, sources: &[Source], scratch: &Path) -> Re
     for s in sources {
         modules.entry(s.module()).or_default().push(s);
     }
-    let java = std::env::var_os("JAVA_HOME").map(|h| Path::new(&h).join("bin/java")).filter(|j| j.exists()).unwrap_or_else(|| "java".into());
+    let java = jdk("java");
     let mut files: BTreeMap<PathBuf, Lines> = BTreeMap::new();
     let xml = scratch.join("report.xml");
     for (module, sources) in modules {
@@ -399,7 +411,7 @@ fn ranges(lines: &Lines) -> Vec<(u32, u32)> {
     out
 }
 
-fn percent(ran: usize, all: usize) -> String {
+pub fn percent(ran: usize, all: usize) -> String {
     (ran * 1000).checked_div(all).map_or("-".into(), |n| format!("{:.1}%", n as f64 / 10.0))
 }
 

@@ -122,6 +122,12 @@ core = "coverage"
 about = "[PATH..] [--since COMMIT] [--all] [-- GRADLE-OR-MAVEN-ARGS]: lines that no test runs, or only those changed since a commit. With a path or commit it runs the tests that can reach it; --all runs all"
 
 [[task]]
+name = "profile"
+engine = "java"
+core = "profile"
+about = "[--seconds N] COMMAND [ARGS..], test [NAME] or the PID of a running JVM: which functions and lines take the time, make objects and wait for locks; --seconds ends a program that doesn't end by itself"
+
+[[task]]
 name = "api-diff"
 engine = "java"
 anywhere = true
