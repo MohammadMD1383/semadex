@@ -14,6 +14,9 @@ pub struct Plugin {
     pub id: String,
     pub name: String,
     pub version: String,
+    /// What an agent should know about the language here, one sentence or two each, for the skill.
+    #[serde(default)]
+    pub notes: Vec<String>,
     #[serde(default, rename = "engine")]
     pub engines: Vec<EngineSpec>,
     #[serde(default, rename = "task")]

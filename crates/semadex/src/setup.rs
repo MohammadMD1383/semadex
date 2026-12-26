@@ -1,7 +1,9 @@
-//! Telling an agent about semadex: an entry in the list of MCP servers that the agent reads. Only the
-//! entry is written; comments, order and spacing of the rest of the file stay.
+//! Telling an agent about semadex: an entry in the list of MCP servers that the agent reads, and the
+//! skill (see `skill`). Of the list only the entry is written; comments, order and spacing of the rest
+//! of the file stay.
 
 use crate::error::{Error, Result};
+use crate::skill::{self, State};
 use serde_json::{Value, json};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,12 @@ struct Agent {
     user: &'static str,
     moved: Option<&'static str>,
     entry: Entry,
+    /// The folders it reads skills from, in a project and from the home folder.
+    skills: (&'static str, &'static str),
 }
+
+/// Most agents read these, so they share one copy.
+const SHARED: (&str, &str) = (".agents/skills", ".agents/skills");
 
 enum Entry {
     /// `{"mcpServers": {"semadex": …}}`
@@ -30,15 +37,16 @@ fn plain(program: &str) -> Value {
 }
 
 const AGENTS: &[Agent] = &[
-    Agent { id: "claude-code", project: &[".mcp.json"], user: ".claude.json", moved: None, entry: Entry::Servers(plain) },
-    Agent { id: "codex", project: &[".codex/config.toml"], user: ".codex/config.toml", moved: Some("CODEX_HOME"), entry: Entry::Toml },
-    Agent { id: "cursor", project: &[".cursor/mcp.json"], user: ".cursor/mcp.json", moved: None, entry: Entry::Servers(plain) },
+    Agent { id: "claude-code", project: &[".mcp.json"], user: ".claude.json", moved: None, entry: Entry::Servers(plain), skills: (".claude/skills", ".claude/skills") },
+    Agent { id: "codex", project: &[".codex/config.toml"], user: ".codex/config.toml", moved: Some("CODEX_HOME"), entry: Entry::Toml, skills: SHARED },
+    Agent { id: "cursor", project: &[".cursor/mcp.json"], user: ".cursor/mcp.json", moved: None, entry: Entry::Servers(plain), skills: SHARED },
     Agent {
         id: "copilot",
         project: &[".mcp.json", ".github/mcp.json"],
         user: ".copilot/mcp-config.json",
         moved: Some("COPILOT_HOME"),
         entry: Entry::Servers(|p| json!({"type": "local", "command": p, "args": ["mcp"]})),
+        skills: SHARED,
     },
     Agent {
         id: "opencode",
@@ -46,6 +54,7 @@ const AGENTS: &[Agent] = &[
         user: ".config/opencode/opencode.jsonc",
         moved: None,
         entry: Entry::Mcp { newer_too: true },
+        skills: SHARED,
     },
     Agent {
         id: "kilo",
@@ -53,6 +62,7 @@ const AGENTS: &[Agent] = &[
         user: ".config/kilo/kilo.jsonc",
         moved: None,
         entry: Entry::Mcp { newer_too: false },
+        skills: SHARED,
     },
     Agent {
         id: "cline",
@@ -60,6 +70,7 @@ const AGENTS: &[Agent] = &[
         user: ".cline/data/settings/cline_mcp_settings.json",
         moved: None,
         entry: Entry::Servers(|p| json!({"transport": {"type": "stdio", "command": p, "args": ["mcp"]}})),
+        skills: (".cline/skills", ".cline/skills"),
     },
     Agent {
         id: "antigravity",
@@ -67,6 +78,7 @@ const AGENTS: &[Agent] = &[
         user: ".gemini/config/mcp_config.json",
         moved: None,
         entry: Entry::Servers(plain),
+        skills: (".agents/skills", ".gemini/config/skills"),
     },
     Agent {
         id: "windsurf",
@@ -74,6 +86,7 @@ const AGENTS: &[Agent] = &[
         user: ".config/devin/mcp_config.json",
         moved: None,
         entry: Entry::Servers(plain),
+        skills: SHARED,
     },
     Agent {
         id: "aider-desk",
@@ -81,11 +94,12 @@ const AGENTS: &[Agent] = &[
         user: ".aider-desk/mcp-servers.json",
         moved: Some("AIDER_DESK_HOME_DIR"),
         entry: Entry::Servers(plain),
+        skills: (".aider-desk/skills", ".aider-desk/skills"),
     },
 ];
 
 /// Adds semadex to the agents named, or removes it. Without names it only says where it is.
-pub fn run(project: &Path, names: &[String], user: bool, remove: bool) -> Result<Value> {
+pub fn run(cli: &clap::Command, project: &Path, names: &[String], user: bool, remove: bool, with_skill: bool) -> Result<Value> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| Error::usage("the variable HOME is not set"))?;
     let agents: Vec<&Agent> = match names {
         [] => AGENTS.iter().collect(),
@@ -93,7 +107,7 @@ pub fn run(project: &Path, names: &[String], user: bool, remove: bool) -> Result
     };
     let program = program();
     let mut items = Vec::new();
-    for a in agents {
+    for a in &agents {
         let everywhere = user || a.project.is_empty();
         let file = if everywhere { a.user_file(&home) } else { a.project_file(project) };
         let text = match std::fs::read_to_string(&file) {
@@ -115,7 +129,40 @@ pub fn run(project: &Path, names: &[String], user: bool, remove: bool) -> Result
         }
         items.push(item);
     }
+    for (a, item) in agents.iter().zip(&mut items) {
+        let everywhere = user || a.project.is_empty();
+        let file = |b: &Agent| if everywhere { b.user_file(&home) } else { b.project_file(project) };
+        let folder = |b: &Agent| b.skill_folder(if everywhere { None } else { Some(project) }, &home);
+        let dir = folder(a);
+        if !names.is_empty() && remove {
+            // Agents can share the list of servers, the skill, or both. A copy goes with its last reader.
+            for dir in AGENTS.iter().filter(|b| file(b) == file(a)).map(folder) {
+                let read = AGENTS.iter().filter(|b| folder(b) == dir).any(|b| std::fs::read_to_string(file(b)).is_ok_and(|t| b.connected(&t)));
+                if !read && skill::remove(&dir)? {
+                    item["changed"] = json!(true);
+                }
+            }
+        } else if !names.is_empty() && with_skill {
+            match skill::write(cli, project, &dir)? {
+                State::Changed => item["changed"] = json!(true),
+                State::Own => item["own_skill"] = json!(dir.join("semadex")),
+                State::Current => {}
+            }
+        }
+        if skill::is_in(&dir) {
+            item["skill"] = json!(dir.join("semadex"));
+        }
+    }
     Ok(json!({"total": items.len(), "items": items, "program": program}))
+}
+
+/// Every folder where an agent of this user or project looks for skills.
+pub fn skill_folders(project: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut all: Vec<PathBuf> = AGENTS.iter().flat_map(|a| [a.skill_folder(Some(project), &home), a.skill_folder(None, &home)]).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 
 fn find(name: &str) -> Result<&'static Agent> {
@@ -135,7 +182,7 @@ fn program() -> String {
 }
 
 /// In one step, so that an agent never reads half a file. A link stays a link.
-fn save(file: &Path, text: &str) -> Result<()> {
+pub(crate) fn save(file: &Path, text: &str) -> Result<()> {
     let file = file.canonicalize().unwrap_or_else(|_| file.to_owned());
     let failed = |e: std::io::Error| Error::io(file.display(), e);
     let dir = file.parent().unwrap_or(Path::new("."));
@@ -149,6 +196,15 @@ fn save(file: &Path, text: &str) -> Result<()> {
 }
 
 impl Agent {
+    /// Of a project, or without one of the user.
+    fn skill_folder(&self, project: Option<&Path>, home: &Path) -> PathBuf {
+        let moved = || std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| self.id == "claude-code" && !d.is_empty());
+        match project {
+            Some(p) => p.join(self.skills.0),
+            None => moved().map_or_else(|| home.join(self.skills.1), |d| Path::new(&d).join("skills")),
+        }
+    }
+
     fn project_file(&self, project: &Path) -> PathBuf {
         let mut all = self.project.iter().map(|f| project.join(f));
         all.clone().find(|f| f.is_file()).or_else(|| all.next()).unwrap_or_default()

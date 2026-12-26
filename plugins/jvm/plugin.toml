@@ -2,6 +2,15 @@ schema = 1
 id = "jvm"
 name = "Java and Kotlin"
 version = "0.1.0"
+# For the skill that agents read. Tests run the commands in it through the command line parser.
+notes = [
+  '''Java and Kotlin see each other: usages and renames cover both.''',
+  '''To learn a library, ask it: `semadex body 'java.util.List#of'` shows source or decompiled code, and `semadex run samples 'com.example.Client#send'` code that calls it.''',
+  '''Before an upgrade, `semadex run api-diff com.example:lib:1.0 com.example:lib:2.0` tells what breaks callers.''',
+  '''A failing test stops where it fails, without any breakpoint: `semadex debug start -- ./gradlew test --tests CartTest`.''',
+  '''Kotlin code that a build step generates (KSP, protobuf) is unknown until the build ran once.''',
+  '''`fixes` on a declaration's name changes its signature, moves it or deletes it safely; on selected lines it extracts. `--name` names what it makes.''',
+]
 
 [[engine]]
 id = "java"

@@ -2,6 +2,17 @@ schema = 1
 id = "js"
 name = "JavaScript and TypeScript"
 version = "0.1.0"
+# For the skill that agents read. Tests run the commands in it through the command line parser.
+notes = [
+  '''Every script in `package.json` is a task. Those of a package in a monorepo run as `semadex run packages/a:test`.''',
+  '''Prefer `semadex run tests --affected` to the whole test suite after a change, and `semadex run tests src/cart.test.ts:12` for one test.''',
+  '''A file that no `tsconfig.json` includes gets syntax errors only.''',
+  '''In Vue, Svelte, Astro and MDX files only imports are understood: types, members and their own functions are not checked.''',
+  '''`callers` of a component are the places that show it.''',
+  '''For "Change signature", `--name` takes the new parameters: `semadex fixes src/cart.ts:12 --pick 2 --name 'b, a, c: string = "x"'` swaps two and adds one, for which callers pass "x". For "Move to another file" it takes the path.''',
+  '''`semadex rename src/a.js src/a.ts` turns a file into TypeScript, with types from its JSDoc comments.''',
+  '''Pages are debugged with `semadex debug start --at src/App.tsx:27 -- browser http://localhost:5173`. Then `semadex debug eval 'document.querySelector("button").click()'` uses the page.''',
+]
 
 [[engine]]
 id = "js"

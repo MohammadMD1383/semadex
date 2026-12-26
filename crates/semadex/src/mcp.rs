@@ -164,6 +164,15 @@ const TOOLS: [Tool; 13] = [
     },
 ];
 
+/// The tools that stand for several commands, with those.
+pub fn renamed() -> impl Iterator<Item = (&'static str, Vec<String>)> {
+    TOOLS.iter().filter_map(|t| {
+        let s = (t.schema)();
+        let ops = s["properties"]["what"]["enum"].as_array()?;
+        Some((t.name, ops.iter().filter_map(Value::as_str).map(|o| format!("`{o}`")).collect()))
+    })
+}
+
 fn list() -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()

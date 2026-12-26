@@ -1,0 +1,62 @@
+---
+name: semadex
+description: Compiler-grade code intelligence for Java, Kotlin, JavaScript, TypeScript, PHP, Go and Rust from the command line or MCP. Use it to find where a symbol is defined, used, called or implemented, to read one function or type instead of a whole file, to learn the methods and docs of a library, to check code for compile errors right after an edit, to rename, move, extract, inline or change a signature safely across files, to run the project's tests, build and linters, to find unused code or the tests a change affects, and to debug a program with breakpoints.
+---
+{marker}
+
+# semadex
+
+semadex answers what an IDE would: it knows types, so it finds the right `save()` among twenty. Prefer it to
+text search and to reading whole files whenever the question is about code. Text search is still right for
+comments, configuration and plain words.
+
+## How to work with it
+
+1. **Find.** `semadex search Cart` for a name you half know, `semadex outline src/cart.ts` for what a file holds.
+2. **Read only what matters.** `semadex body 'Cart#total'` prints one function, `semadex doc 'Cart#total'` its
+   signature and documentation. Both work for libraries too.
+3. **See what a change touches** before you make it: `semadex refs 'Cart#total'`, `semadex callers 'Cart#total'`,
+   `semadex impl Cart`.
+4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
+   line, without touching the file.
+5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
+   and `semadex fixes src/cart.ts:12-20` for refactorings and quick fixes. They show a diff; the same command with
+   `--apply` writes it, all files or none.
+6. **Check after every edit:** `semadex check --changed`. It takes a moment where a build takes minutes. Fix what it
+   finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
+7. **Before you are done:** `semadex verify` asks the real compiler, `semadex tasks` lists what else the project has,
+   and `semadex run test` runs its tests and prints what failed.
+8. **When a value is not what you expect,** look at it instead of adding print statements:
+   `semadex debug start --at 'src/cart.ts:12 if n > 3' -- npm test`, then `semadex debug eval 'cart.items'`,
+   `semadex debug next`, and `semadex debug stop`.
+
+## Good to know
+
+- Files are read from disk before every answer, so nothing has to be saved, reloaded or restarted.
+- An ambiguous name exits with 2 and lists the candidates. Repeat the command with one of them, as printed.
+- Quote names with `#`, `$` or spaces for the shell.
+- The first question in a project loads it, which can take from seconds to minutes. `--within 60` limits the wait;
+  the loading goes on, so ask again. Later answers take milliseconds.
+- Lists stop at 50 and say so. `--limit 0` shows all.
+- If a file's language has no plugin, the message names the command that installs it.
+
+## Languages
+
+`references/` beside this file has one file for each language of the project: its tasks, such as unused code or
+coverage, what can be debugged, and what is special. Read the one for your language before you use `run`,
+refactorings or `debug`. If it is missing, `semadex skill` prints it.
+
+## MCP
+
+If you have semadex as MCP tools, use those. They do the same and are named like the commands, except:
+{mcp}
+
+## Commands
+
+{about}
+
+Every command also takes:
+
+{options}
+
+{commands}

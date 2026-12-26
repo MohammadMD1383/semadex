@@ -2,6 +2,14 @@ schema = 1
 id = "go"
 name = "Go"
 version = "0.1.0"
+# For the skill that agents read. Tests run the commands in it through the command line parser.
+notes = [
+  '''The first `semadex check --all` takes as long as a build and is remembered. Code for other systems and build tags is part of it.''',
+  '''Arguments for a task that begin with `-` go after `--`: `semadex run test -- -run TestCart -count=1`.''',
+  '''`semadex run nil` follows nil values through functions and packages. It doesn't see every guard, so take its list as places to look at.''',
+  '''`semadex check` also finds files, connections and responses that are not closed on every path, and `fixes` closes them.''',
+  '''Moving a file to another package with `semadex rename store/cart.go shop/cart.go` corrects imports and qualifiers. It refuses where names are not exported or packages would import each other.''',
+]
 
 [[engine]]
 id = "go"

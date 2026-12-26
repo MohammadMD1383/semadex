@@ -1,6 +1,6 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use semadex::error::{Error, Result};
-use semadex::{daemon, install, mcp, ops, render, setup};
+use semadex::{daemon, install, mcp, ops, render, setup, skill};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -128,7 +128,7 @@ enum Cmd {
         #[arg(long, default_value = "warning")]
         severity: String,
         /// Exit with 1 from this severity up
-        #[arg(long, default_value = "error")]
+        #[arg(long, default_value = "error", value_name = "SEVERITY")]
         fail_on: String,
     },
     /// Quick fixes and refactorings at a place or for a range
@@ -195,9 +195,9 @@ enum Cmd {
     Plugin(Plugin),
     /// Connect semadex to an agent, or say which agents of this project have it
     ///
-    /// Writes an entry for the MCP server into the agent's own configuration: claude-code, codex,
-    /// cursor, copilot, opencode, kilo, cline, antigravity, windsurf, aider-desk. Restart the agent
-    /// afterwards.
+    /// Writes an entry for the MCP server into the agent's own configuration, and a skill that says
+    /// when and how to use semadex, which stays up to date by itself: claude-code, codex, cursor,
+    /// copilot, opencode, kilo, cline, antigravity, windsurf, aider-desk. Restart the agent afterwards.
     Setup {
         agents: Vec<String>,
         /// For all projects of this user instead of this project
@@ -206,6 +206,16 @@ enum Cmd {
         /// Take the entry out again
         #[arg(long, requires = "agents")]
         remove: bool,
+        /// Only the MCP server
+        #[arg(long, conflicts_with = "remove")]
+        no_skill: bool,
+    },
+    /// Print the skill that teaches an agent semadex, for the languages of this project
+    ///
+    /// `setup` writes it for the agents it knows. For another one, name its folder of skills.
+    Skill {
+        /// Write it into this folder, as semadex/SKILL.md and files beside it
+        dir: Option<PathBuf>,
     },
     /// Plugins, running engines and their memory
     Status,
@@ -363,7 +373,7 @@ fn request(c: Cmd) -> (&'static str, Value) {
         Cmd::Debug(d) => ("debug", d.json()),
         Cmd::Status => ("status", json!({})),
         Cmd::Stop => ("stop", json!({})),
-        Cmd::Mcp | Cmd::Daemon { .. } | Cmd::Plugin(_) | Cmd::Setup { .. } => unreachable!("handled before"),
+        Cmd::Mcp | Cmd::Daemon { .. } | Cmd::Plugin(_) | Cmd::Setup { .. } | Cmd::Skill { .. } => unreachable!("handled before"),
     }
 }
 
@@ -375,7 +385,12 @@ fn print(s: &str) {
 
 fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
     let fail_on = match &cli.command {
-        Cmd::Daemon { root, socket } => return daemon::serve(root.clone(), socket).map(|()| 0),
+        Cmd::Daemon { root, socket } => {
+            // One starts after every upgrade and every change of plugins.
+            let project = root.clone();
+            std::thread::spawn(move || skill::refresh(&Cli::command(), &project));
+            return daemon::serve(root.clone(), socket).map(|()| 0);
+        }
         Cmd::Mcp => return mcp::serve(cwd).map(|()| 0),
         Cmd::Check { fail_on, .. } => Some(ops::severity_rank(fail_on)?),
         _ => None,
@@ -389,11 +404,27 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
             render::text(op, v)
         })
     };
-    if let Cmd::Setup { agents, user, remove } = &cli.command {
-        show("setup", &setup::run(&daemon::root_for(&cwd)?, agents, *user, *remove)?);
+    if let Cmd::Setup { agents, user, remove, no_skill } = &cli.command {
+        show("setup", &setup::run(&Cli::command(), &daemon::root_for(&cwd)?, agents, *user, *remove, !no_skill)?);
+        return Ok(0);
+    }
+    if let Cmd::Skill { dir } = &cli.command {
+        let root = daemon::root_for(&cwd)?;
+        let Some(dir) = dir else {
+            show("skill", &skill::show(&Cli::command(), &root));
+            return Ok(0);
+        };
+        let dir = cwd.join(dir);
+        let state = match skill::write(&Cli::command(), &root, &dir)? {
+            skill::State::Changed => "changed",
+            skill::State::Current => "current",
+            skill::State::Own => "own",
+        };
+        show("skill_written", &json!({"dir": dir.join("semadex"), "state": state}));
         return Ok(0);
     }
     if let Cmd::Plugin(p) = cli.command {
+        let changes = !matches!(p, Plugin::List);
         match p {
             Plugin::List => show("plugins", &install::list()),
             Plugin::Install { sources } => {
@@ -402,6 +433,9 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
                 }
             }
             Plugin::Remove { id } => show("removed", &install::remove(&id)?),
+        }
+        if changes {
+            skill::refresh(&Cli::command(), &daemon::root_for(&cwd)?);
         }
         return Ok(0);
     }
@@ -439,4 +473,72 @@ fn main() {
             e.kind.exit_code()
         });
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use semadex::plugin;
+
+    /// The words of a command line, with quotes as in a shell.
+    fn words(line: &str) -> Vec<String> {
+        let (mut out, mut quote) = (vec![String::new()], None);
+        for c in line.chars() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, ' ') => out.push(String::new()),
+                _ => out.last_mut().unwrap().push(c),
+            }
+        }
+        assert!(quote.is_none(), "{line}");
+        out
+    }
+
+    /// The commands in a text, between backticks.
+    fn commands(text: &str) -> Vec<Vec<String>> {
+        text.split('`').skip(1).step_by(2).filter(|c| c.starts_with("semadex ")).map(|c| words(&c.replace('\n', " "))).collect()
+    }
+
+    fn ours() -> Vec<plugin::Plugin> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let dirs = std::fs::read_dir(root).unwrap().flatten().map(|e| e.path());
+        dirs.map(|d| plugin::parse(&std::fs::read_to_string(d.join("plugin.toml")).unwrap(), &d).unwrap()).collect()
+    }
+
+    #[test]
+    fn the_advice_for_agents_names_commands_that_exist() {
+        let main = skill::main_file(&Cli::command());
+        let advice = main.split("## Commands").next().unwrap();
+        let found = commands(advice);
+        assert!(found.len() > 15, "{}", found.len());
+        for p in &ours() {
+            assert!(!p.notes.is_empty(), "{} has nothing to tell", p.id);
+        }
+        let notes = ours().into_iter().flat_map(|p| p.notes.iter().flat_map(|n| commands(n)).map(|c| (Some(p.clone()), c)).collect::<Vec<_>>());
+        for (plugin, c) in found.into_iter().map(|c| (None, c)).chain(notes) {
+            let cli = Cli::try_parse_from(&c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+            if let (Some(p), Cmd::Run { task, .. }) = (plugin, cli.command) {
+                assert!(task.contains(':') || p.tasks.iter().any(|t| t.name == task), "{} has no task `{task}`", p.id);
+            }
+        }
+    }
+
+    #[test]
+    fn the_skill_keeps_to_the_format() {
+        let main = skill::main_file(&Cli::command());
+        assert!(!main.contains("{"), "something was not filled in");
+        // Under 5,000 tokens, as the format recommends.
+        assert!(main.len() < 14_000, "{} characters", main.len());
+        let about = main.lines().find_map(|l| l.strip_prefix("description: ")).unwrap();
+        assert!(about.len() <= 1024 && !about.contains(": "), "{}", about.len());
+        for word in ours().iter().flat_map(|p| p.name.split(' ')).filter(|w| *w != "and") {
+            assert!(about.contains(word), "the description leaves out {word}");
+        }
+        // Whatever is new gets in by itself, if it says what it does.
+        for c in Cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
+            assert!(c.get_about().is_some(), "{} has no description", c.get_name());
+        }
+        assert!(main.contains("- `refs AT`: ") && main.contains("- `debug start -- COMMAND..`: "));
+    }
 }
