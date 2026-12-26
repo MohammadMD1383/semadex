@@ -350,11 +350,10 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   the call, and names that clash get others), move declarations to another file (`import` and `export`, or
   CommonJS with `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a
   signature with all calls, turn its parameters into one object, delete what nothing uses, write out a return
-  type, turn a property into a getter and setter, and convert between default and named exports (with every
+  type, turn a property into a getter and setter, join overloads into one signature, and convert between default and named exports (with every
   import), namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`, function
   declarations and arrow functions, arrow functions with and without braces, and chains of `.then`, `.catch`
-  and `.finally` that a function returns to `await`. They refuse what would change the program. Overloads
-  can't be joined into one signature. In rare cases, mostly where a type was inferred from its surroundings,
+  and `.finally` that a function returns to `await`. They refuse what would change the program. In rare cases, mostly where a type was inferred from its surroundings,
   the result needs a type annotation; `check` shows where.
 - Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
   types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
@@ -377,6 +376,8 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   that makes them and leaves out the errors that follow from their absence.
 - A check of a whole project uses up to three type checkers at a time, as many as there is free memory for.
   VS Code (15,658 files) takes about a minute and 3.1 GB on 2 cores; TypeORM (3,620 files) 7 seconds.
+- `refs` and `rename` of a property know the strings that name it: `Pick<T, "name">`, `const k: keyof T = "name"`,
+  `get(t, "name")` with `K extends keyof T`.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
