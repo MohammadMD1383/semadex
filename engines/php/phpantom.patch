@@ -9503,10 +9503,10 @@ index e26014a..84d8ff3 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..7ddda0c
+index 0000000..c7d328b
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,156 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -9544,6 +9544,11 @@ index 0000000..7ddda0c
 +                self.ensure_workspace_indexed();
 +                true
 +            })
++    }
++
++    /// The class of this full name, wherever it is declared.
++    pub fn class_named(&self, name: &str) -> Option<std::sync::Arc<crate::ClassInfo>> {
++        self.find_or_load_class(name.trim_start_matches('\\'))
 +    }
 +
 +    /// Whether the client is semadex, which asks on behalf of an agent and
