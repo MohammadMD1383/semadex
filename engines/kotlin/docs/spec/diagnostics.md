@@ -177,6 +177,13 @@ missing library's contract would have narrowed a local. Silent:
   arguments, and for parameters whose type depends on the call, unless
   the type argument is written (`make<String>(1)`) or bound (`T : Number`).
 
+The names of `val (a, b) = value` have the types of its `componentN()`
+where the value's type is certain. A class that is no function doesn't fit
+a function type, nor a function a class, also where the function called has
+type parameters (`apply(Node())`). What `as?` gives may be null. When a
+function doesn't take the arguments but a property of function type of its
+name does, the property is called and nothing is reported.
+
 A number written down is judged as what it can become: `1` is a `Long`
 or a `Byte` where one is expected, `300` no `Byte`, `1` no `Double`. A
 condition has to be a `Boolean`, what `throw` and `catch` take a

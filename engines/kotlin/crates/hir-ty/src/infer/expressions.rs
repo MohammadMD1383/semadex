@@ -1883,7 +1883,8 @@ impl Inferrer<'_> {
         self.push_scope();
         match variable {
             Some(variable) if variable.kind() == "multi_variable_declaration" => {
-                self.destructure(variable, &element, LocalKind::Value);
+                let certain = iterated.is_some_and(|iterated| self.examinable(iterated));
+                self.destructure(variable, &element, LocalKind::Value, certain);
             }
             Some(variable) => {
                 let written = self
@@ -2184,7 +2185,7 @@ impl Inferrer<'_> {
                 .map(|written| self.written_type(written));
             let certain = written.is_some() || is_certain(index);
             let ty = written.unwrap_or(expected_parameter);
-            let local = self.declare_lambda_parameter(parameter, &ty);
+            let local = self.declare_lambda_parameter(parameter, &ty, certain);
             if let (Some(local), true) = (local, certain) {
                 self.mark_certain_if_known(local, &ty);
             }
@@ -2199,9 +2200,10 @@ impl Inferrer<'_> {
         &mut self,
         parameter: SyntaxNode<'_>,
         ty: &Ty,
+        certain: bool,
     ) -> Option<super::LocalId> {
         if parameter.kind() == "multi_variable_declaration" {
-            self.destructure(parameter, ty, LocalKind::LambdaParameter);
+            self.destructure(parameter, ty, LocalKind::LambdaParameter, certain);
             return None;
         }
         named_children(parameter)

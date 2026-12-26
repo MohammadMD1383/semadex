@@ -535,15 +535,23 @@ fn member_text(
         return source;
     }
     let source = source.trim();
+    // semadex: the comment stays before all modifiers.
+    let end = source.find("*/").filter(|_| source.starts_with("/**"));
+    let (doc, source) = source.split_at(end.map_or(0, |end| end + 2));
+    let source = source.trim_start();
+    let doc = match doc {
+        "" => String::new(),
+        doc => format!("{doc}\n{}", line_indent(&declaring.text, active.start())),
+    };
     for visibility in ["public", "protected"] {
         if let Some(rest) = source
             .strip_prefix(visibility)
             .filter(|rest| rest.starts_with(char::is_whitespace))
         {
-            return format!("{visibility} abstract {};", rest.trim_start());
+            return format!("{doc}{visibility} abstract {};", rest.trim_start());
         }
     }
-    format!("abstract {source};")
+    format!("{doc}abstract {source};")
 }
 
 fn has_retained_reference(

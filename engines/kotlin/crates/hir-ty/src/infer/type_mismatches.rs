@@ -395,9 +395,12 @@ impl Inferrer<'_> {
                     "string_literal" | "integer_literal" | "boolean_literal" | "real_literal"
                 )
                 && !self.in_uncertain_scope()
-            // semadex: a text where a function goes, whatever that takes.
+            // semadex: a text where a function goes, or the other way round.
             || !from_java
-                && matches!((actual, expected), (Ty::Class(_), Ty::Function(_)))
+                && matches!(
+                    (actual, expected),
+                    (Ty::Class(_), Ty::Function(_)) | (Ty::Function(_), Ty::Class(_))
+                )
                 && self.types.fits(&actual.clone().non_null(), expected) == Fit::No
                 && self.examinable(value)
             || !from_java && self.number_mismatch(value, actual, expected)

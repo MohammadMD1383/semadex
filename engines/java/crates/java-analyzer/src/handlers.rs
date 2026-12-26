@@ -1196,6 +1196,40 @@ pub fn code_action(
             actions.push(lsp::CodeActionOrCommand::CodeAction(action));
         }
     }
+    // semadex: what editors have dialogs for.
+    if snap.config.symbol_resolve {
+        let position = FilePosition {
+            file_id,
+            offset: range.start(),
+        };
+        let offers = snap.analysis.named_refactorings(position)?;
+        for offer in offers {
+            let starts = |only: &lsp::CodeActionKind| {
+                let rest = offer.kind.strip_prefix(only.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            };
+            if wanted.is_some_and(|only| !only.iter().any(starts)) {
+                continue;
+            }
+            let mut data = serde_json::json!({
+                "uri": params.text_document.uri,
+                "range": params.range,
+                "named": offer.id,
+            });
+            if let Some(name) = offer.name {
+                data["newName"] = serde_json::json!(name);
+            }
+            if offer.changes_uses {
+                data["declaration"] = serde_json::json!(params.range.start);
+            }
+            actions.push(lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                title: offer.title,
+                kind: Some(lsp::CodeActionKind::from(offer.kind)),
+                data: Some(data),
+                ..Default::default()
+            }));
+        }
+    }
     let mut name_diagnostics = None;
     for assist in assists {
         // semadex: an agent writes an `if` around code itself; only what takes more is of use.
@@ -1299,6 +1333,9 @@ pub fn code_action_resolve(
     let Some(data) = action.data.take() else {
         return Ok(action);
     };
+    if data.get("named").is_some() {
+        return resolve_named(&snap, action, data);
+    }
     #[derive(serde::Deserialize)]
     struct Data {
         uri: lsp::Url,
@@ -1340,6 +1377,46 @@ pub fn code_action_resolve(
         }
     };
     action.edit = Some(proto::workspace_edit(&snap, &change)?);
+    Ok(action)
+}
+
+/// semadex: the change of a refactoring that is told what to do by a name.
+fn resolve_named(
+    snap: &Snapshot,
+    mut action: lsp::CodeAction,
+    data: serde_json::Value,
+) -> anyhow::Result<lsp::CodeAction> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Data {
+        uri: lsp::Url,
+        range: lsp::Range,
+        named: String,
+        new_name: Option<String>,
+    }
+    let data: Data = serde_json::from_value(data)?;
+    let file_id = snap.file_id(&data.uri)?;
+    let offset = snap.doc(file_id)?.text_range(data.range).start();
+    let position = FilePosition { file_id, offset };
+    let name = data.new_name.as_deref();
+    match snap.analysis.named_change(position, &data.named, name)? {
+        Ok(ide::NamedChange::Edit(change)) => {
+            action.edit = Some(proto::workspace_edit(snap, &change)?);
+        }
+        Ok(ide::NamedChange::DeleteFile(_)) => {
+            let delete = lsp::ResourceOp::Delete(lsp::DeleteFile {
+                uri: data.uri,
+                options: None,
+            });
+            action.edit = Some(lsp::WorkspaceEdit {
+                document_changes: Some(lsp::DocumentChanges::Operations(vec![
+                    lsp::DocumentChangeOperation::Op(delete),
+                ])),
+                ..Default::default()
+            });
+        }
+        Err(reason) => action.disabled = Some(lsp::CodeActionDisabled { reason }),
+    }
     Ok(action)
 }
 

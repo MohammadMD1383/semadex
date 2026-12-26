@@ -32,7 +32,7 @@ pub(super) struct Argument<'tree> {
     /// After the parentheses: always the last parameter.
     trailing: bool,
     /// The value as written, where a mismatch is shown.
-    written: Option<SyntaxNode<'tree>>,
+    pub(super) written: Option<SyntaxNode<'tree>>,
     /// semadex: the `a + b` this is the right side of.
     operator: Option<SyntaxNode<'tree>>,
 }
@@ -320,7 +320,9 @@ impl<'db> Inferrer<'db> {
         // (`fun notFound()` next to `val notFound: (InputStream) -> R`):
         // the property is called when no function takes the arguments.
         // semadex: it comes before the functions of the scopes further out.
-        if let Some((location, function, depth)) = self.function_property_in_scope(name)
+        let property = self.function_property_in_scope(name);
+        let has_property = property.is_some();
+        if let Some((location, function, depth)) = property
             && arguments.iter().all(|argument| argument.name.is_none())
             && let Some(function) = function.taking(arguments.len())
             && let nearer = members_down_to(&levels, depth)
@@ -330,7 +332,8 @@ impl<'db> Inferrer<'db> {
             self.record(callee, Reference::Declaration(location), result.clone());
             return result;
         }
-        if let Some(result) = self.resolve(
+        let reported = self.argument_mismatch_count();
+        let result = self.resolve(
             Some(callee),
             name,
             NameSite::Scope,
@@ -338,7 +341,13 @@ impl<'db> Inferrer<'db> {
             arguments,
             type_arguments,
             expected,
-        ) {
+        );
+        // semadex: a function that doesn't take the arguments leaves them to
+        // the property of its name.
+        let is_property = has_property && result.as_ref().is_some_and(Ty::is_unknown);
+        if is_property {
+            self.retract_mismatches(reported, arguments);
+        } else if let Some(result) = result {
             return result;
         }
         // A property of function type, called: `handler(event)`.
@@ -642,6 +651,7 @@ impl<'db> Inferrer<'db> {
         // (Node) -> String` beside `fun transform(block)`).
         let property_may_be_invoked = invocable_property.is_some();
         let site = name_site(&receiver);
+        let reported = self.argument_mismatch_count();
         let result = self.resolve(
             Some(name_node),
             name,
@@ -653,6 +663,7 @@ impl<'db> Inferrer<'db> {
         );
         if property_may_be_invoked {
             self.mark_call_certainty(Some(name_node), false);
+            self.retract_mismatches(reported, arguments);
         }
         if !safe
             && let Typed::Value(receiver_type) = &receiver
@@ -997,6 +1008,10 @@ impl<'db> Inferrer<'db> {
             }
             Level::JavaMembers(receiver) => {
                 let views = self.types.java_views(receiver);
+                // Kotlin's collections hide it.
+                if name.as_str() == "toArray" {
+                    return Vec::new();
+                }
                 for view in views {
                     let found = self.member_candidates(&view, name);
                     if !found.is_empty() {
@@ -1790,8 +1805,8 @@ impl<'db> Inferrer<'db> {
                 continue;
             };
             let declared = self.declared_for(candidate, &parameter.ty, type_arguments);
-            // semadex: nothing but a function goes where one is wanted.
-            let independent = matches!(declared, Ty::Function(_))
+            // semadex: a class tells enough, whatever it is of.
+            let independent = matches!(declared, Ty::Function(_) | Ty::Class(_))
                 || !declared.has_type_parameter() && !declared.is_unknown();
             let named_vararg = parameter.vararg && argument.name.is_some();
             if named_vararg || argument.spread || !independent {
@@ -1889,7 +1904,8 @@ impl<'db> Inferrer<'db> {
                 let is_array = parameter.vararg && argument.name.is_some();
                 !argument.spread
                     && !is_array
-                    && (matches!(declared, Ty::Function(_)) || !declared.has_type_parameter())
+                    && (matches!(declared, Ty::Function(_) | Ty::Class(_))
+                        || !declared.has_type_parameter())
                     && self.is_certain_mismatch(written, ty, &declared)
             })
     }

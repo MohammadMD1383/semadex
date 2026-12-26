@@ -152,8 +152,18 @@ Questions about the libraries of a project, or about any jar or Maven coordinate
   `if` to `when`, extract an interface, and move members up or down a class. They refuse what would change
   the program.
 - `fixes` on a Java declaration or selection extracts to a variable, constant, field, parameter, method or
-  interface, inlines, moves members up and down and generates members; `--name` names what
-  it makes. A generated constructor can leave calls in other files without the one they need; `fixes --apply`
+  interface, inlines and generates members; `--name` names what it makes.
+- `fixes` on the name of a Java declaration also:
+  - changes the signature with all overrides and calls: `--name 'b, a, int count = 1'` keeps the parameters that
+    are named, in that order, and gives new ones a value for the calls; `--name 'public long sum(int from)'`
+    writes the whole signature. Or it puts parameters into a record: `--name 'Range(from, to)'`.
+  - moves a class to another package or into another class, a static member to another class, an instance
+    method to one of its parameters or fields: `--name` is the target.
+  - moves members up and down, or into a new superclass: `--name 'Base(id, abstract total)'`.
+  - turns a boolean around, and deletes what nothing uses.
+
+  Each says why when it refuses, for example where Kotlin code uses the declaration.
+- A generated constructor can leave calls in other files without the one they need; `fixes --apply`
   lists the errors in the files it changed.
 - A Kotlin declaration that Java code uses can be renamed, but not inlined, moved or given other parameters.
 

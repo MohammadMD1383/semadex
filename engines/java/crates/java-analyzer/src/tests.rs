@@ -7354,7 +7354,7 @@ fn move_file_to_another_package_renames_it() {
     let project = TempProject::new(&[
         (
             "src/app/Dog.java",
-            "package app;\npublic class Dog {\n    int bark() { return 1; }\n}\n",
+            "package app;\npublic class Dog {\n    public int bark() { return 1; }\n}\n",
         ),
         (
             "src/app/Main.java",
@@ -10808,5 +10808,59 @@ fn library_symbols_are_placed_when_asked_for() {
         .unwrap();
     let line = text.lines().nth(line as usize).unwrap();
     assert!(line.contains("class ArrayDeque"), "{line}");
+    client.shutdown();
+}
+
+/// semadex: refactorings that editors have dialogs for take their input as a name.
+#[test]
+fn refactorings_with_a_name_reach_the_client_that_asks() {
+    let main = "package app;\n\npublic class Main {\n    int sum(int a) { return a; }\n    int two = sum(1);\n    int one() { return 1; }\n}\n";
+    let alone = "package app;\n\nclass Alone { }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", main),
+        ("src/app/Alone.java", alone),
+    ]);
+    let edits = json!({ "textDocument": { "codeAction": { "resolveSupport": { "properties": ["edit"] } } } });
+    let mut plain = Client::start(&project.root, edits.clone());
+    let url = project.url("src/app/Main.java");
+    let named = |a: &Value| !a["data"]["named"].is_null();
+    plain.open(&url, main);
+    wait_for_code_action(&mut plain, &url, main, "sum(int", "Generate");
+    let actions = code_actions_at(&mut plain, &url, main, "sum(int");
+    assert!(!actions.iter().any(named), "{actions:?}");
+    plain.shutdown();
+
+    let mut capabilities = edits;
+    capabilities["workspace"] = json!({
+        "symbol": { "resolveSupport": { "properties": ["location.range"] } },
+        "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&url, main);
+    let title = "Change the signature";
+    let actions = wait_for_code_action(&mut client, &url, main, "sum(int", title);
+    let of = |actions: &[Value], id: &str| {
+        let found = actions.iter().find(|a| a["data"]["named"] == id);
+        found.unwrap_or_else(|| panic!("{actions:?}")).clone()
+    };
+    let mut signature = of(&actions, "signature");
+    assert!(signature["data"]["declaration"].is_object(), "{signature}");
+    signature["data"]["newName"] = json!("a, int b = 7");
+    let changed = client.request_raw("codeAction/resolve", signature.clone());
+    let edit = changed["edit"].to_string();
+    assert!(edit.contains("int b") && edit.contains('7'), "{changed}");
+    signature["data"]["newName"] = json!("int b = 7");
+    let refused = client.request_raw("codeAction/resolve", signature);
+    assert!(refused["edit"].is_null(), "{refused}");
+    assert!(refused["disabled"]["reason"].is_string(), "{refused}");
+
+    let url = project.url("src/app/Alone.java");
+    client.open(&url, alone);
+    let actions = code_actions_at(&mut client, &url, alone, "Alone");
+    let deleted = client.request_raw("codeAction/resolve", of(&actions, "delete"));
+    let operation = &deleted["edit"]["documentChanges"][0];
+    assert_eq!(operation["kind"], "delete", "{deleted}");
     client.shutdown();
 }

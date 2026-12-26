@@ -467,6 +467,8 @@ impl Inferrer<'_> {
             "prefix_expression" => signed_literal(operand).is_some(),
             "equality_expression" | "conjunction_expression" | "disjunction_expression" => true,
             "check_expression" => true,
+            // semadex: `x as Node` is one.
+            "as_expression" => true,
             "comparison_expression" => !named_children(operand)
                 .last()
                 .is_some_and(|last| self.parse.text_of(last).starts_with("::")),

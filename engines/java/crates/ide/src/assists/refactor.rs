@@ -68,7 +68,7 @@ pub(super) fn statement_removal_range(text: &str, stmt: TextRange) -> TextRange 
 }
 
 /// 删除逗号分隔列表里的第 `idx` 个元素（连同多出来的逗号）。
-pub(super) fn list_element_removal(ranges: &[TextRange], idx: usize) -> Option<TextRange> {
+pub(crate) fn list_element_removal(ranges: &[TextRange], idx: usize) -> Option<TextRange> {
     let current = *ranges.get(idx)?;
     Some(if idx + 1 < ranges.len() {
         TextRange::new(current.start(), ranges[idx + 1].start())

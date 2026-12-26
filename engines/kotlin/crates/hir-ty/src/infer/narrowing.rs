@@ -687,7 +687,16 @@ impl Inferrer<'_> {
                 self.recorded_at(value).map(|resolved| resolved.reference),
                 Some(super::Reference::Local(_))
             );
-        let is_call = matches!(value.kind(), "call_expression" | "indexing_expression");
+        // semadex: `(x as? Node)` is what the cast gives.
+        if value.kind() == "parenthesized_expression"
+            && let Some(inner) = named_children(value).next()
+        {
+            return self.null_knowledge(inner);
+        }
+        let is_call = matches!(
+            value.kind(),
+            "call_expression" | "indexing_expression" | "as_expression"
+        );
         // semadex: `x?.name` is null when `x` is.
         if value.kind() == "navigation_expression"
             && let (Some(receiver), Some(suffix)) =

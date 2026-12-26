@@ -205,7 +205,7 @@ fn pull_up_to_an_interface_declares_it_there_and_keeps_the_body() {
 interface Speaker {
 }
 class Dog implements Speaker {
-    String bark() { return "woof"; }
+    public String bark() { return "woof"; }
 }
 "#,
     );

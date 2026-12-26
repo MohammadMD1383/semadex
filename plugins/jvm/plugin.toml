@@ -9,7 +9,8 @@ notes = [
   '''Before an upgrade, `semadex run api-diff com.example:lib:1.0 com.example:lib:2.0` tells what breaks callers.''',
   '''A failing test stops where it fails, without any breakpoint: `semadex debug start -- ./gradlew test --tests CartTest`.''',
   '''Kotlin code that a build step generates (KSP, protobuf) is unknown until the build ran once.''',
-  '''In Kotlin, `fixes` on a function's name changes its signature with all calls. For Java it can't yet: change the declaration, and `semadex check --all` lists the calls to correct, in Kotlin too.''',
+  '''`fixes` on the name of a function or method changes its signature with all calls. `--name 'b, a, int count = 1'` (Kotlin: `count: Int = 1`) keeps the parameters that are named, in that order, and gives calls the value of a new one.''',
+  '''`fixes` on the name of a Java class or member moves it: `--name` is a package, a class, or for an instance method one of its parameters or fields.''',
 ]
 
 [[engine]]

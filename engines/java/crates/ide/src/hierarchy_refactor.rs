@@ -643,20 +643,23 @@ fn target_has_field(db: &dyn Db, target: ClassId, member: &Member) -> bool {
 }
 
 fn target_has_method(db: &dyn Db, target: ClassId, member: &Member) -> bool {
-    let Some(method) = member.method else {
-        return false;
-    };
+    same_method(db, target, member).is_some()
+}
+
+/// The method of `target` that takes the same parameters.
+fn same_method(db: &dyn Db, target: ClassId, member: &Member) -> Option<hir::MethodId> {
+    let method = member.method?;
     let source_params: Vec<String> = hir::method_sig(db, method)
         .params
         .iter()
         .map(|ty| ty.display(db))
         .collect();
-    class_data(db, target).is_some_and(|data| {
+    class_data(db, target).and_then(|data| {
         data.methods
             .iter()
             .enumerate()
             .filter(|(_, method)| !method.is_constructor)
-            .any(|(idx, method)| {
+            .find(|(idx, method)| {
                 if method.name != member.name || method.params.len() != source_params.len() {
                     return false;
                 }
@@ -664,7 +667,7 @@ fn target_has_method(db: &dyn Db, target: ClassId, member: &Member) -> bool {
                     db,
                     hir::MethodId {
                         class: target,
-                        idx: idx as u32,
+                        idx: *idx as u32,
                     },
                 );
                 candidate
@@ -673,7 +676,77 @@ fn target_has_method(db: &dyn Db, target: ClassId, member: &Member) -> bool {
                     .map(|ty| ty.display(db))
                     .eq(source_params.iter().cloned())
             })
+            .map(|(idx, _)| hir::MethodId {
+                class: target,
+                idx: idx as u32,
+            })
     })
+}
+
+/// semadex: who implements `target` would have to have the method too.
+fn refuse_new_abstract(
+    db: &dyn Db,
+    source: ClassId,
+    target: ClassId,
+    member: &Member,
+) -> Result<(), String> {
+    let platform = hir::Platform::of_class(db, target);
+    let is_interface = class_data(db, target).is_some_and(|data| data.is_interface());
+    let is_public = has_modifier(&member.decl, SyntaxKind::PUBLIC_KW)
+        || class_data(db, source).is_some_and(|data| data.is_interface());
+    if is_interface && !is_public {
+        return Err(format!(
+            "`{}` isn't public, as a method of an interface is",
+            member.name
+        ));
+    }
+    let ty = hir::Ty::Class(target, Vec::new().into());
+    if is_interface && hir::functional_method(db, platform, &ty).is_some() {
+        return Err("a lambda can stand for the interface, which has one method".to_owned());
+    }
+    let lacks = |class: &ClassId| {
+        let Some(data) = class_data(db, *class) else {
+            return false;
+        };
+        let concrete = !data.is_interface() && !data.flags.contains(hir::Modifiers::ABSTRACT);
+        let has = |class: ClassId| same_method(db, class, member).is_some();
+        concrete
+            && !hir::is_subclass_of(db, *class, source)
+            && !has(*class)
+            && !hir::all_supers(db, *class).iter().any(|c| has(*c))
+    };
+    match crate::navigation::all_subclasses(db, target)
+        .iter()
+        .find(|class| **class != source && lacks(class))
+        .and_then(|class| class_data(db, *class))
+    {
+        Some(other) => Err(format!("`{}` has no method `{}`", other.name, member.name)),
+        None => Ok(()),
+    }
+}
+
+/// semadex: another class below `target` whose method could not override `member` there.
+fn conflicting_subclass(
+    db: &dyn Db,
+    source: ClassId,
+    target: ClassId,
+    member: &Member,
+) -> Option<String> {
+    let own = member.method?;
+    let platform = hir::Platform::of_class(db, target);
+    let is_static = |m| hir::method_flags(db, m).is_some_and(|flags| flags.is_static());
+    let result = hir::method_sig(db, own).ret.clone();
+    let others = crate::navigation::all_subclasses(db, target);
+    let mut others = others.into_iter().filter(|class| *class != source);
+    let conflicting = others.find(|class| {
+        same_method(db, *class, member).is_some_and(|other| {
+            let theirs = hir::method_sig(db, other).ret.clone();
+            let fits = theirs == result
+                || theirs.is_reference() && hir::is_subtype(db, platform, &theirs, &result);
+            !fits || is_static(own) != is_static(other)
+        })
+    })?;
+    Some(class_data(db, conflicting)?.name.to_string())
 }
 
 fn class_has_member(db: &dyn Db, class: ClassId, member: &Member) -> bool {
@@ -1014,6 +1087,15 @@ pub(crate) fn pull_up_edit(
                 "A class between this class and the destination already declares `{}`",
                 member.label
             )));
+        }
+        if let Some(class) = conflicting_subclass(db, source.class, target_class, member) {
+            return Err(fail(format!(
+                "`{}` in `{class}` could not override it there",
+                member.name
+            )));
+        }
+        if abstracted {
+            refuse_new_abstract(db, source.class, target_class, member).map_err(fail)?;
         }
         requested.push(((*member).clone(), abstracted));
     }
