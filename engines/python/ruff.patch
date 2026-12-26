@@ -750,7 +750,7 @@ index f7557da..05b0789 100644
  mod settings;
 diff --git a/crates/ty_module_resolver/src/packages.rs b/crates/ty_module_resolver/src/packages.rs
 new file mode 100644
-index 0000000..b1445bb
+index 0000000..6ce6f8d
 --- /dev/null
 +++ b/crates/ty_module_resolver/src/packages.rs
 @@ -0,0 +1,109 @@
@@ -769,7 +769,7 @@ index 0000000..b1445bb
 +#[derive(Debug)]
 +pub struct Package {
 +    pub folder: SystemPathBuf,
-+    roots: Box<[SearchPath]>,
++    pub roots: Box<[SearchPath]>,
 +    installed: Box<[SearchPath]>,
 +    is_shared: bool,
 +}
@@ -1163,10 +1163,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..628a043
+index 0000000..1e56483
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,729 @@
+@@ -0,0 +1,887 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -1351,7 +1351,23 @@ index 0000000..628a043
 +    stub.file(db).is_stub(db)
 +        && stub_file_to_real_module(db, resolver_file)
 +            .and_then(|real| real.file(db))
-+            .is_some_and(|real| source_text(db, real).as_str().contains(name))
++            .is_some_and(|real| has_in_code(source_text(db, real).as_str(), name))
++}
++
++/// Whether a word stands anywhere but in comments and texts of several lines. A text of one line can
++/// name what `setattr` gets.
++fn has_in_code(source: &str, name: &str) -> bool {
++    let is_part = |c: char| c.is_alphanumeric() || c == '_';
++    source.match_indices(name).any(|(at, _)| {
++        let (before, after) = (&source[..at], &source[at + name.len()..]);
++        if name.chars().all(is_part) && (before.ends_with(is_part) || after.starts_with(is_part)) {
++            return false;
++        }
++        let line = &before[before.rfind('\n').map_or(0, |n| n + 1)..];
++        !line.trim_start().starts_with('#')
++            && !line.contains(" # ")
++            && before.matches("\"\"\"").count() % 2 == 0
++    })
 +}
 +
 +/// Whether the function behind a stub takes `**options`, or this one.
@@ -1880,8 +1896,11 @@ index 0000000..628a043
 +/// Decorators can give a class another constructor.
 +fn is_decorated(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
 +    class.iter_mro(db).filter_map(ClassBase::into_class).any(|base| {
-+        let Some(class) = base.class_literal(db).as_static() else {
-+            return true;
++        let class = match base.class_literal(db) {
++            ClassLiteral::Static(class) => class,
++            // `namedtuple("Point", "x y")` says it all.
++            ClassLiteral::DynamicNamedTuple(_) => return false,
++            _ => return true,
 +        };
 +        // What Pydantic and others make of a class depends on more than its fields.
 +        let is_standard_field = |ty: &Type<'_>| matches!(ty, Type::FunctionLiteral(f) if is_standard(db, f.program_file(db)));
@@ -1894,6 +1913,145 @@ index 0000000..628a043
 +            Type::ClassLiteral(_) => true,
 +            _ => false,
 +        })
++    })
++}
++
++/// What an object is, by its class, where all of its classes are in sight and nothing but its
++/// metaclass and `class` statements makes them.
++pub fn class_of_object<'db>(
++    model: &SemanticModel<'db>,
++    expr: &ast::Expr,
++) -> Option<&'db ast::name::Name> {
++    let db = model.db();
++    let class = match expr.inferred_type(model)? {
++        ty @ (Type::NominalInstance(_) | Type::LiteralValue(_)) => {
++            class_of(db, &model.program_environment(), ty)?
++        }
++        _ => return None,
++    };
++    (is_in_sight(db, class) && is_written_as_it_is(db, class)).then(|| class.name(db))
++}
++
++/// Whether no decorator but those of the standard library changes a class of the project.
++fn is_written_as_it_is(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
++    class
++        .iter_mro(db)
++        .filter_map(ClassBase::into_class)
++        .filter_map(|base| base.class_literal(db).as_static())
++        .all(|class| {
++            is_standard(db, class.program_file(db))
++                || class.decorators(db).iter().all(|decorator| match decorator {
++                    Type::DataclassDecorator(_) => true,
++                    Type::FunctionLiteral(f) => is_standard(db, f.program_file(db)),
++                    _ => false,
++                })
++        })
++}
++
++/// What a call certainly gives, by the function or class that it goes to.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Gives {
++    /// An object of the class that is called.
++    Object,
++    /// A coroutine or generator.
++    Later,
++    /// What this function of the project returns: its file and the range of its name.
++    Returned(File, TextRange),
++    /// What a function of the standard library returns.
++    Standard,
++}
++
++pub fn gives(model: &SemanticModel<'_>, call: &ast::ExprCall) -> Option<Gives> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let given = call.inferred_type(model)?;
++    let function = match call.func.inferred_type(model)? {
++        Type::ClassLiteral(class) => {
++            let is_own = is_in_sight(db, class)
++                && is_written_as_it_is(db, class)
++                && !has_own_new(db, class)
++                && class_of(db, env, given) == Some(class)
++                && !matches!(given, Type::ClassLiteral(_) | Type::SubclassOf(_));
++            return is_own.then_some(Gives::Object);
++        }
++        Type::FunctionLiteral(function) => function,
++        Type::BoundMethod(method) => method.function(db)?,
++        _ => return None,
++    };
++    if is_standard(db, function.program_file(db)) {
++        return Some(Gives::Standard);
++    }
++    if !is_own_or_standard(db, function.program_file(db))
++        || function.iter_overloads_and_implementation(db).count() != 1
++    {
++        return None;
++    }
++    let (file, name, _) = definition(model, &call.func)?;
++    let is_later = class_of(db, env, given).is_some_and(|class| {
++        is_standard(db, class.program_file(db))
++            && matches!(
++                class.name(db).as_str(),
++                "CoroutineType" | "GeneratorType" | "AsyncGeneratorType"
++            )
++    });
++    if is_later && !function.has_explicit_return_annotation(db) {
++        return Some(Gives::Later);
++    }
++    Some(Gives::Returned(file, name))
++}
++
++/// Whether an expression names a function or class of the project or the standard library, or a
++/// module of those.
++pub fn is_named_thing(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
++    let db = model.db();
++    match expr.inferred_type(model) {
++        Some(Type::FunctionLiteral(f)) => is_own_or_standard(db, f.program_file(db)),
++        Some(Type::ClassLiteral(class)) => {
++            is_in_sight(db, class) && is_written_as_it_is(db, class)
++        }
++        Some(Type::ModuleLiteral(module)) => {
++            let module = module.module(db);
++            module
++                .search_path(db)
++                .is_some_and(|path| path.is_first_party() || path.is_standard_library())
++                && module.file(db).is_some_and(|file| {
++                    !source_text(db, file).as_str().contains("sys.modules")
++                })
++        }
++        _ => false,
++    }
++}
++
++/// Whether an expression names a function of the project or the standard library that nothing wraps.
++pub fn is_function(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
++    matches!(expr.inferred_type(model), Some(Type::FunctionLiteral(f)) if is_own_or_standard(model.db(), f.program_file(model.db())))
++}
++
++/// Whether a name is that of a function, class or method of `builtins` or a module like it.
++pub fn is_builtin(model: &SemanticModel<'_>, func: &ast::Expr) -> bool {
++    let db = model.db();
++    let file = match func.inferred_type(model) {
++        Some(Type::FunctionLiteral(f)) => f.program_file(db),
++        Some(Type::BoundMethod(m)) => match m.function(db) {
++            Some(f) => f.program_file(db),
++            None => return false,
++        },
++        Some(Type::ClassLiteral(class)) => class.program_file(db),
++        _ => return false,
++    };
++    is_standard(db, file) && matches!(
++            module_name(db, file),
++            Some("builtins" | "math" | "time" | "random" | "posixpath" | "genericpath")
++        )
++}
++
++/// Whether the class of an object has this, itself or from a base.
++pub fn has_member(model: &SemanticModel<'_>, expr: &ast::Expr, name: &str) -> bool {
++    let db = model.db();
++    expr.inferred_type(model).is_some_and(|ty| {
++        !ty.class_member(db, &model.program_environment(), name.into())
++            .place
++            .is_undefined()
 +    })
 +}
 diff --git a/crates/ty_python_semantic/src/types/class/static_literal.rs b/crates/ty_python_semantic/src/types/class/static_literal.rs

@@ -691,7 +691,8 @@ Any project, with or without a `pyproject.toml`. Python itself is needed for tas
 by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruff).
 
 - `check` calls something an error only if Python fails on that line whatever the values: a name, module or member
-  that isn't there, a call with too few or too many arguments, code that doesn't parse. A value that contradicts an annotation
+  that isn't there, a call with too few or too many arguments, code that doesn't parse, or something done with a value that can't
+  do it, such as `fetch()["a"]` where the `await` is missing, `1 + "a"` or `raise Cart()`. A value that contradicts an annotation
   is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
@@ -737,7 +738,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
 - `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
   description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
-- `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
+- `run install` makes `.venv` if there is no environment and installs what the project needs, with the groups and extras that its tests
+  and development need, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
   packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used

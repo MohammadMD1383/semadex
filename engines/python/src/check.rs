@@ -3,7 +3,7 @@
 //! An error is what Python fails on when it gets to that line, whatever the values. A type that
 //! contradicts an annotation is a warning, because Python runs such code.
 
-use crate::{certain, lint, meant, text};
+use crate::{sure, certain, lint, meant, text};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticTag, Severity, SubDiagnostic};
 use ruff_db::files::{File, FileRange};
 use ruff_db::source::source_text;
@@ -86,6 +86,11 @@ fn of_ty(db: &ProjectDatabase, file: File, d: &Diagnostic, level: Severity) -> V
     if is_import {
         message += &certain::why_missing(db, file, d.range().unwrap_or_default());
     }
+    if d.id().as_str() == "missing-module-member"
+        && let Some(package) = certain::hidden_by_a_folder(db, file, d.range().unwrap_or_default())
+    {
+        message += &format!(": {package} isn't installed, and a folder of the project has its name");
+    }
     for s in d.sub_diagnostics().iter().filter(|s| !is_import || s.concise_message().to_str().starts_with("Did you mean")) {
         match s.primary_annotation() {
             Some(a) => note(&s.concise_message().to_str(), at(a)),
@@ -125,7 +130,11 @@ fn tags(d: &Diagnostic, o: &mut Value) {
 
 pub fn of_ruff(db: &ProjectDatabase, file: File, d: &Diagnostic) -> Value {
     let range = d.range().map_or_else(|| text::range(db, file, Default::default()), |r| text::range(db, file, r));
-    let mut o = json!({"range": range, "severity": 2, "code": d.secondary_code_or_id(), "source": RUFF, "message": d.headline_message()});
+    let fails = d.secondary_code_or_id().to_string();
+    // `"a" % x` is right where `x` is a mapping, or a number of NumPy, which looks like one.
+    let is_open = d.headline_message().contains("has 0 placeholder");
+    let fails = !is_open && sure::FAILS_FOR_RUFF.contains(&fails.as_str()) && d.range().is_some_and(|r| certain::is_to_work(db, file, r));
+    let mut o = json!({"range": range, "severity": if fails { 1 } else { 2 }, "code": d.secondary_code_or_id(), "source": RUFF, "message": d.headline_message()});
     add_fix(db, file, d, &mut o);
     tags(d, &mut o);
     o

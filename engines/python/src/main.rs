@@ -44,6 +44,7 @@ mod scopes;
 mod shape;
 mod signature;
 mod special;
+mod sure;
 mod symbols;
 mod text;
 mod turn;

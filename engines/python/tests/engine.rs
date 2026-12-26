@@ -201,13 +201,68 @@ class Shape(ABC):
     @abstractmethod
     def area(self): ...
 Shape()
+Cart().add(1, \"a\")
 ";
     let mut e = Engine::new("errors", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", code)]);
     let found = e.found(&["a.py", "cart.py"], 1);
     let lines: Vec<u32> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
     let mut sorted = lines.clone();
     sorted.sort_unstable();
-    assert_eq!(sorted, [3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 18], "{found:#?}");
+    assert_eq!(sorted, [3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 18, 19], "{found:#?}");
+}
+
+/// Values that can't be anything else than what stands there, or what the function that is called gives.
+#[test]
+fn what_a_value_cant_do_is_an_error() {
+    let code = "\
+import time
+from collections import Counter
+from enum import Enum
+
+class Cart:
+    def __init__(self, a): ...
+    @property
+    def size(self): return 1
+    async def load(self): return {}
+class Color(Enum):
+    RED = 1
+async def fetch(): return {}
+def table(): return {}
+def nothing(): print(1)
+
+def wrong(cart):
+    fetch()[\"a\"]
+    for x in fetch(): pass
+    with Cart(1): pass
+    Cart(1).size = 2
+    table() + 1
+    nothing().total
+    time()
+    Color.BLUE
+    \"a\" + 1
+    count = len(cart)
+    for i in count: pass
+    a, b = 1, 2, 3
+    \"%s %s\" % (1,)
+    \"{} {}\".format(1)
+    \",\".join([1, 2])
+    \"a\".startswith([\"a\"])
+    fetch.total
+    cart.load()[\"a\"]
+    Cart(1).load()[\"a\"]
+    len(1), max(1)
+    raise Cart(1)
+";
+    let mut e = Engine::new("cant", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    let found = e.found(&["a.py"], 1);
+    let mut lines: Vec<usize> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let first = code.lines().position(|l| l.starts_with("def wrong")).unwrap() + 2;
+    let missing: Vec<&str> = code.lines().enumerate().skip(first - 1).filter(|(n, _)| !lines.contains(&(n + 1))).map(|(_, l)| l.trim()).collect();
+    // What `cart` is, nobody knows.
+    assert_eq!(missing, ["count = len(cart)", "cart.load()[\"a\"]"], "{found:#?}");
+    assert!(lines[0] >= first, "{found:#?}");
 }
 
 #[test]
@@ -237,6 +292,35 @@ fn what_well_known_projects_write_is_right() {
         ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
         // tornado: the runner sends what was waited for.
         ("runs.py", "def coroutine(f): ...\n"),
+        // matplotlib, dask, scikit-learn, rich, tornado, twisted: what is in it, or what only an annotation says.
+        ("kinds.py", "\
+import itertools
+
+class Old:
+    def __getitem__(self, i): return i
+class Rows:
+    def __iter__(self) -> int: return iter([1])
+class Log:
+    def __exit__(self, a: int, b: int): ...
+    def __enter__(self): ...
+
+list(Old()), zip(Old(), Rows()), list(Rows())
+for (a, b), c in sorted({}.items(), key=str): pass
+for a, b in enumerate([1]): pass
+[Old()].append(1)
+with Log(): pass
+n = input()
+'] ;' % n
+print(1, flush=1), 'a'.splitlines(1)
+def later(): raise NotImplementedError
+later()['a']
+def f(x):
+    x = 1
+    x = x or 'a'
+    return x + 1
+x = None
+def g(): return x['a']
+"),
         ("runner.py", "from typing import Awaitable, Iterator\n\nimport runs\n\n@runs.coroutine\ndef f(read) -> Iterator[Awaitable[bytes]]:\n    line = yield read()\n    line.startswith(b'a')\n"),
         // scikit-learn: a decorator with and without options.
         ("options.py", "import functools\n\ndef old(f=None, *, version='1'):\n    def inner(f):\n        @functools.wraps(f)\n        def g(*args, **kw):\n            return f(*args, **kw)\n        return g\n    if f is not None:\n        return inner(f)\n    return inner\n\nclass A:\n    @old\n    def __init__(self, a, *, c=1): ...\n\nA(1, 2)\n"),
@@ -934,6 +1018,41 @@ fn projects_of_a_repository_know_each_other() {
     let now = changed(&e, &edit);
     assert_eq!(now["libs/app/src/app/main.py"], app.replace("make", "build"));
     assert_eq!(now["libs/app/src/app/docs.py"], docs.replace("tools.make", "tools.build").replace("[`make`]", "[`build`]").replace("buildr", "maker"));
+}
+
+/// The tutorial of Flask, which is a project of its own below the one of Flask.
+#[test]
+fn a_module_of_an_example_moves_for_its_own_tests_and_the_documentation() {
+    let test = "from tests.helper import f\nfrom flaskr.db import get\n\npatch('flaskr.db.get')\n";
+    let docs = "In ``flaskr/db.py``::\n\n    from flaskr.db import get\n";
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"flask\"\n"),
+        ("src/flask/__init__.py", ""),
+        ("tests/__init__.py", ""),
+        ("tests/helper.py", "def f(): ...\n"),
+        ("tests/test_a.py", "from tests.helper import f\n"),
+        ("docs/tutorial.rst", docs),
+        ("examples/tutorial/pyproject.toml", "[project]\nname = \"flaskr\"\n"),
+        ("examples/tutorial/flaskr/__init__.py", "from . import db\n"),
+        ("examples/tutorial/flaskr/db.py", "def get(): ...\n"),
+        ("examples/tutorial/tests/__init__.py", ""),
+        ("examples/tutorial/tests/helper.py", "def f(): ...\n"),
+        ("examples/tutorial/tests/test_db.py", test),
+    ];
+    let mut e = Engine::new("example", &files);
+    let mut moved = |from: &str, to: &str| {
+        let pair = json!([{"oldUri": e.uri(from), "newUri": e.uri(to)}]);
+        let edit = e.ask("workspace/willRenameFiles", json!({"files": pair}));
+        changed(&e, &edit)
+    };
+    let now = moved("examples/tutorial/flaskr/db.py", "examples/tutorial/flaskr/data.py");
+    assert_eq!(now["examples/tutorial/tests/test_db.py"], test.replace("flaskr.db", "flaskr.data"));
+    assert_eq!(now["docs/tutorial.rst"], docs.replace("flaskr.db", "flaskr.data").replace("flaskr/db", "flaskr/data"));
+    // Both have a `tests.helper`.
+    let now = moved("tests/helper.py", "tests/helping.py");
+    assert_eq!(now.keys().collect::<Vec<_>>(), ["tests/test_a.py"]);
+    let now = moved("examples/tutorial/tests/helper.py", "examples/tutorial/tests/helping.py");
+    assert_eq!(now.keys().collect::<Vec<_>>(), ["examples/tutorial/tests/test_db.py"]);
 }
 
 #[test]
