@@ -108,13 +108,24 @@ impl Workspace {
     }
 
     fn engine_root(&self, spec: &EngineSpec, file: &Path) -> PathBuf {
+        self.marked_root(spec, file).unwrap_or(&self.root).to_owned()
+    }
+
+    fn marked_root<'a>(&self, spec: &EngineSpec, file: &'a Path) -> Option<&'a Path> {
         file.ancestors()
             .skip(1)
             .take_while(|d| d.starts_with(&self.root))
             .filter(|d| spec.roots.iter().any(|r| d.join(r).exists()))
             .last()
-            .unwrap_or(&self.root)
-            .to_owned()
+    }
+
+    fn handles(&self, spec: &EngineSpec, file: &Path) -> bool {
+        let shared = || file.extension().is_some_and(|e| spec.shared.iter().any(|s| e == s.as_str()));
+        spec.language_of(file).is_some() && (!shared() || self.marked_root(spec, file).is_some())
+    }
+
+    fn spec_for(&self, file: &Path) -> Option<&EngineSpec> {
+        self.specs().find(|e| self.handles(e, file))
     }
 
     pub(crate) fn specs(&self) -> impl Iterator<Item = &EngineSpec> {
@@ -123,7 +134,7 @@ impl Workspace {
 
     /// The engine for a file, started if needed and up to date with the disk.
     pub fn session_for(&self, file: &Path) -> Result<Arc<Session>> {
-        let spec = self.specs().find(|e| e.language_of(file).is_some()).ok_or_else(|| {
+        let spec = self.spec_for(file).ok_or_else(|| {
             Error::new(
                 Kind::NoEngine,
                 match crate::install::plugin_for(file) {
@@ -137,7 +148,7 @@ impl Workspace {
 
     /// Like `session_for`, for a loop over files: an engine synced by this query is not synced again.
     pub fn session_for_known(&self, file: &Path, synced: &mut Vec<Arc<Session>>) -> Result<Arc<Session>> {
-        if let Some(s) = synced.iter().find(|s| s.spec.language_of(file).is_some() && self.engine_root(&s.spec, file) == s.root) {
+        if let Some(s) = synced.iter().find(|s| self.handles(&s.spec, file) && self.engine_root(&s.spec, file) == s.root) {
             return Ok(s.clone());
         }
         let s = self.session_for(file)?;
@@ -185,7 +196,7 @@ impl Workspace {
             self.specs().flat_map(|e| &e.exclude).filter_map(|r| regex_lite::Regex::new(r).ok()).collect();
         let mut files = session::walk(&self.root, |p| {
             let inner = || format!("/{}", self.shown(p));
-            self.specs().any(|e| e.language_of(p).is_some()) && (excluded.is_empty() || !excluded.iter().any(|r| r.is_match(&inner())))
+            self.spec_for(p).is_some() && (excluded.is_empty() || !excluded.iter().any(|r| r.is_match(&inner())))
         });
         files.sort();
         files
@@ -196,7 +207,7 @@ impl Workspace {
     pub fn all_sessions(&self) -> Result<Vec<Arc<Session>>> {
         let mut wanted: Vec<(&EngineSpec, PathBuf)> = Vec::new();
         for f in self.source_files() {
-            if let Some(spec) = self.specs().find(|e| e.language_of(&f).is_some()) {
+            if let Some(spec) = self.spec_for(&f) {
                 let root = self.engine_root(spec, &f);
                 if !wanted.iter().any(|(s, r)| s.id == spec.id && *r == root) {
                     wanted.push((spec, root));
@@ -529,7 +540,7 @@ impl Workspace {
     /// The Kotlin engine can show a Java class; the Java engine does it better.
     fn is_natural(&self, s: &Session, symbol: &Value) -> bool {
         let path = symbol["location"]["uri"].as_str().and_then(text::path_of);
-        path.is_some_and(|p| self.specs().find(|e| e.language_of(&p).is_some()).is_some_and(|e| e.id == s.spec.id))
+        path.is_some_and(|p| self.spec_for(&p).is_some_and(|e| e.id == s.spec.id))
     }
 
     /// Whether a symbol is of the project and not of a library.

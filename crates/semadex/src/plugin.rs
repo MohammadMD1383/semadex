@@ -33,6 +33,9 @@ pub struct EngineSpec {
     pub command: Vec<String>,
     /// LSP language id by file extension.
     pub languages: std::collections::BTreeMap<String, String>,
+    /// Extensions that others use too: such files belong to the engine only below one of `roots`.
+    #[serde(default)]
+    pub shared: Vec<String>,
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,

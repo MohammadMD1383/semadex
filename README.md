@@ -224,7 +224,12 @@ Needs Go 1.26 or newer on the path. The project itself may be for any version of
   changes the Windows file too.
 - `run nil` follows nil values through functions and packages, with Uber's NilAway, and shows the way
   each took. It doesn't see every guard, so take the list as places to look at. The first run in a
-  project compiles all its packages: 2 minutes for Hugo, then 13 seconds after an edit.
+  project compiles all its packages: 32 seconds for Hugo, then only what an edit reaches.
+- Templates of `text/template` and `html/template` belong to the program: where Go code loads one and
+  gives it data, `check` finds fields, methods and functions that don't exist, and definition, hover,
+  references and rename go from template to Go code and back.
+- With cgo, the names after `C.` lead to the C code, and errors of the C compiler are shown at their
+  place in the comment above `import "C"` or in the C file.
 - `run unused` lists code that nothing uses, or only tests, also when it is used only by other unused
   code. What other modules could use is left out, unless you add `--public`.
 - `run affected-tests` names the tests that a change can break, as `go test` commands: of the lines
@@ -247,7 +252,10 @@ Known gaps:
   `-gcflags='all=-N -l'` to see all. On Linux attaching may need `kernel.yama.ptrace_scope=0` or root.
   `eval` can call only functions that the program uses itself, and not on values that live on the
   stack. It has been tried on Linux only.
-- cgo and assembly are read, but not refactored. Templates (`text/template`) are not read.
+- Names of C code are not renamed, and errors in C sources of more than 500 KB are left to `verify`.
+  Assembly is read, but not refactored.
+- Templates are checked only where the code shows how they are loaded, so not behind the loaders of web
+  frameworks, and not in tests.
 
 ## Rust
 

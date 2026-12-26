@@ -22,6 +22,8 @@ at build time. No copy of gopls is kept here:
 | `cache/semadex_preview.go` | The project as it would be after an edit. Every refactoring is compiled this way first, and refused if it would break something. |
 | `cache/semadex_builds.go`, `server/semadex_builds.go`, `golang/semadex_builds.go` | The project for other systems and build tags, found from the files that are left out, and loaded only when one of them mentions the name in question |
 | `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
+| `golang/semadex_template.go`, `server/semadex_template.go` | Templates. It follows `*template.Template` values through the program to learn which files make up a set and what type of data each gets. What it can't follow gives no error. |
+| `cache/semadex_c.go`, `golang/semadex_c.go`, `server/semadex_c.go` | C code used through cgo: definitions by way of the C preprocessor, and the C compiler's errors. Large C sources are left out when a project is loaded, which otherwise compiles them all. |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |
 
@@ -54,4 +56,5 @@ finds the sources of programs built with `-trimpath`. A program it attached to r
 
 `nil/` runs [NilAway](https://github.com/uber-go/nilaway) as a tool of `go vet`, so go remembers what
 it checked. It leaves out what only tests do and slices, which may be nil, and puts each finding in
-one line.
+one line. `guard.go` drops findings that NilAway reports because it doesn't see the guard: variables a
+closure assigns, results that are only nil together with another, implementations that do nothing.
