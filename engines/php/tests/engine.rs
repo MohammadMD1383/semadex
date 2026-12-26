@@ -557,6 +557,8 @@ namespace App;
 interface Container { function get(string $id); }
 class Box implements Container, \ArrayAccess {
     const ONE = 1;
+    const TWO = 2;
+    function state(): int { return 1; }
     function get(string $id) {}
     static function same($x) {}
     function first(array $list) {}
@@ -585,6 +587,11 @@ function run(Box $b, Container $c, string $any) {
 /** @return mixed */
 function service(string $id) {}
 function ends(): int { Box::stop(); }
+function states(Box $b) {
+    if ($b->state() === /*here*/ 5) {}
+    $x = match ($b->state()) { Box::ONE => 1, /*here*/ default => 3 };
+    switch ($b->state()) { case Box::ONE: break; case /*here*/ 7: break; }
+}
 "#;
     let meta = r#"<?php
 namespace PHPSTORM_META {
@@ -595,6 +602,7 @@ namespace PHPSTORM_META {
     override(\App\service(0), map(['mail' => \App\Mailer::class]));
     exitPoint(\App\Box::stop());
     expectedArguments(\App\Box::mode(), 0, \App\Box::ONE);
+    expectedReturnValues(\App\Box::state(), \App\Box::ONE, \App\Box::TWO);
 }
 "#;
     let mut e = Engine::new("meta", &[COMPOSER, ("src/a.php", text), (".phpstorm.meta.php", meta)]);
@@ -609,6 +617,18 @@ namespace PHPSTORM_META {
         "App\\Mailer::a()", "App\\Mailer::b()", "App\\Logger::c()", "App\\Mailer::d()", "App\\Logger::e()",
         "App\\Mailer::f()", "App\\Logger::g()", "App\\Mailer::h()",
     ]);
+
+    let places: Vec<u32> = (0..).zip(text.lines()).filter(|(_, l)| l.contains("/*here*/")).map(|(i, _)| i).collect();
+    let hover = e.ask("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": places[0], "character": 13}}));
+    assert!(hover.to_string().contains("one of `\\\\App\\\\Box::ONE`, `\\\\App\\\\Box::TWO`"), "{hover}");
+    let expected: [&[&str]; 3] = [&["Box::ONE", "Box::TWO"], &["Box::TWO"], &["Box::TWO"]];
+    for (line, expected) in places.into_iter().zip(expected) {
+        let column = text.lines().nth(line as usize).unwrap().find("/*here*/").unwrap();
+        let items = e.ask("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": column}}));
+        let items = items.as_array().or(items["items"].as_array()).unwrap().clone();
+        let labels: Vec<_> = items.iter().filter(|i| i["detail"] == "Expected result").map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, expected);
+    }
 }
 
 #[test]
@@ -656,6 +676,12 @@ fn refactor_range(e: &mut Engine, path: &str, start: (u32, u32), end: (u32, u32)
     for (file, edits) in action["edit"]["changes"].as_object().into_iter().flatten() {
         for t in edits.as_array().unwrap() {
             out.push(format!("{}:{}: {}", file.rsplit('/').next().unwrap(), t["range"]["start"]["line"].as_u64().unwrap() + 1, t["newText"].as_str().unwrap().trim()));
+        }
+    }
+    for change in action["edit"]["documentChanges"].as_array().into_iter().flatten() {
+        let file = change["textDocument"]["uri"].as_str().unwrap_or("").rsplit('/').next().unwrap();
+        for t in change["edits"].as_array().into_iter().flatten() {
+            out.push(format!("{file}:{}: {}", t["range"]["start"]["line"].as_u64().unwrap() + 1, t["newText"].as_str().unwrap().trim()));
         }
     }
     out.sort();
@@ -1003,6 +1029,55 @@ fn a_property_gets_accessors_and_every_use_calls_them() {
     assert!(!x.contains("P.php:6:"), "{x}");
     let list = refactor_range(&mut e, "src/P.php", (4, 18), (4, 18), "Encapsulate '$list'", None).unwrap_err();
     assert!(list.contains("an element of it is written at src/g.php:4"), "{list}");
+}
+
+const REPORT: &str = "<?php
+declare(strict_types=1);
+namespace App;
+use Countable;
+use ArrayObject as Bag;
+class Report implements Countable {
+    private Bag $rows;
+    private readonly int $made;
+    // How many.
+    private int $n = 0; // so far
+    public function __construct() { $this->rows = new Bag(); $this->made = 1; }
+    /** @return self */
+    public function add(string $row): self { $this->rows[] = $row; $this->n++; return $this; }
+    #[\\Override]
+    public function count(): int { return $this->n; }
+    private function secret(): int { return $this->made; }
+    public function open(self $o): int { return $o->secret(); }
+}
+";
+
+#[test]
+fn members_go_to_a_new_superclass() {
+    let mut e = Engine::new("superclass", &[COMPOSER, ("src/Report.php", REPORT), ("src/two.php", "<?php\nnamespace App;\nclass Two { public $a; }\nclass Three {}\n")]);
+    e.open("src/Report.php");
+    e.open("src/two.php");
+    e.check_all();
+    let title = "Extract a superclass with";
+    let add = refactor_range(&mut e, "src/Report.php", (6, 0), (12, 95), title, None).unwrap().join("\n");
+    for expected in ["use ArrayObject as Bag;\n\nabstract class", "protected readonly int $made", "@return Report */", "add(string $row): Report {"] {
+        assert!(add.contains(expected) && !add.contains("Countable"), "{expected} in {add}");
+    }
+    let made = refactor_range(&mut e, "src/Report.php", (7, 0), (7, 40), title, None).unwrap_err();
+    assert!(made.contains("line 11 writes `$made`"), "{made}");
+    let rows = refactor_range(&mut e, "src/Report.php", (12, 0), (12, 95), title, None).unwrap_err();
+    assert!(rows.contains("uses `$rows`, which would stay; select it too"), "{rows}");
+    let count = refactor_range(&mut e, "src/Report.php", (8, 0), (14, 60), title, None).unwrap_err();
+    assert!(count.contains("line 11 uses `$rows`"), "{count}");
+    let secret = refactor_range(&mut e, "src/Report.php", (16, 0), (16, 70), title, None).unwrap_err();
+    assert!(secret.contains("line 17 uses `secret()`, which only `Report` can"), "{secret}");
+    let n = refactor_range(&mut e, "src/Report.php", (8, 0), (9, 35), title, Some("Counted")).unwrap().join("\n");
+    let file = "Counted.php:1: <?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nabstract class Counted\n{\n    // How many.\n    protected int $n = 0; // so far\n}";
+    assert!(n.contains(file) && n.contains("Report.php:6:  extends Counted".replace("  ", " ").as_str()), "{n}");
+    let empty = refactor_range(&mut e, "src/Report.php", (5, 8), (5, 8), "Extract an empty superclass", None).unwrap().join("\n");
+    assert!(empty.contains("abstract class AbstractReport\n{\n}"), "{empty}");
+    // Composer would not look for it by its name.
+    let two = refactor_range(&mut e, "src/two.php", (2, 12), (2, 22), title, None).unwrap().join("\n");
+    assert!(two.contains("two.php:3: abstract class AbstractTwo\n{\n    public $a;\n}"), "{two}");
 }
 
 const MEMBERS: &str = "<?php

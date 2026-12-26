@@ -890,7 +890,7 @@ index d2f13b9..3a6325a 100644
          let compact: String = rest
              .chars()
 diff --git a/src/code_actions/dispatch.rs b/src/code_actions/dispatch.rs
-index 9927ce0..338a40b 100644
+index 9927ce0..0ff7350 100644
 --- a/src/code_actions/dispatch.rs
 +++ b/src/code_actions/dispatch.rs
 @@ -163,6 +163,9 @@ static COLLECTORS: &[Collector] = &[
@@ -915,6 +915,14 @@ index 9927ce0..338a40b 100644
      offer(
          EXTRACT,
          Backend::collect_convert_to_instance_variable_actions,
+@@ -186,6 +194,7 @@ static COLLECTORS: &[Collector] = &[
+     offer(QUICKFIX, Backend::collect_fix_class_case_actions),
+     offer(QUICKFIX, Backend::collect_yii_definition_key_actions),
+     offer(EXTRACT, Backend::collect_extract_interface_actions),
++    skip_in_template(EXTRACT, Backend::collect_extract_superclass_actions),
+     skip_in_template(REFACTOR, Backend::collect_create_test_actions),
+     offer_in_resource(QUICKFIX, Backend::collect_create_missing_view_actions),
+     offer_in_resource(QUICKFIX, Backend::collect_fix_magento_module_name_actions),
 diff --git a/src/code_actions/encapsulate.rs b/src/code_actions/encapsulate.rs
 new file mode 100644
 index 0000000..d6f231b
@@ -3378,6 +3386,709 @@ index 07f2aa4..9beb85a 100644
  
          // Collect public methods (excluding constructor and virtual members).
          let public_methods: Vec<&Arc<MethodInfo>> = current_class
+diff --git a/src/code_actions/extract_superclass.rs b/src/code_actions/extract_superclass.rs
+new file mode 100644
+index 0000000..4fe299d
+--- /dev/null
++++ b/src/code_actions/extract_superclass.rs
+@@ -0,0 +1,697 @@
++//! **Extract superclass** (`semadex.extractSuperclass`): the selected members of a class go to a new
++//! abstract class that takes the place of its parent. With the cursor on the class's name the new
++//! class is empty, for `Pull up` to fill.
++//!
++//! It goes in a file of its own next to the class where Composer finds it there, and ahead of the
++//! class in the same file otherwise. What was private in a member that moves becomes protected.
++
++use std::collections::HashSet;
++
++use mago_span::HasSpan;
++use mago_syntax::cst::class_like::property::Property;
++use mago_syntax::cst::modifier::Modifier;
++use mago_syntax::cst::*;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::extract_variable::path_to;
++use super::{CodeActionData, make_code_action_data};
++use crate::Backend;
++use crate::atom::bytes_to_str;
++use crate::class_lookup::Fqn;
++use crate::inheritance::{supertypes, used_traits_deep};
++use crate::parser::{walk_nodes, with_parsed_program};
++use crate::references::MemberRefKind;
++use crate::symbol_map::docblock::get_docblock_text_with_offset;
++use crate::symbol_map::{SelfStaticParentKind, SymbolKind};
++use crate::text_position::{byte_range_to_lsp_range, position_to_byte_offset};
++use crate::types::{ClassInfo, Visibility};
++
++pub(super) const EXTRACT_SUPERCLASS: &str = "semadex.extractSuperclass";
++const STALE: &str = "the class changed since this was offered";
++
++type Span = (usize, usize);
++
++fn bounds(span: mago_span::Span) -> Span {
++    (span.start.offset as usize, span.end.offset as usize)
++}
++
++fn within(outer: Span, inner: Span) -> bool {
++    outer.0 <= inner.0 && inner.1 <= outer.1
++}
++
++/// One name that goes to the new class.
++struct Name {
++    text: String,
++    kind: MemberRefKind,
++    private: bool,
++    /// Only the class that declares it can write it.
++    own_write: bool,
++}
++
++/// What the selection holds, and the class around it.
++struct Site {
++    class_name: String,
++    name_start: usize,
++    /// The class with its docblock and attributes.
++    class: Span,
++    docblock: Option<Span>,
++    /// The name of the parent class, or where `extends` goes.
++    parent: Span,
++    has_parent: bool,
++    readonly: bool,
++    /// The declarations that move, with what is written around them.
++    members: Vec<Span>,
++    names: Vec<Name>,
++    /// Each `private` in them that has to become `protected`.
++    privates: Vec<Span>,
++    /// Anonymous classes in them, where `$this` and `self` are others.
++    anonymous: Vec<Span>,
++    /// Why they can't move.
++    refusal: Option<String>,
++    /// The file has more than one class, or the class isn't at its top level.
++    shared: bool,
++    /// `declare` and `use` statements, and the namespace, as they are written.
++    head: Vec<Span>,
++    uses: Vec<Span>,
++    namespace: Option<String>,
++}
++
++/// The declaration at `span` with its docblock, the line comments above it and the comment that ends
++/// its last line.
++fn with_comments(content: &str, mut start: usize, mut end: usize) -> Span {
++    loop {
++        let line = content[..start].rfind('\n').map_or(0, |i| i + 1);
++        if line == 0 || !content[line..start].trim().is_empty() {
++            break;
++        }
++        let above = content[..line - 1].rfind('\n').map_or(0, |i| i + 1);
++        let text = content[above..line - 1].trim();
++        if !(text.starts_with("//") || text.starts_with('#') && !text.starts_with("#[")) {
++            break;
++        }
++        start = above + content[above..].find(|c: char| !c.is_whitespace()).unwrap_or(0);
++    }
++    let rest = content[end..].lines().next().unwrap_or("");
++    let comment = rest.trim();
++    let alone = comment.starts_with("/*") && comment.find("*/") == Some(comment.len().wrapping_sub(2));
++    if comment.starts_with("//") || comment.starts_with('#') || alone {
++        end += rest.trim_end().len();
++    }
++    (start, end)
++}
++
++fn site_at(program: &Program<'_>, content: &str, (start, end): Span) -> Option<Site> {
++    let path = path_to(program, (start as u32, end as u32));
++    let index = path.iter().rposition(|n| matches!(n, Node::Class(_)))?;
++    let Node::Class(class) = path[index] else { return None };
++    let name = bounds(class.name.span);
++    let cursor = start == end;
++    if cursor && !within((name.0, name.1), (start, end)) {
++        return None;
++    }
++    let docblock = get_docblock_text_with_offset(program.trivia.as_slice(), content, class)
++        .map(|(text, at)| (at as usize, at as usize + text.len()));
++    let whole = bounds(class.span());
++    let readonly = class.modifiers.iter().any(|m| matches!(m, Modifier::Readonly(_)));
++    let parent = class.extends.as_ref().and_then(|e| e.types.iter().next()).map(|t| bounds(t.span()));
++    let mut site = Site {
++        class_name: bytes_to_str(class.name.value).to_owned(),
++        name_start: name.0,
++        class: (docblock.map_or(whole.0, |d| d.0), whole.1),
++        docblock,
++        parent: parent.unwrap_or((name.1, name.1)),
++        has_parent: parent.is_some(),
++        readonly,
++        members: Vec::new(),
++        names: Vec::new(),
++        privates: Vec::new(),
++        anonymous: Vec::new(),
++        refusal: None,
++        shared: false,
++        head: Vec::new(),
++        uses: Vec::new(),
++        namespace: None,
++    };
++    let mut refusal: Option<String> = None;
++    for member in class.members.iter() {
++        let declaration = bounds(member.span());
++        let above = get_docblock_text_with_offset(program.trivia.as_slice(), content, member).map(|d| d.1 as usize);
++        let span = with_comments(content, above.unwrap_or(declaration.0), declaration.1);
++        if cursor || span.1 <= start || end <= span.0 {
++            continue;
++        }
++        let (modifiers, attributes) = match member {
++            ClassLikeMember::Method(m) => (&m.modifiers, &m.attribute_lists),
++            ClassLikeMember::Constant(m) => (&m.modifiers, &m.attribute_lists),
++            ClassLikeMember::Property(Property::Plain(m)) => (&m.modifiers, &m.attribute_lists),
++            ClassLikeMember::Property(Property::Hooked(m)) => (&m.modifiers, &m.attribute_lists),
++            ClassLikeMember::TraitUse(_) | ClassLikeMember::EnumCase(_) => {
++                refusal.get_or_insert_with(|| "a `use` of a trait doesn't move".into());
++                continue;
++            }
++        };
++        // Its attributes may be left out of the selection.
++        let from = attributes.iter().last().map_or(declaration.0, |a| {
++            let at = bounds(a.span()).1;
++            at + content[at..].find(|c: char| !c.is_whitespace()).unwrap_or(0)
++        });
++        if !within((start, end), (from, declaration.1)) {
++            return None;
++        }
++        let read = |modifiers: &Sequence<'_, Modifier<'_>>, privates: &mut Vec<Span>| {
++            let private = modifiers.iter().find(|m| matches!(m, Modifier::Private(_))).map(|m| bounds(m.span()));
++            privates.extend(private);
++            let own = modifiers.iter().any(|m| matches!(m, Modifier::Readonly(_) | Modifier::PrivateSet(_)));
++            (private.is_some(), own || readonly)
++        };
++        let (private, own_write) = read(modifiers, &mut site.privates);
++        let mut add = |text: &[u8], kind, private, own_write| {
++            let text = bytes_to_str(text).trim_start_matches('$').to_owned();
++            site.names.push(Name { text, kind, private, own_write });
++        };
++        match member {
++            ClassLikeMember::Method(m) => {
++                add(m.name.value, MemberRefKind::Method, private, false);
++                for p in m.parameter_list.parameters.iter().filter(|p| p.is_promoted_property()) {
++                    let (private, own_write) = read(&p.modifiers, &mut site.privates);
++                    add(p.variable.name, MemberRefKind::Property, private, own_write);
++                }
++            }
++            ClassLikeMember::Constant(m) => {
++                m.items.iter().for_each(|i| add(i.name.value, MemberRefKind::Constant, private, false));
++            }
++            ClassLikeMember::Property(Property::Plain(m)) => {
++                m.items.iter().for_each(|i| add(i.variable().name, MemberRefKind::Property, private, own_write));
++            }
++            ClassLikeMember::Property(Property::Hooked(m)) => {
++                add(m.item.variable().name, MemberRefKind::Property, private, own_write);
++            }
++            _ => {}
++        }
++        walk_nodes(Node::ClassLikeMember(member), |node| {
++            let mut refuse = |why: String| {
++                refusal.get_or_insert(why);
++            };
++            match node {
++                Node::AnonymousClass(c) => site.anonymous.push(bounds(c.span())),
++                Node::MagicConstant(MagicConstant::Class(id) | MagicConstant::Method(id) | MagicConstant::File(id) | MagicConstant::Line(id)) => {
++                    refuse(format!("it names `{}`", bytes_to_str(id.value)));
++                }
++                Node::Foreach(f) if matches!(f.expression, Expression::Variable(Variable::Direct(v)) if v.name == b"$this") => {
++                    refuse("it loops over `$this`, which shows it other properties there".into());
++                }
++                Node::FunctionCall(call) => {
++                    if let Expression::Identifier(id) = call.function {
++                        let word = bytes_to_str(id.value()).trim_start_matches('\\');
++                        let own = ["get_class", "get_parent_class"].iter().any(|f| word.eq_ignore_ascii_case(f))
++                            && call.argument_list.arguments.is_empty();
++                        if own || word.eq_ignore_ascii_case("get_object_vars") {
++                            refuse(format!("`{word}()` depends on the class it is in"));
++                        }
++                    }
++                }
++                _ => {}
++            }
++            true
++        });
++        site.members.push(span);
++    }
++    if !cursor && site.members.is_empty() && refusal.is_none() {
++        return None;
++    }
++    site.refusal = refusal;
++
++    let mut classes = 0;
++    walk_nodes(Node::Program(program), |node| {
++        match node {
++            Node::Class(_) | Node::Interface(_) | Node::Trait(_) | Node::Enum(_) => classes += 1,
++            Node::Declare(d) if matches!(d.body, DeclareBody::Statement(_)) => site.head.push(bounds(d.span())),
++            Node::Use(u) => site.uses.push(bounds(u.span())),
++            Node::Namespace(n) => {
++                site.shared |= site.namespace.is_some() || matches!(n.body, NamespaceBody::BraceDelimited(_));
++                site.namespace = Some(n.name.as_ref().map_or_else(String::new, |n| bytes_to_str(n.value()).to_owned()));
++            }
++            _ => {}
++        }
++        true
++    });
++    let top = path[..index].iter().all(|n| {
++        matches!(n, Node::Program(_) | Node::Statement(_) | Node::Namespace(_) | Node::NamespaceBody(_) | Node::NamespaceImplicitBody(_))
++    });
++    site.shared |= classes > 1 || !top;
++    Some(site)
++}
++
++/// Whether `word` stands in `text` as a whole name.
++fn names(text: &str, word: &str) -> bool {
++    let part = |c: char| c.is_alphanumeric() || c == '_';
++    text.match_indices(word).any(|(i, _)| {
++        !text[..i].chars().next_back().is_some_and(part) && !text[i + word.len()..].chars().next().is_some_and(part)
++    })
++}
++
++/// The names a docblock declares: templates and aliases of types.
++fn declared_in(docblock: &str) -> Vec<&str> {
++    let mut out = Vec::new();
++    for line in docblock.lines() {
++        let mut words = line.trim_start_matches([' ', '\t', '/', '*']).split_whitespace();
++        let Some(tag) = words.next().filter(|t| t.starts_with('@')) else { continue };
++        if tag.contains("template") && !tag.contains("extends") && !tag.contains("implements") && !tag.contains("use") || tag.ends_with("-type") {
++            out.extend(words.next().map(|w| w.split('=').next().unwrap_or(w)));
++            if let Some(alias) = words.skip_while(|w| *w != "as").nth(1) {
++                out.push(alias);
++            }
++        }
++    }
++    out.retain(|w| !w.is_empty());
++    out
++}
++
++/// The lines of a docblock that say what the parent's templates stand for.
++fn extends_lines(content: &str, (start, end): Span) -> Vec<Span> {
++    let mut out = Vec::new();
++    let mut at = start;
++    for line in content[start..end].split_inclusive('\n') {
++        let text = line.trim_start_matches([' ', '\t', '/', '*']);
++        if text.split_whitespace().next().is_some_and(|w| w.starts_with('@') && w.ends_with("extends")) {
++            out.push((at, at + line.len()));
++        }
++        at += line.len();
++    }
++    out
++}
++
++impl Backend {
++    pub(crate) fn collect_extract_superclass_actions(
++        &self,
++        uri: &str,
++        content: &str,
++        params: &CodeActionParams,
++        out: &mut Vec<CodeActionResponse>,
++    ) {
++        if !self.is_editable_uri(uri) {
++            return;
++        }
++        let Some(site) = with_parsed_program(content, "extract_superclass", |p, text| {
++            site_at(p, text, selection(text, params.range))
++        }) else {
++            return;
++        };
++        let title = if site.members.is_empty() {
++            format!("Extract an empty superclass of '{}', to pull members up to", site.class_name)
++        } else {
++            let shown: Vec<_> = site.names.iter().take(3).map(shown).collect();
++            let more = if site.names.len() > 3 { format!(" and {} more", site.names.len() - 3) } else { String::new() };
++            format!("Extract a superclass with {}{more}", shown.join(", "))
++        };
++        let mut data = make_code_action_data(EXTRACT_SUPERCLASS, uri, &params.range, serde_json::json!({"class": site.class_name}));
++        data["newName"] = suggested(&site.class_name).into();
++        out.push(CodeActionResponse::CodeAction(CodeAction {
++            title,
++            kind: Some(CodeActionKind::RefactorExtract),
++            data: Some(data),
++            ..CodeAction::default()
++        }));
++    }
++
++    pub(super) fn extract_superclass_edit(&self, data: &CodeActionData, content: &str, name: &str) -> Result<WorkspaceEdit, String> {
++        let uri = data.uri.as_str();
++        let site = with_parsed_program(content, "extract_superclass", |p, text| site_at(p, text, selection(text, data.range)))
++            .filter(|s| data.extra["class"].as_str() == Some(s.class_name.as_str()))
++            .ok_or(STALE)?;
++        let refuse = |why: String| Err(format!("no superclass was extracted: {why}"));
++        let suggestion = suggested(&site.class_name);
++        let name = if name.trim().is_empty() { suggestion.as_str() } else { name.trim() };
++        let letter = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
++        if !name.starts_with(letter) || !name.chars().all(|c| letter(c) || c.is_ascii_digit()) {
++            return refuse(format!("`{name}` is no name for a class"));
++        }
++        if let Some(why) = site.refusal.clone() {
++            return refuse(why);
++        }
++        self.declared_once(uri, site.name_start)?;
++        let ctx = self.file_context_at(uri, site.name_start as u32);
++        let class = self.class_at_offset(uri, site.name_start as u32);
++        let class = class.or_else(|| ctx.classes.iter().find(|c| c.name.as_str() == site.class_name).cloned()).ok_or(STALE)?;
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let space = ctx.namespace.as_deref().map(|n| format!("{n}\\")).unwrap_or_default();
++        let imported = ctx.use_map.keys().any(|alias| alias.eq_ignore_ascii_case(name));
++        if imported || loader(Fqn::new(&format!("{space}{name}"))).is_some() {
++            return refuse(format!("`{name}` is taken"));
++        }
++
++        self.can_leave(&site, &class, uri, content)?;
++        let selves = self.can_live_above(&site, &class, uri, content)?;
++
++        // The text of the new class.
++        let mut rewrites: Vec<(Span, &str)> = site.privates.iter().map(|&s| (s, "protected")).collect();
++        rewrites.extend(selves.iter().map(|&s| (s, site.class_name.as_str())));
++        rewrites.sort();
++        let written = |span: Span| {
++            let mut text = String::new();
++            let mut at = span.0;
++            for &((s, e), new) in rewrites.iter().filter(|(s, _)| within(span, *s)) {
++                text.push_str(&content[at..s]);
++                text.push_str(new);
++                at = e;
++            }
++            text + &content[at..span.1]
++        };
++        let class_line = content[..site.class.0].rfind('\n').map_or(0, |i| i + 1);
++        let indent = &content[class_line..site.class.0];
++        let indent = if indent.trim().is_empty() { indent } else { "" };
++        let mut body = String::new();
++        let mut last: Option<usize> = None;
++        for &span in &site.members {
++            let line = content[..span.0].rfind('\n').map_or(0, |i| i + 1);
++            let margin = &content[line..span.0];
++            match last.map(|last| &content[last..span.0]) {
++                Some(between) if between.trim().is_empty() => body.push_str(between),
++                between => {
++                    body.push_str(if between.is_some() { "\n\n" } else { "" });
++                    body.push_str(if margin.trim().is_empty() { margin } else { "    " });
++                }
++            }
++            body.push_str(&written(span));
++            last = Some(span.1);
++        }
++        let parent = &content[site.parent.0..site.parent.1];
++        let extends = if site.has_parent { format!(" extends {parent}") } else { String::new() };
++        let mut doc_edits: Vec<(Span, String)> = Vec::new();
++        let mut docblock = String::new();
++        if let Some(doc) = site.docblock {
++            let lines = extends_lines(content, doc);
++            let told: String = lines.iter().map(|&(s, e)| &content[s..e]).collect();
++            let declared = declared_in(&content[doc.0..doc.1]);
++            if let Some(word) = declared.iter().find(|w| names(&body, w) || names(&told, w)) {
++                return refuse(format!("it needs `{word}`, which the docblock of `{}` declares", site.class_name));
++            }
++            if !lines.is_empty() {
++                let level = |c: char| told.matches(c).count();
++                if level('<') != level('>') || level('{') != level('}') {
++                    return refuse("the `@extends` in its docblock goes over several lines".into());
++                }
++                let tags = told.lines().map(|l| l.trim_start_matches([' ', '\t', '/', '*']).trim_end().trim_end_matches("*/").trim_end());
++                let tags: String = tags.map(|t| format!("{indent} * {t}\n")).collect();
++                docblock = format!("{indent}/**\n{tags}{indent} */\n");
++                if lines.iter().any(|&(s, e)| content[s..e].contains("/*") || content[s..e].contains("*/")) {
++                    // A docblock of this one line.
++                    let next = content[doc.1..].find(|c: char| !c.is_whitespace()).map_or(doc.1, |i| doc.1 + i);
++                    doc_edits.push(((doc.0, next), String::new()));
++                } else {
++                    doc_edits.extend(lines.iter().map(|&s| (s, String::new())));
++                }
++            }
++        }
++        let word = if site.readonly { "abstract readonly class" } else { "abstract class" };
++        let inner = if body.is_empty() { String::new() } else { format!("{body}\n") };
++        let declaration = format!("{docblock}{indent}{word} {name}{extends}\n{indent}{{\n{inner}{indent}}}\n");
++
++        // What stays.
++        let mut edits = doc_edits;
++        let replacement = if site.has_parent { name.to_owned() } else { format!(" extends {name}") };
++        edits.push((site.parent, replacement));
++        let mut gone: Vec<Span> = Vec::new();
++        for &span in &site.members {
++            let (from, to) = super::pull_up_method::declaration_removal(content, span);
++            match gone.last_mut() {
++                Some(last) if from <= last.1 => last.1 = last.1.max(to),
++                _ => gone.push((from, to)),
++            }
++        }
++        edits.extend(gone.into_iter().map(|s| (s, String::new())));
++
++        let url = crate::util::parse_url(uri).ok_or(STALE)?;
++        let newline = |text: String| if content.contains("\r\n") { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text };
++        let text_edits = |edits: Vec<(Span, String)>| {
++            let mut edits: Vec<TextEdit> = edits
++                .into_iter()
++                .map(|((s, e), new_text)| TextEdit { range: byte_range_to_lsp_range(content, s, e), new_text })
++                .collect();
++            super::sort_edits_by_position(&mut edits);
++            edits
++        };
++        if !site.shared && self.autoloads_beside(uri, &site.class_name) {
++            let mut head = String::from("<?php\n\n");
++            for &(s, e) in &site.head {
++                head.push_str(&format!("{}\n\n", &content[s..e]));
++            }
++            if let Some(namespace) = site.namespace.as_ref().filter(|n| !n.is_empty()) {
++                head.push_str(&format!("namespace {namespace};\n\n"));
++            }
++            let used: Vec<&str> = site.uses.iter().map(|&(s, e)| &content[s..e]).filter(|u| imports_for(u, &declaration)).collect();
++            if !used.is_empty() {
++                head.push_str(&format!("{}\n\n", used.join("\n")));
++            }
++            let file = url.join(&format!("{name}.php")).map_err(|_| STALE)?;
++            if crate::util::uri_to_path(file.as_str()).is_some_and(|p| p.exists()) {
++                return refuse(format!("there is a file `{name}.php`"));
++            }
++            return Ok(super::create_file_edit(file, newline(head + &declaration), vec![(url, text_edits(edits))]));
++        }
++        edits.push(((class_line, class_line), newline(format!("{declaration}\n"))));
++        Ok(super::multi_file_edit([(url, text_edits(edits))].into()))
++    }
++
++    /// Whether Composer finds a class in a file of its name in the directory of `uri`.
++    fn autoloads_beside(&self, uri: &str, class: &str) -> bool {
++        let Some(path) = crate::util::uri_to_path(uri) else { return false };
++        let Some(root) = self.workspace.workspace_root.read().clone() else { return false };
++        path.file_stem().is_some_and(|s| s == class)
++            && crate::composer::psr4_mappings_for_path(&self.workspace.psr4_mappings.read(), &root, &path).next().is_some()
++    }
++
++    /// Whether what stays, and what extends the class, does the same without the members in it.
++    fn can_leave(&self, site: &Site, class: &ClassInfo, uri: &str, content: &str) -> Result<(), String> {
++        let refuse = |why: String| Err(format!("no superclass was extracted: {why}"));
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let has = |c: &ClassInfo, n: &Name| super::pull_up_method::push_down::has(c, &n.text, n.kind);
++        for (_, used) in used_traits_deep(&class.used_traits, &loader) {
++            if let Some(n) = site.names.iter().find(|n| has(&used, n)) {
++                return refuse(format!("{} would be the one of the trait `{}` then", shown(n), used.name));
++            }
++            let text = self.class_declaration_uri(&used.fqn()).and_then(|u| self.get_file_content(&u));
++            if let Some(n) = text.and_then(|t| site.names.iter().find(|n| by_parent(&t, n))) {
++                return refuse(format!("the trait `{}` reaches {} by `parent::`", used.name, shown(n)));
++            }
++        }
++        for interface in &class.interfaces {
++            let Some(interface) = self.find_or_load_class(interface) else { continue };
++            let up = supertypes(&interface, &loader).into_iter().map(|(_, c)| c);
++            for i in up.chain([interface.clone()]) {
++                if let Some(n) = site.names.iter().find(|n| n.kind == MemberRefKind::Constant && has(&i, n)) {
++                    return refuse(format!("{} overrides the one of `{}`", shown(n), i.name));
++                }
++            }
++        }
++        let own = class.fqn();
++        let below: Vec<ClassInfo> = {
++            let index = self.symbols.uri_classes_index.read();
++            let nameless = index.iter().flat_map(|(_, classes)| classes.iter()).filter(|c| {
++                c.name.starts_with("__anonymous") && c.parent_class.is_some_and(|p| p.trim_start_matches('\\').eq_ignore_ascii_case(&own))
++            });
++            nameless.map(|c| ClassInfo::clone(c)).collect()
++        };
++        let ctx = self.file_context(uri);
++        let resolved = self.resolved_class_loader(&ctx);
++        let named = self.find_implementors(crate::util::short_name(&own), &own, &resolved, true, false, false);
++        for c in named.iter().map(|c| &**c).chain(&below) {
++            if let Some(n) = site.names.iter().find(|n| n.private && has(c, n)) {
++                return refuse(format!("{} is private, and `{}` has one of its own", shown(n), c.name));
++            }
++        }
++        let stays = |at: usize| within(site.class, (at, at)) && !site.members.iter().any(|m| within(*m, (at, at)));
++        with_parsed_program(content, "extract_superclass", |p, text| {
++            let mut found: Option<String> = None;
++            walk_nodes(Node::Program(p), |node| {
++                let at = node.span().start.offset as usize;
++                let line = || text[..at].matches('\n').count() + 1;
++                match node {
++                    Node::StaticMethodCall(StaticMethodCall { class: Expression::Parent(_), .. })
++                    | Node::StaticPropertyAccess(StaticPropertyAccess { class: Expression::Parent(_), .. })
++                    | Node::ClassConstantAccess(ClassConstantAccess { class: Expression::Parent(_), .. })
++                    | Node::StaticMethodPartialApplication(StaticMethodPartialApplication { class: Expression::Parent(_), .. })
++                        if stays(at) =>
++                    {
++                        let span = bounds(node.span());
++                        if let Some(n) = site.names.iter().find(|n| by_parent(&text[span.0..span.1], n)) {
++                            found.get_or_insert_with(|| format!("line {} reaches the {} of the parent class", line(), shown(n)));
++                        }
++                    }
++                    Node::Assignment(a) if stays(at) => walk_nodes(Node::Expression(a.lhs), |node| {
++                        if let Node::PropertyAccess(PropertyAccess { property: ClassLikeMemberSelector::Identifier(id), .. }) = node
++                            && let Some(n) = site.names.iter().find(|n| n.own_write && n.text == bytes_to_str(id.value))
++                        {
++                            found.get_or_insert_with(|| {
++                                format!("line {} writes {}, which only the class that declares it can; select that too", line(), shown(n))
++                            });
++                        }
++                        true
++                    }),
++                    _ => {}
++                }
++                true
++            });
++            found
++        })
++        .map_or(Ok(()), refuse)
++    }
++
++    /// Whether what moves has all it uses in the new class. The `self`s that have to become the name
++    /// of the class.
++    fn can_live_above(&self, site: &Site, class: &ClassInfo, uri: &str, content: &str) -> Result<Vec<Span>, String> {
++        let refuse = |why: String| Err(format!("no superclass was extracted: {why}"));
++        let resolve = |c: &ClassInfo| {
++            let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++            crate::virtual_members::resolve_class_fully_maybe_cached(c, &loader, Some(&self.resolved_class_cache))
++        };
++        let parent = class.parent_class.and_then(|p| self.find_or_load_class(&p)).map(|p| resolve(&p));
++        let seen = |c: &ClassInfo, name: &str, kind: MemberRefKind| match kind {
++            MemberRefKind::Method => c.get_method_ci(name).map(|m| m.visibility),
++            MemberRefKind::Property => c.get_property(name).map(|m| m.visibility),
++            _ => c.get_constant(name).map(|m| m.visibility),
++        };
++        let goes = |name: &str, kind: MemberRefKind| {
++            site.names.iter().any(|n| n.kind == kind && (n.text == name || kind == MemberRefKind::Method && n.text.eq_ignore_ascii_case(name)))
++        };
++        let moves = |span: Span| site.members.iter().any(|m| within(*m, span)) && !site.anonymous.iter().any(|a| within(*a, span));
++        let map = self.symbol_map_for(uri).ok_or(STALE)?;
++        let source = map.source(content).ok_or(STALE)?;
++        let ctx = self.file_context_at(uri, site.name_start as u32);
++        let own = class.fqn();
++        let whole = resolve(class);
++        let mut member_selves: HashSet<usize> = HashSet::new();
++        for span in map.spans.iter() {
++            let (start, end) = (span.start as usize, span.end as usize);
++            if !site.members.iter().any(|m| within(*m, (start, end))) {
++                continue;
++            }
++            let SymbolKind::MemberAccess { subject_text, member_name, is_static, .. } = &span.kind else { continue };
++            let Some(kind) = MemberRefKind::of_access(span) else { continue };
++            if kind == MemberRefKind::Constant && member_name.eq_ignore_ascii_case("class") {
++                continue;
++            }
++            let subject = subject_text.as_str(source);
++            let word = subject.to_ascii_lowercase();
++            let line = content[..start].matches('\n').count() + 1;
++            let what = Name { text: member_name.to_string(), kind, private: false, own_write: false };
++            if moves((start, end)) && ["$this", "self", "static"].contains(&word.as_str()) {
++                if word == "self" {
++                    let at = content[..start].rfind("::").map_or(start, |i| content[..i].trim_end().len().saturating_sub(4));
++                    member_selves.insert(at);
++                }
++                if goes(member_name, kind) || parent.as_ref().and_then(|p| seen(p, member_name, kind)).is_some_and(|v| v != Visibility::Private) {
++                    continue;
++                }
++                let own = super::pull_up_method::push_down::has(class, member_name, kind);
++                let advice = if own { ", which would stay; select it too" } else { ", which the new class would not have" };
++                return refuse(format!("line {line} uses {}{advice}", shown(&what)));
++            }
++            if word == "parent" || goes(member_name, kind) {
++                continue;
++            }
++            // Of another object, a hidden member of this class can't be reached from above it.
++            let hidden = seen(&whole, member_name, kind).is_some_and(|v| v != Visibility::Public)
++                && parent.as_ref().and_then(|p| seen(p, member_name, kind)).is_none();
++            if hidden {
++                let on = self.resolve_subject_to_fqns(subject, *is_static, &ctx, span.start, content);
++                if on.is_empty() || on.iter().any(|f| f.trim_start_matches('\\').eq_ignore_ascii_case(&own)) {
++                    return refuse(format!("line {line} uses {}, which only `{}` can", shown(&what), site.class_name));
++                }
++            }
++        }
++
++        // Names worked out at run time, in code or in strings.
++        let left = |v: Visibility, name: &str, kind| v == Visibility::Private && !goes(name, kind);
++        let methods: Vec<&str> = class.methods.iter().filter(|m| left(m.visibility, &m.name, MemberRefKind::Method)).map(|m| m.name.as_str()).collect();
++        let private = !methods.is_empty() || class.properties.iter().any(|p| left(p.visibility, &p.name, MemberRefKind::Property));
++        let problem = with_parsed_program(content, "extract_superclass", |p, text| {
++            let mut found: Option<String> = None;
++            walk_nodes(Node::Program(p), |node| {
++                let span = bounds(node.span());
++                if !moves(span) {
++                    return true;
++                }
++                let line = || text[..span.0].matches('\n').count() + 1;
++                match node {
++                    Node::ClassLikeMemberSelector(s) if private && !matches!(s, ClassLikeMemberSelector::Identifier(_)) => {
++                        found.get_or_insert_with(|| format!("line {} uses a member by a computed name, which may be a private one that stays", line()));
++                    }
++                    Node::LiteralString(s) => {
++                        let value = text[bounds(s.span).0..bounds(s.span).1].trim_matches(['\'', '"']);
++                        if methods.iter().any(|m| m.eq_ignore_ascii_case(value)) {
++                            found.get_or_insert_with(|| format!("line {} may call `{value}()`, which is private and stays", line()));
++                        }
++                    }
++                    Node::Method(m) => {
++                        let attributes = m.attribute_lists.iter().map(|a| bounds(a.span())).map(|(s, e)| &text[s..e]);
++                        let overrides = attributes.into_iter().any(|a| names(a, "Override"));
++                        let name = bytes_to_str(m.name.value);
++                        if overrides && parent.as_ref().is_none_or(|p| seen(p, name, MemberRefKind::Method).is_none()) {
++                            found.get_or_insert_with(|| format!("`#[Override]` on `{name}()` is about an interface, which the new class has not"));
++                        }
++                    }
++                    _ => {}
++                }
++                true
++            });
++            found
++        });
++        if let Some(why) = problem {
++            return refuse(why);
++        }
++        let selves = map.spans.iter().filter(|s| matches!(s.kind, SymbolKind::SelfStaticParent(SelfStaticParentKind::Self_)));
++        let selves = selves.map(|s| (s.start as usize, s.end as usize));
++        let is_self = |&(s, e): &Span| moves((s, e)) && !member_selves.contains(&s) && content[s..e].eq_ignore_ascii_case("self");
++        let mut selves: Vec<Span> = selves.filter(is_self).collect();
++        selves.sort_unstable();
++        selves.dedup();
++        Ok(selves)
++    }
++}
++
++/// The bytes selected, without the white space around them.
++fn selection(content: &str, range: Range) -> Span {
++    let start = position_to_byte_offset(content, range.start);
++    let end = position_to_byte_offset(content, range.end).max(start);
++    let text = &content[start..end];
++    let from = start + (text.len() - text.trim_start().len());
++    if text.trim().is_empty() { (start, start) } else { (from, start + text.trim_end().len()) }
++}
++
++fn suggested(class: &str) -> String {
++    match class.strip_prefix("Abstract") {
++        Some(rest) if !rest.is_empty() => format!("Base{rest}"),
++        _ => format!("Abstract{class}"),
++    }
++}
++
++fn shown(name: &Name) -> String {
++    match name.kind {
++        MemberRefKind::Method => format!("`{}()`", name.text),
++        MemberRefKind::Property => format!("`${}`", name.text),
++        _ => format!("`{}`", name.text),
++    }
++}
++
++/// Whether `text` reaches the member by `parent::`.
++fn by_parent(text: &str, name: &Name) -> bool {
++    let lower = text.to_ascii_lowercase();
++    let member = name.text.to_ascii_lowercase();
++    lower.match_indices("parent").any(|(i, word)| {
++        let Some(rest) = lower[i + word.len()..].trim_start().strip_prefix("::") else { return false };
++        let rest = rest.trim_start();
++        let rest = if name.kind == MemberRefKind::Property { rest.strip_prefix('$') } else { Some(rest) };
++        rest.and_then(|r| r.strip_prefix(member.as_str())).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
++    })
++}
++
++/// Whether the `use` statement imports a name that `text` writes.
++fn imports_for(statement: &str, text: &str) -> bool {
++    let list = statement.split_once('{').map_or(statement, |(_, l)| l).trim_end_matches([';', '}', ' ', '\n', '\r', ',']);
++    list.split(',').any(|item| {
++        let last = item.split_whitespace().next_back().unwrap_or("");
++        let alias = last.rsplit('\\').next().unwrap_or("");
++        !alias.is_empty() && names(&text.to_ascii_lowercase(), &alias.to_ascii_lowercase())
++    })
++}
 diff --git a/src/code_actions/extract_variable.rs b/src/code_actions/extract_variable.rs
 index cacba44..aaf4d45 100644
 --- a/src/code_actions/extract_variable.rs
@@ -4607,7 +5318,7 @@ index 0000000..aa213fb
 +    }
 +}
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..e943f10 100644
+index a8787d0..6ba5d88 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
 @@ -126,6 +126,8 @@ mod convert_to_closure;
@@ -4619,7 +5330,15 @@ index a8787d0..e943f10 100644
  mod create_test;
  pub(crate) mod cursor_context;
  mod data_provider_fixes;
-@@ -151,9 +153,12 @@ pub(crate) mod naming;
+@@ -133,6 +135,7 @@ pub(crate) mod explicit_nullable;
+ mod extract_constant;
+ mod extract_function;
+ mod extract_interface;
++mod extract_superclass;
+ mod extract_variable;
+ mod fix_class_case;
+ mod fix_class_name;
+@@ -151,9 +154,12 @@ pub(crate) mod naming;
  mod parent_call_fixes;
  pub(crate) mod phpstan;
  mod promote_constructor_param;
@@ -4633,7 +5352,7 @@ index a8787d0..e943f10 100644
  mod remove_unused_member;
  mod replace_deprecated;
 diff --git a/src/code_actions/pull_up_method.rs b/src/code_actions/pull_up_method.rs
-index 2447f1f..993504a 100644
+index 2447f1f..0a257d0 100644
 --- a/src/code_actions/pull_up_method.rs
 +++ b/src/code_actions/pull_up_method.rs
 @@ -20,6 +20,9 @@
@@ -4895,6 +5614,15 @@ index 2447f1f..993504a 100644
      });
  }
  
+@@ -962,7 +1034,7 @@ fn render(
+ 
+ /// The bytes to delete to remove a member declaration spanning `span`,
+ /// with the blank line that separates it from its neighbours.
+-fn declaration_removal(text: &str, (start, end): Span) -> Span {
++pub(super) fn declaration_removal(text: &str, (start, end): Span) -> Span {
+     let line_start = text[..start].rfind('\n').map_or(0, |nl| nl + 1);
+     let mut from = if text[line_start..start].trim().is_empty() {
+         line_start
 diff --git a/src/code_actions/pull_up_method/move_member.rs b/src/code_actions/pull_up_method/move_member.rs
 new file mode 100644
 index 0000000..e49146d
@@ -5683,7 +6411,7 @@ index 0000000..e49146d
 +}
 diff --git a/src/code_actions/pull_up_method/push_down.rs b/src/code_actions/pull_up_method/push_down.rs
 new file mode 100644
-index 0000000..d9e6bfb
+index 0000000..817f72e
 --- /dev/null
 +++ b/src/code_actions/pull_up_method/push_down.rs
 @@ -0,0 +1,329 @@
@@ -5777,7 +6505,7 @@ index 0000000..d9e6bfb
 +    })
 +}
 +
-+pub(super) fn has(class: &ClassInfo, name: &str, kind: MemberRefKind) -> bool {
++pub(in crate::code_actions) fn has(class: &ClassInfo, name: &str, kind: MemberRefKind) -> bool {
 +    match kind {
 +        MemberRefKind::Method => class.methods.iter().any(|m| m.name.eq_ignore_ascii_case(name) && !m.is_virtual),
 +        MemberRefKind::Property => class.properties.iter().any(|p| p.name == name && !p.is_virtual),
@@ -6549,10 +7277,10 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..e4d817d
+index 0000000..6c812b1
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,810 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -6698,6 +7426,9 @@ index 0000000..e4d817d
 +                } else {
 +                    self.extract_named(&data, &content, name)
 +                })
++            }
++            super::extract_superclass::EXTRACT_SUPERCLASS => {
++                Some(self.extract_superclass_edit(&data, &content, raw["newName"].as_str().unwrap_or("")))
 +            }
 +            super::encapsulate::ENCAPSULATE => Some(self.encapsulate_edit(&data, &content)),
 +            super::make_static::MAKE_STATIC => Some(self.make_static_edit(&data, &content)),
@@ -7360,6 +8091,166 @@ index 0000000..e4d817d
 +    }
 +    count == 1
 +}
+diff --git a/src/completion/expected_values.rs b/src/completion/expected_values.rs
+index efb65d4..66e4de9 100644
+--- a/src/completion/expected_values.rs
++++ b/src/completion/expected_values.rs
+@@ -17,10 +17,14 @@ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+ use crate::class_lookup::Fqn;
++use crate::completion::match_arms::detect_match_arm;
+ use crate::completion::named_args::NamedArgContext;
+ use crate::completion::source::string_call::StringCallContext;
+ use crate::completion::use_edit::{build_use_edit, short_name_needs_import};
+ use crate::php_type::{PhpType, TypeKind};
++use crate::text_scan::{
++    ScanStep, find_matching_backward, scan_ident_backward, scan_top_level_backward,
++};
+ use crate::types::{
+     ClassLikeKind, ExpectedValues, ExpectedValuesSource, FileContext, ParameterInfo, Visibility,
+ };
+@@ -137,6 +141,40 @@ pub(crate) fn target_parameter<'p>(
+     }
+ }
+ 
++/// The expression that ends in a call and whose value the word at `cursor` is
++/// compared with, the values it is compared with already, and whether the word
++/// follows a `\`.
++fn compared_call(content: &str, cursor: usize) -> Option<(&str, Vec<&str>, bool)> {
++    if let Some(arm) = detect_match_arm(content, cursor) {
++        return Some((arm.subject, arm.conditions, arm.after_backslash));
++    }
++    let bytes = content.as_bytes();
++    let start = scan_ident_backward(bytes, cursor.min(bytes.len()));
++    let mut before = content.get(..start)?;
++    let after_backslash = before.ends_with('\\');
++    if after_backslash {
++        before = &before[..before.len() - 1];
++    }
++    let before = before.trim_end();
++    for operator in ["===", "!==", "==", "!="] {
++        if let Some(left) = before.strip_suffix(operator) {
++            return Some((left.trim_end(), Vec::new(), after_backslash));
++        }
++    }
++    let ahead = before.strip_suffix("case").filter(|a| !a.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$'))?;
++    let brace = scan_top_level_backward(ahead.as_bytes(), |bytes, i| match bytes[i] {
++        b'{' => ScanStep::Stop,
++        _ => ScanStep::Skip(1),
++    })?;
++    let head = content[..brace].trim_end();
++    let close = head.strip_suffix(')')?.len();
++    let open = find_matching_backward(content, close, b'(', b')')?;
++    let is_switch = content[..open].trim_end().to_ascii_lowercase().ends_with("switch");
++    let known = content[brace + 1..ahead.len()].split("case ").skip(1);
++    let known = known.filter_map(|c| Some(c.replace("::", "\0\0").split(':').next()?.len()).map(|n| c[..n].trim()));
++    is_switch.then(|| (content[open + 1..close].trim(), known.collect(), after_backslash))
++}
++
+ /// Whether `value` (as [`ExpectedValuesSource::Listed`] spells it) names a
+ /// constant rather than being a literal.
+ fn is_constant_name(value: &str) -> bool {
+@@ -419,6 +457,18 @@ impl Backend {
+         } else {
+             "Expected value"
+         };
++        self.listed_value_items(expected, &combined, ctx, after_backslash, detail)
++    }
++
++    /// An item for each value of `expected` but those `combined` has.
++    fn listed_value_items(
++        &self,
++        expected: &ExpectedValues,
++        combined: &[&str],
++        ctx: &FileContext,
++        after_backslash: bool,
++        detail: &str,
++    ) -> Vec<CompletionItem> {
+         self.expected_value_texts(expected, ctx)
+             .into_iter()
+             .filter(|value| !combined.contains(&value.as_str()))
+@@ -450,6 +500,46 @@ impl Backend {
+             .collect()
+     }
+ 
++    /// Completion items for what the result of a call is compared with:
++    /// after `=== `, in an arm of a `match` and after `case`, when
++    /// `.phpstorm.meta.php` lists the values the call gives.
++    pub(crate) fn expected_return_items(&self, site: &ValueSite<'_>) -> Vec<CompletionItem> {
++        if !self.has_phpstorm_meta() {
++            return Vec::new();
++        }
++        let cursor = crate::text_position::position_to_byte_offset(site.content, site.position);
++        let Some((call, combined, after_backslash)) = compared_call(site.content, cursor) else {
++            return Vec::new();
++        };
++        let Some(open) = call
++            .strip_suffix(')')
++            .and_then(|c| find_matching_backward(call, c.len(), b'(', b')'))
++        else {
++            return Vec::new();
++        };
++        let chars: Vec<char> = call.chars().collect();
++        let open = call[..open].chars().count();
++        let Some(called) = crate::completion::named_args::extract_call_expression(&chars, open)
++        else {
++            return Vec::new();
++        };
++        let find = |content: &str, ctx: &FileContext| {
++            self.resolve_callable_target(&called, content, site.position, ctx)
++                .and_then(|target| target.expected_returns)
++        };
++        let expected = find(site.content, site.ctx).or_else(|| {
++            // What is being typed may not parse yet.
++            let patched = Self::patch_content_at_cursor(site.content, site.position);
++            let reparsed = self.reparse_file(&patched);
++            let ctx = (!reparsed.is_empty()).then(|| self.with_reparsed_file(site.ctx, reparsed))?;
++            find(&patched, &ctx)
++        });
++        let Some(expected) = expected else {
++            return Vec::new();
++        };
++        self.listed_value_items(&expected, &combined, site.ctx, after_backslash, "Expected result")
++    }
++
+     /// Completion of the string values the parameter a string argument
+     /// fills expects, inside the quotes.
+     pub(crate) fn expected_string_value_completion(
+diff --git a/src/completion/handler/mod.rs b/src/completion/handler/mod.rs
+index cb0dfa3..40ec95a 100644
+--- a/src/completion/handler/mod.rs
++++ b/src/completion/handler/mod.rs
+@@ -569,12 +569,14 @@ impl Backend {
+             return None;
+         }
+ 
+-        named_arg_items.extend(self.match_arm_items(&ValueSite {
++        let site = ValueSite {
+             uri,
+             content,
+             position,
+             ctx,
+-        }));
++        };
++        named_arg_items.extend(self.match_arm_items(&site));
++        named_arg_items.extend(self.expected_return_items(&site));
+ 
+         // ── Smart catch clause completion ───────────────────────
+         if let Some(response) = self.try_catch_completion(content, position, ctx, uri) {
+diff --git a/src/completion/handler/patching.rs b/src/completion/handler/patching.rs
+index c8b9399..f182dbf 100644
+--- a/src/completion/handler/patching.rs
++++ b/src/completion/handler/patching.rs
+@@ -54,7 +54,7 @@ impl Backend {
+     /// (e.g. `$this->greet(|` where the closing `)` hasn't been typed
+     /// yet).  Closing the call expression lets the parser recover the
+     /// surrounding class/function structure.
+-    pub(super) fn patch_content_at_cursor(content: &str, position: Position) -> String {
++    pub(crate) fn patch_content_at_cursor(content: &str, position: Position) -> String {
+         let line_idx = position.line as usize;
+         let mut result = String::with_capacity(content.len() + 2);
+ 
 diff --git a/src/definition/type_definition.rs b/src/definition/type_definition.rs
 index a4a155e..86e6e21 100644
 --- a/src/definition/type_definition.rs
@@ -7832,6 +8723,63 @@ index 6801bd7..a69dcfa 100644
      /// The editor buffer this state was parsed from, for an open file whose
      /// parse read the buffer that was current then.
      ///
+diff --git a/src/hover/formatting.rs b/src/hover/formatting.rs
+index 964f376..5755044 100644
+--- a/src/hover/formatting.rs
++++ b/src/hover/formatting.rs
+@@ -242,6 +242,7 @@ pub(super) fn build_param_return_section(
+     effective_return: Option<&PhpType>,
+     native_return: Option<&PhpType>,
+     return_description: Option<&str>,
++    expected_returns: Option<&ExpectedValues>,
+     is_inferred_return: bool,
+ ) -> Option<String> {
+     let mut entries = Vec::new();
+@@ -299,6 +300,12 @@ pub(super) fn build_param_return_section(
+         entries.push(entry);
+     }
+ 
++    if let Some(ExpectedValuesSource::Listed(values)) = expected_returns.map(|e| &e.source) {
++        let all: Vec<String> = values.iter().map(|v| format!("`{v}`")).collect();
++        let how = if expected_returns.is_some_and(|e| e.is_flags) { "flags of" } else { "one of" };
++        entries.push(format!("**returns** {how} {}", all.join(", ")));
++    }
++
+     if entries.is_empty() {
+         None
+     } else {
+@@ -427,6 +434,7 @@ pub(crate) fn function_markdown(
+         func.return_type.as_ref(),
+         func.native_return_type.as_ref(),
+         func.return_description.as_deref(),
++        func.expected_returns.as_deref(),
+         is_inferred_return,
+     ) {
+         lines.push(section);
+diff --git a/src/hover/member.rs b/src/hover/member.rs
+index 5a879f9..6919173 100644
+--- a/src/hover/member.rs
++++ b/src/hover/member.rs
+@@ -825,6 +825,7 @@ impl Backend {
+             effective_return,
+             method.native_return_type.as_ref(),
+             method.return_description(),
++            method.expected_returns().map(|e| &**e),
+             show_inferred,
+         ) {
+             lines.push(section);
+diff --git a/src/hover/tests.rs b/src/hover/tests.rs
+index 3d7d342..f0a4624 100644
+--- a/src/hover/tests.rs
++++ b/src/hover/tests.rs
+@@ -595,6 +595,7 @@ fn param_return_section_places_descriptions_by_layout() {
+             Some(effective),
+             Some(&string),
+             description,
++            None,
+             false,
+         )
+     };
 diff --git a/src/indexing/dormant.rs b/src/indexing/dormant.rs
 index 137a642..005ab89 100644
 --- a/src/indexing/dormant.rs
@@ -8367,7 +9315,7 @@ index 32159fa..94991b8 100644
      /// re-parsed, leaving the rest of each state as it was.
      pub(crate) fn publish_symbol_maps(
 diff --git a/src/parser/classes/methods.rs b/src/parser/classes/methods.rs
-index 8bf7bde..119ff98 100644
+index 8bf7bde..c92c8c9 100644
 --- a/src/parser/classes/methods.rs
 +++ b/src/parser/classes/methods.rs
 @@ -154,7 +154,8 @@ pub(super) fn extract_method<'a>(
@@ -8380,6 +9328,26 @@ index 8bf7bde..119ff98 100644
          name_offset: method.name.span.start.offset,
          parameters: parameters.into(),
          native_return_type,
+@@ -182,6 +183,7 @@ pub(super) fn extract_method<'a>(
+         extras: MethodExtras {
+             has_attribute_setter,
+             relation_has_default,
++            expected_returns: None,
+             return_description: info.and_then(docblock::extract_return_description_from_info),
+             links: info
+                 .map(docblock::extract_link_urls_from_info)
+diff --git a/src/parser/functions.rs b/src/parser/functions.rs
+index b68c653..d733232 100644
+--- a/src/parser/functions.rs
++++ b/src/parser/functions.rs
+@@ -304,6 +304,7 @@ impl Backend {
+                             return_type,
+                             description,
+                             return_description,
++                            expected_returns: None,
+                             links: link_urls,
+                             see_refs,
+                             namespace: current_namespace.clone(),
 diff --git a/src/parser/index_update.rs b/src/parser/index_update.rs
 index 6055ceb..19cef99 100644
 --- a/src/parser/index_update.rs
@@ -8429,10 +9397,10 @@ index 8583cb7..73f751c 100644
          && digits.bytes().all(|b| b.is_ascii_digit())
 diff --git a/src/phpstorm_meta.rs b/src/phpstorm_meta.rs
 new file mode 100644
-index 0000000..2aee44b
+index 0000000..392a142
 --- /dev/null
 +++ b/src/phpstorm_meta.rs
-@@ -0,0 +1,779 @@
+@@ -0,0 +1,810 @@
 +//! `.phpstorm.meta.php`: what a library or a project says about its
 +//! functions in the form PhpStorm reads.
 +//!
@@ -8447,6 +9415,8 @@ index 0000000..2aee44b
 +//!   argument, or of its elements.
 +//! - `expectedArguments(\A::m(), 1, 'x', \A::B)`: the values an argument
 +//!   takes, `registerArgumentsSet('name', …)` naming a list of them.
++//! - `expectedReturnValues(\A::m(), \A::B, \A::C)`: the values it gives, for
++//!   hover and for completion of what its result is compared with.
 +//! - `exitPoint(\A::stop())`: the call does not come back.
 +//!
 +//! Each becomes what a docblock says in its own words: a conditional
@@ -8500,6 +9470,7 @@ index 0000000..2aee44b
 +struct Facts {
 +    returns: Option<(usize, Returns)>,
 +    expected: Vec<(usize, Arc<ExpectedValues>)>,
++    expected_returns: Option<Arc<ExpectedValues>>,
 +    exits: bool,
 +}
 +
@@ -8526,6 +9497,10 @@ index 0000000..2aee44b
 +                .parent()
 +                .and_then(Path::file_name)
 +                .is_some_and(|name| name == FILE_NAME)
++    }
++
++    pub(crate) fn has_phpstorm_meta(&self) -> bool {
++        self.phpstorm_meta.any.load(Ordering::Acquire)
 +    }
 +
 +    /// Read the files again.  The packages come first, so that what the
@@ -8615,6 +9590,7 @@ index 0000000..2aee44b
 +            return;
 +        };
 +        facts.expect_values(function.parameters.make_mut());
++        function.expected_returns = facts.expected_returns.clone();
 +        if facts.exits {
 +            function.return_type = Some(PhpType::never());
 +        } else if function.conditional_return.is_none() && function.template_params.is_empty() {
@@ -8678,6 +9654,9 @@ index 0000000..2aee44b
 +impl Facts {
 +    fn apply_to_method(&self, method: &mut MethodInfo) {
 +        self.expect_values(method.parameters.make_mut());
++        if self.expected_returns.is_some() {
++            method.extras_mut().expected_returns = self.expected_returns.clone();
++        }
 +        if self.exits {
 +            method.return_type = Some(PhpType::never());
 +            return;
@@ -8964,22 +9943,7 @@ index 0000000..2aee44b
 +                else {
 +                    return;
 +                };
-+                let mut is_flags = false;
-+                let mut values: Vec<String> = Vec::new();
-+                for value in &list[2..] {
-+                    if let Expression::Call(Call::Function(set)) = value
-+                        && called(set) == Some("argumentsSet")
-+                    {
-+                        let name = arguments(&set.argument_list)
-+                            .first()
-+                            .and_then(|name| self.string(name));
-+                        if let Some(set) = name.and_then(|name| self.sets.get(&name)) {
-+                            values.extend(set.iter().cloned());
-+                        }
-+                        continue;
-+                    }
-+                    is_flags |= self.flags(value, &mut values);
-+                }
++                let (is_flags, values) = self.values(&list[2..]);
 +                if !values.is_empty() {
 +                    let expected = &mut self.told.facts(target).expected;
 +                    if expected.iter().all(|(known, _)| *known != position) {
@@ -8993,6 +9957,19 @@ index 0000000..2aee44b
 +                    }
 +                }
 +            }
++            Some("expectedReturnValues") => {
++                let Some((target, _)) = self.target(first) else {
++                    return;
++                };
++                let (is_flags, values) = self.values(&list[1..]);
++                let facts = self.told.facts(target);
++                if !values.is_empty() && facts.expected_returns.is_none() {
++                    facts.expected_returns = Some(Arc::new(ExpectedValues {
++                        is_flags,
++                        source: ExpectedValuesSource::Listed(values),
++                    }));
++                }
++            }
 +            // `exitPoint(\f('x'))` is about that one value: it says nothing
 +            // about the others, and there is no type for it.
 +            Some("exitPoint") => {
@@ -9004,6 +9981,28 @@ index 0000000..2aee44b
 +            }
 +            _ => {}
 +        }
++    }
++
++    /// A list of values, `argumentsSet('name')` standing for those of that
++    /// name; whether they are flags to combine.
++    fn values(&self, list: &[&Expression<'_>]) -> (bool, Vec<String>) {
++        let mut is_flags = false;
++        let mut values: Vec<String> = Vec::new();
++        for value in list {
++            if let Expression::Call(Call::Function(set)) = value
++                && called(set) == Some("argumentsSet")
++            {
++                let name = arguments(&set.argument_list)
++                    .first()
++                    .and_then(|name| self.string(name));
++                if let Some(set) = name.and_then(|name| self.sets.get(&name)) {
++                    values.extend(set.iter().cloned());
++                }
++                continue;
++            }
++            is_flags |= self.flags(value, &mut values);
++        }
++        (is_flags, values)
 +    }
 +
 +    /// Adds the values of `A | B`; whether it was such a combination.
@@ -9214,10 +10213,10 @@ index 0000000..2aee44b
 +mod tests;
 diff --git a/src/phpstorm_meta_tests.rs b/src/phpstorm_meta_tests.rs
 new file mode 100644
-index 0000000..5849fd9
+index 0000000..04a452b
 --- /dev/null
 +++ b/src/phpstorm_meta_tests.rs
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,109 @@
 +use super::*;
 +
 +fn told(body: &str) -> Told {
@@ -9310,6 +10309,22 @@ index 0000000..5849fd9
 +    let mut told = Told::default();
 +    told.read(r"<?php namespace App; override(\A::make(0), type(0));");
 +    assert!(told.methods.is_empty());
++}
++
++#[test]
++fn return_values_sets_and_flags() {
++    let told = told(
++        r"registerArgumentsSet('s', \A::B, 2);
++          expectedReturnValues(\A::m(), argumentsSet('s'), 'x');
++          expectedReturnValues(\f(), \A::B | \A::C);",
++    );
++    let method = told.methods["a"]["m"].expected_returns.as_ref().unwrap();
++    assert!(!method.is_flags);
++    assert_eq!(
++        method.source,
++        ExpectedValuesSource::Listed(vec!["\\A::B".into(), "2".into(), "'x'".into()])
++    );
++    assert!(told.functions["f"].expected_returns.as_ref().unwrap().is_flags);
 +}
 diff --git a/src/references/mod.rs b/src/references/mod.rs
 index 9550f46..80ceb57 100644
@@ -11768,6 +12783,50 @@ index 181425f..20580b6 100644
          .flat_map(|(_, classes)| classes.iter())
          .map(|class| (class.fqn().to_string(), class.as_ref()));
      toposort_classes(iter)
+diff --git a/src/type_engine/call_resolution/callable_target.rs b/src/type_engine/call_resolution/callable_target.rs
+index 10bd865..69abb04 100644
+--- a/src/type_engine/call_resolution/callable_target.rs
++++ b/src/type_engine/call_resolution/callable_target.rs
+@@ -323,6 +323,7 @@ impl Backend {
+             let target = ResolvedCallableTarget {
+                 parameters: result_method.parameters.clone(),
+                 return_type: result_method.return_type.clone(),
++                expected_returns: result_method.expected_returns().cloned(),
+                 reads_func_args: result_method.reads_func_args,
+                 binds_named_args: !m.is_virtual,
+                 no_discard: result_method.is_no_discard,
+@@ -363,6 +364,7 @@ impl Backend {
+             let target = ResolvedCallableTarget {
+                 parameters: m.parameters.clone(),
+                 return_type: m.return_type.clone(),
++                expected_returns: m.expected_returns().cloned(),
+                 reads_func_args: m.reads_func_args,
+                 binds_named_args: !m.is_virtual,
+                 no_discard: m.is_no_discard,
+@@ -494,6 +496,7 @@ impl Backend {
+         Some(ResolvedCallableTarget {
+             parameters: result_method.parameters.clone(),
+             return_type: result_method.return_type.clone(),
++            expected_returns: result_method.expected_returns().cloned(),
+             reads_func_args: result_method.reads_func_args,
+             binds_named_args: !m.is_virtual,
+             no_discard: result_method.is_no_discard,
+@@ -512,6 +515,7 @@ impl Backend {
+         ResolvedCallableTarget {
+             parameters: func.parameters.clone(),
+             return_type: func.return_type.clone(),
++            expected_returns: func.expected_returns.clone(),
+             reads_func_args: func.reads_func_args,
+             binds_named_args: !func.from_unbundled_extension,
+             no_discard: func.is_no_discard,
+@@ -563,6 +567,7 @@ impl Backend {
+                 return ResolvedCallableTarget {
+                     parameters: parameters.into(),
+                     return_type: func.return_type.clone(),
++                    expected_returns: func.expected_returns.clone(),
+                     reads_func_args: func.reads_func_args,
+                     binds_named_args: !func.from_unbundled_extension,
+                     no_discard: func.is_no_discard,
 diff --git a/src/type_engine/call_resolution/mod.rs b/src/type_engine/call_resolution/mod.rs
 index 01adbed..60db9fd 100644
 --- a/src/type_engine/call_resolution/mod.rs
@@ -12836,6 +13895,18 @@ index 1fa3cfc..7537513 100644
          }
      }
  
+diff --git a/src/type_engine/variable/resolution_tests.rs b/src/type_engine/variable/resolution_tests.rs
+index 1f053d3..e1a2664 100644
+--- a/src/type_engine/variable/resolution_tests.rs
++++ b/src/type_engine/variable/resolution_tests.rs
+@@ -2483,6 +2483,7 @@ fn stub_function_info(name: &str, return_type: Option<PhpType>) -> crate::types:
+         native_return_type: None,
+         description: None,
+         return_description: None,
++        expected_returns: None,
+         links: Vec::new(),
+         see_refs: Vec::new(),
+         namespace: None,
 diff --git a/src/type_engine/variable/rhs_resolution/array_access.rs b/src/type_engine/variable/rhs_resolution/array_access.rs
 index 17fb2f0..0f4eac8 100644
 --- a/src/type_engine/variable/rhs_resolution/array_access.rs
@@ -12955,6 +14026,61 @@ index 528eddf..037be14 100644
  };
  pub(crate) use assignment_value::{
      assignment_value, coalesce_assign_value, compound_assignment_result,
+diff --git a/src/types/function.rs b/src/types/function.rs
+index 6e9d745..da96d98 100644
+--- a/src/types/function.rs
++++ b/src/types/function.rs
+@@ -30,6 +30,8 @@ pub(crate) struct ResolvedCallableTarget {
+     /// the argument-count diagnostic must not flag extra arguments, while
+     /// signature help still shows the (empty) signature.
+     pub accepts_any_args: bool,
++    /// The values it is expected to return, from `.phpstorm.meta.php`.
++    pub expected_returns: Option<std::sync::Arc<super::ExpectedValues>>,
+     /// Whether the body calls `func_get_args()` (or a sibling), so the
+     /// callable accepts arguments beyond its declared parameters.
+     pub reads_func_args: bool,
+@@ -132,6 +134,8 @@ pub struct FunctionInfo {
+     /// `Some("The active users")`.  `None` when no description text
+     /// follows the type in the `@return` tag.
+     pub return_description: Option<String>,
++    /// The values the call is expected to give, from `.phpstorm.meta.php`.
++    pub expected_returns: Option<std::sync::Arc<super::ExpectedValues>>,
+     /// URLs from `@link` and `@see` tags in the docblock.
+     ///
+     /// For `@link https://php.net/...` and `@see https://example.com/`,
+diff --git a/src/types/method.rs b/src/types/method.rs
+index faed847..0e1aba1 100644
+--- a/src/types/method.rs
++++ b/src/types/method.rs
+@@ -147,6 +147,8 @@ pub struct MethodExtras {
+     /// `Some("The active users")`.  `None` when no description text
+     /// follows the type in the `@return` tag.
+     pub return_description: Option<String>,
++    /// The values the call is expected to give, from `.phpstorm.meta.php`.
++    pub expected_returns: Option<std::sync::Arc<super::ExpectedValues>>,
+     /// URLs from `@link` and `@see` tags in the docblock.
+     ///
+     /// For `@link https://php.net/...` and `@see https://example.com/`,
+@@ -285,6 +287,7 @@ impl MethodExtras {
+         !self.has_attribute_setter
+             && !self.relation_has_default
+             && self.return_description.is_none()
++            && self.expected_returns.is_none()
+             && self.links.is_empty()
+             && self.see_refs.is_empty()
+             && self.conditional_return.is_none()
+@@ -375,6 +378,11 @@ impl MethodInfo {
+         self.extras.as_ref()?.default_namespace.as_deref()
+     }
+ 
++    /// The values the call is expected to give.
++    pub fn expected_returns(&self) -> Option<&std::sync::Arc<super::ExpectedValues>> {
++        self.extras.as_ref()?.expected_returns.as_ref()
++    }
++
+     /// The `@return` tag's description text.
+     pub fn return_description(&self) -> Option<&str> {
+         self.extras.as_ref()?.return_description.as_deref()
 diff --git a/src/util.rs b/src/util.rs
 index 682cd76..bb528eb 100644
 --- a/src/util.rs
