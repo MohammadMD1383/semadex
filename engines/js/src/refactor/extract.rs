@@ -803,6 +803,7 @@ impl Function {
         checked_before(f, s)?;
         members_checked(f, s)?;
         checks_for_later(f, s, false)?;
+        ends_in_a_call(f, s)?;
         stays_with_its_properties(f, s)?;
 
         // What the code uses from around it.
@@ -859,6 +860,12 @@ impl Function {
                 if !f.js && narrowed(f, uses[0]) && let Some(check) = checked_through(f, s, facts, uses[0]) {
                     return Err(format!("`{name}` is checked here through `{check}`, which a function would not know; include the line that declares `{check}`"));
                 }
+                // TypeScript wants a value where it is passed, but believes `a!`.
+                let empty = !f.js && declaration.is_some_and(|d| d.kind() == Kind::VariableDeclaration && d.initializer().is_none() && d.type_node().is_some() && d.parent().and_then(|l| l.parent()).is_some_and(|p| p.kind() == Kind::VariableStatement));
+                let believed = uses.iter().any(|u| u.node.parent().is_some_and(|p| p.kind() == Kind::NonNullExpression));
+                if empty && (believed || set_first(&uses, s)) && !may_be_undefined(f, symbol) {
+                    return Err(format!("`{name}` may have no value yet when this begins; give it one where it is declared"));
+                }
                 let ty = self.type_of(f, uses[0], written)?;
                 parameters.push((name, format!("{name}{ty}")));
             }
@@ -878,8 +885,7 @@ impl Function {
                 return Err(format!("`{name}` is declared here and used on line {}", f.line(f.start(next))));
             };
             let bare = u.symbol.value_declaration().is_some_and(|d| d.kind() == Kind::VariableDeclaration && d.initializer().is_none() && list.parent().is_some_and(|p| p.kind() == Kind::VariableStatement));
-            let bare = bare && !crate::text::mentions(&{ let t = f.checker.get_type_of_symbol(u.symbol); f.checker.type_to_string_exported(t) }, "undefined").any(|_| true);
-            if !f.js && bare && !facts.of_symbol(u.symbol).any(|u| u.write && !u.nested) {
+            if !f.js && bare && !may_be_undefined(f, u.symbol) && !facts.of_symbol(u.symbol).any(|u| u.write && !u.nested) {
                 return Err(format!("`{name}` is only declared here and gets its value later"));
             }
             if u.symbol.value_declaration().is_some_and(|d| evolves(f, d)) {
@@ -1381,6 +1387,23 @@ pub fn gives_property(f: &mut File, statement: P<Node>) -> Option<(P<Node>, P<No
         _ => return None,
     };
     Some((object, declaration, function))
+}
+
+/// Whether the type of a variable allows `undefined`.
+fn may_be_undefined(f: &mut File, symbol: P<Symbol>) -> bool {
+    let t = f.checker.get_type_of_symbol(symbol);
+    t.flags().intersects(TypeFlags::AnyOrUnknown | TypeFlags::Undefined) || t.is_union() && t.types().iter().any(|t| t.flags().intersects(TypeFlags::Undefined))
+}
+
+/// `fail()` ends the code for TypeScript when its type says `never`, which a new function has not.
+fn ends_in_a_call(f: &mut File, s: &Selection) -> Result<(), Refusal> {
+    let Picked::Statements(all) = &s.picked else { return Ok(()) };
+    let Some(&last) = all.last().filter(|l| !f.js && l.kind() == Kind::ExpressionStatement && !scope::is_last_in_function(**l)) else { return Ok(()) };
+    let Some(call) = last.expression().filter(|e| e.kind() == Kind::CallExpression) else { return Ok(()) };
+    if f.checker.get_type_at_location(call).flags().intersects(TypeFlags::Never) {
+        return Err(format!("`{}` never returns, and TypeScript would not know that of the new function", f.slice(call.expression().expect("a call has a callee"))));
+    }
+    Ok(())
 }
 
 fn stays_with_its_properties(f: &mut File, s: &Selection) -> Result<(), Refusal> {

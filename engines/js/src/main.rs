@@ -688,6 +688,7 @@ impl Engine {
         });
         items.retain(|d| !compat::is_of_a_newer_library(d, &file));
         tsd::leave_out_expected(&file, self.text(uri), items);
+        tsd::join_expected_calls(&file, self.text(uri), items);
         absent::forgive(self, &file, items);
         if !projects::has_config_above(&file, self.root()) {
             return Ok(r);

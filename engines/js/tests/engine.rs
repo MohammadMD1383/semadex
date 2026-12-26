@@ -634,6 +634,13 @@ fn a_function_is_refused_where_the_program_would_change() {
     assert!(refused("export function f(a: number) {\n«  if (a) return 1;\n»  return a + 2;\n}\n").contains("only sometimes"));
     assert!(refused("export function f(a: number[]) {\n  for (const x of a) {\n«    if (x) continue;\n»    a.pop();\n  }\n}\n").contains("outside the range"));
     assert!(refused("export function f(a: { b?: string }) {\n«  if (!a.b) throw new Error();\n»  return a.b.length;\n}\n").contains("relies on"));
+    let never = "declare function fail(): never;\nexport function f(a?: string) {\n  if (!a) {\n«    fail();\n»  }\n  return a.length;\n}\n";
+    assert!(refused(never).contains("never returns"));
+    let empty = "export function f(g: (h: (n: number) => void) => void) {\n«  let n: number;\n»  g((m) => { n = m; });\n  return n!;\n}\n";
+    assert!(refused(empty).contains("gets its value later"));
+    // The constant would hold for one value of `k` only.
+    let constant = |code: &str| refactor("a.ts", code, "Extract to constant").unwrap_err();
+    assert!(constant("export function f(a: Record<string, 1>, l: string[]) {\n  let k: string | undefined;\n  for (const x of l) {\n    if («k !== undefined && x») a[k] = 1;\n    k = x;\n  }\n}\n").contains("relies on"));
     // `n` lives on between two calls.
     let out = refactor("a.ts", "export function f() {\n  let n = 0;\n  return () => {\n«    n = n + 1;\n    console.log(n);\n»  };\n}\n", "Extract to function in module").unwrap();
     assert!(out.contains("    n = fresh(n);\n"), "{out}");
@@ -2459,6 +2466,16 @@ fn what_is_extracted_keeps_the_types_it_had() {
     let plain = "declare function wrap<T>(o: T): { t: T };\nexport const a: { t: string } = «wrap(String(1))»;\nexport const b = 1;\n";
     let out = refactor("a.ts", plain, module).unwrap();
     assert!(out.contains("function fresh() {"), "the argument says it all: {out}");
+    // `freeze` keeps the `"a"`, and the result says what `kind` is.
+    let freeze = "interface N { kind: \"a\" }\ndeclare function freeze<T>(o: T): Readonly<T>;\nexport const make: (n: number) => N = (n) => {\n  n++;\n  return freeze({ kind: \"a\" });\n};\n";
+    let out = refactor("a.ts", &freeze.replace("{ kind: \"a\" })", "«{ kind: \"a\" }»)"), module).unwrap();
+    assert!(out.contains("fresh(): { kind: \"a\"; } {"), "{out}");
+    let out = refactor("a.ts", &freeze.replace("  return", "«  return").replace(";\n};", ";\n»};"), module).unwrap();
+    assert!(out.contains("fresh(): N {"), "{out}");
+    let out = refactor("a.ts", "export async function f(g: (h: () => Promise<{ k: \"a\" }>) => void) {\n  g(async () => {\n«    await 1;\n    return { k: \"a\" };\n»  });\n}\n", module).unwrap();
+    assert!(out.contains("async function fresh(): Promise<{ k: \"a\"; }> {"), "{out}");
+    let out = refactor("a.ts", "declare const s: string;\nexport const [a, b] = «s ? [1, s] : [undefined, s]»;\nexport const n: string = b;\n", module).unwrap();
+    assert!(out.contains("fresh(): ["), "{out}");
     // An inner function would make an `any` of it.
     let evolving = "export function f(g: (a: unknown) => void) {\n  let seen;\n  seen = [1];\n«  g({ seen });\n»}\n";
     assert!(refactor("a.ts", evolving, "Extract to inner function").unwrap_err().contains("declare its type first"));
@@ -2660,6 +2677,8 @@ fn what_an_older_typescript_or_a_generated_client_explains_is_no_error() {
         ("db.ts", "import { PrismaClient, type User } from '@prisma/client';\nexport const all = (u: User[]) => new PrismaClient().user.many(u);\n"),
         ("near.test-d.ts", "import { expectError } from 'other-tsd';\nimport { near } from './near.js';\nexpectError(near(''));\nnear('');\n"),
         ("near.ts", "export const near = (n: number) => n;\n"),
+        // The version of the project says that at the first line of the call.
+        ("on.ts", "declare function on(a: string, b: string[]): void;\ndeclare function on(a: string[], b: string): void;\n// @ts-expect-error\non(\n  'a',\n  'b'\n);\n// @ts-expect-error\non('a', []);\non(\n  'a',\n  'b'\n);\n"),
     ]);
     let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
     let mut all: Vec<String> = Vec::new();
@@ -2668,7 +2687,7 @@ fn what_an_older_typescript_or_a_generated_client_explains_is_no_error() {
         all.extend(i["items"].as_array().unwrap().iter().filter(|d| d["severity"] == 1 && d["code"] != 2307).map(|d| format!("{f} {} {}", d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"])));
     }
     all.sort();
-    assert_eq!(all, ["keys.ts 2 2322", "near.test-d.ts 4 2345"]);
+    assert_eq!(all, ["keys.ts 2 2322", "near.test-d.ts 4 2345", "on.ts 11 2769", "on.ts 8 2578"]);
 }
 
 #[test]
