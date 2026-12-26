@@ -185,7 +185,7 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
     },
-    /// Format files
+    /// Format files. With --changed only the lines that changed, where the formatter can (Java, Kotlin)
     #[command(alias = "fmt")]
     Format {
         #[command(flatten)]

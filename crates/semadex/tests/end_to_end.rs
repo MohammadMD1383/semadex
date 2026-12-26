@@ -460,6 +460,24 @@ fn a_file_that_cannot_be_formatted_does_not_stop_the_others() {
 }
 
 #[test]
+fn formatting_what_changed_leaves_the_other_lines() {
+    let p = Project::new();
+    p.write("a.toy", "def   one\ndef   two\ndef   three\ndef   four\n");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=Toy", "-c", "user.email=toy@localhost", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").args(who).args(args).current_dir(&p.root).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    p.write("a.toy", "def   one\ndef   zwei\ndef   four\ndef   five\n");
+    p.write("new.toy", "def   six\n");
+    p.ok(&["format", "--changed", "--apply"]);
+    assert_eq!(p.read("a.toy"), "def   one\ndef zwei\ndef   four\ndef five\n");
+    assert_eq!(p.read("new.toy"), "def six\n");
+}
+
+#[test]
 fn a_task_of_a_language_that_is_not_here_is_refused() {
     let p = Project::new();
     for file in ["toy.root", "a.toy", "b.toy"] {

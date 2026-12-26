@@ -1242,6 +1242,56 @@ fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
 }
 
 #[test]
+fn what_the_build_leaves_out_is_not_checked() {
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+        <artifactId>a</artifactId><version>1</version><build><plugins><plugin>\
+        <artifactId>maven-compiler-plugin</artifactId><configuration><excludes>\
+        <exclude>**/Old*</exclude></excludes></configuration></plugin></plugins></build></project>";
+    let old = "package demo;\nclass OldOne { Gone gone; }\n";
+    let new = "package demo;\nclass NewOne { Gone gone; }\n";
+    let project = TempProject::new(&[
+        ("pom.xml", pom),
+        ("src/main/java/demo/OldOne.java", old),
+        ("src/main/java/demo/NewOne.java", new),
+        ("jdk/release", "JAVA_VERSION=\"1.8.0_402\"\n"),
+    ]);
+    let mut object = class_bytes("java/lang/Object");
+    let superclass = object.len() - 10;
+    object[superclass..superclass + 2].fill(0);
+    write_jar(
+        &project.path("jdk/jre/lib/rt.jar"),
+        &[("java/lang/Object.class", object)],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({
+            "window": { "workDoneProgress": true },
+            "textDocument": { "diagnostic": {} },
+        }),
+        json!({ "jdkHome": project.path("jdk"), "maven": { "useCli": false } }),
+    );
+    client.wait_notification("$/progress", |p| {
+        p["token"] == "java-analyzer/load" && p["value"]["kind"] == "end"
+    });
+    for (path, text, count) in [
+        ("src/main/java/demo/OldOne.java", old, 0),
+        ("src/main/java/demo/NewOne.java", new, 1),
+    ] {
+        let uri = project.url(path);
+        client.open(&uri, text);
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        let items = report["items"].as_array().unwrap();
+        let errors = items.iter().filter(|d| d["severity"] == 1).count();
+        assert_eq!(errors, count, "{path}: {report}");
+        assert!(count > 0 || items.is_empty(), "{path}: {report}");
+    }
+    client.shutdown();
+}
+
+#[test]
 fn maven_runner_alias_does_not_hide_same_package_type() {
     let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>\
         <artifactId>workspace</artifactId><version>1</version><packaging>pom</packaging>\

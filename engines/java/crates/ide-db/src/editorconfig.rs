@@ -131,7 +131,16 @@ fn java_editorconfig_tracked(
         .collect();
     // 外层目录在前（路径短的在外层）
     chain.sort_by_key(|(config_dir, _)| config_dir.len());
-    EditorConfig::from_texts(chain.into_iter().map(|(_, text)| &**text))
+    let set = EditorConfig::from_texts(chain.into_iter().map(|(_, text)| &**text));
+    // semadex: what no setting says follows from the files that are there.
+    let mut config = observed_config(db, ws).clone();
+    config.properties.extend(set.properties);
+    config
+}
+
+#[salsa::tracked(returns(ref))]
+fn observed_config(db: &dyn Db, ws: base_db::Workspace) -> EditorConfig {
+    EditorConfig::from_pairs(crate::observed_style::observe(db, ws))
 }
 
 /// 节的模式是否匹配 Java 源文件（只看文件名部分：`*`、`*.java`、`{*.java,*.kt}`、`**/*.java`）。

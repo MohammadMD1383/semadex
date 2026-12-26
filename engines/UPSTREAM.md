@@ -62,6 +62,22 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/java-analyzer/src/gaps.rs`, `java/crates/project-model/src/{lib,gradle,maven}.rs`: a class that isn't
   found is no error where classes are known to be missing: a build that couldn't be read, a
   dependency that couldn't be downloaded, sources not generated yet, a file outside the build.
+  A file that the build excludes gets no errors, and a note says which these are.
+- `java/crates/classfile/src/code.rs`, `java/crates/ide/src/library.rs`, `java/crates/java-analyzer/src/library_files.rs`:
+  the stub of a JDK class seen through `ct.sym` leaves out `jdk/Profile+Annotation`, which isn't valid Java and cost
+  the class its supertypes, and has a folder for each version of Java.
+- `java/crates/ide/src/assists.rs`, `assists/refactor.rs`: "extract method" takes `return`s along where the code after them
+  never runs, works in a `case`, a lambda and among comments, gives back what the next round of a loop
+  needs, and says why code can't be extracted (`Refused`), as "extract variable" does. Members are generated from
+  the class, not from the code of its methods.
+- `kotlin/crates/ide/src/completion.rs`: nothing is offered after the dot of what isn't known, instead of every extension.
+- `java/crates/classfile/src/jdk_sources.rs`, `java/crates/base-db/src/class_paths.rs`, `java/crates/hir-def/src/library_source.rs`:
+  where the JDK has no `src.zip`, the source of a class that is asked about comes from OpenJDK's repository.
+  `java-analyzer/src/library_files.rs`: stubs that the Kotlin engine wrote are library files too.
+- `java/crates/ide-db/src/observed_style.rs`, `editorconfig.rs`: what no setting says about formatting and the order of
+  imports, some files of the project decide. `java/crates/ide/src/formatting.rs`, `formatting/split.rs`: IntelliJ's
+  settings that keep simple methods, blocks, lambdas, classes and several statements on one line, comments in the first
+  column, and (our own name) `ij_java_keep_annotations_in_one_line`. `byte @Nullable [] b` keeps its space.
 - `java/crates/project-model/src/gradle.rs`: a Gradle source set other than `main` and `test` is a module of its
   own, and the class path of its compile task counts too.
 - `java/crates/classfile/src/{container,lib}.rs`, `java/crates/ide/src/library.rs`: where the class path has the

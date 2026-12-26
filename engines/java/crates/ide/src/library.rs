@@ -102,6 +102,9 @@ pub(crate) fn library_container(db: &dyn Db, container: u32) -> Option<LibraryCo
         jdk: class_paths
             .distinguishing_jdk(project, container)
             .map(|home| home.to_path_buf()),
+        variant: class_paths
+            .container_variant_at(container)
+            .unwrap_or_default(),
         path,
     })
 }
