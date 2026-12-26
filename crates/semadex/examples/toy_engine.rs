@@ -169,7 +169,7 @@ fn main() {
                     "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true, "documentFormattingProvider": true, "documentRangeFormattingProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true},
                     "workspace": {"fileOperations": {"willRename": {"filters": []}}},
-                    "experimental": {"expandMacro": true, "newErrors": true}}})
+                    "experimental": {"expandMacro": true, "newErrors": std::env::var_os("TOY_PLAIN").is_none()}}})
             }
             "textDocument/didOpen" => {
                 late = false;

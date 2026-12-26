@@ -1145,6 +1145,19 @@ fn an_outline_of_very_many_declarations_stops() {
 }
 
 #[test]
+fn errors_are_told_in_files_that_still_say_the_old_name() {
+    let p = Project::new();
+    let plugin = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    std::fs::write(&plugin, text.replace("roots =", "env = { TOY_PLAIN = '1' }\nroots =")).unwrap();
+    p.write("shared.toy", "def lent\n");
+    p.write("other.toy", "def shared\nuse lent\n");
+    p.write("more.toy", "use lent\n");
+    let out = p.ok(&["rename", "shared.toy", "shared.txt", "--apply"]);
+    assert!(out.contains("\n1 new error:\nother.toy:2:5: error: `lent` is not declared"), "{out}");
+}
+
+#[test]
 fn a_name_of_very_many_symbols_lists_the_first() {
     let p = Project::new();
     p.write("a.toy", &"def same\n".repeat(400));

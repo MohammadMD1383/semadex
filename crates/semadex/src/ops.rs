@@ -189,6 +189,9 @@ fn line_of(pos: &Value) -> u64 {
 /// From here on an outline leaves out what functions have inside.
 const OUTLINE_LIMIT: usize = 100;
 
+/// How many files that still say a changed name are looked at for new errors.
+const LEFT_ALONE: usize = 12;
+
 /// More than this is only shown when asked for.
 const OUTLINE_MOST: usize = 300;
 
@@ -1410,14 +1413,14 @@ impl Call<'_> {
             for part in &parts {
                 self.change_reader(&reader, part, &mut edit)?;
             }
-            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path, &[]);
         }
         let mut plan = Plan::from_workspace_edit(&a["edit"])?;
         plan.drop_unchanged();
         if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
             return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
         }
-        self.finish_checked(plan, std::slice::from_ref(&s), &path)
+        self.finish_checked(plan, std::slice::from_ref(&s), &path, &[])
     }
 
     /// Changes the code of the language that reads the stubs along with a declaration that they are
@@ -1521,11 +1524,34 @@ impl Call<'_> {
         Err(Error::usage(format!("{file}:{line} uses it and would not be changed with it")))
     }
 
-    /// Like `finish`, and says what the change broke in the files it touched.
-    fn finish_checked(&self, plan: Plan, engines: &[Arc<Session>], near: &Path) -> Result<Value> {
+    /// The files that a change leaves alone though they say the old name of what it renames or moves: some may
+    /// mean it, by a path that no engine follows for one.
+    fn left_alone(&self, plan: &Plan, engines: &[Arc<Session>], names: &[String]) -> Vec<PathBuf> {
+        let changed: HashSet<&Path> = plan.paths().collect();
+        let source = |p: &Path| engines.iter().any(|s| s.spec.language_of(p).is_some());
+        let imports = |l: &str| ["import", "export", "from ", "use ", "require", "include"].iter().any(|w| l.contains(w));
+        let mut found: Vec<(bool, PathBuf)> = Vec::new();
+        for f in session::walk(&self.ws.root, source) {
+            if names.is_empty() || changed.contains(f.as_path()) {
+                continue;
+            }
+            let Ok(t) = session::read(&f) else { continue };
+            if names.iter().any(|n| !n.is_empty() && t.contains(n.as_str())) {
+                let mut lines = t.lines().filter(|l| names.iter().any(|n| text::find_word(l, n).is_some())).peekable();
+                if lines.peek().is_some() {
+                    found.push((!lines.any(imports), f));
+                }
+            }
+        }
+        // Where an import says it, it is most likely meant.
+        found.sort();
+        found.into_iter().map(|(_, f)| f).take(LEFT_ALONE).collect()
+    }
+
+    /// Like `finish`, and says what the change broke in the files it touched, and in others that say one of `names`.
+    fn finish_checked(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, names: &[String]) -> Result<Value> {
         let of = |s: &Session, f: &Path| s.spec.language_of(f).is_some();
-        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(|f| engines.iter().any(|s| of(s, f))).collect();
-        let later: Vec<PathBuf> = files.iter().map(|f| plan.after(f)).collect();
+        let mut files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(|f| engines.iter().any(|s| of(s, f))).collect();
         let itself = |s: &Session| s.client.capabilities["experimental"]["newErrors"] == json!(true);
         let errors = |s: &Session, files: &[PathBuf]| {
             let there = files.iter().filter(|f| of(s, f) && f.exists());
@@ -1534,6 +1560,10 @@ impl Call<'_> {
         };
         // More files take longer than the answer is worth.
         let compare = self.flag("apply") && files.len() <= 20;
+        if compare && !engines.iter().all(|s| itself(s)) {
+            files.extend(self.left_alone(&plan, engines, names));
+        }
+        let later: Vec<PathBuf> = files.iter().map(|f| plan.after(f)).collect();
         let before: Vec<Vec<(PathBuf, Vec<Value>)>> =
             engines.iter().map(|s| if compare && !itself(s) { errors(s, &files) } else { Vec::new() }).collect();
         let mut v = self.finish(plan)?;
@@ -1669,7 +1699,12 @@ impl Call<'_> {
             edit.add(&answer, |u| !self.ws.is_stub_uri(u) && !u.as_str().and_then(text::path_of).is_some_and(|p| foreign(&p)))?;
         }
         let plan = moving(Plan::from_workspace_edit(&edit.into_workspace_edit())?);
-        self.finish_checked(plan, &sessions, &pairs[0].1)
+        // `src/cart/index.ts` is imported as `cart`.
+        let names: Vec<String> = pairs.iter().filter_map(|(from, _)| {
+            let stem = |p: &Path| Some(p.file_name()?.to_str()?.split('.').next()?.to_owned());
+            stem(from).filter(|n| !["index", "mod", "__init__", "main", "lib"].contains(&n.as_str())).or_else(|| stem(from.parent()?))
+        }).filter(|n| !n.is_empty()).collect();
+        self.finish_checked(plan, &sessions, &pairs[0].1, &names)
     }
 
     /// The package that `at` stands for, by its name or by a place in a line `package a.b`: there `a` is the
@@ -1754,19 +1789,21 @@ impl Call<'_> {
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
         let others: Vec<View> = views.collect();
-        if others.is_empty() {
-            let near = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
-            return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &near);
-        }
-        let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
-        let source = session::read(&path)?;
-        let at = |k: &str| p["position"][k].as_u64().unwrap_or(0) as usize;
-        let from = match from {
-            Some(r) => text::between(&source, &r),
-            None => text::word_at(&source, at("line"), at("character")).map(str::to_owned),
+        let old_name = |path: &Path| -> Result<String> {
+            let source = session::read(path)?;
+            let at = |k: &str| p["position"][k].as_u64().unwrap_or(0) as usize;
+            let from = match &from {
+                Some(r) => text::between(&source, r),
+                None => text::word_at(&source, at("line"), at("character")).map(str::to_owned),
+            };
+            Ok(from.ok_or_else(|| Error::usage("this can't be renamed"))?.trim_matches('`').to_owned())
         };
-        let from = from.ok_or_else(|| Error::usage("this can't be renamed"))?;
-        let from = from.trim_matches('`');
+        let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
+        if others.is_empty() {
+            let old = old_name(&path).unwrap_or_default();
+            return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &path, &[old]);
+        }
+        let from = &old_name(&path)?;
         edit.add(&own, |u| !self.ws.is_stub_uri(u))?;
         let mut engines = vec![s];
         for v in others {
@@ -1785,7 +1822,7 @@ impl Call<'_> {
         if engines.iter().any(|e| e.spec.id != engines[0].spec.id) {
             return self.finish(plan);
         }
-        self.finish_checked(plan, &engines, &path)
+        self.finish_checked(plan, &engines, &path, std::slice::from_ref(from))
     }
 
     /// Renames what the writer of the stubs knows of a symbol of the reader's language: its uses,
@@ -1992,7 +2029,7 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.finish_checked(plan, engines, near)?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.finish_checked(plan, engines, near, &[])?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {
