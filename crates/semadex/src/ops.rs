@@ -1074,9 +1074,8 @@ impl Call<'_> {
 
     fn tasks(&self) -> Value {
         // An engine's own tasks run anywhere, but are only listed where the engine has a project.
-        let here = |engine: &str| self.ws.has_project_of(engine);
         let all = self.ws.tasks();
-        let shown = all.iter().filter(|t| t.engine.as_deref().is_none_or(here));
+        let shown = all.iter().filter(|t| self.ws.is_here(t));
         let items: Vec<Value> = shown.map(|t| tidy(json!({"name": t.name, "command": t.command.join(" "), "about": t.about}))).collect();
         let mut v = json!({"total": items.len(), "items": items});
         let folders = self.ws.folders_with_scripts();
@@ -1094,9 +1093,11 @@ impl Call<'_> {
         let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
+        // `rust:unused` in a project with several languages.
+        let own = t.name.strip_prefix(&format!("{}:", t.plugin)).unwrap_or(&t.name);
         // Works in a folder without a project as well.
         let s = self.ws.session(spec, &self.ws.root)?;
-        let params = json!({"task": t.name, "args": args, "cwd": self.cwd()});
+        let params = json!({"task": own, "args": args, "cwd": self.cwd()});
         let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
         Ok(json!({
             "task": t.name, "ok": v["ok"], "text": v["text"].take(), "data": v["data"].take(),

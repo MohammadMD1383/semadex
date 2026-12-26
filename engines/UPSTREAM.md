@@ -120,7 +120,7 @@ Our own program that runs other programs. `rust/fetch.sh` downloads two of them 
   index that rustc writes, so it is tied to one version of the compiler.
   `ridx.patch` adds: `workspace/symbol` for `name#` lists every kind of item, exact names first, where it
   otherwise leaves functions out as soon as a type matches. A check that left a target without an index is
-  not repeated until something changed. `ridx/structuralReplace` can list its matches, looks into the arguments
+  not repeated until something changed. `ridx/definitions` answers for many places of a file at once. `ridx/structuralReplace` can list its matches, looks into the arguments
   of macros such as `assert!`, ignores trailing commas, writes names of the standard library so that they
   resolve, and settles more names by the context file. To move to another version,
   change the pin, `TOOLCHAIN` in `rust/src/main.rs` and `v` in `scripts/build-engines.sh` together.

@@ -292,6 +292,12 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
 - `run coverage` runs the tests and tells for each file which lines none of them ran; `run coverage --since main`
   looks only at the lines that changed. Files or folders limit it, and what follows `--` goes to `cargo test`, such
   as `-- -p some-crate`. Only your own crates are built again. It needs `rustup component add llvm-tools`.
+- `run affected-tests` names the tests that can notice what changed since the last commit, or `--since main`, or that
+  use the files you give, with the `cargo test` command for each group. Calls are followed through traits and macros,
+  and through programs that a test starts.
+- `run unused` lists functions, types, constants, macros and other items that nothing uses, and those only tests use.
+  Public items of a library that can be published count as used; `--public` lists those as well. It says how many
+  items it leaves out because a line with their name could not be followed.
 - Workspaces that the main one leaves out, such as `fuzz/`, are indexed when they first matter: usages, renames,
   callers and implementations include them. One with more than 200 packages is not indexed for that; the answer says so.
 - `debug start --at src/lib.rs:12 -- cargo test some_name` builds first and stops in the program itself, also at a

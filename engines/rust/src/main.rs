@@ -11,6 +11,7 @@ mod cargo;
 mod child;
 mod coverage;
 mod debug;
+mod graph;
 
 mod moving;
 mod nested;
@@ -356,6 +357,7 @@ impl Engine {
             "semadex/expandMacro" => return self.expand(&p),
             "semadex/newErrors" => return self.new_errors(&p),
             "semadex/task" if p["task"] == "coverage" => return coverage::run(self, &p),
+            "semadex/task" if matches!(p["task"].as_str(), Some("unused" | "affected-tests")) => return graph::run(self, &p),
             "semadex/task" => return shape::run(self, &p),
             _ => {}
         }
@@ -526,7 +528,7 @@ impl Engine {
             && let Some(w) = self.workspace(&main.join("Cargo.toml"))
         {
             let r = self.report(&w)?;
-            let files = ignore::WalkBuilder::new(&main).require_git(false).build().flatten().map(ignore::DirEntry::into_path);
+            let files = text::files_below(&main);
             for f in files.filter(|f| f.extension().is_some_and(|e| e == "rs")) {
                 // Files of other workspaces are left out, so the core asks for them one by one.
                 if self.workspace(&f).is_some_and(|o| o.root == w.root) {
