@@ -2,7 +2,7 @@
 
 use crate::actions::Offer;
 use crate::extract::{indent_of, unit};
-use crate::imports::{Edits, Source};
+use crate::imports::{Edits, ProjectFiles, Source};
 use crate::members::{class_at, given, given_with_bases, is_ours};
 use crate::moving::Change;
 use crate::signature::{Found, Place, chosen, decorators, family, function_at, unknown_receivers};
@@ -14,6 +14,7 @@ use ruff_python_ast::{self as ast, AnyNodeRef, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_project::ProjectDatabase;
+use ty_python_semantic::types::written;
 
 pub const PROPERTY: &str = "method to property";
 pub const METHOD: &str = "property to method";
@@ -106,6 +107,16 @@ fn sets(class: &ast::StmtClassDef, name: &str) -> Vec<(TextRange, bool)> {
 fn turned(db: &ProjectDatabase, s: &Source, f: &Found, to_property: bool) -> Done {
     let name = f.function.name.as_str();
     let all = if to_property { family(db, s, f)?.members } else { vec![Place { file: s.file, name: f.function.name.range() }] };
+    for m in &all {
+        let t = Source::new(db, m.file);
+        let Some(class) = function_at(t.body(), m.name).and_then(|g| g.class) else { continue };
+        if let Some((_, title)) = written::above_with(&t.model, class, name).filter(|(f, _)| !is_ours(db, *f)) {
+            return Err(format!("`{title}.{name}`, which it overrides, is not part of the project"));
+        }
+        if written::is_protocol(&t.model, class) {
+            return Err(format!("`{}` is a protocol: classes that fit it don't have to name it, so they can't be found for sure", class.name));
+        }
+    }
     let mut change = Change::default();
     let mut known: FxHashSet<(File, TextRange)> = FxHashSet::default();
     let mut by_file: Vec<(File, Edits)> = Vec::new();
@@ -189,7 +200,28 @@ fn turned(db: &ProjectDatabase, s: &Source, f: &Found, to_property: bool) -> Don
     for (file, edits) in by_file {
         change.add(db, file, merged(edits));
     }
-    Ok((change, None))
+    Ok((change, as_text(db, name, to_property)))
+}
+
+/// Text that is the name and may be read as one: `LocalProxy(context, "request")`.
+fn as_text(db: &ProjectDatabase, name: &str, to_property: bool) -> Option<String> {
+    let mut all = Vec::new();
+    for file in db.project_files() {
+        let t = Source::new(db, file);
+        for quote in ['"', '\''] {
+            let wanted = format!("{quote}{name}{quote}");
+            all.extend(t.text.as_str().match_indices(&wanted).map(|(i, w)| {
+                let at = TextRange::at(crate::text::size(i), crate::text::size(w.len()));
+                // `getattr(context, "request")` and the like come first.
+                let is_asked = nodes(&t, at).iter().find_map(|n| if let AnyNodeRef::Arguments(a) = n { Some(a.args.iter().skip(1).any(|e| e.range() == at)) } else { None });
+                (t.place(at.start()), is_asked == Some(true))
+            }));
+        }
+    }
+    let first = &all.iter().find(|(_, is_asked)| *is_asked).or(all.first())?.0;
+    let more = if all.len() > 1 { format!(" and {} more places", all.len() - 1) } else { String::new() };
+    let now = if to_property { "a value and no method" } else { "a method and no value" };
+    Some(format!("`{name}` stands as text at {first}{more}: where that is read from an object, it gives {now} from now on"))
 }
 
 fn yields(f: &ast::StmtFunctionDef) -> bool {

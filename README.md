@@ -644,7 +644,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   a method into a property or back, hide an attribute behind a property, and delete what nothing uses. Each does all of it, or refuses and names the place
   in the way. Where the type before a call is unknown, it tells which calls it left alone.
 - `fixes` on a name that isn't there yet writes it where it belongs: a function, class, method, attribute, property, constant,
-  field, enum member or parameter, in the file or class that the code names, with the parameters and types that its use shows.
+  field, enum member or parameter, in the file or class that the code names, with the parameters and types that all its uses show.
   On a class it writes the abstract members that are missing, or overrides an inherited method (`--name METHOD`), with its
   types and the imports they need.
 - `fixes` also offers other ways to write a place that the project's rules don't ask for, such as f-strings, `with` for `open`,

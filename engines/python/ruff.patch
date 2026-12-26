@@ -636,10 +636,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..b73ebe9
+index 0000000..465ea96
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,525 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -647,7 +647,9 @@ index 0000000..b73ebe9
 +use ruff_db::source::source_text;
 +use ruff_python_ast as ast;
 +use ruff_text_size::{Ranged, TextRange};
-+use ty_module_resolver::{Module, ResolverFile, SearchPath, file_to_module, stub_file_to_real_module};
++use ty_module_resolver::{
++    Module, ResolverFile, SearchPath, file_to_module, stub_file_to_real_module,
++};
 +use ty_python_core::{ProgramFile, place_table};
 +
 +use crate::types::subclass_of::SubclassOfInner;
@@ -800,7 +802,10 @@ index 0000000..b73ebe9
 +    }
 +    let is_open = |known| {
 +        let base = known_class(db, env, known);
-+        class.iter_mro(db).any(|c| c.into_class().is_some_and(|c| Some(c.class_literal(db)) == base))
++        class.iter_mro(db).any(|c| {
++            c.into_class()
++                .is_some_and(|c| Some(c.class_literal(db)) == base)
++        })
 +    };
 +    is_all_standard
 +        && !is_class
@@ -851,7 +856,8 @@ index 0000000..b73ebe9
 +        // wrapped the function later.
 +        Type::FunctionLiteral(f) => match func {
 +            ast::Expr::Attribute(a) => {
-+                matches!(a.value.inferred_type(model)?, Type::ModuleLiteral(_)).then(|| of_function(f))?
++                matches!(a.value.inferred_type(model)?, Type::ModuleLiteral(_))
++                    .then(|| of_function(f))?
 +            }
 +            _ => of_function(f),
 +        },
@@ -865,9 +871,9 @@ index 0000000..b73ebe9
 +            }
 +            of_function(m.function(db)?)
 +        }
-+        Type::ClassLiteral(class) if is_in_sight(db, class)
-+            && !is_decorated(db, class)
-+            && !has_own_new(db, class) => {
++        Type::ClassLiteral(class)
++            if is_in_sight(db, class) && !is_decorated(db, class) && !has_own_new(db, class) =>
++        {
 +            Some(Callee {
 +                file: class.file(db),
 +                name: class.name(db),
@@ -882,16 +888,20 @@ index 0000000..b73ebe9
 +pub fn stops_at_abstract_methods(model: &SemanticModel<'_>, func: &ast::Expr) -> bool {
 +    let db = model.db();
 +    let env = &model.program_environment();
-+    let Some(class) = func.inferred_type(model).and_then(|ty| class_of(db, env, ty)) else {
++    let Some(class) = func
++        .inferred_type(model)
++        .and_then(|ty| class_of(db, env, ty))
++    else {
 +        return false;
 +    };
 +    let Some(meta) = known_class(db, env, KnownClass::ABCMeta) else {
 +        return false;
 +    };
 +    match class.metaclass(db) {
-+        Type::ClassLiteral(metaclass) => metaclass
-+            .iter_mro(db)
-+            .any(|base| base.into_class().is_some_and(|base| base.class_literal(db) == meta)),
++        Type::ClassLiteral(metaclass) => metaclass.iter_mro(db).any(|base| {
++            base.into_class()
++                .is_some_and(|base| base.class_literal(db) == meta)
++        }),
 +        _ => false,
 +    }
 +}
@@ -917,9 +927,35 @@ index 0000000..b73ebe9
 +pub fn owner(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<(File, TextRange, bool)> {
 +    let db = model.db();
 +    let env = &model.program_environment();
++    fn one<'db>(
++        db: &'db dyn Db,
++        env: &ProgramEnvironment<'db>,
++        ty: Type<'db>,
++    ) -> Option<ClassLiteral<'db>> {
++        match ty {
++            Type::TypeVar(var) => class_of(db, env, var.typevar(db).upper_bound(db, env)?),
++            Type::SubclassOf(class) => {
++                Some(class.subclass_of().into_class(db, env)?.class_literal(db))
++            }
++            // `if hasattr(self, "name")`.
++            Type::Intersection(all) => all.positive(db).iter().find_map(|ty| match ty {
++                Type::TypeVar(var) => class_of(db, env, var.typevar(db).upper_bound(db, env)?),
++                ty => class_of(db, env, *ty),
++            }),
++            ty => class_of(db, env, ty),
++        }
++    }
 +    let class = match expr.inferred_type(model)?.resolve_type_alias(db) {
-+        Type::TypeVar(var) => class_of(db, env, var.typevar(db).upper_bound(db, env)?)?,
-+        ty => class_of(db, env, ty)?,
++        // Of `Cart | None` and what isn't known, the only class.
++        Type::Union(all) => {
++            let elements = all.elements(db).iter();
++            let mut classes = elements
++                .filter(|ty| !ty.is_dynamic() && !ty.is_none(db))
++                .map(|ty| one(db, env, *ty));
++            let class = classes.next()??;
++            classes.all(|other| other == Some(class)).then_some(class)?
++        }
++        ty => one(db, env, ty)?,
 +    };
 +    let class = class.as_static()?;
 +    Some((class.file(db), class.focus_range(db), is_class(model, expr)))
@@ -934,6 +970,14 @@ index 0000000..b73ebe9
 +        Type::BoundMethod(method) => (method.function(db)?, true),
 +        Type::ClassLiteral(class) => {
 +            let class = class.as_static()?;
++            return Some((class.file(db), class.focus_range(db), true));
++        }
++        // `cls(...)`.
++        Type::SubclassOf(class) => {
++            let class = class
++                .subclass_of()
++                .into_class(db, &model.program_environment())?;
++            let class = class.class_literal(db).as_static()?;
 +            return Some((class.file(db), class.focus_range(db), true));
 +        }
 +        _ => return None,
@@ -977,7 +1021,11 @@ index 0000000..b73ebe9
 +            class_of(db, env, bound).map(of_class)
 +        }
 +        Type::Intersection(all) => {
-+            let classes: Vec<_> = all.positive(db).iter().filter_map(|ty| class_of(db, env, *ty)).collect();
++            let classes: Vec<_> = all
++                .positive(db)
++                .iter()
++                .filter_map(|ty| class_of(db, env, *ty))
++                .collect();
 +            (!classes.is_empty()).then(|| classes.into_iter().flat_map(of_class).collect())
 +        }
 +        ty => Some(class_of(db, env, ty).map(of_class).unwrap_or_default()),
@@ -1002,9 +1050,15 @@ index 0000000..b73ebe9
 +    let one = |ty: Type<'_>| {
 +        class_of(db, &model.program_environment(), ty)
 +            .is_some_and(|class| class.is_known(db, KnownClass::Bool))
-+            && !matches!(ty, Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_))
++            && !matches!(
++                ty,
++                Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_)
++            )
 +    };
-+    match expr.inferred_type(model).map(|ty| ty.resolve_type_alias(db)) {
++    match expr
++        .inferred_type(model)
++        .map(|ty| ty.resolve_type_alias(db))
++    {
 +        Some(Type::Union(all)) => all.elements(db).iter().all(|ty| one(*ty)),
 +        Some(ty) => one(ty),
 +        None => false,
@@ -1040,41 +1094,61 @@ index 0000000..b73ebe9
 +    }
 +    let places = given.args.len() + bound;
 +    // Python calls the implementation, which can take more than the overloads tell.
-+    let implementation = function.overloads_and_implementation(db).1.map(|f| f.signature(db));
++    let implementation = function
++        .overloads_and_implementation(db)
++        .1
++        .map(|f| f.signature(db));
 +    if implementation.is_none() && !function.file(db).is_stub(db) {
 +        return false;
 +    }
-+    !function.signature(db).iter().chain(implementation.as_ref()).any(|signature| {
-+        let parameters = signature.parameters();
-+        if !parameters.is_standard() {
-+            return true;
-+        }
-+        let positional = parameters.positional().count();
-+        let keywords_fit = given.keywords.iter().filter_map(|k| k.arg.as_ref()).all(|k| {
-+            parameters.keyword_variadic().is_some() || parameters.keyword_by_name(k).is_some()
-+        });
-+        let is_full = parameters.iter().enumerate().all(|(index, parameter)| {
-+            parameter.is_variadic()
-+                || parameter.is_keyword_variadic()
-+                || parameter.has_default()
-+                || parameter.is_positional() && index < places
-+                || parameter.keyword_name().is_some_and(|name| {
-+                    given.keywords.iter().any(|k| k.arg.as_ref().is_some_and(|k| k.id == *name))
-+                })
-+        });
-+        keywords_fit && is_full && (places <= positional || parameters.variadic().is_some())
-+    })
++    !function
++        .signature(db)
++        .iter()
++        .chain(implementation.as_ref())
++        .any(|signature| {
++            let parameters = signature.parameters();
++            if !parameters.is_standard() {
++                return true;
++            }
++            let positional = parameters.positional().count();
++            let keywords_fit = given
++                .keywords
++                .iter()
++                .filter_map(|k| k.arg.as_ref())
++                .all(|k| {
++                    parameters.keyword_variadic().is_some()
++                        || parameters.keyword_by_name(k).is_some()
++                });
++            let is_full = parameters.iter().enumerate().all(|(index, parameter)| {
++                parameter.is_variadic()
++                    || parameter.is_keyword_variadic()
++                    || parameter.has_default()
++                    || parameter.is_positional() && index < places
++                    || parameter.keyword_name().is_some_and(|name| {
++                        given
++                            .keywords
++                            .iter()
++                            .any(|k| k.arg.as_ref().is_some_and(|k| k.id == *name))
++                    })
++            });
++            keywords_fit && is_full && (places <= positional || parameters.variadic().is_some())
++        })
 +}
 +
 +/// `__new__` can give an object of another class, with another `__init__`.
 +fn has_own_new(db: &dyn Db, class: ClassLiteral<'_>) -> bool {
-+    class.iter_mro(db).filter_map(ClassBase::into_class).any(|base| {
-+        let class = base.class_literal(db);
-+        !is_standard(db, class.program_file(db))
-+            && class.as_static().is_some_and(|class| {
-+                place_table(db, class.body_scope(db)).symbol_id("__new__").is_some()
-+            })
-+    })
++    class
++        .iter_mro(db)
++        .filter_map(ClassBase::into_class)
++        .any(|base| {
++            let class = base.class_literal(db);
++            !is_standard(db, class.program_file(db))
++                && class.as_static().is_some_and(|class| {
++                    place_table(db, class.body_scope(db))
++                        .symbol_id("__new__")
++                        .is_some()
++                })
++        })
 +}
 +
 +/// Decorators can give a class another constructor.
@@ -1553,10 +1627,10 @@ index 3d78d1d..2b4628f 100644
              self.add_binding(parameter.into(), definition)
 diff --git a/crates/ty_python_semantic/src/types/written.rs b/crates/ty_python_semantic/src/types/written.rs
 new file mode 100644
-index 0000000..e39bb2d
+index 0000000..eee2327
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/written.rs
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,520 @@
 +//! Types as one writes them in an annotation.
 +
 +use ruff_python_ast as ast;
@@ -1573,6 +1647,40 @@ index 0000000..e39bb2d
 +
 +/// How deep a type is written: `dict[str, list[tuple[int, str]]]` has four levels.
 +const DEPTH: usize = 4;
++
++/// Classes that nobody names, what they are, and how many of their parameters that has.
++const GENERAL: &[((&str, &str), (&str, usize))] = &[
++    (("builtins", "zip"), ("Iterator", 1)),
++    (("builtins", "map"), ("Iterator", 1)),
++    (("builtins", "filter"), ("Iterator", 1)),
++    (("builtins", "reversed"), ("Iterator", 1)),
++    (("builtins", "enumerate"), ("Iterator", 1)),
++    (("itertools", "accumulate"), ("Iterator", 1)),
++    (("itertools", "batched"), ("Iterator", 1)),
++    (("itertools", "chain"), ("Iterator", 1)),
++    (("itertools", "combinations"), ("Iterator", 1)),
++    (("itertools", "combinations_with_replacement"), ("Iterator", 1)),
++    (("itertools", "compress"), ("Iterator", 1)),
++    (("itertools", "count"), ("Iterator", 1)),
++    (("itertools", "cycle"), ("Iterator", 1)),
++    (("itertools", "dropwhile"), ("Iterator", 1)),
++    (("itertools", "filterfalse"), ("Iterator", 1)),
++    (("itertools", "groupby"), ("Iterator", 1)),
++    (("itertools", "islice"), ("Iterator", 1)),
++    (("itertools", "pairwise"), ("Iterator", 1)),
++    (("itertools", "permutations"), ("Iterator", 1)),
++    (("itertools", "product"), ("Iterator", 1)),
++    (("itertools", "repeat"), ("Iterator", 1)),
++    (("itertools", "starmap"), ("Iterator", 1)),
++    (("itertools", "takewhile"), ("Iterator", 1)),
++    (("itertools", "zip_longest"), ("Iterator", 1)),
++    (("types", "GeneratorType"), ("Generator", 3)),
++    (("types", "AsyncGeneratorType"), ("AsyncIterator", 1)),
++    (("types", "CoroutineType"), ("Coroutine", 3)),
++    (("_collections_abc", "dict_keys"), ("KeysView", 1)),
++    (("_collections_abc", "dict_values"), ("ValuesView", 1)),
++    (("_collections_abc", "dict_items"), ("ItemsView", 2)),
++];
 +
 +/// The types that are joined by `|`. Each name of a class stands in it as
 +/// `\u{1}module\u{2}Outer.Inner\u{3}`, for the caller to write it as the place needs. The module is
@@ -1609,12 +1717,51 @@ index 0000000..e39bb2d
 +
 +    fn with_arguments(&self, class: ClassType<'db>, depth: usize) -> Option<String> {
 +        let (literal, specialization) = class.class_literal_and_specialization(self.db);
-+        let name = self.class(literal)?;
-+        let Some(specialization) = specialization.filter(|_| depth < DEPTH) else {
++        let is_vendored = literal.file(self.db).path(self.db).is_vendored_path();
++        if is_vendored && literal.name(self.db).starts_with('_') {
++            // Not there while the program runs, as `functools._Wrapped`.
++            let instance = Type::instance(self.db, self.env, class);
++            instance.try_upcast_to_callable(self.db, self.env)?;
++            return self.callable(instance, depth);
++        }
++        let mut name = self.class(literal)?;
++        let Some(specialization) = specialization else {
 +            return Some(name);
 +        };
-+        let arguments: Option<Vec<String>> = specialization
-+            .types(self.db)
++        let mut types = specialization.types(self.db);
++        let instance = Type::instance(self.db, self.env, class);
++        let given;
++        let none = |ty: &Type<'db>| ty.is_none(self.db);
++        if let Some((_, (general, keeps))) =
++            GENERAL.iter().find(|((module, path), _)| name == self::name(module, path))
++        {
++            // As people write it: `Iterator[int]` for what `zip` or a generator gives.
++            name = self::name("typing", general);
++            types = &types[..(*keeps).min(types.len())];
++            if *general == "Generator" {
++                if types.iter().skip(1).all(|ty| none(ty) || ty.is_dynamic()) {
++                    name = self::name("typing", "Iterator");
++                    types = &types[..1];
++                }
++            } else if *general == "Iterator" || *general == "ValuesView" {
++                let item = instance.iterate(self.db, self.env);
++                given = [item.homogeneous_element_type(self.db, self.env)];
++                types = &given;
++            }
++        } else if is_vendored
++            && !name.starts_with("\u{1}typing\u{2}")
++            && !class.iter_mro(self.db).filter_map(ClassBase::into_class).any(|base| {
++                let member = base.own_class_member(self.db, self.env, None, "__class_getitem__");
++                !member.is_undefined()
++            })
++        {
++            // Generic for type checkers only, as `slice`.
++            return Some(name);
++        }
++        if depth >= DEPTH {
++            return Some(name);
++        }
++        let arguments: Option<Vec<String>> = types
 +            .iter()
 +            .map(|ty| Some(self.one(*ty, depth + 1)?.join(" | ")))
 +            .collect();
@@ -1892,6 +2039,30 @@ index 0000000..e39bb2d
 +    all.keys().map(ToString::to_string).collect()
 +}
 +
++/// The first class above one that has a member of this name, whatever it is, and its file.
++pub fn above_with(
++    model: &SemanticModel<'_>,
++    class: &ast::StmtClassDef,
++    name: &str,
++) -> Option<(ruff_db::files::File, String)> {
++    let db = model.db();
++    let env = &model.program_environment();
++    let Some(Type::ClassLiteral(class)) = class.inferred_type(model) else { return None };
++    let class = class.identity_specialization(db);
++    let mut above = class.iter_mro(db).skip(1).filter_map(ClassBase::into_class);
++    let base = above.find(|base| {
++        !base.own_class_member(db, env, None, name).is_undefined()
++            || !base.own_instance_member(db, env, name).is_undefined()
++    })?;
++    let literal = base.class_literal(db);
++    Some((literal.file(db), literal.name(db).to_string()))
++}
++
++/// Whether a class is a protocol: others can fit it without naming it.
++pub fn is_protocol(model: &SemanticModel<'_>, class: &ast::StmtClassDef) -> bool {
++    matches!(class.inferred_type(model), Some(Type::ClassLiteral(class)) if class.is_protocol(model.db()))
++}
++
 +/// The method of this name that a class gets from its bases.
 +pub fn inherited(
 +    model: &SemanticModel<'_>,
@@ -1902,19 +2073,20 @@ index 0000000..e39bb2d
 +    let env = &model.program_environment();
 +    let Some(Type::ClassLiteral(class)) = class.inferred_type(model) else { return None };
 +    let class = class.identity_specialization(db);
-+    let (base, member) = class.iter_mro(db).skip(1).filter_map(ClassBase::into_class).find_map(|base| {
++    // An attribute that a base sets instead says nothing about the method.
++    let bases = class.iter_mro(db).skip(1).filter_map(ClassBase::into_class);
++    let (base, function, is_property) = bases.into_iter().find_map(|base| {
 +        let member = base.own_class_member(db, env, None, name).ignore_possibly_undefined()?;
-+        Some((base, member))
++        match member {
++            Type::FunctionLiteral(function) => Some((base, function, false)),
++            Type::BoundMethod(method) => Some((base, method.function(db)?, false)),
++            Type::PropertyInstance(property) => match property.getter(db)? {
++                Type::FunctionLiteral(function) => Some((base, function, true)),
++                _ => None,
++            },
++            _ => None,
++        }
 +    })?;
-+    let (function, is_property) = match member {
-+        Type::FunctionLiteral(function) => (function, false),
-+        Type::BoundMethod(method) => (method.function(db)?, false),
-+        Type::PropertyInstance(property) => match property.getter(db)? {
-+            Type::FunctionLiteral(function) => (function, true),
-+            _ => return None,
-+        },
-+        _ => return None,
-+    };
 +    let is_static = function.has_known_decorator(db, FunctionDecorators::STATICMETHOD);
 +    let is_class_method = function.has_known_decorator(db, FunctionDecorators::CLASSMETHOD);
 +    // Of overloads, the one that takes the most.

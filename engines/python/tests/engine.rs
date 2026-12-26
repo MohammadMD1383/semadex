@@ -1899,3 +1899,53 @@ fn lists_what_a_package_offers() {
     let one = run(json!(["shop", "Cart.add"]));
     assert!(one.contains("Put it in."), "{one}");
 }
+
+#[test]
+fn creates_what_all_uses_need() {
+    let files = [
+        ("shop.py", "class Cart:\n    def owner(self):\n        return Owner(self)\n\n    def find(self) -> \"Owner\": ...\n\n\nclass Big(Cart):\n    def last(self) -> Owner: ...\n"),
+        ("main.py", "from shop import Cart, load, NotThere\n\nload(1, unit=\"kg\")\nload(2, \"g\", deep=True)\ntry:\n    load(3)\nexcept NotThere:\n    pass\n\n\ndef use(c: Cart):\n    if not hasattr(c, \"x\"):\n        c.clear(1)\n    return sorted([1], key=order)\n"),
+    ];
+    becomes("needs", &files, &[
+        // In front of the class that needs it while the module loads, with a name for `self`.
+        ("shop.py:return |Owner", "Create the class", "", &["+class Owner:", "+    def __init__(self, cart: \"Cart\") -> None:", "+        self.cart = cart"]),
+        // From where it is used, not only from its import.
+        ("main.py:load(1", "Create the function `load` in shop.py", "", &["+def load(number: int, unit: str | None = None, deep: bool | None = None) -> None:", "+    raise NotImplementedError"]),
+        ("main.py:except |NotThere", "Create the class `NotThere` in shop.py", "", &["+class NotThere(Exception):", "+    pass"]),
+        ("main.py:c.|clear", "Create the method", "", &["+    def clear(self, number: int) -> None:", "+        raise NotImplementedError"]),
+        ("main.py:key=|order", "Create the function", "", &["+def order():", "+    raise NotImplementedError"]),
+    ]);
+}
+
+#[test]
+fn leaves_properties_that_others_know() {
+    let shop = "from typing import Protocol\n\n\nclass Named(Protocol):\n    def |title(self) -> str: ...\n";
+    assert!(refactored("prop1", &[("pyproject.toml", PROJECT), ("shop.py", shop)], "into a property", "").unwrap_err().contains("protocol"));
+    let shop = "import threading\n\n\nclass Worker(threading.Thread):\n    @property\n    def |name(self) -> str:\n        return \"a\"\n";
+    assert!(refactored("prop2", &[("pyproject.toml", PROJECT), ("shop.py", shop)], "into a method", "").unwrap_err().contains("not part of the project"));
+}
+
+#[test]
+fn writes_types_that_python_can_read() {
+    let mut e = Engine::new("readable", &[
+        ("pyproject.toml", PROJECT),
+        ("shop.py", "import itertools\nimport functools\nimport multiprocessing\n\n\ndef pairs(a: list[int]):\n    return zip(a, a)\n\n\ndef near(a: list[int]):\n    return itertools.pairwise(a)\n\n\ndef keys(a: dict[str, int]):\n    return a.keys()\n\n\ndef queue():\n    return multiprocessing.Queue()\n\n\ndef part(a: list[int]):\n    return slice(1, 2)\n\n\ndef handed(a):\n    return 1\n\n\ndef told(a):\n    return 1\n\n\nclass Base:\n    def put(self, thing) -> object: ...\n\n    def give(self) -> object: ...\n\n\nclass Sub(Base):\n    def put(self, thing):\n        return 2\n\n    def give(self):\n        return \"a\"\n\n\ndef use(b, s: Sub):\n    handed(1)\n    told(1)\n    b.put(1)\n    s.put(2)\n    return map(handed, [\"a\"])\n"),
+    ]);
+    let cwd = e.root.clone();
+    let now = e.ask("semadex/task", json!({"task": "annotate", "args": [], "cwd": cwd}));
+    let all = now["data"]["written"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect::<Vec<_>>();
+    let wanted = [
+        "pairs(a: list[int]) -> Iterator[tuple[int, int]]",
+        "near(a: list[int]) -> Iterator[tuple[int, int]]",
+        "keys(a: dict[str, int]) -> KeysView[str]",
+        "queue() -> Queue",
+        "part(a: list[int]) -> slice",
+        // `map` calls it with something else, and so may `b.put`.
+        "handed(a) -> int",
+        "told(a: int) -> int",
+        "put(thing) -> int",
+        "give() -> str",
+        "use(b, s: Sub) -> Iterator",
+    ];
+    assert_eq!(all, wanted, "{now:#}");
+}

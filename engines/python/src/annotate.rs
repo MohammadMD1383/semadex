@@ -24,8 +24,26 @@ use ty_python_semantic::types::written::{self, Written};
 pub const WHAT: &str = "annotate";
 
 type Done = Result<(Change, Option<String>), String>;
-/// What the calls give each parameter of a function. None where one of them isn't known.
-type Given = FxHashMap<(File, TextRange), FxHashMap<String, Option<Vec<Written>>>>;
+/// What the calls give a parameter that is known, and whether that is all.
+type Told = (Vec<Written>, bool);
+
+/// What the calls give each parameter of a function.
+#[derive(Default)]
+struct Given {
+    types: FxHashMap<At, FxHashMap<String, Told>>,
+    /// Functions that are handed on, so that others call them.
+    handed: FxHashSet<At>,
+    /// Names of methods that something calls whose type isn't known.
+    called: FxHashSet<String>,
+}
+
+impl Given {
+    fn of(&self, at: &At, function: &str, parameter: &str) -> Option<Told> {
+        let told = self.types.get(at).and_then(|t| t.get(parameter)).cloned();
+        let is_all = !self.handed.contains(at) && !self.called.contains(function);
+        if is_all { told } else { Some((told.unwrap_or_default().0, false)) }
+    }
+}
 
 /// More than this isn't one type any more, but anything.
 const MANY: usize = 4;
@@ -74,17 +92,23 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange) -> Done {
 fn given(db: &ProjectDatabase, files: Vec<File>) -> Given {
     let found = in_each(db, files, |db, file| {
         let s = Source::new(db, file);
-        let mut calls = Calls { db, s: &s, out: vec![], parameters: FxHashMap::default() };
+        let mut calls = Calls { db, s: &s, out: vec![], handed: vec![], called: vec![], parameters: FxHashMap::default() };
         walk_body(&mut calls, s.body());
-        calls.out
+        (calls.out, calls.handed, calls.called)
     });
-    let mut all: Given = FxHashMap::default();
-    for (at, name, ty) in found.into_iter().flatten() {
-        let types = all.entry(at).or_default().entry(name).or_insert_with(|| Some(vec![]));
-        match (types.as_mut(), ty) {
-            (Some(all), Some(ty)) if !all.contains(&ty) => all.push(ty),
-            (Some(_), Some(_)) => {}
-            _ => *types = None,
+    let mut all = Given::default();
+    let mut out = vec![];
+    for (calls, handed, called) in found {
+        out.extend(calls);
+        all.handed.extend(handed);
+        all.called.extend(called);
+    }
+    for (at, name, ty) in out {
+        let types = all.types.entry(at).or_default().entry(name).or_insert_with(|| (vec![], true));
+        match ty {
+            Some(ty) if types.0.contains(&ty) => {}
+            Some(ty) => types.0.push(ty),
+            None => types.1 = false,
         }
     }
     all
@@ -98,6 +122,8 @@ struct Calls<'a, 'db> {
     db: &'db ProjectDatabase,
     s: &'a Source<'db>,
     out: Vec<(At, String, Option<Written>)>,
+    handed: Vec<At>,
+    called: Vec<String>,
     /// The function that a call goes to, and its parameters: with one by place, and all of them.
     parameters: FxHashMap<(File, TextRange, bool), Option<Taken>>,
 }
@@ -111,20 +137,43 @@ impl Calls<'_, '_> {
             }
             let t = Source::new(db, file);
             let at = match class_at(&t, at) {
-                Some(c) => c.body.iter().find_map(|b| b.as_function_def_stmt().filter(|f| f.name.as_str() == "__init__"))?.name.range(),
-                None => at,
+                Some(c) => match c.body.iter().find_map(|b| b.as_function_def_stmt().filter(|f| f.name.as_str() == "__init__")) {
+                    Some(f) => (file, f.name.range()),
+                    None => written::inherited(&t.model, c, "__init__").map(|m| (m.file, m.at)).filter(|(f, _)| is_ours(db, *f))?,
+                },
+                None => (file, at),
             };
-            let f = function_at(t.body(), at)?;
+            let t = if at.0 == file { t } else { Source::new(db, at.0) };
+            let f = function_at(t.body(), at.1)?;
             let is_static = decorators(f.function).any(|(n, _)| n == "staticmethod");
             let p = &f.function.parameters;
             let own = usize::from(is_bound && !is_static);
             let by_place = p.posonlyargs.iter().chain(&p.args).skip(own).map(|p| p.name().to_string()).collect();
-            Some(((file, at), by_place, p.iter_non_variadic_params().map(|p| p.name().to_string()).collect()))
+            Some((at, by_place, p.iter_non_variadic_params().map(|p| p.name().to_string()).collect()))
         }).clone()
     }
 
+    /// A function or class that is used as a value: whoever gets it may call it.
+    fn hand(&mut self, e: &Expr) {
+        if matches!(e, Expr::Name(_) | Expr::Attribute(_))
+            && let Some((file, at, is_bound)) = certainty::definition(&self.s.model, e)
+            && let Some((to, ..)) = self.parameters_of(file, at, is_bound)
+        {
+            self.handed.push(to);
+        }
+    }
+
     fn call(&mut self, c: &ast::ExprCall) -> Option<()> {
-        let (file, at, is_bound) = certainty::definition(&self.s.model, &c.func)?;
+        let looks = matches!(&*c.func, Expr::Name(n) if matches!(n.id.as_str(), "isinstance" | "issubclass" | "cast" | "super" | "hasattr" | "getattr" | "setattr"));
+        if !looks {
+            c.arguments.args.iter().chain(c.arguments.keywords.iter().map(|k| &k.value)).for_each(|e| self.hand(e));
+        }
+        let Some((file, at, is_bound)) = certainty::definition(&self.s.model, &c.func) else {
+            if let Expr::Attribute(a) = &*c.func {
+                self.called.push(a.attr.to_string());
+            }
+            return None;
+        };
         let (to, by_place, all) = self.parameters_of(file, at, is_bound)?;
         let s = self.s;
         let mut out: Vec<(String, Option<Written>)> = Vec::new();
@@ -164,6 +213,13 @@ impl<'n> SourceOrderVisitor<'n> for Calls<'_, '_> {
             // What is there to fail says nothing about what is meant.
             AnyNodeRef::StmtWith(w) if w.items.iter().any(|i| self.s.str(i.context_expr.range()).contains("raises(") || self.s.str(i.context_expr.range()).contains("assertRaises")) => return TraversalSignal::Skip,
             AnyNodeRef::ExprCall(c) => _ = self.call(c),
+            AnyNodeRef::StmtAssign(a) => self.hand(&a.value),
+            AnyNodeRef::StmtReturn(r) => r.value.iter().for_each(|v| self.hand(v)),
+            AnyNodeRef::ExprList(l) => l.elts.iter().for_each(|e| self.hand(e)),
+            AnyNodeRef::ExprTuple(l) => l.elts.iter().for_each(|e| self.hand(e)),
+            AnyNodeRef::ExprSet(l) => l.elts.iter().for_each(|e| self.hand(e)),
+            AnyNodeRef::ExprDict(d) => d.items.iter().for_each(|i| self.hand(&i.value)),
+            AnyNodeRef::ExprIf(i) => [&i.body, &i.orelse].into_iter().for_each(|e| self.hand(e)),
             _ => {}
         }
         TraversalSignal::Traverse
@@ -180,6 +236,20 @@ struct OneFile<'a, 'db> {
     done: Vec<(TextRange, String)>,
     /// What stays open.
     left: Vec<(TextRange, String)>,
+}
+
+/// What a function returns itself, unless the class above says the same in more words, as in
+/// `list[int]` for `list`.
+fn told(own: Option<Written>, above: Option<Written>) -> Option<Written> {
+    match (own, above) {
+        (Some(own), Some(above)) => {
+            let is_same = own.iter().all(|o| above.iter().any(|a| a == o || a.starts_with(&format!("{o}["))));
+            Some(if is_same && own != above && own.len() == above.len() { above } else { own })
+        }
+        // It gives something, whatever the class above says.
+        (None, Some(above)) => (above != ["None"]).then_some(above),
+        (own, None) => own,
+    }
 }
 
 /// A function whose code says nothing about what others would do in its place.
@@ -209,7 +279,11 @@ impl OneFile<'_, '_> {
         let mut signature: Vec<String> = Vec::new();
         let mut edits: Edits = Vec::new();
         let set: FxHashSet<String> = scopes::bound(&f.body).into_iter().map(|(n, _)| n).collect();
-        let given = self.given.get(&(s.file, f.name.range()));
+        // Those that take its place in subclasses get the same.
+        let mut same: Vec<At> = vec![(s.file, f.name.range())];
+        if let Some(c) = class.filter(|_| name != "__init__") {
+            same.extend(self.below(f, c));
+        }
         for (i, p) in f.parameters.iter_non_variadic_params().enumerate() {
             let n = p.name().as_str();
             if i == 0 && is_method {
@@ -220,13 +294,20 @@ impl OneFile<'_, '_> {
                 continue;
             }
             // A variable that gets something else later has more types than the calls tell.
-            let calls = given.and_then(|g| g.get(n)).filter(|_| !set.contains(n) && (!name.starts_with("test") || !is_test(s)));
+            let is_told = !set.contains(n) && (!name.starts_with("test") || !is_test(s));
+            let mut calls: Option<Told> = None;
+            for g in same.iter().filter(|_| is_told).filter_map(|at| self.given.of(at, name, n)) {
+                let (all, is_all) = calls.unwrap_or_else(|| (vec![], true));
+                calls = Some(([all, g.0].concat(), is_all && g.1));
+            }
             let mine = || {
                 let default = p.default().map(|d| written::of_expression(&s.model, d));
                 let is_none = p.default().is_some_and(Expr::is_none_literal_expr);
                 let from_calls = match calls {
-                    Some(None) => return None,
-                    Some(Some(all)) => all.clone(),
+                    // Its default tells enough, if it does.
+                    Some((all, true)) => all,
+                    Some((all, _)) if p.default().is_some_and(Expr::is_boolean_literal_expr) && all.iter().all(|t| *t == ["\u{1}builtins\u{2}bool\u{3}"]) => all,
+                    Some(_) => return None,
                     None => vec![],
                 };
                 // `None` alone, or an empty tuple, is a default and no type.
@@ -237,7 +318,7 @@ impl OneFile<'_, '_> {
                     Some(d) => written::union(from_calls.into_iter().chain([d?])),
                     None => written::union(from_calls),
                 };
-                (all.len() <= MANY && all != ["None"]).then_some(all)
+                (all.len() <= MANY && all != ["None"] && !all.iter().any(|p| p.contains("NoReturn"))).then_some(all)
             };
             let from_above = above.as_ref().and_then(|m| m.parameters.iter().find(|q| q.name == n)).and_then(|q| q.ty.clone());
             match from_above.or_else(mine).and_then(|t| self.w.text(&t, spot)) {
@@ -258,7 +339,7 @@ impl OneFile<'_, '_> {
         let mut result = f.returns.as_ref().map(|r| s.str(r.range()).to_string());
         if result.is_none() {
             let from_above = above.as_ref().and_then(|m| m.returns.clone());
-            let ty = if name == "__init__" { Some(vec!["None".to_string()]) } else { from_above.or_else(|| self.returned(f, class)) };
+            let ty = if name == "__init__" { Some(vec!["None".to_string()]) } else { told(self.returned(f, class), from_above) };
             match ty.and_then(|t| self.w.text(&t, spot)) {
                 Some(ty) => {
                     edits.push((TextRange::empty(f.parameters.end()), format!(" -> {ty}")));
@@ -276,6 +357,16 @@ impl OneFile<'_, '_> {
             self.edits.extend(edits);
             self.done.push((f.name.range(), shown));
         }
+    }
+
+    /// The methods that take the place of one in subclasses.
+    fn below(&self, f: &ast::StmtFunctionDef, class: &ast::StmtClassDef) -> Vec<At> {
+        let name_in = |file: File, class: TextRange| {
+            let t = Source::new(self.db, file);
+            let c = class_at(&t, class)?;
+            c.body.iter().find_map(|b| b.as_function_def_stmt().filter(|g| g.name == f.name)).map(|g| (file, g.name.range()))
+        };
+        members::below(self.db, &Place { file: self.s.file, name: class.name.range() }).into_iter().filter_map(|(_, b)| name_in(b.file, b.name)).collect()
     }
 
     /// What it returns, with what those return that take its place in subclasses.

@@ -27,14 +27,14 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
     }
     let s = Source::new(db, file);
     let Some(class) = class_at(&s, range) else { return out };
-    let missing = written::abstract_members(&s.model, class);
+    let has: Vec<String> = scopes::bound(&class.body).into_iter().map(|(n, _)| n).collect();
+    let missing = missing(&s, class);
     if !missing.is_empty() {
         let shown = missing.iter().take(6).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
         let more = if missing.len() > 6 { format!(" and {} more", missing.len() - 6) } else { String::new() };
         let title = format!("Implement what `{}` has to have: {shown}{more}", class.name);
         out.push(Offer { what: IMPLEMENT, title, kind: "refactor.rewrite.implement", new_name: None, refused: None });
     }
-    let has: Vec<String> = scopes::bound(&class.body).into_iter().map(|(n, _)| n).collect();
     let above = members::above(db, &crate::signature::Place { file, name: class.name.range() });
     // The first method of the nearest base stands as an example.
     let example = above.iter().filter(|(n, _)| !matches!(n.as_str(), "Protocol" | "Generic")).find_map(|(_, base)| {
@@ -50,10 +50,16 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
     out
 }
 
+/// What the class has to have and doesn't ask of others itself.
+fn missing(s: &Source, class: &ast::StmtClassDef) -> Vec<String> {
+    let own = scopes::bound(&class.body);
+    written::abstract_members(&s.model, class).into_iter().filter(|n| own.iter().all(|(o, _)| o != n)).collect()
+}
+
 pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, name: &str) -> Done {
     let s = Source::new(db, file);
     let class = class_at(&s, range).ok_or("no class is defined here")?;
-    let all: Vec<String> = if what == IMPLEMENT { written::abstract_members(&s.model, class) } else { name.split([',', ' ']).filter(|n| !n.is_empty()).map(str::to_string).collect() };
+    let all: Vec<String> = if what == IMPLEMENT { missing(&s, class) } else { name.split([',', ' ']).filter(|n| !n.is_empty()).map(str::to_string).collect() };
     if all.is_empty() {
         return Err(if what == IMPLEMENT { "nothing is left to implement".to_string() } else { "say which method".to_string() });
     }

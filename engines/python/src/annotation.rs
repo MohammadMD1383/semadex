@@ -149,6 +149,9 @@ impl<'a, 'db> Writer<'a, 'db> {
         }
         let first = module.split('.').next()?;
         let is_own = self.is_own(first);
+        if top.starts_with('_') && !is_own {
+            return None;
+        }
         if let Some((text, for_types)) = self.found(module, path) {
             *quote |= for_types;
             return Some(text);
@@ -184,10 +187,14 @@ impl<'a, 'db> Writer<'a, 'db> {
     /// How the file names something that it has imported already, and whether only for type checkers.
     fn found(&self, module: &str, path: &str) -> Option<(String, bool)> {
         let known = self.names.of(self.s.db, self.s.file);
+        let (own, is_made) = (module, is_made_by_function(module, path));
         let (top, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
         let is_top = |r: TextRange| self.bound.values().any(|b| r.contains_range(*b) || b.contains_range(r));
         let mut out: Option<(String, bool)> = None;
         for i in known.imports.iter().filter(|i| is_top(i.range)) {
+            if is_made && i.from != own && i.module != own {
+                continue;
+            }
             let text = match &i.item {
                 Some(item) if item == top && (i.module == module || self.names.origin(self.s.db, &i.module, item) == format!("{module}.{top}")) => format!("{}{rest}", i.name),
                 // `from package import module`.
@@ -219,7 +226,9 @@ impl<'a, 'db> Writer<'a, 'db> {
         let bare = module.trim_start_matches('_');
         let ends = module.match_indices('.').map(|(i, _)| i).chain([module.len()]);
         let candidates = std::iter::once(bare).filter(|b| *b != module).chain(ends.map(|i| &module[..i]));
-        candidates.filter(|m| !is_private(m)).find(|m| self.names.module(db, m).is_some_and(|k| k.has(top))).map(str::to_string)
+        // `multiprocessing.Queue` is a function that makes a `multiprocessing.queues.Queue`.
+        let is_it = |m: &str| m == module || !is_made_by_function(module, path) && (m == bare || self.names.origin(db, m, top) == format!("{module}.{top}"));
+        candidates.filter(|m| !is_private(m)).find(|m| self.names.module(db, m).is_some_and(|k| k.has(top)) && is_it(m)).map(str::to_string)
     }
 
     fn imported(&mut self, module: &str, name: &str, is_standard: bool) -> Option<String> {
@@ -239,6 +248,11 @@ impl<'a, 'db> Writer<'a, 'db> {
         self.wanted.push(wanted);
         Some(name.to_string())
     }
+}
+
+/// `multiprocessing.Queue` is a function, though the stubs say that it is the class.
+fn is_made_by_function(module: &str, path: &str) -> bool {
+    module == "multiprocessing.queues" && matches!(path, "Queue" | "JoinableQueue" | "SimpleQueue")
 }
 
 /// Whether the file writes types to its functions.

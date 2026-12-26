@@ -4,7 +4,7 @@
 use crate::actions::Offer;
 use crate::annotation::{self, Spot, Writer};
 use crate::extract::{around, indent_of, unit, variables};
-use crate::imports::{Edits, Source, absolute, is_docstring, package_of};
+use crate::imports::{Edits, ProjectFiles, in_each, Source, absolute, is_docstring, package_of};
 use crate::members::{self, class_at, given_with_bases, is_ours, module, put_in};
 use crate::moving::Change;
 use crate::names::Names;
@@ -12,12 +12,12 @@ use crate::signature::{self, Place, function_at};
 use crate::turn::nodes;
 use crate::{relocate, scopes, text};
 use ruff_db::files::File;
-use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+use ruff_db::source::source_text;
+use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
 use ruff_python_stdlib::builtins::is_python_builtin;
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use rustc_hash::FxHashSet;
 use ty_project::ProjectDatabase;
 use ty_python_semantic::types::{certainty, written};
 
@@ -58,6 +58,8 @@ struct Use<'a> {
     is_exception: bool,
     is_decorator: bool,
     is_argument: bool,
+    /// One with a name that says that it gets called, as in `key=order`.
+    is_keyword: bool,
     /// The function around it has types.
     is_typed: bool,
 }
@@ -75,15 +77,20 @@ fn missing<'a>(db: &ProjectDatabase, s: &'a Source, range: TextRange) -> Option<
                 || a.inner.contains(name)
                 || all.iter().any(|x| matches!(x, AnyNodeRef::StmtClassDef(c) if a.is_in_class_body && scopes::bound(&c.body).iter().any(|(b, _)| b == name) || c.type_params.as_ref().is_some_and(|t| t.iter().any(|t| t.name().as_str() == name))))
                 || a.functions.iter().any(|f| f.type_params.as_ref().is_some_and(|t| t.iter().any(|t| t.name().as_str() == name)));
+            if !is_built_in && certainty::is_unknown(&s.model, &Expr::Name((*n).clone())) {
+                // Imported from a module that hasn't got it.
+                let from = imports_from(s).into_iter().find_map(|(i, a)| (a.asname.as_ref().unwrap_or(&a.name).as_str() == name).then_some((i, a)));
+                if let Some((i, a)) = from {
+                    return missing_from(db, s, i, a);
+                }
+            }
             let has_star = || s.text.as_str().contains("import *");
             (!is_built_in && !is_bound && certainty::is_unknown(&s.model, &Expr::Name((*n).clone())) || !is_built_in && !is_bound && !has_star()).then_some(Missing::Name(n))
         }
         AnyNodeRef::Alias(_) | AnyNodeRef::Identifier(_) | AnyNodeRef::ExprAttribute(_) | AnyNodeRef::Keyword(_) => all.iter().find_map(|n| match n {
             AnyNodeRef::Alias(a) if a.name.as_str() != "*" => {
                 let from = all.iter().find_map(|n| if let AnyNodeRef::StmtImportFrom(i) = n { Some(*i) } else { None })?;
-                let (own, is_init) = module(db, s);
-                let wanted = absolute(from.level, from.module.as_ref().map(|m| m.as_str()), package_of(&own, is_init))?;
-                missing_in(db, &Names::new(db), &wanted, a.name.as_str())
+                missing_from(db, s, from, a)
             }
             AnyNodeRef::ExprAttribute(a) if is_here(a.attr.range()) && a.ctx.is_load() => {
                 let name = a.attr.to_string();
@@ -121,6 +128,29 @@ fn missing<'a>(db: &ProjectDatabase, s: &'a Source, range: TextRange) -> Option<
     }
 }
 
+fn missing_from<'a>(db: &ProjectDatabase, s: &Source, from: &ast::StmtImportFrom, a: &ast::Alias) -> Option<Missing<'a>> {
+    let (own, is_init) = module(db, s);
+    let wanted = absolute(from.level, from.module.as_ref().map(|m| m.as_str()), package_of(&own, is_init))?;
+    missing_in(db, &Names::new(db), &wanted, a.name.as_str())
+}
+
+/// All `from … import …` of a file, inside functions too.
+fn imports_from<'a>(s: &'a Source) -> Vec<(&'a ast::StmtImportFrom, &'a ast::Alias)> {
+    struct Finder<'a>(Vec<(&'a ast::StmtImportFrom, &'a ast::Alias)>);
+    impl<'a> SourceOrderVisitor<'a> for Finder<'a> {
+        fn visit_stmt(&mut self, b: &'a Stmt) {
+            match b {
+                Stmt::ImportFrom(i) => self.0.extend(i.names.iter().map(|a| (i, a))),
+                b => ruff_python_ast::visitor::source_order::walk_stmt(self, b),
+            }
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let mut f = Finder(vec![]);
+    s.body().iter().for_each(|b| f.visit_stmt(b));
+    f.0
+}
+
 fn missing_in<'a>(db: &ProjectDatabase, names: &Names, module: &str, name: &str) -> Option<Missing<'a>> {
     let file = names.file(db, module)?;
     let is_there = names.module(db, module)?.has(name) || names.is_module(db, &format!("{module}.{name}"));
@@ -144,6 +174,19 @@ fn is_constant_name(name: &str) -> bool {
     name.contains(char::is_uppercase) && !name.contains(char::is_lowercase)
 }
 
+fn callee(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    }
+}
+
+/// `NotFoundError`, by its name.
+fn is_error_name(name: &str) -> bool {
+    is_class_name(name) && ["Error", "Exception", "Warning"].iter().any(|e| name.ends_with(e))
+}
+
 /// How the expression at this place is used.
 fn use_at<'a>(s: &'a Source, at: TextRange) -> Use<'a> {
     let mut all = nodes(s, at).into_iter().skip_while(|n| !n.is_expression() || !n.range().contains_range(at)).peekable();
@@ -157,7 +200,7 @@ fn use_at<'a>(s: &'a Source, at: TextRange) -> Use<'a> {
             break;
         }
     }
-    let mut out = Use { call: None, is_async: false, result: None, is_class: false, is_exception: false, is_decorator: false, is_argument: false, is_typed: false };
+    let mut out = Use { call: None, is_async: false, result: None, is_class: false, is_exception: false, is_decorator: false, is_argument: false, is_keyword: false, is_typed: false };
     let mut up: Vec<AnyNodeRef<'a>> = all.collect();
     if let Some(AnyNodeRef::ExprCall(c)) = up.first().copied()
         && c.func.range() == this
@@ -181,11 +224,19 @@ fn use_at<'a>(s: &'a Source, at: TextRange) -> Use<'a> {
                     Some(AnyNodeRef::ExprCall(c)) => {
                         let is_check = matches!(&*c.func, Expr::Name(n) if matches!(n.id.as_str(), "isinstance" | "issubclass")) && c.arguments.args.get(1).is_some_and(|a| a.range().contains_range(this));
                         out.is_class |= is_check;
-                        out.is_argument = i == 0;
+                        if i == 0 && matches!(callee(&c.func), Some("raises" | "assertRaises" | "assertRaisesRegex" | "warns")) {
+                            (out.is_class, out.is_exception) = (true, true);
+                        }
+                        out.is_argument |= i == 0;
                     }
                     _ => {}
                 }
                 break;
+            }
+            AnyNodeRef::Keyword(k) if i == 0 => {
+                let name = k.arg.as_ref().map_or("", |a| a.as_str());
+                out.is_keyword = matches!(name, "key" | "target" | "default_factory" | "hook") || ["callback", "handler", "func", "function", "factory", "_fn", "_hook"].iter().any(|w| name.ends_with(w)) || name.starts_with("on_");
+                out.is_argument = out.is_keyword;
             }
             AnyNodeRef::Keyword(_) => {}
             AnyNodeRef::StmtRaise(_) => (out.is_class, out.is_exception) = (true, true),
@@ -244,12 +295,17 @@ fn use_of_import<'a>(s: &'a Source, name: &str) -> Use<'a> {
     s.body().iter().for_each(|b| f.visit_stmt(b));
     let mut uses: Vec<Use> = f.1.into_iter().map(|at| use_at(s, at)).collect();
     let best = uses.iter().position(|u| u.is_class).or_else(|| uses.iter().position(|u| u.call.is_some())).unwrap_or(0);
-    if uses.is_empty() { Use { call: None, is_async: false, result: None, is_class: false, is_exception: false, is_decorator: false, is_argument: false, is_typed: false } } else { uses.swap_remove(best) }
+    if uses.is_empty() { Use { call: None, is_async: false, result: None, is_class: false, is_exception: false, is_decorator: false, is_argument: false, is_keyword: false, is_typed: false } } else { uses.swap_remove(best) }
 }
 
 /// The name that an import gives the thing.
 fn bound_name(s: &Source, range: TextRange, name: &str) -> String {
-    nodes(s, range).iter().find_map(|n| if let AnyNodeRef::Alias(a) = n { a.asname.as_ref().map(|n| n.to_string()) } else { None }).unwrap_or_else(|| name.to_string())
+    let of = |n: &AnyNodeRef| match n {
+        AnyNodeRef::Alias(a) => a.asname.as_ref().map(|n| n.to_string()),
+        AnyNodeRef::ExprName(n) => Some(n.id.to_string()),
+        _ => None,
+    };
+    nodes(s, range).iter().find_map(of).unwrap_or_else(|| name.to_string())
 }
 
 pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> {
@@ -270,6 +326,13 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
                 offer(CLASS, format!("Create the class `{name}`"), None);
                 return out;
             }
+            if !is_called && is_class_name(name) {
+                offer(CLASS, format!("Create the class `{name}`"), None);
+            }
+            let is_callback = u.is_argument && !is_constant_name(name) && !is_class_name(name);
+            if is_callback && u.is_keyword {
+                offer(FUNCTION, format!("Create the function `{name}`"), None);
+            }
             if !is_called {
                 let a = around(&s, n.range());
                 let is_inside = a.as_ref().is_some_and(|a| !a.functions.is_empty());
@@ -282,7 +345,7 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
                     offer(PARAMETER, format!("Make `{name}` a parameter of the function: `{name}: type = value`, where the value is what calls give"), Some(&format!("{name}=None")));
                 }
             }
-            if is_called || u.is_argument && !is_constant_name(name) {
+            if is_called || is_callback && !u.is_keyword {
                 offer(FUNCTION, format!("Create the function `{name}`"), None);
             }
         }
@@ -368,6 +431,7 @@ fn value_known(e: &Expr) -> bool {
 fn attribute_name(s: &Source, range: TextRange) -> TextRange {
     nodes(s, range).iter().find_map(|n| match n {
         AnyNodeRef::ExprAttribute(a) if a.attr.range().contains_range(range) || range.contains_range(a.attr.range()) => Some(a.attr.range()),
+        AnyNodeRef::ExprName(n) if n.range().contains_range(range) => Some(n.range()),
         _ => None,
     }).unwrap_or(range)
 }
@@ -433,13 +497,17 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, give
                 return Ok((change, None));
             }
             let u = use_at(&s, n.range());
-            let is_late = around(&s, n.range()).is_some_and(|a| !a.functions.is_empty());
-            let top = s.body().iter().position(|b| b.range().contains_range(n.range())).ok_or("no statement is here")?;
+            let here = s.body().iter().position(|b| b.range().contains_range(n.range())).ok_or("no statement is here")?;
+            let early = early_use(db, &s, name);
+            let is_late = early.is_none();
+            let top = early.map_or(here, |e| e.min(here));
             // What runs while the module loads needs it before.
             let is_below = is_late && !matches!(what, CONSTANT);
             let at = if is_below { s.body()[top].end() } else { s.body()[top].start() };
             let mut w = Writer::new(&s, &names);
-            let code = made(&s, &s, &mut w, what, name, &u, given, at)?;
+            let others = sources(db, other_calls(db, &s, &found, u.call));
+            let calls: Vec<Call> = u.call.map(|c| (&s, c)).into_iter().chain(others.iter().filter_map(|(t, at)| Some((t, call_at(t, *at)?)))).collect();
+            let code = made(&s, &s, &mut w, what, name, &u, &calls, given, at)?;
             let mut edits = w.imports();
             if what == CONSTANT {
                 edits.push(constant(&s, &code, at));
@@ -459,7 +527,9 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, give
             let u = if is_import { use_of_import(&s, &bound_name(&s, range, name)) } else { use_at(&s, attribute_name(&s, range)) };
             let mut w = Writer::new(&t, &names);
             let end = end_of(&t);
-            let code = made(&s, &t, &mut w, what, name, &u, given, end)?;
+            let others = sources(db, other_calls(db, &s, &found, u.call));
+            let calls: Vec<Call> = u.call.map(|c| (&s, c)).into_iter().chain(others.iter().filter_map(|(t, at)| Some((t, call_at(t, *at)?)))).collect();
+            let code = made(&s, &t, &mut w, what, name, &u, &calls, given, end)?;
             let mut edits = w.imports();
             if what == CONSTANT {
                 edits.push(constant(&t, &code, t.body().iter().find(|b| b.is_function_def_stmt() || b.is_class_def_stmt()).map_or(end, Ranged::start)));
@@ -482,7 +552,9 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, what: &str, give
                 edits = attribute(db, &t, c, name, given, *is_class)?;
             } else {
                 let u = use_at(&s, attribute_name(&s, range));
-                let code = method(&s, &t, &mut w, c, what, name, &u, *is_class)?;
+                let others = sources(db, other_calls(db, &s, &found, u.call));
+                let calls: Vec<Call> = u.call.map(|c| (&s, c)).into_iter().chain(others.iter().filter_map(|(t, at)| Some((t, call_at(t, *at)?)))).collect();
+                let code = method(&s, &t, &mut w, c, what, name, &u, &calls, *is_class)?;
                 edits = w.imports();
                 // After the method that uses it.
                 let own = (class.file == file).then(|| c.body.iter().find(|b| b.is_function_def_stmt() && b.range().contains_range(range))).flatten();
@@ -574,52 +646,201 @@ struct Parameters {
     names: Vec<String>,
 }
 
-/// Parameters for what a call gives.
-fn parameters(s: &Source, t: &Source, w: &mut Writer, call: Option<&ast::ExprCall>, with_types: bool, spot: Spot, taken: &[&str]) -> Parameters {
-    let mut out = Parameters { text: vec![], names: taken.iter().map(|n| n.to_string()).collect() };
-    let Some(call) = call else { return Parameters { text: vec![], names: vec![] } };
-    let free = |wish: String, names: &mut Vec<String>| {
+fn sources(db: &ProjectDatabase, all: Vec<(File, TextRange)>) -> Vec<(Source<'_>, TextRange)> {
+    all.into_iter().map(|(f, at)| (Source::new(db, f), at)).collect()
+}
+
+fn call_at<'a>(s: &'a Source, at: TextRange) -> Option<&'a ast::ExprCall> {
+    nodes(s, at).into_iter().find_map(|n| if let AnyNodeRef::ExprCall(c) = n { Some(c).filter(|c| c.range() == at) } else { None })
+}
+
+/// More calls than this don't tell more.
+const MANY: usize = 1000;
+
+/// A call to what is made, and its file.
+type Call<'a, 'db> = (&'a Source<'db>, &'a ast::ExprCall);
+
+/// The other calls to what is missing, by file: they need parameters as well.
+fn other_calls(db: &ProjectDatabase, s: &Source, found: &Missing, this: Option<&ast::ExprCall>) -> Vec<(File, TextRange)> {
+    struct Finder<'n>(&'n str, Vec<(TextRange, Option<TextRange>)>);
+    impl<'a> SourceOrderVisitor<'a> for Finder<'_> {
+        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+            if let AnyNodeRef::ExprCall(c) = node {
+                match &*c.func {
+                    Expr::Name(n) if n.id == self.0 => self.1.push((c.range(), None)),
+                    Expr::Attribute(a) if a.attr.as_str() == self.0 => self.1.push((c.range(), Some(a.attr.range()))),
+                    _ => {}
+                }
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    let Some(this) = this else { return vec![] };
+    let (name, files): (&str, Vec<File>) = match found {
+        Missing::Name(n) => (n.id.as_str(), vec![s.file]),
+        Missing::Of(_, n) | Missing::Member { name: n, .. } => (n, db.project_files().filter(|f| source_text(db, *f).as_str().contains(n.as_str())).collect()),
+        Missing::Keyword { .. } => return vec![],
+    };
+    let all = in_each(db, files, |db, file| {
+        let t = Source::new(db, file);
+        let mut f = Finder(name, vec![]);
+        t.body().iter().for_each(|b| f.visit_stmt(b));
+        let is_it = |(call, attribute): &(TextRange, Option<TextRange>)| {
+            let at = attribute.unwrap_or(TextRange::at(call.start(), text::size(name.len())));
+            match (found, missing(db, &t, at)) {
+                (Missing::Name(_), Some(Missing::Name(_))) => true,
+                (Missing::Of(a, _), Some(Missing::Of(b, n))) => *a == b && n == name,
+                (Missing::Member { class: a, .. }, Some(Missing::Member { class: b, .. })) => a.file == b.file && a.name == b.name,
+                _ => false,
+            }
+        };
+        f.1.iter().filter(|c| is_it(c)).map(|c| (file, c.0)).collect::<Vec<_>>()
+    });
+    all.into_iter().flatten().filter(|(f, at)| *f != s.file || *at != this.range()).take(MANY).collect()
+}
+
+/// The first statement of a file that needs this name while the module loads.
+fn early_use(db: &ProjectDatabase, s: &Source, name: &str) -> Option<usize> {
+    struct Finder<'n>(&'n str, bool, bool);
+    impl<'a> SourceOrderVisitor<'a> for Finder<'_> {
+        fn visit_stmt(&mut self, b: &'a Stmt) {
+            let Stmt::FunctionDef(f) = b else { return walk_stmt(self, b) };
+            f.decorator_list.iter().for_each(|d| self.visit_expr(&d.expression));
+            for p in &f.parameters {
+                p.default().into_iter().for_each(|d| self.visit_expr(d));
+                p.annotation().into_iter().for_each(|a| self.visit_annotation(a));
+            }
+            f.returns.iter().for_each(|r| self.visit_annotation(r));
+        }
+        fn visit_annotation(&mut self, e: &'a Expr) {
+            if !self.1 {
+                self.visit_expr(e);
+            }
+        }
+        fn visit_expr(&mut self, e: &'a Expr) {
+            match e {
+                Expr::Lambda(_) => {}
+                Expr::Name(n) => self.2 |= n.id == self.0,
+                e => walk_expr(self, e),
+            }
+        }
+    }
+    let waits = crate::certain::annotations_wait(db, s.file);
+    s.body().iter().position(|b| {
+        let mut f = Finder(name, waits, false);
+        f.visit_stmt(b);
+        f.2
+    })
+}
+
+/// The class around `self`.
+fn class_of_self<'a>(s: &'a Source, e: &Expr) -> Option<&'a ast::StmtClassDef> {
+    if !matches!(e, Expr::Name(n) if n.id == "self") {
+        return None;
+    }
+    nodes(s, e.range()).into_iter().find_map(|n| if let AnyNodeRef::StmtClassDef(c) = n { Some(c) } else { None })
+}
+
+/// The type of a value, which is a name of its own for `self`: `Self` means something else elsewhere.
+fn own_type(db: &ProjectDatabase, s: &Source, e: &Expr) -> Option<written::Written> {
+    match class_of_self(s, e) {
+        Some(c) => s.body().iter().any(|b| b.range() == c.range()).then(|| vec![format!("\u{1}{}\u{2}{}\u{3}", module(db, s).0, c.name)]),
+        None => written::of_expression(&s.model, e).filter(|p| !p.iter().any(|p| p.contains("\u{2}Self\u{3}"))),
+    }
+}
+
+/// Parameters for what the calls give.
+fn parameters(db: &ProjectDatabase, calls: &[Call], t: &Source, w: &mut Writer, with_types: bool, spot: Spot, taken: &[&str]) -> Parameters {
+    struct One<'a, 'db> {
+        name: String,
+        values: Vec<(&'a Source<'db>, &'a Expr)>,
+        /// Not every call gives it.
+        is_optional: bool,
+    }
+    let mut names: Vec<String> = taken.iter().map(|n| n.to_string()).collect();
+    let mut free = |wish: String| {
         let wish = if is_identifier(&wish) && !is_python_builtin(&wish, 14, false) { wish } else { "value".to_string() };
         let name = std::iter::once(wish.clone()).chain((2..).map(|n| format!("{wish}_{n}"))).find(|n| !names.contains(n)).unwrap_or(wish);
         names.push(name.clone());
         name
     };
-    let mut typed = |e: &Expr, name: String| {
-        let parts = with_types.then(|| written::of_expression(&s.model, e)).flatten().filter(|p| s.file == t.file || !p.iter().any(|p| p.contains("\u{1}\u{2}")));
-        // `None` alone says that it can be something else at other times.
-        let parts = parts.filter(|p| *p != ["None"]);
-        match parts.and_then(|p| w.text(&p, spot)) {
-            Some(ty) => format!("{name}: {ty}"),
-            None => name,
-        }
-    };
-    let keywords: FxHashSet<&str> = call.arguments.keywords.iter().filter_map(|k| k.arg.as_ref()).map(|n| n.as_str()).collect();
-    for e in &call.arguments.args {
-        if e.is_starred_expr() {
-            out.text.push(format!("*{}", free("args".to_string(), &mut out.names)));
-            break;
-        }
-        let mut wish = suggested(e);
-        if keywords.contains(wish.as_str()) {
-            wish += "_value";
-        }
-        let name = free(wish, &mut out.names);
-        out.text.push(typed(e, name));
+    let by_place = |c: &Call| c.1.arguments.args.iter().take_while(|e| !e.is_starred_expr()).count();
+    let has_stars = |c: &Call| c.1.arguments.args.iter().any(Expr::is_starred_expr);
+    let has_rest = |c: &Call| c.1.arguments.keywords.iter().any(|k| k.arg.is_none());
+    fn by_name<'a>(c: &Call<'a, '_>) -> Vec<(String, &'a Expr)> {
+        c.1.arguments.keywords.iter().filter_map(|k| Some((k.arg.as_ref()?.to_string(), &k.value))).collect()
     }
-    let mut rest = false;
-    for k in &call.arguments.keywords {
-        match &k.arg {
-            Some(n) => {
-                out.names.push(n.to_string());
-                out.text.push(typed(&k.value, n.to_string()));
+    let mut keywords: Vec<One> = Vec::new();
+    for c in calls {
+        for (n, e) in by_name(c) {
+            match keywords.iter_mut().find(|k| k.name == n) {
+                Some(k) => k.values.push((c.0, e)),
+                None => keywords.push(One { name: n, values: vec![(c.0, e)], is_optional: false }),
             }
-            None => rest = true,
         }
     }
-    if rest {
-        out.text.push(format!("**{}", free("kwargs".to_string(), &mut out.names)));
+    for k in &mut keywords {
+        k.is_optional = calls.iter().any(|c| !has_rest(c) && by_name(c).iter().all(|(n, _)| *n != k.name));
     }
-    out.names.drain(..taken.len());
+    let many = calls.iter().map(|c| if has_stars(c) { by_place(c) } else { usize::MAX }).chain([calls.iter().map(by_place).max().unwrap_or(0)]).min().unwrap_or(0);
+    let mut places: Vec<One> = Vec::new();
+    for i in 0..many {
+        let mut values: Vec<(&Source, &Expr)> = calls.iter().filter(|c| by_place(c) > i).map(|c| (c.0, &c.1.arguments.args[i])).collect();
+        // What another call names there: `f(1, 2)` and `f(1, rate=2)`.
+        let named = calls.iter().filter(|c| by_place(c) == i).find_map(|c| by_name(c).into_iter().next()).map(|(n, _)| n);
+        // The same name says more than the place.
+        let same = suggested(values[0].1);
+        let named = if keywords.iter().any(|k| k.name == same) { Some(same) } else { named };
+        let named = named.filter(|n| calls.iter().all(|c| by_place(c) <= i || by_name(c).iter().all(|(m, _)| m != n)));
+        let mut is_optional = calls.iter().any(|c| by_place(c) <= i && !has_stars(c) && !has_rest(c) && named.is_none());
+        let name = match named.and_then(|n| keywords.iter().position(|k| k.name == n)) {
+            Some(at) => {
+                let k = keywords.remove(at);
+                is_optional = calls.iter().any(|c| by_place(c) <= i && by_name(c).iter().all(|(m, _)| *m != k.name));
+                values.extend(k.values);
+                free(k.name)
+            }
+            None => {
+                let wish = class_of_self(values[0].0, values[0].1).map_or_else(|| suggested(values[0].1), |c| relocate::snake(c.name.as_str()));
+                free(if keywords.iter().any(|k| k.name == wish) { wish + "_value" } else { wish })
+            }
+        };
+        places.push(One { name, values, is_optional: is_optional || places.last().is_some_and(|p| p.is_optional) });
+    }
+    let mut out = Parameters { text: vec![], names: vec![] };
+    let mut write = |out: &mut Parameters, p: &One| {
+        let of = |(s, e): &(&Source, &Expr)| own_type(db, s, e).filter(|p| s.file == t.file || !p.iter().any(|p| p.contains("\u{1}\u{2}")));
+        let parts: Option<Vec<_>> = if with_types { p.values.iter().map(of).collect() } else { None };
+        // `None` alone says that it can be something else at other times.
+        let mut parts = parts.map(written::union).filter(|p| *p != ["None"] && p.len() <= 4);
+        if let Some(parts) = parts.as_mut().filter(|w| p.is_optional && w.last().is_none_or(|l| l != "None")) {
+            parts.push("None".to_string());
+        }
+        let ty = parts.and_then(|p| w.text(&p, spot));
+        out.names.push(p.name.clone());
+        out.text.push(match (ty, p.is_optional) {
+            (Some(ty), true) => format!("{}: {ty} = None", p.name),
+            (Some(ty), false) => format!("{}: {ty}", p.name),
+            (None, true) => format!("{}=None", p.name),
+            (None, false) => p.name.clone(),
+        });
+    };
+    let is_open = places.last().is_some_and(|p| p.is_optional);
+    places.iter().for_each(|p| write(&mut out, p));
+    keywords.sort_by_key(|k| k.is_optional);
+    if calls.iter().any(has_stars) {
+        let name = free("args".to_string());
+        out.text.push(format!("*{name}"));
+        out.names.push(name);
+    } else if is_open && keywords.iter().any(|k| !k.is_optional) {
+        out.text.push("*".to_string());
+    }
+    keywords.iter().for_each(|k| write(&mut out, k));
+    if calls.iter().any(has_rest) {
+        let name = free("kwargs".to_string());
+        out.text.push(format!("**{name}"));
+        out.names.push(name);
+    }
     out
 }
 
@@ -646,7 +867,7 @@ fn is_in_type_block(code: &str) -> bool {
 
 /// The code of a function, class or constant of a module.
 #[allow(clippy::too_many_arguments)]
-fn made(s: &Source, t: &Source, w: &mut Writer, what: &str, name: &str, u: &Use, given: &str, at: TextSize) -> Result<String, String> {
+fn made(s: &Source, t: &Source, w: &mut Writer, what: &str, name: &str, u: &Use, calls: &[Call], given: &str, at: TextSize) -> Result<String, String> {
     let step = unit(if t.body().is_empty() { s } else { t });
     let is_typed = annotation::is_typed(t) || u.is_typed || t.file != s.file && annotation::is_typed(s) && !t.body().iter().any(|b| b.is_function_def_stmt());
     let spot = Spot { at, is_read: false };
@@ -656,10 +877,10 @@ fn made(s: &Source, t: &Source, w: &mut Writer, what: &str, name: &str, u: &Use,
             Ok(format!("{name} = {given}\n"))
         }
         CLASS => {
-            if u.is_exception {
+            if u.is_exception || is_error_name(name) {
                 return Ok(format!("class {name}(Exception):\n{step}pass\n"));
             }
-            let p = parameters(s, t, w, u.call, is_typed, spot, &["self"]);
+            let p = parameters(t.db, calls, t, w, is_typed, spot, &["self"]);
             if p.names.is_empty() {
                 return Ok(format!("class {name}:\n{step}pass\n"));
             }
@@ -670,7 +891,7 @@ fn made(s: &Source, t: &Source, w: &mut Writer, what: &str, name: &str, u: &Use,
         }
         _ if u.is_decorator && u.call.is_none() => Ok(format!("def {name}(function):\n{step}return function\n")),
         _ => {
-            let p = parameters(s, t, w, u.call, is_typed, spot, &[]);
+            let p = parameters(t.db, calls, t, w, is_typed, spot, &[]);
             Ok(format!("{}def {name}({}){}:\n{step}raise NotImplementedError\n", if u.is_async { "async " } else { "" }, p.text.join(", "), result(s, t, u, is_typed)))
         }
     }
@@ -683,7 +904,7 @@ fn result(s: &Source, t: &Source, u: &Use, is_typed: bool) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn method(s: &Source, t: &Source, w: &mut Writer, c: &ast::StmtClassDef, what: &str, name: &str, u: &Use, is_class: bool) -> Result<String, String> {
+fn method(s: &Source, t: &Source, w: &mut Writer, c: &ast::StmtClassDef, what: &str, name: &str, u: &Use, calls: &[Call], is_class: bool) -> Result<String, String> {
     let step = unit(t);
     let is_typed = annotation::is_typed(t) || u.is_typed;
     let (receiver, head) = match (what, is_class) {
@@ -692,7 +913,7 @@ fn method(s: &Source, t: &Source, w: &mut Writer, c: &ast::StmtClassDef, what: &
         _ => ("self", ""),
     };
     let spot = Spot { at: c.body.last().map_or(c.end(), Ranged::start), is_read: false };
-    let p = parameters(s, t, w, u.call, is_typed, spot, &[receiver]);
+    let p = parameters(t.db, calls, t, w, is_typed, spot, &[receiver]);
     let list = std::iter::once(receiver.to_string()).chain(p.text).collect::<Vec<_>>().join(", ");
     Ok(format!("{head}{}def {name}({list}){}:\n{step}raise NotImplementedError\n", if u.is_async { "async " } else { "" }, result(s, t, u, is_typed)))
 }
