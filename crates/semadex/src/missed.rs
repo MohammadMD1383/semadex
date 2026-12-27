@@ -102,7 +102,7 @@ fn is_member(ws: &Workspace, file: &Path, start: (u64, u64), name: &str) -> Resu
     let fits = match d["kind"].as_u64() {
         Some(6..=8) => true,
         Some(12) if is(&["kt", "kts"]) => true,
-        Some(5 | 12..=14) => of_module(),
+        Some(5 | 12..=14) => !name.starts_with("__") && of_module(),
         _ => false,
     };
     Ok(fits && workspace::last_part(workspace::name_of(d)).trim_matches('`').trim_start_matches('$') == name)
