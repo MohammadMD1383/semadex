@@ -114,7 +114,7 @@ const TOOLS: [Tool; 14] = [
     },
     Tool {
         name: "rename",
-        about: "Rename a symbol everywhere, or move a file or folder with its imports. Returns a diff; apply writes it.",
+        about: "Rename a symbol everywhere, or move a file or folder with its imports (A.java to A.kt turns it into Kotlin). Returns a diff; apply writes it.",
         schema: || schema(json!({"at": text(AT), "to": text("New name or path"), "apply": flag("Write the change")}), &["at", "to"]),
         writes: true,
     },

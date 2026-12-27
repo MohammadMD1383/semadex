@@ -899,10 +899,22 @@ index 29217d2..32567ca 100644
  
  	// Handles case where selection is within struct.
 diff --git a/internal/golang/extract.go b/internal/golang/extract.go
-index d359a1d..735809b 100644
+index d359a1d..4432d07 100644
 --- a/internal/golang/extract.go
 +++ b/internal/golang/extract.go
-@@ -596,6 +596,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -170,6 +170,11 @@ Outer:
+ 		}
+ 		insertPos = beforePos
+ 		indentation = "\n" + indent
++		if !constant {
++			if err := staysTheSame(pgf, info, funcDecl, insertPos, curExprs); err != nil { // semadex
++				return nil, nil, err
++			}
++		}
+ 
+ 		// Currently, we always extract a constant expression
+ 		// to a const declaration (and logic in CodeAction
+@@ -596,6 +601,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  			safetoken.StartPosition(fset, start), err)
  	}
  	curEnclosing, curStart, curEnd, curFuncDecl := p.curEnclosing, p.curStart, p.curEnd, p.curFuncDecl
@@ -912,7 +924,47 @@ index d359a1d..735809b 100644
  
  	// Narrow (start, end) to the located nodes.
  	start, end = curStart.Node().Pos(), curEnd.Node().End()
-@@ -950,6 +953,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -749,6 +757,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	// variable in the extracted function. Determine the outcome(s) for each variable
+ 	// based on whether it is free, altered within the selected block, and used outside
+ 	// of the selected block.
++	sel := newSelected(pgf, info, curFuncDecl, curStart, start, end) // semadex
++	keeps := make(map[ast.Expr]bool)                                 // semadex: types of what is given back also when the new function returns early
++	early := make(map[ast.Expr]bool)
+ 	for _, v := range variables {
+ 		if _, ok := seenVars[v.obj]; ok {
+ 			continue
+@@ -772,7 +783,19 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			continue
+ 		}
+ 		isUsed, firstUseAfter := objUsed(info, end, vscope.End(), v.obj)
+-		if v.assigned && isUsed && !varOverridden(info, firstUseAfter, v.obj, v.free, outer) {
++		overridden := varOverridden(info, firstUseAfter, v.obj, v.free, outer)
++		if o, ok := v.obj.(*types.Var); ok && v.free { // semadex
++			changed, seen, always := sel.seen(o)
++			if changed && seen {
++				isUsed, overridden = true, false
++			}
++			if err := sel.check(o, isUsed); err != nil {
++				return nil, nil, err
++			}
++			v.assigned = v.assigned || changed
++			keeps[typ], early[typ] = always, true
++		}
++		if v.assigned && isUsed && !overridden {
+ 			returnTypes = append(returnTypes, &ast.Field{Type: typ})
+ 			returns = append(returns, identifier)
+ 			if !v.free {
+@@ -938,7 +961,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			// signature of the extracted function as described above. Adjust all of
+ 			// the return statements in the extracted function to reflect this change in
+ 			// signature.
+-			if err := adjustReturnStatements(returnTypes, seenVars, extractedBlock, qual, isErrHandlingReturnsCase); err != nil {
++			if err := adjustReturnStatements(returnTypes, seenVars, keeps, extractedBlock, qual, isErrHandlingReturnsCase); err != nil {
+ 				return nil, nil, err
+ 			}
+ 		}
+@@ -950,6 +973,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  		if err != nil {
  			return nil, nil, err
  		}
@@ -922,6 +974,85 @@ index d359a1d..735809b 100644
  	}
  
  	// If the extracted block contains free branch statements, we add another
+@@ -1025,6 +1051,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			for obj, typ := range seenVars {
+ 				if typ == returnType.Type {
+ 					val, isValid = typesinternal.ZeroExpr(obj.Type(), qual)
++					if early[typ] {
++						val, isValid = ast.NewIdent(obj.Name()), true // semadex: a loop goes on with it
++					}
+ 					break
+ 				}
+ 			}
+@@ -1059,7 +1088,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	hasReturnValues := len(returns)+len(retVars) > 0
+ 	if hasReturnValues && !hasNonNestedReturn {
+ 		extractedBlock.List = append(extractedBlock.List, &ast.ReturnStmt{
+-			Results: append(returns, getZeroVals(retVars)...),
++			Results: slices.Concat(returns, getZeroVals(retVars)),
+ 		})
+ 	}
+ 
+@@ -1081,7 +1110,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 		funName, _ = freshName(info, file, start, "newFunction", 0)
+ 	}
+ 	extractedFunCall := generateFuncCall(hasNonNestedReturn, hasReturnValues, params,
+-		append(returns, getNames(retVars)...), funName, sym, receiverName)
++		slices.Concat(returns, getNames(retVars)), funName, sym, receiverName)
+ 
+ 	// Create variable declarations for any identifiers that need to be initialized prior to
+ 	// calling the extracted function. We do not manually initialize variables if every return
+@@ -1127,7 +1156,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 		Name: ast.NewIdent(funName),
+ 		Type: &ast.FuncType{
+ 			Params:  &ast.FieldList{List: paramTypes},
+-			Results: &ast.FieldList{List: append(returnTypes, getDecls(retVars)...)},
++			Results: &ast.FieldList{List: slices.Concat(returnTypes, getDecls(retVars))},
+ 		},
+ 		// Body handled separately -- see above.
+ 	}
+@@ -1191,7 +1220,21 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	}
+ 
+ 	// Add the switch statement for free branch statements after the new function call.
+-	if len(freeBranches) > 0 {
++	if slices.ContainsFunc(freeBranches, func(b *ast.BranchStmt) bool { return b.Tok == token.BREAK && b.Label == nil }) {
++		// semadex: break would only leave the switch
++		for i, br := range freeBranches {
++			text, err := pgf.PosText(br.Pos(), br.End())
++			if err != nil {
++				return nil, nil, err
++			}
++			if i == 0 {
++				fullReplacement.WriteString(newLineIndent)
++			} else {
++				fullReplacement.WriteString(" else ")
++			}
++			fmt.Fprintf(&fullReplacement, "if %s == %d {%s\t%s%s}", ctrlVar, i+1, newLineIndent, text, newLineIndent)
++		}
++	} else if len(freeBranches) > 0 {
+ 		fmt.Fprintf(&fullReplacement, "%[1]sswitch %[2]s {%[1]s", newLineIndent, ctrlVar)
+ 		for i, br := range freeBranches {
+ 			// Preserve spacing at the beginning of the line containing the branch statement.
+@@ -1738,7 +1781,7 @@ func varNameForType(t types.Type) (string, bool) {
+ 
+ // adjustReturnStatements adds "zero values" of the given types to each return
+ // statement in the given AST node.
+-func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]ast.Expr, extractedBlock *ast.BlockStmt, qual types.Qualifier, isErrHandlingReturnsCase bool) error {
++func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]ast.Expr, keeps map[ast.Expr]bool, extractedBlock *ast.BlockStmt, qual types.Qualifier, isErrHandlingReturnsCase bool) error {
+ 	var zeroVals []ast.Expr
+ 	// Create "zero values" for each type.
+ 	for _, returnType := range returnTypes {
+@@ -1747,6 +1790,9 @@ func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]
+ 		for obj, typ := range seenVars {
+ 			if typ == returnType.Type {
+ 				val, isValid = typesinternal.ZeroExpr(obj.Type(), qual)
++				if keeps[typ] {
++					val, isValid = ast.NewIdent(obj.Name()), true // semadex
++				}
+ 				break
+ 			}
+ 		}
 diff --git a/internal/golang/implementation.go b/internal/golang/implementation.go
 index c6487cd..88267f6 100644
 --- a/internal/golang/implementation.go
@@ -939,10 +1070,19 @@ index c6487cd..88267f6 100644
  	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
  	if err != nil {
 diff --git a/internal/golang/inline.go b/internal/golang/inline.go
-index cb344e5..7fbac99 100644
+index cb344e5..b6a6032 100644
 --- a/internal/golang/inline.go
 +++ b/internal/golang/inline.go
-@@ -106,10 +106,18 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+@@ -100,16 +100,27 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+ 	// why a particular inlining strategy was chosen.
+ 	logf := logger(ctx, "inliner", snapshot.Options().VerboseOutput)
+ 
++	if err := evaluatedLater(callerPGF, callerPkg.TypesInfo(), curCall); err != nil { // semadex
++		return nil, nil, err
++	}
+ 	callee, err := inline.AnalyzeCallee(logf, calleePkg.FileSet(), calleePkg.Types(), calleePkg.TypesInfo(), calleeDecl, calleePGF.Src)
+ 	if err != nil {
+ 		return nil, nil, err
  	}
  
  	// Inline the call.
@@ -963,13 +1103,14 @@ index cb344e5..7fbac99 100644
  		Call:      curCall,
  		CountUses: nil, // (use inefficient default implementation)
  	}
-@@ -123,6 +131,24 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+@@ -123,6 +134,25 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
  		return nil, nil, err
  	}
  
 +	for i, e := range res.Edits {
 +		res.Edits[i].NewText = withoutTypeParameters(e.NewText)
 +	}
++	grouped(callerInfo, curCall, res.Edits) // semadex
 +	if full != nil {
 +		at := func(pos token.Pos) token.Pos {
 +			return callerPGF.File.FileStart + token.Pos(full.before(int(pos-callerFile.FileStart)))
@@ -988,16 +1129,20 @@ index cb344e5..7fbac99 100644
  	return callerPkg.FileSet(), &analysis.SuggestedFix{
  		Message:   fmt.Sprintf("inline call of %v", callee),
  		TextEdits: res.Edits,
-@@ -264,7 +290,7 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+@@ -263,8 +293,11 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+ 
  	// Add parens to 'new' as needed by the 'use' context.
  	rhs = astutil.MaybeParenthesize(curUse.Parent().Node(), use, rhs)
++	if regroups(pkg.TypesInfo(), curUse, rhs) { // semadex
++		rhs = &ast.ParenExpr{X: rhs}
++	}
  
 -	return pkg.FileSet(), &analysis.SuggestedFix{
 +	fix := &analysis.SuggestedFix{
  		Message: fmt.Sprintf("Replace variable %q by its initializer expression", use.Name),
  		TextEdits: []analysis.TextEdit{
  			{
-@@ -273,5 +299,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+@@ -273,5 +306,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
  				NewText: []byte(FormatNode(pkg.FileSet(), rhs)),
  			},
  		},
@@ -1009,7 +1154,7 @@ index cb344e5..7fbac99 100644
 +	return pkg.FileSet(), fix, nil
  }
 diff --git a/internal/golang/inline_all.go b/internal/golang/inline_all.go
-index 35594ca..c2532f1 100644
+index 35594ca..df30dec 100644
 --- a/internal/golang/inline_all.go
 +++ b/internal/golang/inline_all.go
 @@ -9,7 +9,7 @@ import (
@@ -1021,7 +1166,7 @@ index 35594ca..c2532f1 100644
  
  	"golang.org/x/tools/go/ast/edge"
  	"golang.org/x/tools/go/ast/inspector"
-@@ -233,18 +233,34 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -233,18 +233,41 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
  			content = callInfo.pgf.Src
  		)
  
@@ -1051,6 +1196,13 @@ index 35594ca..c2532f1 100644
 +			slices.Reverse(calls)
 +		}
 +
++		if post == nil {
++			for _, call := range calls { // semadex
++				if err := evaluatedLater(callInfo.pgf, tinfo, call); err != nil {
++					return nil, err
++				}
++			}
++		}
 +		full, err := spellTypeArguments(func(string, ...any) {}, callInfo.pkg, uri, content, file, tinfo, calls)
 +		if err != nil {
 +			return nil, err
@@ -1061,7 +1213,15 @@ index 35594ca..c2532f1 100644
  
  		currentCall := 0
  		for currentCall < len(calls) {
-@@ -270,7 +286,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -259,6 +282,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			if err != nil {
+ 				return nil, fmt.Errorf("inlining failed: %v", err)
+ 			}
++			grouped(tinfo, calls[currentCall], res.Edits) // semadex
+ 
+ 			// applyEdits transforms content by applying the specified edits
+ 			// (whose positions are defined by fset), reformatting the file, and
+@@ -270,7 +294,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
  					dedits[i] = diff.Edit{
  						Start: int(edit.Pos - file.FileStart),
  						End:   int(edit.End - file.FileStart),
@@ -1070,7 +1230,7 @@ index 35594ca..c2532f1 100644
  					}
  				}
  				got, err := diff.ApplyBytes(content, dedits)
-@@ -335,11 +351,18 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -335,11 +359,18 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
  			var calls2 []inspector.Cursor
  			for curCall := range inspector.New([]*ast.File{file}).Root().Preorder((*ast.CallExpr)(nil)) {
  				fn := typeutil.StaticCallee(tinfo, curCall.Node().(*ast.CallExpr))
@@ -1090,7 +1250,7 @@ index 35594ca..c2532f1 100644
  			// If the number of calls has increased, this process will never cease.
  			// If the number of calls has decreased, assume that inlining removed a
  			// call.
-@@ -363,6 +386,9 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+@@ -363,6 +394,9 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
  			}
  		}
  
@@ -1100,6 +1260,22 @@ index 35594ca..c2532f1 100644
  		result[callInfo.pgf.URI] = content
  	}
  	return result, nil
+diff --git a/internal/golang/move_decl.go b/internal/golang/move_decl.go
+index 9f08eca..5541524 100644
+--- a/internal/golang/move_decl.go
++++ b/internal/golang/move_decl.go
+@@ -937,6 +937,11 @@ func canMove(snapshot *cache.Snapshot, srcPkg *cache.Package, dest moveDest, des
+ 	// We don't need to check for import cycles or package-level symbols conflicts
+ 	// if the move is in the same package.
+ 	if isCrossPkg {
++		for obj := range moving { // semadex
++			if fn, ok := obj.(*types.Func); ok && fn.Name() == "main" && srcName == "main" && fn.Signature().Recv() == nil {
++				return fmt.Errorf("the program begins with `main`, which has to stay in its package")
++			}
++		}
+ 		if referencesMoving {
+ 			// Check for internal import rule violations.
+ 			if !metadata.IsValidImport(srcPkgPath, dest.pkgPath, true) {
 diff --git a/internal/golang/references.go b/internal/golang/references.go
 index bc0a2e4..8f30550 100644
 --- a/internal/golang/references.go
@@ -1117,7 +1293,7 @@ index bc0a2e4..8f30550 100644
  	defer done()
  
 diff --git a/internal/golang/rename.go b/internal/golang/rename.go
-index 84e95b5..56ec128 100644
+index 84e95b5..287bc4b 100644
 --- a/internal/golang/rename.go
 +++ b/internal/golang/rename.go
 @@ -130,7 +130,7 @@ func PrepareRename(ctx context.Context, snapshot *cache.Snapshot, f file.Handle,
@@ -1138,7 +1314,17 @@ index 84e95b5..56ec128 100644
  	}
  	widest := mps[len(mps)-1] // widest variant may include _test.go files
  	pkgs, err := snapshot.TypeCheck(ctx, widest.ID)
-@@ -817,6 +817,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
+@@ -619,6 +619,9 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
+ 		if field, ok := targets[i].obj.(*types.Var); ok && field.IsField() {
+ 			targets[i].obj = field.Origin()
+ 		}
++		if fn, ok := targets[i].obj.(*types.Func); ok { // semadex: so is a method
++			targets[i].obj = fn.Origin()
++		}
+ 	}
+ 
+ 	// Pick a representative object arbitrarily.
+@@ -817,6 +820,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
  // selectors used only in an ITV, but life is short. Also sin must be
  // punished.)
  func typeCheckReverseDependencies(ctx context.Context, snapshot *cache.Snapshot, declURI protocol.DocumentURI, transitive bool) ([]*cache.Package, error) {
@@ -1150,7 +1336,7 @@ index 84e95b5..56ec128 100644
  	variants, err := snapshot.MetadataForFile(ctx, declURI, false)
  	if err != nil {
  		return nil, err
-@@ -1209,7 +1214,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
+@@ -1209,7 +1217,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
  				//
  				// We do not prevent moves from an internal directory to a
  				// non-internal directory.
@@ -1756,7 +1942,7 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..b2a523d 100644
+index e12e915..3c5d06b 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
 @@ -8,6 +8,7 @@ import (
@@ -1767,7 +1953,7 @@ index e12e915..b2a523d 100644
  	"golang.org/x/tools/gopls/internal/file"
  	"golang.org/x/tools/gopls/internal/golang"
  	"golang.org/x/tools/gopls/internal/label"
-@@ -25,15 +26,48 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -25,15 +26,54 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  		return nil, err
  	}
  	defer release()
@@ -1813,10 +1999,16 @@ index e12e915..b2a523d 100644
 +	if changes, err = s.renameInTemplates(ctx, snapshot, params, changes); err != nil {
 +		return nil, err
 +	}
++	// What has a method because of an interface, or a field in another type like this one, is not always found.
++	if golang.SemadexIsMember(ctx, snapshot, fh, params.Range) {
++		if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
++			return nil, refusal(s, err)
++		}
++	}
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +87,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +93,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  

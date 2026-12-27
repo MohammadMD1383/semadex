@@ -49,7 +49,7 @@ pub use hir_ty::infer::{
 pub use hir_ty::infer::{
     CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type,
 };
-pub use hir_ty::infer::{LocalFinding, local_findings};
+pub use hir_ty::infer::{ImplicitCall, LocalFinding, local_findings};
 pub use hir_ty::infer::{is_script_by_itself, is_script_of_a_tool};
 pub use hir_ty::members::{Member, Types};
 pub use hir_ty::opt_in::{OptInUse, opt_in_uses};

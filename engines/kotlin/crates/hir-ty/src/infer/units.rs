@@ -644,6 +644,10 @@ impl InferenceResult {
                 .iter()
                 .map(|(name, overridden)| (range(*name), overridden.clone())),
         );
+        for ((start, end, name), functions) in &unit.implicit_calls {
+            let key = (offset(*start), offset(*end), *name);
+            self.implicit_calls.insert(key, functions.clone());
+        }
         for missing in unit.missing_operators.values() {
             let placed = super::MissingOperator {
                 range: range(missing.range),

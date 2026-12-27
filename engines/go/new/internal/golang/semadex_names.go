@@ -3,12 +3,16 @@
 package golang
 
 import (
+	"context"
 	"go/ast"
 	"go/token"
 	"go/types"
 
 	"golang.org/x/tools/go/ast/edge"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/file"
+	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/typesutil"
 )
 
@@ -204,4 +208,31 @@ func keywordFor(cur inspector.Cursor, name string) string {
 		}
 	}
 	return ""
+}
+
+// SemadexIsMember reports whether the name at a place is that of a method or a field.
+func SemadexIsMember(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) bool {
+	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
+	if err != nil {
+		return false
+	}
+	start, end, err := pgf.RangePos(rng)
+	if err != nil {
+		return false
+	}
+	cur, ok := pgf.Cursor().FindByPos(start, end)
+	if !ok {
+		return false
+	}
+	targets, err := objectsAt(pkg.TypesInfo(), cur)
+	if err != nil || len(targets) == 0 {
+		return false
+	}
+	switch obj := targets[0].obj.(type) {
+	case *types.Var:
+		return obj.IsField()
+	case *types.Func:
+		return obj.Signature().Recv() != nil
+	}
+	return false
 }

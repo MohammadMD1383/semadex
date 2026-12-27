@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ast/edge"
@@ -16,6 +18,7 @@ import (
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
+	"golang.org/x/tools/internal/refactor"
 )
 
 // semadexInlineOne completes the replacement of a local variable by its value: with its only use the
@@ -166,4 +169,40 @@ func semadexInlineOne(pkg *cache.Package, pgf *parsego.File, curUse, curRHS insp
 	}
 	fix.TextEdits = append([]analysis.TextEdit{{Pos: start, End: end}}, fix.TextEdits...)
 	return nil
+}
+
+// regroups reports whether an expression in the place of another would change what belongs together:
+// a - (b - c) is not a - b - c. gopls only thinks of operators that bind less than the one around.
+func regroups(info *types.Info, at inspector.Cursor, e ast.Expr) bool {
+	inner, ok := e.(*ast.BinaryExpr)
+	outer, ok2 := at.Parent().Node().(*ast.BinaryExpr)
+	if !ok || !ok2 || at.ParentEdgeKind() != edge.BinaryExpr_Y || inner.Op.Precedence() != outer.Op.Precedence() {
+		return false
+	}
+	if inner.Op == outer.Op {
+		switch inner.Op {
+		case token.LAND, token.LOR, token.AND, token.OR, token.XOR:
+			return false
+		case token.ADD, token.MUL:
+			t := info.TypeOf(outer)
+			if t == nil {
+				return true
+			}
+			b, ok := t.Underlying().(*types.Basic)
+			return !ok || b.Info()&(types.IsInteger|types.IsString) == 0
+		}
+	}
+	return true
+}
+
+// grouped puts what the inliner writes for a call into parentheses where the call was the right side of
+// an operator that binds as much; see regroups.
+func grouped(info *types.Info, call inspector.Cursor, edits []refactor.Edit) {
+	for i, e := range edits {
+		if e.Pos == call.Node().Pos() && e.End == call.Node().End() {
+			if to, err := parser.ParseExpr(string(e.NewText)); err == nil && regroups(info, call, to) {
+				edits[i].NewText = slices.Concat([]byte("("), e.NewText, []byte(")"))
+			}
+		}
+	}
 }

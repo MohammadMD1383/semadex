@@ -14,7 +14,8 @@ pub struct LostVisibility {
     pub file: FileId,
     pub offset: TextSize,
     pub name: String,
-    pub package: String,
+    /// None when it isn't the package that hides it.
+    pub package: Option<String>,
 }
 
 /// The uses that break when each file goes to the package named with it. What moves along keeps
@@ -84,7 +85,7 @@ pub(crate) fn lost_visibility(db: &dyn Db, moves: &[(FileId, String)]) -> Vec<Lo
                     file: file.file_id(db),
                     offset: name_ref.syntax().text_range().start(),
                     name: name_ref.text().to_string(),
-                    package: (*package).to_owned(),
+                    package: Some((*package).to_owned()),
                 });
             }
         }
@@ -139,7 +140,7 @@ pub(crate) fn lost_visibility(db: &dyn Db, moves: &[(FileId, String)]) -> Vec<Lo
                     file: user.file_id,
                     offset: user.range.start(),
                     name: def.name(db).map(|n| n.to_string()).unwrap_or_default(),
-                    package: after,
+                    package: Some(after),
                 });
             }
         }
@@ -182,9 +183,9 @@ pub(crate) fn lost_visibility(db: &dyn Db, moves: &[(FileId, String)]) -> Vec<Lo
                         .map(|n| n.to_string())
                         .unwrap_or_default(),
                     package: if below == method {
-                        package.to_owned()
+                        Some(package.to_owned())
                     } else {
-                        after
+                        Some(after)
                     },
                 });
             }
@@ -283,7 +284,14 @@ mod tests {
         let lost = super::lost_visibility(&fixture.db, &moves);
         let number = |id| fixture.files.iter().position(|f| f.file_id == id).unwrap();
         lost.iter()
-            .map(|one| format!("{} {} from {}", number(one.file), one.name, one.package))
+            .map(|one| {
+                format!(
+                    "{} {} from {}",
+                    number(one.file),
+                    one.name,
+                    one.package.clone().unwrap_or_default()
+                )
+            })
             .collect()
     }
 
