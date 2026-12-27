@@ -1939,7 +1939,9 @@ impl Call<'_> {
         let leaves = |edits: &Value| {
             let line = |(uri, edits): (Value, &Value)| {
                 let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));
-                edits.as_array().into_iter().flatten().filter_map(|e| Some((path.clone()?, line_of(&e["range"]["start"])))).collect::<Vec<_>>()
+                // One edit may change several lines.
+                let lines = |e: &Value| line_of(&e["range"]["start"])..=line_of(&e["range"]["end"]);
+                edits.as_array().into_iter().flatten().flat_map(lines).filter_map(|l| Some((path.clone()?, l))).collect::<Vec<_>>()
             };
             let used = self.missed(text_edits(edits).flat_map(line).collect(), "changed");
             self.note_left_out(&used, "it is also used here, which the engine did not change");
