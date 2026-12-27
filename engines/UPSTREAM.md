@@ -82,6 +82,7 @@ List every change to engine code here, so upstream fixes can still be merged.
   Refactoring checks keep same-named methods and properties distinct when inlining calls, decline untyped
   properties in readonly classes, and honor grouped function imports when shortening or creating a function.
   A rename also reaches methods called directly on an anonymous class, including calls in a different case.
+  Built-in classes indexed through multiple embedded stub URIs are not conflicting project declarations.
   Time and memory have limits where a file could use any amount: how many statements the types inside one expression may
   read (`INFERENCE_STATEMENTS` in `type_engine/mod.rs`), how many array keys and written-out values a type keeps
   (`php_type/normalize.rs`), and how long a constant expression may be (`rhs_resolution/scalar_fold.rs`). An answer that hit one

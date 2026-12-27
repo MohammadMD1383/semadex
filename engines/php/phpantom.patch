@@ -19164,10 +19164,10 @@ index e26014a..05c9476 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..33de8bd
+index 0000000..fd77b00
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,498 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -19312,7 +19312,12 @@ index 0000000..33de8bd
 +    /// that what is included decides which one it is.
 +    pub fn is_declared_twice(&self, name: &str) -> bool {
 +        self.symbols.duplicate_functions.read().contains_key(name)
-+            || self.symbols.duplicate_classes.read().contains_key(name)
++            // Several built-in classes can share the same stub source. Lazy
++            // parsing under different class-name URIs can index that source
++            // twice; these are not competing project declarations.
++            || self.symbols.duplicate_classes.read().get(name).is_some_and(|decls| {
++                decls.keys().any(|uri| !uri.starts_with(crate::stubs::STUB_URI_PREFIX))
++            })
 +            || self.symbols.class_alternates.read().contains_key(name)
 +    }
 +
