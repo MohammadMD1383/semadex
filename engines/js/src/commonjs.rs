@@ -333,7 +333,8 @@ pub fn rename(e: &Engine, p: &Value) -> Answer {
                 }
             }
         }
-        for l in crate::properties::missing(e, p, &edited(&edit))? {
+        let more = if crate::properties::is_short(e, p) { Vec::new() } else { crate::properties::missing(e, p, &edited(&edit))? };
+        for l in more {
             let uri = l["uri"].as_str().unwrap_or("");
             let mut new = p["newName"].as_str().unwrap_or("").to_owned();
             if l["short"] == true {

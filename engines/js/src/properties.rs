@@ -21,16 +21,30 @@ fn entry_of(n: P<Node>) -> Option<P<Node>> {
 
 /// The properties that such an entry gives a value to, by the type that is wanted there.
 fn wanted(f: &mut File, entry: P<Node>) -> Vec<P<Symbol>> {
-    let found = wanted_by(f, entry, ContextFlags::None);
-    if found.is_empty() { wanted_by(f, entry, ContextFlags::IgnoreNodeInferences) } else { found }
+    let mut found = wanted_by(f, entry, ContextFlags::None);
+    found.extend(wanted_by(f, entry, ContextFlags::IgnoreNodeInferences));
+    found
 }
 
 fn wanted_by(f: &mut File, entry: P<Node>, flags: ContextFlags) -> Vec<P<Symbol>> {
     let Some(t) = entry.parent().and_then(|l| f.checker.get_contextual_type_exported(l, flags)) else { return Vec::new() };
     let mut found = f.checker.get_property_symbols_from_contextual_type(entry, t, true);
-    // What was made up from this very literal says nothing.
-    found.retain(|s| !s.declarations().is_empty() && s.declarations().iter().all(|d| *d != entry));
+    // What was made up from this very literal, or another one in the same call, says nothing.
+    let mut call = entry;
+    while let Some(outer) = call.parent().and_then(|p| tsrs_ast::find_ancestor(p, tsrs_ast::is_call_like_expression)) {
+        call = outer;
+    }
+    found.retain(|s| !s.declarations().is_empty() && s.declarations().iter().all(|d| !call.contains(Some(*d))));
     found
+}
+
+/// Whether a position is at `{ id }`, where a rename is one of the variable.
+pub fn is_short(e: &Engine, p: &Value) -> bool {
+    let found = with_file(e, p["textDocument"]["uri"].as_str().unwrap_or(""), |f| {
+        let at = text::offset(f.text, &p["position"]);
+        node_at(f, &(at..at)).and_then(|n| n.parent()).is_some_and(|p| p.kind() == Kind::ShorthandPropertyAssignment)
+    });
+    found.unwrap_or(false)
 }
 
 /// The declaration of the property, when a position is at the key of a literal that TypeScript

@@ -3370,6 +3370,8 @@ fn properties_of_literals_that_a_call_gives_back() {
     assert!(t.contains("{ renamed: number;") && t.contains("({ renamed: id.length, id })"), "{t}");
     let t = after(&mut e, "id: string");
     assert!(t.contains("renamed: string }") && t.contains("size: id.length, renamed: id })"), "{t}");
+    let t = after(&mut e, "id }));");
+    assert!(t.contains("map(renamed => ({ size: renamed.length, id: renamed }))") && t.contains("id: string }"), "the variable: {t}");
     let t = after(&mut e, "size: id");
     assert!(t.contains("{ renamed: number;") && t.contains("({ renamed: id.length, id })"), "asked at the literal: {t}");
 }
@@ -3433,4 +3435,70 @@ fn a_name_renamed_where_it_is_imported_changes_there_only() {
     let edit = e.at("textDocument/rename", "b.ts", "look();", json!({"newName": "see"}));
     assert_eq!(e.applied("b.ts", &edit), "import { look as see } from \"./a\";\nsee();\n");
     assert!(e.applied("c.ts", &edit).contains("import { look }") && e.applied("a.ts", &edit).contains("look"));
+}
+
+#[test]
+fn a_config_whose_base_is_not_installed_has_no_error_for_it() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"devDependencies": {"@x/tsconfig": "1", "typescript": "^5.8.0"}}"#),
+        ("tsconfig.json", r#"{"extends": "@x/tsconfig", "compilerOptions": {"exactOptionalPropertyTypes": true}}"#),
+        ("a.ts", "import { b } from \"./b.js\";\nexport const c = (d) => b;\n"),
+        ("b.ts", "export const b: { n?: number } = {};\n"),
+    ]);
+    e.open("a.ts");
+    let uri = e.uri("a.ts");
+    let r = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let config = &r["relatedDocuments"][e.uri("tsconfig.json")]["items"];
+    assert!(r["items"].as_array().unwrap().iter().all(|d| d["severity"] != 1) && config.as_array().is_none_or(Vec::is_empty), "{r}");
+}
+
+#[test]
+fn strings_that_name_a_key_of_a_value() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#),
+        ("a.ts", "export const all = { small: 1, large: 2 } as const;\nexport type Size = keyof typeof all;\n\
+                  export class Box { constructor(readonly size: Size, readonly other?: string) {} }\n\
+                  new Box(\"small\", \"small\");\nexport const o: { size?: Size } = { size: \"small\" };\n\
+                  export function f(): Size { return \"small\"; }\nexport const k: keyof typeof all = \"small\";\n"),
+    ]);
+    let edit = e.at("textDocument/rename", "a.ts", "small", json!({"newName": "tiny"}));
+    let t = e.applied("a.ts", &edit);
+    assert!(t.contains("{ tiny: 1") && t.contains("Box(\"tiny\", \"small\")") && t.contains("{ size: \"tiny\" }") && t.contains("return \"tiny\"") && t.contains("all = \"tiny\""), "{t}");
+}
+
+#[test]
+fn callees_of_dynamic_imports_and_reassigned_functions() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("load.ts", "export function load() { return 1; }\n"),
+        ("a.ts", "export async function run() {\n  const { load } = await import('./load');\n  let local = () => 1;\n  local = () => 2;\n  return load() + local();\n}\n"),
+    ]);
+    let item = e.at("textDocument/prepareCallHierarchy", "a.ts", "run", json!({}))[0].clone();
+    let calls = e.ask("callHierarchy/outgoingCalls", json!({"item": item}));
+    let all = calls.as_array().unwrap();
+    assert!(all.iter().any(|c| c["to"]["name"] == "load" && c["to"]["uri"] == e.uri("load.ts")
+        && c["fromRanges"].as_array().unwrap().iter().any(|r| r["start"]["line"] == 4)), "{calls}");
+    assert!(all.iter().any(|c| c["to"]["name"] == "local" && c["to"]["uri"] == e.uri("a.ts")
+        && c["fromRanges"].as_array().unwrap().iter().any(|r| r["start"]["line"] == 4)), "{calls}");
+}
+
+#[test]
+fn implementations_of_interface_accessors_are_concrete() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#),
+        ("a.ts", "export interface P { get value(): number }\nexport interface Q extends P { get value(): number }\nexport class A implements Q { get value() { return 1; } }\nexport const p: P = new A();\np.value;\n"),
+    ]);
+    let r = e.at("textDocument/implementation", "a.ts", "value", json!({}));
+    assert_eq!(e.places(&r), ["a.ts:3"], "{r}");
+}
+
+#[test]
+fn references_from_an_import_exclude_the_original_declaration() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler"}}"#),
+        ("a.ts", "export function look() {}\nlook();\n"),
+        ("b.ts", "import { look } from './a';\nlook();\n"),
+    ]);
+    let found = references(&mut e, "b.ts", "look();");
+    assert_eq!(found, ["a.ts:2", "b.ts:2"]);
 }

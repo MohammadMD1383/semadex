@@ -19,7 +19,7 @@ pub fn answer(e: &Engine, p: &Value) -> Option<Answer> {
             return None;
         }
         let flags = f.checker.get_symbol_at_location_exported(n)?.flags();
-        (flags.intersects(SymbolFlags::Property) && !flags.intersects(SymbolFlags::Method | SymbolFlags::Function)).then_some(())
+        (flags.intersects(SymbolFlags::Property | SymbolFlags::Accessor) && !flags.intersects(SymbolFlags::Method | SymbolFlags::Function)).then_some(())
     });
     is_property.ok().flatten()?;
     let mut asked = p.clone();
@@ -52,7 +52,7 @@ fn gives_a_value(n: P<Node>) -> bool {
     let is_ambient = || p.flags().intersects(tsrs_ast::NodeFlags::Ambient) || tsrs_ast::has_syntactic_modifier(p, ModifierFlags::Abstract);
     match p.kind() {
         Kind::PropertyAssignment | Kind::ShorthandPropertyAssignment | Kind::JsxAttribute => true,
-        Kind::PropertyDeclaration | Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => !is_ambient(),
+        Kind::PropertyDeclaration | Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => !is_ambient() && p.parent().is_none_or(|o| o.kind() != Kind::InterfaceDeclaration),
         Kind::Parameter => tsrs_ast::has_syntactic_modifier(p, ModifierFlags::ParameterPropertyModifier),
         _ => false,
     }

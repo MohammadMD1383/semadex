@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 use tsrs_core::arena::Region;
-use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, ScriptTarget};
+use tsrs_core::{CompilerOptions, JsxEmit, ModuleKind, ModuleResolutionKind, ScriptTarget};
 use tsrs_tsoptions::ParseConfigHost;
 use tsrs_vfs::{Entries, FS, FileInfo};
 
@@ -158,9 +158,11 @@ fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     let region = Region::new(64 << 10);
     let _scope = region.enter();
     let host = Host { fs: WithoutFolders(fs.clone()), dir: dir.to_string_lossy().into_owned() };
-    let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(path, None, None, &host, None);
-    let options = parsed?.parsed_config.compiler_options?;
-    let mut set = settings(&options, version(dir));
+    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(path, None, None, &host, None);
+    let parsed = parsed?;
+    let lost = text.contains("\"extends\"") && errors.iter().chain(&parsed.errors).any(|d| BASE_IS_MISSING.contains(&d.code()));
+    let options = parsed.parsed_config.compiler_options?;
+    let mut set = if lost { unknown_base(&options) } else { settings(&options, version(dir)) };
     if let Some(more) = crate::pnp::deno_paths(dir) {
         let own = options.paths.iter().flat_map(|p| p.iter());
         let base = options.get_paths_base_path(&dir.to_string_lossy());
@@ -184,6 +186,27 @@ static NODE10: AtomicBool = AtomicBool::new(false);
 /// Whether a config of the project has the old way to find modules.
 pub fn has_node10() -> bool {
     NODE10.load(Ordering::Relaxed)
+}
+
+/// "File not found", as said of what a config extends.
+pub const BASE_IS_MISSING: [i32; 2] = [5083, 6053];
+
+/// The options to write into a config that extends one which isn't there, mostly in a package that
+/// isn't installed. What the config does not say itself is as it causes the fewest errors.
+fn unknown_base(options: &CompilerOptions) -> Map<String, Value> {
+    let mut set = Map::new();
+    let mut unless = |known: bool, name: &str, value: Value| {
+        if !known {
+            set.insert(name.to_owned(), value);
+        }
+    };
+    unless(!options.strict.is_unknown(), "strict", false.into());
+    unless(!options.strict.is_unknown() || !options.strict_null_checks.is_unknown(), "strictNullChecks", true.into());
+    unless(options.types.is_some(), "types", json!(["*"]));
+    unless(options.jsx != JsxEmit::NONE, "jsx", "preserve".into());
+    unless(!options.allow_importing_ts_extensions.is_unknown(), "allowImportingTsExtensions", true.into());
+    unless(!options.root_dir.is_empty() || options.composite.is_true(), "rootDir", "/".into());
+    set
 }
 
 /// The options to write into a config whose own and inherited ones are `options`.
