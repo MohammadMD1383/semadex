@@ -2,6 +2,7 @@
 //! running tsrs session, and build their edits from the source text, so that comments and layout
 //! stay as they were.
 
+mod certain;
 mod convert;
 mod exports;
 mod extract;

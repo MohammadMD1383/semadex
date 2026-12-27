@@ -793,6 +793,42 @@ fn a_rename_leaves_what_a_re_export_goes_on_offering() {
     assert!(used.contains("const { one } = await") && used.contains("m.one()") && used.contains("({ one }) => one()") && used.contains("const { ONE: o } = a;"), "{used}");
 }
 
+/// Issue 294: without types only what is plain to see.
+#[test]
+fn plain_javascript_that_always_throws_is_told() {
+    let code = "\
+class O { constructor(a) { this.x = a } static s() {} }
+O(); Map();
+const q = undefined; q.x;
+const [x] = 5; for (const y of 5) {}
+const s = 1; s();
+new (() => 1)();
+x1; let x1 = 1;
+1n + 1;
+class C extends O { constructor() { this.x = 1 } }
+new RegExp(\"(\");
+const ob = { a: 1 }; for (const k of ob) ob();
+E1; class E1 {}
+";
+    let fine = "\
+class O { constructor(a) { this.x = a } }
+class D extends O { constructor() { return {}; } }
+class E extends O { constructor() { throw new Error(\"abstract\"); } }
+let z = 1; z = () => 2; z();
+function later() { return t2; } const t2 = 1; later();
+const m = new Map(); for (const [a, b] of m) z(a, b);
+const f = function () { this.a = 1; }; new f();
+const w = {}; w[Symbol.iterator] = function* () {}; for (const v of w) z(v);
+new RegExp(\"[\\\\w-]+\", \"g\"); new RegExp(z);
+const nn = null; nn?.y;
+";
+    let mut e = Engine::on(&[("package.json", r#"{"dependencies": {"gone": "1"}}"#), ("a.js", code), ("b.js", fine)]);
+    let found = errors(&mut e, "a.js");
+    let lines: std::collections::BTreeSet<&str> = found.iter().map(|f| f.split(' ').next().unwrap()).collect();
+    assert_eq!(lines.len(), 11, "{found:?}");
+    assert_eq!(errors(&mut e, "b.js"), Vec::<String>::new());
+}
+
 /// A lone `\r` is no end of a line for the core, so it must be none for the engine.
 #[test]
 fn a_lone_carriage_return_moves_nothing() {

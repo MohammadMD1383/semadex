@@ -36,7 +36,7 @@ fn only_answers(owner: &str, name: &str) -> bool {
 }
 
 /// Whether the language itself, or the platform, declares this.
-fn is_of_library(f: &File, s: P<Symbol>) -> bool {
+pub fn is_of_library(f: &File, s: P<Symbol>) -> bool {
     s.declarations().first().and_then(|&d| ast::get_source_file_of_node(d)).is_some_and(|d| f.program.is_source_file_default_library(d.path()))
 }
 
